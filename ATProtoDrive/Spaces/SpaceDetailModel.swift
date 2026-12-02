@@ -147,16 +147,16 @@ public final class SpaceDetailModel {
 
     // MARK: - Pure Static Helpers
 
-    /// Builds the full XRPC URL for `com.atproto.space.listRepos` on the authority's space host.
-    nonisolated public static func makeListReposURL(spaceHost: URL, space: SpaceRef, cursor: String? = nil) -> URL? {
+    /// Builds the full XRPC URL for `com.atproto.space.listWriters` on the authority's space host.
+    nonisolated public static func makeListWritersURL(spaceHost: URL, space: SpaceRef, cursor: String? = nil) -> URL? {
         guard var comps = URLComponents(url: spaceHost, resolvingAgainstBaseURL: false) else {
             return nil
         }
         var path = comps.path
         if path.hasSuffix("/") {
-            path += "xrpc/com.atproto.space.listRepos"
+            path += "xrpc/com.atproto.space.listWriters"
         } else {
-            path += "/xrpc/com.atproto.space.listRepos"
+            path += "/xrpc/com.atproto.space.listWriters"
         }
         comps.path = path
 
@@ -168,15 +168,13 @@ public final class SpaceDetailModel {
         return comps.url
     }
 
-    /// Maps lexicon Repo structures to UI RepoEntry items.
-    nonisolated public static func mapRepoEntries(from repos: [ComAtprotoSpaceListRepos.Repo]) -> [RepoEntry] {
-        repos.map { repo in
-            RepoEntry(
-                did: repo.did.description,
-                rev: repo.repoRev.description,
-                hash: repo.data.data.base64EncodedString()
-            )
-        }
+    /// Maps a writer's current revision to the UI entry.
+    nonisolated public static func mapRepoEntry(from repo: ComAtprotoSpaceDefs.RepoWrite) -> RepoEntry {
+        RepoEntry(
+            did: repo.repo.description,
+            rev: repo.repoRev.description,
+            hash: repo.data.data.base64EncodedString()
+        )
     }
 
     /// Determines whether members should be fetched for a space.
@@ -297,11 +295,13 @@ public final class SpaceDetailModel {
     }
 
     /// Pure pagination helper: repeatedly invokes `fetchPage` following `output.cursor` until nil,
-    /// decoding `ComAtprotoSpaceListRepos.Output` and protecting against duplicate-cursor loops.
+    /// decoding `ComAtprotoSpaceListWriters.Output` and protecting against duplicate-cursor loops.
     nonisolated public static func fetchAllRepos(
         fetchPage: @Sendable (_ cursor: String?) async throws -> (responseCode: Int, data: Data)
     ) async throws -> [RepoEntry] {
-        var accumulated: [RepoEntry] = []
+        var entries: [String: RepoEntry] = [:]
+        var seenRepoDIDs = Set<String>()
+        var repoOrder: [String] = []
         var currentCursor: String? = nil
         var seenCursors = Set<String>()
 
@@ -319,9 +319,23 @@ public final class SpaceDetailModel {
                 )
             }
 
-            let output = try JSONDecoder().decode(ComAtprotoSpaceListRepos.Output.self, from: data)
-            let pageItems = mapRepoEntries(from: output.repos)
-            accumulated.append(contentsOf: pageItems)
+            let output = try JSONDecoder().decode(ComAtprotoSpaceListWriters.Output.self, from: data)
+            // A writer can change while we paginate. Apply newer events in
+            // sequence so a removal supersedes a write from an earlier page.
+            for writer in output.repos {
+                switch writer {
+                case .comAtprotoSpaceDefsRepoWrite(let repo):
+                    let entry = mapRepoEntry(from: repo)
+                    if seenRepoDIDs.insert(entry.did).inserted {
+                        repoOrder.append(entry.did)
+                    }
+                    entries[entry.did] = entry
+                case .comAtprotoSpaceDefsRepoRemoved(let repo):
+                    entries.removeValue(forKey: repo.repo.description)
+                case .unexpected:
+                    continue
+                }
+            }
 
             if let nextCursor = output.cursor, !nextCursor.isEmpty, !seenCursors.contains(nextCursor) {
                 seenCursors.insert(nextCursor)
@@ -331,7 +345,7 @@ public final class SpaceDetailModel {
             }
         } while currentCursor != nil
 
-        return accumulated
+        return repoOrder.compactMap { entries[$0] }
     }
 
     /// Pure pagination helper for `com.atproto.memberspace.listMembers`.
@@ -413,7 +427,7 @@ public final class SpaceDetailModel {
             let endpoints = try await resolver.resolve(authorityDID: space.authorityDID)
             let spaceHost = endpoints.spaceHost
             return try await Self.fetchAllRepos { cursor in
-                guard let requestURL = Self.makeListReposURL(spaceHost: spaceHost, space: space.ref, cursor: cursor) else {
+                guard let requestURL = Self.makeListWritersURL(spaceHost: spaceHost, space: space.ref, cursor: cursor) else {
                     throw SpaceHostResolutionError.invalidDID(space.authorityDID)
                 }
                 let (data, response) = try await account.credentials.get(url: requestURL, space: space.ref)
@@ -523,7 +537,7 @@ public final class SpaceDetailModel {
         space: SpaceItem,
         account: AccountStore.Account,
         resolveHandle: (@Sendable (_ handle: String) async throws -> String)? = nil,
-        transport: (@Sendable (_ input: ComAtprotoMemberspacePutMember.Input) async throws -> Int)? = nil,
+        transport: (@Sendable (_ input: ComAtprotoMemberspacePutMembers.Input) async throws -> Int)? = nil,
         fetchRepos: (@Sendable () async throws -> [RepoEntry])? = nil,
         listMembersTransport: (@Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoMemberspaceListMembers.Output?))? = nil
     ) async throws {
@@ -531,9 +545,10 @@ public final class SpaceDetailModel {
             try await account.client.resolveHandleToDID(handle: handle)
         }
         let did = try await Self.resolveIdentifierToDID(identifier, resolveHandle: resolver)
-        let input = ComAtprotoMemberspacePutMember.Input(space: space.ref, did: did, read: true, write: true)
+        let member = ComAtprotoMemberspaceDefs.Member(did: did, read: true, write: true)
+        let input = ComAtprotoMemberspacePutMembers.Input(space: space.ref, members: [member])
         let execute = transport ?? { input in
-            try await account.client.com.atproto.memberspace.putMember(input: input)
+            try await account.client.com.atproto.memberspace.putMembers(input: input)
         }
         let responseCode = try await execute(input)
         guard (200...299).contains(responseCode) else {
@@ -552,14 +567,14 @@ public final class SpaceDetailModel {
         did: String,
         space: SpaceItem,
         account: AccountStore.Account,
-        transport: (@Sendable (_ input: ComAtprotoMemberspaceRemoveMember.Input) async throws -> Int)? = nil,
+        transport: (@Sendable (_ input: ComAtprotoMemberspaceRemoveMembers.Input) async throws -> Int)? = nil,
         fetchRepos: (@Sendable () async throws -> [RepoEntry])? = nil,
         listMembersTransport: (@Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoMemberspaceListMembers.Output?))? = nil
     ) async throws {
         let didVal = try DID(didString: did.trimmingCharacters(in: .whitespacesAndNewlines))
-        let input = ComAtprotoMemberspaceRemoveMember.Input(space: space.ref, did: didVal)
+        let input = ComAtprotoMemberspaceRemoveMembers.Input(space: space.ref, dids: [didVal])
         let execute = transport ?? { input in
-            try await account.client.com.atproto.memberspace.removeMember(input: input)
+            try await account.client.com.atproto.memberspace.removeMembers(input: input)
         }
         let responseCode = try await execute(input)
         guard (200...299).contains(responseCode) else {

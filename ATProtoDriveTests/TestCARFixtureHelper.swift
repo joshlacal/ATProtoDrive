@@ -136,7 +136,8 @@ enum TestSTARFixtureHelper {
             "repo": authorDID, "rev": TestCARFixtureHelper.revision, "data": digest.digest
         ] as [String: Any])
         var archive = Data([0x2a, 0x6c, 1, 0])
-        for frame in [metadata] + frames {
+        for (index, frame) in ([metadata] + frames).enumerated() {
+            if index % 2 == 1 { archive.append(1) }
             var length = frame.count
             repeat {
                 let byte = UInt8(length & 0x7f)
@@ -145,6 +146,7 @@ enum TestSTARFixtureHelper {
             } while length > 0
             archive.append(frame)
         }
+        archive.append(0)
         return (archive, space)
     }
 }

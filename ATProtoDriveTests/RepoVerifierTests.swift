@@ -397,14 +397,14 @@ struct RepoVerifierTests {
         }
     }
 
-    // MARK: - did:web Path-Based Resolution (Finding 5)
+    // MARK: - Spaces authority DID resolution
 
-    @Test("SpaceHostResolver resolves path-based did:web according to W3C specification")
+    @Test("SpaceHostResolver rejects path-based did:web for Spaces authorities")
     func testPathBasedDidWebResolution() throws {
-        // Path-based did:web: did:web:example.com:users:alice -> https://example.com/users/alice/did.json
         let pathDID = "did:web:example.com:users:alice"
-        let pathURL = try SpaceHostResolver.didDocumentURL(for: pathDID)
-        #expect(pathURL.absoluteString == "https://example.com/users/alice/did.json")
+        #expect(throws: SpaceHostResolutionError.invalidDID(pathDID)) {
+            try SpaceHostResolver.didDocumentURL(for: pathDID)
+        }
 
         // Bare did:web: did:web:example.com -> https://example.com/.well-known/did.json
         let bareDID = "did:web:example.com"
