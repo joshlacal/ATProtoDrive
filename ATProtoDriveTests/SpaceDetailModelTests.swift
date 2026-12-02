@@ -50,64 +50,63 @@ struct SpaceDetailModelTests {
         #expect(entry1 != entry3)
     }
 
-    // MARK: - makeListReposURL Tests
+    // MARK: - makeListWritersURL Tests
 
-    @Test("makeListReposURL builds correct endpoint URL with space query item")
-    func testMakeListReposURLStandard() throws {
+    @Test("makeListWritersURL builds correct endpoint URL with space query item")
+    func testMakeListWritersURLStandard() throws {
         let spaceHost = URL(string: "https://pds.example.com")!
         let ref = try SpaceRef(uriString: "at:space/did:plc:alice123/com.atproto.feed/main")
 
-        let url = try #require(SpaceDetailModel.makeListReposURL(spaceHost: spaceHost, space: ref))
+        let url = try #require(SpaceDetailModel.makeListWritersURL(spaceHost: spaceHost, space: ref))
 
         let comps = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
         #expect(comps.scheme == "https")
         #expect(comps.host == "pds.example.com")
-        #expect(comps.path == "/xrpc/com.atproto.space.listRepos")
+        #expect(comps.path == "/xrpc/com.atproto.space.listWriters")
         #expect(comps.queryItems?.contains(URLQueryItem(name: "space", value: "at:space/did:plc:alice123/com.atproto.feed/main")) == true)
         #expect(comps.queryItems?.contains(where: { $0.name == "cursor" }) == false)
     }
 
-    @Test("makeListReposURL handles trailing slash in host and appends cursor when present")
-    func testMakeListReposURLWithCursorAndTrailingSlash() throws {
+    @Test("makeListWritersURL handles trailing slash in host and appends cursor when present")
+    func testMakeListWritersURLWithCursorAndTrailingSlash() throws {
         let spaceHost = URL(string: "https://space.swan.place/")!
         let ref = try SpaceRef(uriString: "at:space/did:plc:alice123/com.atproto.simplespace/my-space")
 
-        let url = try #require(SpaceDetailModel.makeListReposURL(spaceHost: spaceHost, space: ref, cursor: "cursor_page_2"))
+        let url = try #require(SpaceDetailModel.makeListWritersURL(spaceHost: spaceHost, space: ref, cursor: "cursor_page_2"))
 
         let comps = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
-        #expect(comps.path == "/xrpc/com.atproto.space.listRepos")
+        #expect(comps.path == "/xrpc/com.atproto.space.listWriters")
         #expect(comps.queryItems?.first(where: { $0.name == "space" })?.value == "at:space/did:plc:alice123/com.atproto.simplespace/my-space")
         #expect(comps.queryItems?.first(where: { $0.name == "cursor" })?.value == "cursor_page_2")
     }
 
-    @Test("makeListReposURL preserves subpaths in space host")
-    func testMakeListReposURLWithSubpath() throws {
+    @Test("makeListWritersURL preserves subpaths in space host")
+    func testMakeListWritersURLWithSubpath() throws {
         let spaceHost = URL(string: "http://127.0.0.1:8080/custom/prefix")!
         let ref = try SpaceRef(uriString: "at:space/did:plc:bob456/com.example.drive/root")
 
-        let url = try #require(SpaceDetailModel.makeListReposURL(spaceHost: spaceHost, space: ref))
+        let url = try #require(SpaceDetailModel.makeListWritersURL(spaceHost: spaceHost, space: ref))
 
         let comps = try #require(URLComponents(url: url, resolvingAgainstBaseURL: false))
-        #expect(comps.path == "/custom/prefix/xrpc/com.atproto.space.listRepos")
+        #expect(comps.path == "/custom/prefix/xrpc/com.atproto.space.listWriters")
         #expect(comps.queryItems?.first(where: { $0.name == "space" })?.value == "at:space/did:plc:bob456/com.example.drive/root")
     }
 
-    // MARK: - mapRepoEntries Tests
+    // MARK: - mapRepoEntry Tests
 
-    @Test("mapRepoEntries converts lexicon Repo to UI RepoEntry with base64 hash")
+    @Test("mapRepoEntry converts lexicon Repo to UI RepoEntry with base64 hash")
     func testMapRepoEntries() throws {
         let did = try DID(didString: "did:plc:alice123")
         let rev = try TID(tidString: "3l3vbfz2zsk22")
         let rawData = "sample commit hash".data(using: .utf8)!
         let hash = Bytes(data: rawData)
 
-        let repo = ComAtprotoSpaceListRepos.Repo(did: did, repoRev: rev, data: hash, spaceRev: rev)
-        let entries = SpaceDetailModel.mapRepoEntries(from: [repo])
+        let repo = ComAtprotoSpaceDefs.RepoWrite(repo: did, repoRev: rev, data: hash, spaceRev: rev)
+        let entry = SpaceDetailModel.mapRepoEntry(from: repo)
 
-        #expect(entries.count == 1)
-        #expect(entries[0].did == "did:plc:alice123")
-        #expect(entries[0].rev == "3l3vbfz2zsk22")
-        #expect(entries[0].hash == rawData.base64EncodedString())
+        #expect(entry.did == "did:plc:alice123")
+        #expect(entry.rev == "3l3vbfz2zsk22")
+        #expect(entry.hash == rawData.base64EncodedString())
     }
 
     // MARK: - classifyError Tests
@@ -238,12 +237,12 @@ struct SpaceDetailModelTests {
         let rev = try TID(tidString: "3l3vbfz2zsk22")
         let hash = Bytes(data: "hash1".data(using: .utf8)!)
 
-        let page1 = ComAtprotoSpaceListRepos.Output(
-            repos: [ComAtprotoSpaceListRepos.Repo(did: did1, repoRev: rev, data: hash, spaceRev: rev)],
+        let page1 = ComAtprotoSpaceListWriters.Output(
+            repos: [.init(ComAtprotoSpaceDefs.RepoWrite(repo: did1, repoRev: rev, data: hash, spaceRev: rev))],
             cursor: "page_2_cursor"
         )
-        let page2 = ComAtprotoSpaceListRepos.Output(
-            repos: [ComAtprotoSpaceListRepos.Repo(did: did2, repoRev: rev, data: hash, spaceRev: rev)],
+        let page2 = ComAtprotoSpaceListWriters.Output(
+            repos: [.init(ComAtprotoSpaceDefs.RepoWrite(repo: did2, repoRev: rev, data: hash, spaceRev: rev))],
             cursor: nil
         )
 
@@ -271,14 +270,36 @@ struct SpaceDetailModelTests {
         #expect(result[1].did == "did:plc:bob456")
     }
 
+    @Test("A later writer removal clears a repo listed on an earlier page")
+    func testFetchAllReposAppliesRemovalAcrossPages() async throws {
+        let did = try DID(didString: "did:plc:alice123")
+        let rev = try TID(tidString: "3l3vbfz2zsk22")
+        let removalRev = try TID(tidString: "3l3vbfz2zsk23")
+        let write = ComAtprotoSpaceDefs.RepoWrite(
+            repo: did, repoRev: rev, data: Bytes(data: Data()), spaceRev: rev
+        )
+        let removal = ComAtprotoSpaceDefs.RepoRemoved(repo: did, spaceRev: removalRev)
+        let first = try JSONEncoder().encode(ComAtprotoSpaceListWriters.Output(
+            repos: [.init(write)], cursor: "next"
+        ))
+        let second = try JSONEncoder().encode(ComAtprotoSpaceListWriters.Output(
+            repos: [.init(removal)], cursor: nil
+        ))
+
+        let result = try await SpaceDetailModel.fetchAllRepos { cursor in
+            (200, cursor == nil ? first : second)
+        }
+        #expect(result.isEmpty)
+    }
+
     @Test("fetchAllRepos protects against duplicate cursor cycle loops")
     func testFetchAllReposCycleProtection() async throws {
         let did = try DID(didString: "did:plc:alice123")
         let rev = try TID(tidString: "3l3vbfz2zsk22")
         let hash = Bytes(data: "hash".data(using: .utf8)!)
 
-        let loopingPage = ComAtprotoSpaceListRepos.Output(
-            repos: [ComAtprotoSpaceListRepos.Repo(did: did, repoRev: rev, data: hash, spaceRev: rev)],
+        let loopingPage = ComAtprotoSpaceListWriters.Output(
+            repos: [.init(ComAtprotoSpaceDefs.RepoWrite(repo: did, repoRev: rev, data: hash, spaceRev: rev))],
             cursor: "loop_cursor"
         )
 
@@ -292,7 +313,7 @@ struct SpaceDetailModelTests {
 
         let callCount = await tracker.count
         #expect(callCount == 2)
-        #expect(result.count == 2)
+        #expect(result.map(\.did) == ["did:plc:alice123"])
     }
 
     @Test("fetchAllRepos propagates non-200 XRPC errors")
@@ -315,11 +336,11 @@ struct SpaceDetailModelTests {
 
         let page1 = ComAtprotoMemberspaceListMembers.Output(
             cursor: "member_cursor_2",
-            members: [ComAtprotoMemberspaceListMembers.Member(did: did1, read: true, write: true)]
+            members: [ComAtprotoMemberspaceDefs.Member(did: did1, read: true, write: true)]
         )
         let page2 = ComAtprotoMemberspaceListMembers.Output(
             cursor: nil,
-            members: [ComAtprotoMemberspaceListMembers.Member(did: did2, read: true, write: true)]
+            members: [ComAtprotoMemberspaceDefs.Member(did: did2, read: true, write: true)]
         )
 
         let tracker = TestCallTracker()
@@ -345,7 +366,7 @@ struct SpaceDetailModelTests {
         let did = try DID(didString: "did:plc:member1")
         let loopingPage = ComAtprotoMemberspaceListMembers.Output(
             cursor: "member_loop_cursor",
-            members: [ComAtprotoMemberspaceListMembers.Member(did: did, read: true, write: true)]
+            members: [ComAtprotoMemberspaceDefs.Member(did: did, read: true, write: true)]
         )
 
         let tracker = TestCallTracker()
@@ -757,7 +778,7 @@ struct SpaceDetailModelTests {
                 let body = #"{"token":"mock-delegation-token"}"#.data(using: .utf8)!
                 return (resp, body)
             }
-            if urlString == "https://swan.place/xrpc/com.atproto.space.getSpaceCredential" {
+            if urlString == "https://swan.place/xrpc/com.atproto.space.authorizeSpaceSync" {
                 let resp = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
                 let body = #"{"error":"InvalidDelegationToken"}"#.data(using: .utf8)!
                 return (resp, body)
@@ -851,7 +872,7 @@ struct SpaceDetailModelTests {
                 let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
                 return (resp, Data(didDoc.utf8))
             }
-            if urlString == "https://swan.place/xrpc/com.atproto.space.getSpaceCredential" {
+            if urlString == "https://swan.place/xrpc/com.atproto.space.authorizeSpaceSync" {
                 let resp = HTTPURLResponse(url: request.url!, statusCode: 400, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
                 let body = #"{"error":"SpaceDeleted","message":"Space was deleted by owner"}"#.data(using: .utf8)!
                 return (resp, body)
@@ -924,7 +945,7 @@ struct SpaceDetailModelTests {
                 let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
                 return (resp, Data(didDoc.utf8))
             }
-            if urlString == "https://swan.place/xrpc/com.atproto.space.getSpaceCredential" {
+            if urlString == "https://swan.place/xrpc/com.atproto.space.authorizeSpaceSync" {
                 let resp = HTTPURLResponse(url: request.url!, statusCode: 403, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
                 let body = #"{"error":"UserNotAuthorized","message":"Account is not a member of this space"}"#.data(using: .utf8)!
                 return (resp, body)
@@ -992,7 +1013,7 @@ struct SpaceDetailModelTests {
                 let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
                 return (resp, Data(didDoc.utf8))
             }
-            if urlString == "https://swan.place/xrpc/com.atproto.space.getSpaceCredential" {
+            if urlString == "https://swan.place/xrpc/com.atproto.space.authorizeSpaceSync" {
                 let resp = HTTPURLResponse(url: request.url!, statusCode: 500, httpVersion: nil, headerFields: ["Content-Type": "text/plain"])!
                 let body = "Internal Server Error Occurred".data(using: .utf8)!
                 return (resp, body)
