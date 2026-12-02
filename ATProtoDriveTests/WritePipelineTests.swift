@@ -119,10 +119,10 @@ struct WritePipelineTests {
             transport: { input in
                 await tracker.record(input)
                 #expect(input.spaceType.description == "space.swan.drive")
-                return (200, ComAtprotoSpaceCreateSpace.Output(uri: expectedRef))
+                return (200, ComAtprotoSpaceCreateSpace.Output(space: expectedRef))
             },
             listSpacesTransport: { cursor in
-                return (200, ComAtprotoSpaceListSpaces.Output(cursor: nil, spaces: [ComAtprotoSpaceListSpaces.SpaceView(uri: expectedRef)]))
+                return (200, ComAtprotoSpaceListSpaces.Output(cursor: nil, spaces: [ComAtprotoSpaceListSpaces.SpaceView(space: expectedRef)]))
             }
         )
 
@@ -187,14 +187,15 @@ struct WritePipelineTests {
             transport: { input in
                 await tracker.record(input)
                 #expect(input.space.uriString() == spaceItem.ref.uriString())
-                #expect(input.did.description == "did:plc:carol789")
-                #expect(input.read == true)
-                #expect(input.write == true)
+                #expect(input.members.map { $0.did.description } == ["did:plc:carol789"])
+                #expect(input.members.count == 1)
+                #expect(input.members.first?.read == true)
+                #expect(input.members.first?.write == true)
                 return 200
             },
             fetchRepos: { [] },
             listMembersTransport: { cursor in
-                return (200, ComAtprotoMemberspaceListMembers.Output(cursor: nil, members: [ComAtprotoMemberspaceListMembers.Member(did: try DID(didString: "did:plc:carol789"), read: true, write: true)]))
+                return (200, ComAtprotoMemberspaceListMembers.Output(cursor: nil, members: [ComAtprotoMemberspaceDefs.Member(did: try DID(didString: "did:plc:carol789"), read: true, write: true)]))
             }
         )
 
@@ -220,7 +221,7 @@ struct WritePipelineTests {
             transport: { input in
                 await tracker.record(input)
                 #expect(input.space.uriString() == spaceItem.ref.uriString())
-                #expect(input.did.description == "did:plc:carol789")
+                #expect(input.dids.map(\.description) == ["did:plc:carol789"])
                 return 200
             },
             fetchRepos: { [] },
@@ -339,7 +340,7 @@ struct WritePipelineTests {
         let repo = RepoEntry(did: "did:plc:alice123", rev: "rev1", hash: "hash1")
         let dummyAccount = await makeTestAccount()
         let tracker = WriteTestCallTracker()
-        let expectedCID = try CID.parse("bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a")
+        let expectedCID = try CIDString(cidString: "bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a")
         let expectedURI = try ATProtocolURI(uriString: "at://did:plc:alice123/app.bsky.feed.post/3l3vbfz2zsk22")
         let model = RecordListModel()
 
@@ -373,7 +374,7 @@ struct WritePipelineTests {
         let repo = RepoEntry(did: "did:plc:alice123", rev: "rev1", hash: "hash1")
         let dummyAccount = await makeTestAccount()
         let tracker = WriteTestCallTracker()
-        let expectedCID = try CID.parse("bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a")
+        let expectedCID = try CIDString(cidString: "bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a")
         let expectedURI = try ATProtocolURI(uriString: "at://did:plc:alice123/app.bsky.feed.post/post123")
         let model = RecordListModel()
 
@@ -617,7 +618,7 @@ struct WritePipelineTests {
             if count == 0 {
                 return (200, ComAtprotoSpaceListSpaces.Output(cursor: nil, spaces: []))
             } else {
-                return (200, ComAtprotoSpaceListSpaces.Output(cursor: nil, spaces: [ComAtprotoSpaceListSpaces.SpaceView(uri: createdRef)]))
+                return (200, ComAtprotoSpaceListSpaces.Output(cursor: nil, spaces: [ComAtprotoSpaceListSpaces.SpaceView(space: createdRef)]))
             }
         }
 
@@ -633,7 +634,7 @@ struct WritePipelineTests {
             account: dummyAccount,
             transport: { input in
                 await createTracker.record(input)
-                return (200, ComAtprotoSpaceCreateSpace.Output(uri: createdRef))
+                return (200, ComAtprotoSpaceCreateSpace.Output(space: createdRef))
             },
             listSpacesTransport: listTransport
         )
@@ -669,7 +670,7 @@ struct WritePipelineTests {
             policy: .memberList,
             account: dummyAccount,
             transport: { _ in
-                return (200, ComAtprotoSpaceCreateSpace.Output(uri: createdRef))
+                return (200, ComAtprotoSpaceCreateSpace.Output(space: createdRef))
             },
             listSpacesTransport: listTransport
         )
@@ -699,7 +700,7 @@ struct WritePipelineTests {
             let count = await listTracker.callCount
             await listTracker.record(cursor as Any)
             if count == 0 {
-                return (200, ComAtprotoSpaceListSpaces.Output(cursor: nil, spaces: [ComAtprotoSpaceListSpaces.SpaceView(uri: spaceRef)]))
+                return (200, ComAtprotoSpaceListSpaces.Output(cursor: nil, spaces: [ComAtprotoSpaceListSpaces.SpaceView(space: spaceRef)]))
             } else {
                 return (200, ComAtprotoSpaceListSpaces.Output(cursor: nil, spaces: []))
             }
@@ -739,7 +740,7 @@ struct WritePipelineTests {
         let model = RecordListModel()
 
         let expectedURI = try ATProtocolURI(uriString: "at://did:plc:alice123/app.bsky.feed.post/post1")
-        let expectedCID = try CID.parse("bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a")
+        let expectedCID = try CIDString(cidString: "bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a")
 
         let createdRecord = ComAtprotoSpaceListRecords.Record(
             collection: try NSID(nsidString: "app.bsky.feed.post"),
@@ -813,7 +814,7 @@ struct WritePipelineTests {
         let model = RecordListModel()
 
         let expectedURI = try ATProtocolURI(uriString: "at://did:plc:alice123/app.bsky.feed.post/post1")
-        let expectedCID = try CID.parse("bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a")
+        let expectedCID = try CIDString(cidString: "bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a")
 
         let initialRecord = ComAtprotoSpaceListRecords.Record(
             collection: try NSID(nsidString: "app.bsky.feed.post"),
@@ -893,7 +894,7 @@ struct WritePipelineTests {
         let dummyAccount = await makeTestAccount()
         let model = RecordListModel()
 
-        let expectedCID = try CID.parse("bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a")
+        let expectedCID = try CIDString(cidString: "bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a")
         let existingRecord = ComAtprotoSpaceListRecords.Record(
             collection: try NSID(nsidString: "app.bsky.feed.post"),
             rkey: try RecordKey(keyString: "post1"),
@@ -960,8 +961,8 @@ struct WritePipelineTests {
         let dummyAccount = await makeTestAccount()
         let model = SpaceDetailModel()
 
-        let m1 = ComAtprotoMemberspaceListMembers.Member(did: try DID(didString: "did:plc:alice123"), read: true, write: true)
-        let m2 = ComAtprotoMemberspaceListMembers.Member(did: try DID(didString: "did:plc:bob456"), read: true, write: true)
+        let m1 = ComAtprotoMemberspaceDefs.Member(did: try DID(didString: "did:plc:alice123"), read: true, write: true)
+        let m2 = ComAtprotoMemberspaceDefs.Member(did: try DID(didString: "did:plc:bob456"), read: true, write: true)
 
         let addTracker = WriteTestCallTracker()
         let listTracker = WriteTestCallTracker()
@@ -988,8 +989,9 @@ struct WritePipelineTests {
             resolveHandle: nil,
             transport: { input in
                 await addTracker.record(input)
-                #expect(input.read == true)
-                #expect(input.write == true)
+                #expect(input.members.count == 1)
+                #expect(input.members.first?.read == true)
+                #expect(input.members.first?.write == true)
                 return 200
             },
             fetchRepos: { [] },
@@ -1013,8 +1015,8 @@ struct WritePipelineTests {
         let dummyAccount = await makeTestAccount()
         let model = SpaceDetailModel()
 
-        let m1 = ComAtprotoMemberspaceListMembers.Member(did: try DID(didString: "did:plc:alice123"), read: true, write: true)
-        let m2 = ComAtprotoMemberspaceListMembers.Member(did: try DID(didString: "did:plc:bob456"), read: true, write: true)
+        let m1 = ComAtprotoMemberspaceDefs.Member(did: try DID(didString: "did:plc:alice123"), read: true, write: true)
+        let m2 = ComAtprotoMemberspaceDefs.Member(did: try DID(didString: "did:plc:bob456"), read: true, write: true)
 
         let removeTracker = WriteTestCallTracker()
         let listTracker = WriteTestCallTracker()
