@@ -15,8 +15,8 @@ File previews/downloads, verified backup packages, durable transfer jobs, and th
 ## Prerequisites
 
 - **macOS 15.0+** (Sequoia)
-- **Xcode 16.0+**
-- Local path dependencies: `../Petrel` and `../swan` (included in repository monorepo root)
+- Xcode with a Swift toolchain that supports the `swift-tools-version` in each sibling’s `Package.swift`.
+- Place the [Petrel](https://github.com/joshlacal/Petrel) and [Swan](https://github.com/joshlacal/Swan) checkouts beside `ATProtoDrive`. Xcode resolves them at `../Petrel` and `../Swan`.
 
 ---
 
@@ -74,7 +74,7 @@ ATProtoDrive uses OAuth 2.0 with DPoP for all account sessions:
   - Public Client Metadata: `https://atprotodrive.catbird.blue/public-client-metadata.json`
 
 ### Why Two Metadata Documents Exist
-Bluesky-lineage PDS implementations reject `private_key_jwt` client assertions from native application clients (requiring client authentication method `none`). In contrast, `swan.place` and CAB-aware PDSes accept confidential CAB authentication.
+Some personal data servers require native apps to use client authentication method `none`. The two metadata documents let ATProtoDrive negotiate that choice with each account’s server.
 
 `AccountStore` automatically manages this interoperability:
 1. Attempts `AuthMode.cab` first via `https://atprotodrive.catbird.blue/oauth-client-metadata.json`.
@@ -83,37 +83,13 @@ Bluesky-lineage PDS implementations reject `private_key_jwt` client assertions f
 
 ---
 
-## Upstream Alpha PDS & Lexicon Re-vendoring
+## Update the Spaces schemas
 
-The Bluesky permissioned data spaces alpha is under active development. The hosted alpha PDS is wiped and updated weekly on Thursdays.
-
-If upstream lexicons change on the `permissioned-data` branch of `bluesky-social/atproto`:
-```bash
-# 1. Resolve and validate the current permissioned-data commit SHA.
-# Record this value in the vendoring change so regeneration remains reproducible.
-ATPROTO_PERMISSIONED_DATA_SHA="$(
-  git ls-remote https://github.com/bluesky-social/atproto.git \
-    refs/heads/permissioned-data | awk 'NR == 1 { print $1 }'
-)"
-test "${#ATPROTO_PERMISSIONED_DATA_SHA}" -eq 40
-
-# 2. Vendor updated space lexicons into Petrel using the resolved commit SHA
-cd ../Petrel
-./Scripts/vendor-space-lexicons.sh "$ATPROTO_PERMISSIONED_DATA_SHA"
-
-# 3. Regenerate Swift lexicon types
-./Scripts/regenerate-generated.sh
-
-# 4. Verify ATProtoDrive build & test suite
-cd ../ATProtoDrive
-xcodebuild test -project ATProtoDrive.xcodeproj -scheme ATProtoDrive -destination 'platform=macOS' -only-testing:ATProtoDriveTests
-```
-
----
+Petrel owns the vendored Spaces schemas and the generated Swift client. When you adopt a new upstream contract, follow the vendoring and regeneration instructions for your Petrel revision. Record the reviewed upstream revision there, then build ATProtoDrive against that checkout and run the tests for the affected Spaces models. A live interoperability result also needs the server revision and the account’s granted permissions.
 
 ## Documentation & References
 
-- **Architecture & Design Specification:** `docs/superpowers/specs/2026-08-23-atprotodrive-v1-design.md`
-- **Implementation Plan Index:** `docs/superpowers/plans/2026-08-23-atprotodrive-v1.md`
-- **Manual E2E Smoke Checklist:** `Scripts/e2e-smoke.md`
+- [Architecture and design specification](docs/superpowers/specs/2026-08-23-atprotodrive-v1-design.md)
+- [Implementation plan index](docs/superpowers/plans/2026-08-23-atprotodrive-v1.md)
+- [Manual browser smoke checks](Scripts/e2e-smoke.md)
 - **ATProto Proposal 0016:** [Permissioned Data Spaces](https://github.com/bluesky-social/proposals/blob/main/0016-permissioned-data/README.md)
