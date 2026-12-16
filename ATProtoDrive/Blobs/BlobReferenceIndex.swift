@@ -13,7 +13,7 @@ public actor BlobReferenceIndex {
 
     public func replaceReferences(
         for record: RecordLocator,
-        value: ATProtocolValueContainer
+        value: ATProtocolUnknown
     ) throws {
         let occurrences = try BlobReferenceScanner.scan(value: value, record: record)
         removeRecord(record)

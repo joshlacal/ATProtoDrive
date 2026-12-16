@@ -67,8 +67,8 @@ public struct PublicRecordInventoryScanner: Sendable {
                     if case .publicRepository(let did) = row.origin, did != repository.did {
                         throw BrowserFailure.identityMismatch(expected: repository.did, actual: did)
                     }
-                    let value: ATProtocolValueContainer
-                    do { value = try JSONDecoder().decode(ATProtocolValueContainer.self, from: Data(row.json.utf8)) }
+                    let value: ATProtocolUnknown
+                    do { value = try JSONDecoder().decode(ATProtocolUnknown.self, from: Data(row.json.utf8)) }
                     catch { throw BrowserFailure.decodeFailure(endpoint: row.uri, statusCode: 200) }
                     let record = RecordLocator(
                         scope: repository.scope, uri: row.uri, collection: row.collection,

@@ -5,7 +5,10 @@
 
 import Foundation
 import Observation
+import OSLog
 import Petrel
+
+private let spaceDetailLogger = Logger(subsystem: "blue.catbird.atprotodrive", category: "Spaces")
 
 public struct RepoEntry: Identifiable, Hashable, Sendable {
     public var id: String { did }
@@ -19,21 +22,85 @@ public struct RepoEntry: Identifiable, Hashable, Sendable {
         self.hash = hash
     }
 }
+public struct SpaceMemberEntry: Identifiable, Hashable, Sendable {
+    public var id: String { did }
+    public let did: String
+    public let read: Bool
+    public let write: Bool
+
+    public init(did: String, read: Bool = true, write: Bool = true) {
+        self.did = did
+        self.read = read
+        self.write = write
+    }
+}
+
+public enum SpacePolicySummary: Equatable, Hashable, Sendable {
+    case personal
+    case memberList(
+        publicRead: Bool,
+        publicWrite: Bool,
+        allowedApps: [String],
+        publishPolicy: Bool,
+        publishMembers: Bool
+    )
+    case managed(managingApp: String, publishPolicy: Bool)
+    case other(String)
+
+    public var title: String {
+        switch self {
+        case .personal:
+            return "Personal Space"
+        case let .memberList(publicRead, publicWrite, _, _, _):
+            if publicRead && publicWrite {
+                return "Member Space (Public Read & Write)"
+            } else if publicRead {
+                return "Member Space (Public Read)"
+            } else if publicWrite {
+                return "Member Space (Public Write)"
+            }
+            return "Member Space"
+        case .managed:
+            return "Managed Space"
+        case let .other(name):
+            return name
+        }
+    }
+
+    public var allowedApps: [String] {
+        switch self {
+        case let .memberList(_, _, apps, _, _):
+            return apps
+        default:
+            return []
+        }
+    }
+}
+
 public enum SpacePolicyOption: String, CaseIterable, Identifiable, Sendable {
+    case personal = "personal"
     case memberList = "memberList"
     case `public` = "public"
 
     public var id: String { rawValue }
     public var displayName: String {
         switch self {
+        case .personal: return "Personal Space"
         case .memberList: return "Member List Policy"
         case .public: return "Public Policy"
         }
     }
     public var description: String {
         switch self {
-        case .memberList: return "Only authorized members can write records."
-        case .public: return "Anyone can write records."
+        case .personal: return "Only your account can read and write records."
+        case .memberList: return "Only authorized members can read and write records."
+        case .public: return "Anyone can read and write records."
+        }
+    }
+    public var appAccessSummary: String {
+        switch self {
+        case .personal: return "Owner account only"
+        case .memberList, .public: return "All apps allowed (no allowedApps restriction)"
         }
     }
 }
@@ -72,6 +139,88 @@ public enum CreateSpaceError: LocalizedError, Equatable, Sendable {
     }
 }
 
+public enum EditableSpacePolicy: Equatable, Hashable, Sendable {
+    case personal
+    case memberList(
+        publicRead: Bool,
+        publicWrite: Bool,
+        allowedApps: [String],
+        publishPolicy: Bool,
+        publishMembers: Bool
+    )
+
+    public init(from summary: SpacePolicySummary?) {
+        switch summary {
+        case .personal:
+            self = .personal
+        case let .memberList(publicRead, publicWrite, allowedApps, publishPolicy, publishMembers):
+            self = .memberList(
+                publicRead: publicRead,
+                publicWrite: publicWrite,
+                allowedApps: allowedApps,
+                publishPolicy: publishPolicy,
+                publishMembers: publishMembers
+            )
+        case .managed, .other, nil:
+            self = .memberList(
+                publicRead: false,
+                publicWrite: false,
+                allowedApps: [],
+                publishPolicy: false,
+                publishMembers: false
+            )
+        }
+    }
+
+    public var policySummary: SpacePolicySummary {
+        switch self {
+        case .personal:
+            return .personal
+        case let .memberList(publicRead, publicWrite, allowedApps, publishPolicy, publishMembers):
+            return .memberList(
+                publicRead: publicRead,
+                publicWrite: publicWrite,
+                allowedApps: allowedApps,
+                publishPolicy: publishPolicy,
+                publishMembers: publishMembers
+            )
+        }
+    }
+
+    /// Parses comma- and/or newline-separated OAuth client ID URIs, trimming whitespace,
+    /// discarding blank entries, and deduplicating while preserving order.
+    public static func parseAllowedApps(from rawText: String) -> [String] {
+        var seen = Set<String>()
+        var results: [String] = []
+        let separators = CharacterSet(charactersIn: ",\n\r")
+        for piece in rawText.components(separatedBy: separators) {
+            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if seen.insert(trimmed).inserted {
+                results.append(trimmed)
+            }
+        }
+        return results
+    }
+}
+
+public enum SpaceAdminError: LocalizedError, Equatable, Sendable {
+    case notSpaceAuthority(accountDID: String, authorityDID: String)
+    case invalidAllowedAppURI(String)
+    case invalidMemberDID(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case let .notSpaceAuthority(accountDID, authorityDID):
+            return "Only the space authority (\(authorityDID)) can administer this Space (signed in as \(accountDID))."
+        case let .invalidAllowedAppURI(uri):
+            return "Invalid allowed app URI: \"\(uri)\". Enter a valid OAuth client ID URI."
+        case let .invalidMemberDID(did):
+            return "Invalid member DID: \"\(did)\"."
+        }
+    }
+}
+
 
 @MainActor
 @Observable
@@ -97,9 +246,12 @@ public final class SpaceDetailModel {
 
     public private(set) var repos: [RepoEntry] = []
     public private(set) var members: [String]? // DIDs; nil when the member list is not readable
+    public private(set) var memberEntries: [SpaceMemberEntry]?
+    public private(set) var policySummary: SpacePolicySummary?
     public private(set) var isLoading: Bool = false
     public private(set) var error: String?
     public private(set) var errorState: ErrorState?
+    private var loadGeneration: Int = 0
     public struct StoredVerification: Sendable, Equatable {
         public let targetRev: String
         public let report: VerificationReport
@@ -130,6 +282,8 @@ public final class SpaceDetailModel {
     public init(
         repos: [RepoEntry] = [],
         members: [String]? = nil,
+        memberEntries: [SpaceMemberEntry]? = nil,
+        policySummary: SpacePolicySummary? = nil,
         isLoading: Bool = false,
         error: String? = nil,
         errorState: ErrorState? = nil,
@@ -138,11 +292,38 @@ public final class SpaceDetailModel {
     ) {
         self.repos = repos
         self.members = members
+        self.memberEntries = memberEntries
+        self.policySummary = policySummary
         self.isLoading = isLoading
         self.error = error
         self.errorState = errorState
         self.verificationReports = verificationReports
         self.verifyingRepoDIDs = verifyingRepoDIDs
+    }
+
+    /// Summarizes a `com.atproto.space.getSpace` policy union for UI presentation.
+    nonisolated public static func summarizePolicy(
+        _ policy: ComAtprotoSpaceGetSpace.OutputPolicyUnion
+    ) -> SpacePolicySummary {
+        switch policy {
+        case .comAtprotoPersonalspacePolicy:
+            return .personal
+        case let .comAtprotoMemberspacePolicy(memberPolicy):
+            return .memberList(
+                publicRead: memberPolicy.publicRead == true,
+                publicWrite: memberPolicy.publicWrite == true,
+                allowedApps: memberPolicy.allowedApps?.map(\.description) ?? [],
+                publishPolicy: memberPolicy.publishPolicy == true,
+                publishMembers: memberPolicy.publishMembers == true
+            )
+        case let .comAtprotoManagedspacePolicy(managedPolicy):
+            return .managed(
+                managingApp: managedPolicy.managingApp,
+                publishPolicy: managedPolicy.publishPolicy == true
+            )
+        case let .unexpected(container):
+            return .other(container.typeIdentifier ?? "Custom Policy")
+        }
     }
 
     // MARK: - Pure Static Helpers
@@ -246,6 +427,19 @@ public final class SpaceDetailModel {
         let lowercasedMessage = message.lowercased()
         let lowercasedError = errorString.lowercased()
 
+        if errorString == "RepoTakendown" || errorString == "RepoDeactivated" ||
+            lowercasedMessage.hasPrefix("repotakendown") || lowercasedMessage.hasPrefix("repodeactivated") {
+            return .general("Space suspended: \(message)")
+        }
+
+        if errorString == "UpstreamFailure" || lowercasedMessage.hasPrefix("upstreamfailure") {
+            return .general("Temporary upstream failure: \(message)")
+        }
+
+        if errorString == "InvalidSpaceMac" || lowercasedMessage.hasPrefix("invalidspacemac") {
+            return .general("Space response verification failed: \(message)")
+        }
+
         if let xrpc = error as? ATProtoXRPCError,
            xrpc.error == "SpaceDeleted", xrpc.statusCode == 400 {
             return .tombstone(message)
@@ -348,11 +542,11 @@ public final class SpaceDetailModel {
         return repoOrder.compactMap { entries[$0] }
     }
 
-    /// Pure pagination helper for `com.atproto.memberspace.listMembers`.
-    nonisolated public static func fetchAllMembers(
+    /// Pure pagination helper for `com.atproto.memberspace.listMembers` returning full read/write member entries.
+    nonisolated public static func fetchAllMemberEntries(
         fetchPage: @Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoMemberspaceListMembers.Output?)
-    ) async throws -> [String] {
-        var accumulated: [String] = []
+    ) async throws -> [SpaceMemberEntry] {
+        var accumulated: [SpaceMemberEntry] = []
         var currentCursor: String? = nil
         var seenCursors = Set<String>()
 
@@ -365,7 +559,9 @@ public final class SpaceDetailModel {
                 throw ATProtoXRPCError(error: "EmptyResponse", message: "No response body (HTTP \(responseCode))", statusCode: responseCode)
             }
 
-            let pageItems = output.members.map { $0.did.description }
+            let pageItems = output.members.map {
+                SpaceMemberEntry(did: $0.did.description, read: $0.read, write: $0.write)
+            }
             accumulated.append(contentsOf: pageItems)
 
             if let nextCursor = output.cursor, !nextCursor.isEmpty, !seenCursors.contains(nextCursor) {
@@ -377,6 +573,13 @@ public final class SpaceDetailModel {
         } while currentCursor != nil
 
         return accumulated
+    }
+
+    /// Pure pagination helper for `com.atproto.memberspace.listMembers`.
+    nonisolated public static func fetchAllMembers(
+        fetchPage: @Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoMemberspaceListMembers.Output?)
+    ) async throws -> [String] {
+        try await fetchAllMemberEntries(fetchPage: fetchPage).map(\.did)
     }
 
     // MARK: - Loading Pipeline
@@ -413,14 +616,51 @@ public final class SpaceDetailModel {
         account: AccountStore.Account,
         authorityResolver: SpaceHostResolver? = nil,
         fetchRepos: (@Sendable () async throws -> [RepoEntry])? = nil,
-        listMembersTransport: (@Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoMemberspaceListMembers.Output?))? = nil
+        listMembersTransport: (@Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoMemberspaceListMembers.Output?))? = nil,
+        getSpaceTransport: (@Sendable () async throws -> (responseCode: Int, output: ComAtprotoSpaceGetSpace.Output?))? = nil
     ) async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
         isLoading = true
         error = nil
         errorState = nil
         repos = []
         members = nil
-        defer { isLoading = false }
+        memberEntries = nil
+        policySummary = nil
+        defer {
+            if loadGeneration == generation {
+                isLoading = false
+            }
+        }
+
+        let shouldFetchPolicy = space.isOwnAuthority && (getSpaceTransport != nil || fetchRepos == nil)
+        async let policyTask: SpacePolicySummary? = {
+            guard shouldFetchPolicy else { return nil }
+            let fetchPolicy: @Sendable () async throws -> (responseCode: Int, output: ComAtprotoSpaceGetSpace.Output?) =
+                getSpaceTransport ?? {
+                    let (responseCode, data) = try await account.client.com.atproto.space.getSpace(
+                        input: ComAtprotoSpaceGetSpace.Parameters(space: space.ref)
+                    )
+                    return (responseCode: responseCode, output: data)
+                }
+            do {
+                let (code, output) = try await fetchPolicy()
+                if (200...299).contains(code), let output {
+                    return Self.summarizePolicy(output.policy)
+                }
+                spaceDetailLogger.info("getSpace returned status=\(code, privacy: .public) hasOutput=\(output != nil, privacy: .public) for \(space.spaceType, privacy: .public)/\(space.skey, privacy: .public)")
+                return nil
+            } catch is CancellationError {
+                return nil
+            } catch {
+                if (error as? URLError)?.code == .cancelled {
+                    return nil
+                }
+                spaceDetailLogger.info("getSpace failed for \(space.spaceType, privacy: .public)/\(space.skey, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                return nil
+            }
+        }()
 
         let reposFetchClosure: @Sendable () async throws -> [RepoEntry] = fetchRepos ?? {
             let resolver = authorityResolver ?? SpaceHostResolver(didResolver: ClientDIDResolver(client: account.client))
@@ -435,11 +675,11 @@ public final class SpaceDetailModel {
             }
         }
 
-        let membersFetchClosure: @Sendable () async throws -> [String] = {
+        let memberEntriesFetchClosure: @Sendable () async throws -> [SpaceMemberEntry] = {
             if let listMembersTransport = listMembersTransport {
-                return try await Self.fetchAllMembers(fetchPage: listMembersTransport)
+                return try await Self.fetchAllMemberEntries(fetchPage: listMembersTransport)
             } else {
-                return try await Self.fetchAllMembers { cursor in
+                return try await Self.fetchAllMemberEntries { cursor in
                     let (responseCode, output) = try await account.client.com.atproto.memberspace.listMembers(
                         input: ComAtprotoMemberspaceListMembers.Parameters(space: space.ref, cursor: cursor)
                     )
@@ -449,22 +689,65 @@ public final class SpaceDetailModel {
         }
 
         do {
-            let (fetchedRepos, fetchedMembers) = try await Self.loadSpaceDetails(
-                space: space,
-                fetchRepos: reposFetchClosure,
-                fetchMembers: membersFetchClosure
-            )
+            let fetchedRepos = try await reposFetchClosure()
+            let fetchedPolicy = await policyTask
+            guard !Task.isCancelled, loadGeneration == generation else { return }
 
+            let policyAllowsMembers: Bool
+            switch fetchedPolicy {
+            case .personal, .managed:
+                policyAllowsMembers = false
+            case .memberList, .other, nil:
+                policyAllowsMembers = true
+            }
+
+            let fetchedMemberEntries: [SpaceMemberEntry]?
+            if Self.shouldFetchMembers(space: space) && policyAllowsMembers {
+                do {
+                    fetchedMemberEntries = try await memberEntriesFetchClosure()
+                } catch is CancellationError {
+                    return
+                } catch {
+                    if (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                        return
+                    }
+                    if Self.isMemberListNotReadableError(error) {
+                        fetchedMemberEntries = nil
+                    } else {
+                        throw error
+                    }
+                }
+            } else {
+                fetchedMemberEntries = nil
+            }
+
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+            self.policySummary = fetchedPolicy
             self.repos = fetchedRepos
-            self.members = fetchedMembers
+            self.memberEntries = fetchedMemberEntries
+            self.members = fetchedMemberEntries?.map(\.did)
             self.error = nil
             self.errorState = nil
+            let policyLabel = self.policySummary?.title ?? "unavailable"
+            let memberCount = fetchedMemberEntries?.count ?? -1
+            spaceDetailLogger.info("Loaded space \(space.spaceType, privacy: .public)/\(space.skey, privacy: .public): policy=\(policyLabel, privacy: .public) writers=\(fetchedRepos.count, privacy: .public) members=\(memberCount, privacy: .public)")
+        } catch is CancellationError {
+            _ = await policyTask
+            return
         } catch {
+            let fetchedPolicy = await policyTask
+            if (error as? URLError)?.code == .cancelled || Task.isCancelled || loadGeneration != generation {
+                return
+            }
+            self.policySummary = fetchedPolicy
             let classified = Self.classifyError(error)
             self.errorState = classified
             self.error = classified.message
             self.repos = []
             self.members = nil
+            self.memberEntries = nil
+            let policyLabel = self.policySummary?.title ?? "unavailable"
+            spaceDetailLogger.error("Failed to load space \(space.spaceType, privacy: .public)/\(space.skey, privacy: .public): policy=\(policyLabel, privacy: .public) error=\(classified.message, privacy: .public)")
 
             if case .tombstone = classified {
                 await account.credentials.invalidate(space.ref)
@@ -492,23 +775,224 @@ public final class SpaceDetailModel {
             recordKey = nil
         }
 
-        // Both legacy options map exactly onto the memberspace policy: a member list
-        // on both sides is memberspace with no public flags, and public on both sides
-        // is memberspace with public read and public write. Omitting allowedApps keeps
-        // the old open app access.
-        let memberspacePolicy: ComAtprotoMemberspacePolicy
+        let policyUnion: ComAtprotoSpaceCreateSpace.InputPolicyUnion
         switch policy {
+        case .personal:
+            policyUnion = .comAtprotoPersonalspacePolicy(ComAtprotoPersonalspacePolicy())
         case .memberList:
-            memberspacePolicy = ComAtprotoMemberspacePolicy()
+            policyUnion = .comAtprotoMemberspacePolicy(ComAtprotoMemberspacePolicy())
         case .public:
-            memberspacePolicy = ComAtprotoMemberspacePolicy(publicRead: true, publicWrite: true)
+            policyUnion = .comAtprotoMemberspacePolicy(
+                ComAtprotoMemberspacePolicy(publicRead: true, publicWrite: true)
+            )
         }
 
         return ComAtprotoSpaceCreateSpace.Input(
             spaceType: nsid,
             skey: recordKey,
-            policy: .comAtprotoMemberspacePolicy(memberspacePolicy)
+            policy: policyUnion
         )
+    }
+
+    /// Pure helper to construct `ComAtprotoSpaceUpdateSpace.Input` for updating an owned space's policy.
+    nonisolated public static func makeUpdateSpaceInput(
+        space: SpaceItem,
+        policy: EditableSpacePolicy
+    ) throws -> ComAtprotoSpaceUpdateSpace.Input {
+        guard space.isOwnAuthority else {
+            throw SpaceAdminError.notSpaceAuthority(
+                accountDID: space.accountDID,
+                authorityDID: space.authorityDID
+            )
+        }
+
+        let policyUnion: ComAtprotoSpaceUpdateSpace.InputPolicyUnion
+        switch policy {
+        case .personal:
+            policyUnion = .comAtprotoPersonalspacePolicy(ComAtprotoPersonalspacePolicy())
+        case let .memberList(publicRead, publicWrite, allowedApps, publishPolicy, publishMembers):
+            var seen = Set<String>()
+            var validatedApps: [URI] = []
+            for rawApp in allowedApps {
+                let trimmed = rawApp.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                guard seen.insert(trimmed).inserted else { continue }
+                do {
+                    validatedApps.append(try URI(validating: trimmed))
+                } catch {
+                    throw SpaceAdminError.invalidAllowedAppURI(trimmed)
+                }
+            }
+            policyUnion = .comAtprotoMemberspacePolicy(
+                ComAtprotoMemberspacePolicy(
+                    publicRead: publicRead,
+                    publicWrite: publicWrite,
+                    allowedApps: validatedApps.isEmpty ? nil : validatedApps,
+                    publishPolicy: publishPolicy,
+                    publishMembers: publishMembers
+                )
+            )
+        }
+
+        return ComAtprotoSpaceUpdateSpace.Input(
+            space: space.ref,
+            policy: policyUnion
+        )
+    }
+
+    /// Pure helper to construct `ComAtprotoMemberspacePutMembers.Input` for updating a member's read/write permissions.
+    nonisolated public static func makeUpdateMemberPermissionsInput(
+        did: String,
+        read: Bool,
+        write: Bool,
+        space: SpaceItem
+    ) throws -> ComAtprotoMemberspacePutMembers.Input {
+        guard space.isOwnAuthority else {
+            throw SpaceAdminError.notSpaceAuthority(
+                accountDID: space.accountDID,
+                authorityDID: space.authorityDID
+            )
+        }
+        let trimmedDID = did.trimmingCharacters(in: .whitespacesAndNewlines)
+        let memberDID: DID
+        do {
+            memberDID = try DID(didString: trimmedDID)
+        } catch {
+            throw SpaceAdminError.invalidMemberDID(did)
+        }
+        let member = ComAtprotoMemberspaceDefs.Member(did: memberDID, read: read, write: write)
+        return ComAtprotoMemberspacePutMembers.Input(space: space.ref, members: [member])
+    }
+
+    /// Updates an owned space's policy via `com.atproto.space.updateSpace` and updates local state.
+    public func updateSpacePolicy(
+        space: SpaceItem,
+        policy: EditableSpacePolicy,
+        account: AccountStore.Account,
+        transport: (@Sendable (_ input: ComAtprotoSpaceUpdateSpace.Input) async throws -> Int)? = nil,
+        fetchRepos: (@Sendable () async throws -> [RepoEntry])? = nil,
+        listMembersTransport: (@Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoMemberspaceListMembers.Output?))? = nil,
+        getSpaceTransport: (@Sendable () async throws -> (responseCode: Int, output: ComAtprotoSpaceGetSpace.Output?))? = nil
+    ) async throws {
+        guard space.isOwnAuthority, account.id == space.authorityDID else {
+            throw SpaceAdminError.notSpaceAuthority(
+                accountDID: account.id,
+                authorityDID: space.authorityDID
+            )
+        }
+
+        let input = try Self.makeUpdateSpaceInput(space: space, policy: policy)
+        let execute = transport ?? { input in
+            try await account.client.com.atproto.space.updateSpace(input: input)
+        }
+        let responseCode = try await execute(input)
+        guard (200...299).contains(responseCode) else {
+            throw ATProtoXRPCError(
+                error: "UpdateSpaceFailed",
+                message: "Failed with HTTP \(responseCode)",
+                statusCode: responseCode
+            )
+        }
+
+        let normalizedSummary = normalizedPolicySummary(from: policy)
+        self.policySummary = normalizedSummary
+        if case .personal = policy {
+            self.memberEntries = nil
+            self.members = nil
+        }
+
+        if transport == nil || fetchRepos != nil || listMembersTransport != nil || getSpaceTransport != nil {
+            await load(
+                space: space,
+                account: account,
+                fetchRepos: fetchRepos,
+                listMembersTransport: listMembersTransport,
+                getSpaceTransport: getSpaceTransport
+            )
+            if self.policySummary == nil {
+                self.policySummary = normalizedSummary
+            }
+        }
+    }
+
+    /// Updates a single member's read/write permissions via `com.atproto.memberspace.putMembers`
+    /// and updates `memberEntries`.
+    public func updateMemberPermissions(
+        did: String,
+        read: Bool,
+        write: Bool,
+        space: SpaceItem,
+        account: AccountStore.Account,
+        transport: (@Sendable (_ input: ComAtprotoMemberspacePutMembers.Input) async throws -> Int)? = nil,
+        fetchRepos: (@Sendable () async throws -> [RepoEntry])? = nil,
+        listMembersTransport: (@Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoMemberspaceListMembers.Output?))? = nil,
+        getSpaceTransport: (@Sendable () async throws -> (responseCode: Int, output: ComAtprotoSpaceGetSpace.Output?))? = nil
+    ) async throws {
+        guard space.isOwnAuthority, account.id == space.authorityDID else {
+            throw SpaceAdminError.notSpaceAuthority(
+                accountDID: account.id,
+                authorityDID: space.authorityDID
+            )
+        }
+
+        let input = try Self.makeUpdateMemberPermissionsInput(
+            did: did,
+            read: read,
+            write: write,
+            space: space
+        )
+        let execute = transport ?? { input in
+            try await account.client.com.atproto.memberspace.putMembers(input: input)
+        }
+        let responseCode = try await execute(input)
+        guard (200...299).contains(responseCode) else {
+            throw ATProtoXRPCError(
+                error: "UpdateMemberPermissionsFailed",
+                message: "Failed with HTTP \(responseCode)",
+                statusCode: responseCode
+            )
+        }
+
+        let normalizedDID = did.trimmingCharacters(in: .whitespacesAndNewlines)
+        let updatedEntry = SpaceMemberEntry(did: normalizedDID, read: read, write: write)
+        if var entries = self.memberEntries {
+            if let existingIndex = entries.firstIndex(where: { $0.did == normalizedDID }) {
+                entries[existingIndex] = updatedEntry
+            } else {
+                entries.append(updatedEntry)
+            }
+            self.memberEntries = entries
+            self.members = entries.map(\.did)
+        } else {
+            self.memberEntries = [updatedEntry]
+            self.members = [normalizedDID]
+        }
+
+        if transport == nil || fetchRepos != nil || listMembersTransport != nil || getSpaceTransport != nil {
+            await load(
+                space: space,
+                account: account,
+                fetchRepos: fetchRepos,
+                listMembersTransport: listMembersTransport,
+                getSpaceTransport: getSpaceTransport
+            )
+        }
+    }
+
+    private func normalizedPolicySummary(from policy: EditableSpacePolicy) -> SpacePolicySummary {
+        switch policy {
+        case .personal:
+            return .personal
+        case let .memberList(publicRead, publicWrite, allowedApps, publishPolicy, publishMembers):
+            let cleaned = EditableSpacePolicy.parseAllowedApps(from: allowedApps.joined(separator: "\n"))
+            return .memberList(
+                publicRead: publicRead,
+                publicWrite: publicWrite,
+                allowedApps: cleaned,
+                publishPolicy: publishPolicy,
+                publishMembers: publishMembers
+            )
+        }
     }
 
     /// Resolves an identifier (either a DID or a handle) to a validated `DID`.

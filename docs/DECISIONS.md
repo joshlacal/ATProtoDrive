@@ -31,3 +31,29 @@ Chose: treat `PolicyMismatch` from `com.atproto.memberspace.listMembers` as "mem
 Chose: reword the compiled detail view's access-denied line to "not found, or you do not have access" (provisional). Under October 29 a refused user receives `SpaceNotFound`, which Petrel already reports as an authorization refusal described as "not found or not authorized". `UserNotAuthorized`, `AppNotAuthorized` and `NotAuthorized` are still handled. Rejected: leaving "You no longer have access", which asserts prior membership the error no longer implies.
 
 Reversible until: integration of `claude/spaces-oct29-20261030`. Override by: reverting that bookmark's ATProtoDrive commit.
+
+## 2026-11-20 · ATProtoDrive · Wire interactive Spaces workspace and Open Space by URI into root browser
+
+Chose: replace the read-only `LegacySpacesCompatibilityView` route in `ContentBrowserView` with `SpacesBrowserView` (provisional), keeping `LegacySpacesCompatibilityProjection` compiling for existing sidebar tests, and wire `.global(.openSpace)` to `OpenSpaceDestinationView`. `SpacesBrowserView` connects the already-migrated November 12 Spaces models and views (`SpaceListModel`, `SpaceDetailView`, `RecordTableView`, `RecordInspectorView`, `CreateSpaceSheet`, `OpenSpaceSheet`, `MemberEditor`, `RecordEditorSheet`), adds `com.atproto.personalspace.policy` creation and `com.atproto.space.getSpace` policy summaries for owned Spaces, and preserves an OAuth "Browse My Records" fallback when whole-Space credential sync is refused (such as `AppNotAuthorized` on an app-restricted Space) while the account has its own `repoRev` in `listSpaces`.
+
+Rejected: leaving the Spaces tab on the dead four-line read-only disclosure stub until the full multi-plan mutation/backup-gate coordinator from Plan 2 is written from scratch, because all November 12 Space CRUD/read/STAR-verification views were already implemented and unit-tested in the repo but unreachable from `ContentBrowserView`.
+
+Reversible until: merge of `agy/atprotodrive-spaces-20261120` or replacement by the full Plan 2 Space coordinator. Override by: reverting the `ContentBrowserView` route back to `LegacySpacesCompatibilityView` or replacing `SpacesBrowserView` when Plan 2 lands.
+
+## 2026-11-20 · ATProtoDrive · Complete v1 account destinations, owner public CRUD, Space policy editing, CID-verified files, verified backups, and durable transfers
+
+Chose: wire all remaining `AccountDestination` routes (`overview`, `privateAppState`, `backups`, `activity`, `serverAndAccount`) in `ContentBrowserView`, inject app-scoped `TransferQueue` and `BackupStore` from `ATProtoDriveApp` (using in-memory/ephemeral temp isolation in fixture and XCTest runs), gate owner-only public record CRUD with CAS (`swapRecord`) strictly to connected-account public routes while keeping opened public repositories read-only, add `updateSpace` policy editing and per-member permission editing in `SpaceDetailView`, add CIDv1 SHA-256 verified anonymous blob previews/downloads, and enforce the Transfer Parking Fence in `AccountStore.removeAccountSafely(did:parkTransfers:)` before Space credential invalidation and OAuth logout (provisional).
+
+Because: all eight sidebar destinations are now live with zero placeholder screens, public/Space/private boundaries remain strictly isolated across transport and storage, `.atprotodrivebackup` packages verify CARv1/STAR integrity directly via existing linked `Petrel` APIs without adding new package product dependencies, and `ServerAndAccountView` restricts account actions strictly to local reconnect and local removal.
+
+Rejected: adding a new `SwanPublicRepository` package product link (absent from `../Swan/Package.swift`), allowing write controls on `.openedPublicRepository` routes even when the DID matches a connected account, or exposing remote account-management mutations (migration, email/handle/password changes, deactivation, or remote deletion).
+
+Reversible until: merge of `agy/atprotodrive-spaces-20261120`. Override by: adjusting destination routing in `ContentBrowserView.swift` or individual subsystem modules before merge.
+
+## 2026-12-16 · ATProtoDrive · Port v1 features to current Spaces and Petrel
+
+Chose: use the current `at:space/` format for new Space addresses and compare parsed Space authorities when filtering backup packages. Preserve the existing conversion for saved or pasted alpha addresses. Use Petrel’s `ATProtocolUnknown` at the repository boundary and traverse `ATProtoData` when scanning nested files. The previous feature branch depends on a removed container type and earlier address format.
+
+Rejected: reverting the main branch’s wire contract or replacing the full record with its convenience display values. Both could lose the current server’s record structure or misclassify a backup.
+
+Reversible until: merge of `codex/drive-v1-current-spaces`. Override by: retaining the old browser and porting individual features in separate changes.
