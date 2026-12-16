@@ -101,7 +101,7 @@ struct RecordListModelTests {
         }
         """
         let data = try #require(jsonString.data(using: .utf8))
-        let container = try JSONDecoder().decode(ATProtocolValueContainer.self, from: data)
+        let container = try JSONDecoder().decode(ATProtocolUnknown.self, from: data)
 
         let pretty = RecordListModel.formatPrettyJSON(from: container)
         #expect(pretty.contains("https://example.com/test")) // without escaping slashes
@@ -139,14 +139,14 @@ struct RecordListModelTests {
         }
         """
         let data = try #require(jsonString.data(using: .utf8))
-        let container = try JSONDecoder().decode(ATProtocolValueContainer.self, from: data)
+        let container = try JSONDecoder().decode(ATProtocolUnknown.self, from: data)
 
         let blobs = RecordListModel.extractBlobRefs(from: container)
         #expect(blobs.count == 1)
         #expect(blobs.first == "bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a")
 
         // Value with no blobs returns empty array
-        let emptyContainer = try JSONDecoder().decode(ATProtocolValueContainer.self, from: "{\"text\":\"no blobs\"}".data(using: .utf8)!)
+        let emptyContainer = try JSONDecoder().decode(ATProtocolUnknown.self, from: "{\"text\":\"no blobs\"}".data(using: .utf8)!)
         #expect(RecordListModel.extractBlobRefs(from: emptyContainer).isEmpty)
     }
 
@@ -169,7 +169,7 @@ struct RecordListModelTests {
     func testMapRecordRow() throws {
         let ref = try SpaceRef(uriString: "at:space/did:plc:authority123/com.atproto.feed/main")
         let valData = "{\"text\":\"Hello\",\"createdAt\":\"2026-08-21T00:00:00Z\"}".data(using: .utf8)!
-        let valContainer = try JSONDecoder().decode(ATProtocolValueContainer.self, from: valData)
+        let valContainer = try JSONDecoder().decode(ATProtocolUnknown.self, from: valData)
 
         let record = ComAtprotoSpaceListRecords.Record(
             collection: try NSID(nsidString: "app.bsky.feed.post"),

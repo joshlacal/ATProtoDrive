@@ -302,7 +302,7 @@ struct PublicRepositoryServiceTests {
         let record = ComAtprotoRepoListRecords.Record(
             uri: testURI,
             cid: testCID,
-            value: .object(["customKey": .string("customValue"), "num": .number(42)])
+            value: .data(.object(["customKey": .string("customValue"), "num": .integer(42)]))
         )
         let output = ComAtprotoRepoListRecords.Output(
             cursor: complexCursor,
@@ -350,7 +350,7 @@ struct PublicRepositoryServiceTests {
         let wrongAuthRecord = ComAtprotoRepoListRecords.Record(
             uri: wrongAuthorityURI,
             cid: testCID,
-            value: .null
+            value: .data(.null)
         )
         let wrongAuthService = PublicRepositoryService(
             operations: .init(
@@ -377,7 +377,7 @@ struct PublicRepositoryServiceTests {
         let wrongColRecord = ComAtprotoRepoListRecords.Record(
             uri: wrongCollectionURI,
             cid: testCID,
-            value: .null
+            value: .data(.null)
         )
         let wrongColService = PublicRepositoryService(
             operations: .init(
@@ -455,7 +455,7 @@ struct PublicRepositoryServiceTests {
         let matchOutput = ComAtprotoRepoGetRecord.Output(
             uri: recordURI,
             cid: validCID,
-            value: .object(["test": .string("value")])
+            value: .data(.object(["test": .string("value")]))
         )
         let matchService = PublicRepositoryService(
             operations: .init(
@@ -473,7 +473,7 @@ struct PublicRepositoryServiceTests {
         let nilCIDOutput = ComAtprotoRepoGetRecord.Output(
             uri: recordURI,
             cid: nil,
-            value: .object(["test": .string("value")])
+            value: .data(.object(["test": .string("value")]))
         )
         let fallbackService = PublicRepositoryService(
             operations: .init(
@@ -491,7 +491,7 @@ struct PublicRepositoryServiceTests {
         let mismatchOutput = ComAtprotoRepoGetRecord.Output(
             uri: recordURI,
             cid: otherCID,
-            value: .object(["test": .string("value")])
+            value: .data(.object(["test": .string("value")]))
         )
         let mismatchService = PublicRepositoryService(
             operations: .init(

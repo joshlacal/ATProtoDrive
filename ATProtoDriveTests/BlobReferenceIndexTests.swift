@@ -17,12 +17,12 @@ struct BlobReferenceIndexTests {
             accountDID: "did:plc:alice"
         )
         let cid = "bafkreigh2akiscaildcq"
-        let value: ATProtocolValueContainer = .object([
+        let value: ATProtocolUnknown = .data(.object([
             "images": .array([
                 .object(["$type": .string("blob"), "ref": .object(["$link": .string(cid)])]),
                 .object(["$type": .string("blob"), "ref": .object(["$link": .string(cid)])])
             ])
-        ])
+        ]))
         let publicRecord = RecordLocator(
             scope: publicScope,
             uri: "at://did:plc:alice/app.example.file/one",
@@ -69,18 +69,18 @@ struct BlobReferenceIndexTests {
             rkey: "key",
             cid: "bafyreitwo"
         )
-        let first: ATProtocolValueContainer = .object([
+        let first: ATProtocolUnknown = .data(.object([
             "a/b~c": .object([
                 "$type": .string("blob"),
                 "ref": .object(["$link": .string("bafkreifirst")])
             ])
-        ])
-        let second: ATProtocolValueContainer = .object([
+        ]))
+        let second: ATProtocolUnknown = .data(.object([
             "next": .object([
                 "$type": .string("blob"),
                 "ref": .object(["$link": .string("bafkreisecond")])
             ])
-        ])
+        ]))
         let index = BlobReferenceIndex()
         try await index.replaceReferences(for: recordInitial, value: first)
         let firstRefs = await index.references(to: .init(scope: scope, cid: "bafkreifirst"))
@@ -100,11 +100,11 @@ struct BlobReferenceIndexTests {
     func decodedRepresentations() throws {
         let record = RecordLocator.fixturePublic()
         let cid = "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
-        let known = try JSONDecoder().decode(
-            ATProtocolValueContainer.self,
+        let known = ATProtocolUnknown.record(try JSONDecoder().decode(
+            AppBskyActorProfile.self,
             from: Data(#"{"$type":"app.bsky.actor.profile","avatar":{"$type":"blob","ref":{"$link":"bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"},"mimeType":"image/png","size":12}}"#.utf8)
-        )
-        guard case .knownType = known else {
+        ))
+        guard known.isTyped else {
             Issue.record("Expected generated known-type dispatch")
             return
         }
@@ -116,7 +116,7 @@ struct BlobReferenceIndexTests {
         #expect(knownOccurrences.first?.declaredSize == 12)
 
         let unknown = try JSONDecoder().decode(
-            ATProtocolValueContainer.self,
+            ATProtocolUnknown.self,
             from: Data(#"{"$type":"app.example.unknown","nested":{"$type":"blob","ref":{"$link":"bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"},"mimeType":"image/png","size":12}}"#.utf8)
         )
         let unknownOccurrences = try BlobReferenceScanner.scan(value: unknown, record: record)
@@ -133,16 +133,16 @@ struct BlobReferenceIndexTests {
         let record = RecordLocator.fixturePublic()
         let index = BlobReferenceIndex()
 
-        let initialValue: ATProtocolValueContainer = .object([
+        let initialValue: ATProtocolUnknown = .data(.object([
             "avatar": .object([
                 "$type": .string("blob"),
                 "ref": .object(["$link": .string("bafkreioriginal")])
             ])
-        ])
+        ]))
         try await index.replaceReferences(for: record, value: initialValue)
         #expect(await index.references(to: .init(scope: scope, cid: "bafkreioriginal")).count == 1)
 
-        let failingValue = ATProtocolValueContainer.knownType(ThrowingATProtocolValue())
+        let failingValue = ATProtocolUnknown.record(ThrowingATProtocolValue())
         await #expect(throws: FixtureError.self) {
             try await index.replaceReferences(for: record, value: failingValue)
         }
@@ -172,12 +172,12 @@ struct BlobReferenceIndexTests {
         let spaceRecord = RecordLocator.fixtureSpace(rkey: "s1", recordCID: "bafyreis1")
 
         let blobCID = "bafkreishared"
-        let val: ATProtocolValueContainer = .object([
+        let val: ATProtocolUnknown = .data(.object([
             "file": .object([
                 "$type": .string("blob"),
                 "ref": .object(["$link": .string(blobCID)])
             ])
-        ])
+        ]))
 
         let index = BlobReferenceIndex()
         try await index.replaceReferences(for: record1, value: val)
@@ -216,9 +216,9 @@ struct BlobReferenceIndexTests {
         let recPublic = RecordLocator(scope: scopePublic, uri: "at://did:plc:alice/col/r1", collection: "col", rkey: "r1", cid: "bafy5")
 
         let blobCID = "bafkreicommon"
-        let val: ATProtocolValueContainer = .object([
+        let val: ATProtocolUnknown = .data(.object([
             "b": .object(["$type": .string("blob"), "ref": .object(["$link": .string(blobCID)])])
-        ])
+        ]))
 
         let index = BlobReferenceIndex()
         try await index.replaceReferences(for: recSpace1AliceWriter1, value: val)

@@ -245,7 +245,7 @@ struct RecordListModelPipelineTests {
         }
         """
         let data = try #require(postJSON.data(using: .utf8))
-        let container = try JSONDecoder().decode(ATProtocolValueContainer.self, from: data)
+        let container = try JSONDecoder().decode(ATProtocolUnknown.self, from: data)
 
         let pretty = RecordListModel.formatPrettyJSON(from: container)
 
@@ -266,7 +266,7 @@ struct RecordListModelPipelineTests {
         #expect(pretty == expectedJSON)
 
         // Decode back and verify round-trip semantic equality
-        let redecoded = try JSONDecoder().decode(ATProtocolValueContainer.self, from: pretty.data(using: .utf8)!)
+        let redecoded = try JSONDecoder().decode(ATProtocolUnknown.self, from: pretty.data(using: .utf8)!)
         #expect(redecoded == container)
     }
 
@@ -304,7 +304,7 @@ struct RecordListModelPipelineTests {
         }
         """
         let data = try #require(multiBlobJSON.data(using: .utf8))
-        let container = try JSONDecoder().decode(ATProtocolValueContainer.self, from: data)
+        let container = try JSONDecoder().decode(ATProtocolUnknown.self, from: data)
 
         let blobs = RecordListModel.extractBlobRefs(from: container)
         #expect(blobs.count == 2)
@@ -734,7 +734,7 @@ struct RecordListModelPipelineTests {
         }
         """
         let data = try #require(multiBlobJSON.data(using: .utf8))
-        let container = try JSONDecoder().decode(ATProtocolValueContainer.self, from: data)
+        let container = try JSONDecoder().decode(ATProtocolUnknown.self, from: data)
 
         let entries = RecordListModel.extractBlobEntries(from: container)
         #expect(entries.count == 1)

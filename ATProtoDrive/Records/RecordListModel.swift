@@ -458,6 +458,7 @@ public final class RecordListModel {
     public private(set) var isLoading: Bool = false
     public private(set) var error: String?
     public private(set) var errorState: ErrorState?
+    private var loadGeneration: Int = 0
 
     public var sortOrder: [KeyPathComparator<RecordRow>] = [
         KeyPathComparator(\.collection, order: .forward),
@@ -518,8 +519,8 @@ public final class RecordListModel {
         }
     }
 
-    /// Validates raw JSON string using JSONSerialization, ensures/injects `$type` field consistent with `collection` if provided, and decodes into ATProtocolValueContainer.
-    nonisolated public static func validateRecordJSON(_ text: String, collection: String? = nil) throws -> ATProtocolValueContainer {
+    /// Validates raw JSON string using JSONSerialization, ensures/injects `$type` field consistent with `collection` if provided, and decodes into ATProtocolUnknown.
+    nonisolated public static func validateRecordJSON(_ text: String, collection: String? = nil) throws -> ATProtocolUnknown {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw RecordValidationError.empty
@@ -557,7 +558,7 @@ public final class RecordListModel {
         }
 
         do {
-            let container = try JSONDecoder().decode(ATProtocolValueContainer.self, from: encodedData)
+            let container = try JSONDecoder().decode(ATProtocolUnknown.self, from: encodedData)
             return container
         } catch {
             throw RecordValidationError.decodingFailed(error.localizedDescription)
@@ -713,8 +714,8 @@ public final class RecordListModel {
 
     // MARK: - Pure Static Helpers
 
-    /// Formats an `ATProtocolValueContainer` into a pretty-printed JSON string.
-    nonisolated public static func formatPrettyJSON(from container: ATProtocolValueContainer?) -> String {
+    /// Formats an `ATProtocolUnknown` into a pretty-printed JSON string.
+    nonisolated public static func formatPrettyJSON(from container: ATProtocolUnknown?) -> String {
         guard let container = container else { return "{}" }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
@@ -726,11 +727,11 @@ public final class RecordListModel {
     }
 
     /// Extracts rich `BlobRefEntry` structures from a container where `$type` or type indicates blob.
-    nonisolated public static func extractBlobEntries(from container: ATProtocolValueContainer?) -> [BlobRefEntry] {
+    nonisolated public static func extractBlobEntries(from container: ATProtocolUnknown?) -> [BlobRefEntry] {
         guard let container = container else { return [] }
         var entries: [BlobRefEntry] = []
 
-        func traverse(_ val: ATProtocolValueContainer) {
+        func traverse(_ val: ATProtoData) {
             switch val {
             case .object(let dict):
                 if let typeVal = dict["$type"], case .string(let typeStr) = typeVal, typeStr == "blob" {
@@ -750,7 +751,7 @@ public final class RecordListModel {
                     }
                     var size: Int?
                     if let sizeVal = dict["size"] {
-                        if case .number(let s) = sizeVal {
+                        if case .integer(let s) = sizeVal {
                             size = s
                         }
                     }
@@ -765,33 +766,6 @@ public final class RecordListModel {
                 for item in arr {
                     traverse(item)
                 }
-            case .unknownType(let typeStr, let child):
-                if typeStr == "blob" {
-                    if case .object(let dict) = child {
-                        var cidStr: String?
-                        if let refVal = dict["ref"] {
-                            if case .link(let link) = refVal {
-                                cidStr = link.cid.description
-                            } else if case .object(let refDict) = refVal,
-                                      let linkVal = refDict["$link"],
-                                      case .string(let str) = linkVal {
-                                cidStr = str
-                            }
-                        }
-                        var mime: String?
-                        if let mimeVal = dict["mimeType"], case .string(let m) = mimeVal {
-                            mime = m
-                        }
-                        var size: Int?
-                        if let sizeVal = dict["size"], case .number(let s) = sizeVal {
-                            size = s
-                        }
-                        if let cid = cidStr {
-                            entries.append(BlobRefEntry(cid: cid, mimeType: mime, size: size))
-                        }
-                    }
-                }
-                traverse(child)
             case .link:
                 break
             default:
@@ -799,7 +773,7 @@ public final class RecordListModel {
             }
         }
 
-        traverse(container)
+        if let data = try? container.toData() { traverse(data) }
 
         if entries.isEmpty,
            let encoder = try? JSONEncoder().encode(container),
@@ -849,7 +823,7 @@ public final class RecordListModel {
     }
 
     /// Extracts blob references (CIDs / links) from a JSON string or value container where `$type` or type indicates blob.
-    nonisolated public static func extractBlobRefs(from container: ATProtocolValueContainer?) -> [String] {
+    nonisolated public static func extractBlobRefs(from container: ATProtocolUnknown?) -> [String] {
         return extractBlobEntries(from: container).map(\.cid)
     }
 
@@ -1258,7 +1232,7 @@ public final class RecordListModel {
                     collection: try NSID(nsidString: String(path[0])),
                     rkey: try RecordKey(keyString: String(path[1])),
                     cid: CIDString(record.cid),
-                    value: try ATProtocolValueContainer.decodedFromDAGCBOR(record.bytes)
+                    value: try ATProtocolUnknown.decodedFromDAGCBOR(record.bytes)
                 )
             }
             return (records, (rev: snapshot.revision, hash: snapshot.data.base64EncodedString()))
@@ -1278,12 +1252,18 @@ public final class RecordListModel {
         credentialGet: @Sendable @escaping (_ url: URL, _ space: SpaceRef) async throws -> (responseCode: Int, data: Data),
         onInvalidateSpace: (@Sendable (SpaceRef) async -> Void)? = nil
     ) async {
+        loadGeneration &+= 1
+        let generation = loadGeneration
         isLoading = true
         error = nil
         errorState = nil
         rows = []
         commit = nil
-        defer { isLoading = false }
+        defer {
+            if loadGeneration == generation {
+                isLoading = false
+            }
+        }
 
         do {
             let (fetchedRecords, fetchedCommit) = try await Self.loadRecordsPipeline(
@@ -1296,6 +1276,8 @@ public final class RecordListModel {
                 credentialGet: credentialGet
             )
 
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+
             let mappedRows = fetchedRecords.map {
                 Self.mapRecordRow(from: $0, space: space.ref, repoDID: repo.did)
             }
@@ -1305,7 +1287,12 @@ public final class RecordListModel {
             self.applySorting()
             self.error = nil
             self.errorState = nil
+        } catch is CancellationError {
+            return
         } catch {
+            if (error as? URLError)?.code == .cancelled || Task.isCancelled || loadGeneration != generation {
+                return
+            }
             let classified = Self.classifyError(error)
             self.errorState = classified
             self.error = classified.message
