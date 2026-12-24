@@ -147,6 +147,138 @@ extension DriveRoundTrip {
               try await host.list(.head, values: false).count == 1 else { throw DriveError.invalidData }
     }
 
+    /// The whole path of the app: two Macs with offline copies, and how much each step sends.
+    static func driveV3RoundTrip(router: Router, owner: String, root: URL) async throws {
+        let ref = try SpaceRef(spaceDID: owner, spaceType: "blue.catbird.drive.library", skey: "v3-drive")
+        try await router.create(ref, personal: true)
+        let space = ref.uriString()
+
+        /// A Mac has its own keys, its own record of what it has seen and its own files.
+        func mac(_ name: String) throws -> (drive: DriveV3Storage, copy: DriveReplica) {
+            let folder = root.appending(path: "v3 \(name)")
+            let host = try DriveV3PacedHost(DriveV3PetrelHost(calls: PipeCalls(router: router), owner: owner, space: ref), policy: .stop)
+            let vaults = InMemoryDriveVaultKeyStore()
+            let store = DriveV3Store(space: space, host: host, vaultStore: vaults, marks: InMemoryDriveV3MarkStore())
+            let drive = try DriveV3Storage(store: store, vaultStore: vaults, journal: DriveV3Journal(file: folder.appending(path: "uploads.json")),
+                                           known: DriveV3StateFile(url: folder.appending(path: "state.json"), space: space))
+            return (drive, DriveReplica(root: folder.appending(path: "Copy"), account: owner))
+        }
+        func check(_ passed: Bool, _ step: String) throws {
+            guard passed else { throw Unmet(step: step) }
+        }
+        func report(_ step: String, _ requests: [DriveReceived]) {
+            let counts = Dictionary(grouping: requests, by: \.method).mapValues(\.count).sorted { $0.key < $1.key }
+            FileHandle.standardError.write(Data("Storage v3 · \(step) · \(counts.map { "\($0.value) \($0.key)" }.joined(separator: ", ")) · \(requests.reduce(0) { $0 + $1.bytes }) bytes sent\n".utf8))
+        }
+
+        // Create a drive on one Mac and import a folder.
+        let (first, mine) = try mac("A"), code = try DriveSpaceCipher.generateRecoveryCode()
+        _ = try await first.create(recoveryCode: code)
+        let folder = root.appending(path: "Trip"), inner = folder.appending(path: "Photos")
+        try FileManager.default.createDirectory(at: inner, withIntermediateDirectories: true)
+        let photo = noise(10 << 20, seed: 1)
+        try photo.write(to: inner.appending(path: "Large.raw"))
+        try Data("Pack a lamp".utf8).write(to: folder.appending(path: "Notes.txt"))
+        try Data().write(to: folder.appending(path: "Empty"))
+        _ = try await DriveFiles.importItems([folder], into: nil, catalog: first.load(), storage: first)
+
+        // The second Mac needs the code, then has every file.
+        let (second, theirs) = try mac("B")
+        do {
+            _ = try await second.load()
+            throw Unmet(step: "A new Mac opened the drive without a code")
+        } catch DriveError.vaultLocked {}
+        try await second.unlock(with: code)
+        let a = try await mine.sync(with: first, owner: owner, enable: true).catalog
+        let b = try await theirs.sync(with: second, owner: owner, enable: true).catalog
+        try check(a.items == b.items && a.items.count == 5, "Both Macs have the import")
+        func item(_ name: String, _ catalog: DriveCatalog) throws -> DriveItem {
+            guard let found = catalog.items.values.first(where: { $0.name == name }) else { throw Unmet(step: "Find \(name)") }
+            return found
+        }
+        guard let raw = try item("Large.raw", b).current else { throw DriveError.missing }
+        try check(try await DriveFiles.read(raw, from: theirs, maximum: photo.count) == photo, "The second Mac has the same bytes")
+
+        // Both edit offline, then sync. Edits to one file on both would ask the person instead.
+        let notes = try item("Notes.txt", a)
+        _ = try await DriveFiles.text("Pack two lamps", named: notes.name, parent: notes.parent, catalog: a, storage: mine, replacing: notes.id)
+        var renamed = b
+        try renamed.rename(item("Empty", b).id, to: "Later.txt")
+        try renamed.createFolder(named: "Maps", parent: notes.parent)
+        _ = try await theirs.save(renamed, replacing: b)
+        _ = try await mine.sync(with: first, owner: owner)
+        let joined = try await theirs.sync(with: second, owner: owner).catalog
+        let settled = try await mine.sync(with: first, owner: owner).catalog
+        let packing = try item("Notes.txt", settled)
+        _ = try item("Later.txt", settled)
+        try check(settled.items == joined.items && settled.items.count == 6 && packing.versions.count == 2, "Offline edits merge")
+        guard let text = packing.current else { throw DriveError.missing }
+        try check(try await DriveFiles.read(text, from: theirs, maximum: 100) == Data("Pack two lamps".utf8), "Edited text arrives")
+
+        // An unchanged drive takes one request.
+        _ = try await first.load()
+        _ = try await router.received()
+        _ = try await first.load()
+        var requests = try await router.received()
+        report("unchanged", requests)
+        try check(requests.count == 1, "One request for an unchanged drive")
+
+        // A rename is one small batch.
+        let before = try await first.load()
+        var draft = before
+        try draft.rename(packing.id, to: "List.txt")
+        _ = try await router.received()
+        _ = try await first.save(draft, replacing: before)
+        requests = try await router.received()
+        report("rename", requests)
+        try check(requests.filter { $0.method == "space.applyWrites" }.count == 1 && !requests.contains { $0.method == "repo.uploadBlob" }
+            && requests.reduce(0) { $0 + $1.bytes } < 10_000, "A rename is one batch under 10 KB")
+
+        // 100 MiB takes 27 uploads, one batch and at most five other requests.
+        let video = root.appending(path: "Video.mov"), size = 100 << 20
+        try noise(size, seed: 2).write(to: video)
+        let opened = try await first.load()
+        _ = try await router.received()
+        let imported = try await DriveFiles.importItems([video], into: nil, catalog: opened, storage: first).catalog
+        requests = try await router.received()
+        report("100 MiB", requests)
+        let uploads = requests.filter { $0.method == "repo.uploadBlob" }.count
+        let batches = requests.filter { $0.method == "space.applyWrites" }.count
+        try check(uploads == 27 && batches == 1 && requests.count - uploads - batches <= 5, "100 MiB in 27 uploads, one batch and five others")
+
+        // Delete it for good. Both Macs end with the same drive, and its records are gone.
+        let movie = try item("Video.mov", imported).id
+        draft = imported
+        try draft.trash([movie])
+        let trashed = try await first.save(draft, replacing: imported)
+        draft = trashed
+        try draft.deletePermanently([movie])
+        _ = try await first.save(draft, replacing: trashed)
+        let last = try await mine.sync(with: first, owner: owner).catalog, other = try await theirs.sync(with: second, owner: owner).catalog
+        try check(last.items == other.items && last.items[movie] == nil && last.items.count == 6,
+                  "Both Macs agree after a deletion")
+        try check(try await first.latestRevision() == second.latestRevision(), "Both Macs are at the same revision")
+        let host = try DriveV3PetrelHost(calls: PipeCalls(router: router), owner: owner, space: ref)
+        let needed = Set(last.items.values.flatMap(\.versions).filter { $0.size > 0 }.map(\.id)).count
+        try check(try await host.list(.content, values: false).count == needed, "Only the remaining versions have contents")
+        try check(try await DriveFiles.read(raw, from: second, maximum: photo.count) == photo, "Remaining files still open")
+    }
+
+    private struct Unmet: Error { let step: String }
+
+    /// Bytes without repeats, so that no two blocks are the same.
+    private static func noise(_ count: Int, seed: UInt64) -> Data {
+        var value = seed &* 0x9E37_79B9_7F4A_7C15 | 1
+        var words = [UInt64](repeating: 0, count: (count + 7) / 8)
+        for index in words.indices {
+            value ^= value << 13
+            value ^= value >> 7
+            value ^= value << 17
+            words[index] = value
+        }
+        return words.withUnsafeBytes { Data($0.prefix(count)) }
+    }
+
     private static func find(_ name: String, _ state: DriveV3State) -> DriveV3Item? {
         for case .item(let item) in state.entries.values where item.name == name { return item }
         return nil

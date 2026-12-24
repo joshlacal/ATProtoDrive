@@ -192,3 +192,9 @@ like files deleted on another Mac, and the next sync would remove them here too.
 a file the repair couldn't recover will see it as deleted, so the screen suggests repairing from the Mac with the fullest
 offline copy.
 Reversible until: the app branch is merged. Override by: changing `DriveV3Storage.repair` in `DriveV3Repair.swift`.
+
+## 2026-12-24 · Drive storage v3 app · How the recovery tool is checked against v3 drives
+Chose: the app tests back up a v3 drive held by the test host, and `script/test_recovery.py` restores it with `atd-recover`
+and compares every byte (provisional). Because: the backup code needs the whole app, and the Swan client compiles only the
+storage files. The Swan test separately checks that every byte survives the server. Rejected: compiling the backup
+service into the Swan client. Reversible until: the app branch is merged. Override by: extending `Integration/Swan/Client`.

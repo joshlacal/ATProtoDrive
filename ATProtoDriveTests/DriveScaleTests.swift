@@ -10,7 +10,21 @@ final class DriveScaleTests: XCTestCase {
     func testStandaloneRecoverySample() async throws {
         let source = try DriveTestDirectory()
         defer { source.cleanUp() }
-        let disk = source.disk
+        try await attachRecoverySample(source, storage: source.disk, name: "Public standalone recovery fixture")
+    }
+
+    /// A backup of a storage v3 drive opens in the same tool.
+    @MainActor
+    func testStandaloneRecoverySampleFromV3() async throws {
+        let source = try DriveTestDirectory()
+        defer { source.cleanUp() }
+        let drive = try DriveV3Desk(DriveV3FakeHost(), in: source.root).storage()
+        _ = try await drive.create(recoveryCode: DriveSpaceCipher.generateRecoveryCode())
+        try await attachRecoverySample(source, storage: drive, name: "Public standalone recovery fixture v3")
+    }
+
+    @MainActor
+    private func attachRecoverySample(_ source: DriveTestDirectory, storage: any DriveStorage, name: String) async throws {
         let root = source.root.appendingPathComponent("Public sample")
         _ = try source.file("Public sample/Notes.txt", bytes: Data("First version".utf8))
         _ = try source.file("Public sample/Hidden/Retired.txt", bytes: Data("Trashed".utf8))
@@ -23,18 +37,20 @@ final class DriveScaleTests: XCTestCase {
         try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_612_345_678)],
                                               ofItemAtPath: binary.path)
 
-        var catalog = try await DriveFiles.importItems([root], into: nil, catalog: DriveCatalog(), storage: disk).catalog
+        let imported = try await DriveFiles.importItems([root], into: nil, catalog: storage.load(), storage: storage).catalog
+        var catalog = imported
         let retired = try XCTUnwrap(catalog.items.values.first { $0.name == "Hidden" })
         let note = try XCTUnwrap(catalog.items.values.first { $0.name == "Notes.txt" })
         try catalog.trash([retired.id])
+        catalog = try await storage.save(catalog, replacing: imported)
         let current = try await DriveFiles.text("Updated", named: note.name, parent: note.parent, catalog: catalog,
-                                                storage: disk, replacing: note.id)
-        let file = try await DriveArchive.export(.drive(current.catalog, disk), code: DriveArchiveFixture.publicCode,
+                                                storage: storage, replacing: note.id)
+        let file = try await DriveArchive.export(.drive(current.catalog, storage), code: DriveArchiveFixture.publicCode,
                                                  to: source.root)
         let verified = try await DriveArchive.inspect(file, code: DriveArchiveFixture.publicCode)
         XCTAssertEqual(verified.count, 8)
         let sample = XCTAttachment(data: try Data(contentsOf: file), uniformTypeIdentifier: "public.data")
-        sample.name = "Public standalone recovery fixture"
+        sample.name = name
         sample.lifetime = .keepAlways
         add(sample)
     }

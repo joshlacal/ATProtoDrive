@@ -23,6 +23,13 @@ actor Router {
         return response.body
     }
 
+    /// What the server received since the last call. The server counts, so nothing the client forgot is missed.
+    func received() throws -> [DriveReceived] {
+        try DrivePipe.write(DriveRequest(owner: true, uri: DriveReceived.uri, body: nil), to: .standardOutput)
+        guard let response = try DrivePipe.read(DriveResponse.self, from: .standardInput) else { throw DrivePipe.Failure.incomplete }
+        return try JSONDecoder().decode([DriveReceived].self, from: response.body)
+    }
+
     func create(_ ref: SpaceRef, personal: Bool) throws {
         let input = try ComAtprotoSpaceCreateSpace.Input(
             spaceType: NSID(nsidString: ref.spaceType), skey: RecordKey(keyString: ref.skey),
@@ -142,6 +149,7 @@ struct DriveRoundTrip {
 
         try await encryptedSpaceRoundTrip(router: router, owner: owner, root: root, existingDrive: drive, existingBytes: updatedBytes(bytes))
         try await storageV3RoundTrip(router: router, owner: owner, root: root)
+        try await driveV3RoundTrip(router: router, owner: owner, root: root)
     }
 
     private static func updatedBytes(_ bytes: Data) -> Data {
