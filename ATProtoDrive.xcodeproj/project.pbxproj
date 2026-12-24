@@ -213,6 +213,8 @@
 		E80000000000000000000104 /* DriveSpaceVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000101 /* DriveSpaceVault.swift */; };
 		E80000000000000000000112 /* DriveEncryptionSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000111 /* DriveEncryptionSheet.swift */; };
 		E80000000000000000000122 /* DriveEncryptedSpaceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000121 /* DriveEncryptedSpaceTests.swift */; };
+		E9174FC8F6F97411D3AA2B95 /* DriveV3KeysTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9431291C7DAAF622B780209 /* DriveV3KeysTests.swift */; };
+		E9ADF7ACDFBCEBE9D922AA44 /* DriveV3Keys.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91B9899845C3F13C77C77A6 /* DriveV3Keys.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -450,6 +452,8 @@
 		E80000000000000000000121 /* DriveEncryptedSpaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveEncryptedSpaceTests.swift; sourceTree = "<group>"; };
 		E70000000000000000000701 /* ATProtoDriveFileProvider.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ATProtoDriveFileProvider.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		E70000000000000000000702 /* ATProtoDriveSyncAgent.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ATProtoDriveSyncAgent.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		E9431291C7DAAF622B780209 /* DriveV3KeysTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3KeysTests.swift; sourceTree = "<group>"; };
+		E91B9899845C3F13C77C77A6 /* DriveV3Keys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3Keys.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -566,6 +570,7 @@
 		A10000000000000000000007 /* ATProtoDriveTests */ = {
 			isa = PBXGroup;
 			children = (
+				E9431291C7DAAF622B780209 /* DriveV3KeysTests.swift */,
 				E70000000000000000000501 /* DriveFileProviderEngineTests.swift */,
 				E70000000000000000000503 /* DriveBackgroundSyncTests.swift */,
 				E80000000000000000000121 /* DriveEncryptedSpaceTests.swift */,
@@ -782,6 +787,7 @@
 		F10000000000000000000001 /* Drive */ = {
 			isa = PBXGroup;
 			children = (
+				E993FE2672479E033EB315C8 /* V3 */,
 				4625324218BB904F4CED4BFE /* DriveUsage.swift */,
 				136C8C104AFD93CB58EC08D3 /* DriveFinderUpdateSheet.swift */,
 				389682ECC719FCE61E298D76 /* DriveFinderUpdate.swift */,
@@ -869,6 +875,14 @@
 				E70000000000000000000406 /* Info.plist */,
 			);
 			path = ATProtoDriveSyncAgent;
+			sourceTree = "<group>";
+		};
+		E993FE2672479E033EB315C8 /* V3 */ = {
+			isa = PBXGroup;
+			children = (
+				E91B9899845C3F13C77C77A6 /* DriveV3Keys.swift */,
+			);
+			path = V3;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -1055,6 +1069,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E9ADF7ACDFBCEBE9D922AA44 /* DriveV3Keys.swift in Sources */,
 				E70000000000000000000102 /* SpacePolicyTypes.swift in Sources */,
 				E70000000000000000000112 /* DriveSharedContainer.swift in Sources */,
 				E70000000000000000000122 /* DriveCrossProcessLock.swift in Sources */,
@@ -1166,6 +1181,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E9174FC8F6F97411D3AA2B95 /* DriveV3KeysTests.swift in Sources */,
 				E70000000000000000000502 /* DriveFileProviderEngineTests.swift in Sources */,
 				E70000000000000000000504 /* DriveBackgroundSyncTests.swift in Sources */,
 				E80000000000000000000122 /* DriveEncryptedSpaceTests.swift in Sources */,

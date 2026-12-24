@@ -16,6 +16,8 @@ const DOMAIN: &[u8] = b"blue.catbird.drive.archive.v1";
 const SPACE_SALT_LEN: usize = 16;
 const SPACE_ENC_PREFIX: &[u8] = b"blue.catbird.drive.space.v2.enc|";
 const SPACE_RKEY_PREFIX: &[u8] = b"blue.catbird.drive.space.v2.rkey|";
+const SPACE_V3_WRAP_PREFIX: &[u8] = b"blue.catbird.drive.space.v3.wrap|";
+const MAX_V3_INPUT: usize = 4 << 20;
 const MAX_SPACE_URI: usize = 1024;
 const MAX_LABEL: usize = 1024;
 const MAX_AAD: usize = 2048;
@@ -75,6 +77,19 @@ fn space_aead(
         aead::decrypt_suite(aead::Suite::DndkGcm, &key, aad, input).ok()?
     } else {
         aead::seal(&key, aad, input).ok()?
+    };
+    Some(Zeroizing::new(output))
+}
+
+fn v3_aead(open: bool, key: &[u8; 32], aad: &[u8], input: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let plain_len = input.len().checked_sub(if open { OVERHEAD } else { 0 })?;
+    if !(1..=MAX_V3_INPUT).contains(&plain_len) {
+        return None;
+    }
+    let output = if open {
+        aead::decrypt_suite(aead::Suite::DndkGcm, key, aad, input).ok()?
+    } else {
+        aead::seal(key, aad, input).ok()?
     };
     Some(Zeroizing::new(output))
 }
@@ -306,6 +321,104 @@ pub unsafe extern "C" fn atd_labyrinth_space_aead(
             std::slice::from_raw_parts(recovery, recovery_len),
             std::slice::from_raw_parts(salt, salt_len),
             std::slice::from_raw_parts(space_uri, space_uri_len),
+            std::slice::from_raw_parts(aad, aad_len),
+            std::slice::from_raw_parts(input, input_len),
+        )
+    };
+    let Some(bytes) = result else {
+        return 0;
+    };
+    if bytes.len() > capacity {
+        return 0;
+    }
+    // SAFETY: bytes is freshly allocated by Labyrinth and cannot alias output.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+    bytes.len()
+}
+
+/// Derive the 32-byte key that wraps a storage v3 drive key.
+/// Returns 32 on success or 0 on any error. The caller must clear `output`.
+///
+/// # Safety
+/// All input buffers must be readable for their indicated lengths and `output`
+/// must be writable for `capacity` bytes. No pointer is retained after return.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atd_labyrinth_v3_wrapping_key(
+    recovery: *const u8,
+    recovery_len: usize,
+    salt: *const u8,
+    salt_len: usize,
+    space_uri: *const u8,
+    space_uri_len: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> usize {
+    if recovery.is_null()
+        || salt.is_null()
+        || space_uri.is_null()
+        || output.is_null()
+        || !(1..=256).contains(&recovery_len)
+        || salt_len != SPACE_SALT_LEN
+        || !(1..=MAX_SPACE_URI).contains(&space_uri_len)
+        || capacity < 32
+    {
+        return 0;
+    }
+    // SAFETY: Swift lends non-null buffers only for the duration of this call.
+    let result = unsafe {
+        derive_space_key(
+            std::slice::from_raw_parts(recovery, recovery_len),
+            std::slice::from_raw_parts(salt, salt_len),
+            std::slice::from_raw_parts(space_uri, space_uri_len),
+            SPACE_V3_WRAP_PREFIX,
+        )
+    };
+    let Some(key) = result else {
+        return 0;
+    };
+    // SAFETY: key is a fresh local array and output holds at least 32 bytes.
+    unsafe { std::ptr::copy_nonoverlapping(key.as_ptr(), output, key.len()) };
+    key.len()
+}
+
+/// Seal or open a storage v3 record or part under a 32-byte key.
+/// Returns the number of output bytes written, or 0 on any error.
+///
+/// # Safety
+/// All input buffers must be readable for their indicated lengths and `output`
+/// must be writable for `capacity` bytes. No pointer is retained after return.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atd_labyrinth_v3_aead(
+    open: bool,
+    key: *const u8,
+    key_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    input: *const u8,
+    input_len: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> usize {
+    if key.is_null()
+        || aad.is_null()
+        || input.is_null()
+        || output.is_null()
+        || key_len != 32
+        || !(1..=MAX_AAD).contains(&aad_len)
+        || input_len == 0
+        || input_len > MAX_V3_INPUT + OVERHEAD
+    {
+        return 0;
+    }
+    let mut secret = Zeroizing::new([0u8; 32]);
+    // SAFETY: Swift lends non-null buffers only for the duration of this call.
+    let result = unsafe {
+        secret.copy_from_slice(std::slice::from_raw_parts(key, key_len));
+        v3_aead(
+            open,
+            &secret,
             std::slice::from_raw_parts(aad, aad_len),
             std::slice::from_raw_parts(input, input_len),
         )
@@ -584,5 +697,89 @@ mod tests {
             assert_eq!(m, plain.len());
             assert_eq!(&pt_buf[..], plain);
         }
+    }
+
+    fn v3_key(code: &[u8], salt: &[u8], uri: &[u8]) -> (usize, [u8; 32]) {
+        let mut out = [0u8; 32];
+        // SAFETY: All buffers are local slices passed with their own lengths.
+        let written = unsafe {
+            atd_labyrinth_v3_wrapping_key(
+                code.as_ptr(),
+                code.len(),
+                salt.as_ptr(),
+                salt.len(),
+                uri.as_ptr(),
+                uri.len(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        (written, out)
+    }
+
+    #[test]
+    fn v3_wrapping_key_binds_code_salt_and_space() {
+        let (first, second) = (code().unwrap(), code().unwrap());
+        let (salt, uri) = ([1u8; SPACE_SALT_LEN], b"at:space/did:plc:a/x/main");
+        let base = v3_key(first.as_bytes(), &salt, uri);
+        assert_eq!(base.0, 32);
+        assert_eq!(base, v3_key(first.as_bytes(), &salt, uri));
+        assert_ne!(base.1, v3_key(second.as_bytes(), &salt, uri).1);
+        assert_ne!(
+            base.1,
+            v3_key(first.as_bytes(), &[2u8; SPACE_SALT_LEN], uri).1
+        );
+        assert_ne!(
+            base.1,
+            v3_key(first.as_bytes(), &salt, b"at:space/did:plc:b/x/main").1
+        );
+        assert_ne!(
+            base.1,
+            *derive_space_key(first.as_bytes(), &salt, uri, SPACE_ENC_PREFIX).unwrap()
+        );
+        assert_eq!(v3_key(b"not a code", &salt, uri).0, 0);
+        assert_eq!(v3_key(first.as_bytes(), &salt[1..], uri).0, 0);
+    }
+
+    fn v3_aead(open: bool, key: &[u8], aad: &[u8], input: &[u8], capacity: usize) -> Vec<u8> {
+        let mut out = vec![0u8; capacity];
+        // SAFETY: All buffers are local slices passed with their own lengths.
+        let written = unsafe {
+            atd_labyrinth_v3_aead(
+                open,
+                key.as_ptr(),
+                key.len(),
+                aad.as_ptr(),
+                aad.len(),
+                input.as_ptr(),
+                input.len(),
+                out.as_mut_ptr(),
+                out.len(),
+            )
+        };
+        out.truncate(written);
+        out
+    }
+
+    #[test]
+    fn v3_aead_round_trips_a_full_part() {
+        let plain = vec![7u8; 10 * 384 * 1024];
+        let (key, aad) = ([3u8; 32], b"part");
+        let room = plain.len() + OVERHEAD;
+        let sealed = v3_aead(false, &key, aad, &plain, room);
+        assert_eq!(sealed.len(), room);
+        assert_eq!(v3_aead(true, &key, aad, &sealed, plain.len()), plain);
+
+        assert!(v3_aead(true, &key, b"head", &sealed, room).is_empty());
+        assert!(v3_aead(true, &[4u8; 32], aad, &sealed, room).is_empty());
+        let mut damaged = sealed.clone();
+        damaged[100] ^= 1;
+        assert!(v3_aead(true, &key, aad, &damaged, room).is_empty());
+
+        assert!(v3_aead(false, &key, aad, &plain, room - 1).is_empty());
+        assert!(v3_aead(false, &key[1..], aad, &plain, room).is_empty());
+        assert!(v3_aead(false, &key, aad, &[], room).is_empty());
+        let large = vec![0u8; MAX_V3_INPUT + 1];
+        assert!(v3_aead(false, &key, aad, &large, large.len() + OVERHEAD).is_empty());
     }
 }
