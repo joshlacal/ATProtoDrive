@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		F10000000000000000000008 /* Practice.atdlock in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000006 /* Practice.atdlock */; };
+		F10000000000000000000009 /* ATProtoDrive guide.pdf in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000007 /* ATProtoDrive guide.pdf */; };
 		F10000000000000000000005 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000004 /* AppIcon.icon */; };
 		A10000000000000000000040 /* ATProtoDriveApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000020 /* ATProtoDriveApp.swift */; };
 		A10000000000000000000041 /* AccountStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000023 /* AccountStore.swift */; };
@@ -154,6 +156,8 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		F10000000000000000000006 /* Practice.atdlock */ = {isa = PBXFileReference; lastKnownFileType = file; path = Practice.atdlock; sourceTree = "<group>"; };
+		F10000000000000000000007 /* ATProtoDrive guide.pdf */ = {isa = PBXFileReference; lastKnownFileType = image.pdf; path = "ATProtoDrive guide.pdf"; sourceTree = "<group>"; };
 		F10000000000000000000004 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 		A10000000000000000000011 /* ATProtoDrive.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ATProtoDrive.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000012 /* ATProtoDriveTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ATProtoDriveTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -481,6 +485,7 @@
 			children = (
 				B1000000000000000000001E /* LoadState.swift */,
 				B1000000000000000000001F /* BrowserFailure.swift */,
+				F1000000000000000000000A /* Recovery */,
 			);
 			path = Support;
 			sourceTree = "<group>";
@@ -622,6 +627,15 @@
 			path = Drive;
 			sourceTree = "<group>";
 		};
+		F1000000000000000000000A /* Recovery */ = {
+			isa = PBXGroup;
+			children = (
+				F10000000000000000000007 /* ATProtoDrive guide.pdf */,
+				F10000000000000000000006 /* Practice.atdlock */,
+			);
+			path = Recovery;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -711,6 +725,8 @@
 			buildActionMask = 2147483647;
 			files = (
 				F10000000000000000000005 /* AppIcon.icon in Resources */,
+				F10000000000000000000008 /* Practice.atdlock in Resources */,
+				F10000000000000000000009 /* ATProtoDrive guide.pdf in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

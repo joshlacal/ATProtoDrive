@@ -2,7 +2,7 @@
 
 ATProtoDrive is a native macOS file manager for local files and permissioned AT Protocol Spaces. Open **On My Mac** to work without an account, or connect a compatible account and create **My Drive** for cloud storage. **Backups** encrypts a Drive library, a Finder selection or an existing repository package with Labyrinth. A backup and its separate recovery code are enough to recover files offline on another Mac.
 
-Start with the [file and recovery guide](docs/drive-and-recovery.md). It covers moving files from another service, sharing, offline conflicts, encryption, restore drills and the limits of this implementation.
+Open **Backups → Practice Restore** to try a verified eight-item sample without an account or personal file. **Help → Files and Recovery Guide** opens a local PDF. The [file and recovery guide](docs/drive-and-recovery.md) has more detail. It covers moving files from another service, sharing, offline conflicts, encryption, restore drills and the limits of this implementation.
 
 ## Available now
 

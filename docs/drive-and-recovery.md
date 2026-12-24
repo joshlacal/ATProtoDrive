@@ -81,6 +81,10 @@ The app does not save a recovery code to its catalog, transfer history or Keycha
 
 ## Restore drill
 
+To practice without using your files, open **Backups → Practice Restore**. The bundled sample contains eight items and a public code. Choose **Verify Backup** to check it without saving anything. **Save to Finder** extracts four files and two folders, including a note that reads “Updated”. A full restore also adds sample history and Trash to On My Mac. Only the built-in sample uses an automatic code. An external file named `Practice.atdlock` still asks for its own code.
+
+The [illustrated offline guide](../ATProtoDrive/Support/Recovery/ATProtoDrive%20guide.pdf) is available in **Help → Files and Recovery Guide** and in Backups. The practice code on page 1 works with the public example in the separate offline kit. Keep your own codes away from your backup files.
+
 Use a different folder, a fresh Mac user or the temporary Drive sample. The original library, a network connection and a new sign-in are unnecessary once you have the app, archive and matching code.
 
 1. Open an `.atdlock` file in Finder or choose **Backups → Verify or Restore**. You can also open it in My Drive or the local backup list. Enter its code and choose **Verify Backup**. The whole archive must authenticate before the app presents a recovery choice. Verification leaves the library unchanged.

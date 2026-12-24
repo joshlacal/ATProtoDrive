@@ -1,6 +1,28 @@
 import AppKit
 import SwiftUI
 
+enum DriveRecoveryResources {
+    static let guide = Bundle.main.url(forResource: "ATProtoDrive guide", withExtension: "pdf")
+    static let practice = Bundle.main.url(forResource: "Practice", withExtension: DriveArchive.fileExtension)
+
+    // Public synthetic data only. A copy from Finder, even with the same name,
+    // always follows the ordinary recovery flow and requires an entered code.
+    static func practiceCode(for url: URL?) -> String? {
+        guard let url, url == practice else { return nil }
+        return "20LC ZD9E E37Z W3DN TV6M E8H6 TKNT D46N C9P1 2TJQ"
+    }
+
+    @MainActor static func openGuide() {
+        guard let guide, NSWorkspace.shared.open(guide) else {
+            let alert = NSAlert()
+            alert.messageText = "The recovery guide could not open."
+            alert.informativeText = "Open the PDF in your offline recovery kit or try a fresh copy of ATProtoDrive."
+            alert.runModal()
+            return
+        }
+    }
+}
+
 struct DriveRecoveryView: View {
     let library: DriveLibrary
     let store: BackupStore
@@ -66,6 +88,17 @@ struct DriveRecoveryView: View {
                         }
                         Text("Drive backups contain file contents, version history, folders and Trash. To back up cloud files, open My Drive and choose Backups.")
                             .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 20) {
+                            Button("Practice Restore…", systemImage: "checkmark.shield") {
+                                recovering = RecoveryRequest(url: DriveRecoveryResources.practice)
+                            }
+                            .disabled(DriveRecoveryResources.practice == nil)
+                            .help("Try an eight-item sample without a personal backup or code")
+                            Button("Files and Recovery Guide", systemImage: "book") {
+                                DriveRecoveryResources.openGuide()
+                            }
+                        }
+                        .buttonStyle(.link)
                         if let problem { Text(problem).foregroundStyle(.red) }
                         Divider()
                         localBackups

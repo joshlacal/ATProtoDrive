@@ -93,3 +93,9 @@ Reusing a Space with previous content could expose earlier records to a new read
 The [offline recovery tool](drive-and-recovery.md#recover-files-without-the-mac-app) gives owners a second way to recover current Drive and Finder files if the original Mac or account is gone. The provisional choice is an optional Rust executable for macOS and Linux. It reuses the exact Labyrinth frame implementation already linked into the app. Its own reader verifies all file data, then publishes current files to a new directory. Previous versions, Trash and repository packages stay in the native recovery workflow.
 
 An app-only reader would require a working Mac. A second encryption implementation could drift away from the app. The tool adds optional dependencies for terminal input, typed JSON, SHA-256, UUID parsing and private staging with an exclusive rename. The app builds with the default feature set. These choices are reversible until merge by dropping the recovery-cli feature, binary and interoperation tests. The version 1 archive needs no change.
+
+## 2026-12-24 · ATProtoDrive · Offline practice restore
+
+[Practice Restore](drive-and-recovery.md#restore-drill) lets someone check the recovery path before trusting it with personal files. The provisional choice is to bundle one small synthetic archive and a five-page guide with the app. The automatic practice code applies exclusively to the resource inside the signed app. Opening another file, even an identical copy, requires an explicit recovery code. The public sample exercises the same verification and restore paths as personal data.
+
+A hosted example would require connectivity during recovery. Automatically seeding the local library would add files before the owner requested a restore. The choice remains reversible until merge by removing the bundled example and its entry in Backups. It changes neither the recovery format nor the generation of unique codes for personal backups.

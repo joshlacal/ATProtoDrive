@@ -95,6 +95,14 @@
             window.setContentSize(form.fittingSize)
             try await capture(form, name: "Open backup")
 
+            let sampleURL = try XCTUnwrap(DriveRecoveryResources.practice)
+            let practice = DriveArchiveSheet(source: nil, library: library, store: backups, queue: queue, initialURL: sampleURL)
+                .environment(accountStore)
+            let practiceSheet = NSHostingView(rootView: practice)
+            window.contentView = practiceSheet
+            window.setContentSize(practiceSheet.fittingSize)
+            try await capture(practiceSheet, name: "Practice restore")
+
             let creation = DriveArchiveSheet(source: .drive(snapshot, library.disk), library: library, store: backups, queue: queue)
                 .environment(accountStore)
             let sheet = NSHostingView(rootView: creation)

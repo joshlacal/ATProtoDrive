@@ -36,6 +36,8 @@ struct DriveArchiveSheet: View {
     @State private var task: Task<Void, Never>?
 
     private var creating: Bool { source != nil }
+    private var practiceCode: String? { DriveRecoveryResources.practiceCode(for: input) }
+    private var recoveryCode: String { practiceCode ?? code }
     private var reportPhase: DriveArchive.PhaseHandler {
         { @MainActor step in phase = step }
     }
@@ -43,6 +45,7 @@ struct DriveArchiveSheet: View {
     private var title: String {
         if success != nil { return "Complete" }
         if isSelection { return "Back Up Selection" }
+        if practiceCode != nil { return "Practice Restore" }
         return creating ? "Create Encrypted Backup" : "Verify or Restore"
     }
 
@@ -129,7 +132,7 @@ struct DriveArchiveSheet: View {
                     } else {
                         Button("Verify Backup") { verify() }
                             .keyboardShortcut(.defaultAction)
-                            .disabled(input == nil || code.isEmpty || busy)
+                            .disabled(input == nil || recoveryCode.isEmpty || busy)
                     }
                 }
             }
@@ -232,7 +235,7 @@ struct DriveArchiveSheet: View {
                     clearVerification()
                     return true
                 } isTargeted: { hovering = $0 && attachment == nil }
-                Text("Recovery code").font(.headline)
+                if practiceCode == nil { Text("Recovery code").font(.headline) }
             } else if let attachment {
                 Label(attachment.name, systemImage: "lock.doc").lineLimit(1).truncationMode(.middle)
             } else {
@@ -242,9 +245,11 @@ struct DriveArchiveSheet: View {
                         .lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
                 }
             }
-            SecureField("40-character recovery code", text: $code)
-                .textFieldStyle(.roundedBorder).privacySensitive()
-                .onChange(of: code) { clearVerification(); problem = nil }
+            if practiceCode == nil {
+                SecureField("40-character recovery code", text: $code)
+                    .textFieldStyle(.roundedBorder).privacySensitive()
+                    .onChange(of: code) { clearVerification(); problem = nil }
+            }
             if let summary {
                 let unit = summary.kind == .drive ? "item" : "record"
                 Label("Verified  ·  \(summary.count) \(unit)\(summary.count == 1 ? "" : "s")",
@@ -257,6 +262,10 @@ struct DriveArchiveSheet: View {
                 } else {
                     Text("This will create a new unencrypted repository package under Backups on this Mac.")
                 }
+            } else if practiceCode != nil {
+                Text("This sample includes eight items and its own public code. Verify Backup checks the file without changing your library.")
+                Text("Try Save to Finder to see four files in two folders. Restore to This Mac also adds a previous version and sample items in Trash.")
+                    .foregroundStyle(.secondary)
             } else {
                 Text("Enter the code you saved when you made this backup. Drive checks the whole file before you choose what to recover.")
                     .foregroundStyle(.secondary)
@@ -377,7 +386,7 @@ struct DriveArchiveSheet: View {
 
     private func verify() {
         guard let input else { return }
-        let secret = code, service = store.service
+        let secret = recoveryCode, service = store.service
         run {
             summary = try await queue.driveOperation("Verifying backup", accounts: accounts, kind: .backupExport, onStart: { job = $0 }) { report in
                 try await DriveArchive.inspect(input, code: secret, service: service, progress: report)
@@ -396,7 +405,7 @@ struct DriveArchiveSheet: View {
     private func extract() {
         guard let input, let summary, let directory = DrivePanels.directory("Save Current Files") else { return }
         let chosen = selective ? selection : nil
-        let secret = code, step = reportPhase
+        let secret = recoveryCode, step = reportPhase
         run {
             let url = try await queue.driveOperation("Recovering current files", accounts: accounts, kind: .backupExport,
                                                      recordDestination: true, onStart: { job = $0 }) { report in
@@ -411,7 +420,7 @@ struct DriveArchiveSheet: View {
     private func restore() {
         guard let input, let summary else { return }
         let chosen = selective ? selection : nil
-        let secret = code, disk = library.disk, root = store.rootDirectory, service = store.service, step = reportPhase
+        let secret = recoveryCode, disk = library.disk, root = store.rootDirectory, service = store.service, step = reportPhase
         run {
             let result = try await queue.driveOperation("Restoring backup", accounts: accounts, kind: .backupExport, onStart: { job = $0 }) { report in
                 try await DriveArchive.restore(input, code: secret, to: disk, repositories: root, service: service,

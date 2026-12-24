@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import ATProtoDrive
@@ -23,6 +24,28 @@ struct DriveArchiveTests {
         let result = try await DriveArchive.extract(url, code: code, verified: verified, to: harness.root)
         #expect(result.lastPathComponent == "Read me.txt")
         #expect(try Data(contentsOf: result) == Data("These are the contents of the public ATProtoDrive v1 test fixture.\n".utf8))
+    }
+
+    @Test func practiceUsesOnlyTheBundledFileAndTheGuideIsAvailableOffline() async throws {
+        let sample = try #require(DriveRecoveryResources.practice)
+        let code = try #require(DriveRecoveryResources.practiceCode(for: sample))
+        #expect(code == DriveArchiveFixture.publicCode)
+        #expect(DriveRecoveryResources.practiceCode(for: nil) == nil)
+        let harness = try DriveTestDirectory()
+        defer { harness.cleanUp() }
+        let copy = try harness.file(sample.lastPathComponent, bytes: Data(contentsOf: sample))
+        #expect(DriveRecoveryResources.practiceCode(for: copy) == nil)
+        let summary = try await DriveArchive.inspect(sample, code: code)
+        let catalog = try #require(summary.catalog)
+        #expect(summary.count == 8)
+        #expect(catalog.items.values.filter { catalog.isTrashed($0) }.count == 2)
+        #expect(catalog.items.values.first { $0.name == "Notes.txt" }?.versions.count == 2)
+        let output = try await DriveArchive.extract(sample, code: code, verified: summary, to: harness.root)
+        let note = try String(contentsOf: output.appendingPathComponent("Notes.txt"), encoding: .utf8)
+        #expect(note == "Updated")
+        let guide = try #require(DriveRecoveryResources.guide)
+        let document = try #require(CGPDFDocument(guide as CFURL))
+        #expect(document.numberOfPages == 5)
     }
 
     private actor Stages {
