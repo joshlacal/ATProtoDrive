@@ -39,6 +39,7 @@ protocol DriveV3Host: Sendable {
     func apply(_ writes: [DriveV3Write]) async throws
     /// Throws `DriveError.tooLarge` when the server refuses a blob of this size.
     func upload(_ bytes: Data) async throws -> Blob
+    /// Throws `DriveError.invalidBlock` when the blob is gone.
     func download(_ cid: String) async throws -> Data
 }
 
@@ -166,11 +167,15 @@ struct DriveV3PetrelHost: DriveV3Host {
     }
 
     func download(_ cid: String) async throws -> Data {
-        let bytes = try output(await client().com.atproto.space.getBlob(
-            input: .init(space: space, repo: repo, cid: CIDString(cidString: cid))
-        )).data
-        guard CID.fromBlob(bytes).string == cid else { throw DriveError.invalidBlock }
-        return bytes
+        do {
+            let bytes = try output(await client().com.atproto.space.getBlob(
+                input: .init(space: space, repo: repo, cid: CIDString(cidString: cid))
+            )).data
+            guard CID.fromBlob(bytes).string == cid else { throw DriveError.invalidBlock }
+            return bytes
+        } catch let error as any DriveV3ServerError where error.name == "BlobNotFound" {
+            throw DriveError.invalidBlock
+        }
     }
 }
 
@@ -192,15 +197,20 @@ enum DriveV3Wire {
 }
 
 /// The error name a server sent, whether or not Petrel knows it for that call.
-private protocol DriveV3ServerError: Error {
+protocol DriveV3ServerError: Error {
     var name: String { get }
     var statusCode: Int { get }
 }
 
+extension DriveV3ServerError {
+    /// The server read the request and said no, rather than being busy or wanting a new sign-in.
+    var isRefusal: Bool { (400..<500).contains(statusCode) && ![401, 403, 408, 429].contains(statusCode) }
+}
+
 extension ATProtoXRPCError: DriveV3ServerError {
-    fileprivate var name: String { error }
+    var name: String { error }
 }
 
 extension ATProtoError: DriveV3ServerError {
-    fileprivate var name: String { error.errorName }
+    var name: String { error.errorName }
 }

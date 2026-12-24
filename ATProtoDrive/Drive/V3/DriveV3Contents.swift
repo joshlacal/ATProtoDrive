@@ -1,0 +1,291 @@
+import CryptoKit
+import Foundation
+import Petrel
+
+/// Everything a commit needs to refer to a new version.
+struct DriveV3Prepared: Sendable {
+    let version: DriveV3Version
+    let contents: [DriveV3Sealed]
+    /// Parts from an earlier attempt were used. The server may have discarded them.
+    let resumed: Bool
+}
+
+/// Blocks that share one blob, either already on the server or still to upload.
+private struct DriveV3Segment: Sendable {
+    let start: Int
+    let blocks: Int
+    var part: DriveV3Content.Part?
+}
+
+private struct DriveV3Layout {
+    /// Keeps a content record inside one batch even when a server only accepts small blobs.
+    static let maximumParts = 1_093
+
+    let hashes: Data
+    private var known: [Data: [(hashes: Data, part: DriveV3Content.Part)]] = [:]
+
+    init(hashes: Data) { self.hashes = hashes }
+
+    func hashes(_ start: Int, _ blocks: Int) -> Data {
+        hashes.subdata(in: start * 32..<(start + blocks) * 32)
+    }
+
+    mutating func offer(_ part: DriveV3Content.Part, hashes: Data) {
+        guard hashes.count == part.blocks * 32, part.blocks > 0 else { return }
+        known[Data(hashes.prefix(32)), default: []].append((hashes, part))
+    }
+
+    /// One list of segments per content record.
+    func records(partBlocks: Int) -> [[DriveV3Segment]] {
+        let count = hashes.count / 32
+        var records: [[DriveV3Segment]] = [], current: [DriveV3Segment] = [], used = 0, start = 0
+        while start < count {
+            if used == DriveV3Content.maximumBlocks || current.count == Self.maximumParts {
+                records.append(current)
+                (current, used) = ([], 0)
+            }
+            let room = min(count - start, DriveV3Content.maximumBlocks - used)
+            let match = known[hashes(start, 1)]?.filter {
+                $0.part.blocks <= room && $0.hashes == hashes(start, $0.part.blocks)
+            }.max { $0.part.blocks < $1.part.blocks }?.part
+            let blocks = match?.blocks ?? min(partBlocks, room)
+            current.append(.init(start: start, blocks: blocks, part: match))
+            start += blocks
+            used += blocks
+        }
+        if !current.isEmpty { records.append(current) }
+        return records
+    }
+}
+
+extension DriveV3Store {
+    private static let uploadsAtOnce = 4
+    private static let partSizes = [10, 5, 2, 1]
+
+    // MARK: Uploading
+
+    /// Uploads whatever the server doesn't have. `block` is called twice for each block of a larger file,
+    /// once to hash it and once to upload it, so few blocks are in memory at a time.
+    func prepare(
+        version: UUID, date: Date, size: Int64, reusing earlier: [DriveV3Content], journal: DriveV3Journal,
+        progress: @escaping DriveProgress, block: @escaping @Sendable (Int) async throws -> Data
+    ) async throws -> DriveV3Prepared {
+        let keys = try await keys()
+        let count = try blockCount(size)
+        guard count > 0 else {
+            return DriveV3Prepared(version: .init(id: version, date: date, size: 0, content: []), contents: [], resumed: false)
+        }
+
+        var hashes = Data(capacity: count * 32), only = Data()
+        for index in 0..<count {
+            try Task.checkCancellation()
+            let bytes = try await block(index)
+            guard bytes.count == blockLength(index, size) else { throw DriveError.fileChanged }
+            hashes += SHA256.hash(data: bytes)
+            if count == 1 { only = bytes }
+        }
+        if count == 1 {
+            progress(size, size)
+            let content = DriveV3Content(version: version, hashes: hashes, body: .inline(only))
+            return try seal([content], version: version, date: date, size: size, resumed: false, keys)
+        }
+
+        let resumable = await Set(journal.uploads(for: version).map(\.key))
+        while true {
+            var layout = DriveV3Layout(hashes: hashes)
+            for content in earlier {
+                guard case .parts(let parts) = content.body else { continue }
+                var start = 0
+                for part in parts {
+                    layout.offer(part, hashes: content.hashes.subdata(in: start * 32..<(start + part.blocks) * 32))
+                    start += part.blocks
+                }
+            }
+            for upload in await journal.uploads(for: version) {
+                layout.offer(.init(key: upload.key, blocks: upload.hashes.count / 32, blob: upload.blob), hashes: upload.hashes)
+            }
+            var records = layout.records(partBlocks: partBlocks)
+            do {
+                try await fill(&records, layout, version: version, size: size, journal: journal, progress: progress, block: block)
+            } catch DriveError.tooLarge {
+                guard let smaller = Self.partSizes.first(where: { $0 < partBlocks }) else { throw DriveError.tooLarge }
+                partBlocks = smaller
+                continue
+            }
+            let contents = try records.map { segments in
+                guard let first = segments.first, let last = segments.last else { throw DriveError.invalidData }
+                return DriveV3Content(
+                    version: version, hashes: layout.hashes(first.start, last.start + last.blocks - first.start),
+                    body: .parts(segments.compactMap(\.part))
+                )
+            }
+            let resumed = records.joined().contains { $0.part.map { resumable.contains($0.key) } ?? false }
+            return try seal(contents, version: version, date: date, size: size, resumed: resumed, keys)
+        }
+    }
+
+    /// Prepares a version and commits it. `edits` turns the result into the change to make.
+    func save(
+        version: UUID, date: Date, size: Int64, reusing earlier: [DriveV3Content], journal: DriveV3Journal,
+        on state: DriveV3State, progress: @escaping DriveProgress, block: @escaping @Sendable (Int) async throws -> Data,
+        edits: @Sendable (DriveV3Prepared) throws -> DriveV3Edits
+    ) async throws -> DriveV3State {
+        func attempt() async throws -> (DriveV3Prepared, Result<DriveV3State, any Error>) {
+            let prepared = try await prepare(version: version, date: date, size: size, reusing: earlier,
+                                             journal: journal, progress: progress, block: block)
+            let change = try edits(prepared)
+            do { return try await (prepared, .success(commit(change, on: state))) }
+            catch { return (prepared, .failure(error)) }
+        }
+        var (prepared, result) = try await attempt()
+        if case .failure(let error as any DriveV3ServerError) = result, prepared.resumed, error.isRefusal {
+            // The server may have discarded the earlier parts, and won't always say so.
+            try await journal.finish(version)
+            (prepared, result) = try await attempt()
+        }
+        let next = try result.get()
+        // The drive is saved. A leftover journal entry only takes space.
+        try? await journal.finish(version)
+        return next
+    }
+
+    private func fill(
+        _ records: inout [[DriveV3Segment]], _ layout: DriveV3Layout, version: UUID, size: Int64,
+        journal: DriveV3Journal, progress: @escaping DriveProgress,
+        block: @escaping @Sendable (Int) async throws -> Data
+    ) async throws {
+        let missing = records.indices.flatMap { record in
+            records[record].indices.filter { records[record][$0].part == nil }.map { (record: record, index: $0) }
+        }
+        func length(_ segment: DriveV3Segment) -> Int64 {
+            min(size, Int64(segment.start + segment.blocks) * Int64(DriveFormat.blockSize))
+                - Int64(segment.start) * Int64(DriveFormat.blockSize)
+        }
+        var done = records.joined().filter { $0.part != nil }.reduce(Int64(0)) { $0 + length($1) }
+        progress(done, size)
+
+        let host = host
+        var failure: (any Error)?
+        var filled: [(record: Int, index: Int, part: DriveV3Content.Part)] = []
+        await withTaskGroup(of: Result<(record: Int, index: Int, part: DriveV3Content.Part), any Error>.self) { group in
+            var waiting = missing.makeIterator()
+            func start() {
+                guard failure == nil, let (record, index) = waiting.next() else { return }
+                let segment = records[record][index]
+                let expected = layout.hashes(segment.start, segment.blocks)
+                group.addTask {
+                    do {
+                        let part = try await Self.upload(
+                            segment, expected, version: version, host: host, journal: journal, block: block
+                        )
+                        return .success((record, index, part))
+                    } catch { return .failure(error) }
+                }
+            }
+            for _ in 0..<Self.uploadsAtOnce { start() }
+            // After a failure the uploads already under way still finish, so a retry can use them.
+            for await result in group {
+                switch result {
+                case .success(let part):
+                    filled.append(part)
+                    done += length(records[part.record][part.index])
+                    progress(done, size)
+                    start()
+                case .failure(let error):
+                    if failure == nil { failure = error }
+                }
+            }
+        }
+        if let failure { throw failure }
+        for (record, index, part) in filled { records[record][index].part = part }
+    }
+
+    private static func upload(
+        _ segment: DriveV3Segment, _ hashes: Data, version: UUID, host: any DriveV3Host, journal: DriveV3Journal,
+        block: @Sendable (Int) async throws -> Data
+    ) async throws -> DriveV3Content.Part {
+        var plain = Data(capacity: segment.blocks * DriveFormat.blockSize), found = Data()
+        for index in segment.start..<segment.start + segment.blocks {
+            try Task.checkCancellation()
+            let bytes = try await block(index)
+            found += SHA256.hash(data: bytes)
+            plain += bytes
+        }
+        guard found == hashes else { throw DriveError.fileChanged }
+        let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let blob = try await host.upload(DriveV3Part.seal(plain, key: key))
+        try await journal.add(.init(version: version, firstBlock: segment.start, hashes: hashes, key: key, blob: blob))
+        return .init(key: key, blocks: segment.blocks, blob: blob)
+    }
+
+    private func seal(
+        _ contents: [DriveV3Content], version: UUID, date: Date, size: Int64, resumed: Bool, _ keys: DriveV3Keys
+    ) throws -> DriveV3Prepared {
+        let sealed = try contents.enumerated().map { try DriveV3Codec.seal($1, index: $0, keys) }
+        return DriveV3Prepared(
+            version: .init(id: version, date: date, size: size, content: sealed.map {
+                .init(repo: nil, key: $0.key, digest: $0.hash)
+            }),
+            contents: sealed, resumed: resumed
+        )
+    }
+
+    // MARK: Reading
+
+    func content(of version: DriveV3Version) async throws -> [DriveV3Content] {
+        let keys = try await keys()
+        var contents: [DriveV3Content] = []
+        for ref in version.content {
+            guard ref.repo == nil, let record = try await host.read(.content, key: ref.key) else {
+                throw DriveError.invalidBlock
+            }
+            try contents.append(DriveV3Codec.content(record, ref: ref, keys))
+        }
+        guard try contents.reduce(0, { $0 + $1.hashes.count / 32 }) == blockCount(version.size) else {
+            throw DriveError.invalidBlock
+        }
+        return contents
+    }
+
+    /// One block, checked against its hash.
+    func block(_ index: Int, of contents: [DriveV3Content], size: Int64) async throws -> Data {
+        guard index >= 0, try index < blockCount(size) else { throw DriveError.invalidBlock }
+        var offset = index
+        guard let content = contents.first(where: {
+            let blocks = $0.hashes.count / 32
+            if offset < blocks { return true }
+            offset -= blocks
+            return false
+        }) else { throw DriveError.invalidBlock }
+
+        let bytes: Data
+        switch content.body {
+        case .inline(let inline): bytes = inline
+        case .parts(let parts):
+            var start = offset
+            guard let part = parts.first(where: {
+                if start < $0.blocks { return true }
+                start -= $0.blocks
+                return false
+            }) else { throw DriveError.invalidBlock }
+            let plain = try await opened(part), lower = start * DriveFormat.blockSize
+            guard lower < plain.count else { throw DriveError.invalidBlock }
+            bytes = plain.subdata(in: lower..<min(plain.count, lower + DriveFormat.blockSize))
+        }
+        guard bytes.count == blockLength(index, size),
+              Data(SHA256.hash(data: bytes)) == content.hashes.dropFirst(offset * 32).prefix(32)
+        else { throw DriveError.invalidBlock }
+        return bytes
+    }
+
+    private func blockCount(_ size: Int64) throws -> Int {
+        guard size >= 0 else { throw DriveError.invalidData }
+        let block = Int64(DriveFormat.blockSize), count = size / block + (size % block == 0 ? 0 : 1)
+        guard count <= Int64(DriveFormat.maximumBlocks) else { throw DriveError.tooLarge }
+        return Int(count)
+    }
+
+    private func blockLength(_ index: Int, _ size: Int64) -> Int {
+        Int(min(Int64(DriveFormat.blockSize), size - Int64(index) * Int64(DriveFormat.blockSize)))
+    }
+}

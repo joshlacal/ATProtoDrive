@@ -1,4 +1,5 @@
 import Foundation
+import Petrel
 
 /// The newest state this Mac has accepted from a server.
 struct DriveV3Mark: Codable, Equatable, Sendable {
@@ -61,12 +62,17 @@ struct DriveV3State: Equatable, Sendable {
 actor DriveV3Store {
     private static let attempts = 3
     private static let maximumSingleReads = 50
+    private static let maximumOpenedParts = 4
 
     let space: String
     let host: any DriveV3Host
     let marks: any DriveV3MarkStore
     private let vaultStore: any DriveVaultKeyStore
     private var unlocked: DriveV3Keys?
+    /// Blocks in each new part. It shrinks when the server refuses a blob as too large.
+    var partBlocks = DriveV3Content.maximumPartBlocks
+    /// Recently opened parts, oldest first. Neighboring blocks share one download.
+    private var openedParts: [(cid: String, bytes: Task<Data, any Error>)] = []
 
     init(space: String, host: any DriveV3Host, vaultStore: any DriveVaultKeyStore, marks: any DriveV3MarkStore) {
         self.space = space
@@ -105,6 +111,25 @@ actor DriveV3Store {
         if let vault = try await findVault() { return vault }
         let known = try marks.mark(for: space) != nil || vaultStore.vaultState(for: space) == .encrypted
         throw known ? DriveError.vaultMissing : .notConfigured
+    }
+
+    // MARK: Parts
+
+    func opened(_ part: DriveV3Content.Part) async throws -> Data {
+        guard let cid = part.blob.ref?.cid.string else { throw DriveError.invalidBlock }
+        if let open = openedParts.first(where: { $0.cid == cid }) { return try await open.bytes.value }
+        let host = host
+        let bytes = Task {
+            let sealed = try await host.download(cid)
+            guard let plain = try? DriveV3Part.open(sealed, key: part.key) else { throw DriveError.invalidBlock }
+            return plain
+        }
+        openedParts.append((cid, bytes))
+        if openedParts.count > Self.maximumOpenedParts { openedParts.removeFirst() }
+        do { return try await bytes.value } catch {
+            openedParts.removeAll { $0.cid == cid }
+            throw error
+        }
     }
 
     // MARK: Creating

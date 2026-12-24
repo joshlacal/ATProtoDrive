@@ -131,7 +131,7 @@ actor DriveV3FakeHost: DriveV3Host {
     func download(_ cid: String) throws -> Data {
         requests.append("download")
         let used = stored(.content).values.contains { references($0).contains(cid) }
-        guard used, let bytes = blobs[cid] else { throw DriveError.missing }
+        guard used, let bytes = blobs[cid] else { throw DriveError.invalidBlock }
         return bytes
     }
 
