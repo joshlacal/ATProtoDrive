@@ -307,12 +307,16 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         if !names.contains(DriveFormat.nameKey(original)) { return original }
         let ext = (original as NSString).pathExtension
         let suffix = ext.isEmpty ? "" : "." + ext
-        var base = (original as NSString).deletingPathExtension
+        let stem = (original as NSString).deletingPathExtension
         for number in 2...(names.count + 2) {
-            let ending = " (\(number))\(suffix)"
+            let counter = " (\(number))"
+            // A legal extension can itself occupy nearly all 255 bytes. In that
+            // case number the whole name, truncating only at Character boundaries.
+            let preserveExtension = stem.prefix(1).utf8.count + suffix.utf8.count + counter.utf8.count <= 255
+            let ending = counter + (preserveExtension ? suffix : "")
+            var base = preserveExtension ? stem : original
             while !base.isEmpty && base.utf8.count + ending.utf8.count > 255 { base.removeLast() }
-            guard !base.isEmpty else { throw DriveError.invalidName }
-            let candidate = base + ending
+            let candidate = (base.isEmpty ? "Copy" : base) + ending
             if !names.contains(DriveFormat.nameKey(candidate)) { return candidate }
         }
         throw DriveError.duplicateName

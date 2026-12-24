@@ -68,6 +68,19 @@ struct DriveExperienceTests {
         #expect(job.destinationPath == nil)
     }
 
+    @MainActor @Test func activityListsOnlyPersistentRecoveryDestinations() async throws {
+        let queue = TransferQueue.inMemory()
+        let url = URL(fileURLWithPath: "/tmp/Drive/Private document.atdlock")
+        let opened = try await queue.driveOperation("Opening encrypted backup") { _ in url }
+        #expect(opened == url)
+        let temporary = try #require(queue.jobs.first)
+        #expect(temporary.destinationPath == nil)
+        #expect(try JSONEncoder().encode(temporary).range(of: Data("Private document".utf8)) == nil)
+        _ = try await queue.driveOperation("Saving backup", recordDestination: true) { _ in url }
+        let saved = try #require(queue.jobs.first(where: { $0.id != temporary.id }))
+        #expect(saved.destinationPath == url.path)
+    }
+
     @MainActor @Test func cancellationParksExactAccountAndDoesNotPublish() async throws {
         let queue = TransferQueue.inMemory()
         let did = "did:plc:abcdefghijklmnopqrstuvwx"

@@ -53,7 +53,7 @@ extension TransferQueue {
     @MainActor
     func driveOperation<Value: Sendable>(
         _ title: String, accounts: Set<String> = [], kind: TransferKind = .custom,
-        onStart: (UUID) -> Void = { _ in },
+        recordDestination: Bool = false, onStart: (UUID) -> Void = { _ in },
         perform: @escaping @Sendable (@escaping DriveProgress) async throws -> Value
     ) async throws -> Value {
         try Task.checkCancellation()
@@ -64,7 +64,8 @@ extension TransferQueue {
                 let value = try await perform { count, total in report(.running, count, total) }
                 try Task.checkCancellation()
                 await result.set(.success(value))
-                return value as? URL
+                // Temporary inputs (for example a downloaded archive) are never destinations.
+                return recordDestination ? value as? URL : nil
             } catch {
                 await result.set(.failure(error))
                 throw error

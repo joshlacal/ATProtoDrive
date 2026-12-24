@@ -17,6 +17,9 @@ struct DriveDialogView: View {
             case .backup:
                 DriveArchiveSheet(source: .drive(model.catalog, model.storage), library: model.library, store: backups,
                                   queue: model.queue, accounts: model.accounts)
+            case .backupSelection(let subset):
+                DriveArchiveSheet(source: .drive(subset, model.storage), library: model.library, store: backups,
+                                  queue: model.queue, accounts: model.accounts, isSelection: true)
             case .openBackup(let item):
                 if let version = item.current {
                     DriveArchiveSheet(source: nil, library: model.library, store: backups, queue: model.queue,

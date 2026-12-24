@@ -55,6 +55,16 @@ enum DriveArchive {
         }
     }
 
+    /// A selected backup keeps history for active items. Do not include names
+    /// of unselected parents, siblings, or files removed from a selected folder.
+    static func selectedItems(_ ids: Set<UUID>, in catalog: DriveCatalog) async throws -> DriveCatalog {
+        try Task.checkCancellation()
+        for id in ids {
+            guard let item = catalog.items[id], !catalog.isTrashed(item) else { throw DriveError.missing }
+        }
+        return try catalog.projection(of: ids, currentOnly: false)
+    }
+
     static func export(_ source: Source, code: String, to directory: URL,
                        progress: DriveProgress = { _, _ in }) async throws -> URL {
         let access = directory.startAccessingSecurityScopedResource()
@@ -168,7 +178,9 @@ enum DriveArchive {
                                                   progress: { _, _ in })
         guard case .drive(let catalog, let start) = contents else { throw DriveError.invalidArchive }
         if let selection {
-            guard try catalog.roots(of: selection).allSatisfy({ !catalog.isTrashed($0) }) else { throw DriveError.missing }
+            for id in selection {
+                guard let item = catalog.items[id], !catalog.isTrashed(item) else { throw DriveError.missing }
+            }
         }
         let selected = try selection.map { try catalog.recoverySelection($0) } ?? catalog
         let roots = Set(selected.items.values.filter { $0.parent == nil && $0.trashedAt == nil }.map(\.id))

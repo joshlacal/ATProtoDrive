@@ -167,6 +167,49 @@ struct DriveArchiveTests {
         #expect(try await DriveFiles.read(restoredVersion, from: destination.disk, maximum: 1000) == Data("offline copy".utf8))
     }
 
+    @Test func selectedBackupRetainsHistoryAndExcludesUnselectedNamesAndDeletedChildren() async throws {
+        let source = try DriveTestDirectory(), recovered = try DriveTestDirectory()
+        defer { source.cleanUp(); recovered.cleanUp() }
+        var catalog = DriveCatalog()
+        let parent = try catalog.createFolder(named: "Private project", parent: nil)
+        let folder = try catalog.createFolder(named: "Field notes", parent: parent)
+        let empty = try catalog.createFolder(named: "Empty", parent: folder)
+        let first = try await DriveFiles.text("first", named: "Notes.txt", parent: folder, catalog: catalog, storage: source.disk)
+        let id = try #require(first.selection.first)
+        let second = try await DriveFiles.text("second", named: "Notes.txt", parent: folder, catalog: first.catalog,
+                                               storage: source.disk, replacing: id)
+        let removed = try await DriveFiles.text("deleted", named: "Secrets.txt", parent: folder, catalog: second.catalog, storage: source.disk)
+        let removedID = try #require(removed.selection.first)
+        let sibling = try await DriveFiles.text("unselected", named: "Budget.txt", parent: parent, catalog: removed.catalog, storage: source.disk)
+        let siblingID = try #require(sibling.selection.first)
+        var draft = sibling.catalog
+        try draft.trash([removedID])
+        try draft.star([id], value: true)
+        let original = try await source.disk.save(draft)
+        let selected = try await DriveArchive.selectedItems([folder, id], in: original)
+        let code = try LabyrinthFrames.generateCode()
+        let url = try await DriveArchive.export(.drive(selected, source.disk), code: code, to: source.root)
+        let summary = try await DriveArchive.inspect(url, code: code)
+        let contents = try #require(summary.catalog)
+        #expect(Set(contents.items.keys) == [folder, id, empty])
+        #expect(contents.items[folder]?.parent == nil)
+        #expect(contents.items[id]?.starred == true)
+        #expect(contents.items[id]?.versions.count == 2)
+        #expect(contents.items[id]?.parent == folder)
+        _ = try await DriveArchive.restore(url, code: code, to: recovered.disk, repositories: recovered.root, verified: summary)
+        let restored = try await recovered.disk.load()
+        let note = try #require(restored.items.values.first(where: { $0.name == "Notes.txt" }))
+        #expect(try await DriveFiles.read(note.versions[0], from: recovered.disk, maximum: 10) == Data("first".utf8))
+        #expect(try await DriveFiles.read(note.versions[1], from: recovered.disk, maximum: 10) == Data("second".utf8))
+        for excluded in [removedID, siblingID] {
+            let version = try #require(original.items[excluded]?.current)
+            #expect(await !recovered.disk.contains(version))
+        }
+        await #expect(throws: DriveError.noSelection) { try await DriveArchive.selectedItems([], in: original) }
+        await #expect(throws: DriveError.missing) { try await DriveArchive.selectedItems([folder, removedID], in: original) }
+        #expect(try await source.disk.load() == original)
+    }
+
     @Test func verifiedSelectionRestoresParentsAndHistoryWithoutWritingOtherContents() async throws {
         let a = try DriveTestDirectory(), b = try DriveTestDirectory()
         defer { a.cleanUp(); b.cleanUp() }
@@ -317,6 +360,9 @@ struct DriveArchiveTests {
         #expect(try await b.disk.load().items.isEmpty)
         await #expect(throws: DriveError.missing) {
             try await DriveArchive.extract(archive, code: code, verified: info, selection: [old], to: b.root)
+        }
+        await #expect(throws: DriveError.missing) {
+            try await DriveArchive.extract(archive, code: code, verified: info, selection: [old, parent], to: b.root)
         }
         let truncated = try a.file("Truncated.atdlock", bytes: Data(Data(contentsOf: archive).dropLast()))
         await #expect(throws: DriveError.invalidArchive) {

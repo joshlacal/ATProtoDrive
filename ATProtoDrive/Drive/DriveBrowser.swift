@@ -112,7 +112,7 @@ struct DriveQuery: Equatable {
 
 enum DriveDialog: Identifiable {
     case newFolder, rename(DriveItem), move, document(DriveItem?, String), versions(DriveItem)
-    case share, backup, recover, openBackup(DriveItem), offline
+    case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline
     var id: String {
         switch self {
         case .newFolder: "newFolder"
@@ -123,6 +123,7 @@ enum DriveDialog: Identifiable {
         case .share: "share"
         case .offline: "offline"
         case .backup: "backup"
+        case .backupSelection: "backupSelection"
         case .recover: "recover"
         case .openBackup: "openBackup"
         }
@@ -391,6 +392,17 @@ final class DriveBrowser {
         }
     }
 
+    func backUpSelection(_ ids: Set<UUID>) {
+        guard loaded, !ids.isEmpty, busy == nil, dialog == nil else { return }
+        let snapshot = catalog
+        selection = ids
+        run("Preparing selected files") {
+            let subset = try await DriveArchive.selectedItems(ids, in: snapshot)
+            try Task.checkCancellation()
+            self.dialog = .backupSelection(subset)
+        }
+    }
+
     func duplicate() {
         let ids = selection, parent = query.folder
         update("Duplicating") { catalog in
@@ -448,7 +460,7 @@ final class DriveBrowser {
         let ids = selection, snapshot = catalog, source = storage
         run("Saving to Finder") {
             let url = try await self.queue.driveOperation("Save to Finder", accounts: self.accounts,
-                                                          kind: .blobDownload, onStart: { self.job = $0 }) { report in
+                                                          kind: .blobDownload, recordDestination: true, onStart: { self.job = $0 }) { report in
                 try await DriveFiles.export(snapshot.projection(of: ids), from: source, to: directory, progress: report)
             }
             self.notice = "Saved \(url.lastPathComponent) to \(directory.lastPathComponent)"
@@ -460,7 +472,7 @@ final class DriveBrowser {
         let source = storage
         run("Saving version") {
             let url = try await self.queue.driveOperation("Save version to Finder", accounts: self.accounts,
-                                                          kind: .blobDownload, onStart: { self.job = $0 }) { report in
+                                                          kind: .blobDownload, recordDestination: true, onStart: { self.job = $0 }) { report in
                 var snapshot = DriveCatalog()
                 try snapshot.insert(DriveItem(parent: nil, name: item.name, kind: .file, date: version.date, versions: [version]))
                 return try await DriveFiles.export(snapshot, from: source, to: directory, progress: report)

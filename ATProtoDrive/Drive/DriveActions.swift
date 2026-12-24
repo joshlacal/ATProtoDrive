@@ -95,6 +95,7 @@ extension DriveWorkspace {
                 }
             }
             Button("Save to Finder…", systemImage: "square.and.arrow.down") { model.selection = ids; saveToFinder() }
+            Button("Back Up Selection…", systemImage: "lock.doc") { model.backUpSelection(ids) }
             if model.account != nil {
                 Button("Copy to On My Mac", systemImage: "internaldrive") { model.selection = ids; model.copy(to: nil) }
             }

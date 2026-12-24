@@ -1,0 +1,63 @@
+{
+  "fill" : {
+    "linear-gradient" : [
+      "srgb:0.03529,0.08627,0.31373,1.00000",
+      "srgb:0.13333,0.31373,0.64314,1.00000"
+    ],
+    "orientation" : {
+      "start" : { "x" : 0.25, "y" : 0.0 },
+      "stop" : { "x" : 0.75, "y" : 1.0 }
+    }
+  },
+  "groups" : [
+    {
+      "layers" : [
+        {
+          "fill" : "automatic",
+          "glass" : false,
+          "image-name" : "Address.svg",
+          "name" : "Address"
+        }
+      ],
+      "name" : "Monogram",
+      "shadow" : { "kind" : "neutral", "opacity" : 0.32 },
+      "specular" : false,
+      "translucency" : { "enabled" : false, "value" : 0.5 }
+    },
+    {
+      "layers" : [
+        {
+          "fill" : "automatic",
+          "glass" : false,
+          "image-name" : "Cover.svg",
+          "name" : "Front"
+        }
+      ],
+      "name" : "Cover",
+      "shadow" : { "kind" : "neutral", "opacity" : 0.42 },
+      "specular" : true,
+      "translucency" : { "enabled" : true, "value" : 0.25 }
+    },
+    {
+      "layers" : [
+        {
+          "fill" : "automatic",
+          "glass" : false,
+          "image-name" : "Sheet.svg",
+          "name" : "Document"
+        },
+        {
+          "fill" : "automatic",
+          "glass" : false,
+          "image-name" : "Tab.svg",
+          "name" : "Folder tab"
+        }
+      ],
+      "name" : "Folder",
+      "shadow" : { "kind" : "neutral", "opacity" : 0.48 },
+      "specular" : true,
+      "translucency" : { "enabled" : false, "value" : 0.5 }
+    }
+  ],
+  "supported-platforms" : { "squares" : "shared" }
+}

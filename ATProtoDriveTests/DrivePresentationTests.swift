@@ -90,6 +90,15 @@
             window.contentView = sheet
             window.setContentSize(sheet.fittingSize)
             try await capture(sheet, name: "Create encrypted backup")
+
+            let selected = try XCTUnwrap(snapshot.items.values.first { $0.name == "Design" })
+            let subset = try await DriveArchive.selectedItems([selected.id], in: snapshot)
+            let selectedForm = DriveArchiveSheet(source: .drive(subset, library.disk), library: library, store: backups,
+                                                 queue: queue, isSelection: true).environment(accountStore)
+            let selectedSheet = NSHostingView(rootView: selectedForm)
+            window.contentView = selectedSheet
+            window.setContentSize(selectedSheet.fittingSize)
+            try await capture(selectedSheet, name: "Back up selection")
         }
 
         @MainActor

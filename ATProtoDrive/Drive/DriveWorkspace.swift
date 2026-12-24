@@ -156,7 +156,9 @@ struct DriveWorkspace: View {
                     .help("Choose files or folders (⌘U)")
                 }
                 Menu {
-                    Button("Create Encrypted Backup…", systemImage: "lock.doc") { model.dialog = .backup }
+                    Button("Back Up Selection…", systemImage: "lock.doc") { model.backUpSelection(model.selection) }
+                        .disabled(model.selection.isEmpty || model.query.section == .trash)
+                    Button("Create Encrypted Backup…", systemImage: "lock.shield") { model.dialog = .backup }
                     Button("Verify or Restore…", systemImage: "arrow.counterclockwise") { model.dialog = .recover }
                 } label: {
                     Label("Backups", systemImage: "lock.shield")

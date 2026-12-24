@@ -7,6 +7,7 @@ struct DriveArchiveSheet: View {
     let store: BackupStore
     let queue: TransferQueue
     var accounts: Set<String> = []
+    var isSelection = false
     var attachment: DriveArchive.Attachment?
     var initialURL: URL?
     var onRestoredFiles: (() -> Void)?
@@ -34,6 +35,11 @@ struct DriveArchiveSheet: View {
 
     private var creating: Bool { source != nil }
     private var busy: Bool { task != nil || job != nil }
+    private var title: String {
+        if success != nil { return "Complete" }
+        if isSelection { return "Back Up Selection" }
+        return creating ? "Create Encrypted Backup" : "Verify or Restore"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -41,7 +47,7 @@ struct DriveArchiveSheet: View {
                 Image(systemName: success == nil ? "lock.shield.fill" : "checkmark.seal.fill")
                     .font(.largeTitle).foregroundStyle(success == nil ? Color.accentColor : Color.green)
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(success == nil ? (creating ? "Create Encrypted Backup" : "Verify or Restore") : "Complete")
+                    Text(title)
                         .font(.title2.weight(.semibold))
                     Text("Labyrinth · Offline recovery").foregroundStyle(.secondary)
                 }
@@ -156,7 +162,12 @@ struct DriveArchiveSheet: View {
         switch source {
         case .drive(let catalog, _):
             let count = catalog.items.count
-            Text("Include \(count) \(count == 1 ? "item" : "items") with file contents, previous versions and Trash. Existing files stay unchanged.")
+            let quantity = "\(count) \(count == 1 ? "item" : "items")"
+            if isSelection {
+                Text("Encrypt \(quantity) in your selection, including previous versions and folder contents. Trash and unselected items are excluded.")
+            } else {
+                Text("Include \(quantity) with file contents, previous versions and Trash. Existing files stay unchanged.")
+            }
         case .finder(let urls):
             let label = urls.count == 1 ? "“\(urls[0].lastPathComponent)”" : "\(urls.count) selected items"
             Text("Encrypt \(label) directly from Finder, including hidden files inside folders. The originals stay in place. No copy goes into On My Mac.")
@@ -326,7 +337,7 @@ struct DriveArchiveSheet: View {
         let secret = code, shelf = library.backups
         run {
             let url = try await queue.driveOperation("Creating and verifying backup", accounts: accounts, kind: .backupExport,
-                                                     onStart: { job = $0 }) { report in
+                                                     recordDestination: true, onStart: { job = $0 }) { report in
                 let directory: URL
                 if let chosen { directory = chosen }
                 else { directory = try await shelf.directory() }
@@ -380,7 +391,7 @@ struct DriveArchiveSheet: View {
         let secret = code
         run {
             let url = try await queue.driveOperation("Recovering current files", accounts: accounts, kind: .backupExport,
-                                                     onStart: { job = $0 }) { report in
+                                                     recordDestination: true, onStart: { job = $0 }) { report in
                 try await DriveArchive.extract(input, code: secret, verified: summary, selection: chosen, to: directory, progress: report)
             }
             output = url

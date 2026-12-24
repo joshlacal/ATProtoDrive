@@ -45,6 +45,22 @@ struct DriveLibraryTests {
         #expect(throws: DriveError.invalidName) { try DriveFormat.validate(name: name) }
     }
 
+    @Test func duplicateNamingHandlesHugeExtensionsAndGraphemes() throws {
+        let longName = "a." + String(repeating: "b", count: 253)
+        let unicodeName = String(repeating: "🍎", count: 62) + ".txt"
+        let singleCluster = "e" + String(repeating: "\u{301}", count: 127)
+        for name in [longName, unicodeName, singleCluster] {
+            var taken = Set([DriveFormat.nameKey(name)])
+            for n in 2...12 {
+                let copy = try DriveCatalog.uniqueName(name, excluding: taken)
+                try DriveFormat.validate(name: copy)
+                #expect(copy.contains(" (\(n))"))
+                if name == unicodeName { #expect(copy.hasSuffix(".txt")) }
+                #expect(taken.insert(DriveFormat.nameKey(copy)).inserted)
+            }
+        }
+    }
+
     @Test func trashKeepsHierarchyAndRestoresWithoutOverwriting() throws {
         var catalog = DriveCatalog()
         let folder = try catalog.createFolder(named: "Plans", parent: nil)

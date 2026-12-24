@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		F10000000000000000000005 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000004 /* AppIcon.icon */; };
 		A10000000000000000000040 /* ATProtoDriveApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000020 /* ATProtoDriveApp.swift */; };
 		A10000000000000000000041 /* AccountStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000023 /* AccountStore.swift */; };
 		A10000000000000000000042 /* AddAccountView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000024 /* AddAccountView.swift */; };
@@ -132,6 +133,7 @@
 		1652ABC2E2FCBB5DA6E2731C /* DriveReplicaTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73AE91ACDEA45C0079897CB1 /* DriveReplicaTests.swift */; };
 		9417E6C53E24F272DA98FE12 /* DrivePresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D01AEBDD476506D4E6457B4 /* DrivePresentationTests.swift */; };
 		591C9AED45FE926A46240D1B /* DriveThumbnails.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D702397F374109E00F6C614 /* DriveThumbnails.swift */; };
+		5F38DDECC007A71D2DE1A48B /* DriveScaleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D84C3E280D0D6A0E389E5F7D /* DriveScaleTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -145,6 +147,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		F10000000000000000000004 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 		A10000000000000000000011 /* ATProtoDrive.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ATProtoDrive.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000012 /* ATProtoDriveTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ATProtoDriveTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000020 /* ATProtoDriveApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ATProtoDriveApp.swift; sourceTree = "<group>"; };
@@ -272,6 +275,7 @@
 		73AE91ACDEA45C0079897CB1 /* DriveReplicaTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveReplicaTests.swift; sourceTree = "<group>"; };
 		0D01AEBDD476506D4E6457B4 /* DrivePresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DrivePresentationTests.swift; sourceTree = "<group>"; };
 		0D702397F374109E00F6C614 /* DriveThumbnails.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveThumbnails.swift; sourceTree = "<group>"; };
+		D84C3E280D0D6A0E389E5F7D /* DriveScaleTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveScaleTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -325,6 +329,7 @@
 				B10000000000000000000006 /* Debug */,
 				C10000000000000000000001 /* Blobs */,
 				A10000000000000000000020 /* ATProtoDriveApp.swift */,
+				F10000000000000000000004 /* AppIcon.icon */,
 				A10000000000000000000021 /* Info.plist */,
 				A10000000000000000000022 /* ATProtoDrive.entitlements */,
 			);
@@ -365,6 +370,7 @@
 		A10000000000000000000007 /* ATProtoDriveTests */ = {
 			isa = PBXGroup;
 			children = (
+				D84C3E280D0D6A0E389E5F7D /* DriveScaleTests.swift */,
 				0D01AEBDD476506D4E6457B4 /* DrivePresentationTests.swift */,
 				73AE91ACDEA45C0079897CB1 /* DriveReplicaTests.swift */,
 				7AD9180ED7EE7FE7D8974480 /* DriveExperienceTests.swift */,
@@ -683,6 +689,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F10000000000000000000005 /* AppIcon.icon in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -809,6 +816,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				5F38DDECC007A71D2DE1A48B /* DriveScaleTests.swift in Sources */,
 				9417E6C53E24F272DA98FE12 /* DrivePresentationTests.swift in Sources */,
 				1652ABC2E2FCBB5DA6E2731C /* DriveReplicaTests.swift in Sources */,
 				0133D956587B270E462C01C0 /* DriveExperienceTests.swift in Sources */,
@@ -980,6 +988,7 @@
 				DEVELOPMENT_TEAM = 44U2ZPNQPK;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				INFOPLIST_FILE = ATProtoDrive/Info.plist;
 				OTHER_LDFLAGS = ("$(inherited)", "-ldrive_labyrinth",);
 				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/DriveLabyrinth/include";
@@ -1008,6 +1017,7 @@
 				DEVELOPMENT_TEAM = 44U2ZPNQPK;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				INFOPLIST_FILE = ATProtoDrive/Info.plist;
 				OTHER_LDFLAGS = ("$(inherited)", "-ldrive_labyrinth",);
 				SWIFT_INCLUDE_PATHS = "$(SRCROOT)/DriveLabyrinth/include";
