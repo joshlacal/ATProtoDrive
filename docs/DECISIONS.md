@@ -123,3 +123,15 @@ Chose: add an opt-in (default-on for new Spaces) Labyrinth v1.1 (`AES-256-DNDK-G
 - **Upgrade semantics:** Upgrading an existing plaintext Space uploads all encrypted `format: 2` blocks before writing `vault/self` and immediately commits `revision + 1` as an encrypted snapshot. Earlier plaintext records already written to the server may remain on disk until deleted/garbage-collected server-side; the UI discloses this explicitly. Shared copies created via **Share a Copy** remain separate server-readable Spaces.
 
 Reversible until: merge of `agy/drive-finder-sync`. Override by: reverting the second commit on `agy/drive-finder-sync` while keeping Finder integration (`04bcc43b`).
+
+## 2026-12-24 · ATProtoDrive · Storage v3, shared folders and two modes
+
+Chose: the [storage v3 and shared folders design](superpowers/specs/2026-12-24-drive-storage-v3-and-shared-folders-design.md). Each file or folder becomes its own encrypted record, contents go in separate records and blobs, and one `head` record is replaced on every commit. It works in two modes that share one format. Mode 1 needs only each person's account server and is built first. Mode 2 adds an optional service, which anyone can host, for large groups and bulk storage.
+
+- **Confirmed by Josh:** new drives are always encrypted, sharing publishes a record that shows an account uses it (after a notice), and the two modes.
+- **Provisional:** the other decisions, D1 to D13, are listed in the design. iroh is one of them: an optional shortcut for downloads between Macs on one network, never a replacement for the server.
+- **Tested first:** the commit rule works on Swan and on the reference server. Swan does not free a blob's bytes after the last record using it is deleted, so it needs a fix before deletion saves space there.
+
+Because: today every rename rewrites the whole file list, deleted files never free space, and shared folders can't be edited by more than one person. Rejected: a server of our own for Mode 1, and iroh as the only transport, because two Macs are rarely awake together.
+
+Reversible until: a build that creates v3 drives ships. Existing drives keep today's format until migration, which is a later stage. Override by: changing the design before the [storage engine plan](superpowers/plans/2026-12-24-drive-storage-v3-engine.md) is merged.
