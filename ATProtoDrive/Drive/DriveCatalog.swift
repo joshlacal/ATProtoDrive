@@ -8,7 +8,7 @@ enum DriveError: LocalizedError, Equatable {
     case tooLarge, unsupportedFile, fileChanged, cannotWrite, invalidArchive, invalidCode
     case unsupportedArchive, noSelection, unsupportedServer, disconnected
     case offlineConflict, syncInProgress, pendingChanges, invalidReaders, unconfirmedShare
-    case vaultLocked, vaultMissing
+    case vaultLocked, vaultMissing, rolledBack
 
     var errorDescription: String? {
         switch self {
@@ -41,6 +41,7 @@ enum DriveError: LocalizedError, Equatable {
         case .disconnected: "Reconnect this account to open its drive."
         case .vaultLocked: "My Drive is end-to-end encrypted with Labyrinth. Enter your 40-character recovery code to unlock it on this Mac."
         case .vaultMissing: "This drive is end-to-end encrypted, but your server no longer reports its encryption record. Drive stopped so nothing is uploaded unencrypted."
+        case .rolledBack: "Your server returned an older copy of this drive than this Mac has already seen. Nothing was changed."
         }
     }
 }

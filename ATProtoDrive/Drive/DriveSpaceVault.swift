@@ -350,22 +350,33 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
     }
 
     func vaultState(for spaceURI: String) throws -> DriveVaultState? {
-        var query = baseQuery(for: spaceURI, service: Self.stateService)
+        guard let data = try data(for: spaceURI, service: Self.stateService) else { return nil }
+        guard let state = DriveVaultState(rawValue: String(decoding: data, as: UTF8.self)) else {
+            throw DriveError.vaultLocked
+        }
+        return state
+    }
+
+    func setVaultState(_ state: DriveVaultState?, for spaceURI: String) throws {
+        try setData(state.map { Data($0.rawValue.utf8) }, for: spaceURI, service: Self.stateService)
+    }
+
+    /// Nil only when nothing is stored. Any other failure throws.
+    func data(for spaceURI: String, service: String) throws -> Data? {
+        var query = baseQuery(for: spaceURI, service: service)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data,
-              let state = DriveVaultState(rawValue: String(decoding: data, as: UTF8.self))
-        else { throw DriveError.vaultLocked }
-        return state
+        guard status == errSecSuccess, let data = result as? Data else { throw DriveError.vaultLocked }
+        return data
     }
 
-    func setVaultState(_ state: DriveVaultState?, for spaceURI: String) throws {
-        let query = baseQuery(for: spaceURI, service: Self.stateService)
-        guard let state else { return try delete(query) }
-        try save(Data(state.rawValue.utf8), query: query)
+    func setData(_ data: Data?, for spaceURI: String, service: String) throws {
+        let query = baseQuery(for: spaceURI, service: service)
+        guard let data else { return try delete(query) }
+        try save(data, query: query)
     }
 
     /// Update in place so a failed write cannot destroy the only stored copy.

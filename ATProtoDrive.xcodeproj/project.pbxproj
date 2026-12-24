@@ -217,6 +217,10 @@
 		E9ADF7ACDFBCEBE9D922AA44 /* DriveV3Keys.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91B9899845C3F13C77C77A6 /* DriveV3Keys.swift */; };
 		E96550EB99B71B146F568CE6 /* DriveV3RecordsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9040FC903D77C6F16DF7F7A /* DriveV3RecordsTests.swift */; };
 		E935535DE44494A724D07234 /* DriveV3Records.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9C93CE194B9C680B3CF4263 /* DriveV3Records.swift */; };
+		E9A700BA1539785438C94CE2 /* DriveV3FakeHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E95BD53F1061744880EF4A1D /* DriveV3FakeHost.swift */; };
+		E911A6FCAACDFE16280281E0 /* DriveV3OpenTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9A1E003C53A5A9E2BD6E7F3 /* DriveV3OpenTests.swift */; };
+		E9E9FE2E0F457E5C5AD69D7C /* DriveV3Host.swift in Sources */ = {isa = PBXBuildFile; fileRef = E95D7BD6AB3DDC7D54E70D39 /* DriveV3Host.swift */; };
+		E92E03569C8712CA082E4DEA /* DriveV3Store.swift in Sources */ = {isa = PBXBuildFile; fileRef = E95C0054540A1B3614F0F7B3 /* DriveV3Store.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -458,6 +462,10 @@
 		E91B9899845C3F13C77C77A6 /* DriveV3Keys.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3Keys.swift; sourceTree = "<group>"; };
 		E9040FC903D77C6F16DF7F7A /* DriveV3RecordsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3RecordsTests.swift; sourceTree = "<group>"; };
 		E9C93CE194B9C680B3CF4263 /* DriveV3Records.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3Records.swift; sourceTree = "<group>"; };
+		E95BD53F1061744880EF4A1D /* DriveV3FakeHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3FakeHost.swift; sourceTree = "<group>"; };
+		E9A1E003C53A5A9E2BD6E7F3 /* DriveV3OpenTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3OpenTests.swift; sourceTree = "<group>"; };
+		E95D7BD6AB3DDC7D54E70D39 /* DriveV3Host.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3Host.swift; sourceTree = "<group>"; };
+		E95C0054540A1B3614F0F7B3 /* DriveV3Store.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3Store.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -574,6 +582,8 @@
 		A10000000000000000000007 /* ATProtoDriveTests */ = {
 			isa = PBXGroup;
 			children = (
+				E9A1E003C53A5A9E2BD6E7F3 /* DriveV3OpenTests.swift */,
+				E95BD53F1061744880EF4A1D /* DriveV3FakeHost.swift */,
 				E9040FC903D77C6F16DF7F7A /* DriveV3RecordsTests.swift */,
 				E9431291C7DAAF622B780209 /* DriveV3KeysTests.swift */,
 				E70000000000000000000501 /* DriveFileProviderEngineTests.swift */,
@@ -885,6 +895,8 @@
 		E993FE2672479E033EB315C8 /* V3 */ = {
 			isa = PBXGroup;
 			children = (
+				E95C0054540A1B3614F0F7B3 /* DriveV3Store.swift */,
+				E95D7BD6AB3DDC7D54E70D39 /* DriveV3Host.swift */,
 				E9C93CE194B9C680B3CF4263 /* DriveV3Records.swift */,
 				E91B9899845C3F13C77C77A6 /* DriveV3Keys.swift */,
 			);
@@ -1075,6 +1087,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E92E03569C8712CA082E4DEA /* DriveV3Store.swift in Sources */,
+				E9E9FE2E0F457E5C5AD69D7C /* DriveV3Host.swift in Sources */,
 				E935535DE44494A724D07234 /* DriveV3Records.swift in Sources */,
 				E9ADF7ACDFBCEBE9D922AA44 /* DriveV3Keys.swift in Sources */,
 				E70000000000000000000102 /* SpacePolicyTypes.swift in Sources */,
@@ -1188,6 +1202,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E911A6FCAACDFE16280281E0 /* DriveV3OpenTests.swift in Sources */,
+				E9A700BA1539785438C94CE2 /* DriveV3FakeHost.swift in Sources */,
 				E96550EB99B71B146F568CE6 /* DriveV3RecordsTests.swift in Sources */,
 				E9174FC8F6F97411D3AA2B95 /* DriveV3KeysTests.swift in Sources */,
 				E70000000000000000000502 /* DriveFileProviderEngineTests.swift in Sources */,
