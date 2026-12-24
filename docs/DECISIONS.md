@@ -153,3 +153,20 @@ Chose: the engine described in the [storage engine plan](superpowers/plans/2026-
 Because: the server gives no usable reason when it refuses a batch, so Drive has to work it out from what is stored. Rejected: deleting contents without a new `head`, which saves one small write but allows the race above.
 
 Reversible until: a build that creates v3 drives ships. Override by: changing `DriveV3Commit.swift`, `DriveV3Store.swift` or `DriveV3Contents.swift` before then.
+
+## 2026-12-24 · ATProtoDrive · Storage v3 in the app, and moving existing drives
+
+Chose: two plans, [storage v3 in the app](superpowers/plans/2026-12-24-drive-storage-v3-app.md) and then [moving existing drives](superpowers/plans/2026-12-24-drive-storage-v3-migration.md) (provisional). The first gives new drives the new format. The second is the only one that touches files people already have, so it starts after the first has been used on two Macs.
+
+- **A save pulls file contents from a source.** Callers used to push blocks first and save the file list afterwards. With v3 that would have needed a second, unencrypted copy of every upload on disk, and progress would have finished before the upload began. The cost is that imports read each file twice.
+- **Block lists become optional in the file list.** A v3 drive keeps them in its contents records. The local library, today's cloud drives and backups still store them, with unchanged formats.
+- **A large import is saved in groups of whole files.** If it stops, what arrived stays and Drive says how much. Today it is all or nothing.
+- **Damaged names, parents and folder loops are repaired for display only.** One bad item can't lock someone out of a drive.
+- **If an account has both an old and a new drive, the old one opens** until it says it has moved. During a move the new one is incomplete.
+- **Only v3 drives get permanent deletion.** Today's cloud format can't delete, and On My Mac is left for later.
+
+Needs Josh: the live sign-in metadata must list `blob:application/octet-stream` before the app asks for it. That is a production change. Shipping the app first would break every sign-in.
+
+Because: the interface, Finder and backups already share one storage boundary, so changing it once is safer than teaching each of them about v3. Rejected: a staging folder for pushed blocks, for the reasons above. Also rejected: one plan for both stages, because a mistake in moving can cost people files and deserves its own review.
+
+Reversible until: a build that creates v3 drives ships. Override by: changing either plan before it is carried out.
