@@ -1,0 +1,116 @@
+# Files and encrypted recovery on Mac
+
+ATProtoDrive manages files on a Mac and in private AT Protocol Spaces. A Space is a collection of records with an access policy enforced by an account server. The app keeps local and cloud libraries separate so you can choose which files leave your Mac. A portable Labyrinth backup can recover file contents when the original Mac and account server are unavailable.
+
+The [storage and backup decision](DECISIONS.md#2026-12-23--atprotodrive--file-workspace-and-recovery) and the [offline sync decision](DECISIONS.md#2026-12-23--atprotodrive--offline-copies-and-conflicts) explain why the app works this way.
+
+## Choose where to work
+
+| Location | What it contains | Who can read it |
+| --- | --- | --- |
+| **On My Mac** | An app-managed library in this Mac’s Application Support directory | Anyone with access to its local files |
+| **My Drive** | One personal Space per account, with optional offline storage | The account and its server. The local offline copy is also readable on disk |
+| **Shared with Me** | Someone else’s selected files at the time they shared them | The sender, authorized readers and the hosting server |
+| **Backups** | Encrypted `.atdlock` files explicitly saved here, plus a separate list of repository packages | A backup needs its own recovery code. Repository packages remain readable on disk |
+| **Activity** | File operations, progress, errors and completed destinations | The Mac user. Destination paths can include filenames |
+
+You can use local files and recovery without signing in. A connected account needs a server with personal Spaces, member-list Spaces and the corresponding record and credential operations. The app does not publish a private file to a public repository when one of these requests fails.
+
+### Bring files from another service
+
+1. Download or export actual files to a folder on the Mac. Convert cloud-native documents, spreadsheets and slides to portable files. A shortcut or web link only preserves the link. Expand downloaded archives first if you want to browse their contents individually.
+2. Open **On My Mac → Files** and choose **Import** (⌘U), or drag the files and folders onto the file area. You can import nested and empty folders. A folder includes hidden files except `.DS_Store`. Review it before uploading or sharing. Links, aliases, macOS document packages and special files need to be removed from the selection or packaged into an ordinary archive first.
+3. Search for a known filename, open a text document, use Space for Quick Look, and save representative files back to a separate folder in Finder. Compare their contents with the originals. The app copies data and modification dates. It does not preserve Finder tags, ACLs, extended attributes, resource forks, executable bits or another provider’s revision history.
+4. To move chosen files online, connect the intended account, open **My Drive** and choose **Create Personal Space**. Select files locally and use **Copy to My Drive**, or **Upload** from Finder in My Drive. Copying between your libraries preserves included versions. Sharing has a narrower scope.
+5. Keep the original export until you have verified the copy and completed a restore drill. There is no Google account connection, continuous Finder folder mirror, Finder File Provider volume, collaborative document editor or mobile client in this Mac app.
+
+### Organize and restore
+
+- Use the toolbar to switch list and grid views, choose a type filter or sort. A column heading changes the list order. Search in Files looks across folders. Recent lists modified files. Search in Starred, Recent and Trash stays within that section.
+- Select one item or multiple items, then use the shortcut menu or selection actions. Move files with the folder picker or by dragging them onto a folder. **Show in Folder** returns to a result’s parent. **Get Info** shows location and version metadata.
+- Open an editable UTF-8 file, or choose **New → Text Document**. The editor accepts up to 4 MiB. Saving creates a version. **Add Version** accepts replacement content from Finder. **Version History** can save an older version to Finder or make it current while preserving the previous one.
+- **Move to Trash** hides an entire subtree. Restoring keeps the parent when available. If the parent is still in Trash, the item returns at the top level. A conflicting name gets a number. Drive has no permanent purge or automatic retention limit.
+- **Save to Finder** writes to a new destination and checks every file block. A selection with multiple roots is grouped into a new folder. Existing files keep their contents. Quick Look uses a private temporary copy, removed on dismissal during normal operation.
+
+### Work offline
+
+In My Drive choose **Keep Offline** to download the whole account library, including previous versions and Trash. The first download must finish before the offline catalog becomes available. Keep a separate encrypted backup if you need to protect against disk loss. **The offline copy stays on this Mac after sign-out.** To remove it, sync pending changes, open **Available offline**, then move the copy to Finder Trash before signing out.
+
+Edits are saved to the offline library first. Opening, editing or refreshing My Drive attempts a sync. **Changes pending** means this Mac still has work to publish. Use **Sync Now** when connectivity returns. The app runs these jobs while open. It does not provide a background synchronization daemon.
+
+When two Macs edit different items the app can merge them. An incompatible change to the same item, colliding names, a missing item, a rollback or hiding someone’s work in Trash can stop the sync. Use **Resolve Changes → Keep Both Copies** to preserve this Mac’s complete version in **On My Mac → Offline copy**, then load the server version. Compare the files and copy back the changes you want. **Save as Copy** protects an open text draft from a stale window.
+
+Choose **Check and Repair Offline Files** to verify the local contents, including old versions. The app downloads a replacement only when the same block is available on the server. This operation leaves the sync point and pending edits unchanged. If a damaged block existed only on this Mac, recover the affected file from a separate backup.
+
+### Share and withdraw a copy
+
+1. Select files and folders. Choose **Share a Copy**, a sending account and the recipient’s handle or decentralized identifier (DID). Check the resolved DID before granting read access.
+2. Drive writes the selected current files to a separate restricted Space. The recipient is added after the file catalog is published. This excludes previous versions, trashed descendants, stars, unselected ancestors and sibling files. Subsequent changes to the originals stay separate.
+3. Copy the `at:space/…` address and send it through a channel you choose. The recipient opens **Shared with Me** and pastes the address if their server has not listed it. The app requests access with the selected account’s Space credential. A recipient can save a copy to their own library.
+4. Open **Shared with Me → Shared by Me → Manage Access** to inspect the member list, copy the address or remove a member. Removal is checked against a fresh listing. A previously issued credential may remain valid until it expires. Recipients keep anything they already downloaded. A partially completed share can leave an owner-only Space or unreferenced blocks. Review it in Spaces before retrying an ambiguous failure.
+
+## Make an encrypted backup
+
+| Choose | Included | Important boundary |
+| --- | --- | --- |
+| **Backups → Back Up Local Files** | Local files, folders, prior versions, stars and Trash | Excludes other accounts and the separate local backup list |
+| **My Drive → Backups → Create Encrypted Backup** | The visible account’s complete current catalog, including history and Trash | An offline copy can contain local changes the server has never seen |
+| **Backups → Back Up from Finder** | The selected files and folder trees at the time of the scan | Reads source files directly without importing a plaintext library. Hidden files are included except `.DS_Store` |
+| **Local Repository Backups → Encrypt Copy** | The verified repository records in a public CAR or a permissioned Space STAR archive | The original `.atprotodrivebackup` package stays unencrypted. Referenced blob payloads may be absent |
+
+1. Choose a source and reveal or copy the freshly generated, 40-character Labyrinth code. Save it separately, such as in a password manager. Confirm that you saved it. **Losing the code can make the backup unrecoverable.** Signing in again cannot replace it. Each backup gets a new code. Match each code to its filename.
+2. Choose **Save to Folder** for a removable drive or another destination you control. **Other Locations** can keep a copy under **Backups on This Mac** or upload encrypted bytes to a configured My Drive when the source is local. A cloud Drive backup can go to a folder or local backups. The app never creates a new Space implicitly for an upload.
+3. Wait for **Saved and verified**. Drive checks the completed encrypted file before publishing it. A My Drive upload also reads each unique uploaded block back before publishing its file entry. Ordinary cloud files and their metadata remain visible to the host. For an encrypted upload the host still sees the generated filename, size, timing and encrypted bytes.
+4. Keep a second copy off the original device. A shelf on the same Mac cannot protect against hardware loss. Backups run on demand. There is no scheduled backup or automatic deletion of old snapshots.
+
+The app does not save a recovery code to its catalog, transfer history or Keychain. The Copy button marks its pasteboard entry as concealed and transient and clears it after a minute if unchanged. Clipboard managers and screen capture may still retain displayed or copied text. Rust clears temporary buffers. Swift strings and operating-system copies have no guaranteed erasure.
+
+## Restore drill
+
+Use a different folder, a fresh Mac user or the temporary Drive sample. The original library, a network connection and a new sign-in are unnecessary once you have the app, archive and matching code.
+
+1. Open an `.atdlock` file in Finder or choose **Backups → Verify or Restore**. You can also open it in My Drive or the local backup list. Enter its code and choose **Verify Backup**. The whole archive must authenticate before the app presents a recovery choice. Verification leaves the library unchanged.
+2. For Drive data, enable **Choose files and folders** to narrow the restore. Search and select files or folders. Folder selections include their descendants. The app recreates parent folders for a nested selection.
+3. **Restore to This Mac** or **Restore Selected** adds a new copy to On My Mac with its history and Trash state. Existing names get numbered siblings. A previously deleted item can be found in Trash. Nothing is uploaded during recovery.
+4. **Save to Finder** writes current files to the destination you choose, skipping Trash and earlier versions. No copy is added to the app’s library. Choose a new folder and compare recovered bytes with known originals.
+5. For repository data, restoring creates a new plaintext local package. ATProtoDrive validates the archive and rebuilds the record index. Open it under Local Repository Backups. This does not write the recovered records to a server.
+
+A wrong code, changed backup, failed authentication, missing block or truncated file stops recovery. Preserve the original archive and try the matching code or another independent copy. If permissions expire or a source changes during a transfer, reselect it and start again. Activity shows interrupted jobs. File and recovery jobs require a fresh choice of access, account or recovery code after interruption.
+
+## Storage and compatibility
+
+- The local catalog lives under `Application Support/ATProtoDrive/Library` inside the app sandbox. `catalog.json` records a versioned hierarchy of UUIDs. `Objects` contains SHA-256-addressed blocks. `Offline/<hash-of-account-DID>` stores per-account copies, and `Encrypted Backups` is the optional local shelf.
+- An import stages immutable blocks and publishes one catalog revision under a file lock. Cloud writes use `at:space/<owner-DID>/blue.catbird.drive.library/self`. A share uses `blue.catbird.drive.share` with a fresh key. `blue.catbird.drive.block` contains at most 384 KiB of binary data. `blue.catbird.drive.revision` uses a 12-digit create-only sequence key and points to the catalog blocks. The reader scans paginated revision keys and verifies the selected record and every requested block. Another writer winning the same revision produces a conflict. A lost response can be accepted only for matching content.
+- The format allows at most 100,000 items, 128 levels, 400,000 block references including history and a 32 MiB catalog. Names allow up to 255 UTF-8 bytes and exclude slash, colon, control characters, empty names and dot path components. The repository package reader has a separate 512 MiB payload limit. Server quotas, filesystem constraints, metadata growth and repeated requests can impose lower practical limits. These limits bound the file format. Practical capacity needs separate measurement.
+- Withdrawn and interrupted data can leave unreferenced objects. Keeping revision history and Trash also consumes space. There is no automatic garbage collection or remote erasure guarantee. Use a backup before moving the only copy of important files.
+- The [Rust bridge](../DriveLabyrinth/src/lib.rs) links the sibling Labyrinth crate without its default features. The [Swift framing code](../ATProtoDrive/Drive/LabyrinthFrames.swift) and [archive reader](../ATProtoDrive/Drive/DriveArchive.swift) implement an application-specific portable format. This file is independent of Labyrinth’s server-assisted chat backup service.
+
+### Encrypted file version 1
+
+The 24-byte header contains seven ASCII bytes `ATDLOCK`, version byte `1` and 16 random salt bytes. The bridge uses the entropy characters from a Labyrinth v2 offline recovery code with Labyrinth’s key derivation function, the salt and context `blue.catbird.drive.archive.v1`. It rejects a server-backed recovery code. Each frame has a four-byte big-endian encrypted length and a Labyrinth-sealed payload. The associated data binds the header, zero-based 64-bit big-endian ordinal, one-byte kind and 32-bit big-endian plaintext length. Version 1 opens the DNDK-GCM suite and limits plaintext frames to 1 MiB.
+
+The authenticated descriptor gives the kind and index length. The encrypted index holds the validated Drive catalog or repository manifest. Drive content follows once per distinct block in sorted digest order. Repository content follows in bounded frames. An authenticated `complete` frame and immediate end of file are mandatory. Names, contents, history and record metadata are inside encrypted frames. File lengths and framing remain observable.
+
+The app verifies the full archive before writing recoverable files, binds the restore to the verified header and index, and checks content again on extraction. A Finder extraction uses the authenticated frame numbers to read file parts in their original order. A full Drive recovery writes blocks and publishes the merged catalog last. Each restore creates new item identifiers. The [independent version 1 fixture](../ATProtoDriveTests/DriveArchiveTests.swift) protects read compatibility when changing the writer or Labyrinth dependency.
+
+## Verification
+
+Run from the ATProtoDrive repository with the [sibling checkouts and toolchains](../README.md#prerequisites). The examples use the shared workspace’s registered `CTL_AGENT` and build slots. A standalone checkout without this control plane can run the underlying commands directly.
+
+```sh
+ctl run --slot xcode -- ./script/build_and_run.sh --drive-fixture --verify
+ctl run --slot xcode -- xcodebuild test -project ATProtoDrive.xcodeproj \
+  -scheme ATProtoDrive -destination 'platform=macOS' CTL_AGENT="$CTL_AGENT"
+ctl run --slot xcode -- ./script/test_swan.sh --jobs 6
+(
+  cd DriveLabyrinth
+  cargo fmt --check
+  ctl run --slot cargo -- cargo clippy --locked --all-targets -- -D warnings
+  ctl run --slot cargo -- cargo test --locked
+)
+```
+
+- The temporary Drive sample uses disposable data. Try a nested restore, export a previous version and compare a Finder folder before and after an encrypted round trip. It skips account restoration. Avoid storing personal files or backups in its temporary library.
+- Set `TEST_RUNNER_ATPROTODRIVE_CAPTURE_SAMPLE=1` for the signed Debug test host to capture just its sample windows into the test result. Set `TEST_RUNNER_ATPROTODRIVE_LIVE_PUBLIC_SMOKE=1` separately for anonymous public enumeration. The interactive OAuth test requires its own explicit opt-in.
+- [The local Swan harness](../script/test_swan.sh) builds the actual Drive storage, file and offline replica sources with the current Petrel client. A separate process runs Swan’s HTTP router with temporary SQLite data and Swan’s pinned Petrel graph. Local test identities sign requests. It checks chunked files, a stale write, two offline replicas, concurrent edits, preserving both changes, a restricted share, read-only membership, signed reads, removal and denied access with a fresh credential. It creates no hosted account or listening service.
+- For hosted qualification, use two designated test accounts on a compatible host. Record server and client revisions and the granted scope. Create a personal Drive, upload a multi-block file, open it on another Mac, edit offline, reconnect, then share a copy with the second account and check removal after credential expiry. Compare a separate offline restore with the originals. The local server and public read checks cannot establish hosted OAuth, cross-host credential behavior, large-library performance or production readiness.

@@ -130,6 +130,8 @@ public struct ContentBrowserView: View {
     @State private var showingAddAccountSheet = false
     @State private var showingOpenRepoSheet = false
     @State private var pendingOpenSpaceURI: String?
+    @Environment(DriveLibrary.self) private var driveLibrary
+    @State private var driveRefreshToken = 0
     @State private var spacesRefreshToken: Int = 0
     @State private var overviewRefreshToken: Int = 0
     @State private var privateStateRefreshToken: Int = 0
@@ -155,8 +157,12 @@ public struct ContentBrowserView: View {
     }
 
     private var currentRefreshAction: BrowserRefreshAction? {
+        if session.selectedSource?.isDrive == true { return BrowserRefreshAction { driveRefreshToken += 1 } }
+        if session.selectedSource == .global(.recovery) { return BrowserRefreshAction { activeBackupStore.reload() } }
         if case .account(let did, let destination) = session.selectedSource {
             switch destination {
+            case .drive, .sharedDrive:
+                return BrowserRefreshAction { driveRefreshToken += 1 }
             case .overview:
                 if accountStore.account(for: did) != nil {
                     return BrowserRefreshAction { overviewRefreshToken += 1 }
@@ -208,6 +214,15 @@ public struct ContentBrowserView: View {
                 switch selectedSource {
                 case .account(let did, let destination):
                     switch destination {
+                    case .drive, .sharedDrive:
+                        if let account = accountStore.account(for: did) {
+                            DriveAccountView(account: account, shared: destination == .sharedDrive, session: session,
+                                             refreshToken: driveRefreshToken, library: driveLibrary, queue: activeTransferQueue)
+                                .id(ObjectIdentifier(account.client))
+                                .id(selectedSource)
+                        } else {
+                            ContentUnavailableView("Account Disconnected", systemImage: "person.crop.circle.badge.exclamationmark")
+                        }
                     case .overview:
                         AccountOverviewView(
                             accountDID: did,
@@ -285,6 +300,13 @@ public struct ContentBrowserView: View {
                     )
                 case .global(let globalDestination):
                     switch globalDestination {
+                    case .localDrive, .localRecent, .localStarred, .localTrash:
+                        DriveWorkspace(session: session, refreshToken: driveRefreshToken, storage: driveLibrary.disk,
+                                       library: driveLibrary, queue: activeTransferQueue)
+                    case .recovery:
+                        DriveRecoveryView(library: driveLibrary, store: activeBackupStore, queue: activeTransferQueue, session: session)
+                    case .localActivity:
+                        ActivityView(transferQueue: activeTransferQueue)
                     case .openPublicRepository:
                         ContentUnavailableView {
                             Label("Open Public Repository", systemImage: "globe")

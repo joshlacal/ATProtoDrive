@@ -511,7 +511,7 @@ public struct BackupService: Sendable {
 
     // MARK: - Atomic Package Publishing
 
-    private func writePackageAtomically(
+    func writePackageAtomically(
         carData: Data,
         snapshot: VerifiedCARSnapshot,
         accessClassification: AccessClassification,

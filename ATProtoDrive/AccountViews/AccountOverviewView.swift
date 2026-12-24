@@ -210,6 +210,20 @@ public struct AccountOverviewView: View {
     private var navigationCards: [(destination: AccountDestination, title: String, subtitle: String, symbol: String, tint: Color)] {
         [
             (
+                .drive,
+                "My Drive",
+                "Organize files in your account’s personal Space.",
+                "icloud",
+                .blue
+            ),
+            (
+                .sharedDrive,
+                "Shared with Me",
+                "Open read-only copies shared with your account.",
+                "person.2",
+                .indigo
+            ),
+            (
                 .publicRecords,
                 "Public Records",
                 "Browse world-readable collections and records stored on your PDS.",

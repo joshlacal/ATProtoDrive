@@ -1,11 +1,12 @@
 import Foundation
 
 public enum AccountDestination: String, CaseIterable, Hashable, Sendable, Codable {
-    case overview, publicRecords, publicBlobs, spaces
+    case drive, sharedDrive, overview, publicRecords, publicBlobs, spaces
     case privateAppState, backups, activity, serverAndAccount
 }
 
 public enum GlobalDestination: String, Hashable, Sendable, Codable {
+    case localDrive, localRecent, localStarred, localTrash, recovery, localActivity
     case openPublicRepository, openSpace, addAccount
 }
 
@@ -13,6 +14,14 @@ public enum BrowserSource: Hashable, Sendable, Codable {
     case account(did: String, destination: AccountDestination)
     case openedPublicRepository(did: String)
     case global(GlobalDestination)
+
+    var isDrive: Bool {
+        switch self {
+        case .account(_, .drive), .account(_, .sharedDrive), .global(.localDrive), .global(.localRecent),
+             .global(.localStarred), .global(.localTrash): true
+        default: false
+        }
+    }
 
     public var stableID: String {
         switch self {
@@ -59,6 +68,9 @@ public struct BrowserPath: Hashable, Sendable, Codable {
     public let source: BrowserSource
     public var components: [ResourceReference]
     public var repositoryDestination: RepositoryBrowserDestination
+    var driveFolder: UUID?
+    var driveSection: String?
+    var driveShareURI: String?
 
     public init(
         source: BrowserSource,

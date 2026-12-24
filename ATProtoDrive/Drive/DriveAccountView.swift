@@ -1,0 +1,214 @@
+import Petrel
+import SwiftUI
+
+struct DriveAccountView: View {
+    let account: AccountStore.Account
+    let shared: Bool
+    let session: BrowserSession
+    let refreshToken: Int
+    let library: DriveLibrary
+    let queue: TransferQueue
+    @Environment(AccountStore.self) private var accounts
+    @State private var address = ""
+    @State private var owned = false
+    @State private var managing: SpaceItem?
+    private var source: BrowserSource { .account(did: account.id, destination: .sharedDrive) }
+    private var opened: SpaceRef? {
+        guard session.path?.source == source, let address = session.path?.driveShareURI else { return nil }
+        return try? SpaceRef(uriString: address)
+    }
+    @State private var error: String?
+
+    var body: some View {
+        content
+            .sheet(item: $managing) { space in
+                DriveShareMembersView(space: space, account: account)
+            }
+    }
+
+    @ViewBuilder private var content: some View {
+        if shared {
+            if let opened, let storage = try? DriveSpaces(account: account).openShare(opened.uriString()) {
+                VStack(spacing: 0) {
+                    HStack {
+                        Button(opened.spaceDID == account.id ? "Shared by Me" : "Shared with Me", systemImage: "chevron.left") {
+                            owned = opened.spaceDID == account.id
+                            session.navigate(to: BrowserPath(source: source))
+                        }
+                        Text(opened.spaceDID).foregroundStyle(.secondary).lineLimit(1).textSelection(.enabled)
+                        Spacer()
+                        if opened.spaceDID == account.id {
+                            Button("Manage Access…", systemImage: "person.2") {
+                                managing = SpaceItem(ref: opened, accountDID: account.id)
+                            }
+                        } else {
+                            Label("Read only", systemImage: "eye")
+                        }
+                    }
+                    .padding(12)
+                    Divider()
+                    DriveWorkspace(session: session, refreshToken: refreshToken, storage: storage, library: library,
+                                   queue: queue, account: account, readOnly: true)
+                        .id(opened.uriString())
+                }
+            } else {
+                shares
+            }
+        } else if let storage = try? DriveSpaces(account: account).personal() {
+            DriveWorkspace(session: session, refreshToken: refreshToken, storage: storage, library: library,
+                           queue: queue, account: account)
+        } else {
+            ContentUnavailableView("Cannot Open My Drive", systemImage: "icloud.slash",
+                                   description: Text("Reconnect your account to continue."))
+        }
+    }
+
+    private var shares: some View {
+        let list = accounts.spaceModel(for: account.id)
+        let sharedSpaces = list.spaces.filter { $0.accountDID == account.id && $0.isOwnAuthority == owned && $0.spaceType == SpaceDriveStorage.shareType }
+        return VStack(alignment: .leading, spacing: 14) {
+            Picker("Copies", selection: $owned) {
+                Text("Shared with Me").tag(false)
+                Text("Shared by Me").tag(true)
+            }.pickerStyle(.segmented).labelsHidden().fixedSize()
+            if owned {
+                Text("Manage shared copies").font(.title2.bold())
+                Text("Check who has access to each copy. Changes to your original files stay private.")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Open a shared copy").font(.title2.bold())
+                Text("Paste the Space address from the sender. Only accounts with permission can open the files.")
+                    .foregroundStyle(.secondary)
+                HStack {
+                    TextField("at:space/…", text: $address)
+                        .textFieldStyle(.roundedBorder)
+                        .onSubmit { open(address) }
+                    Button("Open") { open(address) }.buttonStyle(.borderedProminent).disabled(address.isEmpty)
+                }
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            Divider()
+            if list.isLoading { ProgressView().controlSize(.small) }
+            if let problem = list.error { Text(problem).foregroundStyle(.secondary).textSelection(.enabled) }
+            if sharedSpaces.isEmpty {
+                ContentUnavailableView("No shared copies", systemImage: "person.2",
+                                       description: Text(owned ? "Select files in your drive and choose Share a Copy." : "Some hosts require the sender’s address before a copy appears here."))
+            } else {
+                List(sharedSpaces) { space in
+                    HStack(spacing: 12) {
+                        Button { open(space.ref.uriString()) } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: "folder.badge.person.crop").font(.title2).foregroundStyle(.tint)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(owned ? "Copy · \(space.skey.prefix(8))" : space.authorityDID)
+                                        .fontWeight(.medium).lineLimit(1)
+                                    Text(space.ref.uriString()).font(.caption).foregroundStyle(.secondary)
+                                        .lineLimit(1).truncationMode(.middle)
+                                }
+                                Spacer()
+                            }
+                            .contentShape(.rect)
+                        }
+                        .buttonStyle(.plain)
+                        Button("Copy Address", systemImage: "doc.on.doc") {
+                            _ = PasteboardHelper.copyString(space.ref.uriString())
+                        }.labelStyle(.iconOnly).help("Copy Space address")
+                        if owned {
+                            Button("Manage Access…") { managing = space }
+                        }
+                    }
+                    .buttonStyle(.bordered).padding(.vertical, 5)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(24)
+        .navigationTitle(owned ? "Shared by Me" : "Shared with Me")
+        .task(id: refreshToken) { await list.load(account: account) }
+    }
+
+    private func open(_ uri: String) {
+        do {
+            let ref = try SpaceRef(uriString: uri.trimmingCharacters(in: .whitespacesAndNewlines))
+            _ = try DriveSpaces(account: account).openShare(ref.uriString())
+            self.error = nil
+            if session.path?.source != source { session.navigate(to: BrowserPath(source: source)) }
+            var path = BrowserPath(source: source)
+            path.driveShareURI = ref.uriString()
+            session.navigate(to: path)
+        } catch {
+            self.error = "Enter the full address of a shared ATProtoDrive copy."
+        }
+    }
+}
+
+private struct DriveShareMembersView: View {
+    let space: SpaceItem
+    let account: AccountStore.Account
+    @Environment(\.dismiss) private var dismiss
+    @State private var members: [SpaceMemberEntry]?
+    @State private var selected: SpaceMemberEntry?
+    @State private var busy = false
+    @State private var problem: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Manage Access", systemImage: "person.2").font(.title2.bold())
+            Text(space.ref.uriString()).font(.body.monospaced()).textSelection(.enabled)
+            Text("Removing a reader affects this copy only. They can keep files they saved, and access already granted may last until their credential expires.")
+                .foregroundStyle(.secondary)
+            if let problem { Text(problem).foregroundStyle(.red).textSelection(.enabled) }
+            if let members {
+                if members.isEmpty {
+                    Text("No other accounts are listed.").foregroundStyle(.secondary)
+                } else {
+                    List(members) { member in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(member.did).textSelection(.enabled)
+                                Text(member.write ? "Write access" : member.read ? "Read only" : "No file access")
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Remove…", role: .destructive) { selected = member }
+                                .buttonStyle(.bordered).disabled(busy)
+                        }.padding(.vertical, 5)
+                    }.frame(height: 178)
+                }
+            }
+            HStack {
+                Button("Copy Address") { _ = PasteboardHelper.copyString(space.ref.uriString()) }
+                Button("Refresh") { Task { await refresh() } }.disabled(busy)
+                if busy { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).disabled(busy)
+            }
+        }
+        .padding(24).frame(width: 500)
+        .interactiveDismissDisabled(busy)
+        .task { await refresh() }
+        .alert("Remove access to this copy?", isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }),
+               presenting: selected) { member in
+            Button("Remove Access", role: .destructive) { Task { await refresh(removing: member.did) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { member in
+            Text("Remove \(member.did) from this shared copy. Your own files stay in place.")
+        }
+    }
+
+    @MainActor private func refresh(removing id: String? = nil) async {
+        guard !busy else { return }
+        busy = true
+        problem = nil
+        defer { busy = false }
+        do {
+            let access = try DriveSpaces(account: account).access(to: space.ref)
+            if let id { members = try await access.revoke(id) }
+            else { members = try await access.members() }
+        } catch is CancellationError {}
+        catch {
+            members = nil
+            problem = "Could not confirm current access. Refresh to check the server. " + DriveBrowser.describe(error)
+        }
+    }
+}

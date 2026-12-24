@@ -29,6 +29,9 @@ public struct BackupsView: View {
 
     @Environment(AccountStore.self) private var accountStore: AccountStore?
 
+    @Environment(DriveLibrary.self) private var driveLibrary
+    @Environment(TransferQueue.self) private var driveQueue
+    @State private var encryptedExport: BackupPackageSummary?
     @State private var scopeFilter: ScopeFilter = .allLocal
     @State private var browsingPackage: BackupPackageSummary?
     @State private var showingSpaceBackupSheet: Bool = false
@@ -81,6 +84,10 @@ public struct BackupsView: View {
         }
         .onChange(of: accountDID) { _, _ in
             browsingPackage = nil
+        }
+        .sheet(item: $encryptedExport) { package in
+            DriveArchiveSheet(source: .repository(package, backupStore.service),
+                              library: driveLibrary, store: backupStore, queue: driveQueue)
         }
         .sheet(isPresented: $showingSpaceBackupSheet) {
             if let account, let accountStore {
@@ -220,7 +227,7 @@ public struct BackupsView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Backups")
                     .font(.headline)
-                Text("Verified .atprotodrivebackup packages stored locally on this Mac")
+                Text("Local repository packages are unencrypted. Use Encrypt Copy to protect an export.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -388,6 +395,14 @@ public struct BackupsView: View {
                     .disabled(isVerifying)
 
                     Button {
+                        encryptedExport = package
+                    } label: {
+                        Label("Encrypt Copy…", systemImage: "lock")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
                         backupStore.revealInFinder(package: package)
                     } label: {
                         Label("Reveal in Finder", systemImage: "folder")
@@ -438,6 +453,8 @@ public struct BackupsView: View {
             } label: {
                 Label("Reveal in Finder", systemImage: "folder")
             }
+
+            Button("Encrypt Copy…", systemImage: "lock") { encryptedExport = package }
 
             Button {
                 do {

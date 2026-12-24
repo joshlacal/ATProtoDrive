@@ -15,9 +15,10 @@ FIXTURE_PID_FILE="$DERIVED_DATA/atprotodrive-fixture.pid"
 
 MODE="run"
 FIXTURE=0
+FIXTURE_KIND=public-browser
 
 usage() {
-  echo "usage: $0 [run|--verify|--logs|--telemetry|--debug] [--fixture]" >&2
+  echo "usage: $0 [run|--verify|--logs|--telemetry|--debug] [--fixture|--drive-fixture]" >&2
 }
 
 for argument in "$@"; do
@@ -37,8 +38,13 @@ for argument in "$@"; do
     --debug|debug)
       MODE="debug"
       ;;
+    --drive-fixture|drive-fixture)
+      FIXTURE=1
+      FIXTURE_KIND=drive
+      ;;
     --fixture|fixture)
       FIXTURE=1
+      FIXTURE_KIND=public-browser
       ;;
     -h|--help)
       usage
@@ -85,6 +91,9 @@ build_app() {
     build_arguments+=("CODE_SIGNING_ALLOWED=$ATD_CODE_SIGNING_ALLOWED")
   fi
 
+  if [[ -n "${CTL_AGENT:-}" ]]; then
+    build_arguments+=("CTL_AGENT=$CTL_AGENT")
+  fi
   /usr/bin/xcodebuild "${build_arguments[@]}" build
 
   if [[ ! -x "$APP_EXECUTABLE" ]]; then
@@ -97,7 +106,7 @@ launch_app() {
   if (( FIXTURE )); then
     local existing_pids launched_pids
     existing_pids="$(/usr/bin/pgrep -x "$APP_NAME" 2>/dev/null || true)"
-    /usr/bin/open -n --env ATPROTODRIVE_FIXTURE_MODE=public-browser "$APP_BUNDLE"
+    /usr/bin/open -n --env ATPROTODRIVE_FIXTURE_MODE="$FIXTURE_KIND" "$APP_BUNDLE"
 
     local attempt pid seen
     for attempt in {1..50}; do
@@ -163,7 +172,7 @@ case "$MODE" in
     ;;
   debug)
     if (( FIXTURE )); then
-      /usr/bin/lldb -o "settings set target.env-vars ATPROTODRIVE_FIXTURE_MODE=public-browser" -o run -- "$APP_EXECUTABLE"
+      /usr/bin/lldb -o "settings set target.env-vars ATPROTODRIVE_FIXTURE_MODE=$FIXTURE_KIND" -o run -- "$APP_EXECUTABLE"
     else
       /usr/bin/lldb -o run -- "$APP_EXECUTABLE"
     fi

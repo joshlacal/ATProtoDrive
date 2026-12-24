@@ -57,3 +57,21 @@ Chose: use the current `at:space/` format for new Space addresses and compare pa
 Rejected: reverting the main branch’s wire contract or replacing the full record with its convenience display values. Both could lose the current server’s record structure or misclassify a backup.
 
 Reversible until: merge of `codex/drive-v1-current-spaces`. Override by: retaining the old browser and porting individual features in separate changes.
+
+## 2026-12-23 · ATProtoDrive · File workspace and recovery
+
+The [Drive and recovery plan](drive-and-recovery.md) adds a local library and an opt-in personal Drive to the repository browser. A new installation opens a usable local library. An account owner explicitly creates their personal Space before the first upload. Only that account's personal Space can receive a private Drive write. Sharing copies the selected data into a separate, restricted Space. It never relaxes the personal Space policy.
+
+These choices are provisional. Drive stores content-addressed chunks and create-only numbered snapshots in scoped Space records. The current app grant covers Space records. Public blob staging would require a different grant and an additional exposure review. Creating a revision at a deterministic next key also gives two windows or computers a conflict to resolve on a server with no conditional Space update. Chunk storage costs more requests and record overhead. This is an application format, independent of generated Petrel types.
+
+A small static Rust library links the sibling Labyrinth package. Portable backups use its offline v2 code, a Drive-specific key derivation context, and authenticated frames. The v3 chat recovery service needs a server-held share, which would make offline restoration dependent on chat infrastructure. Drive preserves the existing plaintext repository backup option and labels it separately. Personal Space access controls do not promise encryption from the host.
+
+Reversible until the Drive feature merges. To change the design, replace the Drive storage adapter or the versioned archive codec and update the compatibility tests before shipping the format.
+
+## 2026-12-23 · ATProtoDrive · Offline copies and conflicts
+
+The [Drive and recovery plan](drive-and-recovery.md) also covers working without a network connection. The provisional choice is to let a user explicitly keep a complete, writable copy of their personal Drive on this Mac. The copy includes older versions and Trash. It is stored in the app's sandbox under a separate account directory. The user can continue editing after a failed upload and can export an encrypted backup before reconnecting.
+
+Sync compares the last shared snapshot with the local and server versions. Independent edits can merge. A disagreement over an item or its location stops publication and offers to preserve the offline tree in On My Mac before adopting the cloud copy. A silent last-writer-wins policy could discard offline work. Automatically linking the entire On My Mac library would also upload unrelated files without the user selecting them.
+
+Reversible until the Drive feature merges. To change the scope, restrict offline copies to selected folders and preserve the same per-account checks and conflict tests.

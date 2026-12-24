@@ -1,0 +1,188 @@
+import AppKit
+import Foundation
+import Testing
+@testable import ATProtoDrive
+
+struct DriveTestDirectory {
+    let root: URL
+    var disk: DiskDriveStorage { DiskDriveStorage(root: root.appendingPathComponent("Library")) }
+
+    init() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("atd-test-\(UUID().uuidString)", isDirectory: true)
+        try DiskDriveStorage.makePrivateDirectory(root)
+    }
+
+    func cleanUp() { try? FileManager.default.removeItem(at: root) }
+
+    func file(_ name: String, bytes: Data) throws -> URL {
+        let url = root.appendingPathComponent(name)
+        try DiskDriveStorage.makePrivateDirectory(url.deletingLastPathComponent())
+        try bytes.write(to: url)
+        return url
+    }
+}
+
+@Suite("Drive library")
+struct DriveLibraryTests {
+    @Test func folderCyclesMissingParentsAndDuplicateNamesFailAtomically() throws {
+        var catalog = DriveCatalog()
+        let parent = try catalog.createFolder(named: "Café", parent: nil)
+        let child = try catalog.createFolder(named: "Resources", parent: parent)
+        let sibling = try catalog.createFolder(named: "Resources", parent: nil)
+        let original = catalog
+        #expect(throws: DriveError.invalidLocation) { try catalog.move([parent], into: child) }
+        #expect(throws: DriveError.invalidLocation) { try catalog.move([child], into: UUID()) }
+        #expect(throws: DriveError.duplicateName) { try catalog.move([child], into: nil) }
+        #expect(throws: DriveError.duplicateName) { try catalog.rename(sibling, to: "CAFE\u{301}") }
+        #expect(catalog == original)
+        try catalog.move([child, parent], into: sibling)
+        #expect(catalog.items[child]?.parent == parent)
+        #expect(catalog.items[parent]?.parent == sibling)
+    }
+
+    @Test(arguments: ["", "   ", ".", "..", "/tmp/new", "../name", "a:b", "a\nb", "a\u{0}b", String(repeating: "é", count: 128)])
+    func invalidNames(_ name: String) throws {
+        #expect(throws: DriveError.invalidName) { try DriveFormat.validate(name: name) }
+    }
+
+    @Test func trashKeepsHierarchyAndRestoresWithoutOverwriting() throws {
+        var catalog = DriveCatalog()
+        let folder = try catalog.createFolder(named: "Plans", parent: nil)
+        let child = try catalog.createFolder(named: "Drafts", parent: folder)
+        let hidden = try catalog.createFolder(named: "Old", parent: child)
+        try catalog.trash([hidden])
+        try catalog.trash([child, folder])
+        let nested = try #require(catalog.items[child])
+        #expect(catalog.isTrashed(nested))
+        #expect(nested.trashedAt == nil)
+        #expect(throws: DriveError.invalidLocation) { try catalog.createFolder(named: "New", parent: child) }
+        let fresh = try catalog.createFolder(named: "Plans", parent: nil)
+        try catalog.restore([folder])
+        #expect(catalog.items[fresh]?.name == "Plans")
+        #expect(catalog.items[folder]?.name == "Plans (2)")
+        #expect(catalog.items[child]?.parent == folder)
+        #expect(catalog.items[hidden]?.trashedAt != nil)
+        #expect(try DriveCatalog.decode(catalog.encoded()) == catalog)
+    }
+
+    @Test func twoWindowsCannotOverwriteUnseenChanges() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let left = folder.disk
+        let right = folder.disk
+        var a = try await left.load()
+        var b = try await right.load()
+        _ = try a.createFolder(named: "One", parent: nil)
+        _ = try b.createFolder(named: "Two", parent: nil)
+        let committed = try await left.save(a)
+        await #expect(throws: DriveError.conflict) { try await right.save(b) }
+        #expect(try await right.load() == committed)
+    }
+
+    @Test func nestedImportAndExportPreserveBinaryAndEmptyFiles() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let disk = folder.disk
+        let payload = Data(repeating: 0xe1, count: DriveFormat.blockSize * 2 + 31)
+        _ = try folder.file("Project/Images/Cover.bin", bytes: payload)
+        _ = try folder.file("Project/Empty.txt", bytes: Data())
+        try DiskDriveStorage.makePrivateDirectory(folder.root.appendingPathComponent("Project/Empty Folder"))
+        let imported = try await DriveFiles.importItems([folder.root.appendingPathComponent("Project")],
+                                                        into: nil, catalog: DriveCatalog(), storage: disk)
+        let catalog = try await folder.disk.load()
+        #expect(catalog == imported.catalog)
+        #expect(catalog.items.count == 5)
+        #expect(try catalog.blockSizes().count == 2)
+        let output = try await DriveFiles.export(catalog.projection(of: imported.selection), from: disk, to: folder.root)
+        #expect(output.lastPathComponent == "Project (2)")
+        #expect(try Data(contentsOf: output.appendingPathComponent("Images/Cover.bin")) == payload)
+        #expect(try Data(contentsOf: output.appendingPathComponent("Empty.txt")).isEmpty)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: output.appendingPathComponent("Empty Folder").path).isEmpty)
+    }
+
+    @Test func importingALinkDoesNotFollowItOrPublishPartialContent() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let file = try folder.file("sample.txt", bytes: Data([1]))
+        let link = folder.root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        await #expect(throws: DriveError.unsupportedFile) {
+            try await DriveFiles.importItems([file, link], into: nil, catalog: DriveCatalog(), storage: folder.disk)
+        }
+        #expect(try await folder.disk.load().items.isEmpty)
+    }
+
+    @Test func oldVersionCanBecomeCurrentAndSharingOnlyIncludesTheSelectedVersion() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let disk = folder.disk
+        let first = try await DriveFiles.text("one", named: "notes.txt", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let id = try #require(first.selection.first)
+        let version = try #require(first.catalog.items[id]?.current)
+        var draft = try await DriveFiles.text("two", named: "notes.txt", parent: nil, catalog: first.catalog,
+                                              storage: disk, replacing: id).catalog
+        _ = try draft.createFolder(named: "Private", parent: nil)
+        try draft.star([id], value: true)
+        try draft.restoreVersion(version.id, of: id)
+        let saved = try await disk.save(draft)
+        #expect(saved.items[id]?.versions.count == 3)
+        let shared = try saved.projection(of: [id])
+        #expect(shared.items.count == 1)
+        #expect(shared.items[id]?.starred == false)
+        #expect(shared.items[id]?.versions.count == 1)
+        let current = try #require(shared.items[id]?.current)
+        #expect(current.id != version.id)
+        #expect(try await DriveFiles.read(current, from: disk, maximum: 10) == Data("one".utf8))
+    }
+
+    @Test func corruptedContentNeverBecomesAnExport() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let disk = folder.disk
+        let saved = try await DriveFiles.text("original", named: "all.txt", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let key = try #require(saved.catalog.items.values.first?.current?.blocks.first)
+        try Data("tampered".utf8).write(to: await disk.root.appendingPathComponent("Objects/\(key)"))
+        await #expect(throws: DriveError.invalidBlock) {
+            try await DriveFiles.export(saved.catalog, from: disk, to: folder.root)
+        }
+        #expect(!FileManager.default.fileExists(atPath: folder.root.appendingPathComponent("all.txt").path))
+    }
+
+    @MainActor @Test func boundedThumbnailsCanReadLocalImagesAndIgnoreUntrustedExtensions() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let source = try #require(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 900, pixelsHigh: 450,
+                                                   bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                                   isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+        let pixels = try #require(source.bitmapData)
+        pixels.update(repeating: 196, count: source.bytesPerPlane)
+        let bytes = try #require(source.representation(using: .png, properties: [:]))
+        let url = try folder.file("test.png", bytes: bytes)
+        let imported = try await DriveFiles.importItems([url], into: nil, catalog: DriveCatalog(), storage: folder.disk)
+        let item = try #require(imported.catalog.items.values.first)
+        let loader = DriveThumbnails()
+        let thumbnail = try await loader.image(item, from: folder.disk)
+        #expect(thumbnail?.width == 320)
+        #expect(thumbnail?.height == 160)
+        var inert = item
+        inert.name = "example.svg"
+        #expect(!DriveThumbnails.supports(inert))
+        let tooLarge = DriveVersion(size: 17 * 1024 * 1024, blocks: [])
+        inert.name = "large.jpg"
+        inert.versions = [tooLarge]
+        #expect(!DriveThumbnails.supports(inert))
+    }
+
+    @Test func projectionResolvesCollidingNamesWithoutSharingOtherFolders() throws {
+        var catalog = DriveCatalog()
+        let first = try catalog.createFolder(named: "A", parent: nil)
+        let second = try catalog.createFolder(named: "B", parent: nil)
+        let name = String(repeating: "ü", count: 125) + ".png"
+        let left = try catalog.createFolder(named: name, parent: first)
+        let right = try catalog.createFolder(named: name, parent: second)
+        let shared = try catalog.projection(of: [left, right])
+        #expect(shared.items.count == 2)
+        #expect(shared.items.values.allSatisfy { $0.name.utf8.count <= 255 && $0.parent == nil })
+        #expect(shared.items.values.contains { $0.name.hasSuffix(" (2).png") })
+    }
+}

@@ -1,0 +1,307 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+private struct DriveDrag: Codable, Transferable {
+    let windowID: UUID
+    let ids: Set<UUID>
+
+    static var transferRepresentation: some TransferRepresentation {
+        CodableRepresentation(contentType: UTType(exportedAs: "blue.catbird.atprotodrive.move"))
+    }
+}
+
+extension DriveItem {
+    var displaySize: String { current.map { ByteCountFormatter.string(fromByteCount: $0.size, countStyle: .file) } ?? "—" }
+
+    var canEditText: Bool {
+        !isFolder && (current?.size ?? 0) <= 4 * 1024 * 1024 &&
+            (contentType.conforms(to: .plainText) || ["md", "txt", "csv", "json", "log", "yaml", "toml"].contains(fileExtension))
+    }
+}
+
+struct DriveIcon: View {
+    let item: DriveItem
+    var size: CGFloat = 24
+
+    var body: some View {
+        Group {
+            if item.isFolder {
+                Image(systemName: "folder.fill")
+                    .resizable().scaledToFit()
+                    .foregroundStyle(.cyan.gradient)
+            } else if item.fileExtension == DriveArchive.fileExtension {
+                Image(systemName: "lock.doc.fill")
+                    .resizable().scaledToFit().foregroundStyle(.indigo.gradient)
+            } else {
+                Image(nsImage: NSWorkspace.shared.icon(for: item.contentType))
+                    .resizable().scaledToFit()
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityLabel(item.typeLabel)
+    }
+}
+
+extension DriveWorkspace {
+    var itemsArea: some View {
+        let items = model.visible
+        return Group {
+            if items.isEmpty { emptyView }
+            else if grid { tiles(items) }
+            else { table(items) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(.rect)
+        .overlay {
+            if dropTarget && model.canAdd {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(.tint.opacity(0.09))
+                    .strokeBorder(.tint, style: StrokeStyle(lineWidth: 2, dash: [8]))
+                    .padding(8).allowsHitTesting(false)
+            }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard model.canAdd, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+            model.importFiles(urls)
+            return true
+        } isTargeted: { dropTarget = $0 }
+        .onDeleteCommand {
+            guard !searching, !model.readOnly, !model.selection.isEmpty, model.query.section != .trash else { return }
+            model.trashOrRestore()
+        }
+        .onKeyPress(.space) {
+            guard !searching, let item = model.selected, !item.isFolder, model.query.section != .trash else { return .ignored }
+            if model.preview != nil { model.clearPreview() } else { model.quickLook(item) }
+            return .handled
+        }
+        .onKeyPress(.return) {
+            guard !searching, let item = model.selected, model.query.section != .trash else { return .ignored }
+            open(item)
+            return .handled
+        }
+    }
+
+    private func table(_ items: [DriveItem]) -> some View {
+        @Bindable var model = model
+        return Table(items, selection: $model.selection, sortOrder: $model.query.sortOrder) {
+            TableColumn("Name", sortUsing: DriveOrder(field: .name)) { item in
+                draggable(item) {
+                    HStack(spacing: 9) {
+                        DriveIcon(item: item, size: 26)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(item.name).lineLimit(1).truncationMode(.middle)
+                            if model.query.section != .files || !model.query.term.isEmpty {
+                                Text(path(for: item)).lineLimit(1).truncationMode(.head)
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        if item.starred {
+                            Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
+                                .accessibilityLabel("Starred")
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(.rect)
+                    .frame(minHeight: 38)
+                }
+            }.width(min: 145, ideal: 350)
+            TableColumn("Kind", sortUsing: DriveOrder(field: .kind)) { item in
+                Text(item.typeLabel).lineLimit(1).foregroundStyle(.secondary)
+            }.width(min: 70, ideal: 130, max: 220)
+            TableColumn(model.query.section == .trash ? "Date deleted" : "Date modified", sortUsing: DriveOrder(field: .date)) { item in
+                Text(item.trashedAt ?? item.modified, format: .dateTime.month(.abbreviated).day().year().hour().minute())
+                    .lineLimit(1).foregroundStyle(.secondary)
+            }.width(min: 100, ideal: 184, max: 220)
+            TableColumn("Size", sortUsing: DriveOrder(field: .size)) { item in
+                Text(item.displaySize).monospacedDigit().lineLimit(1)
+                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
+            }.width(min: 60, ideal: 84, max: 124)
+        }
+        .tableStyle(.inset(alternatesRowBackgrounds: false))
+        .contextMenu(forSelectionType: UUID.self) { selected in
+            if selected.isEmpty { addActions } else { actions(selected) }
+        } primaryAction: { selected in
+            if selected.count == 1, let id = selected.first, let item = model.catalog.items[id] { open(item) }
+        }
+    }
+
+    private func tiles(_ items: [DriveItem]) -> some View {
+        GeometryReader { bounds in
+            let columns = max(1, Int((bounds.size.width - 20) / 158))
+            let sizing = GridItem(.flexible(minimum: 72, maximum: 226), spacing: 12)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    LazyVGrid(columns: Array(repeating: sizing, count: columns), spacing: 12) {
+                        ForEach(items) { item in
+                            let selected = model.selection.contains(item.id)
+                            draggable(item) {
+                                VStack(spacing: 7) {
+                                    ZStack(alignment: .topTrailing) {
+                                        DriveThumbnail(model: model, item: item, size: 62)
+                                            .frame(maxWidth: .infinity).frame(height: 80)
+                                        if item.starred {
+                                            Image(systemName: "star.fill").font(.callout)
+                                                .foregroundStyle(.yellow).accessibilityLabel("Starred")
+                                        }
+                                    }
+                                    Text(item.name).lineLimit(1).truncationMode(.middle).fontWeight(.medium)
+                                    Text(item.isFolder ? "Folder" : item.displaySize).font(.caption).foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity).padding(12)
+                                .background(selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.06), in: .rect(cornerRadius: 12))
+                                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? Color.accentColor : Color.clear))
+                                .contentShape(.rect)
+                                .onTapGesture(count: 2) { open(item) }
+                                .onTapGesture { select(item, in: items) }
+                                .contextMenu { actions(selected ? model.selection : [item.id]) }
+                                .accessibilityElement(children: .combine)
+                                .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
+                                .accessibilityAction { open(item) }
+                                .id(item.id)
+                            }
+                        }
+                    }.padding(16)
+                }
+                .focusable()
+                .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { press in
+                    guard !searching, !items.isEmpty else { return .ignored }
+                    let delta = switch press.key {
+                    case .leftArrow: -1
+                    case .rightArrow: 1
+                    case .upArrow: -columns
+                    default: columns
+                    }
+                    let selected = lastSelection.flatMap { model.selection.contains($0) ? $0 : nil } ?? model.selected?.id
+                    let current = items.firstIndex { $0.id == selected }
+                    let next = current.map { min(max(0, $0 + delta), items.count - 1) } ?? 0
+                    select(items[next], in: items)
+                    scroll.scrollTo(items[next].id)
+                    return .handled
+                }
+                .onKeyPress(keys: ["a"]) { press in
+                    guard press.modifiers.contains(.command), !searching else { return .ignored }
+                    model.selection = Set(items.map(\.id))
+                    return .handled
+                }
+                .onExitCommand { model.selection = []; lastSelection = nil }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func draggable(_ item: DriveItem, @ViewBuilder label: () -> some View) -> some View {
+        if model.readOnly || model.query.section == .trash {
+            label()
+        } else {
+            label()
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard model.canAdd, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+                    model.importFiles(urls, into: item.isFolder ? item.id : nil)
+                    return true
+                }
+                .draggable(DriveDrag(windowID: model.windowID, ids: model.selection.contains(item.id) ? model.selection : [item.id]))
+                .dropDestination(for: DriveDrag.self) { payloads, _ in
+                    guard item.isFolder, let payload = payloads.first, payload.windowID == model.windowID else { return false }
+                    model.update("Moving files") { catalog in
+                        try catalog.move(payload.ids, into: item.id)
+                        return []
+                    }
+                    return true
+                }
+        }
+    }
+
+    private func select(_ item: DriveItem, in items: [DriveItem]) {
+        if NSEvent.modifierFlags.contains(.command) {
+            if !model.selection.insert(item.id).inserted { model.selection.remove(item.id) }
+        } else if NSEvent.modifierFlags.contains(.shift), let lastSelection,
+                  let start = items.firstIndex(where: { $0.id == lastSelection }),
+                  let end = items.firstIndex(of: item) {
+            model.selection = Set(items[min(start, end)...max(start, end)].map(\.id))
+        } else { model.selection = [item.id] }
+        lastSelection = item.id
+    }
+
+    private func path(for item: DriveItem) -> String {
+        let parent = model.catalog.ancestors(of: item).map(\.name).joined(separator: "  ›  ")
+        return parent.isEmpty ? (model.readOnly ? "Shared copy" : model.account == nil ? "On My Mac" : "My Drive") : parent
+    }
+
+    private var emptyView: some View {
+        let filtered = !model.query.term.isEmpty || model.query.filter != .all
+        let section = model.query.section
+        let title: String = switch section {
+        case .files: model.query.folder == nil ? "Bring your files together" : "This folder is empty"
+        case .starred: "No starred files"
+        case .recent: "No recent files"
+        case .trash: "Trash is empty"
+        }
+        let hint: String = switch section {
+        case .files: model.account == nil
+            ? "Drop files and folders here, or choose them in Finder. They stay on this Mac."
+            : "Drop files and folders here to upload them to your personal Space."
+        case .starred: "Choose Add to Starred from a file or folder’s shortcut menu."
+        case .recent: "Files you add or change will appear here."
+        case .trash: "Items you move here can be restored to their original folders."
+        }
+        return ContentUnavailableView {
+            Label(filtered ? "No matching items" : title, systemImage: filtered ? "magnifyingglass" : section.icon)
+        } description: {
+            Text(filtered ? "Try another name or remove the file type filter." : hint)
+        } actions: {
+            if filtered {
+                Button("Clear Filters") { model.query.search = ""; model.query.filter = .all }
+            } else if model.canAdd {
+                HStack {
+                    Button(model.account == nil ? "Choose Files…" : "Upload Files…") { chooseFiles() }.buttonStyle(.borderedProminent)
+                    Button("New Folder…") { model.dialog = .newFolder }
+                    if model.account == nil && model.query.folder == nil {
+                        Button("Restore Backup…") { model.dialog = .recover }
+                    }
+                }
+            }
+        }
+    }
+
+    var statusBar: some View {
+        let visible = model.visible
+        return HStack(spacing: 8) {
+            if let busy = model.busy {
+                if let job = model.progress, let total = job.totalBytes, total > 0 {
+                    ProgressView(value: Double(job.bytesCompleted), total: Double(total)).frame(width: 100)
+                    Text(ByteCountFormatter.string(fromByteCount: job.bytesCompleted, countStyle: .file))
+                } else { ProgressView().controlSize(.small) }
+                Text(busy + "…")
+                Button("Cancel") { model.cancel() }.buttonStyle(.link)
+            } else {
+                Text("\(visible.count) \(visible.count == 1 ? "item" : "items")")
+                if !model.selection.isEmpty { Text("·  \(model.selection.count) selected") }
+                Spacer()
+                if model.account != nil && !model.readOnly {
+                    if model.offlineConflict {
+                        Button("Resolve Changes…", systemImage: "exclamationmark.icloud") { model.dialog = .offline }
+                            .buttonStyle(.link)
+                    } else if let status = model.offlineStatus {
+                        Button(status.pending ? "Changes pending" : "Available offline", systemImage: status.pending ? "icloud.and.arrow.up" : "checkmark.icloud") {
+                            model.dialog = .offline
+                        }
+                        .help("Last synced " + status.lastSync.formatted())
+                        .buttonStyle(.link)
+                        Button("Sync Now", systemImage: "arrow.triangle.2.circlepath") { model.sync() }
+                            .labelStyle(.iconOnly).buttonStyle(.borderless).help("Sync My Drive")
+                    } else {
+                        Button("Keep Offline…", systemImage: "icloud.and.arrow.down") { model.dialog = .offline }
+                            .buttonStyle(.link)
+                    }
+                    Divider().frame(height: 14)
+                }
+                Label("Total " + ByteCountFormatter.string(fromByteCount: model.libraryBytes, countStyle: .file),
+                      systemImage: model.account == nil ? "internaldrive" : "icloud")
+                    .help("Current file sizes, including Trash")
+            }
+        }
+        .font(.callout).foregroundStyle(.secondary)
+        .padding(.horizontal, 18).frame(height: 34)
+    }
+}

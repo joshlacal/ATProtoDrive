@@ -1,9 +1,16 @@
 # ATProtoDrive
 
-ATProtoDrive is a native macOS browser for AT Protocol repositories, records and files. Open a public repository by handle or DID without signing in, or connect an account. Public reads use the repository's resolved PDS anonymously.
+ATProtoDrive is a native macOS file manager for local files and permissioned AT Protocol Spaces. Open **On My Mac** to work without an account, or connect a compatible account and create **My Drive** for cloud storage. **Backups** encrypts a Drive library, a Finder selection or an existing repository package with Labyrinth. A backup and its separate recovery code are enough to recover files offline on another Mac.
+
+Start with the [file and recovery guide](docs/drive-and-recovery.md). It covers moving files from another service, sharing, offline conflicts, encryption, restore drills and the limits of this implementation.
 
 ## Available now
 
+- **Files** supports Finder import and export, drag and drop, folders, list and grid views, search, type filters, sorting, stars, recent files, Trash, Quick Look, a UTF-8 text editor and version history.
+- **My Drive** stores content in a personal Space on a compatible server. Keep an offline copy to edit on this Mac and sync later. On My Mac stays separate. Ordinary Drive files are readable by the server.
+- **Sharing** copies selected current files to a separate restricted Space. Open a copy in Shared with Me, or choose Shared by Me to check and remove access.
+- **Encrypted backups** use the sibling Labyrinth library. Save a portable `.atdlock` file to a folder, the app’s local backups or a personal Drive. Verify before restoring, pick individual files and folders, or recover the entire library with versions and Trash.
+- **Repository browser** resolves a handle or decentralized identifier (DID) and reads public data anonymously from the account’s personal data server (PDS). Account tools remain available alongside Drive.
 - **Account Overview:** per-account identity, DID document readiness (`#atproto_pds`, `#atproto_kem`, `#atproto_space_host`), loaded Spaces count, and quick navigation to every account destination.
 - **Public Records:** anonymous collection browsing, paginated record tables, search, sorting, JSON inspector, and owner-only create/edit/delete with atomic compare-and-swap (`swapRecord`) conflict detection when browsing a connected account's own repository.
 - **Public Files:** paginated anonymous blob inventory for opened repositories and connected accounts, file-type and CID search, sorting, metadata inspector, explicit cancellable reference scans, and CIDv1 SHA-256 verified file previews and downloads routed through the durable transfer queue.
@@ -20,13 +27,17 @@ See the [v1 plan index](docs/superpowers/plans/2026-08-23-atprotodrive-v1.md) an
 
 - **macOS 15.0+** (Sequoia)
 - Xcode with a Swift toolchain that supports the `swift-tools-version` in each sibling’s `Package.swift`.
-- Place the [Petrel](https://github.com/joshlacal/Petrel) and [Swan](https://github.com/joshlacal/Swan) checkouts beside `ATProtoDrive`. Xcode resolves them at `../Petrel` and `../Swan`. The offline build was tested with Petrel `bda23aaa` and Swan `c7c665bb` on Xcode 27.2.
+- Put `Petrel`, `Swan`, `labyrinth` and `catbird-atproto` beside `ATProtoDrive`. Xcode resolves the first two Swift packages locally. The Rust bridge uses `../labyrinth` and its sibling path dependencies in `Petrel/rust` and `catbird-atproto/atproto-spaces`.
+- Rust and Cargo supporting edition 2024 and Rust 1.88 or newer. Install the macOS targets needed by Xcode. For a universal build use `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Xcode runs [the bridge build](script/build_labyrinth.sh) with the checked-in Cargo lockfile.
 
 ---
 
 ## Building and Running
 
+For this shared workspace, set `CTL_AGENT` to your registered identity and run Xcode and Swift commands through `ctl run --slot xcode --`. Include the `CTL_AGENT="$CTL_AGENT"` build setting with direct `xcodebuild` commands so the Rust build phase also acquires its Cargo slot. The launch script passes this through. See [verification commands](docs/drive-and-recovery.md#verification) for examples.
+
 ### Xcode
+
 Open `ATProtoDrive.xcodeproj` in Xcode, select the `ATProtoDrive` scheme with the **My Mac** destination, and press **Cmd+R** to build and run.
 
 ### Codex Run / Command Line
@@ -37,7 +48,10 @@ The Codex Run action uses the same script as a local terminal:
 ./script/build_and_run.sh
 ./script/build_and_run.sh --verify
 
-# Offline sample repository; no account restore or live network services
+# Temporary local library with sample files, version history and Trash
+./script/build_and_run.sh --drive-fixture --verify
+
+# Offline sample repository with no account restore or live network services
 ATD_CODE_SIGNING_ALLOWED=NO ./script/build_and_run.sh --fixture --verify
 ```
 
@@ -93,6 +107,8 @@ Petrel owns the vendored Spaces schemas and the generated Swift client. When you
 
 ## Documentation & References
 
+- [Drive and recovery](docs/drive-and-recovery.md)
+- [Storage, recovery and offline sync decisions](docs/DECISIONS.md#2026-12-23--atprotodrive--file-workspace-and-recovery)
 - [Architecture and design specification](docs/superpowers/specs/2026-08-23-atprotodrive-v1-design.md)
 - [Implementation plan index](docs/superpowers/plans/2026-08-23-atprotodrive-v1.md)
 - [Manual browser smoke checks](Scripts/e2e-smoke.md)

@@ -1,0 +1,172 @@
+import Foundation
+import Petrel
+
+private struct ResponseFailure: Error {
+    let endpoint: String
+    let status: Int
+    let reason: String
+}
+
+private actor Router {
+    func request(_ method: String, _ query: [URLQueryItem] = [], body: Data? = nil, owner: Bool = true) throws -> Data {
+        var parts = URLComponents()
+        parts.path = "/xrpc/com.atproto." + method
+        if !query.isEmpty { parts.queryItems = query }
+        guard let uri = parts.string else { throw DriveError.invalidData }
+        try DrivePipe.write(DriveRequest(owner: owner, uri: uri, body: body), to: .standardOutput)
+        guard let response = try DrivePipe.read(DriveResponse.self, from: .standardInput) else { throw DrivePipe.Failure.incomplete }
+        guard (200...299).contains(response.status) else {
+            let error = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any]
+            throw ResponseFailure(endpoint: method, status: response.status, reason: error?["error"] as? String ?? "Unknown")
+        }
+        return response.body
+    }
+
+    func create(_ ref: SpaceRef, personal: Bool) throws {
+        let input = try ComAtprotoSpaceCreateSpace.Input(
+            spaceType: NSID(nsidString: ref.spaceType), skey: RecordKey(keyString: ref.skey),
+            policy: personal ? .comAtprotoPersonalspacePolicy(.init()) : .comAtprotoMemberspacePolicy(.init())
+        )
+        let bytes = try request("space.createSpace", body: JSONEncoder().encode(input))
+        guard try JSONDecoder().decode(ComAtprotoSpaceCreateSpace.Output.self, from: bytes).space == ref else {
+            throw DriveError.wrongPolicy
+        }
+    }
+
+    nonisolated func storage(_ ref: SpaceRef, _ access: SpaceDriveStorage.Access) throws -> SpaceDriveStorage {
+        let owner = access != .reader
+        return try SpaceDriveStorage.make(ref: ref, access: access, policy: {
+            let input = ComAtprotoSpaceGetSpace.Parameters(space: ref)
+            let data = try await self.request("space.getSpace", input.asQueryItems())
+            let info = try JSONDecoder().decode(ComAtprotoSpaceGetSpace.Output.self, from: data)
+            guard info.space == ref else { throw DriveError.wrongPolicy }
+            switch info.policy {
+            case .comAtprotoPersonalspacePolicy: return .personal
+            case .comAtprotoMemberspacePolicy(let member):
+                return .memberList(publicRead: member.publicRead == true, publicWrite: member.publicWrite == true,
+                                   allowedApps: member.allowedApps?.map(\.description) ?? [],
+                                   publishPolicy: member.publishPolicy == true, publishMembers: member.publishMembers == true)
+            default: throw DriveError.wrongPolicy
+            }
+        }, list: { input in
+            do {
+                let data = try await self.request("space.listRecords", input.asQueryItems(), owner: owner)
+                return try JSONDecoder().decode(ComAtprotoSpaceListRecords.Output.self, from: data)
+            } catch let error as ResponseFailure where owner && error.reason == "RepoNotFound" && input.cursor == nil {
+                return .init(records: [])
+            }
+        }, get: { input in
+            let data = try await self.request("space.getRecord", input.asQueryItems(), owner: owner)
+            return try JSONDecoder().decode(ComAtprotoSpaceGetRecord.Output.self, from: data)
+        }, create: { input in
+            let data = try await self.request("space.createRecord", body: JSONEncoder().encode(input), owner: owner)
+            return try JSONDecoder().decode(ComAtprotoSpaceCreateRecord.Output.self, from: data)
+        })
+    }
+}
+
+@main
+struct DriveRoundTrip {
+    static func main() async {
+        do { try await exercise() } catch {
+            FileHandle.standardError.write(Data("Drive ↔ Swan FAILED · \(error)\n".utf8))
+            exit(1)
+        }
+    }
+
+    static func exercise() async throws {
+        let owner = CommandLine.arguments[1], reader = try DID(didString: CommandLine.arguments[2])
+        let root = URL(filePath: CommandLine.arguments[3])
+        let router = Router()
+        let ref = try SpaceRef(spaceDID: owner, spaceType: SpaceDriveStorage.personalType, skey: "self")
+        try await router.create(ref, personal: true)
+        let drive = try router.storage(ref, .personal)
+        let initial = try await drive.load()
+        guard initial.items.isEmpty else { throw DriveError.invalidData }
+        let input = root.appendingPathComponent("sample.bin")
+        let bytes = Data(repeating: 0x52, count: DriveFormat.blockSize + 47)
+        try bytes.write(to: input)
+        let imported = try await DriveFiles.importItems([input], into: nil, catalog: initial, storage: drive)
+        let loaded = try await drive.load()
+        guard loaded == imported.catalog, let current = loaded.items.values.first?.current,
+              try await DriveFiles.read(current, from: drive, maximum: bytes.count) == bytes else { throw DriveError.invalidBlock }
+        var draft = loaded
+        let parent = try draft.createFolder(named: "Project", parent: nil)
+        try draft.move(imported.selection, into: parent)
+        let moved = try await drive.save(draft)
+        guard try await drive.load() == moved else { throw DriveError.invalidData }
+        guard try await drive.store(Data(bytes.prefix(DriveFormat.blockSize))) == current.blocks.first else { throw DriveError.invalidBlock }
+        do {
+            _ = try await drive.save(loaded)
+            throw DriveError.invalidData
+        } catch DriveError.conflict {}
+
+        try await offlineRoundTrip(drive, owner: owner, root: root, parent: parent)
+
+        let share = try SpaceRef(spaceDID: owner, spaceType: SpaceDriveStorage.shareType, skey: "sample")
+        try await router.create(share, personal: false)
+        let outgoing = try router.storage(share, .outgoing)
+        let selection = try moved.projection(of: imported.selection)
+        let copied = try await DriveCopy.transfer(selection, from: drive, to: outgoing, catalog: DriveCatalog(), parent: nil)
+        let incoming = try router.storage(share, .reader)
+        try await expectDenied(incoming)
+        let membership = ComAtprotoMemberspacePutMembers.Input(space: share, members: [.init(did: reader, read: true, write: false)])
+        _ = try await router.request("memberspace.putMembers", body: JSONEncoder().encode(membership))
+        let access = try DriveShareAccess(ref: share, owner: owner, validate: { try await outgoing.checkPolicy() }, list: { input in
+            let listing = try await router.request("memberspace.listMembers", input.asQueryItems())
+            return try JSONDecoder().decode(ComAtprotoMemberspaceListMembers.Output.self, from: listing)
+        }, remove: { input in
+            _ = try await router.request("memberspace.removeMembers", body: JSONEncoder().encode(input))
+        })
+        let entries = try await access.members()
+        guard let grant = entries.first(where: { $0.did == reader.description }), grant.read, !grant.write else {
+            throw DriveError.wrongPolicy
+        }
+        let fetched = try await incoming.load()
+        guard fetched == copied.catalog, let shared = fetched.items.values.first?.current,
+              try await DriveFiles.read(shared, from: incoming, maximum: bytes.count) == bytes else { throw DriveError.invalidBlock }
+        guard try await access.revoke(reader.description).isEmpty else { throw DriveError.wrongPolicy }
+        try await expectDenied(incoming)
+    }
+
+    private static func offlineRoundTrip(_ drive: SpaceDriveStorage, owner: String, root: URL, parent: UUID) async throws {
+        let first = DriveReplica(root: root.appendingPathComponent("Mac A"), account: owner)
+        let second = DriveReplica(root: root.appendingPathComponent("Mac B"), account: owner)
+        let a = try await first.sync(with: drive, owner: owner, enable: true)
+        let b = try await second.sync(with: drive, owner: owner, enable: true)
+        let notes = try await DriveFiles.text("On the train", named: "Journey.txt", parent: parent, catalog: a.catalog, storage: first)
+        guard let id = notes.selection.first else { throw DriveError.missing }
+        _ = try await DriveFiles.text("At home", named: "House.txt", parent: parent, catalog: b.catalog, storage: second)
+        _ = try await first.sync(with: drive, owner: owner)
+        let joined = try await second.sync(with: drive, owner: owner)
+        let refreshed = try await first.sync(with: drive, owner: owner)
+        guard !joined.status.pending, refreshed.catalog.items == joined.catalog.items, joined.catalog.items.count == 4,
+              let version = joined.catalog.items[id]?.current,
+              try await DriveFiles.read(version, from: second, maximum: 1024) == Data("On the train".utf8)
+        else { throw DriveError.invalidData }
+
+        // Both edits target one file. Publishing the second one silently would lose work.
+        _ = try await DriveFiles.text("At the office", named: "Journey.txt", parent: parent, catalog: refreshed.catalog, storage: first, replacing: id)
+        _ = try await DriveFiles.text("On the bus", named: "Journey.txt", parent: parent, catalog: joined.catalog, storage: second, replacing: id)
+        _ = try await first.sync(with: drive, owner: owner)
+        do {
+            _ = try await second.sync(with: drive, owner: owner)
+            throw DriveError.invalidData
+        } catch DriveError.offlineConflict {}
+        let local = DiskDriveStorage(root: root.appendingPathComponent("Preserved"))
+        let recovered = try await second.preserveAndRefresh(with: drive, owner: owner, library: local)
+        let preserved = try await local.load()
+        guard let saved = preserved.items.values.first(where: { $0.name == "Journey.txt" })?.current,
+              let remote = recovered.catalog.items[id]?.current, !recovered.status.pending,
+              try await DriveFiles.read(saved, from: local, maximum: 1024) == Data("On the bus".utf8),
+              try await DriveFiles.read(remote, from: second, maximum: 1024) == Data("At the office".utf8)
+        else { throw DriveError.invalidData }
+    }
+
+    private static func expectDenied(_ storage: SpaceDriveStorage) async throws {
+        do {
+            _ = try await storage.load()
+            throw DriveError.invalidData
+        } catch let error as ResponseFailure where ["SpaceNotFound", "RepoNotFound", "NotAuthorized", "Forbidden"].contains(error.reason) {}
+    }
+}

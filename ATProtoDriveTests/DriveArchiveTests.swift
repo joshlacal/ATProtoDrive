@@ -1,0 +1,337 @@
+import Foundation
+import Testing
+@testable import ATProtoDrive
+
+@Suite("Portable Labyrinth backups")
+struct DriveArchiveTests {
+    /// Public, synthetic compatibility vector written by a standalone Rust
+    /// caller of the bridge. Future writers or Labyrinth upgrades must keep
+    /// reading this version, even if both sides of a round trip change together.
+    @Test func opensIndependentV1Fixture() async throws {
+        let harness = try DriveTestDirectory()
+        defer { harness.cleanUp() }
+        let code = "20LC ZD9E E37Z W3DN TV6M E8H6 TKNT D46N C9P1 2TJQ"
+        let encoded = """
+        QVRETE9DSwFQdWJsaWMgdGVzdCBmaWxlAAAAawIVslzSS+y+2HD5AyETDNZS9PFnW6ZMKN4+Yf/tRjvUpUpiHYfCTR4xX/xXyFvF
+        dOx9yVJ/j2gEhSSPf6WyTVL0NDi9Jx4K5+iallf3Kqf4epilYF/A2VKHiX1FGzsgo+KEWWvM/IeWxBYqAAABgQKkMnaTEQEAVNix
+        +x1oatZKUQ80+i+dgt/O2opU9jipTvPiCUDXBtSDkLs/qh1ZcTT86iKrugNkoQ8xRVD7k7O0/ByEvIWePD8GWzulUg27RASbNptf
+        OTPlWJ84YEO0rlRX+2gvzSdWCulmxQFRjnpLIi2Z6uRi9G4jbqncDJHO+y9ZnXl8IDx8V2ED/4t1hORC8FtPfZpTVwep/X0RKjCz
+        kxBGPV0NK+DwNLrIT+na4ZZT6hHlXGfSFdwPSZYlITcTRp4Y5443S5ftpMdwhrON0lwiL+Xx9W7o23FaKN6RPTg7zHWHtw0w9lfu
+        CMrbsYbxpzUsLnrMrZqENIBgssyvxv4sMeHFykPpqM2YgBcQryFjPIuoe+AdGg1QY85ARM3pYBzSI3njQH9/X7lFiDVHSXLqvbTR
+        7rcrBx85b5yOrasSQ1DkGGoq5i+17Rr0ieYUvIKmorW69K1b+akU/DRakVim1eYrUvcaNF9YDXSskU2sRSrV3uaF03TpFw/QnFMA
+        AACMAnfSfnrEmipCyIvY4d6P3oNfdd4o6QLMYZ2Ms0+jlV2I1Lj8BEnZfO6LlwSBzltjuWy1KTNzQe/IPN5Bu2xmiIf0alKBqZoA
+        EtQKHkjv25Y1nhDT/EC0sfX91YJLiCRgbmUhP40tq8s8u6a39cPlMsZvQ1+asqIk1a5+ALpONIEV48CrJfmN24JhIlcAAABRAja9
+        SgprXBkVJthvjcxeeLmLWBnEyWRk+0hWdhplkQC+NLvTM1C1O/w+5bSdEDQ0C5QS1/lDE7gHXjcupM80SXEW40GjbEiPwNQFpAwT
+        2Ro0
+        """
+        let data = try #require(Data(base64Encoded: encoded, options: .ignoreUnknownCharacters))
+        let url = try harness.file("Public-v1.atdlock", bytes: data)
+        let verified = try await DriveArchive.inspect(url, code: code)
+        #expect(verified.count == 1)
+        let result = try await DriveArchive.extract(url, code: code, verified: verified, to: harness.root)
+        #expect(result.lastPathComponent == "Read me.txt")
+        #expect(try Data(contentsOf: result) == Data("These are the contents of the public ATProtoDrive v1 test fixture.\n".utf8))
+    }
+
+    @Test func finderOpensOnlyLocalEncryptedFiles() throws {
+        let file = URL(filePath: "/tmp/Backup.ATDLOCK")
+        #expect(DriveArchive.OpenFile(file)?.url == file)
+        #expect(DriveArchive.OpenFile(URL(filePath: "/tmp/Other.car")) == nil)
+        #expect(DriveArchive.OpenFile(try #require(URL(string: "https://example.com/Backup.atdlock"))) == nil)
+    }
+
+    @Test func fullRestoreOnCleanDiskPreservesAllVersionsAndTrash() async throws {
+        let a = try DriveTestDirectory()
+        let b = try DriveTestDirectory()
+        defer { a.cleanUp(); b.cleanUp() }
+        let first = try await DriveFiles.text("first edition", named: "Secret.txt", parent: nil, catalog: DriveCatalog(), storage: a.disk)
+        let id = try #require(first.selection.first)
+        let replacement = try a.file("second", bytes: Data(repeating: 0x15, count: DriveFormat.blockSize + 12))
+        var changes = try await DriveFiles.importItems([replacement], into: nil, catalog: first.catalog,
+                                                       storage: a.disk, replacing: id).catalog
+        let folder = try changes.createFolder(named: "Only here", parent: nil)
+        try changes.star([id], value: true)
+        try changes.trash([folder])
+        let source = try await a.disk.save(changes)
+        let code = try LabyrinthFrames.generateCode()
+        #expect(code.split(separator: " ").count == 10)
+        let file = try await DriveArchive.export(.drive(source, a.disk), code: code, to: a.root)
+        let data = try Data(contentsOf: file)
+        for secret in [code, "Secret.txt", "Only here", "first edition", id.uuidString] {
+            #expect(data.range(of: Data(secret.utf8)) == nil)
+        }
+        let summary = try await DriveArchive.inspect(file, code: code)
+        #expect(summary.count == 2)
+        #expect(summary.bytes == DriveFormat.blockSize + 12)
+        let restored = try await DriveArchive.restore(file, code: code, to: b.disk, repositories: b.root)
+        guard case .drive(let result) = restored else { Issue.record("Expected Drive library"); return }
+        let loaded = try await b.disk.load()
+        #expect(result.catalog == loaded)
+        let text = try #require(loaded.items.values.first { $0.name == "Secret.txt" })
+        #expect(text.starred && text.versions.count == 2)
+        #expect(loaded.items.values.contains { $0.name == "Only here" && $0.trashedAt != nil })
+        #expect(try await DriveFiles.read(text.versions[0], from: b.disk, maximum: 1024) == Data("first edition".utf8))
+        #expect(try await DriveFiles.read(text.versions[1], from: b.disk, maximum: 1_000_000) == Data(contentsOf: replacement))
+        _ = try await DriveArchive.restore(file, code: code, to: b.disk, repositories: b.root)
+        let merged = try await b.disk.load()
+        #expect(merged.items.count == 4)
+        #expect(merged.items.values.contains { $0.name == "Secret (2).txt" })
+        #expect(merged.items[text.id] == text)
+    }
+
+    @Test func wrongCodeBadHeaderCorruptionTruncationAndTrailingDataCannotPublish() async throws {
+        let source = try DriveTestDirectory()
+        let target = try DriveTestDirectory()
+        defer { source.cleanUp(); target.cleanUp() }
+        let result = try await DriveFiles.text("payload", named: "notes.txt", parent: nil, catalog: DriveCatalog(), storage: source.disk)
+        let code = try LabyrinthFrames.generateCode()
+        let file = try await DriveArchive.export(.drive(result.catalog, source.disk), code: code, to: source.root)
+        let other = try LabyrinthFrames.generateCode()
+        await #expect(throws: DriveError.invalidArchive) {
+            try await DriveArchive.restore(file, code: other, to: target.disk, repositories: target.root)
+        }
+        let original = try Data(contentsOf: file)
+        var damaged = [Data(original.dropLast()), Data(original.dropLast(85)), original + Data([0])]
+        for index in [0, 10, 24, 28, original.count / 2, original.count - 1] {
+            var bad = original
+            bad[index] ^= 0xff
+            damaged.append(bad)
+        }
+        for data in damaged {
+            let url = try source.file("damaged.atdlock", bytes: data)
+            await #expect(throws: (any Error).self) {
+                try await DriveArchive.restore(url, code: code, to: target.disk, repositories: target.root)
+            }
+        }
+        #expect(try await target.disk.load() == DriveCatalog())
+        #expect(try FileManager.default.contentsOfDirectory(atPath: target.root.path).isEmpty)
+    }
+
+    @Test func swapOfEqualSizedFramesIsRejectedAndEmptyDriveIsValid() async throws {
+        let a = try DriveTestDirectory()
+        defer { a.cleanUp() }
+        let code = try LabyrinthFrames.generateCode()
+        let empty = try await DriveArchive.export(.drive(DriveCatalog(), a.disk), code: code, to: a.root)
+        #expect(try await DriveArchive.inspect(empty, code: code).bytes == 0)
+        let data = Data(repeating: 0x41, count: DriveFormat.blockSize) + Data(repeating: 0x42, count: DriveFormat.blockSize)
+        let input = try a.file("two-parts", bytes: data)
+        let saved = try await DriveFiles.importItems([input], into: nil, catalog: DriveCatalog(), storage: a.disk)
+        let archive = try await DriveArchive.export(.drive(saved.catalog, a.disk), code: code, to: a.root)
+        var contents = try Data(contentsOf: archive)
+        var start = 24
+        for _ in 0..<2 {
+            let size = contents[start..<start+4].reduce(0) { ($0 << 8) | Int($1) }
+            start += 4 + size
+        }
+        let frameSize = DriveFormat.blockSize + LabyrinthFrames.overhead + 4
+        let first = contents.subdata(in: start..<start + frameSize)
+        let second = contents.subdata(in: start + frameSize..<start + 2 * frameSize)
+        contents.replaceSubrange(start..<start + 2 * frameSize, with: second + first)
+        let bad = try a.file("reordered.atdlock", bytes: contents)
+        await #expect(throws: DriveError.invalidArchive) { try await DriveArchive.inspect(bad, code: code) }
+    }
+
+    @Test func failedExportLeavesNoPartialArchive() async throws {
+        let a = try DriveTestDirectory()
+        defer { a.cleanUp() }
+        await #expect(throws: DriveError.invalidCode) {
+            try await DriveArchive.export(.drive(DriveCatalog(), a.disk), code: "not a recovery code", to: a.root)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: a.root.path).isEmpty)
+    }
+    @Test func encryptedSpaceUploadRestoresOnANewMacWithoutOriginalAccount() async throws {
+        let source = try DriveTestDirectory()
+        let destination = try DriveTestDirectory()
+        defer { source.cleanUp(); destination.cleanUp() }
+        let project = try source.file("private folder/private.txt", bytes: Data("offline copy".utf8))
+        let saved = try await DriveFiles.importItems([project.deletingLastPathComponent()], into: nil, catalog: DriveCatalog(), storage: source.disk)
+        let space = DriveTestSpace()
+        let code = try LabyrinthFrames.generateCode()
+        let name = try await DriveArchive.exportToDrive(.drive(saved.catalog, source.disk), code: code, target: space.drive())
+        #expect(name.hasSuffix(".atdlock"))
+        let view = try await space.drive().load()
+        #expect(view.items.count == 1)
+        let item = try #require(view.items.values.first)
+        #expect(item.name == name)
+        let version = try #require(item.current)
+        let attachment = DriveArchive.Attachment(name: item.name, version: version, storage: space.drive())
+        let encrypted = try await attachment.materialize(in: destination.root)
+        let bytes = try Data(contentsOf: encrypted)
+        #expect(bytes.range(of: Data("private folder".utf8)) == nil)
+        #expect(bytes.range(of: Data("offline copy".utf8)) == nil)
+        _ = try await DriveArchive.restore(encrypted, code: code, to: destination.disk, repositories: destination.root)
+        let recovered = try await destination.disk.load()
+        let restoredFile = try #require(recovered.items.values.first { $0.name == "private.txt" })
+        #expect(recovered.ancestors(of: restoredFile).first?.name == "private folder")
+        let restoredVersion = try #require(restoredFile.current)
+        #expect(try await DriveFiles.read(restoredVersion, from: destination.disk, maximum: 1000) == Data("offline copy".utf8))
+    }
+
+    @Test func verifiedSelectionRestoresParentsAndHistoryWithoutWritingOtherContents() async throws {
+        let a = try DriveTestDirectory(), b = try DriveTestDirectory()
+        defer { a.cleanUp(); b.cleanUp() }
+        var start = DriveCatalog()
+        let parent = try start.createFolder(named: "Project", parent: nil)
+        let saved = try await DriveFiles.text("first", named: "Notes.txt", parent: parent, catalog: start, storage: a.disk)
+        let notes = try #require(saved.selection.first)
+        let revision = try await DriveFiles.text("second", named: "Notes.txt", parent: parent, catalog: saved.catalog, storage: a.disk, replacing: notes)
+        let other = try await DriveFiles.text("ignored", named: "Elsewhere.txt", parent: parent, catalog: revision.catalog, storage: a.disk)
+        let otherID = try #require(other.selection.first)
+        let unrelated = try #require(other.catalog.items[otherID]?.current)
+        var trashed = other.catalog
+        try trashed.trash([parent])
+        let catalog = try await a.disk.save(trashed)
+        let code = try LabyrinthFrames.generateCode()
+        let url = try await DriveArchive.export(.drive(catalog, a.disk), code: code, to: a.root)
+        let verified = try await DriveArchive.inspect(url, code: code)
+        #expect(verified.catalog == catalog)
+        _ = try await DriveArchive.restore(url, code: code, to: b.disk, repositories: b.root, verified: verified, selection: [notes])
+        let restored = try await b.disk.load()
+        let item = try #require(restored.items.values.first(where: { $0.name == "Notes.txt" }))
+        #expect(restored.items.count == 2)
+        #expect(restored.ancestors(of: item).map(\.name) == ["Project"])
+        #expect(restored.isTrashed(item))
+        #expect(item.versions.count == 2)
+        #expect(try await DriveFiles.read(item.versions[0], from: b.disk, maximum: 15) == Data("first".utf8))
+        #expect(await !b.disk.contains(unrelated))
+        #expect(try catalog.recoverySelection([parent, notes]).items.count == 3)
+    }
+
+    @Test func restoreRejectsAnotherValidFileAfterConfirmation() async throws {
+        let a = try DriveTestDirectory(), b = try DriveTestDirectory()
+        defer { a.cleanUp(); b.cleanUp() }
+        let code = try LabyrinthFrames.generateCode()
+        let first = try await DriveArchive.export(.drive(DriveCatalog(), a.disk), code: code, to: a.root)
+        let second = try await DriveArchive.export(.drive(DriveCatalog(), a.disk), code: code, to: a.root)
+        let confirmed = try await DriveArchive.inspect(first, code: code)
+        await #expect(throws: DriveError.fileChanged) {
+            try await DriveArchive.restore(second, code: code, to: b.disk, repositories: b.root, verified: confirmed)
+        }
+        #expect(try await b.disk.load().revision == 0)
+    }
+
+    @Test func finderBackupIsDirectAndPreservesFoldersDatesAndHiddenFiles() async throws {
+        let source = try DriveTestDirectory(), target = try DriveTestDirectory()
+        defer { source.cleanUp(); target.cleanUp() }
+        let bytes = Data(repeating: 0x37, count: DriveFormat.blockSize + 51)
+        let original = try source.file("Field work/Original.bin", bytes: bytes)
+        let folder = original.deletingLastPathComponent()
+        let date = Date(timeIntervalSince1970: 1_735_689_600)
+        try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: original.path)
+        _ = try source.file("Field work/Second.bin", bytes: bytes)
+        _ = try source.file("Field work/.settings", bytes: Data("hidden sample".utf8))
+        _ = try source.file("Field work/Empty.txt", bytes: Data())
+        _ = try source.file("Field work/.DS_Store", bytes: Data())
+        try DiskDriveStorage.makePrivateDirectory(folder.appendingPathComponent("Empty folder"))
+        let code = try LabyrinthFrames.generateCode()
+        let archive = try await DriveArchive.export(.finder([folder]), code: code, to: folder)
+        let info = try await DriveArchive.inspect(archive, code: code)
+        #expect(info.count == 6)
+        #expect(try info.catalog?.blockSizes().count == 3)
+        #expect(!FileManager.default.fileExists(atPath: source.root.appendingPathComponent("Library").path))
+        let encrypted = try Data(contentsOf: archive)
+        #expect(encrypted.range(of: Data("Original.bin".utf8)) == nil)
+        #expect(encrypted.range(of: Data("hidden sample".utf8)) == nil)
+        #expect(encrypted.count < 2 * bytes.count)
+        #expect(try Data(contentsOf: original) == bytes)
+        _ = try await DriveArchive.restore(archive, code: code, to: target.disk, repositories: target.root, verified: info)
+        let restored = try await target.disk.load()
+        let output = try await DriveFiles.export(restored, from: target.disk, to: target.root)
+        let exported = output.appendingPathComponent("Original.bin")
+        #expect(try Data(contentsOf: exported) == bytes)
+        #expect(try exported.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate == date)
+        #expect(try Data(contentsOf: output.appendingPathComponent(".settings")) == Data("hidden sample".utf8))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: output.appendingPathComponent("Empty folder").path).isEmpty)
+    }
+
+    @Test func finderBackupRefusesAnEditedSourceAndLeavesNoPartialOutput() async throws {
+        let source = try DriveTestDirectory(), target = try DriveTestDirectory()
+        defer { source.cleanUp(); target.cleanUp() }
+        let url = try source.file("Project.txt", bytes: Data("Before".utf8))
+        let (catalog, references) = try await DriveFiles.finderSnapshot([url])
+        try Data("After!".utf8).write(to: url, options: .atomic)
+        let code = try LabyrinthFrames.generateCode()
+        await #expect(throws: DriveError.fileChanged) {
+            try await DriveArchive.export(.drive(catalog, references), code: code, to: target.root)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: target.root.path).isEmpty)
+    }
+
+    @Test func failedCloudReadbackDoesNotPublishAnEncryptedFile() async throws {
+        let source = try DriveTestDirectory(), target = try DriveTestDirectory()
+        defer { source.cleanUp(); target.cleanUp() }
+        let url = try source.file("Sample.txt", bytes: Data("check my upload".utf8))
+        let damaged = UnverifiedUpload(disk: target.disk)
+        let code = try LabyrinthFrames.generateCode()
+        await #expect(throws: DriveError.invalidBlock) {
+            try await DriveArchive.exportToDrive(.finder([url]), code: code, target: damaged)
+        }
+        #expect(try await target.disk.load().revision == 0)
+    }
+
+    @Test func shelfListsOnlyLocalEncryptedFilesAndNeverFollowsLinks() async throws {
+        let source = try DriveTestDirectory()
+        defer { source.cleanUp() }
+        let shelf = DriveBackupShelf(root: source.root.appendingPathComponent("Backups"))
+        #expect(try await shelf.list().isEmpty)
+        let folder = try await shelf.directory()
+        let code = try LabyrinthFrames.generateCode()
+        let url = try await DriveArchive.export(.drive(DriveCatalog(), source.disk), code: code, to: folder)
+        _ = try source.file("Backups/document.txt", bytes: Data("ordinary file".utf8))
+        _ = try source.file("Backups/.unfinished.partial", bytes: Data())
+        try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("shortcut.atdlock"), withDestinationURL: url)
+        try DiskDriveStorage.makePrivateDirectory(folder.appendingPathComponent("folder.atdlock"))
+        let entries = try await shelf.list()
+        #expect(entries.map(\.url) == [url])
+        #expect(try entries.first?.size == Int64(Data(contentsOf: url).count))
+        #expect(try await DriveArchive.inspect(url, code: code).count == 0)
+    }
+
+    @Test func finderRecoveryStreamsCurrentBlocksInOrderAndPreservesExistingFiles() async throws {
+        let a = try DriveTestDirectory(), b = try DriveTestDirectory()
+        defer { a.cleanUp(); b.cleanUp() }
+        var catalog = DriveCatalog()
+        let parent = try catalog.createFolder(named: "Reports", parent: nil)
+        let earlier = try await DriveFiles.text("first", named: "Journal", parent: parent, catalog: catalog, storage: a.disk)
+        let journal = try #require(earlier.selection.first)
+        let block = Data(repeating: 0x45, count: DriveFormat.blockSize)
+        let payload = block + Data(repeating: 0x26, count: DriveFormat.blockSize) + block + Data([1, 2, 3])
+        let file = try a.file("Journal", bytes: payload)
+        let changed = try await DriveFiles.importItems([file], into: nil, catalog: earlier.catalog, storage: a.disk, replacing: journal)
+        let other = try await DriveFiles.text("unselected", named: "Other", parent: parent, catalog: changed.catalog, storage: a.disk)
+        var trash = other.catalog
+        let old = try trash.createFolder(named: "Trash", parent: parent)
+        try trash.trash([old])
+        let snapshot = try await a.disk.save(trash)
+        let code = try LabyrinthFrames.generateCode()
+        let archive = try await DriveArchive.export(.drive(snapshot, a.disk), code: code, to: a.root)
+        let info = try await DriveArchive.inspect(archive, code: code)
+        let original = try b.file("Reports/Journal", bytes: Data("safe".utf8))
+        let selected = try await DriveArchive.extract(archive, code: code, verified: info, selection: [journal], to: b.root)
+        #expect(selected.lastPathComponent == "Reports (2)")
+        #expect(try FileManager.default.contentsOfDirectory(atPath: selected.path) == ["Journal"])
+        #expect(try Data(contentsOf: selected.appendingPathComponent("Journal")) == payload)
+        #expect(try Data(contentsOf: original) == Data("safe".utf8))
+        let all = try await DriveArchive.extract(archive, code: code, verified: info, to: b.root)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: all.path).sorted() == ["Journal", "Other"])
+        #expect(try await b.disk.load().items.isEmpty)
+        await #expect(throws: DriveError.missing) {
+            try await DriveArchive.extract(archive, code: code, verified: info, selection: [old], to: b.root)
+        }
+        let truncated = try a.file("Truncated.atdlock", bytes: Data(Data(contentsOf: archive).dropLast()))
+        await #expect(throws: DriveError.invalidArchive) {
+            try await DriveArchive.extract(truncated, code: code, verified: info, selection: [journal], to: b.root)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: b.root.path).count == 3)
+    }
+
+    private struct UnverifiedUpload: DriveStorage {
+        let disk: DiskDriveStorage
+        func load() async throws -> DriveCatalog { try await disk.load() }
+        func commit(_ catalog: DriveCatalog, replacing revision: Int) async throws {
+            try await disk.commit(catalog, replacing: revision)
+        }
+        func put(_ data: Data, key: String) async throws { try await disk.put(data, key: key) }
+        func get(_ key: String) async throws -> Data { Data("damaged copy".utf8) }
+    }
+}

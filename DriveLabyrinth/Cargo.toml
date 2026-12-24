@@ -1,0 +1,19 @@
+[package]
+name = "drive-labyrinth"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+labyrinth = { path = "../../labyrinth", default-features = false }
+zeroize = "1.9"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = "debuginfo"
