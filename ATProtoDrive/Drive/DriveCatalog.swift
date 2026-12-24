@@ -195,6 +195,13 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         items = [:]
     }
 
+    /// Not checked. Call `validate()` before showing or saving it.
+    init(revision: Int, items: [UUID: DriveItem]) {
+        schema = 1
+        self.revision = revision
+        self.items = items
+    }
+
     private enum CodingKeys: CodingKey { case schema, revision, items }
 
     init(from decoder: Decoder) throws {
