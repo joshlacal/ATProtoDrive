@@ -15,7 +15,7 @@ fi
 cp Integration/Swan/Client/Package.swift "$client"
 cp Integration/Swan/Client/{DriveRoundTrip,DriveV3RoundTrip}.swift Integration/Swan/Channel.swift ATProtoDriveTests/DriveArchiveFixture.swift "$sources"
 cp ATProtoDrive/Drive/{DriveCatalog,DriveStorage,DriveFiles,DriveFinderUpdate,DriveReplica,DriveSpaceVault,SpaceDriveStorage}.swift "$sources"
-cp ATProtoDrive/Drive/V3/{DriveV3Keys,DriveV3Records,DriveV3Host,DriveV3Store,DriveV3Commit,DriveV3Journal,DriveV3Contents}.swift "$sources"
+cp ATProtoDrive/Drive/V3/{DriveV3Keys,DriveV3Records,DriveV3Host,DriveV3PetrelHost,DriveV3Store,DriveV3Commit,DriveV3Journal,DriveV3Contents}.swift "$sources"
 cp ATProtoDrive/Finder/DriveSharedContainer.swift "$sources"
 rm -f "$sources/SpacePolicySummary.swift"
 cp ATProtoDrive/Spaces/SpacePolicyTypes.swift "$sources/SpacePolicyTypes.swift"

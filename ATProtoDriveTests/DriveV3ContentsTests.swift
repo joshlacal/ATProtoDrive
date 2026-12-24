@@ -198,7 +198,107 @@ struct DriveV3ContentsTests {
         let (store, state) = try await created()
         await host.setMaximumUploads(0)
         await #expect(throws: ATProtoXRPCError.self) { try await save(Self.bytes(12_000_000), store, on: state) }
-        #expect(await uploads() == 4)
+        // Four at first, then one after each of the two waits.
+        #expect(await uploads() == 6)
+    }
+
+    @Test func aBusyServerIsTriedAgain() async throws {
+        let (store, state) = try await created(), data = Self.bytes(12_000_000)
+        await host.setBusyUploads(5)
+        let (_, version) = try await save(data, store, on: state)
+        #expect(try await read(version, store) == data)
+    }
+
+    @Test(arguments: [true, false])
+    func aFileRewrittenWhilePartsAreReusedIsRefused(fromEarlierVersion: Bool) async throws {
+        let (store, first) = try await created(), id = UUID(), version = UUID()
+        let old = Self.bytes(20 * Self.block), new = Self.bytes(20 * Self.block, seed: 2)
+        let journal = try DriveV3Journal(file: journalFile)
+        var state = first, earlier: [DriveV3Content] = []
+        if fromEarlierVersion {
+            let saved = try await save(old, as: id, store, on: first)
+            state = saved.state
+            earlier = try await store.content(of: saved.version)
+        } else {
+            _ = try await store.prepare(version: version, date: Date(), size: Int64(old.count), reusing: [],
+                                        journal: journal, progress: { _, _ in }, block: Self.reader(old))
+        }
+        // Another app replaces the whole file after its first half was read.
+        let disk = DriveV3Disk(old, then: new, at: 10), before = await host.batches.count
+        await #expect(throws: DriveError.fileChanged) {
+            try await store.save(
+                version: version, date: Date(), size: Int64(new.count), reusing: earlier, journal: journal, on: state,
+                progress: { _, _ in }, block: { await disk.read($0) }
+            ) { Self.edits($0, id: id) }
+        }
+        #expect(await host.batches.count == before)
+    }
+
+    @Test func savesAtOnceKeepTheSizeThatFits() async throws {
+        let (store, _) = try await created()
+        await host.setMaximumBlobBytes(2_000_000)
+        let folder = folder
+        try await withThrowingTaskGroup(of: Int.self) { group in
+            for index in 0..<4 {
+                group.addTask {
+                    let data = Self.bytes(10 * Self.block, seed: UInt8(index))
+                    return try await store.prepare(
+                        version: UUID(), date: Date(), size: Int64(data.count), reusing: [],
+                        journal: DriveV3Journal(file: folder.appending(path: "\(index).json")),
+                        progress: { _, _ in }, block: Self.reader(data)
+                    ).contents.count
+                }
+            }
+            for try await count in group { #expect(count == 1) }
+        }
+        #expect(await store.partBlocks == 5)
+    }
+
+    @Test func aRefusedSizeIsForgottenWhenNothingFits() async throws {
+        let (store, state) = try await created()
+        await host.setMaximumBlobBytes(1_000)
+        await #expect(throws: DriveError.tooLarge) { try await save(Self.bytes(1_000_000), store, on: state) }
+        #expect(await store.partBlocks == 10)
+    }
+
+    @Test(arguments: ["head", "policy", "behind"])
+    func nothingIsUploadedToADriveThatCannotBeSaved(_ problem: String) async throws {
+        let store = mac.store(host), code = try DriveSpaceCipher.generateRecoveryCode()
+        let state = try await store.create(recoveryCode: code)
+        let expected: DriveError
+        switch problem {
+        case "head":
+            await host.hide(.head)
+            expected = .rolledBack
+        case "policy":
+            await host.failPolicy()
+            expected = .wrongPolicy
+        default:
+            try await DriveV3Author(host, code: code).put([DriveV3Author.folder("A")])
+            expected = .conflict
+        }
+        await #expect(throws: expected) { try await save(Self.bytes(1_000_000), store, on: state) }
+        #expect(await uploads() == 0)
+    }
+
+    @Test(arguments: [10, 1_000_000])
+    func savingAVersionThatLandedChangesNothing(size: Int) async throws {
+        let store = mac.store(host), code = try DriveSpaceCipher.generateRecoveryCode()
+        let first = try await store.create(recoveryCode: code), id = UUID(), version = UUID(), data = Self.bytes(size)
+        let (_, saved) = try await save(data, as: id, version: version, store, on: first)
+        try await DriveV3Author(host, code: code).put([DriveV3Author.folder("Theirs")])
+        // The first answer was lost and another Mac committed, so the app syncs and saves again.
+        let state = try await store.sync(from: nil)
+        await host.clearRequests()
+        let (next, again) = try await save(data, as: id, version: version, store, on: state)
+        #expect(again == saved)
+        #expect(next.entries.count == 2)
+        #expect(await uploads() == 0)
+        #expect(try await read(again, mac.store(host)) == data)
+
+        await #expect(throws: DriveError.fileChanged) {
+            try await save(Self.bytes(size, seed: 2), as: id, version: version, store, on: next)
+        }
     }
 
     @Test func aDiscardedUploadIsSentAgain() async throws {
@@ -246,6 +346,23 @@ struct DriveV3ContentsTests {
         let (_, version) = try await save(Self.bytes(10), store, on: state)
         await host.hide(.content)
         await #expect(throws: DriveError.invalidBlock) { try await store.content(of: version) }
+    }
+}
+
+/// A file that another app replaces while it is being read.
+private actor DriveV3Disk {
+    private var data: Data
+    private let next: Data
+    private let index: Int
+
+    init(_ data: Data, then next: Data, at index: Int) {
+        (self.data, self.next, self.index) = (data, next, index)
+    }
+
+    func read(_ block: Int) -> Data {
+        if block == index { data = next }
+        let start = block * DriveFormat.blockSize
+        return data.subdata(in: start..<min(data.count, start + DriveFormat.blockSize))
     }
 }
 

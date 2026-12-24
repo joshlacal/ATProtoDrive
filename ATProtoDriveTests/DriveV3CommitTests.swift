@@ -257,6 +257,51 @@ struct DriveV3CommitTests {
         #expect(await host.stored(.content).isEmpty)
     }
 
+    @Test func contentsThatNewerItemsMayUseAreNotDropped() async throws {
+        let (author, store, state) = try await created()
+        let (_, contents) = try await file(1, blocks: 2, author.keys)
+        try await host.apply([.create(.content, key: contents[0].key, contents[0].record)])
+        let id = UUID()
+        try await author.put([.unknown(id: id, plain: Data(#"{"id":"\#(id.uuidString)","kind":"link"}"#.utf8))])
+        let current = try await store.sync(from: state)
+        // This version can't tell whether the newer item uses these contents.
+        await #expect(throws: DriveError.readOnly) {
+            try await store.commit(edits(drop: [contents[0].key]), on: current)
+        }
+        #expect(await host.stored(.content).count == 1)
+    }
+
+    @Test func contentsInUseAreNeverRewritten() async throws {
+        let (author, store, state) = try await created()
+        let (item, contents) = try await file(3, blocks: 9_000, author.keys)
+        let after = try await store.commit(edits([item], contents: contents), on: state)
+        // Sealing the same contents again gives the same keys and different bytes.
+        var again = item
+        let sealed = try contents.enumerated().map { index, content in
+            try DriveV3Codec.seal(DriveV3Codec.content(
+                content.record, ref: .init(repo: nil, key: content.key, digest: content.hash), author.keys
+            ), index: index, author.keys)
+        }
+        again.versions[0] = DriveV3Version(
+            id: item.versions[0].id, date: item.versions[0].date, size: item.versions[0].size,
+            content: sealed.map { .init(repo: nil, key: $0.key, digest: $0.hash) }
+        )
+        #expect(sealed.map(\.key) == contents.map(\.key) && sealed.map(\.hash) != contents.map(\.hash))
+        let before = await host.batches.count
+        await #expect(throws: DriveError.invalidData) {
+            try await store.commit(edits([again], contents: sealed), on: after)
+        }
+        #expect(await host.batches.count == before)
+    }
+
+    @Test func aMacBehindStoresNoContents() async throws {
+        let (author, store, state) = try await created()
+        let (item, contents) = try await file(3, blocks: 9_000, author.keys)
+        try await author.put([DriveV3Author.folder("A")])
+        await #expect(throws: DriveError.conflict) { try await store.commit(edits([item], contents: contents), on: state) }
+        #expect(await host.stored(.content).isEmpty)
+    }
+
     @Test func contentWithoutItsItemIsRefused() async throws {
         let (author, store, state) = try await created()
         let (_, contents) = try await file(1, blocks: 2, author.keys)

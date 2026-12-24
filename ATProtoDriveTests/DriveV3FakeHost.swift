@@ -31,6 +31,7 @@ actor DriveV3FakeHost: DriveV3Host {
     private var uploadsLeft = Int.max
     private var maximumBlobBytes = 5 << 20
     private var maximumUploads = Int.max
+    private var busyUploads = 0
     private var uploadTime = Duration.milliseconds(2)
 
     // MARK: Switches
@@ -43,6 +44,7 @@ actor DriveV3FakeHost: DriveV3Host {
     func failPolicy() { policyFails = true }
     func setMaximumBlobBytes(_ count: Int) { maximumBlobBytes = count }
     func setMaximumUploads(_ count: Int) { maximumUploads = count }
+    func setBusyUploads(_ count: Int) { busyUploads = count }
     func setUploadTime(_ time: Duration) { uploadTime = time }
     func setUploadsLeft(_ count: Int) { uploadsLeft = count }
     func forgetBlob(_ cid: String) { blobs[cid] = nil }
@@ -120,6 +122,10 @@ actor DriveV3FakeHost: DriveV3Host {
     func upload(_ bytes: Data) async throws -> Blob {
         requests.append("upload")
         guard bytes.count <= maximumBlobBytes else { throw DriveError.tooLarge }
+        if busyUploads > 0 {
+            busyUploads -= 1
+            throw ATProtoXRPCError(error: "temporarily_unavailable", statusCode: 503)
+        }
         guard uploading < maximumUploads else {
             throw ATProtoXRPCError(error: "temporarily_unavailable", statusCode: 503)
         }
@@ -168,7 +174,8 @@ struct DriveV3Mac: Sendable {
 
     /// A store with nothing cached, as after a restart.
     func store(_ host: DriveV3FakeHost) -> DriveV3Store {
-        DriveV3Store(space: Self.space, host: host, vaultStore: vaults, marks: marks)
+        DriveV3Store(space: Self.space, host: host, vaultStore: vaults, marks: marks,
+                     busyWaits: [.milliseconds(1), .milliseconds(1)])
     }
 }
 

@@ -44,6 +44,13 @@ enum DriveV3Batches {
 
         // A record the drive already refers to needs no second upload.
         let referenced = state.contentDigests
+        // Contents never change under their key: Macs still on the old item would lose them.
+        guard edits.contents.allSatisfy({ referenced[$0.key] == nil || referenced[$0.key] == $0.hash }) else {
+            throw DriveError.invalidData
+        }
+        // Items from a newer version may use contents this version can't see.
+        let hasUnknown = state.entries.values.contains { if case .unknown = $0 { true } else { false } }
+        guard !hasUnknown || edits.dropContents.allSatisfy({ referenced[$0] != nil }) else { throw DriveError.readOnly }
         var contents = Dictionary(edits.contents.map { ($0.key, $0) }, uniquingKeysWith: { $1 })
         var builder = Builder()
 
@@ -158,6 +165,8 @@ extension DriveV3Store {
     }
 
     private func store(_ batch: DriveV3Batch, on state: DriveV3State, _ keys: DriveV3Keys) async throws -> DriveV3State {
+        // A batch that moves the head fails by itself when the head has moved.
+        if !batch.movesHead { try await requireCurrent(state) }
         var batch = batch
         // Contents of items this state already lists. Anything else is found after a refusal.
         var stored = Set(state.contentDigests.keys)

@@ -145,6 +145,10 @@ Chose: the engine described in the [storage engine plan](superpowers/plans/2026-
 - **After an unexplained refusal, Drive compares the contents records once and retries.** An interrupted upload may have stored some of them.
 - **A busy server gets fewer uploads at once.** Drive starts four. Swan accepts two per account and answers 503 to the rest, so Drive puts those parts back in line and continues with fewer.
 - **A contents record lists at most 1,093 blobs.** On a server that accepts only small blobs, a full record would not fit in one batch.
+- **Every block of a larger file is read twice, even when its upload is reused.** Otherwise a file rewritten during a save could be stored half old and half new. A large file with one small change takes longer to check, but no longer to upload.
+- **Drive checks the policy and the current `head` before it uploads or stores any contents.** This adds a few small requests to each save.
+- **Contents never change under their record key.** Saving a version that already landed returns the stored one.
+- **While a drive holds items from a newer app version, Drive won't delete contents it can't account for.** Those items may use them. Unused contents stay until the app is updated.
 
 Because: the server gives no usable reason when it refuses a batch, so Drive has to work it out from what is stored. Rejected: deleting contents without a new `head`, which saves one small write but allows the race above.
 

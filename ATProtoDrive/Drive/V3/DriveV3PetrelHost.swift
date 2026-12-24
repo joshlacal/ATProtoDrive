@@ -1,39 +1,37 @@
 import Foundation
 import Petrel
 
+/// The requests storage v3 sends. The app sends them as the signed-in account.
+protocol DriveV3Calls: Sendable {
+    func getSpace(_ input: ComAtprotoSpaceGetSpace.Parameters) async throws -> ComAtprotoSpaceGetSpace.Output
+    func listRecords(_ input: ComAtprotoSpaceListRecords.Parameters) async throws -> ComAtprotoSpaceListRecords.Output
+    func getRecord(_ input: ComAtprotoSpaceGetRecord.Parameters) async throws -> ComAtprotoSpaceGetRecord.Output
+    func listRepoOps(_ input: ComAtprotoSpaceListRepoOps.Parameters) async throws -> ComAtprotoSpaceListRepoOps.Output
+    func getLatestCommit(_ input: ComAtprotoSpaceGetLatestCommit.Parameters) async throws -> ComAtprotoSpaceGetLatestCommit.Output
+    func applyWrites(_ input: ComAtprotoSpaceApplyWrites.Input) async throws
+    func uploadBlob(_ bytes: Data) async throws -> ComAtprotoRepoUploadBlob.Output
+    func getBlob(_ input: ComAtprotoSpaceGetBlob.Parameters) async throws -> Data
+}
+
 /// The owner's own Space on their account server.
 struct DriveV3PetrelHost: DriveV3Host {
     private static let pageSize = 1000
 
-    let account: AccountStore.Account
+    let calls: any DriveV3Calls
     let space: SpaceRef
     private let repo: DID
 
-    init(account: AccountStore.Account, space: SpaceRef) throws {
-        guard space.spaceDID == account.id else { throw DriveError.readOnly }
-        self.account = account
+    init(calls: any DriveV3Calls, owner: String, space: SpaceRef) throws {
+        guard space.spaceDID == owner else { throw DriveError.readOnly }
+        self.calls = calls
         self.space = space
-        repo = try DID(didString: account.id)
-    }
-
-    private func client() async throws -> ATProtoClient {
-        try Task.checkCancellation()
-        let (did, _, _) = await account.client.getActiveAccountInfo()
-        guard did == account.id else { throw DriveError.accountChanged }
-        return account.client
-    }
-
-    private func output<T>(_ response: (responseCode: Int, data: T?)) throws -> T {
-        guard (200...299).contains(response.responseCode), let data = response.data else {
-            throw DriveError.unsupportedServer
-        }
-        return data
+        repo = try DID(didString: owner)
     }
 
     func checkPolicy() async throws {
         do {
-            let found = try output(await client().com.atproto.space.getSpace(input: .init(space: space)))
-            guard found.space == space, SpaceDetailModel.summarizePolicy(found.policy) == .personal else {
+            let found = try await calls.getSpace(.init(space: space))
+            guard found.space == space, case .comAtprotoPersonalspacePolicy = found.policy else {
                 throw DriveError.wrongPolicy
             }
         } catch let error as any DriveV3ServerError where error.name == "SpaceNotFound" {
@@ -43,13 +41,13 @@ struct DriveV3PetrelHost: DriveV3Host {
 
     func list(_ kind: DriveV3Kind, values: Bool) async throws -> [DriveV3Listed] {
         let collection = try NSID(nsidString: kind.collection)
-        var found: [DriveV3Listed] = [], seen: Set<String> = [], cursor: String?
-        repeat {
+        var found: [DriveV3Listed] = [], seen: Set<String> = [], cursor: String?, limit = Self.pageSize
+        while true {
             do {
-                let page = try output(await client().com.atproto.space.listRecords(input: .init(
-                    space: space, repo: repo, collection: collection, limit: Self.pageSize,
+                let page = try await calls.listRecords(.init(
+                    space: space, repo: repo, collection: collection, limit: limit,
                     cursor: cursor, excludeValues: !values
-                )))
+                ))
                 guard page.records.allSatisfy({ $0.collection == collection && (!values || $0.value != nil) }) else {
                     throw DriveError.invalidData
                 }
@@ -57,18 +55,22 @@ struct DriveV3PetrelHost: DriveV3Host {
                 cursor = page.cursor
             } catch let error as any DriveV3ServerError where error.name == "RepoNotFound" && cursor == nil {
                 return []
+            } catch NetworkError.responseLimitExceeded where limit > 1 {
+                // Items with many versions make large pages.
+                limit /= 2
+                continue
             }
-            if let cursor, !seen.insert(cursor).inserted { throw DriveError.invalidData }
-        } while cursor != nil
-        return found
+            guard let cursor else { return found }
+            guard seen.insert(cursor).inserted else { throw DriveError.invalidData }
+        }
     }
 
     func read(_ kind: DriveV3Kind, key: String) async throws -> ATProtocolUnknown? {
         do {
-            let found = try output(await client().com.atproto.space.getRecord(input: .init(
+            let found = try await calls.getRecord(.init(
                 space: space, repo: repo, collection: NSID(nsidString: kind.collection), rkey: RecordKey(keyString: key)
-            )))
-            let expected = try space.recordURI(authorDID: account.id, collection: kind.collection, recordKey: key)
+            ))
+            let expected = try space.recordURI(authorDID: space.spaceDID, collection: kind.collection, recordKey: key)
             guard found.uri == expected else { throw DriveError.invalidData }
             return found.value
         } catch let error as any DriveV3ServerError where ["RecordNotFound", "RepoNotFound"].contains(error.name) {
@@ -81,15 +83,15 @@ struct DriveV3PetrelHost: DriveV3Host {
         var keys: Set<String> = [], seen: Set<String> = [], cursor: String?
         repeat {
             do {
-                let page = try output(await client().com.atproto.space.listRepoOps(input: .init(
+                let page = try await calls.listRepoOps(.init(
                     space: space, repo: repo, since: since, limit: Self.pageSize, cursor: cursor, excludeValues: true
-                )))
+                ))
                 for entry in page.ops where entry.collection.description == DriveV3Kind.item.collection {
                     keys.insert(entry.rkey.description)
                 }
                 cursor = page.cursor
-            } catch let error as any DriveV3ServerError
-                where ["InvalidCursor", "InvalidRequest", "RepoNotFound"].contains(error.name) {
+            } catch let error as any DriveV3ServerError where error.isRefusal {
+                // The log only saves time. Swan discards old entries, then refuses with a name of its own.
                 return nil
             }
             if let cursor, !seen.insert(cursor).inserted { return nil }
@@ -99,26 +101,23 @@ struct DriveV3PetrelHost: DriveV3Host {
 
     func latestRev() async throws -> String? {
         do {
-            return try output(await client().com.atproto.space.getLatestCommit(
-                input: .init(space: space, repo: repo)
-            )).commit.rev.description
+            return try await calls.getLatestCommit(.init(space: space, repo: repo)).commit.rev.description
         } catch let error as any DriveV3ServerError where error.name == "RepoNotFound" {
             return nil
         }
     }
 
     func apply(_ writes: [DriveV3Write]) async throws {
-        let input = try DriveV3Wire.input(writes, space: space, repo: repo)
-        _ = try output(await client().com.atproto.space.applyWrites(input: input))
+        try await calls.applyWrites(DriveV3Wire.input(writes, space: space, repo: repo))
     }
 
     func upload(_ bytes: Data) async throws -> Blob {
         do {
-            let blob = try output(await client().com.atproto.repo.uploadBlob(
-                data: bytes, mimeType: "application/octet-stream", stripMetadata: false
-            )).blob
+            let blob = try await calls.uploadBlob(bytes).blob
             guard blob.ref?.cid == CID.fromBlob(bytes) else { throw DriveError.invalidBlock }
             return blob
+        } catch let error as any DriveV3ServerError where error.name == "AccountBlobQuotaExceeded" {
+            throw DriveError.storageFull
         } catch let error as any DriveV3ServerError where error.statusCode == 413 || error.name == "BlobTooLarge" {
             throw DriveError.tooLarge
         }
@@ -126,9 +125,7 @@ struct DriveV3PetrelHost: DriveV3Host {
 
     func download(_ cid: String) async throws -> Data {
         do {
-            let bytes = try output(await client().com.atproto.space.getBlob(
-                input: .init(space: space, repo: repo, cid: CIDString(cidString: cid))
-            )).data
+            let bytes = try await calls.getBlob(.init(space: space, repo: repo, cid: CIDString(cidString: cid)))
             guard CID.fromBlob(bytes).string == cid else { throw DriveError.invalidBlock }
             return bytes
         } catch let error as any DriveV3ServerError where error.name == "BlobNotFound" {

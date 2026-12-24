@@ -6,95 +6,40 @@ extension ResponseFailure: DriveV3ServerError {
     var statusCode: Int { status }
 }
 
-/// Sends the app's request types through the pipe. The app's own host needs a signed-in account.
-private struct SwanHost: DriveV3Host {
+/// Sends the app's requests through the pipe. Everything above this layer is the app's own code.
+private struct PipeCalls: DriveV3Calls {
     let router: Router
-    let space: SpaceRef
-    let repo: DID
 
-    private func get<T: Decodable>(_ method: String, _ query: [URLQueryItem], as type: T.Type) async throws -> T {
-        try await JSONDecoder().decode(type, from: router.request(method, query))
+    private func get<T: Decodable>(_ method: String, _ query: [URLQueryItem]) async throws -> T {
+        try await JSONDecoder().decode(T.self, from: router.request(method, query))
     }
 
-    func checkPolicy() async throws {
-        let query = ComAtprotoSpaceGetSpace.Parameters(space: space).asQueryItems()
-        let found = try await get("space.getSpace", query, as: ComAtprotoSpaceGetSpace.Output.self)
-        guard found.space == space, case .comAtprotoPersonalspacePolicy = found.policy else { throw DriveError.wrongPolicy }
+    func getSpace(_ input: ComAtprotoSpaceGetSpace.Parameters) async throws -> ComAtprotoSpaceGetSpace.Output {
+        try await get("space.getSpace", input.asQueryItems())
     }
-
-    func list(_ kind: DriveV3Kind, values: Bool) async throws -> [DriveV3Listed] {
-        var found: [DriveV3Listed] = [], cursor: String?
-        repeat {
-            do {
-                let query = try ComAtprotoSpaceListRecords.Parameters(
-                    space: space, repo: repo, collection: NSID(nsidString: kind.collection), limit: 1000,
-                    cursor: cursor, excludeValues: !values
-                ).asQueryItems()
-                let page = try await get("space.listRecords", query, as: ComAtprotoSpaceListRecords.Output.self)
-                found += page.records.map { .init(key: $0.rkey.description, record: values ? $0.value : nil) }
-                cursor = page.cursor
-            } catch let error as ResponseFailure where error.reason == "RepoNotFound" && cursor == nil {
-                return []
-            }
-        } while cursor != nil
-        return found
+    func listRecords(_ input: ComAtprotoSpaceListRecords.Parameters) async throws -> ComAtprotoSpaceListRecords.Output {
+        try await get("space.listRecords", input.asQueryItems())
     }
-
-    func read(_ kind: DriveV3Kind, key: String) async throws -> ATProtocolUnknown? {
-        do {
-            let query = try ComAtprotoSpaceGetRecord.Parameters(
-                space: space, repo: repo, collection: NSID(nsidString: kind.collection), rkey: RecordKey(keyString: key)
-            ).asQueryItems()
-            return try await get("space.getRecord", query, as: ComAtprotoSpaceGetRecord.Output.self).value
-        } catch let error as ResponseFailure where ["RecordNotFound", "RepoNotFound"].contains(error.reason) {
-            return nil
-        }
+    func getRecord(_ input: ComAtprotoSpaceGetRecord.Parameters) async throws -> ComAtprotoSpaceGetRecord.Output {
+        try await get("space.getRecord", input.asQueryItems())
     }
-
-    func changes(since rev: String) async throws -> Set<String>? {
-        var keys: Set<String> = [], cursor: String?
-        repeat {
-            let query = try ComAtprotoSpaceListRepoOps.Parameters(
-                space: space, repo: repo, since: TID(tidString: rev), limit: 1000, cursor: cursor, excludeValues: true
-            ).asQueryItems()
-            let page = try await get("space.listRepoOps", query, as: ComAtprotoSpaceListRepoOps.Output.self)
-            for entry in page.ops where entry.collection.description == DriveV3Kind.item.collection {
-                keys.insert(entry.rkey.description)
-            }
-            cursor = page.cursor
-        } while cursor != nil
-        return keys
+    func listRepoOps(_ input: ComAtprotoSpaceListRepoOps.Parameters) async throws -> ComAtprotoSpaceListRepoOps.Output {
+        try await get("space.listRepoOps", input.asQueryItems())
     }
-
-    func latestRev() async throws -> String? {
-        do {
-            let query = ComAtprotoSpaceGetLatestCommit.Parameters(space: space, repo: repo).asQueryItems()
-            return try await get("space.getLatestCommit", query, as: ComAtprotoSpaceGetLatestCommit.Output.self)
-                .commit.rev.description
-        } catch let error as ResponseFailure where error.reason == "RepoNotFound" {
-            return nil
-        }
+    func getLatestCommit(
+        _ input: ComAtprotoSpaceGetLatestCommit.Parameters
+    ) async throws -> ComAtprotoSpaceGetLatestCommit.Output {
+        try await get("space.getLatestCommit", input.asQueryItems())
     }
-
-    func apply(_ writes: [DriveV3Write]) async throws {
-        let input = try DriveV3Wire.input(writes, space: space, repo: repo)
+    func applyWrites(_ input: ComAtprotoSpaceApplyWrites.Input) async throws {
         _ = try await router.request("space.applyWrites", body: JSONEncoder().encode(input))
     }
-
-    func upload(_ bytes: Data) async throws -> Blob {
+    func uploadBlob(_ bytes: Data) async throws -> ComAtprotoRepoUploadBlob.Output {
         let data = try await router.request("repo.uploadBlob", body: bytes, contentType: "application/octet-stream")
-        let blob = try JSONDecoder().decode(ComAtprotoRepoUploadBlob.Output.self, from: data).blob
-        guard blob.ref?.cid == CID.fromBlob(bytes) else { throw DriveError.invalidBlock }
-        return blob
+        return try JSONDecoder().decode(ComAtprotoRepoUploadBlob.Output.self, from: data)
     }
-
-    func download(_ cid: String) async throws -> Data {
-        let query = try ComAtprotoSpaceGetBlob.Parameters(
-            space: space, repo: repo, cid: CIDString(cidString: cid)
-        ).asQueryItems()
-        let bytes = try await router.request("space.getBlob", query)
-        guard CID.fromBlob(bytes).string == cid else { throw DriveError.invalidBlock }
-        return bytes
+    func getBlob(_ input: ComAtprotoSpaceGetBlob.Parameters) async throws -> Data {
+        try await router.request("space.getBlob", input.asQueryItems())
     }
 }
 
@@ -102,7 +47,7 @@ extension DriveRoundTrip {
     static func storageV3RoundTrip(router: Router, owner: String, root: URL) async throws {
         let ref = try SpaceRef(spaceDID: owner, spaceType: "blue.catbird.drive.library", skey: "v3")
         try await router.create(ref, personal: true)
-        let host = try SwanHost(router: router, space: ref, repo: DID(didString: owner))
+        let host = try DriveV3PetrelHost(calls: PipeCalls(router: router), owner: owner, space: ref)
         let space = ref.uriString()
         let store = DriveV3Store(space: space, host: host, vaultStore: InMemoryDriveVaultKeyStore(),
                                  marks: InMemoryDriveV3MarkStore())

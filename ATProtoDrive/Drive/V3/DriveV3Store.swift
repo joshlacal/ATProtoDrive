@@ -68,13 +68,17 @@ actor DriveV3Store {
     let host: any DriveV3Host
     let marks: any DriveV3MarkStore
     private let vaultStore: any DriveVaultKeyStore
+    /// How long to wait, each time, for a server too busy for even one upload.
+    let busyWaits: [Duration]
     private var unlocked: DriveV3Keys?
     /// Blocks in each new part. It shrinks when the server refuses a blob as too large.
     var partBlocks = DriveV3Content.maximumPartBlocks
     /// Recently opened parts, oldest first. Neighboring blocks share one download.
     private var openedParts: [(cid: String, bytes: Task<Data, any Error>)] = []
 
-    init(space: String, host: any DriveV3Host, vaultStore: any DriveVaultKeyStore, marks: any DriveV3MarkStore) {
+    init(space: String, host: any DriveV3Host, vaultStore: any DriveVaultKeyStore, marks: any DriveV3MarkStore,
+         busyWaits: [Duration] = [.seconds(1), .seconds(2), .seconds(4)]) {
+        self.busyWaits = busyWaits
         self.space = space
         self.host = host
         self.vaultStore = vaultStore
@@ -154,6 +158,8 @@ actor DriveV3Store {
         let digest = DriveV3Codec.stateDigest([:])
         let head = try DriveV3Codec.seal(DriveV3Head(sequence: 1, count: 0, digest: digest, commit: UUID()), keys)
 
+        // Another window or process may have finished creating the drive meanwhile.
+        guard try vaultStore.vaultState(for: space) != .encrypted else { throw DriveError.conflict }
         // Save the code first: a drive whose code was lost can't be recovered.
         let previous = vaultStore.recoveryCode(for: space)
         try vaultStore.setRecoveryCode(recoveryCode, for: space)
@@ -167,11 +173,15 @@ actor DriveV3Store {
             guard let stored = try? await findVault() else { throw error }
             guard stored == vault else {
                 // Another drive is there, perhaps from this Mac's own earlier attempt.
-                if let previous {
-                    try? vaultStore.setRecoveryCode(previous, for: space)
-                } else {
-                    try? vaultStore.removeRecoveryCode(for: space)
-                    try? vaultStore.setVaultState(nil, for: space)
+                // Undo only what this attempt saved, never the code of whoever won.
+                if vaultStore.recoveryCode(for: space) == recoveryCode,
+                   (try? vaultStore.vaultState(for: space)) == .upgrading {
+                    if let previous {
+                        try? vaultStore.setRecoveryCode(previous, for: space)
+                    } else {
+                        try? vaultStore.removeRecoveryCode(for: space)
+                        try? vaultStore.setVaultState(nil, for: space)
+                    }
                 }
                 throw DriveError.conflict
             }
@@ -221,6 +231,14 @@ actor DriveV3Store {
         let listed = try await host.list(.head, values: true)
         guard listed.count == 1, let record = listed[0].record else { return nil }
         return try DriveV3Codec.head(record, key: listed[0].key, keys)
+    }
+
+    /// Throws unless `state` is still current, so nothing is sent to a drive that can't be saved.
+    func requireCurrent(_ state: DriveV3State) async throws {
+        let keys = try await keys(), mark = try marks.mark(for: space)
+        var failure = DriveError.conflict
+        guard let head = try await acceptedHead(after: mark, keys, &failure) else { throw failure }
+        guard head.sequence == state.sequence, matches(state, head) else { throw DriveError.conflict }
     }
 
     private func acceptedHead(
