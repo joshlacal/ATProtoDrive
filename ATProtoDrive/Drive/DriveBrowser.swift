@@ -114,7 +114,7 @@ enum DriveDialog: Identifiable {
     case newFolder, rename(DriveItem), move, document(DriveItem?, String), versions(DriveItem)
     case usage(DriveUsage)
     case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, finderSync, encryption
-    case finderUpdate(DriveFinderUpdate)
+    case finderUpdate(DriveFinderUpdate), repair
     var id: String {
         switch self {
         case .newFolder: "newFolder"
@@ -131,6 +131,7 @@ enum DriveDialog: Identifiable {
         case .backupSelection: "backupSelection"
         case .finderUpdate: "finderUpdate"
         case .recover: "recover"
+        case .repair: "repair"
         case .openBackup: "openBackup"
         }
     }
@@ -157,6 +158,9 @@ final class DriveBrowser {
     /// A drive in the format before storage v3, which can still be encrypted in place.
     var spaceStorage: SpaceDriveStorage? { source as? SpaceDriveStorage }
     private var newerItems = 0
+    /// The server has an older copy than this Mac has seen.
+    private(set) var rolledBack = false
+    private(set) var repairPlan: DriveRepair?
     private var dropped: [String] = []
     var onLocalChange: (@MainActor (_ accountID: String?) -> Void)?
     var onVaultUnlocked: (@MainActor (_ accountID: String?) -> Void)?
@@ -287,6 +291,7 @@ final class DriveBrowser {
             if let id = query.folder, (try? catalog.folder(id)) == nil { query.folder = nil }
             loaded = true
             vaultLocked = false
+            if snapshot == nil { (rolledBack, repairPlan) = (false, nil) }
             selectDestination()
             setupRequired = false
             if snapshot != nil && synchronize && !offlineConflict { sync() }
@@ -301,6 +306,8 @@ final class DriveBrowser {
             } else if error as? DriveError == .notConfigured, source is DriveV3Storage, account != nil, !readOnly {
                 setupRequired = true
                 vaultLocked = false
+            } else if error as? DriveError == .rolledBack, canRepair {
+                rolledBack = true
             } else {
                 problem = Self.describe(error)
             }
@@ -316,6 +323,41 @@ final class DriveBrowser {
     private func countNewerItems() async {
         guard let drive = source as? DriveV3Storage else { return }
         newerItems = (try? await drive.newerItems()) ?? newerItems
+    }
+
+    // MARK: Repairing
+
+    private var canRepair: Bool { source is DriveV3Storage && !readOnly }
+
+    func planRepair() {
+        guard canRepair, rolledBack, let drive = source as? DriveV3Storage else { return }
+        let replica = replica
+        run("Checking the server’s copy") {
+            do { self.repairPlan = try await drive.planRepair(from: replica) } catch DriveError.conflict {
+                // Another Mac has repaired it.
+                self.finishRepair()
+            }
+        }
+    }
+
+    func repair() {
+        guard canRepair, let plan = repairPlan, let drive = source as? DriveV3Storage else { return }
+        let replica = replica, title = "Repairing My Drive"
+        run(title) {
+            // After a failure too, what is left is for a sync or a new check to find.
+            defer { self.finishRepair() }
+            _ = try await self.queue.driveOperation(title, accounts: self.account.map { [$0.id] } ?? [], onStart: { self.job = $0 }) { report in
+                try await drive.repair(plan, from: replica, progress: report)
+            }
+        }
+    }
+
+    private func finishRepair() {
+        (rolledBack, repairPlan, dialog) = (false, nil, nil)
+        pendingReload = true
+        library.changed(account?.id)
+        lastToken = library.token(account?.id)
+        onLocalChange?(account?.id)
     }
 
     func createPersonal(recoveryCode: String) {
@@ -388,13 +430,13 @@ final class DriveBrowser {
                 notice = "Cancelled"
                 await showWhatWasSaved()
             } catch {
-                problem = Self.describe(error)
+                if error as? DriveError == .rolledBack, canRepair { rolledBack = true } else { problem = Self.describe(error) }
                 await showWhatWasSaved()
             }
             job = nil
             task = nil
             busy = nil
-            if !loaded && !setupRequired && problem == nil { await load() }
+            if !loaded && !setupRequired && !rolledBack && problem == nil { await load() }
             else if syncAfterWrite {
                 syncAfterWrite = false
                 if !offlineConflict && !Task.isCancelled { sync() }
@@ -487,6 +529,7 @@ final class DriveBrowser {
                 self.catalog = result.catalog
                 self.offlineStatus = result.status
                 self.dropped = result.dropped
+                (self.rolledBack, self.repairPlan) = (false, nil)
                 await self.countNewerItems()
                 self.offlineConflict = false
                 if let id = self.query.folder, (try? self.catalog.folder(id)) == nil { self.query.folder = nil }
@@ -500,6 +543,8 @@ final class DriveBrowser {
             } catch DriveError.offlineConflict {
                 self.offlineConflict = true
                 throw DriveError.offlineConflict
+            } catch DriveError.rolledBack where self.canRepair {
+                self.rolledBack = true
             } catch is CancellationError {
                 throw CancellationError()
             } catch {

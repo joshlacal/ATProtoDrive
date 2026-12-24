@@ -76,7 +76,8 @@
             try await capture(personalView, name: "Offline My Drive")
 
             let newLibrary = DriveLibrary(root: folder.root.appendingPathComponent("New"))
-            let newDrive = try DriveV3Desk(DriveV3FakeHost(), in: folder.root).storage()
+            let newHost = DriveV3FakeHost()
+            let newDrive = try DriveV3Desk(newHost, in: folder.root).storage()
             let setup = NSHostingView(rootView: DriveWorkspace(session: cloudSession, refreshToken: 0, storage: newDrive,
                                                                library: newLibrary, queue: queue, account: account)
                 .environment(accountStore).environment(backups).defaultAppStorage(preferences))
@@ -125,6 +126,34 @@
                 try await capture(cloudStorage, name: deletion.title)
                 deleting.deletion = nil
                 try await Task.sleep(for: .milliseconds(600))
+            }
+
+            let offline = newLibrary.replica(for: account.id)
+            let backup = await newHost.snapshot()
+            let beforeLater = try await newDrive.load()
+            var later = beforeLater
+            for (id, item) in beforeLater.items where !item.isFolder && !beforeLater.isTrashed(item) {
+                try later.rename(id, to: "New " + item.name)
+            }
+            _ = try await newDrive.save(later, replacing: beforeLater)
+            _ = try await offline.sync(with: newDrive, owner: account.id, enable: true)
+            await newHost.rollBack(to: backup)
+            let behind = NSHostingView(rootView: DriveWorkspace(session: cloudSession, refreshToken: 0, storage: newDrive,
+                                                                library: newLibrary, queue: queue, account: account)
+                .environment(accountStore).environment(backups).defaultAppStorage(preferences))
+            window.contentView = behind
+            window.setContentSize(NSSize(width: 900, height: 548))
+            try await capture(behind, name: "Older server")
+            for (name, library) in [("Repair", newLibrary), ("Repair without a copy", DriveLibrary(root: folder.root.appending(path: "None")))] {
+                let model = DriveBrowser(storage: newDrive, library: library, account: account, queue: queue)
+                await model.load()
+                while model.busy != nil { try await Task.sleep(for: .milliseconds(20)) }
+                XCTAssertTrue(model.rolledBack)
+                let repair = NSHostingView(rootView: DriveRepairView(model: model, isSheet: model.loaded))
+                window.contentView = repair
+                try await Task.sleep(for: .milliseconds(400))
+                window.setContentSize(repair.fittingSize)
+                try await capture(repair, name: name)
             }
 
             let sharedModel = DriveBrowser(storage: remote, library: library, account: account, queue: queue)

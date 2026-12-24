@@ -183,3 +183,12 @@ Chose (provisional):
 Because: the storage format is encrypted by design, and nobody should end up with two drives by accident. Rejected: a separate record of which drive each account uses, because the shared Keychain already holds that.
 
 Reversible until: a build that creates v3 drives ships. Override by: changing `DriveLocator.swift`, `DriveSpaces.swift` or the setup view in `DriveWorkspace.swift` before then.
+
+## 2026-12-24 · Drive storage v3 app · How a repair after a server restore is ordered
+Chose: record everything this Mac has as pending edits to the server's older copy, then move the server's head past
+anything this Mac has seen, then sync normally (provisional). Because: an interrupted repair then finishes with the next
+sync. Rejected: moving the head and uploading in one operation, because an interruption would make the missing files look
+like files deleted on another Mac, and the next sync would remove them here too. Known limit: a second Mac that still has
+a file the repair couldn't recover will see it as deleted, so the screen suggests repairing from the Mac with the fullest
+offline copy.
+Reversible until: the app branch is merged. Override by: changing `DriveV3Storage.repair` in `DriveV3Repair.swift`.

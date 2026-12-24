@@ -164,6 +164,31 @@ extension DriveV3Store {
         return state
     }
 
+    /// Makes an older copy current again. Its next head goes one past what this Mac has seen, and nothing else changes.
+    /// Throws `.conflict` when the server no longer has that copy.
+    func accept(_ older: DriveV3State) async throws -> DriveV3State {
+        let keys = try await keys()
+        var next = older
+        next.sequence = try mark(ahead: older).sequence + 1
+        let head = DriveV3Head(sequence: next.sequence, count: next.hashes.count,
+                               digest: DriveV3Codec.stateDigest(next.hashes), commit: UUID())
+        let sealed = try DriveV3Codec.seal(head, keys)
+        try await host.checkPolicy()
+        do {
+            try await host.apply([.delete(.head, key: DriveV3Codec.headKey(older.sequence)), .create(.head, key: sealed.key, sealed.record)])
+        } catch {
+            // The answer may be lost, or the reason unnamed.
+            try Task.checkCancellation()
+            let found: DriveV3Head?
+            do { found = try await currentHead(keys) } catch _ { throw error }
+            if found?.commit != head.commit {
+                throw found?.sequence == older.sequence && found?.digest == head.digest ? error : DriveError.conflict
+            }
+        }
+        try marks.advance(to: DriveV3Mark(sequence: next.sequence, digest: head.digest), for: space)
+        return next
+    }
+
     /// Deletes contents that this Mac has seen unused for a week, such as those of an upload that never finished.
     /// The deletion moves the head, so it fails if another Mac starts using one meanwhile.
     func removeUnused(on state: DriveV3State, seen: inout [String: Date], now: Date) async throws -> DriveV3State {

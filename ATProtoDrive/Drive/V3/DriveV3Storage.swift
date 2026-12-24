@@ -24,7 +24,7 @@ actor DriveV3Storage: DriveCloudStorage {
     nonisolated let spaceURI: String
     nonisolated var v3Space: String? { spaceURI }
 
-    private let store: DriveV3Store
+    let store: DriveV3Store
     private let vaultStore: any DriveVaultKeyStore
     private let journal: DriveV3Journal
     private let known: DriveV3StateFile?
@@ -84,7 +84,7 @@ actor DriveV3Storage: DriveCloudStorage {
         return try await current()
     }
 
-    private func remember(_ next: DriveV3State, unchanged: Bool = false) {
+    func remember(_ next: DriveV3State, unchanged: Bool = false) {
         // Another call may have seen something newer meanwhile.
         if let state, state.sequence > next.sequence || (unchanged && state.sequence == next.sequence) { return }
         state = next

@@ -37,6 +37,8 @@ struct DriveDialogView: View {
                 DriveFinderUpdateSheet(plan: plan, model: model)
             case .share:
                 DriveShareSheet(model: model)
+            case .repair:
+                DriveRepairView(model: model, isSheet: true)
             default:
                 VStack(alignment: .leading, spacing: 16) {
                     switch dialog {

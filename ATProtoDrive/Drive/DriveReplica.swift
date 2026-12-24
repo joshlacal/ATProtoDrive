@@ -51,7 +51,7 @@ actor DriveReplica: DriveBlockStorage {
         }
     }
 
-    private let account: String
+    let account: String
     private let root: URL
     private let lockURL: URL
     private let disk: DiskDriveStorage
@@ -521,6 +521,24 @@ actor DriveReplica: DriveBlockStorage {
             }
         }
         return repaired
+    }
+
+    /// This Mac's version of a v3 drive, edits included. Its revision changes with every edit.
+    func catalog(of space: String) throws -> DriveCatalog? {
+        guard let current = try state(), current.space == space else { return nil }
+        return current.snapshot.catalog
+    }
+
+    /// Takes `server` as the merge base and the rest of `repaired` as edits, for the next sync to send.
+    func rebase(onto server: DriveCatalog, with repaired: DriveCatalog, replacing revision: Int, space: String) async throws {
+        let fd = try await lock(wait: .seconds(10))
+        defer { close(fd) }
+        guard let before = try state(), before.space == space, before.generation == revision else { throw DriveError.conflict }
+        let edits = try repaired.atRevision(revision).nextRevision().storedForm()
+        try edits.validate()
+        try write(State(schema: before.schema, owner: account, generation: edits.revision, lastSync: before.lastSync, base: server,
+                        edits: edits.items == server.items ? nil : edits, mode: before.effectiveMode, space: space,
+                        dropped: before.dropped))
     }
 
     /// Resolve a conflict without discarding the user's edits or sending them

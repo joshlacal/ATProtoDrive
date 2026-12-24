@@ -48,6 +48,7 @@ struct DriveWorkspace: View {
                     fileToolbar
                     Divider()
                     if let problem = model.problem { banner(problem, failed: true) { model.problem = nil } }
+                    if model.rolledBack { repairBanner }
                     if let notice = model.notice { banner(notice, failed: false) { model.notice = nil } }
                     if let note = model.droppedNote { banner(note, failed: true) { Task { await model.dismissDropped() } } }
                     if let note = model.newerItemsNote { banner(note, failed: true, dismiss: nil) }
@@ -58,6 +59,8 @@ struct DriveWorkspace: View {
                     unlockView
                 } else if model.setupRequired {
                     setup
+                } else if model.rolledBack {
+                    DriveRepairView(model: model).frame(maxHeight: .infinity)
                 } else if let error = model.problem {
                     ContentUnavailableView {
                         Label("Drive unavailable", systemImage: "icloud.slash")
@@ -225,6 +228,19 @@ struct DriveWorkspace: View {
                 Button("Dismiss", systemImage: "xmark", action: dismiss)
                     .labelStyle(.iconOnly).buttonStyle(.plain)
             }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 8)
+        .background(.quaternary.opacity(0.5))
+    }
+
+    private var repairBanner: some View {
+        HStack {
+            Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+            Text("Your server has an older copy of this drive. "
+                + (model.offlineStatus == nil ? "Changes can't be saved until it is repaired." : "Syncing is paused. Your offline copy hasn't changed."))
+                .lineLimit(3)
+            Spacer()
+            Button("Repair…") { model.dialog = .repair }.disabled(model.busy != nil)
         }
         .padding(.horizontal, 16).padding(.vertical, 8)
         .background(.quaternary.opacity(0.5))

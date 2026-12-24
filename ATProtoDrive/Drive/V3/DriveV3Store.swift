@@ -231,6 +231,28 @@ actor DriveV3Store {
         throw failure
     }
 
+    /// The server's copy, checked against its own head but not against what this Mac has seen.
+    /// Throws `.conflict` when it isn't older than that.
+    func olderState() async throws -> DriveV3State {
+        let keys = try await keys()
+        for _ in 0...Self.attempts {
+            let rev = try await host.latestRev()
+            guard let head = try await currentHead(keys), var state = try await items(from: nil, keys), matches(state, head) else { continue }
+            state.sequence = head.sequence
+            state.rev = rev
+            _ = try mark(ahead: state)
+            return state
+        }
+        throw DriveError.invalidData
+    }
+
+    /// What this Mac has seen, if the server is behind it.
+    func mark(ahead state: DriveV3State) throws -> DriveV3Mark {
+        guard let mark = try marks.mark(for: space), state.sequence < mark.sequence
+            || (state.sequence == mark.sequence && DriveV3Codec.stateDigest(state.hashes) != mark.digest) else { throw DriveError.conflict }
+        return mark
+    }
+
     /// The single current head, or nil when there isn't exactly one.
     func currentHead(_ keys: DriveV3Keys) async throws -> DriveV3Head? {
         let listed = try await host.list(.head, values: true)

@@ -46,7 +46,7 @@ enum DriveError: LocalizedError, Equatable {
         case .storageFull: "Your account server's storage is full. Free some space there, then try again."
         case .uploadPermissionMissing: "Reconnect this account so Drive can upload files. Your changes are safe on this Mac."
         case .paused(let until): "Your account server's limit was reached. Drive will continue at \(Self.time(until))."
-        case .rolledBack: "Your server returned an older copy of this drive than this Mac has already seen. Nothing was changed."
+        case .rolledBack: "Your server returned an older copy of this drive than this Mac has already seen. Nothing was changed. Open My Drive in ATProtoDrive to repair it."
         }
     }
 
