@@ -1,0 +1,368 @@
+import FileProvider
+import Foundation
+import Petrel
+import Testing
+@testable import ATProtoDrive
+
+private actor MockEncryptedSpaceServer {
+    var policy: SpacePolicySummary = .personal
+    var records: [String: ATProtocolUnknown] = [:]
+    var rawCreatedKeys: [(collection: String, key: String)] = []
+
+    private func storageKey(_ collection: String, _ key: String) -> String {
+        "\(collection)/\(key)"
+    }
+
+    func getVault() -> ATProtocolUnknown? {
+        records[storageKey(SpaceDriveStorage.vaultCollection, DriveSpaceVaultDescriptor.recordKey)]
+    }
+
+    func latest() -> SpaceDriveStorage.Record? {
+        let prefix = SpaceDriveStorage.revisionCollection + "/"
+        guard let key = records.keys.filter({ $0.hasPrefix(prefix) }).sorted().last else { return nil }
+        let rkey = String(key.dropFirst(prefix.count))
+        guard let value = records[key] else { return nil }
+        return SpaceDriveStorage.Record(key: rkey, value: value)
+    }
+
+    func read(_ collection: String, _ key: String) throws -> ATProtocolUnknown {
+        guard let value = records[storageKey(collection, key)] else { throw DriveError.missing }
+        return value
+    }
+
+    func create(_ collection: String, _ key: String, _ record: ATProtocolUnknown) throws {
+        let sk = storageKey(collection, key)
+        if records[sk] != nil { throw DriveError.conflict }
+        records[sk] = record
+        rawCreatedKeys.append((collection, key))
+    }
+
+    func inject(_ collection: String, _ key: String, _ record: ATProtocolUnknown) {
+        records[storageKey(collection, key)] = record
+    }
+
+    func allRawJSONStrings() throws -> [String] {
+        var result: [String] = []
+        let encoder = JSONEncoder()
+        for value in records.values {
+            let data = try encoder.encode(value)
+            result.append(String(decoding: data, as: UTF8.self))
+        }
+        return result
+    }
+
+    func allRawBytes() throws -> [Data] {
+        var result: [Data] = []
+        for value in records.values {
+            if case .object(let fields) = try value.toData(),
+               case .bytes(let bytes) = fields["data"] {
+                result.append(bytes.data)
+            }
+        }
+        return result
+    }
+
+    nonisolated func makeStorage(
+        spaceURI: String = "at:space/did:plc:alice/blue.catbird.drive.library/self",
+        vaultStore: any DriveVaultKeyStore,
+        access: SpaceDriveStorage.Access = .personal
+    ) -> SpaceDriveStorage {
+        SpaceDriveStorage(
+            access: access,
+            wire: .init(
+                policy: { await self.policy },
+                latest: { await self.latest() },
+                read: { collection, key in try await self.read(collection, key) },
+                create: { collection, key, record in try await self.create(collection, key, record) },
+                latestRevisionNumber: {
+                    let latest = await self.latest()
+                    return latest.flatMap { Int($0.key) } ?? 0
+                },
+                vault: { await self.getVault() }
+            ),
+            spaceURI: spaceURI,
+            vaultStore: vaultStore
+        )
+    }
+}
+
+struct DriveEncryptedSpaceTests {
+    private static let spaceURI = "at:space/did:plc:alice/blue.catbird.drive.library/self"
+    private static let otherURI = "at:space/did:plc:bob/blue.catbird.drive.library/self"
+
+    @Test func cipherAndRecordKeysBindCodeSaltSpaceURIAndAAD() throws {
+        let code1 = try DriveSpaceCipher.generateRecoveryCode()
+        let code2 = try DriveSpaceCipher.generateRecoveryCode()
+        let desc = try DriveSpaceCipher.makeDescriptor(spaceURI: Self.spaceURI, recoveryCode: code1)
+
+        try DriveSpaceCipher.verify(descriptor: desc, spaceURI: Self.spaceURI, recoveryCode: code1)
+        #expect(throws: DriveError.invalidCode) {
+            try DriveSpaceCipher.verify(descriptor: desc, spaceURI: Self.spaceURI, recoveryCode: code2)
+        }
+        #expect(throws: DriveError.invalidCode) {
+            try DriveSpaceCipher.verify(descriptor: desc, spaceURI: Self.otherURI, recoveryCode: code1)
+        }
+
+        let plain = Data("sensitive-file-contents".utf8)
+        let plainDigest = DriveFormat.digest(plain)
+        let rkey1 = try DriveSpaceCipher.remoteBlockKey(plainDigest: plainDigest, descriptor: desc, spaceURI: Self.spaceURI, recoveryCode: code1)
+        let rkey2 = try DriveSpaceCipher.remoteBlockKey(plainDigest: plainDigest, descriptor: desc, spaceURI: Self.spaceURI, recoveryCode: code1)
+        #expect(rkey1 == rkey2)
+        #expect(rkey1 != plainDigest)
+        #expect(DriveFormat.isDigest(rkey1))
+
+        let sealed1 = try DriveSpaceCipher.sealBlock(plain, remoteKey: rkey1, descriptor: desc, spaceURI: Self.spaceURI, recoveryCode: code1)
+        let sealed2 = try DriveSpaceCipher.sealBlock(plain, remoteKey: rkey1, descriptor: desc, spaceURI: Self.spaceURI, recoveryCode: code1)
+        #expect(sealed1 != sealed2)
+        #expect(sealed1.count == plain.count + DriveSpaceCipher.overhead)
+        #expect(try DriveSpaceCipher.openBlock(sealed1, remoteKey: rkey1, descriptor: desc, spaceURI: Self.spaceURI, recoveryCode: code1) == plain)
+
+        #expect(throws: DriveError.invalidCode) {
+            _ = try DriveSpaceCipher.openBlock(sealed1, remoteKey: rkey1, descriptor: desc, spaceURI: Self.spaceURI, recoveryCode: code2)
+        }
+        #expect(throws: DriveError.invalidCode) {
+            _ = try DriveSpaceCipher.openBlock(sealed1, remoteKey: String(repeating: "0", count: 64), descriptor: desc, spaceURI: Self.spaceURI, recoveryCode: code1)
+        }
+        // Reject v3 server-assisted recovery codes (non-V2).
+        #expect(throws: DriveError.invalidCode) {
+            _ = try DriveSpaceCipher.makeDescriptor(spaceURI: Self.spaceURI, recoveryCode: "LAB3-AAAA-BBBB-CCCC")
+        }
+    }
+
+    @Test func encryptedSpaceRoundTripHidesPlaintextAndEnforcesLock() async throws {
+        let server = MockEncryptedSpaceServer()
+        let ownerStore = InMemoryDriveVaultKeyStore()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let storage = server.makeStorage(vaultStore: ownerStore)
+
+        try await storage.initializeEncryption(recoveryCode: code)
+        #expect(try await storage.isEncrypted())
+
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-EncTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let secretFilename = "SuperSecretBlueprint.bin"
+        let secretMarker = Data("TOP-SECRET-MARKER-9876543210".utf8)
+        var payload = Data(repeating: 0x41, count: DriveFormat.blockSize + 123)
+        payload.replaceSubrange(10..<(10 + secretMarker.count), with: secretMarker)
+        let fileURL = temp.appendingPathComponent(secretFilename)
+        try payload.write(to: fileURL)
+
+        let base = try await storage.load()
+        let imported = try await DriveFiles.importItems([fileURL], into: nil, catalog: base, storage: storage)
+        guard let itemID = imported.selection.first,
+              let item = imported.catalog.items[itemID],
+              let version = item.current
+        else {
+            Issue.record("Missing imported item")
+            return
+        }
+
+        // Verify raw server records contain format 2, no plaintext digests, no filenames, and no marker bytes.
+        let latest = await server.latest()
+        #expect(latest != nil)
+        if let latest, case .object(let fields) = try latest.value.toData() {
+            #expect(fields["format"]?.intValue == 2)
+        }
+        let rawBlockKeys = await server.rawCreatedKeys.filter { $0.collection == SpaceDriveStorage.blockCollection }.map(\.key)
+        for plainKey in version.blocks {
+            #expect(!rawBlockKeys.contains(plainKey))
+        }
+        for json in try await server.allRawJSONStrings() {
+            #expect(!json.contains(secretFilename))
+            #expect(!json.contains("TOP-SECRET-MARKER"))
+        }
+        for rawBytes in try await server.allRawBytes() {
+            #expect(rawBytes.range(of: secretMarker) == nil)
+        }
+
+        // Folder + rename + version + Trash round trip.
+        var draft = imported.catalog
+        let folderID = try draft.createFolder(named: "PrivateFolder", parent: nil)
+        try draft.move([itemID], into: folderID)
+        try draft.rename(itemID, to: "RenamedSecret.bin")
+        let moved = try await storage.save(draft)
+        var updatedPayload = payload
+        updatedPayload.append(0x7F)
+        try updatedPayload.write(to: fileURL)
+        let versioned = try await DriveFiles.importItems([fileURL], into: folderID, catalog: moved, storage: storage, replacing: itemID)
+        var trashDraft = versioned.catalog
+        try trashDraft.trash([itemID])
+        let trashed = try await storage.save(trashDraft)
+        var restoreDraft = trashed
+        try restoreDraft.restore([itemID])
+        let restored = try await storage.save(restoreDraft)
+
+        // Fresh device without key must fail closed with vaultLocked.
+        let secondStore = InMemoryDriveVaultKeyStore()
+        let secondStorage = server.makeStorage(vaultStore: secondStore)
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await secondStorage.load()
+        }
+        let wrongCode = try DriveSpaceCipher.generateRecoveryCode()
+        await #expect(throws: DriveError.invalidCode) {
+            try await secondStorage.unlock(with: wrongCode)
+        }
+        try await secondStorage.unlock(with: code)
+        let loaded = try await secondStorage.load()
+        #expect(loaded == restored)
+        let fetched = loaded.items[itemID]
+        #expect(fetched?.name == "RenamedSecret.bin")
+        #expect(fetched?.versions.count == 2)
+        if let v0 = fetched?.versions[0], let v1 = fetched?.versions[1] {
+            #expect(try await DriveFiles.read(v0, from: secondStorage, maximum: payload.count) == payload)
+            #expect(try await DriveFiles.read(v1, from: secondStorage, maximum: updatedPayload.count) == updatedPayload)
+        }
+    }
+
+    @Test func encryptedSpaceRejectsDowngradeToFormatOne() async throws {
+        let server = MockEncryptedSpaceServer()
+        let store = InMemoryDriveVaultKeyStore()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let storage = server.makeStorage(vaultStore: store)
+        try await storage.initializeEncryption(recoveryCode: code)
+
+        // Inject a rogue format:1 revision at 000000000001.
+        let fakeDigest = String(repeating: "a", count: 64)
+        await server.inject(SpaceDriveStorage.revisionCollection, SpaceDriveStorage.revisionKey(1), ATProtocolUnknown(data: .object([
+            "$type": .string(SpaceDriveStorage.revisionCollection),
+            "format": .integer(1),
+            "revision": .integer(1),
+            "blocks": .array([.string(fakeDigest)]),
+        ])))
+        await #expect(throws: DriveError.invalidData) {
+            _ = try await storage.load()
+        }
+
+        // Inject a rogue plaintext block where encrypted block is expected.
+        let plain = Data("spoofed".utf8)
+        let plainDigest = DriveFormat.digest(plain)
+        let desc = try #require(try await storage.encryptionDescriptor())
+        let remoteKey = try DriveSpaceCipher.remoteBlockKey(plainDigest: plainDigest, descriptor: desc, spaceURI: Self.spaceURI, recoveryCode: code)
+        await server.inject(SpaceDriveStorage.blockCollection, remoteKey, ATProtocolUnknown(data: .object([
+            "$type": .string(SpaceDriveStorage.blockCollection),
+            "data": .bytes(Bytes(data: plain)),
+        ])))
+        await #expect(throws: DriveError.invalidBlock) {
+            _ = try await storage.get(plainDigest)
+        }
+    }
+
+    @Test func plaintextSpaceUpgradesInPlaceToLabyrinthEncryption() async throws {
+        let server = MockEncryptedSpaceServer()
+        let store = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(vaultStore: store)
+
+        let initial = try await storage.load()
+        let created = try await DriveFiles.text("Plaintext before upgrade", named: "Legacy.txt", parent: nil, catalog: initial, storage: storage)
+        guard let itemID = created.selection.first else {
+            Issue.record("Missing legacy item")
+            return
+        }
+        let v2 = try await DriveFiles.text("Updated before upgrade", named: "Legacy.txt", parent: nil, catalog: created.catalog, storage: storage, replacing: itemID)
+        var trashDraft = v2.catalog
+        let trashedFile = try await DriveFiles.text("In trash", named: "Old.txt", parent: nil, catalog: trashDraft, storage: storage)
+        guard let trashedID = trashedFile.selection.first else {
+            Issue.record("Missing trashed item")
+            return
+        }
+        trashDraft = trashedFile.catalog
+        try trashDraft.trash([trashedID])
+        let beforeUpgrade = try await storage.save(trashDraft)
+        #expect(try await storage.isEncrypted() == false)
+
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let upgraded = try await storage.upgradeToEncrypted(recoveryCode: code)
+        #expect(upgraded.revision == beforeUpgrade.revision + 1)
+        #expect(try await storage.isEncrypted())
+
+        // Fresh reader must need the recovery code and then read every version + trashed file cleanly.
+        let readerStore = InMemoryDriveVaultKeyStore()
+        let reader = server.makeStorage(vaultStore: readerStore)
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await reader.load()
+        }
+        try await reader.unlock(with: code)
+        let loaded = try await reader.load()
+        #expect(loaded == upgraded)
+        #expect(loaded.items[itemID]?.versions.count == 2)
+        if let firstV = loaded.items[itemID]?.versions[0],
+           let secondV = loaded.items[itemID]?.versions[1],
+           let trashV = loaded.items[trashedID]?.current {
+            #expect(try await DriveFiles.read(firstV, from: reader, maximum: 256) == Data("Plaintext before upgrade".utf8))
+            #expect(try await DriveFiles.read(secondV, from: reader, maximum: 256) == Data("Updated before upgrade".utf8))
+            #expect(try await DriveFiles.read(trashV, from: reader, maximum: 256) == Data("In trash".utf8))
+        }
+    }
+
+    @Test func finderEngineAndBackgroundRunnerSurfaceVaultLockedAndHydrateAfterUnlock() async throws {
+        let server = MockEncryptedSpaceServer()
+        let ownerStore = InMemoryDriveVaultKeyStore()
+        let ownerStorage = server.makeStorage(vaultStore: ownerStore)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await ownerStorage.initializeEncryption(recoveryCode: code)
+
+        let base = try await ownerStorage.load()
+        let added = try await DriveFiles.text("Encrypted cloud Finder note", named: "SecretFinder.txt", parent: nil, catalog: base, storage: ownerStorage)
+        let itemID = try #require(added.selection.first)
+
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-EncFP-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let configStore = DriveSharedConfigStore(root: temp.appendingPathComponent("SyncState"))
+        let accountDID = "did:plc:alice"
+        try await configStore.saveAccounts([DrivePersistedAccountRecord(id: accountDID, handle: "alice.test", authMode: "publicOAuth")])
+        try await configStore.saveConfig(DriveFinderConfig(enabledAccountDIDs: [accountDID], accountHandles: [accountDID: "alice.test"], localDriveEnabled: false, backgroundSyncEnabled: true, showMenuBarExtra: false, syncPaused: false, pollIntervalSeconds: 60))
+
+        let sharedClientStore = InMemoryDriveVaultKeyStore()
+        let clientStorage = server.makeStorage(vaultStore: sharedClientStore)
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: accountDID)
+        let replica = DriveReplica(root: temp.appendingPathComponent("Offline"), account: accountDID)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
+
+        let runner = DriveBackgroundSyncRunner(
+            configStore: configStore,
+            offlineRoot: temp.appendingPathComponent("Offline"),
+            locksRoot: temp.appendingPathComponent("Locks"),
+            storageFactory: { _ in clientStorage },
+            signalDomain: { _ in }
+        )
+
+        // While locked, background runner records .vaultLocked health state.
+        let lockedStatuses = await runner.syncAll(force: true)
+        #expect(lockedStatuses.first?.state == .vaultLocked)
+
+        // Engine maps vaultLocked to NSFileProviderError.notAuthenticated.
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - alice.test",
+            backend: .cloud(
+                accountDID: accountDID,
+                replica: replica,
+                remoteProvider: { clientStorage },
+                remoteLockURL: temp.appendingPathComponent("Locks/remote.lock")
+            ),
+            stateStore: stateStore,
+            configStore: configStore,
+            onNotifyChange: { _, _ in }
+        )
+        let mapped = await engine.mapToFileProviderError(DriveError.vaultLocked) as? NSFileProviderError
+        #expect(mapped?.code == .notAuthenticated)
+
+        // Unlocking resumes background sync and enables on-demand decryption via fetchContents.
+        try await clientStorage.unlock(with: code)
+        let unlockedStatuses = await runner.syncAll(force: true)
+        #expect(unlockedStatuses.first?.state == .upToDate)
+
+        let fetched = try await engine.fetchContents(
+            for: NSFileProviderItemIdentifier(itemID.uuidString.lowercased()),
+            requestedVersion: nil,
+            destinationDirectory: temp.appendingPathComponent("Fetch"),
+            progress: Progress()
+        )
+        let content = try Data(contentsOf: fetched.url)
+        #expect(content == Data("Encrypted cloud Finder note".utf8))
+    }
+}

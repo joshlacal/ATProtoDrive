@@ -295,6 +295,19 @@ extension DriveWorkspace {
                 if !model.selection.isEmpty { Text("·  \(model.selection.count) selected") }
                 Spacer()
                 if model.account != nil && !model.readOnly {
+                    Button {
+                        model.dialog = .encryption
+                    } label: {
+                        if model.isEncrypted {
+                            Label("Encrypted", systemImage: "lock.shield.fill")
+                                .foregroundStyle(.green)
+                        } else {
+                            Label("Encrypt…", systemImage: "lock.open")
+                        }
+                    }
+                    .buttonStyle(.link)
+                    .help(model.isEncrypted ? "Labyrinth end-to-end encryption is active for My Drive" : "Encrypt My Drive end-to-end with Labyrinth")
+                    Divider().frame(height: 14)
                     if model.offlineConflict {
                         Button("Resolve Changes…", systemImage: "exclamationmark.icloud") { model.dialog = .offline }
                             .buttonStyle(.link)
@@ -379,6 +392,7 @@ private struct DriveFinderStatusButton: View {
     private func syncStateLabel(_ state: DriveSyncHealthState?) -> String {
         switch state {
         case .conflict: "Conflict"
+        case .vaultLocked: "Unlock needed"
         case .authRequired: "Sign in needed"
         case .pendingUpload: "Pending"
         case .syncing: "Syncing"

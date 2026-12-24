@@ -173,6 +173,11 @@ struct DriveFinderSyncSheet: View {
                                 }
                                 .buttonStyle(.borderedProminent)
                             }
+                            if status.state == .vaultLocked {
+                                Text("Open My Drive in ATProtoDrive and enter your 40-character Labyrinth recovery code to resume Finder sync.")
+                                    .font(.callout)
+                                    .foregroundStyle(.orange)
+                            }
                         }
                     }
                 }
@@ -220,7 +225,7 @@ struct DriveFinderSyncSheet: View {
         case .upToDate: .green
         case .syncing, .pendingUpload: .accentColor
         case .offline, .paused: .secondary
-        case .conflict, .authRequired, .error: .orange
+        case .conflict, .vaultLocked, .authRequired, .error: .orange
         }
     }
 

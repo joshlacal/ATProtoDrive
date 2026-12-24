@@ -113,7 +113,7 @@ struct DriveQuery: Equatable {
 enum DriveDialog: Identifiable {
     case newFolder, rename(DriveItem), move, document(DriveItem?, String), versions(DriveItem)
     case usage(DriveUsage)
-    case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, finderSync
+    case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, finderSync, encryption
     case finderUpdate(DriveFinderUpdate)
     var id: String {
         switch self {
@@ -126,6 +126,7 @@ enum DriveDialog: Identifiable {
         case .share: "share"
         case .offline: "offline"
         case .finderSync: "finderSync"
+        case .encryption: "encryption"
         case .backup: "backup"
         case .backupSelection: "backupSelection"
         case .finderUpdate: "finderUpdate"
@@ -152,7 +153,9 @@ final class DriveBrowser {
     let account: AccountStore.Account?
     let queue: TransferQueue
     let readOnly: Bool
+    var spaceStorage: SpaceDriveStorage? { source as? SpaceDriveStorage }
     var onLocalChange: (@MainActor (_ accountID: String?) -> Void)?
+    var onVaultUnlocked: (@MainActor (_ accountID: String?) -> Void)?
     private(set) var visible: [DriveItem] = []
     private(set) var catalog = DriveCatalog() {
         didSet { refreshVisible() }
@@ -163,6 +166,8 @@ final class DriveBrowser {
     var selection = Set<UUID>()
     var loaded = false
     var setupRequired = false
+    var vaultLocked = false
+    var isEncrypted = false
     var busy: String?
     var problem: String?
     var notice: String?
@@ -233,8 +238,17 @@ final class DriveBrowser {
         do {
             let snapshot = try await replica?.snapshot()
             let latest: DriveCatalog
-            if let snapshot { latest = snapshot.catalog }
-            else { latest = try await source.load() }
+            if let snapshot {
+                latest = snapshot.catalog
+                if let space = spaceStorage, !readOnly {
+                    isEncrypted = (try? await space.isEncrypted()) ?? isEncrypted
+                }
+            } else {
+                latest = try await source.load()
+                if let space = spaceStorage, !readOnly {
+                    isEncrypted = (try? await space.isEncrypted()) ?? false
+                }
+            }
             guard loadingID == token, !Task.isCancelled else { return }
             guard dialog == nil else { pendingReload = true; return }
             lastToken = generation
@@ -243,15 +257,24 @@ final class DriveBrowser {
             catalog = latest
             if let id = query.folder, (try? catalog.folder(id)) == nil { query.folder = nil }
             loaded = true
+            vaultLocked = false
             selectDestination()
             setupRequired = false
             if snapshot != nil && synchronize && !offlineConflict { sync() }
         } catch {
             guard loadingID == token, !Task.isCancelled else { return }
             guard dialog == nil else { pendingReload = true; return }
-            if error as? DriveError == .notConfigured, account != nil, !readOnly {
+            if error as? DriveError == .vaultLocked, account != nil, !readOnly {
+                vaultLocked = true
+                isEncrypted = true
+                setupRequired = false
+                problem = nil
+            } else if error as? DriveError == .notConfigured, account != nil, !readOnly {
                 setupRequired = true
-            } else { problem = Self.describe(error) }
+                vaultLocked = false
+            } else {
+                problem = Self.describe(error)
+            }
             if account != nil {
                 catalog = DriveCatalog()
                 selection = []
@@ -260,12 +283,60 @@ final class DriveBrowser {
         }
     }
 
-    func createPersonal() {
+    func createPersonal(encrypted: Bool = false, recoveryCode: String? = nil) {
         guard let account, !readOnly else { return }
-        run("Creating My Drive") {
-            _ = try await DriveSpaces(account: account).createPersonal()
+        run(encrypted ? "Creating encrypted My Drive" : "Creating My Drive") {
+            _ = try await DriveSpaces(account: account).createPersonal(encrypted: encrypted, recoveryCode: recoveryCode)
             self.setupRequired = false
+            self.vaultLocked = false
+            self.isEncrypted = encrypted
         }
+    }
+
+    func unlockVault(recoveryCode: String) {
+        guard let space = spaceStorage, !readOnly else { return }
+        run("Unlocking My Drive") {
+            try await space.unlock(with: recoveryCode)
+            self.vaultLocked = false
+            self.isEncrypted = true
+            self.onVaultUnlocked?(self.account?.id)
+        }
+    }
+
+    func upgradeToEncrypted(recoveryCode: String) {
+        guard let space = spaceStorage, let owner = account?.id, !readOnly, loaded else { return }
+        run("Encrypting My Drive") {
+            let updated = try await self.queue.driveOperation("Encrypting My Drive", accounts: [owner], onStart: { self.job = $0 }) { report in
+                try await space.upgradeToEncrypted(recoveryCode: recoveryCode, progress: report)
+            }
+            self.isEncrypted = true
+            self.vaultLocked = false
+            self.catalog = updated
+            self.library.changed(owner)
+            self.lastToken = self.library.token(owner)
+            self.onVaultUnlocked?(owner)
+            self.notice = "My Drive is now end-to-end encrypted with Labyrinth."
+            self.dialog = nil
+        }
+    }
+
+    func lockVaultLocally() {
+        guard let space = spaceStorage, !readOnly else { return }
+        do {
+            try space.lockLocally()
+            dialog = nil
+            loaded = false
+            vaultLocked = true
+            catalog = DriveCatalog()
+            selection = []
+            notice = nil
+        } catch {
+            problem = Self.describe(error)
+        }
+    }
+
+    func storedRecoveryCode() -> String? {
+        spaceStorage?.storedRecoveryCode()
     }
 
     func run(_ label: String, _ operation: @escaping @MainActor () async throws -> Void) {

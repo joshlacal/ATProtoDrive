@@ -1,11 +1,18 @@
 import Foundation
 import Petrel
 
+private actor SpaceVaultCache {
+    private var cached: DriveSpaceVaultDescriptor?
+    func get() -> DriveSpaceVaultDescriptor? { cached }
+    func set(_ descriptor: DriveSpaceVaultDescriptor) { cached = descriptor }
+}
+
 /// One Drive per writer. Only the owner's account can create records. Shared copies
 /// use a separate memberspace and give the recipient read access only.
 struct SpaceDriveStorage: DriveStorage {
     static let personalType = "blue.catbird.drive.library"
     static let shareType = "blue.catbird.drive.share"
+    static let vaultCollection = DriveSpaceVaultDescriptor.collection
     static let revisionCollection = "blue.catbird.drive.revision"
     static let blockCollection = "blue.catbird.drive.block"
 
@@ -20,25 +27,43 @@ struct SpaceDriveStorage: DriveStorage {
         let read: @Sendable (_ collection: String, _ key: String) async throws -> ATProtocolUnknown
         let create: @Sendable (_ collection: String, _ key: String, _ record: ATProtocolUnknown) async throws -> Void
         let latestRevisionNumber: (@Sendable () async throws -> Int)?
+        let vault: (@Sendable () async throws -> ATProtocolUnknown?)?
 
         init(
             policy: @escaping @Sendable () async throws -> SpacePolicySummary,
             latest: @escaping @Sendable () async throws -> Record?,
             read: @escaping @Sendable (_ collection: String, _ key: String) async throws -> ATProtocolUnknown,
             create: @escaping @Sendable (_ collection: String, _ key: String, _ record: ATProtocolUnknown) async throws -> Void,
-            latestRevisionNumber: (@Sendable () async throws -> Int)? = nil
+            latestRevisionNumber: (@Sendable () async throws -> Int)? = nil,
+            vault: (@Sendable () async throws -> ATProtocolUnknown?)? = nil
         ) {
             self.policy = policy
             self.latest = latest
             self.read = read
             self.create = create
             self.latestRevisionNumber = latestRevisionNumber
+            self.vault = vault
         }
     }
 
     enum Access: Sendable { case personal, outgoing, reader }
     let access: Access
     let wire: Transport
+    let spaceURI: String
+    let vaultStore: any DriveVaultKeyStore
+    private let vaultCache = SpaceVaultCache()
+
+    init(
+        access: Access,
+        wire: Transport,
+        spaceURI: String = "",
+        vaultStore: any DriveVaultKeyStore = InMemoryDriveVaultKeyStore()
+    ) {
+        self.access = access
+        self.wire = wire
+        self.spaceURI = spaceURI
+        self.vaultStore = vaultStore
+    }
 
     static func revisionKey(_ revision: Int) -> String {
         String(format: "%012lld", Int64(revision))
@@ -53,11 +78,113 @@ struct SpaceDriveStorage: DriveStorage {
         }
     }
 
-    private func head() async throws -> (revision: Int, blocks: [String])? {
+    func encryptionDescriptor() async throws -> DriveSpaceVaultDescriptor? {
+        if let cached = await vaultCache.get() { return cached }
+        guard let vaultFetch = wire.vault else { return nil }
+        guard let record = try await vaultFetch() else { return nil }
+        let descriptor = try DriveSpaceVaultDescriptor.fromRecord(record)
+        await vaultCache.set(descriptor)
+        return descriptor
+    }
+
+    func isEncrypted() async throws -> Bool {
+        try await encryptionDescriptor() != nil
+    }
+
+    func storedRecoveryCode() -> String? {
+        guard !spaceURI.isEmpty else { return nil }
+        return vaultStore.recoveryCode(for: spaceURI)
+    }
+
+    private func requireUnlocked(_ descriptor: DriveSpaceVaultDescriptor) throws -> String {
+        guard !spaceURI.isEmpty,
+              let code = vaultStore.recoveryCode(for: spaceURI)
+        else { throw DriveError.vaultLocked }
+        do {
+            try DriveSpaceCipher.verify(descriptor: descriptor, spaceURI: spaceURI, recoveryCode: code)
+            return code
+        } catch {
+            throw DriveError.vaultLocked
+        }
+    }
+
+    func initializeEncryption(recoveryCode: String) async throws {
+        guard access == .personal, !spaceURI.isEmpty else { throw DriveError.wrongPolicy }
+        try await checkPolicy()
+        guard try await encryptionDescriptor() == nil else { throw DriveError.conflict }
+        let descriptor = try DriveSpaceCipher.makeDescriptor(spaceURI: spaceURI, recoveryCode: recoveryCode)
+        try await writeVaultRecord(descriptor)
+        try vaultStore.setRecoveryCode(recoveryCode, for: spaceURI)
+        await vaultCache.set(descriptor)
+    }
+
+    func unlock(with recoveryCode: String) async throws {
+        guard !spaceURI.isEmpty, let descriptor = try await encryptionDescriptor() else {
+            throw DriveError.invalidData
+        }
+        try DriveSpaceCipher.verify(descriptor: descriptor, spaceURI: spaceURI, recoveryCode: recoveryCode)
+        try vaultStore.setRecoveryCode(recoveryCode, for: spaceURI)
+    }
+
+    func lockLocally() throws {
+        guard !spaceURI.isEmpty else { return }
+        try vaultStore.removeRecoveryCode(for: spaceURI)
+    }
+
+    /// Upgrade an existing plaintext personal Space to Labyrinth format 2.
+    /// Encrypts and uploads every referenced block before writing `vault/self`,
+    /// then immediately publishes `revision + 1` as an encrypted index snapshot.
+    func upgradeToEncrypted(recoveryCode: String, progress: DriveProgress = { _, _ in }) async throws -> DriveCatalog {
+        guard access == .personal, !spaceURI.isEmpty else { throw DriveError.wrongPolicy }
+        try await checkPolicy()
+        guard try await encryptionDescriptor() == nil else { throw DriveError.conflict }
+
+        let current = try await load()
+        let descriptor = try DriveSpaceCipher.makeDescriptor(spaceURI: spaceURI, recoveryCode: recoveryCode)
+        let sizes = try current.blockSizes()
+        let total = Int64(sizes.values.reduce(0, +))
+        var done: Int64 = 0
+
+        for (key, size) in sizes.sorted(by: { $0.key < $1.key }) {
+            let plain = try await verified(key, size: size)
+            try await putEncrypted(plain, key: key, descriptor: descriptor, recoveryCode: recoveryCode)
+            done += Int64(size)
+            progress(done, total)
+        }
+
+        try vaultStore.setRecoveryCode(recoveryCode, for: spaceURI)
+        do {
+            try await writeVaultRecord(descriptor)
+        } catch {
+            try? vaultStore.removeRecoveryCode(for: spaceURI)
+            throw error
+        }
+        await vaultCache.set(descriptor)
+
+        let next = try current.nextRevision()
+        try await commit(next, replacing: current.revision, allowPlaintextBase: true)
+        return next
+    }
+
+    private func writeVaultRecord(_ descriptor: DriveSpaceVaultDescriptor) async throws {
+        let record = descriptor.toRecord()
+        do {
+            try await wire.create(Self.vaultCollection, DriveSpaceVaultDescriptor.recordKey, record)
+        } catch {
+            try Task.checkCancellation()
+            guard let stored = try? await wire.read(Self.vaultCollection, DriveSpaceVaultDescriptor.recordKey) else {
+                throw error
+            }
+            guard try stored.toData() == record.toData() else { throw DriveError.conflict }
+        }
+    }
+
+    private func head(descriptor: DriveSpaceVaultDescriptor?) async throws -> (revision: Int, blocks: [String])? {
         guard let record = try await wire.latest() else { return nil }
+        let expectedFormat = descriptor == nil ? 1 : DriveSpaceVaultDescriptor.formatVersion
         guard case .object(let fields) = try record.value.toData(),
               fields["$type"]?.stringValue == Self.revisionCollection,
-              fields["format"]?.intValue == 1,
+              fields["format"]?.intValue == expectedFormat,
               let revision = fields["revision"]?.intValue, (1...999_999_999_999).contains(revision),
               Self.revisionKey(revision) == record.key,
               case .array(let keys) = fields["blocks"],
@@ -76,18 +203,32 @@ struct SpaceDriveStorage: DriveStorage {
         if let latestRevisionNumber = wire.latestRevisionNumber {
             return try await latestRevisionNumber()
         }
-        return try await head()?.revision ?? 0
+        let descriptor = try await encryptionDescriptor()
+        return try await head(descriptor: descriptor)?.revision ?? 0
     }
 
     func load() async throws -> DriveCatalog {
         try await checkPolicy()
-        guard let latest = try await head() else {
+        let descriptor = try await encryptionDescriptor()
+        let code = try descriptor.map { try requireUnlocked($0) }
+        guard let latest = try await head(descriptor: descriptor) else {
             guard access != .reader else { throw DriveError.missing }
             return DriveCatalog()
         }
         var index = Data()
-        for key in latest.blocks {
-            let part = try await get(key)
+        for (chunkIndex, key) in latest.blocks.enumerated() {
+            let part: Data
+            if let descriptor, let code {
+                part = try await getEncryptedIndexChunk(
+                    remoteKey: key,
+                    revision: latest.revision,
+                    chunkIndex: chunkIndex,
+                    descriptor: descriptor,
+                    recoveryCode: code
+                )
+            } else {
+                part = try await getPlainBlock(key)
+            }
             guard index.count + part.count <= DriveFormat.maximumIndexBytes else { throw DriveError.tooLarge }
             index.append(part)
         }
@@ -97,19 +238,41 @@ struct SpaceDriveStorage: DriveStorage {
     }
 
     func commit(_ catalog: DriveCatalog, replacing revision: Int) async throws {
+        try await commit(catalog, replacing: revision, allowPlaintextBase: false)
+    }
+
+    private func commit(_ catalog: DriveCatalog, replacing revision: Int, allowPlaintextBase: Bool) async throws {
         guard access != .reader else { throw DriveError.readOnly }
         try await checkPolicy()
-        guard catalog.revision == revision + 1, try await head()?.revision ?? 0 == revision else { throw DriveError.conflict }
+        let descriptor = try await encryptionDescriptor()
+        let code = try descriptor.map { try requireUnlocked($0) }
+        let baseDescriptor = allowPlaintextBase ? nil : descriptor
+        guard catalog.revision == revision + 1, try await head(descriptor: baseDescriptor)?.revision ?? 0 == revision else {
+            throw DriveError.conflict
+        }
         let index = try catalog.encoded()
         var keys: [ATProtoData] = []
-        for offset in stride(from: 0, to: index.count, by: DriveFormat.blockSize) {
-            let key = try await store(index.subdata(in: offset..<min(offset + DriveFormat.blockSize, index.count)))
+        for (chunkIndex, offset) in stride(from: 0, to: index.count, by: DriveFormat.blockSize).enumerated() {
+            let chunk = index.subdata(in: offset..<min(offset + DriveFormat.blockSize, index.count))
+            let key: String
+            if let descriptor, let code {
+                key = try await putEncryptedIndexChunk(
+                    chunk,
+                    revision: catalog.revision,
+                    chunkIndex: chunkIndex,
+                    descriptor: descriptor,
+                    recoveryCode: code
+                )
+            } else {
+                key = try await storePlainBlock(chunk)
+            }
             keys.append(.string(key))
         }
         let key = Self.revisionKey(catalog.revision)
+        let format = descriptor == nil ? 1 : DriveSpaceVaultDescriptor.formatVersion
         let record = ATProtocolUnknown(data: .object([
-            "$type": .string(Self.revisionCollection), "format": .integer(1),
-            "revision": .integer(catalog.revision), "blocks": .array(keys)
+            "$type": .string(Self.revisionCollection), "format": .integer(format),
+            "revision": .integer(catalog.revision), "blocks": .array(keys),
         ]))
         try await checkPolicy()
         // createRecord rejects a competing writer at the same sequence number.
@@ -128,8 +291,36 @@ struct SpaceDriveStorage: DriveStorage {
         guard (1...DriveFormat.blockSize).contains(data.count), DriveFormat.digest(data) == key else {
             throw DriveError.invalidBlock
         }
+        let descriptor = try await encryptionDescriptor()
+        if let descriptor {
+            let code = try requireUnlocked(descriptor)
+            try await putEncrypted(data, key: key, descriptor: descriptor, recoveryCode: code)
+            return
+        }
+        try await putPlainBlock(data, key: key)
+    }
+
+    func get(_ key: String) async throws -> Data {
+        try Task.checkCancellation()
+        guard DriveFormat.isDigest(key) else { throw DriveError.invalidBlock }
+        if let descriptor = try await encryptionDescriptor() {
+            let code = try requireUnlocked(descriptor)
+            return try await getEncryptedBlock(plainDigest: key, descriptor: descriptor, recoveryCode: code)
+        }
+        return try await getPlainBlock(key)
+    }
+
+    private func storePlainBlock(_ bytes: Data) async throws -> String {
+        try Task.checkCancellation()
+        guard !bytes.isEmpty, bytes.count <= DriveFormat.blockSize else { throw DriveError.invalidBlock }
+        let key = DriveFormat.digest(bytes)
+        try await putPlainBlock(bytes, key: key)
+        return key
+    }
+
+    private func putPlainBlock(_ data: Data, key: String) async throws {
         let record = ATProtocolUnknown(data: .object([
-            "$type": .string(Self.blockCollection), "data": .bytes(Bytes(data: data))
+            "$type": .string(Self.blockCollection), "data": .bytes(Bytes(data: data)),
         ]))
         try await checkPolicy()
         do {
@@ -137,20 +328,167 @@ struct SpaceDriveStorage: DriveStorage {
         } catch {
             try Task.checkCancellation()
             // Identical content from a previous or interrupted upload is reusable.
-            guard let previous = try? await get(key), previous == data else { throw error }
+            guard let previous = try? await getPlainBlock(key), previous == data else { throw error }
         }
     }
 
-    func get(_ key: String) async throws -> Data {
-        try Task.checkCancellation()
-        guard DriveFormat.isDigest(key) else { throw DriveError.invalidBlock }
+    private func getPlainBlock(_ key: String) async throws -> Data {
         let record = try await wire.read(Self.blockCollection, key)
         guard case .object(let fields) = try record.toData(),
               fields["$type"]?.stringValue == Self.blockCollection,
+              fields["format"]?.intValue != DriveSpaceVaultDescriptor.formatVersion,
               case .bytes(let bytes) = fields["data"],
               (1...DriveFormat.blockSize).contains(bytes.data.count),
               DriveFormat.digest(bytes.data) == key else { throw DriveError.invalidBlock }
         return bytes.data
+    }
+
+    private func putEncrypted(
+        _ data: Data,
+        key: String,
+        descriptor: DriveSpaceVaultDescriptor,
+        recoveryCode: String
+    ) async throws {
+        let remoteKey = try DriveSpaceCipher.remoteBlockKey(
+            plainDigest: key,
+            descriptor: descriptor,
+            spaceURI: spaceURI,
+            recoveryCode: recoveryCode
+        )
+        let sealed = try DriveSpaceCipher.sealBlock(
+            data,
+            remoteKey: remoteKey,
+            descriptor: descriptor,
+            spaceURI: spaceURI,
+            recoveryCode: recoveryCode
+        )
+        let record = ATProtocolUnknown(data: .object([
+            "$type": .string(Self.blockCollection),
+            "format": .integer(DriveSpaceVaultDescriptor.formatVersion),
+            "data": .bytes(Bytes(data: sealed)),
+        ]))
+        try await checkPolicy()
+        do {
+            try await wire.create(Self.blockCollection, remoteKey, record)
+        } catch {
+            try Task.checkCancellation()
+            guard let previous = try? await getEncryptedBlock(plainDigest: key, descriptor: descriptor, recoveryCode: recoveryCode),
+                  previous == data else { throw error }
+        }
+    }
+
+    private func getEncryptedBlock(
+        plainDigest: String,
+        descriptor: DriveSpaceVaultDescriptor,
+        recoveryCode: String
+    ) async throws -> Data {
+        let remoteKey = try DriveSpaceCipher.remoteBlockKey(
+            plainDigest: plainDigest,
+            descriptor: descriptor,
+            spaceURI: spaceURI,
+            recoveryCode: recoveryCode
+        )
+        let record = try await wire.read(Self.blockCollection, remoteKey)
+        guard case .object(let fields) = try record.toData(),
+              fields["$type"]?.stringValue == Self.blockCollection,
+              fields["format"]?.intValue == DriveSpaceVaultDescriptor.formatVersion,
+              case .bytes(let bytes) = fields["data"]
+        else { throw DriveError.invalidBlock }
+        let opened = try DriveSpaceCipher.openBlock(
+            bytes.data,
+            remoteKey: remoteKey,
+            descriptor: descriptor,
+            spaceURI: spaceURI,
+            recoveryCode: recoveryCode
+        )
+        guard (1...DriveFormat.blockSize).contains(opened.count),
+              DriveFormat.digest(opened) == plainDigest
+        else { throw DriveError.invalidBlock }
+        return opened
+    }
+
+    private func putEncryptedIndexChunk(
+        _ plain: Data,
+        revision: Int,
+        chunkIndex: Int,
+        descriptor: DriveSpaceVaultDescriptor,
+        recoveryCode: String
+    ) async throws -> String {
+        let plainDigest = DriveFormat.digest(plain)
+        let remoteKey = try DriveSpaceCipher.remoteIndexKey(
+            revision: revision,
+            chunkIndex: chunkIndex,
+            plainChunkDigest: plainDigest,
+            descriptor: descriptor,
+            spaceURI: spaceURI,
+            recoveryCode: recoveryCode
+        )
+        let sealed = try DriveSpaceCipher.sealIndexChunk(
+            plain,
+            revision: revision,
+            chunkIndex: chunkIndex,
+            remoteKey: remoteKey,
+            descriptor: descriptor,
+            spaceURI: spaceURI,
+            recoveryCode: recoveryCode
+        )
+        let record = ATProtocolUnknown(data: .object([
+            "$type": .string(Self.blockCollection),
+            "format": .integer(DriveSpaceVaultDescriptor.formatVersion),
+            "data": .bytes(Bytes(data: sealed)),
+        ]))
+        try await checkPolicy()
+        do {
+            try await wire.create(Self.blockCollection, remoteKey, record)
+        } catch {
+            try Task.checkCancellation()
+            let existing = try? await getEncryptedIndexChunk(
+                remoteKey: remoteKey,
+                revision: revision,
+                chunkIndex: chunkIndex,
+                descriptor: descriptor,
+                recoveryCode: recoveryCode
+            )
+            guard existing == plain else { throw error }
+        }
+        return remoteKey
+    }
+
+    private func getEncryptedIndexChunk(
+        remoteKey: String,
+        revision: Int,
+        chunkIndex: Int,
+        descriptor: DriveSpaceVaultDescriptor,
+        recoveryCode: String
+    ) async throws -> Data {
+        guard DriveFormat.isDigest(remoteKey) else { throw DriveError.invalidData }
+        let record = try await wire.read(Self.blockCollection, remoteKey)
+        guard case .object(let fields) = try record.toData(),
+              fields["$type"]?.stringValue == Self.blockCollection,
+              fields["format"]?.intValue == DriveSpaceVaultDescriptor.formatVersion,
+              case .bytes(let bytes) = fields["data"]
+        else { throw DriveError.invalidData }
+        let opened = try DriveSpaceCipher.openIndexChunk(
+            bytes.data,
+            revision: revision,
+            chunkIndex: chunkIndex,
+            remoteKey: remoteKey,
+            descriptor: descriptor,
+            spaceURI: spaceURI,
+            recoveryCode: recoveryCode
+        )
+        guard (1...DriveFormat.blockSize).contains(opened.count) else { throw DriveError.invalidData }
+        let plainDigest = DriveFormat.digest(opened)
+        let expectedKey = try DriveSpaceCipher.remoteIndexKey(
+            revision: revision,
+            chunkIndex: chunkIndex,
+            plainChunkDigest: plainDigest,
+            descriptor: descriptor,
+            spaceURI: spaceURI,
+            recoveryCode: recoveryCode
+        )
+        guard expectedKey == remoteKey else { throw DriveError.invalidData }
+        return opened
     }
 }
 
@@ -158,6 +496,7 @@ extension SpaceDriveStorage {
     /// The app and the local Swan test use identical Petrel requests and response checks.
     static func make(
         ref: SpaceRef, access: Access,
+        vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
         policy: @escaping @Sendable () async throws -> SpacePolicySummary,
         list: @escaping @Sendable (ComAtprotoSpaceListRecords.Parameters) async throws -> ComAtprotoSpaceListRecords.Output,
         get: @escaping @Sendable (ComAtprotoSpaceGetRecord.Parameters) async throws -> ComAtprotoSpaceGetRecord.Output,
@@ -172,6 +511,22 @@ extension SpaceDriveStorage {
             let expected = try ref.recordURI(authorDID: ref.spaceDID, collection: collection, recordKey: key)
             guard response.uri == expected else { throw DriveError.invalidData }
             return response.value
+        }
+        let vault: @Sendable () async throws -> ATProtocolUnknown? = {
+            try Task.checkCancellation()
+            let input = try ComAtprotoSpaceListRecords.Parameters(
+                space: ref,
+                repo: did,
+                collection: NSID(nsidString: Self.vaultCollection),
+                limit: 10,
+                cursor: nil,
+                excludeValues: true
+            )
+            let page = try await list(input)
+            guard page.records.contains(where: { $0.rkey.description == DriveSpaceVaultDescriptor.recordKey }) else {
+                return nil
+            }
+            return try await read(Self.vaultCollection, DriveSpaceVaultDescriptor.recordKey)
         }
         let latest: @Sendable () async throws -> Record? = {
             let collection = Self.revisionCollection
@@ -202,12 +557,21 @@ extension SpaceDriveStorage {
             guard let number = Int(key), number > 0 else { throw DriveError.invalidData }
             return number
         }
-        return Self(access: access, wire: .init(policy: policy, latest: latest, read: read, create: write, latestRevisionNumber: latestRev))
+        return Self(
+            access: access,
+            wire: .init(policy: policy, latest: latest, read: read, create: write, latestRevisionNumber: latestRev, vault: vault),
+            spaceURI: ref.uriString(),
+            vaultStore: vaultStore
+        )
     }
 
     /// Pure Petrel-only factory for background agents and the File Provider extension.
     /// Matches `DriveSpaces.personal()` semantics without depending on UI or AccountStore.
-    static func personal(client: ATProtoClient, did: String) throws -> Self {
+    static func personal(
+        client: ATProtoClient,
+        did: String,
+        vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore()
+    ) throws -> Self {
         let checkAccount: @Sendable () async throws -> Void = {
             try Task.checkCancellation()
             let (activeDID, _, _) = await client.getActiveAccountInfo()
@@ -217,6 +581,7 @@ extension SpaceDriveStorage {
         return try make(
             ref: ref,
             access: .personal,
+            vaultStore: vaultStore,
             policy: {
                 try await checkAccount()
                 do {

@@ -9,3 +9,16 @@ size_t atd_labyrinth_frame(
     bool open, const uint8_t *recovery, size_t recovery_len,
     const uint8_t *header, size_t header_len, uint64_t index, uint8_t kind,
     const uint8_t *input, size_t input_len, uint8_t *output, size_t capacity);
+size_t atd_labyrinth_space_rkey(
+    const uint8_t *recovery, size_t recovery_len,
+    const uint8_t *salt, size_t salt_len,
+    const uint8_t *space_uri, size_t space_uri_len,
+    const uint8_t *label, size_t label_len,
+    uint8_t *output, size_t capacity);
+size_t atd_labyrinth_space_aead(
+    bool open, const uint8_t *recovery, size_t recovery_len,
+    const uint8_t *salt, size_t salt_len,
+    const uint8_t *space_uri, size_t space_uri_len,
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *input, size_t input_len,
+    uint8_t *output, size_t capacity);

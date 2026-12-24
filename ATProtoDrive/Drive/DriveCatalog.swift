@@ -8,6 +8,7 @@ enum DriveError: LocalizedError, Equatable {
     case tooLarge, unsupportedFile, fileChanged, cannotWrite, invalidArchive, invalidCode
     case unsupportedArchive, noSelection, unsupportedServer, disconnected
     case offlineConflict, syncInProgress, pendingChanges, invalidReaders, unconfirmedShare
+    case vaultLocked
 
     var errorDescription: String? {
         switch self {
@@ -38,6 +39,7 @@ enum DriveError: LocalizedError, Equatable {
         case .syncInProgress: "Another window is syncing this drive. Try again when it finishes."
         case .pendingChanges: "Sync your changes or preserve them in On My Mac before removing the offline copy."
         case .disconnected: "Reconnect this account to open its drive."
+        case .vaultLocked: "My Drive is end-to-end encrypted with Labyrinth. Enter your 40-character recovery code to unlock it on this Mac."
         }
     }
 }

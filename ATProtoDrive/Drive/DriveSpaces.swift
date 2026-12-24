@@ -13,13 +13,17 @@ struct DriveSpaces: Sendable {
 
     func personal() throws -> SpaceDriveStorage {
         try storage(for: SpaceRef(spaceDID: account.id, spaceType: SpaceDriveStorage.personalType, skey: "self"),
-                    access: .personal)
+                    access: .personal, vaultStore: KeychainDriveVaultKeyStore())
     }
 
-    func createPersonal() async throws -> SpaceDriveStorage {
+    func createPersonal(encrypted: Bool = false, recoveryCode: String? = nil) async throws -> SpaceDriveStorage {
         let ref = try await create(type: SpaceDriveStorage.personalType, key: "self", policy: .personal)
-        let drive = try storage(for: ref, access: .personal)
+        let drive = try storage(for: ref, access: .personal, vaultStore: KeychainDriveVaultKeyStore())
         try await drive.checkPolicy()
+        if encrypted {
+            let code = try recoveryCode ?? DriveSpaceCipher.generateRecoveryCode()
+            try await drive.initializeEncryption(recoveryCode: code)
+        }
         return drive
     }
 
@@ -77,7 +81,11 @@ struct DriveSpaces: Sendable {
         return ref
     }
 
-    private func storage(for ref: SpaceRef, access: SpaceDriveStorage.Access) throws -> SpaceDriveStorage {
+    private func storage(
+        for ref: SpaceRef,
+        access: SpaceDriveStorage.Access,
+        vaultStore: any DriveVaultKeyStore = InMemoryDriveVaultKeyStore()
+    ) throws -> SpaceDriveStorage {
         let owned = ref.spaceDID == account.id
         guard access == .reader || owned else { throw DriveError.readOnly }
         let policy: @Sendable () async throws -> SpacePolicySummary = {
@@ -93,7 +101,7 @@ struct DriveSpaces: Sendable {
                 throw DriveError.notConfigured
             }
         }
-        return try SpaceDriveStorage.make(ref: ref, access: access, policy: policy, list: { input in
+        return try SpaceDriveStorage.make(ref: ref, access: access, vaultStore: vaultStore, policy: policy, list: { input in
             try await checkAccount()
             if !owned { return try await foreignRead("listRecords", query: input.asQueryItems(), space: ref) }
             do {

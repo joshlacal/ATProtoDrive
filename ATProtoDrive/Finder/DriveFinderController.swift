@@ -129,6 +129,7 @@ final class DriveFinderController {
         if config.syncPaused { return .paused }
         let cloudStatuses = config.enabledAccountDIDs.compactMap { statuses[DriveDomainDescriptor.domainRawID(forAccountDID: $0)] }
         if cloudStatuses.contains(where: { $0.state == .conflict }) { return .conflict }
+        if cloudStatuses.contains(where: { $0.state == .vaultLocked }) { return .vaultLocked }
         if cloudStatuses.contains(where: { $0.state == .authRequired }) { return .authRequired }
         if cloudStatuses.contains(where: { $0.state == .error }) { return .error }
         if cloudStatuses.contains(where: { $0.state == .syncing }) { return .syncing }
@@ -426,6 +427,10 @@ final class DriveFinderController {
         }
         DriveDistributedSignals.post(DriveDistributedSignals.authResolved, domainID: id)
         await refresh()
+    }
+
+    func handleVaultUnlocked(did: String) async {
+        await handleAccountReconnected(did: did)
     }
 
     private func removeDomainIfPresent(rawID: String) async throws {

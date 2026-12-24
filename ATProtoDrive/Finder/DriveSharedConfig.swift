@@ -35,6 +35,7 @@ enum DriveSyncHealthState: String, Codable, Equatable, Sendable {
     case pendingUpload
     case offline
     case conflict
+    case vaultLocked
     case authRequired
     case paused
     case error
@@ -46,6 +47,7 @@ enum DriveSyncHealthState: String, Codable, Equatable, Sendable {
         case .pendingUpload: "Changes pending"
         case .offline: "Offline"
         case .conflict: "Needs attention"
+        case .vaultLocked: "Unlock required"
         case .authRequired: "Sign in required"
         case .paused: "Paused"
         case .error: "Sync error"
@@ -59,6 +61,7 @@ enum DriveSyncHealthState: String, Codable, Equatable, Sendable {
         case .pendingUpload: "icloud.and.arrow.up"
         case .offline: "icloud.slash"
         case .conflict: "exclamationmark.icloud"
+        case .vaultLocked: "lock.icloud"
         case .authRequired: "person.crop.circle.badge.exclamationmark"
         case .paused: "pause.circle"
         case .error: "exclamationmark.triangle"

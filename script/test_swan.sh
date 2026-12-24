@@ -7,14 +7,23 @@ sources="$client/Sources/DriveRoundTrip"
 server=.build/DriveSwan
 tests="$server/Tests/DriveSwanTests"
 mkdir -p "$sources" "$tests" "$server/Profiles"
+if [[ -n "${CTL_AGENT:-}" && -x "$HOME/.cargo/bin/ctl" ]]; then
+    "$HOME/.cargo/bin/ctl" run --slot cargo -- cargo build --locked --manifest-path DriveLabyrinth/Cargo.toml
+else
+    cargo build --locked --manifest-path DriveLabyrinth/Cargo.toml
+fi
 cp Integration/Swan/Client/Package.swift "$client"
 cp Integration/Swan/Client/DriveRoundTrip.swift Integration/Swan/Channel.swift ATProtoDriveTests/DriveArchiveFixture.swift "$sources"
-cp ATProtoDrive/Drive/{DriveCatalog,DriveStorage,DriveFiles,DriveFinderUpdate,DriveReplica,SpaceDriveStorage}.swift "$sources"
+cp ATProtoDrive/Drive/{DriveCatalog,DriveStorage,DriveFiles,DriveFinderUpdate,DriveReplica,DriveSpaceVault,SpaceDriveStorage}.swift "$sources"
 cp ATProtoDrive/Finder/DriveSharedContainer.swift "$sources"
 rm -f "$sources/SpacePolicySummary.swift"
 cp ATProtoDrive/Spaces/SpacePolicyTypes.swift "$sources/SpacePolicyTypes.swift"
 test -s "$sources/SpacePolicyTypes.swift"
-swift build --package-path "$client" --product DriveRoundTrip "$@"
+LAB_INC="$PWD/DriveLabyrinth/include"
+LAB_LIB="$PWD/DriveLabyrinth/target/debug"
+swift build --package-path "$client" --product DriveRoundTrip \
+    -Xcc -I"$LAB_INC" -Xswiftc -I"$LAB_INC" \
+    -Xlinker -L"$LAB_LIB" -Xlinker -ldrive_labyrinth "$@"
 ATD_TEST_CLIENT="$(swift build --package-path "$client" --show-bin-path)/DriveRoundTrip"
 export ATD_TEST_CLIENT
 test -x "$ATD_TEST_CLIENT"

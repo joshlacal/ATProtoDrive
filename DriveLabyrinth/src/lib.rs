@@ -13,6 +13,71 @@ const HEADER_LEN: usize = 24;
 const MAX_FRAME: usize = 1 << 20;
 const OVERHEAD: usize = 73;
 const DOMAIN: &[u8] = b"blue.catbird.drive.archive.v1";
+const SPACE_SALT_LEN: usize = 16;
+const SPACE_ENC_PREFIX: &[u8] = b"blue.catbird.drive.space.v2.enc|";
+const SPACE_RKEY_PREFIX: &[u8] = b"blue.catbird.drive.space.v2.rkey|";
+const MAX_SPACE_URI: usize = 1024;
+const MAX_LABEL: usize = 1024;
+const MAX_AAD: usize = 2048;
+
+fn derive_space_key(
+    recovery: &[u8],
+    salt: &[u8],
+    space_uri: &[u8],
+    prefix: &[u8],
+) -> Option<Zeroizing<[u8; 32]>> {
+    if salt.len() != SPACE_SALT_LEN || !(1..=MAX_SPACE_URI).contains(&space_uri.len()) {
+        return None;
+    }
+    let code = RecoveryCode::parse(std::str::from_utf8(recovery).ok()?).ok()?;
+    if code.version() != CodeVersion::V2 {
+        return None;
+    }
+    let mut info = Zeroizing::new(Vec::with_capacity(prefix.len() + space_uri.len()));
+    info.extend_from_slice(prefix);
+    info.extend_from_slice(space_uri);
+    let mut key = Zeroizing::new([0u8; 32]);
+    encoding::kdf(code.entropy_chars(), Some(salt), &info, key.as_mut());
+    Some(key)
+}
+
+fn space_rkey(
+    recovery: &[u8],
+    salt: &[u8],
+    space_uri: &[u8],
+    label: &[u8],
+) -> Option<Zeroizing<String>> {
+    if !(1..=MAX_LABEL).contains(&label.len()) {
+        return None;
+    }
+    let key = derive_space_key(recovery, salt, space_uri, SPACE_RKEY_PREFIX)?;
+    let tag = encoding::mac(label, &*key);
+    Some(Zeroizing::new(encoding::hex(&tag)))
+}
+
+fn space_aead(
+    open: bool,
+    recovery: &[u8],
+    salt: &[u8],
+    space_uri: &[u8],
+    aad: &[u8],
+    input: &[u8],
+) -> Option<Zeroizing<Vec<u8>>> {
+    if !(1..=MAX_AAD).contains(&aad.len()) {
+        return None;
+    }
+    let plain_len = input.len().checked_sub(if open { OVERHEAD } else { 0 })?;
+    if !(1..=MAX_FRAME).contains(&plain_len) {
+        return None;
+    }
+    let key = derive_space_key(recovery, salt, space_uri, SPACE_ENC_PREFIX)?;
+    let output = if open {
+        aead::decrypt_suite(aead::Suite::DndkGcm, &key, aad, input).ok()?
+    } else {
+        aead::seal(&key, aad, input).ok()?
+    };
+    Some(Zeroizing::new(output))
+}
 
 fn code() -> Option<Zeroizing<String>> {
     Some(Zeroizing::new(
@@ -144,6 +209,118 @@ pub unsafe extern "C" fn atd_labyrinth_frame(
     bytes.len()
 }
 
+/// Derive a 64-byte lowercase hex HMAC-SHA256 record key for a live encrypted Space.
+/// Returns 64 on success or 0 on any error. No NUL terminator is appended.
+///
+/// # Safety
+/// All input buffers must be readable for their indicated lengths and `output`
+/// must be writable for `capacity` bytes. No pointer is retained after return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atd_labyrinth_space_rkey(
+    recovery: *const u8,
+    recovery_len: usize,
+    salt: *const u8,
+    salt_len: usize,
+    space_uri: *const u8,
+    space_uri_len: usize,
+    label: *const u8,
+    label_len: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> usize {
+    if recovery.is_null()
+        || salt.is_null()
+        || space_uri.is_null()
+        || label.is_null()
+        || output.is_null()
+        || !(1..=256).contains(&recovery_len)
+        || salt_len != SPACE_SALT_LEN
+        || !(1..=MAX_SPACE_URI).contains(&space_uri_len)
+        || !(1..=MAX_LABEL).contains(&label_len)
+        || capacity < 64
+    {
+        return 0;
+    }
+    // SAFETY: Swift lends non-null buffers only for the duration of this call.
+    let result = unsafe {
+        space_rkey(
+            std::slice::from_raw_parts(recovery, recovery_len),
+            std::slice::from_raw_parts(salt, salt_len),
+            std::slice::from_raw_parts(space_uri, space_uri_len),
+            std::slice::from_raw_parts(label, label_len),
+        )
+    };
+    let Some(hex) = result else {
+        return 0;
+    };
+    if hex.len() != 64 || capacity < 64 {
+        return 0;
+    }
+    // SAFETY: hex is freshly allocated by Labyrinth and cannot alias output.
+    unsafe { std::ptr::copy_nonoverlapping(hex.as_ptr(), output, 64) };
+    64
+}
+
+/// Seal or open a live encrypted Space payload using Labyrinth v1.1 DNDK-GCM.
+/// Returns the number of output bytes written, or 0 on any error.
+///
+/// # Safety
+/// All input buffers must be readable for their indicated lengths and `output`
+/// must be writable for `capacity` bytes. No pointer is retained after return.
+#[allow(clippy::too_many_arguments)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn atd_labyrinth_space_aead(
+    open: bool,
+    recovery: *const u8,
+    recovery_len: usize,
+    salt: *const u8,
+    salt_len: usize,
+    space_uri: *const u8,
+    space_uri_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    input: *const u8,
+    input_len: usize,
+    output: *mut u8,
+    capacity: usize,
+) -> usize {
+    if recovery.is_null()
+        || salt.is_null()
+        || space_uri.is_null()
+        || aad.is_null()
+        || input.is_null()
+        || output.is_null()
+        || !(1..=256).contains(&recovery_len)
+        || salt_len != SPACE_SALT_LEN
+        || !(1..=MAX_SPACE_URI).contains(&space_uri_len)
+        || !(1..=MAX_AAD).contains(&aad_len)
+        || input_len == 0
+        || input_len > MAX_FRAME + OVERHEAD
+    {
+        return 0;
+    }
+    // SAFETY: Swift lends non-null buffers only for the duration of this call.
+    let result = unsafe {
+        space_aead(
+            open,
+            std::slice::from_raw_parts(recovery, recovery_len),
+            std::slice::from_raw_parts(salt, salt_len),
+            std::slice::from_raw_parts(space_uri, space_uri_len),
+            std::slice::from_raw_parts(aad, aad_len),
+            std::slice::from_raw_parts(input, input_len),
+        )
+    };
+    let Some(bytes) = result else {
+        return 0;
+    };
+    if bytes.len() > capacity {
+        return 0;
+    }
+    // SAFETY: bytes is freshly allocated by Labyrinth and cannot alias output.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+    bytes.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,6 +385,204 @@ mod tests {
                 ),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn space_rkey_is_deterministic_domain_separated_and_v2_only() {
+        let first = code().unwrap();
+        let second = code().unwrap();
+        let salt_a = [0x11u8; SPACE_SALT_LEN];
+        let salt_b = [0x22u8; SPACE_SALT_LEN];
+        let uri_a = b"at:space/did:plc:alice/blue.catbird.drive.library/self";
+        let uri_b = b"at:space/did:plc:bob/blue.catbird.drive.library/self";
+        let label_a = b"block|deadbeef";
+        let label_b = b"block|cafebabe";
+
+        let r1 = space_rkey(first.as_bytes(), &salt_a, uri_a, label_a).unwrap();
+        let r2 = space_rkey(first.as_bytes(), &salt_a, uri_a, label_a).unwrap();
+        assert_eq!(r1.as_str(), r2.as_str());
+        assert_eq!(r1.len(), 64);
+        assert!(
+            r1.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+
+        assert_ne!(
+            r1.as_str(),
+            space_rkey(second.as_bytes(), &salt_a, uri_a, label_a)
+                .unwrap()
+                .as_str()
+        );
+        assert_ne!(
+            r1.as_str(),
+            space_rkey(first.as_bytes(), &salt_b, uri_a, label_a)
+                .unwrap()
+                .as_str()
+        );
+        assert_ne!(
+            r1.as_str(),
+            space_rkey(first.as_bytes(), &salt_a, uri_b, label_a)
+                .unwrap()
+                .as_str()
+        );
+        assert_ne!(
+            r1.as_str(),
+            space_rkey(first.as_bytes(), &salt_a, uri_a, label_b)
+                .unwrap()
+                .as_str()
+        );
+        assert!(space_rkey(first.as_bytes(), &[0u8; 15], uri_a, label_a).is_none());
+        assert!(space_rkey(first.as_bytes(), &salt_a, b"", label_a).is_none());
+        assert!(space_rkey(first.as_bytes(), &salt_a, uri_a, b"").is_none());
+        assert!(
+            space_rkey(
+                RecoveryCode::generate().unwrap().as_str().as_bytes(),
+                &salt_a,
+                uri_a,
+                label_a
+            )
+            .is_none()
+        );
+
+        let mut buf = [0u8; 64];
+        // SAFETY: All local buffers match their stated sizes.
+        unsafe {
+            assert_eq!(
+                atd_labyrinth_space_rkey(
+                    first.as_ptr(),
+                    first.len(),
+                    salt_a.as_ptr(),
+                    salt_a.len(),
+                    uri_a.as_ptr(),
+                    uri_a.len(),
+                    label_a.as_ptr(),
+                    label_a.len(),
+                    buf.as_mut_ptr(),
+                    63
+                ),
+                0
+            );
+            assert_eq!(
+                atd_labyrinth_space_rkey(
+                    first.as_ptr(),
+                    first.len(),
+                    salt_a.as_ptr(),
+                    salt_a.len(),
+                    uri_a.as_ptr(),
+                    uri_a.len(),
+                    label_a.as_ptr(),
+                    label_a.len(),
+                    buf.as_mut_ptr(),
+                    64
+                ),
+                64
+            );
+            assert_eq!(&buf[..], r1.as_bytes());
+        }
+    }
+
+    #[test]
+    fn space_aead_binds_code_salt_uri_and_aad() {
+        let first = code().unwrap();
+        let second = code().unwrap();
+        let salt_a = [0x33u8; SPACE_SALT_LEN];
+        let salt_b = [0x44u8; SPACE_SALT_LEN];
+        let uri_a = b"at:space/did:plc:alice/blue.catbird.drive.library/self";
+        let uri_b = b"at:space/did:plc:alice/blue.catbird.drive.library/other";
+        let aad = b"blue.catbird.drive.space.v2|block|ctx";
+        let plain = b"classified live space bytes";
+
+        let ct1 = space_aead(false, first.as_bytes(), &salt_a, uri_a, aad, plain).unwrap();
+        let ct2 = space_aead(false, first.as_bytes(), &salt_a, uri_a, aad, plain).unwrap();
+        assert_eq!(ct1.len(), plain.len() + OVERHEAD);
+        assert_ne!(ct1.as_slice(), ct2.as_slice());
+
+        let opened = space_aead(true, first.as_bytes(), &salt_a, uri_a, aad, &ct1).unwrap();
+        assert_eq!(opened.as_slice(), plain);
+
+        assert!(space_aead(true, second.as_bytes(), &salt_a, uri_a, aad, &ct1).is_none());
+        assert!(space_aead(true, first.as_bytes(), &salt_b, uri_a, aad, &ct1).is_none());
+        assert!(space_aead(true, first.as_bytes(), &salt_a, uri_b, aad, &ct1).is_none());
+        assert!(space_aead(true, first.as_bytes(), &salt_a, uri_a, b"wrong-aad", &ct1).is_none());
+        assert!(
+            space_aead(
+                true,
+                first.as_bytes(),
+                &salt_a,
+                uri_a,
+                aad,
+                &ct1[..ct1.len() - 1]
+            )
+            .is_none()
+        );
+        assert!(
+            space_aead(
+                false,
+                RecoveryCode::generate().unwrap().as_str().as_bytes(),
+                &salt_a,
+                uri_a,
+                aad,
+                plain
+            )
+            .is_none()
+        );
+
+        let mut ct_buf = vec![0u8; plain.len() + OVERHEAD];
+        let mut pt_buf = vec![0u8; plain.len()];
+        // SAFETY: All local buffers match their stated sizes.
+        unsafe {
+            assert_eq!(
+                atd_labyrinth_space_aead(
+                    false,
+                    first.as_ptr(),
+                    first.len(),
+                    salt_a.as_ptr(),
+                    salt_a.len(),
+                    uri_a.as_ptr(),
+                    uri_a.len(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    plain.as_ptr(),
+                    plain.len(),
+                    ct_buf.as_mut_ptr(),
+                    ct_buf.len() - 1
+                ),
+                0
+            );
+            let n = atd_labyrinth_space_aead(
+                false,
+                first.as_ptr(),
+                first.len(),
+                salt_a.as_ptr(),
+                salt_a.len(),
+                uri_a.as_ptr(),
+                uri_a.len(),
+                aad.as_ptr(),
+                aad.len(),
+                plain.as_ptr(),
+                plain.len(),
+                ct_buf.as_mut_ptr(),
+                ct_buf.len(),
+            );
+            assert_eq!(n, ct_buf.len());
+            let m = atd_labyrinth_space_aead(
+                true,
+                first.as_ptr(),
+                first.len(),
+                salt_a.as_ptr(),
+                salt_a.len(),
+                uri_a.as_ptr(),
+                uri_a.len(),
+                aad.as_ptr(),
+                aad.len(),
+                ct_buf.as_ptr(),
+                ct_buf.len(),
+                pt_buf.as_mut_ptr(),
+                pt_buf.len(),
+            );
+            assert_eq!(m, plain.len());
+            assert_eq!(&pt_buf[..], plain);
         }
     }
 }

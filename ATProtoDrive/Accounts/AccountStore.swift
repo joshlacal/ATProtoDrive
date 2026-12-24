@@ -365,6 +365,11 @@ public final class AccountStore {
             activeAccountID = accounts.first?.id
         }
         userDefaults.removeObject(forKey: SpaceListModel.customSpacesKey(for: id))
+        if userDefaults === UserDefaults.standard && !DriveSharedContainer.isTestingOrFixtureEnvironment() {
+            if let ref = try? SpaceRef(spaceDID: id, spaceType: SpaceDriveStorage.personalType, skey: "self") {
+                try? KeychainDriveVaultKeyStore().removeRecoveryCode(for: ref.uriString())
+            }
+        }
         savePersistedAccounts()
         await onAccountRemoved?(id)
     }

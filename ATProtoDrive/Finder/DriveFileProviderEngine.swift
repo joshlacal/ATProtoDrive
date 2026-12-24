@@ -1085,7 +1085,9 @@ actor DriveFileProviderEngine {
     }
 
     private func handleSyncError(_ error: Error, pendingCount: Int) {
-        if DriveSharedAuthClient.isAuthError(error) {
+        if let driveError = error as? DriveError, driveError == .vaultLocked {
+            try? recordStatus(state: .vaultLocked, lastCheckedAt: Date(), pendingCount: pendingCount, lastError: error.localizedDescription)
+        } else if DriveSharedAuthClient.isAuthError(error) {
             try? recordStatus(state: .authRequired, lastCheckedAt: Date(), pendingCount: pendingCount, lastError: error.localizedDescription)
         } else if DriveSharedAuthClient.isNetworkUnreachableError(error) {
             try? recordStatus(state: pendingCount > 0 ? .pendingUpload : .offline, lastCheckedAt: Date(), pendingCount: pendingCount, lastError: nil)
@@ -1113,7 +1115,7 @@ actor DriveFileProviderEngine {
             case .offline: return NSFileProviderError(.serverUnreachable)
             case .offlineConflict, .conflict: return NSFileProviderError(.cannotSynchronize)
             case .unsupportedFile: return NSFileProviderError(.excludedFromSync)
-            case .disconnected, .accountChanged: return NSFileProviderError(.notAuthenticated)
+            case .disconnected, .accountChanged, .vaultLocked: return NSFileProviderError(.notAuthenticated)
             default: return NSFileProviderError(.cannotSynchronize)
             }
         }
