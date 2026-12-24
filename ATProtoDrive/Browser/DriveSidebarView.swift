@@ -11,6 +11,7 @@ public struct SidebarAccountSummary: Hashable, Sendable {
 }
 
 public enum DriveSidebarSection: Hashable, Sendable {
+    case library
     case account(String)
     case openedAndRecent
     case utilities
@@ -55,6 +56,14 @@ public enum DriveSidebarProjection {
         openedRepositories: [OpenedRepositorySummary]
     ) -> [DriveSidebarRow] {
         var result: [DriveSidebarRow] = []
+
+        for section in DriveSection.allCases {
+            result.append(DriveSidebarRow(
+                source: section.localSource, title: section.rawValue, symbolName: section.icon, section: .library
+            ))
+        }
+        result.append(DriveSidebarRow(source: .global(.recovery), title: "Backups", symbolName: "lock.shield", section: .library))
+        result.append(DriveSidebarRow(source: .global(.localActivity), title: "Activity", symbolName: "arrow.up.arrow.down", section: .library))
 
         // Account sections
         for account in accounts {
@@ -113,6 +122,10 @@ public enum DriveSidebarProjection {
         section: DriveSidebarSection
     ) -> DriveSidebarRow {
         let (title, symbolName): (String, String) = switch destination {
+        case .drive:
+            ("My Drive", "icloud")
+        case .sharedDrive:
+            ("Shared with Me", "person.2")
         case .overview:
             ("Overview", "house")
         case .publicRecords:
@@ -186,6 +199,12 @@ public struct DriveSidebarView: View {
                 }
             }
         )) {
+            Section("On My Mac") {
+                ForEach(rows.filter { $0.section == .library }) { row in
+                    rowView(for: row)
+                }
+            }
+
             // Group by account if any
             ForEach(accountSummaries, id: \.did) { account in
                 let accountRows = rows.filter { $0.section == .account(account.did) }

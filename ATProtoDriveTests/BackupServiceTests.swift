@@ -168,6 +168,38 @@ struct BackupServiceTests {
     private static let aliceDID = "did:plc:ewvi7nxzyoun6zhxrhs64oiz"
     private static let bobDID = "did:plc:z72i7hdynmk6r22z27h6tvur"
 
+    @Test("Encrypted public and Space archives recover offline with a fresh package ID and regenerated records")
+    func encryptedPackages() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let did = Self.aliceDID
+        let pds = try #require(URL(string: "https://writer.pds.example"))
+        let sample = BackupTestPublicCARBuilder.makeSamplePublicCAR(did: did, rev: "3l3vbfz2zsk22")
+        let service = BackupService(operations: .init(fetchPublicRepoCAR: { _, _, _ in sample.carData }))
+        let publicPackage = try await service.createPublicBackup(did: did, pdsURL: pds, rootDirectory: directory.root)
+        let fixture = try TestSTARFixtureHelper.makeFixture(authorDID: did, spaceURI: "at:space/\(did)/app.bsky.bookmarks/shared")
+        let spacePackage = try await service.createSpaceBackup(
+            space: SpaceItem(ref: fixture.spaceRef, accountDID: did),
+            repo: RepoEntry(did: did, rev: TestCARFixtureHelper.revision, hash: ""),
+            accountDID: did, fallbackOwnPDSURL: pds, rootDirectory: directory.root,
+            clientGetRepo: { _, _ in (200, fixture.archive) },
+            resolveDIDToPDS: { _ in throw DriveError.unsupportedServer },
+            credentialGet: { _, _ in throw DriveError.unsupportedServer }
+        )
+        for package in [publicPackage, spacePackage] {
+            let code = try LabyrinthFrames.generateCode()
+            let url = try await DriveArchive.export(.repository(package, service), code: code, to: directory.root)
+            #expect(try Data(contentsOf: url).range(of: Data(did.utf8)) == nil)
+            let result = try await DriveArchive.restore(url, code: code, to: directory.disk, repositories: directory.root)
+            guard case .repository(let restored) = result else { Issue.record("Expected repository package"); return }
+            #expect(restored.id != package.id)
+            #expect(restored.manifest.carSHA256 == package.manifest.carSHA256)
+            #expect(restored.manifest.accessClassification == package.manifest.accessClassification)
+            #expect(try await service.verifyPackage(at: restored.packageURL).isValid)
+            #expect(try service.loadRecords(at: restored.packageURL) == service.loadRecords(at: package.packageURL))
+        }
+    }
+
     @Test("Public getRepo URL builder targets exact unauthenticated sync endpoint")
     func testMakePublicGetRepoURL() throws {
         let pdsURL = try #require(URL(string: "https://pds.example.com/"))

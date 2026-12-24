@@ -105,6 +105,7 @@ public final class TransferQueue {
         subtitle: String? = nil,
         requiredAccountDIDs: Set<String> = [],
         destinationPath: String? = nil,
+        allowRetry: Bool = true,
         operation: @escaping TransferOperation
     ) -> UUID {
         let timestamp = now()
@@ -123,7 +124,8 @@ public final class TransferQueue {
             updatedAt: timestamp
         )
         jobs.insert(record, at: 0)
-        retryOperations[record.id] = operation
+        // One-shot operations may contain ephemeral recovery codes or scoped permissions.
+        if allowRetry { retryOperations[record.id] = operation }
         persistCurrentJobs()
         startTask(for: record.id, requiredAccountDIDs: requiredAccountDIDs, operation: operation)
         return record.id

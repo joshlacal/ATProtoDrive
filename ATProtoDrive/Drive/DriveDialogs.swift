@@ -1,0 +1,328 @@
+import AppKit
+import SwiftUI
+
+struct DriveDialogView: View {
+    let dialog: DriveDialog
+    @Bindable var model: DriveBrowser
+    @Environment(BackupStore.self) private var backups
+    @State private var name = ""
+    @State private var text = ""
+    @State private var destination: UUID?
+    @State private var folderFilter = ""
+    @FocusState private var nameFocused: Bool
+
+    var body: some View {
+        Group {
+            switch dialog {
+            case .backup:
+                DriveArchiveSheet(source: .drive(model.catalog, model.storage), library: model.library, store: backups,
+                                  queue: model.queue, accounts: model.accounts)
+            case .backupSelection(let subset):
+                DriveArchiveSheet(source: .drive(subset, model.storage), library: model.library, store: backups,
+                                  queue: model.queue, accounts: model.accounts, isSelection: true)
+            case .openBackup(let item):
+                if let version = item.current {
+                    DriveArchiveSheet(source: nil, library: model.library, store: backups, queue: model.queue,
+                                      accounts: model.accounts, attachment: .init(name: item.name, version: version, storage: model.storage))
+                }
+            case .recover:
+                DriveArchiveSheet(source: nil, library: model.library, store: backups, queue: model.queue)
+            case .offline:
+                DriveOfflineSheet(model: model)
+            case .finderSync:
+                DriveFinderSyncSheet(model: model)
+            case .encryption:
+                DriveEncryptionSheet(model: model)
+            case .finderUpdate(let plan):
+                DriveFinderUpdateSheet(plan: plan, model: model)
+            case .share:
+                DriveShareSheet(model: model)
+            default:
+                VStack(alignment: .leading, spacing: 16) {
+                    switch dialog {
+                    case .newFolder: nameEditor(nil)
+                    case .rename(let item): nameEditor(item)
+                    case .move: move
+                    case .document(let item, let value): editor(item: item, value: value)
+                    case .versions(let item): versions(item)
+                    default: EmptyView()
+                    }
+                    if let error = model.problem { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+                    if let busy = model.busy { ProgressView(busy).controlSize(.small) }
+                }
+                .padding(24)
+                .disabled(model.busy != nil)
+                .interactiveDismissDisabled(model.busy != nil)
+            }
+        }
+    }
+
+    private var cancel: some View {
+        Button("Cancel") { model.dialog = nil }.keyboardShortcut(.cancelAction)
+    }
+
+    private func nameEditor(_ item: DriveItem?) -> some View {
+        Group {
+            Text(item == nil ? "New Folder" : "Rename").font(.title2.weight(.semibold))
+            TextField("Name", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .focused($nameFocused)
+                .onAppear { name = item?.name ?? ""; nameFocused = true }
+            HStack {
+                Spacer()
+                cancel
+                Button(item == nil ? "Create" : "Rename") {
+                    let folder = model.query.folder, newName = name
+                    model.update(item == nil ? "Creating folder" : "Renaming") { catalog in
+                        if let item {
+                            try catalog.rename(item.id, to: newName)
+                            return [item.id]
+                        }
+                        return try [catalog.createFolder(named: newName, parent: folder)]
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }.frame(width: 344, alignment: .leading)
+    }
+
+    private func editor(item: DriveItem?, value: String) -> some View {
+        Group {
+            HStack {
+                if let item {
+                    Text(item.name).font(.title3.weight(.semibold)).lineLimit(1)
+                } else {
+                    TextField("Document name", text: $name).textFieldStyle(.roundedBorder).focused($nameFocused)
+                }
+                Spacer()
+                cancel
+                if model.problem != nil && item != nil {
+                    Button("Save as Copy") { model.saveTextCopy(text, name: name) }
+                }
+                Button(item == nil ? "Create" : "Save Version") {
+                    let filename = (name as NSString).pathExtension.isEmpty ? name + ".txt" : name
+                    model.saveText(text, name: filename, id: item?.id)
+                }
+                .buttonStyle(.borderedProminent).keyboardShortcut("s", modifiers: .command)
+                .disabled(name.isEmpty || (item != nil && text == value))
+            }
+            TextEditor(text: $text)
+                .font(.body.monospaced())
+                .padding(10)
+                .background(.background, in: .rect(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary))
+                .frame(height: 376)
+                .onAppear {
+                    text = value
+                    name = item?.name ?? "Untitled.txt"
+                    nameFocused = item == nil
+                }
+            Text("\(text.utf8.count.formatted()) bytes · UTF-8").font(.caption).foregroundStyle(.secondary)
+        }.frame(width: 596, alignment: .leading)
+    }
+
+    private var folders: [(item: DriveItem, path: String)] {
+        let catalog = model.catalog
+        return catalog.items.values.compactMap { item -> (DriveItem, String)? in
+            guard item.isFolder, !catalog.isTrashed(item), !model.selection.contains(item.id) else { return nil }
+            let ancestors = catalog.ancestors(of: item)
+            guard !ancestors.contains(where: { model.selection.contains($0.id) }) else { return nil }
+            let path = (ancestors.map(\.name) + [item.name]).joined(separator: "  ›  ")
+            guard folderFilter.isEmpty || path.localizedStandardContains(folderFilter) else { return nil }
+            return (item, path)
+        }.sorted { $0.1.localizedStandardCompare($1.1) == .orderedAscending }
+    }
+
+    private var move: some View {
+        Group {
+            Text("Move to Folder").font(.title2.weight(.semibold))
+            TextField("Find a folder", text: $folderFilter).textFieldStyle(.roundedBorder)
+            List {
+                destinationRow(nil, label: model.account == nil ? "On My Mac" : "My Drive")
+                ForEach(folders, id: \.item.id) { entry in
+                    destinationRow(entry.item.id, label: entry.path)
+                }
+            }.frame(height: 252)
+            HStack {
+                Spacer()
+                cancel
+                Button("Move") {
+                    let selection = model.selection, target = destination
+                    model.update("Moving") { catalog in
+                        try catalog.move(selection, into: target)
+                        return selection
+                    }
+                }.keyboardShortcut(.defaultAction)
+            }
+        }.frame(width: 416, alignment: .leading)
+    }
+
+    private func destinationRow(_ id: UUID?, label: String) -> some View {
+        Button { destination = id } label: {
+            HStack {
+                Image(systemName: id == nil ? "internaldrive" : "folder.fill").foregroundStyle(.tint)
+                Text(label).lineLimit(2)
+                Spacer()
+                if destination == id { Image(systemName: "checkmark").foregroundStyle(.tint) }
+            }.padding(.vertical, 5).contentShape(.rect)
+        }.buttonStyle(.plain)
+    }
+
+    private func versions(_ item: DriveItem) -> some View {
+        Group {
+            Text("Version History").font(.title2.weight(.semibold))
+            Text(item.name).lineLimit(1).foregroundStyle(.secondary)
+            List(item.versions.reversed()) { version in
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(version.date.formatted(date: .abbreviated, time: .standard)).fontWeight(.medium)
+                        Text(ByteCountFormatter.string(fromByteCount: version.size, countStyle: .file)).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Save to Finder", systemImage: "square.and.arrow.down") {
+                        if let url = DrivePanels.directory("Save This Version") {
+                            model.exportVersion(version, of: item, to: url)
+                        }
+                    }
+                    .labelStyle(.iconOnly).buttonStyle(.bordered).help("Save this version to Finder")
+                    if version.id == item.current?.id { Text("Current").foregroundStyle(.secondary) }
+                    else {
+                        Button("Restore") {
+                            model.update("Restoring version") { catalog in
+                                try catalog.restoreVersion(version.id, of: item.id)
+                                return [item.id]
+                            }
+                        }.buttonStyle(.bordered)
+                    }
+                }.padding(.vertical, 5)
+            }.frame(height: 220)
+            Text("Restoring adds a new version and keeps the current one in history.").foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Done") { model.dialog = nil }.keyboardShortcut(.defaultAction)
+            }
+        }.frame(width: 430, alignment: .leading)
+    }
+}
+
+struct DriveShareSheet: View {
+    @Bindable var model: DriveBrowser
+    @Environment(AccountStore.self) private var accounts
+    @State private var sender = ""
+    @State private var identifier = ""
+    @State private var resolved: DriveReaders?
+    @State private var address: String?
+
+    private var account: AccountStore.Account? {
+        model.account ?? accounts.account(for: sender)
+    }
+
+    private var selectionLabel: String {
+        if let item = model.selected { return "“\(item.name)”" }
+        return "\(model.selection.count) selected items"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label("Share a Copy", systemImage: "person.badge.plus").font(.title2.bold())
+            if let address, let resolved {
+                let count = resolved.people.count
+                Text("Confirmed read-only access for \(count) \(count == 1 ? "account" : "accounts"). Send this address to the readers so they can open it in Shared with Me.")
+                Text(address).font(.body.monospaced()).textSelection(.enabled)
+                Text("To remove access, open Shared with Me and choose Shared by Me. Readers can keep their own saved copies.")
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Button("Copy Address") { _ = PasteboardHelper.copyString(address) }
+                    Spacer()
+                    Button("Done") { model.dialog = nil }.keyboardShortcut(.defaultAction)
+                }
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(selectionLabel).font(.headline).lineLimit(2).truncationMode(.middle)
+                        Text("Readers get the current files, including folder contents. Future changes, earlier versions and Trash stay private. The server can read this copy.")
+                            .fixedSize(horizontal: false, vertical: true)
+                        if model.account == nil {
+                            Picker("Share from", selection: $sender) {
+                                ForEach(accounts.accounts) { Text($0.handle).tag($0.id) }
+                            }
+                            .onAppear { sender = accounts.activeAccount?.id ?? accounts.accounts.first?.id ?? "" }
+                            .onChange(of: sender) { resolved = nil }
+                            .disabled(model.busy != nil)
+                        } else if let account {
+                            LabeledContent("Share from", value: account.handle)
+                        }
+                        TextField("Reader handles or DIDs, separated by commas", text: $identifier)
+                            .textFieldStyle(.roundedBorder)
+                            .onChange(of: identifier) { resolved = nil; model.problem = nil }
+                            .disabled(model.busy != nil)
+                        if let resolved {
+                            DriveReaderList(readers: resolved)
+                        } else {
+                            Text("Enter up to 100 accounts. You’ll review the account identifiers before anyone gets access.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }.padding(.horizontal, 4).padding(.vertical, 3)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                if let error = model.problem { Text(error).foregroundStyle(.red).textSelection(.enabled).lineLimit(4) }
+                HStack {
+                    if let busy = model.busy { ProgressView(busy).controlSize(.small) }
+                    Spacer()
+                    Button("Cancel") {
+                        if model.busy != nil { model.cancel() } else { model.dialog = nil }
+                    }.keyboardShortcut(.cancelAction)
+                    Button(resolved == nil ? "Find Accounts" : "Grant Read Access") { submit() }
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(model.busy != nil || identifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || account == nil)
+                }
+            }
+        }
+        .padding(22).frame(width: 510, height: address == nil ? 440 : 284)
+        .interactiveDismissDisabled(model.busy != nil)
+    }
+
+    private func submit() {
+        guard let account else { return }
+        let service = DriveSpaces(account: account)
+        if let resolved {
+            let selected = model.selection, catalog = model.catalog, storage = model.storage
+            model.run("Sharing") {
+                let ref = try await model.queue.driveOperation("Share a copy", accounts: [account.id], onStart: { model.job = $0 }) { report in
+                    try await service.share(selection: selected, catalog: catalog, from: storage, with: resolved, progress: report)
+                }
+                address = ref.uriString()
+            }
+        } else {
+            let original = identifier
+            model.run("Looking up accounts") {
+                let readers = try await service.resolveReaders(original)
+                try Task.checkCancellation()
+                guard original == identifier, readers.owner == self.account?.id else { throw DriveError.accountChanged }
+                resolved = readers
+            }
+        }
+    }
+}
+
+struct DriveReaderList: View {
+    let readers: DriveReaders
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            let count = readers.people.count
+            Text("Confirm \(count) \(count == 1 ? "reader" : "readers")").font(.headline)
+            ForEach(readers.people) { person in
+                Divider()
+                VStack(alignment: .leading, spacing: 3) {
+                    if person.entered != person.did {
+                        Text(person.entered).fontWeight(.medium).textSelection(.enabled)
+                    }
+                    Text(person.did).font(.body.monospaced()).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+}

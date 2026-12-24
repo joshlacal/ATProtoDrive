@@ -6,3 +6,5 @@ build/
 *.xcuserstate
 *.xcsettings
 default.profraw
+
+DriveLabyrinth/target/

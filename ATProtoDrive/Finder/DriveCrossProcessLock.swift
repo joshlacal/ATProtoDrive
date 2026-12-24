@@ -1,0 +1,40 @@
+import Darwin
+import Foundation
+
+/// Advisory cross-process file lock built on `flock(2)` with async backoff.
+/// Serializes per-account remote ATProto/OAuth operations across the main app,
+/// the File Provider extension, and the background sync agent so two processes
+/// never race single-use OAuth refresh tokens.
+enum DriveCrossProcessLock {
+    static func withLock<T: Sendable>(
+        isolation: isolated (any Actor)? = #isolation,
+        at url: URL,
+        timeout: Duration = .seconds(15),
+        body: () async throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        try DiskDriveStorage.makePrivateDirectory(url.deletingLastPathComponent())
+        let fd = open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw DriveError.cannotWrite }
+        defer { close(fd) }
+
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        var delay: Duration = .milliseconds(40)
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else {
+                throw DriveError.syncInProgress
+            }
+            try await Task.sleep(for: delay)
+            delay = min(delay * 2, .milliseconds(150))
+        }
+        defer { flock(fd, LOCK_UN) }
+
+        return try await body()
+    }
+
+    static func remoteLockURL(forAccountDID did: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {
+        let key = DriveFormat.digest(Data(did.utf8))
+        return locksRoot.appendingPathComponent("\(key).remote.lock")
+    }
+}

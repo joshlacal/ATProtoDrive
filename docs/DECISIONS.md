@@ -57,3 +57,69 @@ Chose: use the current `at:space/` format for new Space addresses and compare pa
 Rejected: reverting the main branch’s wire contract or replacing the full record with its convenience display values. Both could lose the current server’s record structure or misclassify a backup.
 
 Reversible until: merge of `codex/drive-v1-current-spaces`. Override by: retaining the old browser and porting individual features in separate changes.
+
+## 2026-12-23 · ATProtoDrive · File workspace and recovery
+
+The [Drive and recovery plan](drive-and-recovery.md) adds a local library and an opt-in personal Drive to the repository browser. A new installation opens a usable local library. An account owner explicitly creates their personal Space before the first upload. Only that account's personal Space can receive a private Drive write. Sharing copies the selected data into a separate, restricted Space. It never relaxes the personal Space policy.
+
+These choices are provisional. Drive stores content-addressed chunks and create-only numbered snapshots in scoped Space records. The current app grant covers Space records. Public blob staging would require a different grant and an additional exposure review. Creating a revision at a deterministic next key also gives two windows or computers a conflict to resolve on a server with no conditional Space update. Chunk storage costs more requests and record overhead. This is an application format, independent of generated Petrel types.
+
+A small static Rust library links the sibling Labyrinth package. Portable backups use its offline v2 code, a Drive-specific key derivation context, and authenticated frames. The v3 chat recovery service needs a server-held share, which would make offline restoration dependent on chat infrastructure. Drive preserves the existing plaintext repository backup option and labels it separately. Personal Space access controls do not promise encryption from the host.
+
+Reversible until the Drive feature merges. To change the design, replace the Drive storage adapter or the versioned archive codec and update the compatibility tests before shipping the format.
+
+## 2026-12-23 · ATProtoDrive · Offline copies and conflicts
+
+The [Drive and recovery plan](drive-and-recovery.md) also covers working without a network connection. The provisional choice is to let a user explicitly keep a complete, writable copy of their personal Drive on this Mac. The copy includes older versions and Trash. It is stored in the app's sandbox under a separate account directory. The user can continue editing after a failed upload and can export an encrypted backup before reconnecting.
+
+Sync compares the last shared snapshot with the local and server versions. Independent edits can merge. A disagreement over an item or its location stops publication and offers to preserve the offline tree in On My Mac before adopting the cloud copy. A silent last-writer-wins policy could discard offline work. Automatically linking the entire On My Mac library would also upload unrelated files without the user selecting them.
+
+Reversible until the Drive feature merges. To change the scope, restrict offline copies to selected folders and preserve the same per-account checks and conflict tests.
+
+## 2026-12-23 · ATProtoDrive · Reviewed Finder updates
+
+A second import of an exported folder can create many duplicates. [Update from Finder](drive-and-recovery.md#bring-in-a-later-export-or-edits-made-in-other-mac-apps) compares local bytes with the selected Drive folder before transferring any changes. The provisional choice is an explicit one-way update with new files checked and new versions unchecked. A missing file is ambiguous after an export or a rename, so it cannot trigger a deletion.
+
+The ordinary import still creates independent copies. A continuously linked Finder folder would require long-lived filesystem access and a policy for reconciling deletions and renames. This choice is reversible until the Drive feature merges. Override it by changing which rows start selected or removing the additional menu action. The stored file format and cloud permissions are unchanged.
+
+## 2026-12-24 · ATProtoDrive · Readers of a shared copy
+
+[Sharing a copy](drive-and-recovery.md#share-and-withdraw-a-copy) lets an owner share one set of current files with multiple readers. The provisional choice is a fresh restricted Space and one read-only membership update for up to 100 distinct accounts, the protocol limit for a single update. A sender can review every resolved identifier before granting access. The app verifies the published catalog, the absence of previous members and the exact permissions returned after the update.
+
+Reusing a Space with previous content could expose earlier records to a new reader. Separate copies per reader would repeat the upload and make it harder to see who has the same copy. The recipient may explicitly save the address in the existing per-account Space list on this Mac. The address does not convey permission. These choices are reversible before the Drive feature merges by restricting the recipient field to one account or removing the address shortcut. The server permissions and archive format require no changes.
+
+## 2026-12-24 · ATProtoDrive · Standalone file recovery
+
+The [offline recovery tool](drive-and-recovery.md#recover-files-without-the-mac-app) gives owners a second way to recover current Drive and Finder files if the original Mac or account is gone. The provisional choice is an optional Rust executable for macOS and Linux. It reuses the exact Labyrinth frame implementation already linked into the app. Its own reader verifies all file data, then publishes current files to a new directory. Previous versions, Trash and repository packages stay in the native recovery workflow.
+
+An app-only reader would require a working Mac. A second encryption implementation could drift away from the app. The tool adds optional dependencies for terminal input, typed JSON, SHA-256, UUID parsing and private staging with an exclusive rename. The app builds with the default feature set. These choices are reversible until merge by dropping the recovery-cli feature, binary and interoperation tests. The version 1 archive needs no change.
+
+## 2026-12-24 · ATProtoDrive · Offline practice restore
+
+[Practice Restore](drive-and-recovery.md#restore-drill) lets someone check the recovery path before trusting it with personal files. The provisional choice is to bundle one small synthetic archive and a five-page guide with the app. The automatic practice code applies exclusively to the resource inside the signed app. Opening another file, even an identical copy, requires an explicit recovery code. The public sample exercises the same verification and restore paths as personal data.
+
+A hosted example would require connectivity during recovery. Automatically seeding the local library would add files before the owner requested a restore. The choice remains reversible until merge by removing the bundled example and its entry in Backups. It changes neither the recovery format nor the generation of unique codes for personal backups.
+
+## 2026-12-24 · ATProtoDrive · Native Finder File Provider and closed-app background sync
+
+Chose: add a replicated File Provider extension (`ATProtoDriveFileProvider.appex`) and an embedded headless `LSUIElement` helper app (`Contents/Helpers/ATProtoDriveSyncAgent.app`) registered via `SMAppService.agent`, backed by a shared App Group container (`$(TeamIdentifierPrefix)blue.catbird.atprotodrive`), shared Keychain access group, and advisory `flock(2)` locks (`DriveCrossProcessLock`) (provisional).
+
+- **Storage and migration:** One-time atomic migration copies an existing pre-App-Group local library into the shared App Group container without overwriting existing shared data or running during XCTest/fixture sessions. `DriveCatalog` v1 and `DriveArchive` v1 / `atd-recover` formats are unchanged.
+- **Finder integration:** `My Drive` accounts use per-account on-demand `DriveReplica` synchronization (`SyncMode.onDemand`), hydrating file blocks when opened in Finder while keeping `On My Mac` (`local-drive`) optionally mountable as its own local domain. Deleting from Finder performs a non-destructive move into ATProtoDrive Trash (`finderHiddenTrash` hides permanently trashed items from Finder without destroying recoverability in-app).
+- **OS consent gate:** Newly registered third-party macOS File Provider domains start with `userEnabled == false` (`NSFileProviderErrorDomain` `-2011`) until the user enables ATProtoDrive under **System Settings → General → Login Items & Extensions → File Providers**. The app observes `NSFileProviderDomainDidChange`, surfaces amber guidance in the status bar, sync sheet, and menu bar, and never attempts to bypass OS consent.
+- **Background sync helper:** Packaged `ATProtoDriveSyncAgent` as an `LSUIElement` `.app` bundle rather than a bare Mach-O executable because macOS AMFI terminates bare tools claiming `keychain-access-groups` without an embedded provisioning profile (exit 137 / `-413`). Added a Menu Bar status extra for quick health checks, manual sync, pause/resume, and Finder shortcuts.
+
+Reversible until: merge of `agy/drive-finder-sync`. Override by: removing the two new targets and shared container entitlements before merging.
+
+## 2026-12-24 · ATProtoDrive · Transparent Labyrinth end-to-end encryption for live My Drive Spaces
+
+Chose: add an opt-in (default-on for new Spaces) Labyrinth v1.1 (`AES-256-DNDK-GCM`) end-to-end encryption layer directly inside `SpaceDriveStorage` (`format: 2`) backed by `blue.catbird.drive.vault/self` and HMAC-SHA256 keyed record identifiers, with zero changes to `DriveCatalog` v1 JSON, `DriveArchive` v1 `.atdlock`, `atd-recover`, or sibling repositories (provisional).
+
+- **Key hierarchy:** Derives two independent 32-byte subkeys via Labyrinth `encoding::kdf` (HKDF-SHA256) from the Drive’s 40-character Labyrinth v2 offline recovery code and a per-Space 16-byte random salt: `enc_key` (`blue.catbird.drive.space.v2.enc|<spaceURI>`) seals payloads with DNDK-GCM and exact AAD; `rkey_mac_key` (`blue.catbird.drive.space.v2.rkey|<spaceURI>`) computes opaque 64-character lowercase hex HMAC-SHA256 record keys for blocks and index chunks so plaintext SHA-256 digests never leak to the Space host.
+- **Strict zero-downgrade:** Only an empty `listRecords(collection: "blue.catbird.drive.vault")` means a plaintext (`format: 1`) Space; network/auth errors propagate. Once `vault/self` exists, `format: 1` revisions and plaintext blocks are rejected (`DriveError.invalidData`). Without a valid key in the shared Keychain, reads/writes fail closed with `DriveError.vaultLocked` (mapped to `DriveSyncHealthState.vaultLocked` and `NSFileProviderError.notAuthenticated` for Finder).
+- **The host cannot declare a drive unencrypted:** Each Mac records in its Keychain that it has seen a Space encrypted. The record holds no secret and survives **Lock on This Mac** and account removal. If the host later omits `vault/self`, reads and writes stop with `DriveError.vaultMissing`. Trusting an empty listing alone would let the host obtain plaintext from the next upload. A Mac opening the drive for the first time has no such record and still depends on the host's answer. A host can also present an older encrypted revision to a Mac with no local copy.
+- **Interrupted upgrades resume:** The same record marks an upgrade in progress. If the connection drops between `vault/self` and the first encrypted revision, the next load on that Mac encrypts the remaining blocks and publishes it. Without that local marker, a plaintext revision beside a vault is still rejected.
+- **Shared Keychain & build wiring:** Recovery codes are stored in the shared Keychain access group (`blue.catbird.atprotodrive.vault.v2`, `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) so `ATProtoDrive.app`, `ATProtoDriveFileProvider.appex`, and `ATProtoDriveSyncAgent.app` all unlock transparently. Extracted `BuildDriveLabyrinth` into a `PBXAggregateTarget` so all three targets link `libdrive_labyrinth.a` after a single Rust build.
+- **Upgrade semantics:** Upgrading an existing plaintext Space uploads all encrypted `format: 2` blocks before writing `vault/self` and immediately commits `revision + 1` as an encrypted snapshot. Earlier plaintext records already written to the server may remain on disk until deleted/garbage-collected server-side; the UI discloses this explicitly. Shared copies created via **Share a Copy** remain separate server-readable Spaces.
+
+Reversible until: merge of `agy/drive-finder-sync`. Override by: reverting the second commit on `agy/drive-finder-sync` while keeping Finder integration (`04bcc43b`).

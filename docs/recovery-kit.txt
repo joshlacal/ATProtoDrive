@@ -1,0 +1,72 @@
+ATProtoDrive offline recovery kit
+Local development build for the version 1 archive format
+
+These tools let you recover the current files in an ATProtoDrive encrypted
+backup without the original app, Mac or account server. The matching
+40-character Labyrinth recovery code is essential. Store the code separately
+from this kit and the backup. Test a restore before relying on this copy.
+
+Choose a program
+
+macOS/atd-recover            Apple silicon and Intel Macs
+Linux-arm64/atd-recover      64-bit ARM Linux
+Linux-x86_64/atd-recover     64-bit Intel and AMD Linux
+
+Keep an independent copy of this folder with your backup media. The Mac
+executable is locally signed for testing. These builds have not been
+notarized or published. Use a trusted build. For an integrity check against
+this copy, run "shasum -a 256 -c SHA256SUMS" on Mac or "sha256sum -c SHA256SUMS"
+on Linux from the kit folder. Keep an independent copy of the checksums.
+
+Practice first
+
+The illustrated ATProtoDrive guide starts with Mac recovery on page 1
+and Terminal recovery on page 2. Use Practice.atdlock to try either route.
+Only this public sample uses the following test code.
+
+20LC ZD9E E37Z W3DN TV6M E8H6 TKNT D46N C9P1 2TJQ
+
+A successful verification reports 8 items. Extracting current files gives
+4 files and 2 folders (786,456 bytes). Public sample/Notes.txt reads
+"Updated". The Mac app can also recover the earlier note and Trash.
+
+Each real backup has its own unique code. Store real codes separately from
+the backup media and this folder. Keep the kit and a backup away from the
+original computer. New backups require a fresh backup action.
+
+Recover
+
+1. Open Terminal in the folder for your system. On Linux, run "uname -m" if
+   you are unsure. The common names are aarch64 for ARM and x86_64 for Intel
+   and AMD.
+
+2. Verify the archive. Replace the quoted path with your own file.
+
+   ./atd-recover verify "/path/to/My backup.atdlock"
+
+   Enter the matching code at the hidden prompt and press Return. The code
+   does not appear as you type. Never put it in a command or shell history.
+
+3. Choose an existing, private parent folder and a new destination name.
+   Check available space. Repeated data can make recovered files larger
+   than the encrypted archive.
+
+   ./atd-recover extract "/path/to/My backup.atdlock" "/path/to/New folder"
+
+   Enter the code again. The tool first verifies every block, then writes
+   current files and folders under the new directory. Extracted files are
+   readable on disk. The tool refuses an existing destination. Check the
+   files before removing any other copy. A power failure during extraction
+   may leave a partial hidden folder beginning with .atd-recover-.
+
+4. For version history, Trash, selected items or repository packages, open
+   the backup in ATProtoDrive on Mac and choose Verify Backup, then Restore
+   to This Mac. This adds a copy and keeps existing files. No sign-in is
+   needed for a local archive.
+
+If the program stops, recheck the filename and matching code, try another
+private destination or try another copy of the archive. Signing in again
+cannot replace a lost code. Keep all originals until recovery is verified.
+
+See the Files and encrypted recovery guide in the ATProtoDrive source tree
+under docs/drive-and-recovery.md for the format and build instructions.

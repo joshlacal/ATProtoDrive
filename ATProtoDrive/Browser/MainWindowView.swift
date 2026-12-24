@@ -27,7 +27,7 @@ public struct MainWindowView: View {
                     recentRepositoryStore: recentRepositoryStore
                 )
             }
-            if session.isInspectorPresented {
+            if session.isInspectorPresented && session.selectedSource?.isDrive != true {
                 Divider()
                 inspectorContent
                     .frame(width: 350)

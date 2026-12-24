@@ -35,6 +35,13 @@ public struct BrowserCommands: Commands {
         SidebarCommands()
         InspectorCommands()
 
+        CommandGroup(replacing: .help) {
+            Button("Files and Recovery Guide") {
+                DriveRecoveryResources.openGuide()
+            }
+            .keyboardShortcut("?", modifiers: .command)
+        }
+
         CommandGroup(after: .sidebar) {
             Button("Back") {
                 session?.goBack()

@@ -1,0 +1,180 @@
+import CryptoKit
+import FileProvider
+import Foundation
+import UniformTypeIdentifiers
+
+enum DriveDecorationID {
+    static let pendingUpload = NSFileProviderItemDecorationIdentifier(rawValue: "blue.catbird.atprotodrive.FileProvider.pendingUpload")
+    static let conflict = NSFileProviderItemDecorationIdentifier(rawValue: "blue.catbird.atprotodrive.FileProvider.conflict")
+    static let starred = NSFileProviderItemDecorationIdentifier(rawValue: "blue.catbird.atprotodrive.FileProvider.starred")
+}
+
+enum DriveCustomActionID {
+    static let syncNow = NSFileProviderExtensionActionIdentifier(rawValue: "blue.catbird.atprotodrive.FileProvider.syncNow")
+    static let star = NSFileProviderExtensionActionIdentifier(rawValue: "blue.catbird.atprotodrive.FileProvider.star")
+    static let unstar = NSFileProviderExtensionActionIdentifier(rawValue: "blue.catbird.atprotodrive.FileProvider.unstar")
+}
+
+final class DriveRootFileProviderItem: NSObject, NSFileProviderItem, @unchecked Sendable {
+    var itemIdentifier: NSFileProviderItemIdentifier { .rootContainer }
+    var parentItemIdentifier: NSFileProviderItemIdentifier { .rootContainer }
+    var filename: String { "ATProtoDrive" }
+    var contentType: UTType { .folder }
+    var capabilities: NSFileProviderItemCapabilities {
+        [.allowsReading, .allowsAddingSubItems, .allowsContentEnumerating]
+    }
+    var itemVersion: NSFileProviderItemVersion {
+        NSFileProviderItemVersion(contentVersion: Data("root".utf8), metadataVersion: Data("root".utf8))
+    }
+}
+
+final class DriveTrashFileProviderItem: NSObject, NSFileProviderItem, @unchecked Sendable {
+    var itemIdentifier: NSFileProviderItemIdentifier { .trashContainer }
+    var parentItemIdentifier: NSFileProviderItemIdentifier { .trashContainer }
+    var filename: String { "Trash" }
+    var contentType: UTType { .folder }
+    var capabilities: NSFileProviderItemCapabilities {
+        [.allowsReading, .allowsContentEnumerating]
+    }
+    var itemVersion: NSFileProviderItemVersion {
+        NSFileProviderItemVersion(contentVersion: Data("trash".utf8), metadataVersion: Data("trash".utf8))
+    }
+}
+
+final class DriveFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderItemDecorating, @unchecked Sendable {
+    let driveItemID: UUID
+    let itemIdentifier: NSFileProviderItemIdentifier
+    let parentItemIdentifier: NSFileProviderItemIdentifier
+    let filename: String
+    let contentType: UTType
+    let capabilities: NSFileProviderItemCapabilities
+    let documentSize: NSNumber?
+    let childItemCount: NSNumber?
+    let creationDate: Date?
+    let contentModificationDate: Date?
+    let itemVersion: NSFileProviderItemVersion
+    let isItemTrashed: Bool
+    let isUploaded: Bool
+    let isUploading: Bool
+    let contentPolicy: NSFileProviderContentPolicy = .inherited
+    let decorations: [NSFileProviderItemDecorationIdentifier]?
+    let userInfo: [AnyHashable: Any]?
+
+    init(
+        item: DriveItem,
+        catalog: DriveCatalog,
+        isPendingUpload: Bool,
+        hasConflict: Bool,
+        hiddenIDs: Set<UUID> = []
+    ) {
+        self.driveItemID = item.id
+        self.itemIdentifier = NSFileProviderItemIdentifier(item.id.uuidString.lowercased())
+
+        if item.trashedAt != nil {
+            self.parentItemIdentifier = .trashContainer
+        } else if let parent = item.parent {
+            self.parentItemIdentifier = NSFileProviderItemIdentifier(parent.uuidString.lowercased())
+        } else {
+            self.parentItemIdentifier = .rootContainer
+        }
+
+        self.filename = item.name
+        if item.isFolder {
+            self.contentType = .folder
+            self.documentSize = nil
+            let directChildren = catalog.items.values.filter { child in
+                guard child.parent == item.id else { return false }
+                if item.trashedAt == nil && child.trashedAt != nil { return false }
+                if hiddenIDs.contains(child.id) { return false }
+                return true
+            }.count
+            self.childItemCount = NSNumber(value: directChildren)
+        } else {
+            let resolved = item.contentType
+            if resolved.conforms(to: .symbolicLink) || resolved.conforms(to: .aliasFile) || !resolved.isDeclared {
+                self.contentType = .data
+            } else {
+                self.contentType = resolved
+            }
+            self.documentSize = NSNumber(value: item.current?.size ?? 0)
+            self.childItemCount = nil
+        }
+
+        self.creationDate = item.created
+        let modDate = item.current?.date ?? item.modified
+        self.contentModificationDate = modDate
+        self.isItemTrashed = item.trashedAt != nil || catalog.ancestors(of: item).contains { $0.trashedAt != nil }
+        self.isUploaded = !isPendingUpload
+        self.isUploading = false
+
+        let contentVer: Data
+        if item.isFolder {
+            contentVer = Data("folder".utf8)
+        } else if let ver = item.current {
+            contentVer = Data("\(ver.id.uuidString.lowercased()):\(ver.size):\(ver.blocks.count)".utf8)
+        } else {
+            contentVer = Data("empty".utf8)
+        }
+
+        let modMillis = Int64((modDate.timeIntervalSinceReferenceDate * 1000.0).rounded())
+        let metaPayload = "\(item.name)|\(self.parentItemIdentifier.rawValue)|\(modMillis)|\(item.starred)|\(item.trashedAt != nil)|\(isPendingUpload)|\(hasConflict)"
+        let metaHash = Data(SHA256.hash(data: Data(metaPayload.utf8)))
+        self.itemVersion = NSFileProviderItemVersion(contentVersion: contentVer, metadataVersion: metaHash)
+
+        if item.trashedAt != nil {
+            self.capabilities = [.allowsReading, .allowsReparenting, .allowsRenaming, .allowsDeleting]
+        } else if item.isFolder {
+            self.capabilities = [
+                .allowsReading,
+                .allowsAddingSubItems,
+                .allowsContentEnumerating,
+                .allowsRenaming,
+                .allowsReparenting,
+                .allowsTrashing,
+                .allowsDeleting,
+                .allowsEvicting,
+            ]
+        } else {
+            self.capabilities = [
+                .allowsReading,
+                .allowsWriting,
+                .allowsRenaming,
+                .allowsReparenting,
+                .allowsTrashing,
+                .allowsDeleting,
+                .allowsEvicting,
+            ]
+        }
+
+        var badges: [NSFileProviderItemDecorationIdentifier] = []
+        if hasConflict {
+            badges.append(DriveDecorationID.conflict)
+        }
+        if isPendingUpload {
+            badges.append(DriveDecorationID.pendingUpload)
+        }
+        if item.starred && !self.isItemTrashed {
+            badges.append(DriveDecorationID.starred)
+        }
+        self.decorations = badges.isEmpty ? nil : badges
+        self.userInfo = [
+            "atdStarred": item.starred,
+            "atdPending": isPendingUpload,
+            "atdConflict": hasConflict,
+        ]
+
+        super.init()
+    }
+
+    var stamp: DriveItemStamp {
+        DriveItemStamp(
+            parentRawID: parentItemIdentifier.rawValue,
+            name: filename,
+            contentVersion: itemVersion.contentVersion,
+            metadataVersion: itemVersion.metadataVersion,
+            isTrashed: isItemTrashed,
+            isFolder: contentType == .folder,
+            isHidden: false
+        )
+    }
+}

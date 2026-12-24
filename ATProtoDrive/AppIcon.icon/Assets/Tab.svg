@@ -1,0 +1,10 @@
+<svg width="1024" height="1024" viewBox="0 0 1024 1024" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="tab" x1="0" x2="0" y1="0" y2="1">
+      <stop stop-color="#9AF3FF"/>
+      <stop offset="0.53" stop-color="#21AEF3"/>
+      <stop offset="1" stop-color="#2854DA"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#tab)" d="M154 292C154 236 190 201 246 201H361C395 201 418 212 441 236L474 270C490 287 509 295 536 295H774C837 295 870 329 870 391V708C870 771 836 806 773 806H251C189 806 154 771 154 708Z"/>
+</svg>

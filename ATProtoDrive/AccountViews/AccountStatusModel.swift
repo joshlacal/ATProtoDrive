@@ -91,7 +91,7 @@ public enum AccountControlCatalog {
         AccountControlDescriptor(
             action: .removeFromApp,
             title: "Remove from ATProtoDrive",
-            subtitle: "Remove local credentials and caches from this Mac. Your remote server account and data remain untouched.",
+            subtitle: "Remove local credentials and saved connections. Your server data, offline Drive and backups stay intact.",
             systemImage: "minus.circle",
             role: .destructive
         )

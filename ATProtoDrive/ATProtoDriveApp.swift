@@ -10,6 +10,10 @@ import SwanSpaces
 @MainActor
 private struct BrowserSceneRoot: View {
     @Environment(AccountStore.self) private var accountStore
+    @Environment(DriveLibrary.self) private var library
+    @Environment(BackupStore.self) private var backupStore
+    @Environment(TransferQueue.self) private var transferQueue
+    @State private var pendingArchive: DriveArchive.OpenFile?
     @State private var session: BrowserSession
     @State private var publicRepositoryStore: PublicRepositoryStore
     private let recentRepositoryStore: RecentRepositoryStore
@@ -24,7 +28,12 @@ private struct BrowserSceneRoot: View {
         recentRepositoryStore: RecentRepositoryStore,
         isFixtureMode: Bool = false
     ) {
-        _session = State(initialValue: BrowserSession())
+        #if DEBUG
+        let startInSpaces = ProcessInfo.processInfo.environment["ATPROTODRIVE_INITIAL_DESTINATION"] == "spaces"
+        #else
+        let startInSpaces = false
+        #endif
+        _session = State(initialValue: BrowserSession(selectedSource: startInSpaces || isFixtureMode ? nil : .global(.localDrive)))
         _publicRepositoryStore = State(initialValue: PublicRepositoryStore(
             service: publicRepositoryService,
             blobService: publicBlobService
@@ -73,6 +82,18 @@ private struct BrowserSceneRoot: View {
             )
             #endif
         }
+        .onOpenURL { url in
+            if let backup = DriveArchive.OpenFile(url) {
+                pendingArchive = backup
+            } else if !url.isFileURL {
+                Task { try? await accountStore.handleCallback(url) }
+            }
+        }
+        .sheet(item: $pendingArchive) { file in
+            DriveArchiveSheet(source: nil, library: library, store: backupStore, queue: transferQueue, initialURL: file.url) {
+                session.selectSource(.global(.localDrive))
+            }
+        }
         #if DEBUG
         .onChange(of: accountStore.activeAccount?.id) { _, activeID in
             guard !isFixtureMode,
@@ -86,6 +107,12 @@ private struct BrowserSceneRoot: View {
             guard isFixtureMode, fixtureReadiness == .idle else { return }
             fixtureReadiness = .loading
             do {
+                if library.isSample {
+                    try await DriveSample.seed(library.disk)
+                    session.selectSource(.global(.localDrive))
+                    fixtureReadiness = .ready
+                    return
+                }
                 try await PublicBrowserFixture.bootstrap(
                     session: session,
                     repositoryStore: publicRepositoryStore,
@@ -108,6 +135,8 @@ struct ATProtoDriveApp: App {
     @State private var accountStore = AccountStore()
     @State private var transferQueue: TransferQueue
     @State private var backupStore: BackupStore
+    @State private var driveLibrary: DriveLibrary
+    @State private var finderController: DriveFinderController
     private let publicRepositoryService: any PublicRepositoryServing
     private let publicBlobService: any PublicBlobServing
     private let recentRepositoryStore: RecentRepositoryStore
@@ -118,7 +147,8 @@ struct ATProtoDriveApp: App {
         let isTesting = env["XCTestConfigurationFilePath"] != nil || env["XCTestSessionIdentifier"] != nil
 
         #if DEBUG
-        let fixtureMode = env["ATPROTODRIVE_FIXTURE_MODE"] == "public-browser"
+        let driveSample = env["ATPROTODRIVE_FIXTURE_MODE"] == "drive"
+        let fixtureMode = env["ATPROTODRIVE_FIXTURE_MODE"] == "public-browser" || driveSample
         self.isFixtureMode = fixtureMode
         if fixtureMode {
             self.publicRepositoryService = FixturePublicRepositoryService()
@@ -140,6 +170,7 @@ struct ATProtoDriveApp: App {
             }
         }
         #else
+        let driveSample = false
         let fixtureMode = false
         self.isFixtureMode = false
         self.publicRepositoryService = PublicRepositoryService()
@@ -160,14 +191,24 @@ struct ATProtoDriveApp: App {
             let ephemeralBackupsDir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("ATProtoDrive-EphemeralBackups-\(UUID().uuidString)", isDirectory: true)
             _backupStore = State(initialValue: BackupStore(rootDirectory: ephemeralBackupsDir))
+            let sampleLibrary = DriveLibrary(
+                root: FileManager.default.temporaryDirectory.appendingPathComponent("ATD-Sample-\(UUID().uuidString)"),
+                isSample: driveSample
+            )
+            _driveLibrary = State(initialValue: sampleLibrary)
+            _finderController = State(initialValue: DriveFinderController(library: sampleLibrary, isDisabled: true))
         } else {
+            DriveSharedContainer.migrateLegacyLibraryIfNeeded()
             _transferQueue = State(initialValue: TransferQueue())
             _backupStore = State(initialValue: BackupStore())
+            let liveLibrary = DriveLibrary()
+            _driveLibrary = State(initialValue: liveLibrary)
+            _finderController = State(initialValue: DriveFinderController(library: liveLibrary, isDisabled: false))
         }
     }
 
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: "main") {
             BrowserSceneRoot(
                 publicRepositoryService: publicRepositoryService,
                 publicBlobService: publicBlobService,
@@ -177,24 +218,43 @@ struct ATProtoDriveApp: App {
             .environment(accountStore)
             .environment(transferQueue)
             .environment(backupStore)
+            .environment(driveLibrary)
+            .environment(finderController)
             .task {
                 let env = ProcessInfo.processInfo.environment
                 let isTesting = env["XCTestConfigurationFilePath"] != nil || env["XCTestSessionIdentifier"] != nil
                 if !isFixtureMode && !isTesting {
+                    accountStore.onAccountRemoved = { [weak finderController] did in
+                        await finderController?.handleAccountRemoved(did: did)
+                    }
+                    accountStore.onAccountAuthenticated = { [weak finderController] did in
+                        await finderController?.handleAccountReconnected(did: did)
+                    }
                     await accountStore.restore()
+                    await finderController.syncAccountsManifest(accountStore.accounts)
+                    await finderController.refresh()
                     backupStore.reload()
                 }
                 await recentRepositoryStore.restore()
-            }
-            .onOpenURL { url in
-                Task {
-                    try? await accountStore.handleCallback(url)
-                }
             }
         }
         .defaultSize(width: 1280, height: 800)
         .commands {
             BrowserCommands()
         }
+
+        MenuBarExtra(
+            "ATProtoDrive",
+            systemImage: finderController.aggregateHealthState.systemImage,
+            isInserted: Binding(
+                get: { finderController.showMenuBarExtra },
+                set: { finderController.showMenuBarExtra = $0 }
+            )
+        ) {
+            DriveMenuBarView()
+                .environment(finderController)
+                .environment(accountStore)
+        }
+        .menuBarExtraStyle(.menu)
     }
 }

@@ -17,6 +17,18 @@ public final class BrowserSession {
     public var sort: BrowserSort
     public var searchQuery: SearchQuery
 
+    // Keep scene commands stable while focus moves between the sidebar
+    // and search. A newly captured closure on every redraw can republish
+    // focused values repeatedly in the same SwiftUI update.
+    private(set) var driveRefreshToken = 0
+    private(set) var driveFindToken = 0
+    @ObservationIgnored lazy var driveRefreshAction = BrowserRefreshAction { [weak self] in
+        self?.driveRefreshToken &+= 1
+    }
+    @ObservationIgnored lazy var driveFindAction = BrowserFocusSearchAction { [weak self] in
+        self?.driveFindToken &+= 1
+    }
+
     public init(
         selectedSource: BrowserSource? = nil,
         path: BrowserPath? = nil,
@@ -30,12 +42,15 @@ public final class BrowserSession {
         sort: BrowserSort = BrowserSort(),
         searchQuery: SearchQuery = SearchQuery()
     ) {
+        // Drive destinations have a root immediately. Creating it during
+        // view layout would publish a second navigation in the same frame.
+        let root = path == nil && history.isEmpty ? Self.driveRoot(selectedSource) : nil
         self.selectedSource = selectedSource
-        self.path = path
+        self.path = path ?? root
         self.selectedItemIDs = selectedItemIDs
         self.selectedReferences = selectedReferences
-        self.history = history
-        self.historyIndex = historyIndex
+        self.history = root.map { [$0] } ?? history
+        self.historyIndex = root == nil ? historyIndex : 0
         self.openedPublicRepositories = openedPublicRepositories
         self.isInspectorPresented = isInspectorPresented
         self.columnVisibility = columnVisibility
@@ -88,6 +103,11 @@ public final class BrowserSession {
         return true
     }
 
+    private static func driveRoot(_ source: BrowserSource?) -> BrowserPath? {
+        guard let source, source.isDrive else { return nil }
+        return BrowserPath(source: source)
+    }
+
     public func selectSource(_ source: BrowserSource?) {
         guard selectedSource != source else { return }
         guard let source else {
@@ -98,10 +118,12 @@ public final class BrowserSession {
             selectedSource = source
             return
         }
+        let root = Self.driveRoot(source)
         selectedSource = source
-        path = nil
-        history = []
-        historyIndex = nil
+        path = root
+        history = root.map { [$0] } ?? []
+        historyIndex = root == nil ? nil : 0
+        if root != nil { searchQuery = SearchQuery() }
         selectedItemIDs = []
         selectedReferences = [:]
     }
@@ -132,7 +154,7 @@ public final class BrowserSession {
 
     private func applyNavigation(_ newPath: BrowserPath) {
         path = newPath
-        selectedSource = newPath.source
+        if selectedSource != newPath.source { selectedSource = newPath.source }
         selectedItemIDs = []
         selectedReferences = [:]
         searchQuery = SearchQuery()
