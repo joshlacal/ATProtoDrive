@@ -371,11 +371,11 @@ struct DriveArchiveSheet: View {
     }
 
     private func exportToDrive(_ source: DriveArchive.Source, account: AccountStore.Account) {
-        let secret = code, planned = backupName, step = reportPhase
+        let library = library, secret = code, planned = backupName, step = reportPhase
         run {
             let name = try await queue.driveOperation("Saving encrypted backup to My Drive", accounts: [account.id],
                                                       kind: .backupExport, onStart: { job = $0 }) { report in
-                let target = try DriveSpaces(account: account).personal()
+                let target = try await library.cloudDrive(for: account)
                 return try await DriveArchive.exportToDrive(source, code: secret, target: target, name: planned, phase: step, progress: report)
             }
             code = ""

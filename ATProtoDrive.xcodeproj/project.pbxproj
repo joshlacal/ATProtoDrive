@@ -227,8 +227,58 @@
 		E9C6782B7F9056E848462464 /* DriveV3Journal.swift in Sources */ = {isa = PBXBuildFile; fileRef = E93C2F1BC6EA5AB803CAA2EE /* DriveV3Journal.swift */; };
 		E924C01888093F2126E352E6 /* DriveV3Contents.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91B3008E332BB75444AC214 /* DriveV3Contents.swift */; };
 		E9793BF3E202EE281BF283ED /* DriveV3PetrelHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E984CC8E82C3A2254589E080 /* DriveV3PetrelHost.swift */; };
-		E94A09CF404E2AF85D37D57B /* DriveV3AccountCalls.swift in Sources */ = {isa = PBXBuildFile; fileRef = E93DFE9EFAD1AC65610B65DB /* DriveV3AccountCalls.swift */; };
+		E94A09CF404E2AF85D37D57B /* DriveV3ClientCalls.swift in Sources */ = {isa = PBXBuildFile; fileRef = E93DFE9EFAD1AC65610B65DB /* DriveV3ClientCalls.swift */; };
 		E986988717ACC6B6993244B8 /* DriveV3HostTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9F029F8A7B235C1A373648F /* DriveV3HostTests.swift */; };
+		E924B0C366D5DFA123E8E532 /* DriveBlockListTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E96F72C3D01F63EC01237DAF /* DriveBlockListTests.swift */; };
+		E945D09F1E975CC826C99108 /* DriveV3Keys.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91B9899845C3F13C77C77A6 /* DriveV3Keys.swift */; };
+		E9A43DE127F82F6473EDD40C /* DriveV3Keys.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91B9899845C3F13C77C77A6 /* DriveV3Keys.swift */; };
+		E99F2F12D56A795070E5C468 /* DriveV3Records.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9C93CE194B9C680B3CF4263 /* DriveV3Records.swift */; };
+		E964ECCF5B38B0706DE5B212 /* DriveV3Records.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9C93CE194B9C680B3CF4263 /* DriveV3Records.swift */; };
+		E9CBAB5D16DABDA59055CA22 /* DriveV3Host.swift in Sources */ = {isa = PBXBuildFile; fileRef = E95D7BD6AB3DDC7D54E70D39 /* DriveV3Host.swift */; };
+		E9B56F69FE6624CF06A90937 /* DriveV3Host.swift in Sources */ = {isa = PBXBuildFile; fileRef = E95D7BD6AB3DDC7D54E70D39 /* DriveV3Host.swift */; };
+		E948A88304A2EC012CAAC4E5 /* DriveV3PetrelHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E984CC8E82C3A2254589E080 /* DriveV3PetrelHost.swift */; };
+		E9DA05065672B4F373BD1E4D /* DriveV3PetrelHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E984CC8E82C3A2254589E080 /* DriveV3PetrelHost.swift */; };
+		E9DFA01785FD26283A519804 /* DriveV3Store.swift in Sources */ = {isa = PBXBuildFile; fileRef = E95C0054540A1B3614F0F7B3 /* DriveV3Store.swift */; };
+		E977A58F8B2117B13D5A0E37 /* DriveV3Store.swift in Sources */ = {isa = PBXBuildFile; fileRef = E95C0054540A1B3614F0F7B3 /* DriveV3Store.swift */; };
+		E947DD1542590BB728DB76A0 /* DriveV3Commit.swift in Sources */ = {isa = PBXBuildFile; fileRef = E944BF56E39643EF3D93C1E5 /* DriveV3Commit.swift */; };
+		E9A2A697FE0B9E23923C9962 /* DriveV3Commit.swift in Sources */ = {isa = PBXBuildFile; fileRef = E944BF56E39643EF3D93C1E5 /* DriveV3Commit.swift */; };
+		E98D60D934715E29E8D2BD1B /* DriveV3Journal.swift in Sources */ = {isa = PBXBuildFile; fileRef = E93C2F1BC6EA5AB803CAA2EE /* DriveV3Journal.swift */; };
+		E9492BC3829E608C6B1E8D48 /* DriveV3Journal.swift in Sources */ = {isa = PBXBuildFile; fileRef = E93C2F1BC6EA5AB803CAA2EE /* DriveV3Journal.swift */; };
+		E9AF6D890E48F67EDA557FBB /* DriveV3Contents.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91B3008E332BB75444AC214 /* DriveV3Contents.swift */; };
+		E95116DA9988D7B8AF20F79F /* DriveV3Contents.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91B3008E332BB75444AC214 /* DriveV3Contents.swift */; };
+		E9180CEB12BA2E5D6A515B8B /* DriveV3CatalogTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9E5D05397B24A3B37DCFD75 /* DriveV3CatalogTests.swift */; };
+		E9E10F539DBAAA4067EE6FD9 /* DriveV3Catalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9C818D516B7C05CE361AA5A /* DriveV3Catalog.swift */; };
+		E91807CEBD9E75194BABF28A /* DriveV3Catalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9C818D516B7C05CE361AA5A /* DriveV3Catalog.swift */; };
+		E96928E1E17C27220B8FD62E /* DriveV3Catalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9C818D516B7C05CE361AA5A /* DriveV3Catalog.swift */; };
+		E9DA20E91E5EDE8678ACAA49 /* DriveMergeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9517937FCA4524C54D38FF6 /* DriveMergeTests.swift */; };
+		E9B6B8B2F01ECC0C5107F9C7 /* DriveMerge.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91F82AE35C04810921A1A01 /* DriveMerge.swift */; };
+		E993823A1444F69D20D43345 /* DriveMerge.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91F82AE35C04810921A1A01 /* DriveMerge.swift */; };
+		E9C5C3DCAA250036E3356A10 /* DriveMerge.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91F82AE35C04810921A1A01 /* DriveMerge.swift */; };
+		E99CF75F28D2AC526CE75FFF /* DriveV3StorageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9E219C8A7E6A5BAA637D89E /* DriveV3StorageTests.swift */; };
+		E9DF3778E3AC81EF854B8759 /* DriveV3Storage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9EE47848C42AA281978A237 /* DriveV3Storage.swift */; };
+		E965CAAFC5BC1E1DD55BE8DF /* DriveV3Storage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9EE47848C42AA281978A237 /* DriveV3Storage.swift */; };
+		E9FB8F9D0C77B50479F2D599 /* DriveV3Storage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9EE47848C42AA281978A237 /* DriveV3Storage.swift */; };
+		E9F2011D323CFBB0DEB68038 /* DriveV3StateFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9BB9ADF43441CCB626D4B02 /* DriveV3StateFile.swift */; };
+		E90287AE69F4D15597B3F1D6 /* DriveV3StateFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9BB9ADF43441CCB626D4B02 /* DriveV3StateFile.swift */; };
+		E93384C27F78B9F213C1900D /* DriveV3StateFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9BB9ADF43441CCB626D4B02 /* DriveV3StateFile.swift */; };
+		E9A3BA094B6917FC4AE70EFC /* DriveV3LimitTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E983F0994E39E95093F66182 /* DriveV3LimitTests.swift */; };
+		E940E5A682DF060CA869F685 /* DriveV3PacedHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */; };
+		E9E6ED635AD5858F8906A9AA /* DriveV3PacedHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */; };
+		E94D63B717E87BDEC68E4D4C /* DriveV3PacedHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */; };
+		E9C41D3DC0A3A9F7E73057C4 /* DriveReplicaV3Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E93531BD255A11D3154DDB9F /* DriveReplicaV3Tests.swift */; };
+		E9CE984C464874BA68E9BAC2 /* DriveLocatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9513FE2B8C68F1BC4B4A38A /* DriveLocatorTests.swift */; };
+		E9AB4282B9B80C6B637A0394 /* DriveV3ClientCalls.swift in Sources */ = {isa = PBXBuildFile; fileRef = E93DFE9EFAD1AC65610B65DB /* DriveV3ClientCalls.swift */; };
+		E9CC7068394A5D93E8D17F10 /* DriveV3ClientCalls.swift in Sources */ = {isa = PBXBuildFile; fileRef = E93DFE9EFAD1AC65610B65DB /* DriveV3ClientCalls.swift */; };
+		E90A27C35480CC669FB97EEF /* DriveLocator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9E49634758073D7571ADAED /* DriveLocator.swift */; };
+		E905B32FF5A8972303E8A2A9 /* DriveLocator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9E49634758073D7571ADAED /* DriveLocator.swift */; };
+		E97ABC4CD1927CD44ECC4998 /* DriveLocator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9E49634758073D7571ADAED /* DriveLocator.swift */; };
+		E9B02517D5355E6EA0215975 /* DriveCleanupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E92FA2D220F1963C014DCF8A /* DriveCleanupTests.swift */; };
+		E976E5F7274864F1F5FC414E /* DriveCleanup.swift in Sources */ = {isa = PBXBuildFile; fileRef = E98395CC62EA4896E9E2096B /* DriveCleanup.swift */; };
+		E9BA579E02E217FA51603930 /* DriveV3RepairTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E920C33349E0F59F07A799C9 /* DriveV3RepairTests.swift */; };
+		E9828FDAAEA051FE1483BE34 /* DriveV3Repair.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9E14429AE870A52AE2B0854 /* DriveV3Repair.swift */; };
+		E96F4038C61379473DD4F0AA /* DriveV3Repair.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9E14429AE870A52AE2B0854 /* DriveV3Repair.swift */; };
+		E9D5B83306ADE8CAC0C10B74 /* DriveV3Repair.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9E14429AE870A52AE2B0854 /* DriveV3Repair.swift */; };
+		E965408AA7D2FCEE8C57FB29 /* DriveRepairView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E920A420F9BE7EF6CDE73859 /* DriveRepairView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -480,8 +530,26 @@
 		E93C2F1BC6EA5AB803CAA2EE /* DriveV3Journal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3Journal.swift; sourceTree = "<group>"; };
 		E91B3008E332BB75444AC214 /* DriveV3Contents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3Contents.swift; sourceTree = "<group>"; };
 		E984CC8E82C3A2254589E080 /* DriveV3PetrelHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3PetrelHost.swift; sourceTree = "<group>"; };
-		E93DFE9EFAD1AC65610B65DB /* DriveV3AccountCalls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3AccountCalls.swift; sourceTree = "<group>"; };
+		E93DFE9EFAD1AC65610B65DB /* DriveV3ClientCalls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3ClientCalls.swift; sourceTree = "<group>"; };
 		E9F029F8A7B235C1A373648F /* DriveV3HostTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3HostTests.swift; sourceTree = "<group>"; };
+		E96F72C3D01F63EC01237DAF /* DriveBlockListTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveBlockListTests.swift; sourceTree = "<group>"; };
+		E9E5D05397B24A3B37DCFD75 /* DriveV3CatalogTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3CatalogTests.swift; sourceTree = "<group>"; };
+		E9C818D516B7C05CE361AA5A /* DriveV3Catalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3Catalog.swift; sourceTree = "<group>"; };
+		E9517937FCA4524C54D38FF6 /* DriveMergeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveMergeTests.swift; sourceTree = "<group>"; };
+		E91F82AE35C04810921A1A01 /* DriveMerge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveMerge.swift; sourceTree = "<group>"; };
+		E9E219C8A7E6A5BAA637D89E /* DriveV3StorageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3StorageTests.swift; sourceTree = "<group>"; };
+		E9EE47848C42AA281978A237 /* DriveV3Storage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3Storage.swift; sourceTree = "<group>"; };
+		E9BB9ADF43441CCB626D4B02 /* DriveV3StateFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3StateFile.swift; sourceTree = "<group>"; };
+		E983F0994E39E95093F66182 /* DriveV3LimitTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3LimitTests.swift; sourceTree = "<group>"; };
+		E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3PacedHost.swift; sourceTree = "<group>"; };
+		E93531BD255A11D3154DDB9F /* DriveReplicaV3Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveReplicaV3Tests.swift; sourceTree = "<group>"; };
+		E9513FE2B8C68F1BC4B4A38A /* DriveLocatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveLocatorTests.swift; sourceTree = "<group>"; };
+		E9E49634758073D7571ADAED /* DriveLocator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveLocator.swift; sourceTree = "<group>"; };
+		E92FA2D220F1963C014DCF8A /* DriveCleanupTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveCleanupTests.swift; sourceTree = "<group>"; };
+		E98395CC62EA4896E9E2096B /* DriveCleanup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveCleanup.swift; sourceTree = "<group>"; };
+		E920C33349E0F59F07A799C9 /* DriveV3RepairTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3RepairTests.swift; sourceTree = "<group>"; };
+		E9E14429AE870A52AE2B0854 /* DriveV3Repair.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3Repair.swift; sourceTree = "<group>"; };
+		E920A420F9BE7EF6CDE73859 /* DriveRepairView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveRepairView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -598,6 +666,15 @@
 		A10000000000000000000007 /* ATProtoDriveTests */ = {
 			isa = PBXGroup;
 			children = (
+				E920C33349E0F59F07A799C9 /* DriveV3RepairTests.swift */,
+				E92FA2D220F1963C014DCF8A /* DriveCleanupTests.swift */,
+				E9513FE2B8C68F1BC4B4A38A /* DriveLocatorTests.swift */,
+				E93531BD255A11D3154DDB9F /* DriveReplicaV3Tests.swift */,
+				E983F0994E39E95093F66182 /* DriveV3LimitTests.swift */,
+				E9E219C8A7E6A5BAA637D89E /* DriveV3StorageTests.swift */,
+				E9517937FCA4524C54D38FF6 /* DriveMergeTests.swift */,
+				E9E5D05397B24A3B37DCFD75 /* DriveV3CatalogTests.swift */,
+				E96F72C3D01F63EC01237DAF /* DriveBlockListTests.swift */,
 				E9F029F8A7B235C1A373648F /* DriveV3HostTests.swift */,
 				E94B55B860A281C7F687E1FF /* DriveV3ContentsTests.swift */,
 				E988F03012D5789363E65E92 /* DriveV3CommitTests.swift */,
@@ -821,6 +898,10 @@
 		F10000000000000000000001 /* Drive */ = {
 			isa = PBXGroup;
 			children = (
+				E920A420F9BE7EF6CDE73859 /* DriveRepairView.swift */,
+				E98395CC62EA4896E9E2096B /* DriveCleanup.swift */,
+				E9E49634758073D7571ADAED /* DriveLocator.swift */,
+				E91F82AE35C04810921A1A01 /* DriveMerge.swift */,
 				E993FE2672479E033EB315C8 /* V3 */,
 				4625324218BB904F4CED4BFE /* DriveUsage.swift */,
 				136C8C104AFD93CB58EC08D3 /* DriveFinderUpdateSheet.swift */,
@@ -914,7 +995,12 @@
 		E993FE2672479E033EB315C8 /* V3 */ = {
 			isa = PBXGroup;
 			children = (
-				E93DFE9EFAD1AC65610B65DB /* DriveV3AccountCalls.swift */,
+				E9E14429AE870A52AE2B0854 /* DriveV3Repair.swift */,
+				E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */,
+				E9BB9ADF43441CCB626D4B02 /* DriveV3StateFile.swift */,
+				E9EE47848C42AA281978A237 /* DriveV3Storage.swift */,
+				E9C818D516B7C05CE361AA5A /* DriveV3Catalog.swift */,
+				E93DFE9EFAD1AC65610B65DB /* DriveV3ClientCalls.swift */,
 				E984CC8E82C3A2254589E080 /* DriveV3PetrelHost.swift */,
 				E91B3008E332BB75444AC214 /* DriveV3Contents.swift */,
 				E93C2F1BC6EA5AB803CAA2EE /* DriveV3Journal.swift */,
@@ -1111,7 +1197,16 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				E94A09CF404E2AF85D37D57B /* DriveV3AccountCalls.swift in Sources */,
+				E965408AA7D2FCEE8C57FB29 /* DriveRepairView.swift in Sources */,
+				E9828FDAAEA051FE1483BE34 /* DriveV3Repair.swift in Sources */,
+				E976E5F7274864F1F5FC414E /* DriveCleanup.swift in Sources */,
+				E90A27C35480CC669FB97EEF /* DriveLocator.swift in Sources */,
+				E940E5A682DF060CA869F685 /* DriveV3PacedHost.swift in Sources */,
+				E9F2011D323CFBB0DEB68038 /* DriveV3StateFile.swift in Sources */,
+				E9DF3778E3AC81EF854B8759 /* DriveV3Storage.swift in Sources */,
+				E9B6B8B2F01ECC0C5107F9C7 /* DriveMerge.swift in Sources */,
+				E9E10F539DBAAA4067EE6FD9 /* DriveV3Catalog.swift in Sources */,
+				E94A09CF404E2AF85D37D57B /* DriveV3ClientCalls.swift in Sources */,
 				E9793BF3E202EE281BF283ED /* DriveV3PetrelHost.swift in Sources */,
 				E924C01888093F2126E352E6 /* DriveV3Contents.swift in Sources */,
 				E9C6782B7F9056E848462464 /* DriveV3Journal.swift in Sources */,
@@ -1231,6 +1326,15 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E9BA579E02E217FA51603930 /* DriveV3RepairTests.swift in Sources */,
+				E9B02517D5355E6EA0215975 /* DriveCleanupTests.swift in Sources */,
+				E9CE984C464874BA68E9BAC2 /* DriveLocatorTests.swift in Sources */,
+				E9C41D3DC0A3A9F7E73057C4 /* DriveReplicaV3Tests.swift in Sources */,
+				E9A3BA094B6917FC4AE70EFC /* DriveV3LimitTests.swift in Sources */,
+				E99CF75F28D2AC526CE75FFF /* DriveV3StorageTests.swift in Sources */,
+				E9DA20E91E5EDE8678ACAA49 /* DriveMergeTests.swift in Sources */,
+				E9180CEB12BA2E5D6A515B8B /* DriveV3CatalogTests.swift in Sources */,
+				E924B0C366D5DFA123E8E532 /* DriveBlockListTests.swift in Sources */,
 				E986988717ACC6B6993244B8 /* DriveV3HostTests.swift in Sources */,
 				E96EE67FFC6C1A043D259BBE /* DriveV3ContentsTests.swift in Sources */,
 				E9B1F519D7367EA0F2B4F035 /* DriveV3CommitTests.swift in Sources */,
@@ -1289,6 +1393,22 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E96F4038C61379473DD4F0AA /* DriveV3Repair.swift in Sources */,
+				E905B32FF5A8972303E8A2A9 /* DriveLocator.swift in Sources */,
+				E9AB4282B9B80C6B637A0394 /* DriveV3ClientCalls.swift in Sources */,
+				E9E6ED635AD5858F8906A9AA /* DriveV3PacedHost.swift in Sources */,
+				E90287AE69F4D15597B3F1D6 /* DriveV3StateFile.swift in Sources */,
+				E965CAAFC5BC1E1DD55BE8DF /* DriveV3Storage.swift in Sources */,
+				E993823A1444F69D20D43345 /* DriveMerge.swift in Sources */,
+				E91807CEBD9E75194BABF28A /* DriveV3Catalog.swift in Sources */,
+				E9AF6D890E48F67EDA557FBB /* DriveV3Contents.swift in Sources */,
+				E98D60D934715E29E8D2BD1B /* DriveV3Journal.swift in Sources */,
+				E947DD1542590BB728DB76A0 /* DriveV3Commit.swift in Sources */,
+				E9DFA01785FD26283A519804 /* DriveV3Store.swift in Sources */,
+				E948A88304A2EC012CAAC4E5 /* DriveV3PetrelHost.swift in Sources */,
+				E9CBAB5D16DABDA59055CA22 /* DriveV3Host.swift in Sources */,
+				E99F2F12D56A795070E5C468 /* DriveV3Records.swift in Sources */,
+				E945D09F1E975CC826C99108 /* DriveV3Keys.swift in Sources */,
 				E70000000000000000000103 /* SpacePolicyTypes.swift in Sources */,
 				E70000000000000000000201 /* DriveCatalog.swift in Sources */,
 				E70000000000000000000203 /* DriveStorage.swift in Sources */,
@@ -1310,6 +1430,22 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E9D5B83306ADE8CAC0C10B74 /* DriveV3Repair.swift in Sources */,
+				E97ABC4CD1927CD44ECC4998 /* DriveLocator.swift in Sources */,
+				E9CC7068394A5D93E8D17F10 /* DriveV3ClientCalls.swift in Sources */,
+				E94D63B717E87BDEC68E4D4C /* DriveV3PacedHost.swift in Sources */,
+				E93384C27F78B9F213C1900D /* DriveV3StateFile.swift in Sources */,
+				E9FB8F9D0C77B50479F2D599 /* DriveV3Storage.swift in Sources */,
+				E9C5C3DCAA250036E3356A10 /* DriveMerge.swift in Sources */,
+				E96928E1E17C27220B8FD62E /* DriveV3Catalog.swift in Sources */,
+				E95116DA9988D7B8AF20F79F /* DriveV3Contents.swift in Sources */,
+				E9492BC3829E608C6B1E8D48 /* DriveV3Journal.swift in Sources */,
+				E9A2A697FE0B9E23923C9962 /* DriveV3Commit.swift in Sources */,
+				E977A58F8B2117B13D5A0E37 /* DriveV3Store.swift in Sources */,
+				E9DA05065672B4F373BD1E4D /* DriveV3PetrelHost.swift in Sources */,
+				E9B56F69FE6624CF06A90937 /* DriveV3Host.swift in Sources */,
+				E964ECCF5B38B0706DE5B212 /* DriveV3Records.swift in Sources */,
+				E9A43DE127F82F6473EDD40C /* DriveV3Keys.swift in Sources */,
 				E70000000000000000000104 /* SpacePolicyTypes.swift in Sources */,
 				E70000000000000000000202 /* DriveCatalog.swift in Sources */,
 				E70000000000000000000204 /* DriveStorage.swift in Sources */,

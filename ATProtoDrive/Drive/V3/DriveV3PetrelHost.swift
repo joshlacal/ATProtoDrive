@@ -73,7 +73,7 @@ struct DriveV3PetrelHost: DriveV3Host {
             let expected = try space.recordURI(authorDID: space.spaceDID, collection: kind.collection, recordKey: key)
             guard found.uri == expected else { throw DriveError.invalidData }
             return found.value
-        } catch let error as any DriveV3ServerError where ["RecordNotFound", "RepoNotFound"].contains(error.name) {
+        } catch let error as any DriveV3ServerError where ["RecordNotFound", "RepoNotFound", "SpaceNotFound"].contains(error.name) {
             return nil
         }
     }
@@ -118,6 +118,9 @@ struct DriveV3PetrelHost: DriveV3Host {
             return blob
         } catch let error as any DriveV3ServerError where error.name == "AccountBlobQuotaExceeded" {
             throw DriveError.storageFull
+        } catch let error as any DriveV3ServerError where error.statusCode == 403 {
+            // The account signed in before Drive asked to upload.
+            throw DriveError.uploadPermissionMissing
         } catch let error as any DriveV3ServerError where error.statusCode == 413 || error.name == "BlobTooLarge" {
             throw DriveError.tooLarge
         }

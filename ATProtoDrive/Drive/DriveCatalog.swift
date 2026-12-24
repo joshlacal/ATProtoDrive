@@ -8,7 +8,9 @@ enum DriveError: LocalizedError, Equatable {
     case tooLarge, unsupportedFile, fileChanged, cannotWrite, invalidArchive, invalidCode
     case unsupportedArchive, noSelection, unsupportedServer, disconnected
     case offlineConflict, syncInProgress, pendingChanges, invalidReaders, unconfirmedShare
-    case vaultLocked, vaultMissing, rolledBack, storageFull
+    case vaultLocked, vaultMissing, rolledBack, storageFull, uploadPermissionMissing
+    /// The account server takes no more requests until then.
+    case paused(until: Date)
 
     var errorDescription: String? {
         switch self {
@@ -42,8 +44,14 @@ enum DriveError: LocalizedError, Equatable {
         case .vaultLocked: "My Drive is end-to-end encrypted with Labyrinth. Enter your 40-character recovery code to unlock it on this Mac."
         case .vaultMissing: "This drive is end-to-end encrypted, but your server no longer reports its encryption record. Drive stopped so nothing is uploaded unencrypted."
         case .storageFull: "Your account server's storage is full. Free some space there, then try again."
-        case .rolledBack: "Your server returned an older copy of this drive than this Mac has already seen. Nothing was changed."
+        case .uploadPermissionMissing: "Reconnect this account so Drive can upload files. Your changes are safe on this Mac."
+        case .paused(let until): "Your account server's limit was reached. Drive will continue at \(Self.time(until))."
+        case .rolledBack: "Your server returned an older copy of this drive than this Mac has already seen. Nothing was changed. Open My Drive in ATProtoDrive to repair it."
         }
+    }
+
+    static func time(_ date: Date) -> String {
+        date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated, time: .shortened)
     }
 }
 
@@ -78,25 +86,70 @@ struct DriveVersion: Codable, Hashable, Identifiable, Sendable {
     let id: UUID
     let date: Date
     let size: Int64
-    let blocks: [String]
+    /// Nil when the storage keeps the list. Ask it with `blocks(of:)`. An empty file always has an empty list.
+    let blocks: [String]?
+    /// A version with the same contents, for storage that can reuse them. Not part of equality or hashing.
+    let copyOf: UUID?
 
-    init(id: UUID = UUID(), date: Date = Date(), size: Int64, blocks: [String]) {
+    init(id: UUID = UUID(), date: Date = Date(), size: Int64, blocks: [String]?, copyOf: UUID? = nil) {
         self.id = id
         self.date = date
         self.size = size
-        self.blocks = blocks
+        self.blocks = size == 0 ? blocks ?? [] : blocks
+        self.copyOf = copyOf
+    }
+
+    private enum CodingKeys: CodingKey { case id, date, size, blocks, copyOf }
+
+    init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(id: try fields.decode(UUID.self, forKey: .id), date: try fields.decode(Date.self, forKey: .date),
+                  size: try fields.decode(Int64.self, forKey: .size),
+                  blocks: try fields.decodeIfPresent([String].self, forKey: .blocks),
+                  copyOf: try fields.decodeIfPresent(UUID.self, forKey: .copyOf))
+    }
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.id == b.id && a.date == b.date && a.size == b.size && a.blocks == b.blocks
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(date)
+        hasher.combine(size)
+        hasher.combine(blocks)
+    }
+
+    var blockCount: Int {
+        guard size > 0 else { return 0 }
+        return Int((size - 1) / Int64(DriveFormat.blockSize)) + 1
     }
 
     func validate() throws {
-        let capacity = Int64(blocks.count) * Int64(DriveFormat.blockSize)
-        guard size >= 0, size <= capacity, size > capacity - Int64(DriveFormat.blockSize),
-              blocks.count <= DriveFormat.maximumBlocks,
-              blocks.allSatisfy(DriveFormat.isDigest) else { throw DriveError.invalidData }
+        guard size >= 0, blockCount <= DriveFormat.maximumBlocks else { throw DriveError.invalidData }
+        if let blocks { try validate(list: blocks) }
+    }
+
+    func validate(list: [String]) throws {
+        guard list.count == blockCount, list.allSatisfy(DriveFormat.isDigest) else { throw DriveError.invalidData }
     }
 
     func sizeOfBlock(at index: Int) -> Int {
         min(DriveFormat.blockSize, Int(size) - index * DriveFormat.blockSize)
     }
+
+    func block(_ key: String, at index: Int) -> DriveBlock {
+        DriveBlock(key: key, size: sizeOfBlock(at: index), version: self, index: index)
+    }
+}
+
+/// One part of a version. Hash-addressed storage needs only the key. Storage
+/// that seals each version separately finds the part by version and index.
+struct DriveBlock: Sendable {
+    let key: String
+    let size: Int
+    let version: DriveVersion
+    let index: Int
 }
 
 struct DriveItem: Codable, Hashable, Identifiable, Sendable {
@@ -150,6 +203,13 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         items = [:]
     }
 
+    /// Not checked. Call `validate()` before showing or saving it.
+    init(revision: Int, items: [UUID: DriveItem]) {
+        schema = 1
+        self.revision = revision
+        self.items = items
+    }
+
     private enum CodingKeys: CodingKey { case schema, revision, items }
 
     init(from decoder: Decoder) throws {
@@ -174,15 +234,17 @@ struct DriveCatalog: Codable, Equatable, Sendable {
 
     static func decode(_ bytes: Data) throws -> Self {
         guard bytes.count <= DriveFormat.maximumIndexBytes else { throw DriveError.tooLarge }
-        do { return try JSONDecoder().decode(Self.self, from: bytes) }
-        catch { throw DriveError.invalidData }
+        guard let catalog = try? JSONDecoder().decode(Self.self, from: bytes), catalog.isListed else { throw DriveError.invalidData }
+        return catalog
     }
 
+    /// The local library, format 1 and 2 drives, and backups all promise a block list for every version.
     func encoded() throws -> Data {
+        guard isListed else { throw DriveError.invalidData }
         try validate()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let bytes = try encoder.encode(self)
+        let bytes = try encoder.encode(withoutHints())
         guard bytes.count <= DriveFormat.maximumIndexBytes else { throw DriveError.tooLarge }
         return bytes
     }
@@ -211,36 +273,47 @@ struct DriveCatalog: Codable, Equatable, Sendable {
               base.items.keys.allSatisfy({ local.items[$0] != nil && remote.items[$0] != nil }) else {
             throw DriveError.offlineConflict
         }
-        var result = remote
-        var edits = Set<UUID>()
-        for (id, item) in local.items where base.items[id] != item {
-            guard remote.items[id] == base.items[id] || remote.items[id] == item else { throw DriveError.offlineConflict }
-            result.items[id] = item
-            edits.insert(id)
-        }
-        do { try result.validate() }
-        catch DriveError.duplicateName { throw DriveError.offlineConflict }
-        catch DriveError.invalidLocation { throw DriveError.offlineConflict }
-        for (id, item) in result.items where edits.contains(id) || remote.items[id] != base.items[id] {
-            let branch = edits.contains(id) ? local : remote
-            guard result.isTrashed(item) == branch.isTrashed(item) else { throw DriveError.offlineConflict }
-        }
-        return result
+        return try combine(base: base, local: local, remote: remote)
     }
 
     var byteCount: Int64 { items.values.reduce(0) { $0 + ($1.current?.size ?? 0) } }
 
-    func blockSizes() throws -> [String: Int] {
-        var sizes: [String: Int] = [:]
+    var isListed: Bool { items.values.allSatisfy { $0.versions.allSatisfy { $0.blocks != nil } } }
+
+    /// Every distinct block. Throws when the storage keeps some of the lists.
+    func blocks() throws -> [String: DriveBlock] {
+        guard isListed else { throw DriveError.invalidData }
+        return try knownBlocks()
+    }
+
+    private func knownBlocks() throws -> [String: DriveBlock] {
+        var known: [String: DriveBlock] = [:]
         for item in items.values {
             for version in item.versions {
-                for (i, key) in version.blocks.enumerated() {
-                    let size = version.sizeOfBlock(at: i)
-                    if let prior = sizes.updateValue(size, forKey: key), prior != size { throw DriveError.invalidData }
+                for (i, key) in (version.blocks ?? []).enumerated() {
+                    let block = version.block(key, at: i)
+                    if let prior = known.updateValue(block, forKey: key), prior.size != block.size { throw DriveError.invalidData }
                 }
             }
         }
-        return sizes
+        return known
+    }
+
+    func mapVersions(_ change: (DriveVersion) throws -> DriveVersion) rethrows -> DriveCatalog {
+        var copy = self
+        for (id, item) in items where !item.versions.isEmpty {
+            copy.items[id]?.versions = try item.versions.map(change)
+        }
+        return copy
+    }
+
+    func unlisted() -> DriveCatalog {
+        mapVersions { DriveVersion(id: $0.id, date: $0.date, size: $0.size, blocks: nil, copyOf: $0.copyOf) }
+    }
+
+    private func withoutHints() -> DriveCatalog {
+        guard items.values.contains(where: { $0.versions.contains { $0.copyOf != nil } }) else { return self }
+        return mapVersions { DriveVersion(id: $0.id, date: $0.date, size: $0.size, blocks: $0.blocks) }
     }
 
     func validate() throws {
@@ -254,7 +327,7 @@ struct DriveCatalog: Codable, Equatable, Sendable {
                   Set(item.versions.map(\.id)).count == item.versions.count else { throw DriveError.invalidData }
             for version in item.versions {
                 try version.validate()
-                count += version.blocks.count
+                count += version.blocks?.count ?? 0
                 guard count <= DriveFormat.maximumBlocks else { throw DriveError.tooLarge }
             }
             if item.trashedAt == nil {
@@ -270,7 +343,7 @@ struct DriveCatalog: Codable, Equatable, Sendable {
                 parent = ancestor.parent
             }
         }
-        _ = try blockSizes()
+        _ = try knownBlocks()
     }
 
     func ancestors(of item: DriveItem) -> [DriveItem] {
@@ -451,6 +524,34 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         }
     }
 
+    /// Only items in Trash, with everything inside them.
+    mutating func deletePermanently(_ selection: Set<UUID>) throws {
+        guard try roots(of: selection).allSatisfy(isTrashed) else { throw DriveError.missing }
+        items = items.filter { id, item in
+            !selection.contains(id) && !ancestors(of: item).contains { selection.contains($0.id) }
+        }
+    }
+
+    /// Never the current version.
+    mutating func removeVersions(_ versions: Set<UUID>, of id: UUID) throws {
+        guard let item = items[id], versions.isSubset(of: item.versions.map(\.id)) else { throw DriveError.missing }
+        guard let current = item.current, !versions.contains(current.id) else { throw DriveError.invalidData }
+        items[id]?.versions.removeAll { versions.contains($0.id) }
+    }
+
+    /// Leaves every file its current version. Returns the number removed.
+    mutating func removeVersions(before date: Date) -> Int {
+        var removed = 0
+        for (id, item) in items {
+            guard let current = item.current else { continue }
+            let kept = item.versions.filter { $0.id == current.id || $0.date >= date }
+            guard kept.count < item.versions.count else { continue }
+            removed += item.versions.count - kept.count
+            items[id]?.versions = kept
+        }
+        return removed
+    }
+
     mutating func addVersion(_ version: DriveVersion, to id: UUID) throws {
         guard var item = items[id], !item.isFolder, !isTrashed(item) else { throw DriveError.missing }
         try version.validate()
@@ -461,6 +562,6 @@ struct DriveCatalog: Codable, Equatable, Sendable {
 
     mutating func restoreVersion(_ versionID: UUID, of id: UUID) throws {
         guard let old = items[id]?.versions.first(where: { $0.id == versionID }) else { throw DriveError.missing }
-        try addVersion(DriveVersion(size: old.size, blocks: old.blocks), to: id)
+        try addVersion(DriveVersion(size: old.size, blocks: old.blocks, copyOf: old.blocks == nil ? old.id : nil), to: id)
     }
 }

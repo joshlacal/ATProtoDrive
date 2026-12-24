@@ -10,7 +10,10 @@ final class DriveLibrary {
     private(set) var backupGeneration = 0
     private let offlineRoot: URL
     @ObservationIgnored private var replicas: [String: DriveReplica] = [:]
+    @ObservationIgnored private var cloudDrives: [String: (client: ObjectIdentifier, drive: any DriveCloudStorage)] = [:]
     private(set) var changes: [String: Int] = [:]
+    /// When each account's server takes requests again, while something waits for it.
+    private var waiting: [String: Date] = [:]
     let isSample: Bool
 
     init(root: URL = DiskDriveStorage.liveRoot(), isSample: Bool = false) {
@@ -26,6 +29,49 @@ final class DriveLibrary {
         replicas[accountID] = replica
         return replica
     }
+
+    /// The account's drive, if it has been opened since the account last connected.
+    func openDrive(for account: AccountStore.Account) -> (any DriveCloudStorage)? {
+        guard let open = cloudDrives[account.id], open.client == ObjectIdentifier(account.client) else { return nil }
+        return open.drive
+    }
+
+    /// Finds the account's drive and keeps it, so that every window shares what it has read. An account without
+    /// one gets a storage v3 drive that still has to be created. Its requests wait when the server's limit is reached.
+    func cloudDrive(for account: AccountStore.Account) async throws -> any DriveCloudStorage {
+        if let open = openDrive(for: account) { return open }
+        let id = account.id
+        let (location, drive) = try await findDrive(for: account, policy: .wait { [weak self] until in
+            await self?.setWaiting(until, for: id)
+        })
+        // Another window may have found it first.
+        if let open = openDrive(for: account) { return open }
+        if location != .none { keep(drive, for: account) }
+        return drive
+    }
+
+    /// For Finder sync, which holds a lock that must not be kept while waiting for a server.
+    func finderDrive(for account: AccountStore.Account) async throws -> any DriveCloudStorage {
+        try await findDrive(for: account, policy: .stop).drive
+    }
+
+    func keep(_ drive: any DriveCloudStorage, for account: AccountStore.Account) {
+        cloudDrives[account.id] = (ObjectIdentifier(account.client), drive)
+    }
+
+    private func findDrive(
+        for account: AccountStore.Account, policy: DriveV3PacedHost.Policy
+    ) async throws -> (location: DriveLocation, drive: any DriveCloudStorage) {
+        let replica = replica(for: account.id)
+        let location = try await DriveLocator.live(client: account.client, did: account.id)
+            .locate(hasCurrentCopy: replica.copiesCurrentDrive())
+        if location == .current { return try (location, DriveSpaces(account: account).personal()) }
+        return try (location, DriveV3Storage.personal(client: account.client, did: account.id, replica: replica, policy: policy))
+    }
+
+    func setWaiting(_ until: Date?, for accountID: String?) { waiting[accountID ?? "local"] = until }
+
+    func waits(_ accountID: String?) -> Date? { waiting[accountID ?? "local"] }
 
     func changed(_ accountID: String? = nil) {
         changes[accountID ?? "local", default: 0] += 1

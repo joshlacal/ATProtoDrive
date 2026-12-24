@@ -164,7 +164,7 @@ struct DriveFinderSyncSheet: View {
                             if let lastError = status.lastError, !lastError.isEmpty {
                                 Text(lastError)
                                     .font(.callout)
-                                    .foregroundStyle(.red)
+                                    .foregroundStyle(status.state == .limited ? Color.secondary : .red)
                                     .textSelection(.enabled)
                             }
                             if status.state == .conflict {
@@ -224,7 +224,7 @@ struct DriveFinderSyncSheet: View {
         switch state {
         case .upToDate: .green
         case .syncing, .pendingUpload: .accentColor
-        case .offline, .paused: .secondary
+        case .offline, .limited, .paused: .secondary
         case .conflict, .vaultLocked, .authRequired, .error: .orange
         }
     }

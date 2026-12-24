@@ -24,28 +24,46 @@ actor DriveV3FakeHost: DriveV3Host {
     private var hidden: Set<DriveV3Kind> = []
     private var omitted: Set<String> = []
     private var losesNextResponse = false
+    private var losesEveryResponse = false
     private var forgetsLog = false
     private var beforeApply: (@Sendable () async throws -> Void)?
+    private var beforeEveryApply: (@Sendable () async throws -> Void)?
     private var policyFails = false
+    private var spaceMissing = false
     private var uploading = 0
     private var uploadsLeft = Int.max
+    private var uploadsAllowed = true
     private var maximumBlobBytes = 5 << 20
     private var maximumUploads = Int.max
     private var busyUploads = 0
+    private var limits: [String: (skip: Int, left: Int, together: Bool, headers: [String: String])] = [:]
+    private var refused: [CheckedContinuation<Void, Never>] = []
     private var uploadTime = Duration.milliseconds(2)
 
     // MARK: Switches
 
     func hide(_ kind: DriveV3Kind) { hidden.insert(kind) }
+    func show(_ kind: DriveV3Kind) { hidden.remove(kind) }
     func omitItem(_ key: String) { omitted.insert(key) }
     func loseNextResponse() { losesNextResponse = true }
+    func loseEveryResponse(_ loses: Bool) { losesEveryResponse = loses }
     func beforeNextApply(_ action: @escaping @Sendable () async throws -> Void) { beforeApply = action }
+    /// The action's own saves don't run it again.
+    func beforeEachApply(_ action: (@Sendable () async throws -> Void)?) { beforeEveryApply = action }
     func forgetLog() { forgetsLog = true }
     func failPolicy() { policyFails = true }
+    func removeSpace() { spaceMissing = true }
     func setMaximumBlobBytes(_ count: Int) { maximumBlobBytes = count }
     func setMaximumUploads(_ count: Int) { maximumUploads = count }
     func setBusyUploads(_ count: Int) { busyUploads = count }
+    /// Refuses some of the requests with this name, after letting a few through. With `together`, nobody is
+    /// refused until all of them have arrived.
+    func limit(_ request: String, after skip: Int = 0, times: Int = 1, together: Bool = false, headers: [String: String] = [:]) {
+        limits[request] = (skip, times, together, headers)
+    }
     func setUploadTime(_ time: Duration) { uploadTime = time }
+    /// An account that signed in before Drive asked for permission to upload.
+    func allowUploads(_ allowed: Bool) { uploadsAllowed = allowed }
     func setUploadsLeft(_ count: Int) { uploadsLeft = count }
     func forgetBlob(_ cid: String) { blobs[cid] = nil }
     func damageBlob(_ cid: String) { blobs[cid]?[200] ^= 1 }
@@ -65,6 +83,7 @@ actor DriveV3FakeHost: DriveV3Host {
 
     func checkPolicy() throws {
         requests.append("policy")
+        if spaceMissing { throw DriveError.notConfigured }
         if policyFails { throw DriveError.wrongPolicy }
     }
 
@@ -84,16 +103,23 @@ actor DriveV3FakeHost: DriveV3Host {
         return Set(log.filter { $0.rev > since && $0.kind == .item && !omitted.contains($0.key) }.map(\.key))
     }
 
-    func latestRev() -> String? {
+    func latestRev() async throws -> String? {
         requests.append("rev")
+        try await checkLimit("rev")
         return rev == 0 ? nil : String(rev)
     }
 
     func apply(_ writes: [DriveV3Write]) async throws {
         requests.append("apply")
+        try await checkLimit("apply")
         if let action = beforeApply {
             beforeApply = nil
             try await action()
+        }
+        if let action = beforeEveryApply {
+            beforeEveryApply = nil
+            try await action()
+            beforeEveryApply = action
         }
         guard !writes.isEmpty, writes.count <= 200 else { throw Self.refusal }
         var next = records
@@ -113,7 +139,7 @@ actor DriveV3FakeHost: DriveV3Host {
         rev += 1
         for write in writes { log.append((rev, write.kind, write.key)) }
         batches.append(writes)
-        if losesNextResponse {
+        if losesNextResponse || losesEveryResponse {
             losesNextResponse = false
             throw URLError(.networkConnectionLost)
         }
@@ -121,6 +147,8 @@ actor DriveV3FakeHost: DriveV3Host {
 
     func upload(_ bytes: Data) async throws -> Blob {
         requests.append("upload")
+        try await checkLimit("upload")
+        guard uploadsAllowed else { throw DriveError.uploadPermissionMissing }
         guard bytes.count <= maximumBlobBytes else { throw DriveError.tooLarge }
         if busyUploads > 0 {
             busyUploads -= 1
@@ -141,11 +169,28 @@ actor DriveV3FakeHost: DriveV3Host {
     }
 
     /// Serves a blob only while some record refers to it.
-    func download(_ cid: String) throws -> Data {
+    func download(_ cid: String) async throws -> Data {
         requests.append("download")
+        try await checkLimit("download")
         let used = stored(.content).values.contains { references($0).contains(cid) }
         guard used, let bytes = blobs[cid] else { throw DriveError.invalidBlock }
         return bytes
+    }
+
+    private func checkLimit(_ request: String) async throws {
+        guard let limit = limits[request] else { return }
+        if limit.skip > 0 {
+            limits[request]?.skip -= 1
+        } else if limit.left > 0 {
+            limits[request]?.left -= 1
+            if limit.together, limit.left > 1 {
+                await withCheckedContinuation { refused.append($0) }
+            } else {
+                refused.forEach { $0.resume() }
+                refused = []
+            }
+            throw ATProtoXRPCError(error: "RateLimitExceeded", message: nil, statusCode: 429, headers: limit.headers)
+        }
     }
 
     private func visible(_ kind: DriveV3Kind) -> [String: ATProtocolUnknown] {
@@ -173,7 +218,7 @@ struct DriveV3Mac: Sendable {
     let marks = InMemoryDriveV3MarkStore()
 
     /// A store with nothing cached, as after a restart.
-    func store(_ host: DriveV3FakeHost) -> DriveV3Store {
+    func store(_ host: any DriveV3Host) -> DriveV3Store {
         DriveV3Store(space: Self.space, host: host, vaultStore: vaults, marks: marks,
                      busyWaits: [.milliseconds(1), .milliseconds(1)])
     }

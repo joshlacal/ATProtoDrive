@@ -21,7 +21,7 @@ You can use local files and recovery without signing in. A connected account nee
 1. Download or export actual files to a folder on the Mac. Convert cloud-native documents, spreadsheets and slides to portable files. A shortcut or web link only preserves the link. Expand downloaded archives first if you want to browse their contents individually.
 2. Open **On My Mac → Files** and choose **Import** (⌘U), or drag the files and folders onto the file area. You can import nested and empty folders. A folder includes hidden files except `.DS_Store`. Review it before uploading or sharing. Links, aliases, macOS document packages and special files need to be removed from the selection or packaged into an ordinary archive first.
 3. Search for a known filename, open a text document, use Space for Quick Look, and save representative files back to a separate folder in Finder. Compare their contents with the originals. The app copies data and modification dates. It does not preserve Finder tags, ACLs, extended attributes, resource forks, executable bits or another provider’s revision history.
-4. To move chosen files online, connect the intended account, open **My Drive** and choose **Create Personal Space**. Select files locally and use **Copy to My Drive**, or **Upload** from Finder in My Drive. Copying between your libraries preserves included versions. Sharing has a narrower scope.
+4. To move chosen files online, connect the intended account, open **My Drive**, save the recovery code it shows and choose **Create My Drive**. Select files locally and use **Copy to My Drive**, or **Upload** from Finder in My Drive. Copying between your libraries preserves included versions. Sharing has a narrower scope.
 5. Keep the original export until you have verified the copy and completed a restore drill. There is no Google account connection, continuous Finder folder mirror, Finder File Provider volume, collaborative document editor or mobile client in this Mac app.
 
 ### Bring in a later export or edits made in other Mac apps
@@ -39,8 +39,27 @@ This one-way update is useful after editing an exported copy in a Mac app. There
 - Select one item or multiple items, then use the shortcut menu or selection actions. Move files with the folder picker or by dragging them onto a folder. **Show in Folder** opens a result’s parent and selects the item. **Get Info** shows location and version metadata.
 - Open an editable UTF-8 file, or choose **New → Text Document**. The editor accepts up to 4 MiB. Saving creates a version. **Add Version** accepts replacement content from Finder. **Version History** can save an older version to Finder or make it current while preserving the previous one.
 - Choose **Storage** at the bottom of a library to see the sizes of current files, earlier versions of active files, and all data in Trash. The unique content total counts identical file parts once across those groups. The figures exclude catalog records, unreferenced data and other libraries. Your server may measure usage differently. Use the arrow beside a large file to select it in its folder.
-- **Move to Trash** hides an entire subtree. Restoring keeps the parent when available. If the parent is still in Trash, the item returns at the top level. A conflicting name gets a number. Drive has no permanent purge or automatic retention limit.
+- **Move to Trash** hides an entire subtree. Restoring keeps the parent when available. If the parent is still in Trash, the item returns at the top level. A conflicting name gets a number. Nothing leaves the Trash on its own. See [Delete for good](#delete-for-good).
 - **Save to Finder** writes to a new destination and checks every file block. A selection with multiple roots is grouped into a new folder. Existing files keep their contents. Quick Look uses a private temporary copy, removed on dismissal during normal operation.
+
+### Delete for good
+
+This works in a My Drive created with storage v3. On My Mac and older drives keep everything.
+
+- In **Trash**, choose **Delete Permanently…** for selected items or **Empty Trash…** for all of them. **Version History** has **Delete Version…** for one earlier version, and **Storage → Remove Old Versions** removes all those past an age you choose. The current version of a file always stays.
+- Every Mac loses these files at its next sync. Neither Trash nor the server can bring them back. An encrypted backup you made earlier still has them.
+- If another Mac edited a file you deleted, the edit wins and the file comes back. That Mac needs to have the file’s contents. Otherwise it lists the file under what couldn’t be kept.
+- Deleting removes the drive’s records at once. Freeing the space is up to the server. **Swan doesn’t free a deleted file’s encrypted bytes yet**, so its storage use can stay the same. The bytes stay encrypted.
+
+### When the server asks Drive to wait
+
+A server can limit how much an account sends. Drive then shows when it will continue and carries on by itself. Nothing already uploaded is sent again. You can cancel, and a later attempt picks up where this one stopped. An offline copy stays usable in Drive and Finder meanwhile.
+
+### Repair after a server restore
+
+If your server is restored from a backup, it has an older copy than this Mac has seen. Drive stops syncing and says so instead of treating newer files as deleted. Choose **Repair…** to see what this Mac can put back and what it can’t. **Repair from This Mac** sends those files again and removes nothing the server has. Without an offline copy Drive can’t tell what is missing, and **Open the Server’s Copy** continues with what the server has. If the newest version of a file is gone but an earlier one is left, the file comes back with the earlier one.
+
+Other Macs with an offline copy add what only they still have when they next sync, so the order doesn’t matter. A file you deleted after the restore can come back that way. One case can’t be recognized: nobody repaired the drive, another Mac kept saving to the older copy, and yours was away for more than 64 of those saves. Files the server lost then look deleted. An encrypted backup protects you from that.
 
 ### Work offline
 
@@ -48,7 +67,7 @@ In My Drive choose **Keep Offline** to download the whole account library, inclu
 
 Edits are saved to the offline library first. Opening, editing or refreshing My Drive attempts a sync. **Changes pending** means this Mac still has work to publish. Use **Sync Now** when connectivity returns. The app runs these jobs while open. It does not provide a background synchronization daemon.
 
-When two Macs edit different items the app can merge them. An incompatible change to the same item, colliding names, a missing item, a rollback or hiding someone’s work in Trash can stop the sync. Use **Resolve Changes → Keep Both Copies** to preserve this Mac’s complete version in **On My Mac → Offline copy**, then load the server version. Compare the files and copy back the changes you want. **Save as Copy** protects an open text draft from a stale window.
+When two Macs edit different items the app can merge them. An incompatible change to the same item, colliding names, a missing item or hiding someone’s work in Trash can stop the sync. Use **Resolve Changes → Keep Both Copies** to preserve this Mac’s complete version in **On My Mac → Offline copy**, then load the server version. Compare the files and copy back the changes you want. **Save as Copy** protects an open text draft from a stale window.
 
 Choose **Check and Repair Offline Files** to verify the local contents, including old versions. The app downloads a replacement only when the same block is available on the server. This operation leaves the sync point and pending edits unchanged. If a damaged block existed only on this Mac, recover the affected file from a separate backup.
 
@@ -74,7 +93,7 @@ The [sharing decision](DECISIONS.md#2026-12-24--atprotodrive--readers-of-a-share
 
 1. Choose a source and note the filename. Reveal or copy the freshly generated, 40-character Labyrinth code. Save the code separately under that filename, such as in a password manager. Confirm that you saved it. **Losing the code can make the backup unrecoverable.** Signing in again cannot replace it. Each backup gets a new code. Match each code to its filename.
 2. Choose **Save to Folder** for a removable drive or another destination you control. **Other Locations** can keep a copy under **Backups on This Mac** or upload encrypted bytes to a configured My Drive when the source is local. A cloud Drive backup can go to a folder or local backups. The app never creates a new Space implicitly for an upload.
-3. Wait for **Saved and verified**. The progress bar restarts for each named step. Drive reads the entire encrypted file back before publishing it. A My Drive upload also reads each unique uploaded block back before publishing its file entry. Ordinary cloud files and their metadata remain visible to the host. For an encrypted upload the host still sees the generated filename, size, timing and encrypted bytes.
+3. Wait for **Saved and verified**. The progress bar restarts for each named step. Drive reads the entire encrypted file back before publishing it. A My Drive upload also reads each unique uploaded block back before publishing its file entry. Files in an unencrypted drive and their metadata remain visible to the host. For an encrypted upload the host still sees the generated filename, size, timing and encrypted bytes.
 4. Keep a second copy off the original device. A shelf on the same Mac cannot protect against hardware loss. Backups run on demand. There is no scheduled backup or automatic deletion of old snapshots.
 
 The app does not save a recovery code to its catalog, transfer history or Keychain. The Copy button marks its pasteboard entry as concealed and transient and clears it after a minute if unchanged. Clipboard managers and screen capture may still retain displayed or copied text. Rust clears temporary buffers. Swift strings and operating-system copies have no guaranteed erasure.
@@ -167,11 +186,19 @@ ATProtoDrive includes a replicated macOS File Provider extension (`ATProtoDriveF
 
 See the [Finder integration and background sync decision](DECISIONS.md#2026-12-24--atprotodrive--native-finder-file-provider-and-closed-app-background-sync) for packaging and consent-gate rationale.
 
-## Transparent Labyrinth encryption for live My Drive Spaces
+## How My Drive is encrypted
 
-In addition to portable `.atdlock` backups, personal **My Drive** Spaces now support transparent **Labyrinth v1.1** (`AES-256-DNDK-GCM`) end-to-end encryption (`format: 2`).
+A new My Drive is always end-to-end encrypted. **Set up My Drive** shows a 40-character recovery code. Save it before you choose **Create My Drive**. Another Mac needs it to open the drive, and nobody can replace a lost one. The code stays in the shared Keychain so that the app, Finder and background sync open the drive together. **Lock on This Mac…** removes it.
 
-- **New Spaces:** **End-to-end encrypt with Labyrinth** is on by default during **Set up My Drive**. ATProtoDrive generates a 40-character Labyrinth v2 offline recovery code, asks you to save it separately, and creates `blue.catbird.drive.vault/self` with a random 16-byte salt and DNDK-GCM verifier.
+New drives use storage v3, in the Space `blue.catbird.drive.library/main`. The server stores sealed records under keys that say nothing about their contents. It can see how many items there are, roughly how large they are and when they change. It can’t see names, folders, contents or which version is current. Each save names the state it replaces, so of two Macs saving at once only one succeeds and the other merges. Drive also remembers the newest state each Mac has seen and refuses anything older. The [design](superpowers/specs/2026-12-24-drive-storage-v3-and-shared-folders-design.md) has the details.
+
+A Mac that already uses an older drive keeps using it. Nothing is moved or deleted.
+
+## Encryption in drives created before storage v3
+
+Older personal Spaces can use **Labyrinth v1.1** (`AES-256-DNDK-GCM`) end-to-end encryption (`format: 2`).
+
+- **Encrypted from the start:** ATProtoDrive generated a 40-character Labyrinth v2 offline recovery code, asked you to save it separately, and created `blue.catbird.drive.vault/self` with a random 16-byte salt and DNDK-GCM verifier.
 - **Existing Spaces:** Click **Encrypt…** in the bottom status bar to generate a recovery code and upgrade your personal Space in-place. Upgrading encrypts and uploads all current blocks first, publishes `vault/self`, and commits `revision + 1` as an encrypted snapshot. Earlier plaintext records previously stored on the server may remain there; the upgrade sheet calls this out explicitly.
 - **What the server sees:** For an encrypted Space, every catalog index chunk, filename, folder name, version history entry, and file block is sealed with DNDK-GCM before upload. Remote record keys are opaque 64-character lowercase hex HMAC-SHA256 tags derived from a separate subkey (`rkey_mac_key`), hiding plaintext SHA-256 digests while preserving intra-Space deduplication. Only overall record sizes and timing remain observable.
 - **Strict zero-downgrade & locking:** Once `blue.catbird.drive.vault/self` exists, ATProtoDrive refuses plaintext (`format: 1`) revisions or blocks. Recovery codes are stored in the shared Keychain (`blue.catbird.atprotodrive.vault.v2`, `AfterFirstUnlockThisDeviceOnly`) so the app, Finder File Provider extension, and background sync agent all stay unlocked together. Choosing **Lock on This Mac…** removes the key from the Keychain and pauses Finder sync with **Unlock required** until you re-enter the 40-character code. Removing an account also removes its stored vault key from the Keychain.
@@ -182,9 +209,10 @@ See the [Labyrinth live Spaces decision](DECISIONS.md#2026-12-24--atprotodrive--
 ## Storage and compatibility
 
 - The shared library container lives under `Group Containers/44U2ZPNQPK.blue.catbird.atprotodrive/ATProtoDrive/Library` (with a one-time non-destructive migration from `Application Support/ATProtoDrive/Library`). `catalog.json` records a versioned hierarchy of UUIDs. `Objects` contains SHA-256-addressed blocks. `Offline/<hash-of-account-DID>` stores per-account copies, and `Encrypted Backups` is the optional local shelf. `SyncState` and `Locks` hold non-secret domain configuration, sync anchors, status files, and advisory `flock(2)` lock files.
-- An import stages immutable blocks and publishes one catalog revision under a file lock. Cloud writes use `at:space/<owner-DID>/blue.catbird.drive.library/self`. A share uses `blue.catbird.drive.share` with a fresh key. `blue.catbird.drive.block` contains at most 384 KiB of plaintext (plus 73 bytes of DNDK-GCM overhead when encrypted with `format: 2`). `blue.catbird.drive.revision` uses a 12-digit create-only sequence key and points to the catalog blocks (`format: 1` for plaintext Spaces, `format: 2` when `blue.catbird.drive.vault/self` is present). The reader scans paginated revision keys and verifies the selected record and every requested block. Another writer winning the same revision produces a conflict. A lost response can be accepted only for matching content.
+- This describes On My Mac and cloud drives created before storage v3. An import stages immutable blocks and publishes one catalog revision under a file lock. Cloud writes use `at:space/<owner-DID>/blue.catbird.drive.library/self`. A share uses `blue.catbird.drive.share` with a fresh key. `blue.catbird.drive.block` contains at most 384 KiB of plaintext (plus 73 bytes of DNDK-GCM overhead when encrypted with `format: 2`). `blue.catbird.drive.revision` uses a 12-digit create-only sequence key and points to the catalog blocks (`format: 1` for plaintext Spaces, `format: 2` when `blue.catbird.drive.vault/self` is present). The reader scans paginated revision keys and verifies the selected record and every requested block. Another writer winning the same revision produces a conflict. A lost response can be accepted only for matching content.
 - The format allows at most 100,000 items, 128 levels, 400,000 block references including history and a 32 MiB catalog. Names allow up to 255 UTF-8 bytes and exclude slash, colon, control characters, empty names and dot path components. The repository package reader has a separate 512 MiB payload limit. Server quotas, filesystem constraints, metadata growth and repeated requests can impose lower practical limits. These limits bound the file format. Practical capacity needs separate measurement.
-- Withdrawn and interrupted data can leave unreferenced objects. Keeping revision history and Trash also consumes space. There is no automatic garbage collection or remote erasure guarantee. Use a backup before moving the only copy of important files.
+- Withdrawn and interrupted data can leave unreferenced objects. Keeping revision history and Trash also consumes space. In an older drive nothing removes them. A storage v3 drive removes its own unused contents after a week, without a guarantee that the server erases the bytes. Use a backup before moving the only copy of important files.
+- Swan, the server used in the integration test, received one request for an unchanged v3 drive, two requests with under 3 KB for a rename, and 31 requests for a 100 MiB file, 27 of them uploads. The test fails if a rename needs 10 KB or the file needs more than 33 requests. Bluesky’s hosted servers haven’t been tried.
 - The [Rust bridge](../DriveLabyrinth/src/lib.rs) links the sibling Labyrinth crate without its default features. The [Swift framing code](../ATProtoDrive/Drive/LabyrinthFrames.swift) and [archive reader](../ATProtoDrive/Drive/DriveArchive.swift) implement an application-specific portable format. This file is independent of Labyrinth’s server-assisted chat backup service.
 
 ### Encrypted file version 1

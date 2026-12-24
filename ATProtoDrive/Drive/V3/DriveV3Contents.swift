@@ -8,6 +8,19 @@ struct DriveV3Prepared: Sendable {
     let contents: [DriveV3Sealed]
     /// Parts from an earlier attempt were used. The server may have discarded them.
     let resumed: Bool
+    /// The key of every part, as the journal knows them.
+    var parts: Set<Data> = []
+}
+
+/// Contents to save. `block` is asked for each part of the file in no particular order.
+struct DriveV3NewVersion: Sendable {
+    let version: UUID
+    let date: Date
+    let size: Int64
+    /// 32 bytes per block if the caller has them. Otherwise the file is read once more to work them out.
+    var hashes: Data?
+    var reusing: [DriveV3Content] = []
+    let block: @Sendable (Int) async throws -> Data
 }
 
 /// Blocks that share one blob, either already on the server or still to upload.
@@ -64,12 +77,12 @@ extension DriveV3Store {
 
     // MARK: Uploading
 
-    /// Uploads whatever the server doesn't have. Every block of a larger file is read twice: once to hash the
-    /// whole file, and once more to upload it or to confirm that a reused part still matches. A file that
-    /// changes between the two is refused. `landed` is this version as the drive already stores it, if it does.
+    /// Uploads whatever the server doesn't have. Every block of a larger file is read to upload it or to confirm
+    /// that a reused part still matches, and before that to hash the whole file unless `hashes` is given. A file
+    /// that changes meanwhile is refused. `landed` is this version as the drive already stores it, if it does.
     func prepare(
         version: UUID, date: Date, size: Int64, reusing earlier: [DriveV3Content], journal: DriveV3Journal,
-        landed: DriveV3Version? = nil, progress: @escaping DriveProgress,
+        landed: DriveV3Version? = nil, hashes given: Data? = nil, progress: @escaping DriveProgress,
         block: @escaping @Sendable (Int) async throws -> Data
     ) async throws -> DriveV3Prepared {
         let keys = try await keys()
@@ -79,14 +92,21 @@ extension DriveV3Store {
             return DriveV3Prepared(version: .init(id: version, date: date, size: 0, content: []), contents: [], resumed: false)
         }
 
+        if let given, given.count != count * 32 { throw DriveError.invalidBlock }
         var hashes = Data(capacity: count * 32), only = Data()
-        for index in 0..<count {
-            try Task.checkCancellation()
-            let bytes = try await block(index)
-            guard bytes.count == blockLength(index, size) else { throw DriveError.fileChanged }
-            hashes += SHA256.hash(data: bytes)
-            if count == 1 { only = bytes }
+        if let given, count > 1 {
+            hashes = given
+        } else {
+            // A small file goes into its record, so it is read here in any case.
+            for index in 0..<count {
+                try Task.checkCancellation()
+                let bytes = try await block(index)
+                guard bytes.count == blockLength(index, size) else { throw DriveError.fileChanged }
+                hashes += SHA256.hash(data: bytes)
+                if count == 1 { only = bytes }
+            }
         }
+        if let given, hashes != given { throw DriveError.fileChanged }
         if let landed {
             guard try await content(of: landed).reduce(into: Data(), { $0 += $1.hashes }) == hashes else {
                 throw DriveError.fileChanged
@@ -101,7 +121,7 @@ extension DriveV3Store {
         }
 
         try await host.checkPolicy()
-        let resumable = await Set(journal.uploads(for: version).map(\.key))
+        let resumable = await Set(journal.recent(now: Date()).map(\.key))
         // Other saves may change the shared size meanwhile.
         var blocksPerPart = partBlocks, confirmed = IndexSet()
         while true {
@@ -114,7 +134,7 @@ extension DriveV3Store {
                     start += part.blocks
                 }
             }
-            for upload in await journal.uploads(for: version) {
+            for upload in await journal.recent(now: Date()) {
                 layout.offer(.init(key: upload.key, blocks: upload.hashes.count / 32, blob: upload.blob), hashes: upload.hashes)
             }
             var records = layout.records(partBlocks: blocksPerPart)
@@ -134,39 +154,45 @@ extension DriveV3Store {
                     body: .parts(segments.compactMap(\.part))
                 )
             }
-            let resumed = records.joined().contains { $0.part.map { resumable.contains($0.key) } ?? false }
-            return try seal(contents, version: version, date: date, size: size, resumed: resumed, keys)
+            let used = Set(records.joined().compactMap { $0.part?.key })
+            var prepared = try seal(contents, version: version, date: date, size: size, resumed: !used.isDisjoint(with: resumable), keys)
+            prepared.parts = used
+            return prepared
         }
     }
 
-    /// Prepares a version and commits it. `edits` turns the result into the change to make.
+    /// Prepares versions and commits them together. `edits` turns the results into the change to make.
     func save(
-        version: UUID, date: Date, size: Int64, reusing earlier: [DriveV3Content], journal: DriveV3Journal,
-        on state: DriveV3State, progress: @escaping DriveProgress, block: @escaping @Sendable (Int) async throws -> Data,
-        edits: @Sendable (DriveV3Prepared) throws -> DriveV3Edits
+        _ versions: [DriveV3NewVersion], journal: DriveV3Journal, on state: DriveV3State,
+        progress: @escaping DriveProgress, edits: @Sendable ([DriveV3Prepared]) throws -> DriveV3Edits
     ) async throws -> DriveV3State {
         try await requireCurrent(state)
         // An earlier attempt may have been saved although its answer was lost.
-        let landed = state.entries.values.lazy.compactMap { entry -> DriveV3Version? in
-            guard case .item(let item) = entry else { return nil }
-            return item.versions.first { $0.id == version }
-        }.first
-        func attempt() async throws -> (DriveV3Prepared, Result<DriveV3State, any Error>) {
-            let prepared = try await prepare(version: version, date: date, size: size, reusing: earlier,
-                                             journal: journal, landed: landed, progress: progress, block: block)
+        let landed = state.storedVersions, total = versions.reduce(0) { $0 + $1.size }
+        func attempt() async throws -> ([DriveV3Prepared], Result<DriveV3State, any Error>) {
+            var prepared: [DriveV3Prepared] = [], done: Int64 = 0
+            for new in versions {
+                let start = done
+                try await prepared.append(prepare(
+                    version: new.version, date: new.date, size: new.size, reusing: new.reusing, journal: journal,
+                    landed: landed[new.version], hashes: new.hashes, progress: { sent, _ in progress(start + sent, total) },
+                    block: new.block
+                ))
+                done += new.size
+            }
             let change = try edits(prepared)
             do { return try await (prepared, .success(commit(change, on: state))) }
             catch { return (prepared, .failure(error)) }
         }
         var (prepared, result) = try await attempt()
-        if case .failure(let error as any DriveV3ServerError) = result, prepared.resumed, error.isRefusal {
+        if case .failure(let error as any DriveV3ServerError) = result, prepared.contains(where: \.resumed), error.isRefusal {
             // The server may have discarded the earlier parts, and won't always say so.
-            try await journal.finish(version)
+            try await journal.finish(keys: Set(prepared.flatMap(\.parts)))
             (prepared, result) = try await attempt()
         }
         let next = try result.get()
         // The drive is saved. A leftover journal entry only takes space.
-        try? await journal.finish(version)
+        try? await journal.finish(keys: Set(prepared.flatMap(\.parts)))
         return next
     }
 
@@ -264,7 +290,7 @@ extension DriveV3Store {
         guard found == hashes else { throw DriveError.fileChanged }
         let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
         let blob = try await host.upload(DriveV3Part.seal(plain, key: key))
-        try await journal.add(.init(version: version, firstBlock: segment.start, hashes: hashes, key: key, blob: blob))
+        try await journal.add(.init(date: Date(), version: version, firstBlock: segment.start, hashes: hashes, key: key, blob: blob))
         return .init(key: key, blocks: segment.blocks, blob: blob)
     }
 

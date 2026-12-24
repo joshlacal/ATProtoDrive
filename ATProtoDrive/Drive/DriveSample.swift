@@ -37,7 +37,7 @@
                 try catalog.insert(item)
                 if index == 0 { try catalog.star([item.id], value: true) }
             }
-            do { _ = try await disk.save(catalog) } catch DriveError.conflict { /* A second sample window seeded first. */ }
+            do { _ = try await disk.save(catalog, replacing: DriveCatalog(), from: disk) } catch DriveError.conflict { /* A second sample window seeded first. */ }
         }
     }
 #endif

@@ -1,17 +1,24 @@
 import Foundation
 import Petrel
 
-struct DriveV3AccountCalls: DriveV3Calls {
+/// Sends requests as one signed-in account, and never as another.
+struct DriveV3ClientCalls: DriveV3Calls {
     /// Petrel's default of 10 MiB is too small for a page of items with many versions.
     private static let pageLimits = NetworkResponseLimits(maximumWireBytes: 64 << 20, maximumDecodedBytes: 64 << 20)
 
-    let account: AccountStore.Account
+    private let session: ATProtoClient
+    private let did: String
+
+    init(client: ATProtoClient, did: String) {
+        session = client
+        self.did = did
+    }
 
     private func client() async throws -> ATProtoClient {
         try Task.checkCancellation()
-        let (did, _, _) = await account.client.getActiveAccountInfo()
-        guard did == account.id else { throw DriveError.accountChanged }
-        return account.client
+        let (did, _, _) = await session.getActiveAccountInfo()
+        guard did == self.did else { throw DriveError.accountChanged }
+        return session
     }
 
     private func output<T>(_ response: (responseCode: Int, data: T?)) throws -> T {

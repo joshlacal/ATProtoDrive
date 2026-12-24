@@ -78,7 +78,11 @@ extension DriveWorkspace {
             return true
         } isTargeted: { dropTarget = $0 }
         .onDeleteCommand {
-            guard !searching, !model.readOnly, !model.selection.isEmpty, model.query.section != .trash else { return }
+            guard !searching, !model.readOnly, !model.selection.isEmpty else { return }
+            guard model.query.section != .trash else {
+                if model.canDelete, model.busy == nil { model.deletion = .items(model.selection) }
+                return
+            }
             model.trashOrRestore()
         }
         .onKeyPress(.space) {
@@ -288,7 +292,7 @@ extension DriveWorkspace {
                     ProgressView(value: Double(job.bytesCompleted), total: Double(total)).frame(width: 100)
                     Text(ByteCountFormatter.string(fromByteCount: job.bytesCompleted, countStyle: .file))
                 } else { ProgressView().controlSize(.small) }
-                Text(busy + "…")
+                Text(model.waitingLabel ?? busy + "…")
                 Button("Cancel") { model.cancel() }.buttonStyle(.link)
             } else {
                 Text("\(visible.count) \(visible.count == 1 ? "item" : "items")")
@@ -396,6 +400,7 @@ private struct DriveFinderStatusButton: View {
         case .authRequired: "Sign in needed"
         case .pendingUpload: "Pending"
         case .syncing: "Syncing"
+        case .limited: "Waiting for server"
         case .paused: "Sync paused"
         case .offline: "Offline"
         case .error: "Sync error"

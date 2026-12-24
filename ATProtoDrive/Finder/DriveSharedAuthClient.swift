@@ -22,16 +22,25 @@ enum DriveSharedAuthClient {
     static let publicClientId = "https://atprotodrive.catbird.blue/public-client-metadata.json"
     static let cabBackendURL = URL(string: "https://atprotodrive.catbird.blue")!
     static let redirectUri = "blue.catbird.atprotodrive:/callback"
-    static let scope = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete"
+    /// Every sign-in asks for this. Both client metadata documents must list all of it, or servers refuse the sign-in.
+    static let scope = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete blob:application/octet-stream"
+
+    /// Whether these granted scopes let Drive upload files.
+    static func canUpload(_ granted: Set<String>) -> Bool {
+        ATProtoScopeSet(rawScopes: granted).allowsBlob(.init(mime: "application/octet-stream"))
+    }
 
     static func namespace(for did: String) -> String {
         "atprotodrive.\(did)"
     }
 
+    /// The account's drive, in whichever format it has. When the server's limit is reached this storage stops
+    /// instead of waiting, because its callers hold a lock that other processes need.
     static func makePersonalStorage(
         for did: String,
+        replica: DriveReplica,
         configStore: DriveSharedConfigStore = DriveSharedConfigStore()
-    ) async throws -> SpaceDriveStorage {
+    ) async throws -> any DriveCloudStorage {
         guard let record = configStore.loadAccounts().first(where: { $0.id == did }) else {
             throw DriveSyncAuthError.accountNotFound
         }
@@ -51,14 +60,17 @@ enum DriveSharedAuthClient {
         guard storedDID == did else {
             throw DriveSyncAuthError.authenticationRequired
         }
-        return try SpaceDriveStorage.personal(client: client, did: did)
+        let location = try await DriveLocator.live(client: client, did: did)
+            .locate(hasCurrentCopy: replica.copiesCurrentDrive())
+        if location == .current { return try SpaceDriveStorage.personal(client: client, did: did) }
+        return try DriveV3Storage.personal(client: client, did: did, replica: replica, policy: .stop)
     }
 
     static func isAuthError(_ error: Error) -> Bool {
         if let auth = error as? DriveSyncAuthError, auth == .authenticationRequired || auth == .accountNotFound {
             return true
         }
-        if let drive = error as? DriveError, drive == .disconnected || drive == .accountChanged {
+        if let drive = error as? DriveError, [.disconnected, .accountChanged, .uploadPermissionMissing].contains(drive) {
             return true
         }
         if let petrelAuth = error as? AuthError {

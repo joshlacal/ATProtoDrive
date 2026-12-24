@@ -307,7 +307,8 @@ struct AccountStatusDiagnosticsTests {
         let parsed = AccountStatusModel.parseScopes(from: AccountStore.scope)
         #expect(parsed == [
             "atproto",
-            "space:*?authority=*&collection=*&manage=create&manage=update&manage=delete"
+            "space:*?authority=*&collection=*&manage=create&manage=update&manage=delete",
+            "blob:application/octet-stream"
         ])
 
         let deduped = AccountStatusModel.parseScopes(from: "  atproto   repo:app.bsky.feed.post?action=create\n atproto  blob:image/png ")

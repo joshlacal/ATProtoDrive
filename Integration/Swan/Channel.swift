@@ -10,6 +10,14 @@ struct DriveRequest: Codable {
     var contentType: String?
 }
 
+/// One request the server handled, for checking how many the app sends.
+struct DriveReceived: Codable {
+    /// Not a server path. The test answers it with what came in since it was last asked.
+    static let uri = "/received"
+    let method: String
+    let bytes: Int
+}
+
 struct DriveResponse: Codable {
     let status: Int
     let body: Data

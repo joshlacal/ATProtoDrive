@@ -37,6 +37,13 @@ struct DriveV3HostTests {
         await #expect(throws: expected) { try await host().upload(Data([1])) }
     }
 
+    @Test mutating func aMissingPermissionAsksToReconnect() async throws {
+        calls.onUploadBlob = { _ in throw Self.refusal("ScopeMissingError", 403) }
+        await #expect(throws: DriveError.uploadPermissionMissing) { try await host().upload(Data([1])) }
+        calls.onGetRecord = { _ in throw Self.refusal("ScopeMissingError", 403) }
+        await #expect(throws: ATProtoXRPCError.self) { try await host().read(.vault, key: "self") }
+    }
+
     @Test mutating func pagesTooLargeToReceiveAreSplit() async throws {
         let records = try (0..<900).map { index in
             try ComAtprotoSpaceListRecords.Record(
@@ -77,7 +84,7 @@ struct DriveV3HostTests {
     }
 }
 
-private struct DriveV3StubCalls: DriveV3Calls {
+struct DriveV3StubCalls: DriveV3Calls {
     var onListRecords: @Sendable (ComAtprotoSpaceListRecords.Parameters) throws -> ComAtprotoSpaceListRecords.Output = { _ in throw DriveError.offline }
     var onGetRecord: @Sendable (ComAtprotoSpaceGetRecord.Parameters) throws -> ComAtprotoSpaceGetRecord.Output = { _ in throw DriveError.offline }
     var onListRepoOps: @Sendable (ComAtprotoSpaceListRepoOps.Parameters) throws -> ComAtprotoSpaceListRepoOps.Output = { _ in throw DriveError.offline }

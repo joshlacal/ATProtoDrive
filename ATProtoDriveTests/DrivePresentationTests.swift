@@ -75,6 +75,87 @@
             window.setContentSize(NSSize(width: 900, height: 548))
             try await capture(personalView, name: "Offline My Drive")
 
+            let newLibrary = DriveLibrary(root: folder.root.appendingPathComponent("New"))
+            let newHost = DriveV3FakeHost()
+            let newDrive = try DriveV3Desk(newHost, in: folder.root).storage()
+            let setup = NSHostingView(rootView: DriveWorkspace(session: cloudSession, refreshToken: 0, storage: newDrive,
+                                                               library: newLibrary, queue: queue, account: account)
+                .environment(accountStore).environment(backups).defaultAppStorage(preferences))
+            window.contentView = setup
+            window.setContentSize(NSSize(width: 900, height: 548))
+            try await capture(setup, name: "Set up My Drive")
+
+            _ = try await newDrive.create(recoveryCode: LabyrinthFrames.generateCode())
+            let empty = try await newDrive.load()
+            var older = empty
+            for var item in snapshot.items.values.sorted(by: {
+                snapshot.ancestors(of: $0).count < snapshot.ancestors(of: $1).count
+            }) {
+                if let first = item.versions.first {
+                    item.versions.insert(DriveVersion(date: Date(timeIntervalSinceNow: -120 * 86_400), size: first.size, blocks: first.blocks), at: 0)
+                }
+                try older.insert(item)
+            }
+            let some = older.items.values.filter { !$0.isFolder && !older.isTrashed($0) }.map(\.id).sorted { $0.uuidString < $1.uuidString }.prefix(3)
+            try older.trash(Set(some))
+            _ = try await newDrive.save(older, replacing: empty, from: library.disk) { _, _ in }
+            let trashSession = BrowserSession(selectedSource: .account(did: account.id, destination: .drive))
+            var trashPath = BrowserPath(source: .account(did: account.id, destination: .drive))
+            trashPath.driveSection = DriveSection.trash.rawValue
+            trashSession.navigate(to: trashPath)
+            let trash = NSHostingView(rootView: DriveWorkspace(session: trashSession, refreshToken: 0, storage: newDrive,
+                                                               library: newLibrary, queue: queue, account: account)
+                .environment(accountStore).environment(backups).defaultAppStorage(preferences))
+            window.contentView = trash
+            window.setContentSize(NSSize(width: 900, height: 548))
+            try await capture(trash, name: "Trash")
+
+            let deleting = DriveBrowser(storage: newDrive, library: newLibrary, account: account, queue: queue)
+            await deleting.load(synchronize: false)
+            let cloudUsage = try await DriveUsage.measure(deleting.catalog)
+            let cloudStorage = NSHostingView(rootView: DriveUsageSheet(catalog: deleting.catalog, location: "My Drive", usage: cloudUsage,
+                                                                       model: deleting, reveal: { _ in }))
+            window.contentView = cloudStorage
+            window.setContentSize(cloudStorage.fittingSize)
+            try await capture(cloudStorage, name: "Storage of My Drive")
+            let old = deleting.versions(olderThan: 90)
+            for deletion in [DriveDeletion.trash(Set((0..<12).map { _ in UUID() }), holding: []), .versions(days: 90, old)] {
+                deleting.deletion = deletion
+                try await Task.sleep(for: .milliseconds(600))
+                XCTAssertNotNil(window.attachedSheet)
+                try await capture(cloudStorage, name: deletion.title)
+                deleting.deletion = nil
+                try await Task.sleep(for: .milliseconds(600))
+            }
+
+            let offline = newLibrary.replica(for: account.id)
+            let backup = await newHost.snapshot()
+            let beforeLater = try await newDrive.load()
+            var later = beforeLater
+            for (id, item) in beforeLater.items where !item.isFolder && !beforeLater.isTrashed(item) {
+                try later.rename(id, to: "New " + item.name)
+            }
+            _ = try await newDrive.save(later, replacing: beforeLater)
+            _ = try await offline.sync(with: newDrive, owner: account.id, enable: true)
+            await newHost.rollBack(to: backup)
+            let behind = NSHostingView(rootView: DriveWorkspace(session: cloudSession, refreshToken: 0, storage: newDrive,
+                                                                library: newLibrary, queue: queue, account: account)
+                .environment(accountStore).environment(backups).defaultAppStorage(preferences))
+            window.contentView = behind
+            window.setContentSize(NSSize(width: 900, height: 548))
+            try await capture(behind, name: "Older server")
+            for (name, library) in [("Repair", newLibrary), ("Repair without a copy", DriveLibrary(root: folder.root.appending(path: "None")))] {
+                let model = DriveBrowser(storage: newDrive, library: library, account: account, queue: queue)
+                await model.load()
+                while model.busy != nil { try await Task.sleep(for: .milliseconds(20)) }
+                XCTAssertTrue(model.rolledBack)
+                let repair = NSHostingView(rootView: DriveRepairView(model: model, isSheet: model.loaded))
+                window.contentView = repair
+                try await Task.sleep(for: .milliseconds(400))
+                window.setContentSize(repair.fittingSize)
+                try await capture(repair, name: name)
+            }
+
             let sharedModel = DriveBrowser(storage: remote, library: library, account: account, queue: queue)
             await sharedModel.load(synchronize: false)
             let sharedFolder = try XCTUnwrap(sharedModel.catalog.items.values.first { $0.name == "Design" })
@@ -154,6 +235,7 @@
             configuration.height = Int(filter.contentRect.height * CGFloat(filter.pointPixelScale))
             configuration.ignoreShadowsSingleWindow = true
             configuration.showsCursor = false
+            configuration.includeChildWindows = true
             let frame = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
             let image = NSBitmapImageRep(cgImage: frame)
             let data = try XCTUnwrap(image.representation(using: .png, properties: [:]))

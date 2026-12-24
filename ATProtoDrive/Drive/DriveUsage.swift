@@ -9,11 +9,12 @@ struct DriveUsage: Sendable {
     private(set) var fileCount = 0
     private(set) var previousCount = 0
     private(set) var trashCount = 0
-    private(set) var distinctBytes: Int64 = 0
+    /// Nil when the drive keeps its block lists to itself.
+    private(set) var distinctBytes: Int64?
     private(set) var largest: [DriveItem] = []
 
     var total: Int64 { currentBytes + previousBytes + trashBytes }
-    var sharedBytes: Int64 { total - distinctBytes }
+    var sharedBytes: Int64? { distinctBytes.map { total - $0 } }
 
     static func measure(_ catalog: DriveCatalog) async throws -> Self {
         var result = Self()
@@ -47,7 +48,7 @@ struct DriveUsage: Sendable {
                 }
             }
         }
-        result.distinctBytes = try catalog.blockSizes().values.reduce(0) { $0 + Int64($1) }
+        if catalog.isListed { result.distinctBytes = try catalog.blocks().values.reduce(0) { $0 + Int64($1.size) } }
         return result
     }
 }
@@ -56,6 +57,7 @@ struct DriveUsageSheet: View {
     let catalog: DriveCatalog
     let location: String
     let usage: DriveUsage
+    var model: DriveBrowser?
     let reveal: (DriveItem) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -68,6 +70,18 @@ struct DriveUsageSheet: View {
             }
             report(usage)
             HStack {
+                if let model, model.canDelete {
+                    Menu("Remove Old Versions") {
+                        ForEach([30, 90, 365], id: \.self) { days in
+                            let old = model.versions(olderThan: days)
+                            Button("Older than \(DriveDeletion.age(days)): \(DriveDeletion.versions(old.count, old.bytes))") {
+                                model.deletion = .versions(days: days, old)
+                            }
+                            .disabled(old.count == 0)
+                        }
+                    }
+                    .fixedSize().confirmsDeletion(model)
+                }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
@@ -96,11 +110,13 @@ struct DriveUsageSheet: View {
             amount("Trash, including history", usage.trashCount, usage.trashBytes, .secondary)
         }
         VStack(alignment: .leading, spacing: 4) {
-            Text("Unique content  ·  \(size(usage.distinctBytes))").fontWeight(.medium)
-            if usage.sharedBytes > 0 {
-                Text("Repeated data counted once  ·  \(size(usage.sharedBytes))")
+            if let distinct = usage.distinctBytes {
+                Text("Unique content  ·  \(size(distinct))").fontWeight(.medium)
             }
-            Text("These totals describe this library. Actual disk use and server quotas can differ. Moving files to Trash keeps their data.")
+            if let shared = usage.sharedBytes, shared > 0 {
+                Text("Repeated data counted once  ·  \(size(shared))")
+            }
+            Text("These totals describe this library. Actual disk use and server quotas can differ. Moving files to Trash keeps their data" + (model?.canDelete == true ? " until you empty it." : "."))
                 .foregroundStyle(.secondary)
         }
         .font(.callout).fixedSize(horizontal: false, vertical: true)

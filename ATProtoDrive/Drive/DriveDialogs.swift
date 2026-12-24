@@ -37,6 +37,8 @@ struct DriveDialogView: View {
                 DriveFinderUpdateSheet(plan: plan, model: model)
             case .share:
                 DriveShareSheet(model: model)
+            case .repair:
+                DriveRepairView(model: model, isSheet: true)
             default:
                 VStack(alignment: .leading, spacing: 16) {
                     switch dialog {
@@ -194,10 +196,15 @@ struct DriveDialogView: View {
                                 return [item.id]
                             }
                         }.buttonStyle(.bordered)
+                        if model.canDelete {
+                            Button("Delete Version…", systemImage: "trash") { model.deletion = .version(version.id, of: item.id) }
+                                .labelStyle(.iconOnly).buttonStyle(.bordered).help("Delete this version permanently")
+                        }
                     }
                 }.padding(.vertical, 5)
             }.frame(height: 220)
             Text("Restoring adds a new version and keeps the current one in history.").foregroundStyle(.secondary)
+                .confirmsDeletion(model)
             HStack {
                 Spacer()
                 Button("Done") { model.dialog = nil }.keyboardShortcut(.defaultAction)
