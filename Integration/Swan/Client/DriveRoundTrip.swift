@@ -1,19 +1,20 @@
 import Foundation
 import Petrel
 
-private struct ResponseFailure: Error {
+struct ResponseFailure: Error {
     let endpoint: String
     let status: Int
     let reason: String
 }
 
-private actor Router {
-    func request(_ method: String, _ query: [URLQueryItem] = [], body: Data? = nil, owner: Bool = true) throws -> Data {
+actor Router {
+    func request(_ method: String, _ query: [URLQueryItem] = [], body: Data? = nil, contentType: String? = nil,
+                 owner: Bool = true) throws -> Data {
         var parts = URLComponents()
         parts.path = "/xrpc/com.atproto." + method
         if !query.isEmpty { parts.queryItems = query }
         guard let uri = parts.string else { throw DriveError.invalidData }
-        try DrivePipe.write(DriveRequest(owner: owner, uri: uri, body: body), to: .standardOutput)
+        try DrivePipe.write(DriveRequest(owner: owner, uri: uri, body: body, contentType: contentType), to: .standardOutput)
         guard let response = try DrivePipe.read(DriveResponse.self, from: .standardInput) else { throw DrivePipe.Failure.incomplete }
         guard (200...299).contains(response.status) else {
             let error = try? JSONSerialization.jsonObject(with: response.body) as? [String: Any]
@@ -140,6 +141,7 @@ struct DriveRoundTrip {
         guard try await access.revoke(another).isEmpty else { throw DriveError.wrongPolicy }
 
         try await encryptedSpaceRoundTrip(router: router, owner: owner, root: root, existingDrive: drive, existingBytes: updatedBytes(bytes))
+        try await storageV3RoundTrip(router: router, owner: owner, root: root)
     }
 
     private static func updatedBytes(_ bytes: Data) -> Data {

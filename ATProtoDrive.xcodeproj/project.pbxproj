@@ -226,6 +226,7 @@
 		E96EE67FFC6C1A043D259BBE /* DriveV3ContentsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E94B55B860A281C7F687E1FF /* DriveV3ContentsTests.swift */; };
 		E9C6782B7F9056E848462464 /* DriveV3Journal.swift in Sources */ = {isa = PBXBuildFile; fileRef = E93C2F1BC6EA5AB803CAA2EE /* DriveV3Journal.swift */; };
 		E924C01888093F2126E352E6 /* DriveV3Contents.swift in Sources */ = {isa = PBXBuildFile; fileRef = E91B3008E332BB75444AC214 /* DriveV3Contents.swift */; };
+		E9793BF3E202EE281BF283ED /* DriveV3PetrelHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E984CC8E82C3A2254589E080 /* DriveV3PetrelHost.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -476,6 +477,7 @@
 		E94B55B860A281C7F687E1FF /* DriveV3ContentsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3ContentsTests.swift; sourceTree = "<group>"; };
 		E93C2F1BC6EA5AB803CAA2EE /* DriveV3Journal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3Journal.swift; sourceTree = "<group>"; };
 		E91B3008E332BB75444AC214 /* DriveV3Contents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3Contents.swift; sourceTree = "<group>"; };
+		E984CC8E82C3A2254589E080 /* DriveV3PetrelHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3PetrelHost.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -907,6 +909,7 @@
 		E993FE2672479E033EB315C8 /* V3 */ = {
 			isa = PBXGroup;
 			children = (
+				E984CC8E82C3A2254589E080 /* DriveV3PetrelHost.swift */,
 				E91B3008E332BB75444AC214 /* DriveV3Contents.swift */,
 				E93C2F1BC6EA5AB803CAA2EE /* DriveV3Journal.swift */,
 				E944BF56E39643EF3D93C1E5 /* DriveV3Commit.swift */,
@@ -1102,6 +1105,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E9793BF3E202EE281BF283ED /* DriveV3PetrelHost.swift in Sources */,
 				E924C01888093F2126E352E6 /* DriveV3Contents.swift in Sources */,
 				E9C6782B7F9056E848462464 /* DriveV3Journal.swift in Sources */,
 				E95A0B5487969E80AF52B2C1 /* DriveV3Commit.swift in Sources */,

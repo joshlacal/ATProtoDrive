@@ -5,7 +5,8 @@ extension SimpleSpaceLifecycleHTTPTests {
         defer { try? FileManager.default.removeItem(at: fixture.root) }
         do {
             let scope = try XCTUnwrap(ProcessInfo.processInfo.environment["ATD_TEST_SCOPE"])
-            let scopes = Set(scope.split(separator: " ").map(String.init))
+            // Storage v3 uploads blobs. The app asks for this once it uses v3.
+            let scopes = Set(scope.split(separator: " ").map(String.init) + ["blob:application/octet-stream"])
             let owner = try await issueToken(fixture.runtime, subject: Self.alice, scopes: scopes)
             let authorityKey = P256.Signing.PrivateKey(), memberKey = P256.Signing.PrivateKey()
             let profile = try ProtocolProfile.load(from: packageRoot().appending(path: "Profiles/permissioned-data-0016-2026-11-12.json"))
@@ -24,7 +25,10 @@ extension SimpleSpaceLifecycleHTTPTests {
                         .init(authority: Self.alice, generation: 1, publicKey: authorityKey.publicKey)
                     ])
                 ),
-                spaceRepositorySyncConfiguration: .init(commitSigner: November12MACProvider())
+                spaceRepositorySyncConfiguration: .init(commitSigner: November12MACProvider()),
+                publicRepositoryMutationDirectory: UploadDirectory(directory: fixture.directory, controls: fixture.control),
+                publicRepositoryMutationSignerProvider: NoPublicCommits(),
+                publicBlobSpoolAdmission: PublicRepositorySpoolAdmission()
             ).buildApplication(logger: Logger(label: "ATProtoDrive.SpaceIntegration"))
             try await app.test(.router) { client in
                 let child = Process()
@@ -78,9 +82,13 @@ extension SimpleSpaceLifecycleHTTPTests {
                             recordMAC = (mac, key.sharedSecret)
                         }
                     }
+                    if let type = request.contentType {
+                        headers[.contentType] = type
+                    } else if request.body != nil {
+                        headers = self.withJSON(headers)
+                    }
                     let response = try await client.executeRequest(
-                        uri: request.uri, method: request.body == nil ? .get : .post,
-                        headers: request.body == nil ? headers : self.withJSON(headers), body: request.body.map { ByteBuffer(bytes: $0) }
+                        uri: request.uri, method: request.body == nil ? .get : .post, headers: headers, body: request.body.map { ByteBuffer(bytes: $0) }
                     )
                     count += 1
                     if let (mac, secret) = recordMAC, response.status == .ok {
@@ -107,5 +115,23 @@ extension SimpleSpaceLifecycleHTTPTests {
             try? await close(fixture)
             throw error
         }
+    }
+}
+
+/// Turns on blob uploads, which Swan ties to public repository writes.
+private struct UploadDirectory: PublicRepositoryMutationDirectory {
+    let directory: SQLitePreMigratedAccountDirectory
+    let controls: SQLiteControlDatabase
+
+    func publicRepositoryMutationTarget(selector: String) async throws -> PublicRepositoryMutationTarget? {
+        guard let account = try await controls.account(did: selector),
+              let store = await directory.generationRefreshingPublicMutationStore(did: account.did) else { return nil }
+        return try .init(did: account.did, status: account.status, store: store)
+    }
+}
+
+private struct NoPublicCommits: PublicRepositoryMutationSignerProvider {
+    func signer(for did: String) async throws -> PublicRepositoryMutationSigner {
+        throw PublicRepositoryMutationCapabilityError.unavailable
     }
 }

@@ -182,6 +182,25 @@ struct DriveV3ContentsTests {
         await #expect(throws: DriveError.tooLarge) { try await save(Self.bytes(1_000_000), store, on: state) }
     }
 
+    @Test func aBusyServerGetsFewerUploadsAtOnce() async throws {
+        // Swan sets aside 256 MB for each upload and 512 MB for each account, so it accepts two.
+        let (store, state) = try await created(), data = Self.bytes(23_592_960)
+        await host.setMaximumUploads(2)
+        // Long enough for uploads to overlap on a busy Mac.
+        await host.setUploadTime(.milliseconds(500))
+        let (_, version) = try await save(data, store, on: state)
+        #expect(await host.blobs.count == 6)
+        #expect(await host.mostUploadsAtOnce == 2)
+        #expect(try await read(version, store) == data)
+    }
+
+    @Test func aServerThatStaysBusyIsAnError() async throws {
+        let (store, state) = try await created()
+        await host.setMaximumUploads(0)
+        await #expect(throws: ATProtoXRPCError.self) { try await save(Self.bytes(12_000_000), store, on: state) }
+        #expect(await uploads() == 4)
+    }
+
     @Test func aDiscardedUploadIsSentAgain() async throws {
         let (store, state) = try await created(), data = Self.bytes(11_796_480), version = UUID()
         let journal = try DriveV3Journal(file: journalFile)

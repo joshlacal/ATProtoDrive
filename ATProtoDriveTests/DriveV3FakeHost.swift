@@ -30,6 +30,8 @@ actor DriveV3FakeHost: DriveV3Host {
     private var uploading = 0
     private var uploadsLeft = Int.max
     private var maximumBlobBytes = 5 << 20
+    private var maximumUploads = Int.max
+    private var uploadTime = Duration.milliseconds(2)
 
     // MARK: Switches
 
@@ -40,6 +42,8 @@ actor DriveV3FakeHost: DriveV3Host {
     func forgetLog() { forgetsLog = true }
     func failPolicy() { policyFails = true }
     func setMaximumBlobBytes(_ count: Int) { maximumBlobBytes = count }
+    func setMaximumUploads(_ count: Int) { maximumUploads = count }
+    func setUploadTime(_ time: Duration) { uploadTime = time }
     func setUploadsLeft(_ count: Int) { uploadsLeft = count }
     func forgetBlob(_ cid: String) { blobs[cid] = nil }
     func damageBlob(_ cid: String) { blobs[cid]?[200] ^= 1 }
@@ -116,12 +120,15 @@ actor DriveV3FakeHost: DriveV3Host {
     func upload(_ bytes: Data) async throws -> Blob {
         requests.append("upload")
         guard bytes.count <= maximumBlobBytes else { throw DriveError.tooLarge }
+        guard uploading < maximumUploads else {
+            throw ATProtoXRPCError(error: "temporarily_unavailable", statusCode: 503)
+        }
         guard uploadsLeft > 0 else { throw URLError(.networkConnectionLost) }
         uploadsLeft -= 1
         uploading += 1
         mostUploadsAtOnce = max(mostUploadsAtOnce, uploading)
         defer { uploading -= 1 }
-        try await Task.sleep(for: .milliseconds(2))
+        try await Task.sleep(for: uploadTime)
         let cid = CID.fromBlob(bytes)
         blobs[cid.string] = bytes
         return Blob(ref: ATProtoLink(cid: cid), mimeType: "application/octet-stream", size: bytes.count)

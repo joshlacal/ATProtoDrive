@@ -167,30 +167,37 @@ extension DriveV3Store {
         let host = host
         var failure: (any Error)?
         var filled: [(record: Int, index: Int, part: DriveV3Content.Part)] = []
-        await withTaskGroup(of: Result<(record: Int, index: Int, part: DriveV3Content.Part), any Error>.self) { group in
-            var waiting = missing.makeIterator()
+        await withTaskGroup(
+            of: (record: Int, index: Int, result: Result<DriveV3Content.Part, any Error>).self
+        ) { group in
+            var waiting = missing[...], running = 0
             func start() {
-                guard failure == nil, let (record, index) = waiting.next() else { return }
+                guard failure == nil, let (record, index) = waiting.popFirst() else { return }
                 let segment = records[record][index]
                 let expected = layout.hashes(segment.start, segment.blocks)
+                running += 1
                 group.addTask {
                     do {
                         let part = try await Self.upload(
                             segment, expected, version: version, host: host, journal: journal, block: block
                         )
-                        return .success((record, index, part))
-                    } catch { return .failure(error) }
+                        return (record, index, .success(part))
+                    } catch { return (record, index, .failure(error)) }
                 }
             }
             for _ in 0..<Self.uploadsAtOnce { start() }
             // After a failure the uploads already under way still finish, so a retry can use them.
-            for await result in group {
+            for await (record, index, result) in group {
+                running -= 1
                 switch result {
                 case .success(let part):
-                    filled.append(part)
-                    done += length(records[part.record][part.index])
+                    filled.append((record, index, part))
+                    done += length(records[record][index])
                     progress(done, size)
                     start()
+                case .failure(let error as any DriveV3ServerError) where error.isBusy && running > 0:
+                    // Servers limit uploads per account. Continue with one fewer at a time.
+                    waiting.append((record, index))
                 case .failure(let error):
                     if failure == nil { failure = error }
                 }
