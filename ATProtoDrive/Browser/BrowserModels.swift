@@ -69,6 +69,7 @@ public struct BrowserPath: Hashable, Sendable, Codable {
     public var components: [ResourceReference]
     public var repositoryDestination: RepositoryBrowserDestination
     var driveFolder: UUID?
+    var driveSelection: UUID?
     var driveSection: String?
     var driveShareURI: String?
 

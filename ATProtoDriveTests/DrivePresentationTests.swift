@@ -124,6 +124,11 @@
             window.contentView = review
             window.setContentSize(review.fittingSize)
             try await capture(review, name: "Update from Finder")
+
+            let usage = NSHostingView(rootView: DriveUsageSheet(catalog: snapshot, location: "On My Mac · Sample", reveal: { _ in }))
+            window.contentView = usage
+            window.setContentSize(NSSize(width: 524, height: 568))
+            try await capture(usage, name: "Storage")
         }
 
         @MainActor

@@ -112,7 +112,7 @@ struct DriveQuery: Equatable {
 
 enum DriveDialog: Identifiable {
     case newFolder, rename(DriveItem), move, document(DriveItem?, String), versions(DriveItem)
-    case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline
+    case usage, share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline
     case finderUpdate(DriveFinderUpdate)
     var id: String {
         switch self {
@@ -121,6 +121,7 @@ enum DriveDialog: Identifiable {
         case .move: "move"
         case .document: "document"
         case .versions: "versions"
+        case .usage: "usage"
         case .share: "share"
         case .offline: "offline"
         case .backup: "backup"
@@ -150,9 +151,8 @@ final class DriveBrowser {
     let queue: TransferQueue
     let readOnly: Bool
     private(set) var visible: [DriveItem] = []
-    private(set) var libraryBytes: Int64 = 0
     private(set) var catalog = DriveCatalog() {
-        didSet { libraryBytes = catalog.byteCount; refreshVisible() }
+        didSet { refreshVisible() }
     }
     var query = DriveQuery() {
         didSet { if oldValue != query { refreshVisible() } }
@@ -171,6 +171,7 @@ final class DriveBrowser {
     @ObservationIgnored private var loadingID = UUID()
     @ObservationIgnored private var lastToken = 0
     @ObservationIgnored private var pendingReload = false
+    @ObservationIgnored private var pendingSelection: UUID?
 
     private func refreshVisible() {
         visible = query.results(in: catalog)
@@ -200,13 +201,23 @@ final class DriveBrowser {
         self.readOnly = readOnly
     }
 
-    func navigate(to folder: UUID?, section: DriveSection) {
+    func navigate(to folder: UUID?, section: DriveSection, selecting id: UUID? = nil) {
         selection.removeAll()
-        query = DriveQuery(folder: folder, section: section)
+        var destination = DriveQuery(folder: folder, section: section)
         if section == .recent || section == .trash {
-            query.sort = .date
-            query.ascending = false
+            destination.sort = .date
+            destination.ascending = false
         }
+        if loaded, let folder, (try? catalog.folder(folder)) == nil { destination.folder = nil }
+        query = destination
+        pendingSelection = id
+        if loaded { selectDestination() }
+    }
+
+    private func selectDestination() {
+        guard let id = pendingSelection else { return }
+        pendingSelection = nil
+        if visible.contains(where: { $0.id == id }) { selection = [id] }
     }
 
     func load(synchronize: Bool = true) async {
@@ -229,6 +240,7 @@ final class DriveBrowser {
             catalog = latest
             if let id = query.folder, (try? catalog.folder(id)) == nil { query.folder = nil }
             loaded = true
+            selectDestination()
             setupRequired = false
             if snapshot != nil && synchronize && !offlineConflict { sync() }
         } catch {

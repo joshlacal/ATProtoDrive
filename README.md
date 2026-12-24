@@ -6,7 +6,7 @@ Start with the [file and recovery guide](docs/drive-and-recovery.md). It covers 
 
 ## Available now
 
-- **Files** supports Finder import and export, reviewed updates from a later export, drag and drop, folders, list and grid views, search, type filters, sorting, stars, recent files, Trash, Quick Look, a UTF-8 text editor and version history.
+- **Files** supports Finder import and export, reviewed updates from a later export, drag and drop, folders, list and grid views, search, type filters, sorting, stars, recent files, storage details, Trash, Quick Look, a UTF-8 text editor and version history.
 - **My Drive** stores content in a personal Space on a compatible server. Keep an offline copy to edit on this Mac and sync later. On My Mac stays separate. Ordinary Drive files are readable by the server.
 - **Sharing** copies selected current files to a separate restricted Space for one or more readers. Review resolved accounts before sharing, save addresses in Shared with Me and remove individual readers in Shared by Me.
 - **Encrypted backups** use the sibling Labyrinth library. Back up a whole library, selected files, a Finder folder or an existing repository package. Save a portable `.atdlock` file to a folder, the app’s local backups or a personal Drive. Verify before restoring, pick individual files and folders, or recover the entire library with versions and Trash.

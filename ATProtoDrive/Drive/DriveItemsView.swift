@@ -44,12 +44,23 @@ struct DriveIcon: View {
 }
 
 extension DriveWorkspace {
+    private var revealID: UUID? {
+        guard let id = session.path?.driveSelection, model.selection.contains(id) else { return nil }
+        return id
+    }
+
     var itemsArea: some View {
         let items = model.visible
         return Group {
             if items.isEmpty { emptyView }
             else if grid { tiles(items) }
-            else { table(items) }
+            else {
+                ScrollViewReader { scroll in
+                    table(items).onChange(of: revealID, initial: true) { _, id in
+                        if let id { scroll.scrollTo(id) }
+                    }
+                }
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(.rect)
@@ -163,6 +174,9 @@ extension DriveWorkspace {
                         }
                     }.padding(16)
                 }
+                .onChange(of: revealID, initial: true) { _, id in
+                    if let id { scroll.scrollTo(id) }
+                }
                 .focusable()
                 .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { press in
                     guard !searching, !items.isEmpty else { return .ignored }
@@ -232,12 +246,14 @@ extension DriveWorkspace {
         let filtered = !model.query.term.isEmpty || model.query.filter != .all
         let section = model.query.section
         let title: String = switch section {
+        case .files where model.readOnly: "This shared folder is empty"
         case .files: model.query.folder == nil ? "Bring your files together" : "This folder is empty"
         case .starred: "No starred files"
         case .recent: "No recent files"
         case .trash: "Trash is empty"
         }
         let hint: String = switch section {
+        case .files where model.readOnly: "Shared copies include only the files selected by the sender."
         case .files: model.account == nil
             ? "Drop files and folders here, or choose them in Finder. They stay on this Mac."
             : "Drop files and folders here to upload them to your personal Space."
@@ -296,9 +312,13 @@ extension DriveWorkspace {
                     }
                     Divider().frame(height: 14)
                 }
-                Label("Total " + ByteCountFormatter.string(fromByteCount: model.libraryBytes, countStyle: .file),
-                      systemImage: model.account == nil ? "internaldrive" : "icloud")
-                    .help("Current file sizes, including Trash")
+                Button {
+                    model.dialog = .usage
+                } label: {
+                    Label("Storage", systemImage: model.account == nil ? "internaldrive" : "icloud")
+                }
+                .buttonStyle(.link)
+                .help("Review current files, previous versions, Trash and the largest files")
             }
         }
         .font(.callout).foregroundStyle(.secondary)

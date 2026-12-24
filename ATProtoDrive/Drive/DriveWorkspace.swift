@@ -80,11 +80,11 @@ struct DriveWorkspace: View {
         .onChange(of: session.selectedSource, initial: true) { _, source in
             guard let source, source.isDrive else { return }
             if session.path?.source != source { session.navigate(to: BrowserPath(source: source)) }
-            model.navigate(to: session.path?.driveFolder, section: currentSection)
+            model.navigate(to: session.path?.driveFolder, section: currentSection, selecting: session.path?.driveSelection)
         }
         .onChange(of: session.path) { _, path in
             guard path?.source == session.selectedSource else { return }
-            model.navigate(to: path?.driveFolder, section: currentSection)
+            model.navigate(to: path?.driveFolder, section: currentSection, selecting: path?.driveSelection)
         }
         .onChange(of: model.library.token(model.account?.id)) {
             Task { await model.refreshIfNeeded() }
@@ -97,7 +97,13 @@ struct DriveWorkspace: View {
             if model.busy == "Preparing preview" { model.cancel() }
         }
         .sheet(item: $model.dialog) { dialog in
-            DriveDialogView(dialog: dialog, model: model)
+            if case .usage = dialog {
+                DriveUsageSheet(catalog: model.catalog, location: model.readOnly ? "Shared copy" : location) { item in
+                    navigate(item.parent, selecting: item.id)
+                }
+            } else {
+                DriveDialogView(dialog: dialog, model: model)
+            }
         }
     }
 
@@ -259,14 +265,15 @@ struct DriveWorkspace: View {
         }
     }
 
-    func navigate(_ folder: UUID?, section: DriveSection = .files) {
+    func navigate(_ folder: UUID?, section: DriveSection = .files, selecting id: UUID? = nil) {
         guard var source = session.selectedSource else { return }
         if model.account == nil { source = section.localSource }
         var path = BrowserPath(source: source)
         if model.readOnly { path.driveShareURI = session.path?.driveShareURI }
         path.driveFolder = folder
+        path.driveSelection = id
         path.driveSection = section.rawValue
         session.navigate(to: path)
-        model.navigate(to: folder, section: section)
+        model.navigate(to: folder, section: section, selecting: id)
     }
 }

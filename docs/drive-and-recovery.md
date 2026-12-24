@@ -36,8 +36,9 @@ This one-way update is useful after editing an exported copy in a Mac app. There
 ### Organize and restore
 
 - Use the toolbar to switch list and grid views, choose a type filter or sort. A column heading changes the list order. Search in Files looks across folders. Recent lists modified files. Search in Starred, Recent and Trash stays within that section.
-- Select one item or multiple items, then use the shortcut menu or selection actions. Move files with the folder picker or by dragging them onto a folder. **Show in Folder** returns to a result’s parent. **Get Info** shows location and version metadata.
+- Select one item or multiple items, then use the shortcut menu or selection actions. Move files with the folder picker or by dragging them onto a folder. **Show in Folder** opens a result’s parent and selects the item. **Get Info** shows location and version metadata.
 - Open an editable UTF-8 file, or choose **New → Text Document**. The editor accepts up to 4 MiB. Saving creates a version. **Add Version** accepts replacement content from Finder. **Version History** can save an older version to Finder or make it current while preserving the previous one.
+- Choose **Storage** at the bottom of a library to see the sizes of current files, earlier versions of active files, and all data in Trash. The unique content total counts identical file parts once across those groups. The figures exclude catalog records, unreferenced data and other libraries. Your server may measure usage differently. Use the arrow beside a large file to select it in its folder.
 - **Move to Trash** hides an entire subtree. Restoring keeps the parent when available. If the parent is still in Trash, the item returns at the top level. A conflicting name gets a number. Drive has no permanent purge or automatic retention limit.
 - **Save to Finder** writes to a new destination and checks every file block. A selection with multiple roots is grouped into a new folder. Existing files keep their contents. Quick Look uses a private temporary copy, removed on dismissal during normal operation.
 

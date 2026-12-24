@@ -121,7 +121,7 @@ extension DriveWorkspace {
                     session.isInspectorPresented = true
                 }
                 if single.parent != model.query.folder || !model.query.term.isEmpty || model.query.section != .files {
-                    Button("Show in Folder", systemImage: "folder") { navigate(single.parent) }
+                    Button("Show in Folder", systemImage: "folder") { navigate(single.parent, selecting: single.id) }
                 }
             }
             if !model.readOnly {
