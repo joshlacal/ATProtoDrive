@@ -112,7 +112,8 @@ struct DriveQuery: Equatable {
 
 enum DriveDialog: Identifiable {
     case newFolder, rename(DriveItem), move, document(DriveItem?, String), versions(DriveItem)
-    case usage, share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline
+    case usage(DriveUsage)
+    case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline
     case finderUpdate(DriveFinderUpdate)
     var id: String {
         switch self {
@@ -311,6 +312,20 @@ final class DriveBrowser {
         if let status = offlineStatus {
             offlineStatus = .init(lastSync: status.lastSync, pending: true)
             syncAfterWrite = true
+        }
+    }
+
+    func showUsage() {
+        guard loaded, dialog == nil else { return }
+        // Prepare the report outside the main actor and present its final
+        // dimensions once. Replacing a spinner while AppKit sizes a sheet
+        // can trigger recursive layout on large libraries.
+        let snapshot = catalog
+        run("Calculating file sizes") {
+            let usage = try await DriveUsage.measure(snapshot)
+            try Task.checkCancellation()
+            guard self.dialog == nil else { return }
+            self.dialog = .usage(usage)
         }
     }
 

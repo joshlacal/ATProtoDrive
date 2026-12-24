@@ -29,6 +29,45 @@ struct DriveExperienceTests {
         #expect(share.items[hidden.id] == nil)
     }
 
+    @MainActor @Test func driveCommandsReachOnlyTheWindowThatProvidesThem() async {
+        let first = BrowserSession(selectedSource: .global(.localDrive))
+        let other = BrowserSession(selectedSource: .global(.localDrive))
+        let find = first.driveFindAction
+        let refresh = first.driveRefreshAction
+        first.selectSource(.global(.localTrash))
+        find.perform()
+        await refresh.perform()
+        #expect(first.driveFindToken == 1)
+        #expect(first.driveRefreshToken == 1)
+        #expect(other.driveFindToken == 0)
+        #expect(other.driveRefreshToken == 0)
+    }
+
+    @MainActor @Test func driveRootsAreReadyAtSelectionWithoutASecondNavigation() {
+        let drive = BrowserSource.global(.localDrive)
+        let session = BrowserSession(selectedSource: drive)
+        #expect(session.path == BrowserPath(source: drive))
+        #expect(session.history == [BrowserPath(source: drive)])
+        var inside = BrowserPath(source: drive)
+        inside.driveFolder = UUID()
+        session.navigate(to: inside)
+        #expect(session.canGoBack)
+        session.goBack()
+        #expect(session.path == BrowserPath(source: drive))
+        for source in [BrowserSource.global(.localTrash), .global(.localRecent), .global(.localStarred),
+                       .account(did: "did:plc:abcdefghijklmnopqrstuvwx", destination: .sharedDrive)] {
+            session.selectSource(source)
+            #expect(session.path == BrowserPath(source: source))
+            #expect(session.history == [BrowserPath(source: source)])
+            #expect(!session.canGoBack && !session.canGoForward)
+            session.selectSource(nil)
+            session.selectSource(source)
+            #expect(session.history.count == 1)
+        }
+        session.selectSource(.global(.recovery))
+        #expect(session.path == nil && session.history.isEmpty)
+    }
+
     @MainActor @Test func navigationAndSelectionAreWindowLocal() throws {
         let a = BrowserSession()
         let b = BrowserSession()

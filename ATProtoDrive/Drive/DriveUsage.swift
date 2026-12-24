@@ -55,10 +55,9 @@ struct DriveUsage: Sendable {
 struct DriveUsageSheet: View {
     let catalog: DriveCatalog
     let location: String
+    let usage: DriveUsage
     let reveal: (DriveItem) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var usage: DriveUsage?
-    @State private var failure: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -67,24 +66,13 @@ struct DriveUsageSheet: View {
                 Spacer()
                 Text(location).foregroundStyle(.secondary).lineLimit(1)
             }
-            if let usage {
-                report(usage)
-            } else if let failure {
-                Text(failure).foregroundStyle(.red)
-            } else {
-                ProgressView("Calculating file sizes…").frame(maxWidth: .infinity, minHeight: 130)
-            }
+            report(usage)
             HStack {
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
         }
         .padding(22).frame(width: 524)
-        .task {
-            do { usage = try await DriveUsage.measure(catalog) }
-            catch is CancellationError {}
-            catch { failure = error.localizedDescription }
-        }
     }
 
     @ViewBuilder private func report(_ usage: DriveUsage) -> some View {
@@ -110,7 +98,7 @@ struct DriveUsageSheet: View {
         VStack(alignment: .leading, spacing: 4) {
             Text("Unique content  ·  \(size(usage.distinctBytes))").fontWeight(.medium)
             if usage.sharedBytes > 0 {
-                Text("\(size(usage.sharedBytes)) of repeated data is counted once in unique content.")
+                Text("Repeated data counted once  ·  \(size(usage.sharedBytes))")
             }
             Text("These totals describe this library. Actual disk use and server quotas can differ. Moving files to Trash keeps their data.")
                 .foregroundStyle(.secondary)

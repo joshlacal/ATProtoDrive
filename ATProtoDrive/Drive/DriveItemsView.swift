@@ -313,7 +313,7 @@ extension DriveWorkspace {
                     Divider().frame(height: 14)
                 }
                 Button {
-                    model.dialog = .usage
+                    model.showUsage()
                 } label: {
                     Label("Storage", systemImage: model.account == nil ? "internaldrive" : "icloud")
                 }

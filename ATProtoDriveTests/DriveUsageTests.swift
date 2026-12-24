@@ -51,6 +51,32 @@ struct DriveUsageTests {
         #expect(empty.largest.isEmpty)
     }
 
+    @MainActor @Test func reportIsReadyWhenPresentedAndPinsTheOpenSnapshot() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+        let original = try await DriveFiles.text("First", named: "Notes", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let model = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        await model.load()
+        model.showUsage()
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(5))
+        while model.busy != nil && clock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        guard case .usage(let report) = model.dialog else {
+            Issue.record("Expected a ready storage report")
+            return
+        }
+        #expect(report.currentBytes == 5)
+        let updated = try await DriveFiles.text("Second", named: "Another", parent: nil, catalog: original.catalog, storage: disk)
+        library.changed()
+        await model.refreshIfNeeded()
+        #expect(model.catalog == original.catalog)
+        model.dialog = nil
+        await model.refreshIfNeeded()
+        #expect(model.catalog == updated.catalog)
+    }
+
     @MainActor @Test func revealSelectsOnlyAVisibleItemBeforeOrAfterLoading() async throws {
         let folder = try DriveTestDirectory()
         defer { folder.cleanUp() }

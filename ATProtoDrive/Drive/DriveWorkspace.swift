@@ -71,20 +71,16 @@ struct DriveWorkspace: View {
         }
         .navigationTitle(location)
         .navigationSubtitle(model.account?.handle ?? (model.library.isSample ? "Temporary library" : "Local files"))
-        .focusedSceneValue(\.browserFocusSearchAction, BrowserFocusSearchAction { searching = true })
+        .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
+        .onChange(of: session.driveFindToken) { searching = true }
         .quickLookPreview($model.preview)
         .onChange(of: model.preview) { old, new in
             if old != nil && new == nil { model.clearPreview() }
         }
         .task(id: refreshToken) { await model.load() }
-        .onChange(of: session.selectedSource, initial: true) { _, source in
-            guard let source, source.isDrive else { return }
-            if session.path?.source != source { session.navigate(to: BrowserPath(source: source)) }
-            model.navigate(to: session.path?.driveFolder, section: currentSection, selecting: session.path?.driveSelection)
-        }
-        .onChange(of: session.path) { _, path in
-            guard path?.source == session.selectedSource else { return }
-            model.navigate(to: path?.driveFolder, section: currentSection, selecting: path?.driveSelection)
+        .onChange(of: session.path, initial: true) { _, path in
+            guard let path, path.source.isDrive, path.source == session.selectedSource else { return }
+            model.navigate(to: path.driveFolder, section: currentSection, selecting: path.driveSelection)
         }
         .onChange(of: model.library.token(model.account?.id)) {
             Task { await model.refreshIfNeeded() }
@@ -97,8 +93,8 @@ struct DriveWorkspace: View {
             if model.busy == "Preparing preview" { model.cancel() }
         }
         .sheet(item: $model.dialog) { dialog in
-            if case .usage = dialog {
-                DriveUsageSheet(catalog: model.catalog, location: model.readOnly ? "Shared copy" : location) { item in
+            if case .usage(let usage) = dialog {
+                DriveUsageSheet(catalog: model.catalog, location: model.readOnly ? "Shared copy" : location, usage: usage) { item in
                     navigate(item.parent, selecting: item.id)
                 }
             } else {
@@ -273,7 +269,11 @@ struct DriveWorkspace: View {
         path.driveFolder = folder
         path.driveSelection = id
         path.driveSection = section.rawValue
-        session.navigate(to: path)
-        model.navigate(to: folder, section: section, selecting: id)
+        if session.path == path {
+            // An existing destination can still have a search or filter to clear.
+            model.navigate(to: folder, section: section, selecting: id)
+        } else {
+            session.navigate(to: path)
+        }
     }
 }
