@@ -1,10 +1,12 @@
 # Drive storage v3 and shared folders
 
-**Status:** Draft for Josh's review. Nothing here is built.
+**Status:** Direction set by Josh on 2026-12-24: build Mode 1 (§3) first. Nothing here is built yet.
 
 ATProtoDrive keeps a person's files in a private ATProto Space on their account server. Today every small change, even a rename, uploads the whole file list again, and nothing is ever removed from the server. This design replaces that with one small encrypted record per file, larger upload pieces for big files, and syncing that fetches only what changed. It then builds shared folders on the same format: several people can edit, and their servers cannot read the contents.
 
-The two parts ship separately. Storage comes first, because changing the format gets harder once real files are in it. The current behavior is described in [Drive and recovery](../../drive-and-recovery.md), and past choices are in the [decision log](../../DECISIONS.md).
+It works in two modes that share one format. The first needs nothing beyond each person's own account server. The second adds an optional service later, for large groups and paid storage.
+
+Storage and sharing ship separately. Storage comes first, because changing the format gets harder once real files are in it. The current behavior is described in [Drive and recovery](../../drive-and-recovery.md), and past choices are in the [decision log](../../DECISIONS.md).
 
 ## 1. Terms
 
@@ -35,27 +37,65 @@ The two parts ship separately. Storage comes first, because changing the format 
 3. Someone who is removed cannot read anything written by a Mac that has seen the removal. Every Mac checks for one immediately before it writes.
 4. Moving a large file from My Drive into a shared folder does not upload it again.
 
-**Not in scope:** public links, live co-editing, comments, folders owned by a group, per-file permissions inside a shared folder, and phone or web clients.
+**Not in scope:** public links, live co-editing, comments, per-file permissions inside a shared folder, and phone or web clients.
 
-**This would be a failure even if it worked:** losing someone's only copy of a file in a merge, showing a folder as private when its host can read it, or needing a server of our own.
+**This would be a failure even if it worked:** losing someone's only copy of a file in a merge, showing a folder as private when its host can read it, or needing a server of our own in Mode 1.
 
-## 3. What the servers do
+## 3. Two modes
+
+| | Mode 1: no extra server | Mode 2: Drive service |
+|---|---|---|
+| Needs | Each person's own account server (PDS) | The same, plus a service we or someone else runs |
+| Good for | One person, families, small teams | Large groups, large storage |
+| Who manages people | The folder's owner, from their Mac | Several admins, at any time |
+| Where files live | In the account of whoever added them | In the group's account on the service |
+| Merging | Every Mac | Every Mac, starting from a snapshot |
+| When | Now: stages 0 to 5 | Later, with its own design |
+
+**Mode 1 is local-first.** Every Mac keeps the full file list and works from it, online or not. Changes save locally first and sync in the background. File contents are kept offline or fetched when opened, as the person chooses. The PDS is the always-on copy that Macs meet through, so they don't have to be awake together. Labyrinth encrypts everything before it leaves the Mac.
+
+**Mode 2 uses the same records and keys.** It adds:
+
+- **A managed Space.** Spaces lets a folder name a service that decides who has access. Admins sign changes and the service carries them out.
+- **A group account,** so a folder doesn't depend on one person's account.
+- **Snapshots** of the merged folder, encrypted and signed by an admin's Mac, so a newcomer needn't read every editor's repo.
+- **Bulk storage.** The service is itself a PDS-compatible host, such as Swan, keeping blobs in R2 or other S3-compatible storage. A CDN can serve them, because parts are encrypted and never change.
+
+The service never holds a folder key. Anyone can host one, and Mode 1 never depends on it.
+
+**What Mode 1 must do now so Mode 2 stays possible**
+
+1. The signed member list has an Admin role from the start. Until Mode 2, only the owner holds it.
+2. Folder keys and the member list may span several records. One holds roughly 600 people.
+3. A part's encryption doesn't name its Space or account. A folder can then move to a group account by copying encrypted parts between hosts and sealing only the small records again.
+4. Clients refuse to write to a folder whose rules they don't know, so an old app can't damage a managed one.
+
+### Direct Mac-to-Mac transfer
+
+[iroh](https://github.com/n0-computer/iroh) connects two devices directly by public key. It is a good fit as a shortcut: a Mac that needs a part asks another Mac in the same folder first, then falls back to the PDS. It can't replace the PDS, because two Macs are rarely awake at the same time.
+
+- **Nothing depends on it.** The records always come from the PDS, and each part is checked against them whoever sent it.
+- **It speeds up downloads only.** A part must still reach the PDS before its file is saved, so upload limits stay.
+- **Local network first, with relays off.** When a direct connection fails, iroh by default uses public relay servers run by others. They can't read the data, but they see network addresses and timing. Using them would be a setting that explains this.
+- **Checked on 2026-12-24:** iroh is at 1.7.0. Its file-transfer library, iroh-blobs, says its current version is not yet production quality, so Drive would use its own small request format over iroh.
+
+## 4. What the servers do
 
 Read from the source of the reference server (`bluesky-social/atproto`, `main`) and Swan on 2026-12-24. Bluesky's hosted limits may differ from the reference defaults.
 
 | Fact | Consequence |
 |---|---|
-| A batch is one transaction. Creating a record that exists, or updating or deleting one that doesn't, fails the whole batch. Both servers do this. | A safe "only if unchanged" commit is possible (§5.3). |
+| A batch is one transaction. Creating a record that exists, or updating or deleting one that doesn't, fails the whole batch. Both servers do this. | A safe "only if unchanged" commit is possible (§6.3). |
 | The reference server names these errors. Swan returns a plain `InvalidRequest`. | Drive must re-read the head to learn why a batch failed. |
 | A batch holds at most 200 writes and about 1,000,000 bytes of JSON. | Large imports take several commits. |
 | Writes cost points: create 3, update 2, delete 1. The defaults are 5,000 an hour and 35,000 a day. | Fewer, smaller writes matter more than bytes. |
 | Blobs are 5 MiB at most by default, with 1,000 uploads a day. | Small files must not use blobs. |
-| The reference server deletes a blob once no record refers to it. A blob kept by another record in the same batch survives. | Deleting records is enough to reclaim space there. |
+| The reference server deletes a blob once no record refers to it. A blob kept by another record in the same batch survives. | Deleting records is enough to reclaim space there. Swan keeps the bytes and needs a fix (§10). |
 | `listRepoOps(since)` lists changes by record, but can't filter by collection. | Ask for it without values, then fetch the items needed. |
-| Importing a repo clears its change log. | The change log is a shortcut, never proof (§5.4). |
+| Importing a repo clears its change log. | The change log is a shortcut, never proof (§6.4). |
 | `listWriters` returns every writer's latest revision in one call. | One request shows which members of a shared folder changed something. |
 
-## 4. Approaches considered
+## 5. Approaches considered
 
 ### Storage
 
@@ -73,11 +113,11 @@ Read from the source of the reference server (`bluesky-social/atproto`, `main`) 
 | B. Only the owner writes | Simple, no merging. | Not a shared folder. Close to today's Share a Copy. |
 | C. A shared account everyone signs in to | One repo and one head. | Shared credentials, no record of who did what, and removal means changing them for everyone. |
 
-## 5. Storage v3
+## 6. Storage v3
 
-### 5.1 Records
+### 6.1 Records
 
-A v3 drive is a new personal Space, `at:space/<did>/blue.catbird.drive.library/main`. The current drive stays at `…/self` until migration finishes (§6).
+A v3 drive is a new personal Space, `at:space/<did>/blue.catbird.drive.library/main`. The current drive stays at `…/self` until migration finishes (§7).
 
 | Collection | Key | Contents |
 |---|---|---|
@@ -101,27 +141,29 @@ Every record except the vault has this shape. `blobs` appears only on content re
 - `inline`: the bytes themselves, for a file of one block (384 KiB or less).
 - `parts`: for each blob in order, a random 32-byte key and its block count.
 
+The block hashes are packed as bytes. At 4 GiB that gives a batch of about 881 KB. A JSON list of hashes would be about 1.24 MB, which the server refuses.
+
 Renaming or moving a file rewrites only its item. An item never holds block lists, so listing a drive stays small.
 
 **Unknown data is kept.** A client that meets an item kind or field it doesn't know preserves it, shows the item as needing an update, and refuses to edit it. Shared folders depend on this.
 
-### 5.2 Keys
+### 6.2 Keys
 
 ```text
 recovery code + salt + Space address → wrapping key → opens the drive key (random, 32 bytes)
 drive key → item, content and head encryption keys
           → record-name key
-          → sharing identity seeds (§7.2)
+          → sharing identity seeds (§8.2)
 each part → its own random key, stored in its content record
 ```
 
 - Encryption stays Labyrinth's AES-256-DNDK-GCM. Each record's authenticated data is `blue.catbird.drive.v3|<kind>|<Space address>|<record key>`, so a host can't swap one record for another.
 - Today's keys come directly from the recovery code. A random drive key lets the code change later without encrypting every file again.
-- Part keys let a file move between Spaces without re-encrypting it (§7.5).
+- Part keys let a file move between Spaces without re-encrypting it (§8.5). A part's authenticated data is only `blue.catbird.drive.v3|part`, with no Space or account (§3).
 - The Rust bridge accepts at most 1 MiB per call. It needs a larger limit for parts.
 - **v3 drives are always encrypted.** The unencrypted option goes away, and with it the need to trust a host about whether a drive is encrypted.
 
-### 5.3 Saving a change
+### 6.3 Saving a change
 
 Every commit is one batch:
 
@@ -131,7 +173,7 @@ Every commit is one batch:
 
 If another Mac committed first, `head/<N>` is gone and the whole batch fails. A Mac that has been offline for months fails the same way. Keeping old numbered records and deleting them later would not be safe, because an old number could then be reused.
 
-The head, once decrypted, holds the sequence number, the item count and a **state digest**: the SHA-256 of a fixed prefix followed by every item's record key and the SHA-256 of its `sealed` bytes, sorted by key. It also covers `pin` and `folderKey` records (§7) wherever a repo has them. Sequence numbers always rise but may skip.
+The head, once decrypted, holds the sequence number, the item count and a **state digest**: the SHA-256 of a fixed prefix followed by every item's record key and the SHA-256 of its `sealed` bytes, sorted by key. It also covers `pin` and `folderKey` records (§8) wherever a repo has them. Sequence numbers always rise but may skip.
 
 **Order of work for a file**
 
@@ -140,16 +182,16 @@ The head, once decrypted, holds the sequence number, the item count and a **stat
 3. Check the policy again.
 4. Commit the batch.
 
-Uploaded parts are listed in a local journal, so an interrupted upload resumes. If the commit reports a missing blob, Drive uploads that part again.
+Uploaded parts are listed in a local journal, so an interrupted upload resumes. The server may have discarded parts from an old upload, and won't always say so. If it refuses a commit that used resumed parts, Drive uploads that file's parts again, once.
 
 **After any failed or unanswered commit,** Drive reads the head and syncs:
 
 - **Head is still N:** the write didn't happen. Retry, or report the error.
 - **Head has moved:** merge the pending edits with the new state. An edit that did land already matches the server, so nothing is applied twice.
 
-**Large operations** are split into batches that are each valid alone: folders before their contents, and an item always with its content. An interrupted import leaves whole files, never broken ones.
+**Large operations** are split into batches that are each valid alone: folders before their contents, and an item with its content. When the content is too big to share a batch with its item, it is written first, without moving the head. The state digest doesn't cover content records, so other Macs notice nothing until the item arrives. If the item never does, Drive deletes the unused content. An interrupted import leaves whole files, never broken ones.
 
-### 5.4 Syncing
+### 6.4 Syncing
 
 1. List the head collection. If the head is unchanged, stop. This is the single request in goal 3.
 2. Otherwise call `listRepoOps(since: last revision, excludeValues: true)`.
@@ -163,7 +205,7 @@ Content records are fetched only when a file is opened, kept offline or exported
 
 **When the rollback is legitimate,** such as a host restored from a backup, Drive must not lock the person out. It shows what the server's copy is missing and offers **Repair from This Mac**. After confirmation, Drive uploads the missing items it has contents for, lists those it doesn't, and commits a head numbered above the highest it has seen. Other Macs then accept it normally.
 
-### 5.5 Merging
+### 6.5 Merging
 
 The current rules in `DriveCatalog.merge` stay: edits to different items combine, and edits to the same item ask the person. v3 adds permanent deletion:
 
@@ -176,7 +218,7 @@ The current rules in `DriveCatalog.merge` stay: edits to different items combine
 | Edited, contents not on this Mac | Deleted | Deletion stands, and Drive says which edit was dropped |
 | Added or moved an item into a folder | Folder deleted | The item goes to the top of My Drive |
 
-### 5.6 Cleaning up
+### 6.6 Cleaning up
 
 - **Old file lists** no longer exist, so there is nothing to clean up.
 - **Trash** is emptied only when the person does it. Permanent deletion works on trashed items only, and asks first.
@@ -186,9 +228,9 @@ The current rules in `DriveCatalog.merge` stay: edits to different items combine
 
 A new version of a large file reuses unchanged parts from earlier versions of that file. The content records share the blob, and the host keeps it while either exists.
 
-### 5.7 Costs
+### 6.7 Costs
 
-Calculated from the reference limits in §3, not measured.
+Calculated from the reference limits in §4, not measured.
 
 | Action | Today | v3 |
 |---|---|---|
@@ -202,7 +244,7 @@ Calculated from the reference limits in §3, not measured.
 
 **Two honest weak spots.** The daily ceiling for large files is slightly lower than today. Importing 10,000 small files would take about two days on a host with these limits. Packing several small files into one content record would help, but complicates deletion, so it is left out until someone needs it. When a limit is hit, Drive pauses, says when it will resume, and continues by itself.
 
-### 5.8 Changes in the app
+### 6.8 Changes in the app
 
 - `SpaceDriveStorage` gets a v3 sibling. The `DriveStorage` protocol stays the boundary, and v3 works out which items changed by comparing catalogs.
 - `DriveVersion` stops carrying block lists in memory. Storage returns them on request.
@@ -211,7 +253,7 @@ Calculated from the reference limits in §3, not measured.
 - Sign-in requests one more permission, `blob:application/octet-stream`. Existing accounts must reconnect once.
 - If a host refuses a part as too large, Drive retries with 5, 2 and then 1 block per part.
 
-## 6. Moving an existing drive
+## 7. Moving an existing drive
 
 Migration copies into the new Space, and the old drive stays usable throughout. Item and version IDs are preserved.
 
@@ -224,13 +266,13 @@ Migration copies into the new Space, and the old drive stays usable throughout. 
 
 Step 5 is what switches everyone over. Older app versions reject an unknown format, so they stop and cannot write to the abandoned drive. Before that revision exists, v3 clients keep using the old drive. After it, they use the new one. Until step 6 the old Space is intact, so anything found wrong later can be copied again.
 
-**Edits waiting on another Mac.** A Mac with unsynced changes keeps its last synced catalog, its edits and the contents of those edits locally. After updating, it merges them into the new drive by item ID, using §5.5. It needs nothing from the old Space, so step 6 is safe while such a Mac is offline.
+**Edits waiting on another Mac.** A Mac with unsynced changes keeps its last synced catalog, its edits and the contents of those edits locally. After updating, it merges them into the new drive by item ID, using §6.5. It needs nothing from the old Space, so step 6 is safe while such a Mac is offline.
 
 Step 6 is permanent, so it needs explicit confirmation. It also removes unencrypted records left from before a drive was encrypted, which today's upgrade can't do.
 
-## 7. Shared folders
+## 8. Shared folders
 
-### 7.1 What people see
+### 8.1 What people see
 
 ```text
 My Drive
@@ -241,12 +283,13 @@ My Drive
 └── Photos
 ```
 
-- **Share Folder…** picks people and gives each View or Edit. Only the owner manages people.
+- **Share Folder…** picks people and gives each View or Edit. In Mode 1, only the owner manages people.
+- A folder is limited to 100 people, of whom 20 can edit. These are starting limits, to be raised if testing allows.
 - The owner sends the folder's address by any means. It grants nothing by itself.
 - The recipient opens it, sees who owns it, and chooses where it appears in their My Drive.
 - It shows up in Finder inside My Drive like any other folder.
 
-### 7.2 Knowing who you're sharing with
+### 8.2 Knowing who you're sharing with
 
 Each person who turns on sharing gets a **sharing identity**: a Labyrinth encryption key (X25519 with ML-KEM-768) and a signing key. Both derive from their drive key, so all their Macs share them. The public halves go in `blue.catbird.drive.sharingKey/self` in their public repo. **That record publicly shows the account uses ATProtoDrive sharing,** and the app says so before creating it.
 
@@ -257,11 +300,11 @@ Each person who turns on sharing gets a **sharing identity**: a Labyrinth encryp
 
 **Alternatives rejected.** Reusing chat encryption identities would limit sharing to people enrolled in a chat service. A secret inside an invite link avoids the public record, but anyone who obtains the link gets in.
 
-### 7.3 Folder records
+### 8.3 Folder records
 
-A shared folder is a Space, `at:space/<owner>/blue.catbird.drive.folder/<id>`, with a member list. Each editor's repo there has its own head, items and content, as in §5. The owner's repo also holds:
+A shared folder is a Space, `at:space/<owner>/blue.catbird.drive.folder/<id>`, with a member list. Each editor's repo there has its own head, items and content, as in §6. The owner's repo also holds:
 
-- `blue.catbird.drive.folderKey/<n>`: folder key *n*, encrypted once for each person, plus the encrypted previous key and the encrypted list of people and roles. The owner signs it. The list also names former editors, with the last head accepted from each (§7.6).
+- `blue.catbird.drive.folderKey/<n>`: folder key *n*, encrypted once for each person, plus the encrypted previous key and the encrypted list of people and roles. The owner signs it. The list also names former editors, with the last head accepted from each (§8.6).
 
 Someone added later opens the newest key and follows the chain back, so they can read what is already there. The invite screen says this.
 
@@ -271,7 +314,7 @@ Heads in a shared folder are signed by their writer. A reader accepts a repo onl
 
 The owner's state digest covers the folder keys, so a host can't quietly omit a new one. Each editor's head also names the newest folder key that editor has seen. A Mac that sees a higher number than the owner's repo offers stops writing to the folder.
 
-### 7.4 Merging several people's changes
+### 8.4 Merging several people's changes
 
 There is no atomic commit across repos, so every Mac computes the same result from the same records.
 
@@ -297,15 +340,15 @@ Each shared item carries a **version vector**: how many edits by each person it 
 - Saving a copy again after it was deleted does not bring it back either.
 - Contents are removed seven days after the marker, by the Mac of whoever uploaded them, and only if no current item uses them.
 
-Changes are found with one `listWriters` call per folder, then §5.4 for each repo that moved. If one person's server is down, the folder still opens and marks their files as unavailable.
+Changes are found with one `listWriters` call per folder, then §6.4 for each repo that moved. If one person's server is down, the folder still opens and marks their files as unavailable.
 
-### 7.5 Moving files in and out
+### 8.5 Moving files in and out
 
 Hosts store blobs per account. Moving a file from My Drive to a shared folder creates a new content record there, pointing at the same blobs with the same part keys. Nothing large is uploaded. Only those files' keys are exposed to the folder.
 
 Moving your own file back out works the same way. Taking a file someone else uploaded uploads it to your account.
 
-### 7.6 Adding, changing and removing people
+### 8.6 Adding, changing and removing people
 
 **Adding** encrypts the current folder key for the new person, then adds them to the Space.
 
@@ -323,16 +366,16 @@ If the batch in steps 2 and 3 fails, nothing has changed. If step 4 or 5 fails, 
 
 Removal can't take back what someone already read or saved, and the app says so.
 
-### 7.7 Existing shared copies
+### 8.7 Existing shared copies
 
 Share a Copy publishes files their host can read. Once shared folders ship, new shares use folders with View access. Existing copies still open and can be withdrawn.
 
-### 7.8 Backups and offline copies
+### 8.8 Backups and offline copies
 
 - **Archives** include shared folders as ordinary folders, with contents from every editor. Restoring one creates private folders and shares nothing. If some contents can't be fetched, the archive fails and names them.
 - **Offline copies** include shared folders by default, and each can be left out.
 
-## 8. What a host can still do
+## 9. What a host can still do
 
 | Host can | Protected? |
 |---|---|
@@ -342,20 +385,27 @@ Share a Copy publishes files their host can read. Once shared folders ship, new 
 | Show different people different states | **Not reliably detected.** A hidden folder key is noticed once another editor has used it |
 | Withhold everything | Nothing can prevent it. Offline copies and archives are the remedy |
 | Lie about a new contact's key | **Only a compared safety number catches it** |
+| Honor access a removed person already holds | On the reference server a credential lasts 10 minutes. Until it expires they can still read the folder's records, but not anything sealed with the new key |
 | Work with a removed person | They can read items written under keys that person already had, including any written before a Mac saw the removal |
 
-## 9. Order of work
+## 10. Order of work
 
 Each stage is useful alone and gets its own plan.
 
-**Stage 0: checks against running servers.** A throwaway test against local Swan and a local reference server. Stop and revise the design if any of the first three fail.
+**Stage 0: checks against running servers.** Done on 2026-12-24 with throwaway tests against Swan (`b2f95239`) and the current reference server, both run locally.
 
-1. Two clients commit from the same head. Exactly one wins, and a client many commits behind loses.
-2. One batch mixes item writes with the head swap and fails cleanly.
-3. One blob is used from two Spaces in the same account, and survives deleting either record.
-4. Deleting the last reference frees the bytes. The reference server does this. I found no code in Swan that does, so Swan may need a fix.
-5. The repo of a person removed from a Space can still be read, or can't. This decides whether "Remove now" can copy anything afterward.
-6. Swan's blob size limit, and Bluesky's hosted limits where they can be observed.
+| Check | Reference server | Swan |
+|---|---|---|
+| Eight clients commit from one head | One wins, the rest write nothing | Same |
+| A client several commits behind | Refused, nothing written | Same |
+| One blob used from two Spaces | Survives deleting either record | Same |
+| Deleting the last record that uses a blob | Bytes freed | **Bytes kept, and still served to people with access to the Space** |
+| A removed editor's files | Still readable by members, so "Remove now" can copy them | Not tested |
+| A removed editor's access | No new credential. One they already held still worked | Not tested |
+| A removed editor writing to their own repo | Allowed, so only the signed list cuts them off (§8.6) | Not tested |
+| Uploading a blob | Refused with today's sign-in, allowed with the permission in §6.8 | Not tested |
+
+The design holds. Swan needs a fix before deleting files frees any space there. Blobs were tested in Swan's storage layer, not over HTTP. Bluesky's hosted limits are still unknown.
 
 **Stage 1: storage v3** for new drives, including sync, deletion and version cleanup.
 
@@ -365,12 +415,16 @@ Each stage is useful alone and gets its own plan.
 
 **Stage 4: Edit access** and merging.
 
-## 10. How we'll know it works
+**Stage 5: direct transfer** between Macs on the same network (§3).
+
+**Later: Mode 2,** designed separately once people are using Mode 1.
+
+## 11. How we'll know it works
 
 - Renaming one file in a 10,000-item drive sends under 10 KB in one batch.
 - A 100 MiB upload makes 27 blob uploads, one batch and at most five other requests.
 - An unchanged drive makes one request per check.
-- Tests cover a lost response at every step of §5.3, and an interruption after every step of §6.
+- Tests cover a lost response at every step of §6.3, and an interruption after every step of §7.
 - A mock host that omits, swaps, replays or rolls back any record is refused, and nothing is uploaded in response.
 - For any order of the same edits by three people, every Mac computes an identical folder and no contents are lost.
 - After removal, a test client holding every old key can't open anything written by a Mac that has seen the new key. A write that races the removal is sealed again.
@@ -378,9 +432,9 @@ Each stage is useful alone and gets its own plan.
 - A host that omits the newest folder key from the owner's repo is detected.
 - A v3 drive exports an archive that the current `atd-recover` restores byte for byte.
 
-## 11. Decisions
+## 12. Decisions
 
-Made in this draft. Any can be changed before its stage merges.
+Any can be changed before its stage merges.
 
 - **D1** One encrypted record per item, with contents in separate records.
 - **D2** A commit deletes the current head and creates the next in one batch.
@@ -393,13 +447,11 @@ Made in this draft. Any can be changed before its stage merges.
 - **D9** People added to a folder can read what is already in it.
 - **D10** Concurrent edits to one file in a shared folder keep both versions. A concurrent rename does not undo a deletion.
 - **D11** The owner's account takes over the work of an editor who is removed or changed to View, and uses the owner's storage for it.
+- **D12** Two modes share one format. Mode 1 needs no server beyond each person's PDS, and is built first.
+- **D13** iroh is an optional shortcut for downloads, limited to the local network at first.
 
-**For Josh to confirm**
+**Confirmed by Josh on 2026-12-24:** D4, D8 and D12.
 
-1. **D4:** is it fine for every new drive to need a recovery code? Recommended: yes. If not, the unencrypted path and its downgrade checks must be carried into v3.
-2. **D8:** is a public record that reveals someone uses Drive sharing acceptable? Recommended: yes, with the notice.
-3. **Sharing scope:** this assumes small groups who know each other, such as family or a few collaborators. Large teams would need group ownership and several administrators, which changes §7.
-
-## 12. Left to the builder
+## 13. Left to the builder
 
 Exact field names and lexicon files, the record encoding inside `sealed`, retry timing, upload journal format, interface wording beyond what is quoted here, and how tests are organized.
