@@ -132,6 +132,7 @@ final class DriveFinderController {
         if cloudStatuses.contains(where: { $0.state == .vaultLocked }) { return .vaultLocked }
         if cloudStatuses.contains(where: { $0.state == .authRequired }) { return .authRequired }
         if cloudStatuses.contains(where: { $0.state == .error }) { return .error }
+        if cloudStatuses.contains(where: { $0.state == .limited }) { return .limited }
         if cloudStatuses.contains(where: { $0.state == .syncing }) { return .syncing }
         if cloudStatuses.contains(where: { $0.state == .pendingUpload }) { return .pendingUpload }
         if cloudStatuses.contains(where: { $0.state == .offline }) { return .offline }

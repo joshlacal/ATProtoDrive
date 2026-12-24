@@ -396,6 +396,7 @@ private struct DriveFinderStatusButton: View {
         case .authRequired: "Sign in needed"
         case .pendingUpload: "Pending"
         case .syncing: "Syncing"
+        case .limited: "Waiting for server"
         case .paused: "Sync paused"
         case .offline: "Offline"
         case .error: "Sync error"

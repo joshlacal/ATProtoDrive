@@ -34,10 +34,13 @@ enum DriveSharedAuthClient {
         "atprotodrive.\(did)"
     }
 
+    /// The account's drive, in whichever format it has. When the server's limit is reached this storage stops
+    /// instead of waiting, because its callers hold a lock that other processes need.
     static func makePersonalStorage(
         for did: String,
+        replica: DriveReplica,
         configStore: DriveSharedConfigStore = DriveSharedConfigStore()
-    ) async throws -> SpaceDriveStorage {
+    ) async throws -> any DriveCloudStorage {
         guard let record = configStore.loadAccounts().first(where: { $0.id == did }) else {
             throw DriveSyncAuthError.accountNotFound
         }
@@ -57,7 +60,10 @@ enum DriveSharedAuthClient {
         guard storedDID == did else {
             throw DriveSyncAuthError.authenticationRequired
         }
-        return try SpaceDriveStorage.personal(client: client, did: did)
+        let location = try await DriveLocator.live(client: client, did: did)
+            .locate(hasCurrentCopy: replica.copiesCurrentDrive())
+        if location == .current { return try SpaceDriveStorage.personal(client: client, did: did) }
+        return try DriveV3Storage.personal(client: client, did: did, replica: replica, policy: .stop)
     }
 
     static func isAuthError(_ error: Error) -> Bool {

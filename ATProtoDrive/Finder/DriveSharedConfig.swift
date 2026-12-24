@@ -37,6 +37,8 @@ enum DriveSyncHealthState: String, Codable, Equatable, Sendable {
     case conflict
     case vaultLocked
     case authRequired
+    /// The server takes no more requests for now.
+    case limited
     case paused
     case error
 
@@ -49,6 +51,7 @@ enum DriveSyncHealthState: String, Codable, Equatable, Sendable {
         case .conflict: "Needs attention"
         case .vaultLocked: "Unlock required"
         case .authRequired: "Sign in required"
+        case .limited: "Waiting for server"
         case .paused: "Paused"
         case .error: "Sync error"
         }
@@ -63,6 +66,7 @@ enum DriveSyncHealthState: String, Codable, Equatable, Sendable {
         case .conflict: "exclamationmark.icloud"
         case .vaultLocked: "lock.icloud"
         case .authRequired: "person.crop.circle.badge.exclamationmark"
+        case .limited: "hourglass"
         case .paused: "pause.circle"
         case .error: "exclamationmark.triangle"
         }
@@ -81,6 +85,8 @@ struct DriveDomainSyncStatus: Codable, Equatable, Identifiable, Sendable {
     var remoteRevision: Int?
     var localGeneration: Int?
     var lastError: String?
+    /// When the server takes requests again, while `state` is `limited`.
+    var resumesAt: Date?
     var updatedAt: Date
 
     init(
@@ -94,6 +100,7 @@ struct DriveDomainSyncStatus: Codable, Equatable, Identifiable, Sendable {
         remoteRevision: Int? = nil,
         localGeneration: Int? = nil,
         lastError: String? = nil,
+        resumesAt: Date? = nil,
         updatedAt: Date = Date()
     ) {
         self.domainID = domainID
@@ -106,6 +113,7 @@ struct DriveDomainSyncStatus: Codable, Equatable, Identifiable, Sendable {
         self.remoteRevision = remoteRevision
         self.localGeneration = localGeneration
         self.lastError = lastError
+        self.resumesAt = resumesAt
         self.updatedAt = updatedAt
     }
 }

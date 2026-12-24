@@ -6,7 +6,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 /// Pure-Swift replicated File Provider engine backed by either the local
-/// `DiskDriveStorage` library or a cloud account's `DriveReplica` + `SpaceDriveStorage`.
+/// `DiskDriveStorage` library or a cloud account's `DriveReplica` and drive.
 /// Unit-testable directly without launching an app extension process.
 actor DriveFileProviderEngine {
     enum Backend: Sendable {
@@ -123,14 +123,20 @@ actor DriveFileProviderEngine {
             if try await replica.snapshot() != nil {
                 return
             }
-            let remote = try await remoteProvider()
-            _ = try await replica.sync(
-                with: remote,
-                owner: did,
-                enable: true,
-                downloadAllBlocks: false,
-                waitForLock: .seconds(10)
-            )
+            if let until = limitEnds() { throw DriveError.paused(until: until) }
+            do {
+                let remote = try await remoteProvider()
+                _ = try await replica.sync(
+                    with: remote,
+                    owner: did,
+                    enable: true,
+                    downloadAllBlocks: false,
+                    waitForLock: .seconds(10)
+                )
+            } catch {
+                await noteLimit(error, replica)
+                throw error
+            }
             lastRemoteCheckAt = Date()
             try? recordStatus(state: .upToDate, lastSyncedAt: Date(), pendingCount: 0, remoteRevision: try await replica.baseRevision(), localGeneration: try await replica.snapshot()?.catalog.revision, lastError: nil)
         }
@@ -179,7 +185,8 @@ actor DriveFileProviderEngine {
         pendingCount: Int = 0,
         remoteRevision: Int? = nil,
         localGeneration: Int? = nil,
-        lastError: String? = nil
+        lastError: String? = nil,
+        resumesAt: Date? = nil
     ) throws {
         let existing = configStore.loadStatus(for: domainID)
         let status = DriveDomainSyncStatus(
@@ -193,9 +200,22 @@ actor DriveFileProviderEngine {
             remoteRevision: remoteRevision ?? existing?.remoteRevision,
             localGeneration: localGeneration ?? existing?.localGeneration,
             lastError: lastError,
+            resumesAt: resumesAt,
             updatedAt: Date()
         )
         try configStore.saveStatus(status)
+    }
+
+    /// When the server takes requests again. Every process that syncs this drive reads the same status.
+    private func limitEnds() -> Date? {
+        guard let status = configStore.loadStatus(for: domainID), status.state == .limited,
+              let until = status.resumesAt, until > Date() else { return nil }
+        return until
+    }
+
+    private func noteLimit(_ error: Error, _ replica: DriveReplica) async {
+        guard case DriveError.paused = error else { return }
+        handleSyncError(error, pendingCount: (try? await replica.pendingItemIDs().count) ?? 0)
     }
 
     // MARK: - Item Lookup
@@ -442,42 +462,41 @@ actor DriveFileProviderEngine {
         progress.totalUnitCount = max(version.size, 1)
         progress.completedUnitCount = 0
 
-        var remoteStorage: (any DriveStorage)?
+        var opened: (any DriveStorage)?
         var written: Int64 = 0
 
-        for block in try await localStorage().parts(of: version) {
+        let parts: [DriveBlock]
+        if case .cloud(_, let replica, _, _) = backend {
+            if let here = try? await replica.parts(of: version) {
+                parts = here
+            } else {
+                parts = try await requestRemote(&opened) { try await $0.parts(of: version) }
+            }
+        } else {
+            parts = try await localStorage().parts(of: version)
+        }
+
+        for block in parts {
             try Task.checkCancellation()
             let data: Data
             switch backend {
             case .local(let disk):
                 data = try await disk.verified(block)
-            case .cloud(_, let replica, let remoteProvider, let remoteLockURL):
+            case .cloud(_, let replica, _, _):
                 if let cached = try? await replica.localDisk().verified(block) {
                     data = cached
                 } else {
-                    if remoteStorage == nil {
-                        do {
-                            remoteStorage = try await DriveCrossProcessLock.withLock(at: remoteLockURL, timeout: .seconds(15)) {
-                                try await remoteProvider()
-                            }
-                        } catch {
-                            throw mapToFileProviderError(error)
-                        }
-                    }
-                    guard let remote = remoteStorage else { throw NSFileProviderError(.serverUnreachable) }
-                    do {
-                        data = try await DriveCrossProcessLock.withLock(at: remoteLockURL, timeout: .seconds(30)) {
-                            try await remote.verified(block)
-                        }
-                    } catch {
-                        throw mapToFileProviderError(error)
-                    }
+                    data = try await requestRemote(&opened) { try await $0.verified(block) }
                     try? await replica.cacheBlock(data, key: block.key)
                 }
             }
             try handle.write(contentsOf: data)
             written += Int64(data.count)
             progress.completedUnitCount = min(written, progress.totalUnitCount)
+        }
+        // Without the list the file still opens, but needs the server next time.
+        if case .cloud(_, let replica, _, _) = backend, version.blocks == nil {
+            try? await replica.remember(parts.map(\.key), of: version)
         }
 
         try handle.close()
@@ -493,6 +512,30 @@ actor DriveFileProviderEngine {
             hiddenIDs: hiddenIDs
         )
         return FetchedFile(url: tempURL, item: fpItem)
+    }
+
+    /// One request for a file someone is opening. `opened` keeps the drive for the next one.
+    private func requestRemote<T: Sendable>(
+        _ opened: inout (any DriveStorage)?, _ request: @Sendable (any DriveStorage) async throws -> T
+    ) async throws -> T {
+        guard case .cloud(_, let replica, let remoteProvider, let remoteLockURL) = backend else { throw DriveError.offline }
+        do {
+            let remote: any DriveStorage
+            if let opened {
+                remote = opened
+            } else {
+                remote = try await DriveCrossProcessLock.withLock(at: remoteLockURL, timeout: .seconds(15)) {
+                    try await remoteProvider()
+                }
+                opened = remote
+            }
+            return try await DriveCrossProcessLock.withLock(at: remoteLockURL, timeout: .seconds(30)) {
+                try await request(remote)
+            }
+        } catch {
+            await noteLimit(error, replica)
+            throw mapToFileProviderError(error)
+        }
     }
 
     // MARK: - Create / Modify / Delete
@@ -762,7 +805,9 @@ actor DriveFileProviderEngine {
             }
 
             if let staged, !existing.isFolder, let currentItem = draft.items[uuid], !draft.isTrashed(currentItem) {
-                if let currentVer = currentItem.current, currentVer.size == staged.size && currentVer.blocks == staged.blocks {
+                // A list that isn't on this Mac counts as a change, so this never asks the server.
+                if let currentVer = currentItem.current, currentVer.size == staged.size,
+                   let blocks = try? await localStorage().blocks(of: currentVer), blocks == staged.blocks {
                     // Identical content bytes: avoid appending a redundant version entry.
                     try draft.updateModified(uuid, to: staged.modified)
                 } else {
@@ -898,6 +943,10 @@ actor DriveFileProviderEngine {
               Self.supportedThumbnailTypes.contains(item.contentType.identifier)
         else { return nil }
 
+        // Finder asks for many of these at once, so they wait for the server's limit to end.
+        if case .cloud(_, let replica, _, _) = backend, limitEnds() != nil, await !replica.contains(version) {
+            throw NSFileProviderError(.serverUnreachable)
+        }
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-thumb-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let fetched = try await fetchContents(for: identifier, destinationDirectory: tempDir)
@@ -991,6 +1040,13 @@ actor DriveFileProviderEngine {
             try? recordStatus(state: .paused, pendingCount: pending.count, remoteRevision: try? await replica.baseRevision(), localGeneration: try? await replica.snapshot()?.catalog.revision)
             return false
         }
+        if !force, let until = limitEnds() {
+            let pending = (try? await replica.pendingItemIDs().count) ?? 0
+            if configStore.loadStatus(for: domainID)?.pendingChangesCount != pending {
+                handleSyncError(DriveError.paused(until: until), pendingCount: pending)
+            }
+            return false
+        }
 
         return try await DriveCrossProcessLock.withLock(at: remoteLockURL, timeout: .seconds(20)) {
             let beforeSnap = try await replica.snapshot()
@@ -1001,14 +1057,14 @@ actor DriveFileProviderEngine {
             } catch {
                 lastRemoteCheckAt = Date()
                 handleSyncError(error, pendingCount: pendingBefore.count)
-                if DriveSharedAuthClient.isNetworkUnreachableError(error) {
+                if Self.canWait(error) {
                     return false
                 }
                 throw mapToFileProviderError(error)
             }
 
             // Cheap head check: skip catalog block download when remote revision is unchanged and nothing is pending.
-            if !force, let beforeSnap, !beforeSnap.status.pending, let space = remote as? SpaceDriveStorage {
+            if !force, let beforeSnap, !beforeSnap.status.pending, let space = remote as? any DriveCloudStorage {
                 do {
                     let remoteRev = try await space.latestRevision()
                     let baseRev = try await replica.baseRevision()
@@ -1022,7 +1078,7 @@ actor DriveFileProviderEngine {
                 } catch {
                     lastRemoteCheckAt = Date()
                     handleSyncError(error, pendingCount: pendingBefore.count)
-                    if DriveSharedAuthClient.isNetworkUnreachableError(error) {
+                    if Self.canWait(error) {
                         return false
                     }
                     throw mapToFileProviderError(error)
@@ -1075,7 +1131,7 @@ actor DriveFileProviderEngine {
             } catch {
                 lastRemoteCheckAt = Date()
                 handleSyncError(error, pendingCount: pendingBefore.count)
-                if DriveSharedAuthClient.isNetworkUnreachableError(error) {
+                if Self.canWait(error) {
                     return false
                 }
                 throw error
@@ -1083,9 +1139,17 @@ actor DriveFileProviderEngine {
         }
     }
 
+    /// The status says enough, and the next sync tries again.
+    private static func canWait(_ error: Error) -> Bool {
+        if case DriveError.paused = error { return true }
+        return DriveSharedAuthClient.isNetworkUnreachableError(error)
+    }
+
     private func handleSyncError(_ error: Error, pendingCount: Int) {
         if let driveError = error as? DriveError, driveError == .vaultLocked {
             try? recordStatus(state: .vaultLocked, lastCheckedAt: Date(), pendingCount: pendingCount, lastError: error.localizedDescription)
+        } else if case DriveError.paused(let until) = error {
+            try? recordStatus(state: .limited, lastCheckedAt: Date(), pendingCount: pendingCount, lastError: error.localizedDescription, resumesAt: until)
         } else if DriveSharedAuthClient.isAuthError(error) {
             try? recordStatus(state: .authRequired, lastCheckedAt: Date(), pendingCount: pendingCount, lastError: error.localizedDescription)
         } else if DriveSharedAuthClient.isNetworkUnreachableError(error) {
@@ -1111,7 +1175,7 @@ actor DriveFileProviderEngine {
             case .missing: return NSFileProviderError(.noSuchItem)
             case .duplicateName: return NSFileProviderError(.filenameCollision)
             case .invalidName: return CocoaError(.fileWriteInvalidFileName)
-            case .offline: return NSFileProviderError(.serverUnreachable)
+            case .offline, .paused: return NSFileProviderError(.serverUnreachable)
             case .offlineConflict, .conflict: return NSFileProviderError(.cannotSynchronize)
             case .unsupportedFile: return NSFileProviderError(.excludedFromSync)
             case .disconnected, .accountChanged, .vaultLocked: return NSFileProviderError(.notAuthenticated)
