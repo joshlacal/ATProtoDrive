@@ -261,6 +261,10 @@
 		E9F2011D323CFBB0DEB68038 /* DriveV3StateFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9BB9ADF43441CCB626D4B02 /* DriveV3StateFile.swift */; };
 		E90287AE69F4D15597B3F1D6 /* DriveV3StateFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9BB9ADF43441CCB626D4B02 /* DriveV3StateFile.swift */; };
 		E93384C27F78B9F213C1900D /* DriveV3StateFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9BB9ADF43441CCB626D4B02 /* DriveV3StateFile.swift */; };
+		E9A3BA094B6917FC4AE70EFC /* DriveV3LimitTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E983F0994E39E95093F66182 /* DriveV3LimitTests.swift */; };
+		E940E5A682DF060CA869F685 /* DriveV3PacedHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */; };
+		E9E6ED635AD5858F8906A9AA /* DriveV3PacedHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */; };
+		E94D63B717E87BDEC68E4D4C /* DriveV3PacedHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -522,6 +526,8 @@
 		E9E219C8A7E6A5BAA637D89E /* DriveV3StorageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3StorageTests.swift; sourceTree = "<group>"; };
 		E9EE47848C42AA281978A237 /* DriveV3Storage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3Storage.swift; sourceTree = "<group>"; };
 		E9BB9ADF43441CCB626D4B02 /* DriveV3StateFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3StateFile.swift; sourceTree = "<group>"; };
+		E983F0994E39E95093F66182 /* DriveV3LimitTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3LimitTests.swift; sourceTree = "<group>"; };
+		E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3PacedHost.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -638,6 +644,7 @@
 		A10000000000000000000007 /* ATProtoDriveTests */ = {
 			isa = PBXGroup;
 			children = (
+				E983F0994E39E95093F66182 /* DriveV3LimitTests.swift */,
 				E9E219C8A7E6A5BAA637D89E /* DriveV3StorageTests.swift */,
 				E9517937FCA4524C54D38FF6 /* DriveMergeTests.swift */,
 				E9E5D05397B24A3B37DCFD75 /* DriveV3CatalogTests.swift */,
@@ -959,6 +966,7 @@
 		E993FE2672479E033EB315C8 /* V3 */ = {
 			isa = PBXGroup;
 			children = (
+				E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */,
 				E9BB9ADF43441CCB626D4B02 /* DriveV3StateFile.swift */,
 				E9EE47848C42AA281978A237 /* DriveV3Storage.swift */,
 				E9C818D516B7C05CE361AA5A /* DriveV3Catalog.swift */,
@@ -1159,6 +1167,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E940E5A682DF060CA869F685 /* DriveV3PacedHost.swift in Sources */,
 				E9F2011D323CFBB0DEB68038 /* DriveV3StateFile.swift in Sources */,
 				E9DF3778E3AC81EF854B8759 /* DriveV3Storage.swift in Sources */,
 				E9B6B8B2F01ECC0C5107F9C7 /* DriveMerge.swift in Sources */,
@@ -1283,6 +1292,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E9A3BA094B6917FC4AE70EFC /* DriveV3LimitTests.swift in Sources */,
 				E99CF75F28D2AC526CE75FFF /* DriveV3StorageTests.swift in Sources */,
 				E9DA20E91E5EDE8678ACAA49 /* DriveMergeTests.swift in Sources */,
 				E9180CEB12BA2E5D6A515B8B /* DriveV3CatalogTests.swift in Sources */,
@@ -1345,6 +1355,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E9E6ED635AD5858F8906A9AA /* DriveV3PacedHost.swift in Sources */,
 				E90287AE69F4D15597B3F1D6 /* DriveV3StateFile.swift in Sources */,
 				E965CAAFC5BC1E1DD55BE8DF /* DriveV3Storage.swift in Sources */,
 				E993823A1444F69D20D43345 /* DriveMerge.swift in Sources */,
@@ -1378,6 +1389,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E94D63B717E87BDEC68E4D4C /* DriveV3PacedHost.swift in Sources */,
 				E93384C27F78B9F213C1900D /* DriveV3StateFile.swift in Sources */,
 				E9FB8F9D0C77B50479F2D599 /* DriveV3Storage.swift in Sources */,
 				E9C5C3DCAA250036E3356A10 /* DriveMerge.swift in Sources */,

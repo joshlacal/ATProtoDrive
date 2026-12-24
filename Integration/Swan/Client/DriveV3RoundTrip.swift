@@ -4,6 +4,7 @@ import Petrel
 extension ResponseFailure: DriveV3ServerError {
     var name: String { reason }
     var statusCode: Int { status }
+    var headers: [String: String] { [:] }
 }
 
 /// Sends the app's requests through the pipe. Everything above this layer is the app's own code.

@@ -64,6 +64,8 @@ enum DriveV3Wire {
 protocol DriveV3ServerError: Error {
     var name: String { get }
     var statusCode: Int { get }
+    /// By lowercase name.
+    var headers: [String: String] { get }
 }
 
 extension DriveV3ServerError {
