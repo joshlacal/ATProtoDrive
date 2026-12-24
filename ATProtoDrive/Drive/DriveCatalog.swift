@@ -265,21 +265,7 @@ struct DriveCatalog: Codable, Equatable, Sendable {
               base.items.keys.allSatisfy({ local.items[$0] != nil && remote.items[$0] != nil }) else {
             throw DriveError.offlineConflict
         }
-        var result = remote
-        var edits = Set<UUID>()
-        for (id, item) in local.items where base.items[id] != item {
-            guard remote.items[id] == base.items[id] || remote.items[id] == item else { throw DriveError.offlineConflict }
-            result.items[id] = item
-            edits.insert(id)
-        }
-        do { try result.validate() }
-        catch DriveError.duplicateName { throw DriveError.offlineConflict }
-        catch DriveError.invalidLocation { throw DriveError.offlineConflict }
-        for (id, item) in result.items where edits.contains(id) || remote.items[id] != base.items[id] {
-            let branch = edits.contains(id) ? local : remote
-            guard result.isTrashed(item) == branch.isTrashed(item) else { throw DriveError.offlineConflict }
-        }
-        return result
+        return try combine(base: base, local: local, remote: remote)
     }
 
     var byteCount: Int64 { items.values.reduce(0) { $0 + ($1.current?.size ?? 0) } }
@@ -528,6 +514,34 @@ struct DriveCatalog: Codable, Equatable, Sendable {
             item.trashedAt = nil
             items[item.id] = item
         }
+    }
+
+    /// Only items in Trash, with everything inside them.
+    mutating func deletePermanently(_ selection: Set<UUID>) throws {
+        guard try roots(of: selection).allSatisfy(isTrashed) else { throw DriveError.missing }
+        items = items.filter { id, item in
+            !selection.contains(id) && !ancestors(of: item).contains { selection.contains($0.id) }
+        }
+    }
+
+    /// Never the current version.
+    mutating func removeVersions(_ versions: Set<UUID>, of id: UUID) throws {
+        guard let item = items[id], versions.isSubset(of: item.versions.map(\.id)) else { throw DriveError.missing }
+        guard let current = item.current, !versions.contains(current.id) else { throw DriveError.invalidData }
+        items[id]?.versions.removeAll { versions.contains($0.id) }
+    }
+
+    /// Leaves every file its current version. Returns the number removed.
+    mutating func removeVersions(before date: Date) -> Int {
+        var removed = 0
+        for (id, item) in items {
+            guard let current = item.current else { continue }
+            let kept = item.versions.filter { $0.id == current.id || $0.date >= date }
+            guard kept.count < item.versions.count else { continue }
+            removed += item.versions.count - kept.count
+            items[id]?.versions = kept
+        }
+        return removed
     }
 
     mutating func addVersion(_ version: DriveVersion, to id: UUID) throws {
