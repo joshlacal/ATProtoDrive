@@ -93,6 +93,26 @@ actor DriveV3Storage: DriveCloudStorage {
         if !unchanged { try? known?.write(next) }
     }
 
+    // MARK: Cleaning up
+
+    private struct Unused: Codable {
+        var checked: Date
+        var contents: [String: Date]
+    }
+
+    /// Once a day, removes contents on the server that nothing has used for a week. `file` keeps the dates.
+    /// Returns nil when it is too early.
+    func cleanUp(seen file: URL, now: Date = Date()) async throws -> DriveCatalog? {
+        var unused = (try? JSONDecoder().decode(Unused.self, from: Data(contentsOf: file))) ?? Unused(checked: .distantPast, contents: [:])
+        guard abs(now.timeIntervalSince(unused.checked)) >= 24 * 60 * 60 else { return nil }
+        unused.checked = now
+        // Also after a failure, which can wait for tomorrow.
+        defer { try? JSONEncoder().encode(unused).writePrivately(to: file) }
+        let next = try await store.removeUnused(on: latest(), seen: &unused.contents, now: now)
+        remember(next)
+        return try next.catalog()
+    }
+
     // MARK: Reading
 
     func blocks(of version: DriveVersion) async throws -> [String] {

@@ -60,6 +60,9 @@ actor DriveReplica: DriveBlockStorage {
     /// For `DriveV3StateFile` and `DriveV3Journal`. The sync lock covers both.
     nonisolated var stateFile: URL { root.appending(path: "server.json") }
     nonisolated var journalFile: URL { root.appending(path: "uploads.json") }
+    private var unusedFile: URL { root.appending(path: "unused.json") }
+    private var freedFile: URL { root.appending(path: "freed") }
+    private static let day: TimeInterval = 24 * 60 * 60
     private static let maxBytes = 2 * DriveFormat.maximumIndexBytes + 4096
 
     init(root: URL, account: String) {
@@ -205,7 +208,7 @@ actor DriveReplica: DriveBlockStorage {
         let parts = try await source.parts(of: version)
         for part in parts {
             try Task.checkCancellation()
-            if await !disk.holds(part.key) { try await disk.put(source.verified(part), key: part.key) }
+            if await !disk.claim(part.key) { try await disk.put(source.verified(part), key: part.key) }
             progress(Int64(part.size))
         }
         try write(parts.map(\.key), of: version)
@@ -343,14 +346,65 @@ actor DriveReplica: DriveBlockStorage {
             }
             try Task.checkCancellation()
             do {
-                let published = merged.items == latest.items ? latest
+                var published = merged.items == latest.items ? latest
                     : try await remote.save(merged, replacing: latest, from: self) { sent, _ in progress(received + sent, total) }
+                // Cleaning up never fails a sync. It moves the revision when it removes something.
+                if let drive = remote as? DriveV3Storage, let cleaned = try? await drive.cleanUp(seen: unusedFile),
+                   cleaned.items == published.items { published = cleaned }
                 let seen = keepsEdits ? before?.dropped ?? [] : []
-                return try finish(before, published, mode: mode, space: remote.v3Space, dropped: seen + dropped)
+                let result = try finish(before, published, mode: mode, space: remote.v3Space, dropped: seen + dropped)
+                try? await freeSpaceIfNeeded(before, published)
+                return result
             } catch DriveError.conflict where attempt < 3 {
                 attempt += 1
             }
         }
+    }
+
+    // MARK: Freeing space
+
+    /// After something was deleted, and once a day for blocks that were too new then.
+    private func freeSpaceIfNeeded(_ before: State?, _ published: DriveCatalog) async throws {
+        func versions(_ catalog: DriveCatalog?) -> Set<UUID> { Set((catalog?.items.values.flatMap(\.versions) ?? []).map(\.id)) }
+        let last = (try? FileManager.default.attributesOfItem(atPath: freedFile.path))?[.modificationDate] as? Date
+        let removed = !versions(before?.base).union(versions(before?.edits)).isSubset(of: versions(published))
+        guard removed || last.map({ abs($0.timeIntervalSinceNow) >= Self.day }) != false else { return }
+        _ = try await free(now: Date())
+        try Data().writePrivately(to: freedFile)
+    }
+
+    /// Removes blocks and lists that neither the drive nor the edits here use. Returns the bytes freed.
+    func freeSpace(now: Date) async throws -> Int64 {
+        let fd = try await lock(wait: .seconds(10))
+        defer { close(fd) }
+        return try await free(now: now)
+    }
+
+    /// Older drives keep everything, since nothing can be deleted from them.
+    private func free(now: Date) async throws -> Int64 {
+        guard let current = try state(), current.space != nil,
+              FileManager.default.fileExists(atPath: lists.path) else { return 0 }
+        // Finder stores blocks before it saves the file that uses them.
+        let date = now - Self.day
+        let versions = current.base.items.values.flatMap(\.versions) + (current.edits?.items.values.flatMap(\.versions) ?? [])
+        let needed = Set(versions.flatMap { [$0.id, $0.copyOf].compactMap { $0 } }.map { "\($0.uuidString).json" })
+        var blocks = Set<String>(), old: [URL] = []
+        for name in try FileManager.default.contentsOfDirectory(atPath: lists.path) where name.hasSuffix(".json") {
+            let file = lists.appending(path: name)
+            let written = (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date
+            if !needed.contains(name), let written, written < date {
+                old.append(file)
+                continue
+            }
+            // Without this list nobody knows which blocks are its own.
+            guard let bytes = try? DiskDriveStorage.readBounded(file, maximum: DriveFormat.maximumIndexBytes),
+                  let list = try? JSONDecoder().decode([String].self, from: bytes),
+                  list.allSatisfy(DriveFormat.isDigest) else { return 0 }
+            blocks.formUnion(list)
+        }
+        // Lists go first, because having one means having its blocks.
+        for file in old { try FileManager.default.removeItem(at: file) }
+        return try await disk.removeBlocks(except: blocks, storedBefore: date)
     }
 
     private func finish(_ before: State?, _ published: DriveCatalog, mode: SyncMode, space: String?,

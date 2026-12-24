@@ -176,6 +176,7 @@ final class DriveBrowser {
     var problem: String?
     var notice: String?
     var dialog: DriveDialog?
+    var deletion: DriveDeletion?
     var preview: URL?
     var previewDirectory: URL?
     var job: UUID?

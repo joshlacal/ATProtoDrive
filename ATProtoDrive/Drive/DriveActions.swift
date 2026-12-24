@@ -74,6 +74,13 @@ extension DriveWorkspace {
         let starred = ids.allSatisfy { model.catalog.items[$0]?.starred == true }
         if model.query.section == .trash {
             Button("Restore", systemImage: "arrow.uturn.backward") { model.selection = ids; model.trashOrRestore() }
+            if model.canDelete, !ids.isEmpty {
+                Divider()
+                Button("Delete Permanently…", systemImage: "trash", role: .destructive) {
+                    model.selection = ids
+                    model.deletion = .items(ids)
+                }
+            }
         } else {
             if let single {
                 if single.isFolder {
@@ -173,6 +180,9 @@ struct DriveInspector: View {
                     Divider()
                     if model.query.section == .trash {
                         Button("Restore", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
+                        if model.canDelete {
+                            Button("Delete Permanently…", systemImage: "trash", role: .destructive) { model.deletion = .items([item.id]) }
+                        }
                     } else {
                         if !item.isFolder {
                             Button("Quick Look", systemImage: "eye") { model.quickLook(item) }

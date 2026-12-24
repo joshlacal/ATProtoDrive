@@ -57,6 +57,7 @@ struct DriveUsageSheet: View {
     let catalog: DriveCatalog
     let location: String
     let usage: DriveUsage
+    var model: DriveBrowser?
     let reveal: (DriveItem) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -69,6 +70,18 @@ struct DriveUsageSheet: View {
             }
             report(usage)
             HStack {
+                if let model, model.canDelete {
+                    Menu("Remove Old Versions") {
+                        ForEach([30, 90, 365], id: \.self) { days in
+                            let old = model.versions(olderThan: days)
+                            Button("Older than \(DriveDeletion.age(days)): \(DriveDeletion.versions(old.count, old.bytes))") {
+                                model.deletion = .versions(days: days, count: old.count, bytes: old.bytes)
+                            }
+                            .disabled(old.count == 0)
+                        }
+                    }
+                    .fixedSize().confirmsDeletion(model)
+                }
                 Spacer()
                 Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
             }
@@ -103,7 +116,7 @@ struct DriveUsageSheet: View {
             if let shared = usage.sharedBytes, shared > 0 {
                 Text("Repeated data counted once  ·  \(size(shared))")
             }
-            Text("These totals describe this library. Actual disk use and server quotas can differ. Moving files to Trash keeps their data.")
+            Text("These totals describe this library. Actual disk use and server quotas can differ. Moving files to Trash keeps their data" + (model?.canDelete == true ? " until you empty it." : "."))
                 .foregroundStyle(.secondary)
         }
         .font(.callout).fixedSize(horizontal: false, vertical: true)

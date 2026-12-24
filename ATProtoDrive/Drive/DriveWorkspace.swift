@@ -111,9 +111,10 @@ struct DriveWorkspace: View {
             model.clearPreview()
             if model.busy == "Preparing preview" { model.cancel() }
         }
+        .confirmsDeletion(model, active: model.dialog == nil)
         .sheet(item: $model.dialog) { dialog in
             if case .usage(let usage) = dialog {
-                DriveUsageSheet(catalog: model.catalog, location: model.readOnly ? "Shared copy" : location, usage: usage) { item in
+                DriveUsageSheet(catalog: model.catalog, location: model.readOnly ? "Shared copy" : location, usage: usage, model: model) { item in
                     navigate(item.parent, selecting: item.id)
                 }
             } else {
@@ -300,6 +301,10 @@ struct DriveWorkspace: View {
                     Menu { actions(model.selection) } label: { Image(systemName: "ellipsis.circle") }
                         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                         .accessibilityLabel("Selection actions")
+                }
+                if model.query.section == .trash, model.canDelete {
+                    Button("Empty Trash…", systemImage: "trash") { model.deletion = .trash(model.trashCount) }
+                        .disabled(model.trashCount == 0 || model.busy != nil)
                 }
                 Menu {
                     Picker("Type", selection: $model.query.filter) {

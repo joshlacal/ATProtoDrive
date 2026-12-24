@@ -78,7 +78,11 @@ extension DriveWorkspace {
             return true
         } isTargeted: { dropTarget = $0 }
         .onDeleteCommand {
-            guard !searching, !model.readOnly, !model.selection.isEmpty, model.query.section != .trash else { return }
+            guard !searching, !model.readOnly, !model.selection.isEmpty else { return }
+            guard model.query.section != .trash else {
+                if model.canDelete, model.busy == nil { model.deletion = .items(model.selection) }
+                return
+            }
             model.trashOrRestore()
         }
         .onKeyPress(.space) {

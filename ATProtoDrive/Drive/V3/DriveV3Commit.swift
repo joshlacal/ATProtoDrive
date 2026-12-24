@@ -164,6 +164,23 @@ extension DriveV3Store {
         return state
     }
 
+    /// Deletes contents that this Mac has seen unused for a week, such as those of an upload that never finished.
+    /// The deletion moves the head, so it fails if another Mac starts using one meanwhile.
+    func removeUnused(on state: DriveV3State, seen: inout [String: Date], now: Date) async throws -> DriveV3State {
+        // An item this app can't read may use any of them.
+        guard state.newerItems == 0 else { return state }
+        let used = state.contentDigests
+        let unused = Set(try await host.list(.content, values: false).map(\.key)).filter { used[$0] == nil }
+        // A date from a clock that ran ahead must not delay this.
+        let known = seen
+        seen = Dictionary(uniqueKeysWithValues: unused.map { ($0, min(known[$0] ?? now, now)) })
+        let old = Set(seen.filter { now.timeIntervalSince($0.value) >= 7 * 24 * 60 * 60 }.keys)
+        guard !old.isEmpty else { return state }
+        let next = try await commit(DriveV3Edits(put: [], remove: [], contents: [], dropContents: old), on: state)
+        for key in old { seen[key] = nil }
+        return next
+    }
+
     private func store(_ batch: DriveV3Batch, on state: DriveV3State, _ keys: DriveV3Keys) async throws -> DriveV3State {
         // A batch that moves the head fails by itself when the head has moved.
         if !batch.movesHead { try await requireCurrent(state) }

@@ -241,7 +241,7 @@ actor DiskDriveStorage: DriveBlockStorage {
             throw DriveError.invalidBlock
         }
         let url = objects.appendingPathComponent(key)
-        if let existing = try? Self.readBounded(url, maximum: DriveFormat.blockSize), existing == data { return }
+        if let existing = try? Self.readBounded(url, maximum: DriveFormat.blockSize), existing == data, renew(url) { return }
         try Self.makePrivateDirectory(objects)
         try data.write(to: url, options: .atomic)
     }
@@ -254,6 +254,45 @@ actor DiskDriveStorage: DriveBlockStorage {
     }
 
     func holds(_ key: String) -> Bool { (try? get(key)) != nil }
+
+    /// As if the block had just been stored, so `removeBlocks` leaves it for whoever is about to use it.
+    func claim(_ key: String) -> Bool { holds(key) && renew(objects.appendingPathComponent(key)) }
+
+    private func renew(_ url: URL) -> Bool {
+        (try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)) != nil
+    }
+
+    /// Removes blocks last stored before `date`. Returns how many bytes that freed.
+    func removeBlocks(except needed: Set<String>, storedBefore date: Date) throws -> Int64 {
+        guard FileManager.default.fileExists(atPath: objects.path) else { return 0 }
+        func modified(_ url: URL) -> Date? {
+            (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        }
+        let prefix = ".removing-"
+        var freed: Int64 = 0
+        for name in try FileManager.default.contentsOfDirectory(atPath: objects.path) {
+            try Task.checkCancellation()
+            let url = objects.appendingPathComponent(name)
+            if name.hasPrefix(prefix) {
+                // Left by an interruption.
+                if let age = modified(url), age < date { try? FileManager.default.removeItem(at: url) }
+                continue
+            }
+            guard DriveFormat.isDigest(name), !needed.contains(name), let age = modified(url), age < date else { continue }
+            // Another process may store the same block right now. Once it is set aside, that process either has made
+            // it new, which shows here, or finds nothing and writes it again.
+            let aside = objects.appendingPathComponent(prefix + name)
+            guard rename(url.path, aside.path) == 0 else { continue }
+            if let age = modified(aside), age >= date {
+                if renamex_np(aside.path, url.path, UInt32(RENAME_EXCL)) != 0 { try? FileManager.default.removeItem(at: aside) }
+                continue
+            }
+            let size = (try? FileManager.default.attributesOfItem(atPath: aside.path))?[.size] as? Int64 ?? 0
+            try FileManager.default.removeItem(at: aside)
+            freed += size
+        }
+        return freed
+    }
 
     func contains(_ version: DriveVersion) -> Bool {
         guard let blocks = version.blocks else { return false }
