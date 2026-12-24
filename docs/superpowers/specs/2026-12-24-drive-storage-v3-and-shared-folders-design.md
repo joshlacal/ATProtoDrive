@@ -330,7 +330,7 @@ Each shared item carries a **version vector**: how many edits by each person it 
 **Other conflicts**
 
 - Two items with the same name both show. The one with the higher item ID gets a number.
-- If concurrent moves put two folders inside each other, the one with the higher ID moves to the top of the shared folder.
+- Concurrent moves can put folders inside each other in a loop of any length, such as A in B, B in C and C in A. In each loop, the folder with the highest ID moves to the top of the shared folder, and the others stay where they were put. A folder has one parent, so it can be in only one loop, and every Mac gets the same result.
 - An item whose folder was deleted moves to the top of the shared folder.
 
 **Deletion**
@@ -425,6 +425,7 @@ The design holds. Swan needs a fix before deleting files frees any space there. 
 - A 100 MiB upload makes 27 blob uploads, one batch and at most five other requests.
 - An unchanged drive makes one request per check.
 - Tests cover a lost response at every step of §6.3, and an interruption after every step of §7.
+- Tests merge folder loops made by two and by three people, in every order. Each Mac shows the same folders, and all of them can be reached from the top.
 - A mock host that omits, swaps, replays or rolls back any record is refused, and nothing is uploaded in response.
 - For any order of the same edits by three people, every Mac computes an identical folder and no contents are lost.
 - After removal, a test client holding every old key can't open anything written by a Mac that has seen the new key. A write that races the removal is sealed again.
