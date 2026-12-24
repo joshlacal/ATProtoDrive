@@ -104,12 +104,6 @@ struct SpaceDriveStorage: DriveBlockStorage {
         return try await encryptionDescriptor() != nil
     }
 
-    /// Only for a Space the owner has just created without encryption.
-    func forgetEncryption() throws {
-        try vaultStore.removeRecoveryCode(for: spaceURI)
-        try vaultStore.setVaultState(nil, for: spaceURI)
-    }
-
     func storedRecoveryCode() -> String? {
         guard !spaceURI.isEmpty else { return nil }
         return vaultStore.recoveryCode(for: spaceURI)

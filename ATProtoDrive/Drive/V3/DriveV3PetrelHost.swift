@@ -73,7 +73,7 @@ struct DriveV3PetrelHost: DriveV3Host {
             let expected = try space.recordURI(authorDID: space.spaceDID, collection: kind.collection, recordKey: key)
             guard found.uri == expected else { throw DriveError.invalidData }
             return found.value
-        } catch let error as any DriveV3ServerError where ["RecordNotFound", "RepoNotFound"].contains(error.name) {
+        } catch let error as any DriveV3ServerError where ["RecordNotFound", "RepoNotFound", "SpaceNotFound"].contains(error.name) {
             return nil
         }
     }

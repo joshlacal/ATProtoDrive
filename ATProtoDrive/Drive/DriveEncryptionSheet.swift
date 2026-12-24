@@ -53,7 +53,7 @@ struct DriveEncryptionSheet: View {
         }
         .alert("Lock My Drive on this Mac?", isPresented: $confirmingLock) {
             Button("Lock on This Mac", role: .destructive) {
-                model.lockVaultLocally()
+                Task { await model.lockVaultLocally() }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
@@ -66,7 +66,7 @@ struct DriveEncryptionSheet: View {
         Text("Every file, folder name, version history entry, and catalog revision stored in your personal Space is encrypted on this Mac before upload using Labyrinth v1.1 (AES-256-DNDK-GCM) with keyed record identifiers.")
             .foregroundStyle(.secondary)
 
-        if let space = model.spaceStorage {
+        if let space = model.cloud {
             VStack(alignment: .leading, spacing: 6) {
                 LabeledContent("Suite", value: DriveSpaceVaultDescriptor.suiteName)
                 LabeledContent("Space") {
@@ -118,7 +118,7 @@ struct DriveEncryptionSheet: View {
         } else {
             HStack {
                 Button("Reveal Recovery Code", systemImage: "key") {
-                    revealedCode = model.storedRecoveryCode()
+                    Task { revealedCode = await model.storedRecoveryCode() }
                 }
                 Spacer()
                 Button("Lock on This Mac…", systemImage: "lock", role: .destructive) {

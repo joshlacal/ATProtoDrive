@@ -170,3 +170,16 @@ Needs Josh: the live sign-in metadata must list `blob:application/octet-stream` 
 Because: the interface, Finder and backups already share one storage boundary, so changing it once is safer than teaching each of them about v3. Rejected: a staging folder for pushed blocks, for the reasons above. Also rejected: one plan for both stages, because a mistake in moving can cost people files and deserves its own review.
 
 Reversible until: a build that creates v3 drives ships. Override by: changing either plan before it is carried out.
+
+## 2026-12-24 · ATProtoDrive · How the app picks and creates a drive
+
+Chose (provisional):
+
+- **New drives are always encrypted.** The setup screen no longer offers an unencrypted Space. Older drives keep working and can still be encrypted in place.
+- **An offline copy of an older drive opens without asking the server which format the account uses.** This keeps it usable offline. The plan for moving existing drives must handle one that was moved on another Mac.
+- **Creating a drive checks again for an older one first** and stops if it finds one.
+- **An import that stops partway keeps what arrived** and shows how many of the items were saved.
+
+Because: the storage format is encrypted by design, and nobody should end up with two drives by accident. Rejected: a separate record of which drive each account uses, because the shared Keychain already holds that.
+
+Reversible until: a build that creates v3 drives ships. Override by: changing `DriveLocator.swift`, `DriveSpaces.swift` or the setup view in `DriveWorkspace.swift` before then.

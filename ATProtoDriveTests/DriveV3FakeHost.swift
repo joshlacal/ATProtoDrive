@@ -29,6 +29,7 @@ actor DriveV3FakeHost: DriveV3Host {
     private var beforeApply: (@Sendable () async throws -> Void)?
     private var beforeEveryApply: (@Sendable () async throws -> Void)?
     private var policyFails = false
+    private var spaceMissing = false
     private var uploading = 0
     private var uploadsLeft = Int.max
     private var uploadsAllowed = true
@@ -51,6 +52,7 @@ actor DriveV3FakeHost: DriveV3Host {
     func beforeEachApply(_ action: (@Sendable () async throws -> Void)?) { beforeEveryApply = action }
     func forgetLog() { forgetsLog = true }
     func failPolicy() { policyFails = true }
+    func removeSpace() { spaceMissing = true }
     func setMaximumBlobBytes(_ count: Int) { maximumBlobBytes = count }
     func setMaximumUploads(_ count: Int) { maximumUploads = count }
     func setBusyUploads(_ count: Int) { busyUploads = count }
@@ -81,6 +83,7 @@ actor DriveV3FakeHost: DriveV3Host {
 
     func checkPolicy() throws {
         requests.append("policy")
+        if spaceMissing { throw DriveError.notConfigured }
         if policyFails { throw DriveError.wrongPolicy }
     }
 

@@ -55,6 +55,9 @@ actor DriveV3Storage: DriveCloudStorage {
 
     func newerItems() async throws -> Int { try await latest().newerItems }
 
+    /// The newest catalog already received. Asks the server nothing.
+    func lastSeen() -> DriveCatalog? { try? state?.catalog() }
+
     func isEncrypted() -> Bool { true }
 
     func unlock(with recoveryCode: String) async throws { try await store.unlock(recoveryCode: recoveryCode) }

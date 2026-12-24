@@ -13,7 +13,6 @@ struct DriveWorkspace: View {
     @FocusState var searching: Bool
     @State var dropTarget = false
     @State var lastSelection: UUID?
-    @State private var encryptOnSetup = true
     @State private var setupRecoveryCode: String?
     @State private var setupConfirmedSaved = false
     @State private var unlockCode = ""
@@ -48,8 +47,10 @@ struct DriveWorkspace: View {
                 if model.loaded {
                     fileToolbar
                     Divider()
-                    if let problem = model.problem { banner(problem, failed: true) }
-                    if let notice = model.notice { banner(notice, failed: false) }
+                    if let problem = model.problem { banner(problem, failed: true) { model.problem = nil } }
+                    if let notice = model.notice { banner(notice, failed: false) { model.notice = nil } }
+                    if let note = model.droppedNote { banner(note, failed: true) { Task { await model.dismissDropped() } } }
+                    if let note = model.newerItemsNote { banner(note, failed: true, dismiss: nil) }
                     itemsArea
                     Divider()
                     statusBar
@@ -66,7 +67,7 @@ struct DriveWorkspace: View {
                         Button("Try Again") { Task { await model.load() } }
                     }
                 } else {
-                    ProgressView("Opening \(location)…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                    ProgressView(model.waitingLabel ?? "Opening \(location)…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
@@ -158,26 +159,14 @@ struct DriveWorkspace: View {
 
     private var setup: some View {
         ContentUnavailableView {
-            Label("Set up My Drive", systemImage: encryptOnSetup ? "lock.icloud" : "icloud")
+            Label("Set up My Drive", systemImage: "lock.icloud")
         } description: {
             VStack(spacing: 12) {
                 Text("Create a personal Space for \(model.account?.handle ?? "your account"). Only this account can open it through Drive.")
-                Toggle(isOn: $encryptOnSetup) {
-                    Text("End-to-end encrypt with Labyrinth")
-                        .fontWeight(.medium)
-                }
-                .onChange(of: encryptOnSetup) { _, on in
-                    if !on {
-                        setupRecoveryCode = nil
-                        setupConfirmedSaved = false
-                    }
-                }
-                Text(encryptOnSetup
-                     ? "Every file, folder name, version, and index revision is encrypted before upload. Save the generated recovery code separately — losing it can make your drive unrecoverable."
-                     : "Ordinary Space files are readable by your hosting server.")
+                Text("Files, folder names and versions are encrypted on this Mac before they are uploaded. You need a recovery code to open your drive on another device. If you lose the code and this Mac, nobody can recover your files.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                if let setupRecoveryCode, encryptOnSetup {
+                if let setupRecoveryCode {
                     VStack(alignment: .leading, spacing: 8) {
                         Text(setupRecoveryCode)
                             .font(.body.monospaced())
@@ -201,17 +190,15 @@ struct DriveWorkspace: View {
                 if let error = model.problem { Text(error).foregroundStyle(.red) }
             }.frame(maxWidth: 460)
         } actions: {
-            if let label = model.busy {
+            if let label = model.busyLabel {
                 ProgressView(label).controlSize(.small)
-            } else if encryptOnSetup {
+            } else {
                 if let setupRecoveryCode {
-                    Button("Create Encrypted My Drive") {
-                        model.createPersonal(encrypted: true, recoveryCode: setupRecoveryCode)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!setupConfirmedSaved)
+                    Button("Create My Drive") { model.createPersonal(recoveryCode: setupRecoveryCode) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!setupConfirmedSaved)
                 } else {
-                    Button("Create Encrypted My Drive…") {
+                    Button("Create My Drive…") {
                         do {
                             setupRecoveryCode = try DriveSpaceCipher.generateRecoveryCode()
                             setupConfirmedSaved = false
@@ -222,22 +209,21 @@ struct DriveWorkspace: View {
                     .buttonStyle(.borderedProminent)
                 }
                 Button("Refresh") { Task { await model.load() } }
-            } else {
-                Button("Create Personal Space") { model.createPersonal(encrypted: false) }.buttonStyle(.borderedProminent)
-                Button("Refresh") { Task { await model.load() } }
             }
         }
         .onDisappear { setupRecoveryCode = nil }
     }
 
-    private func banner(_ message: String, failed: Bool) -> some View {
+    private func banner(_ message: String, failed: Bool, dismiss: (() -> Void)?) -> some View {
         HStack {
             Image(systemName: failed ? "exclamationmark.circle" : "checkmark.circle.fill")
                 .foregroundStyle(failed ? Color.orange : Color.green)
             Text(message).textSelection(.enabled).lineLimit(3)
             Spacer()
-            Button("Dismiss", systemImage: "xmark") { if failed { model.problem = nil } else { model.notice = nil } }
-                .labelStyle(.iconOnly).buttonStyle(.plain)
+            if let dismiss {
+                Button("Dismiss", systemImage: "xmark", action: dismiss)
+                    .labelStyle(.iconOnly).buttonStyle(.plain)
+            }
         }
         .padding(.horizontal, 16).padding(.vertical, 8)
         .background(.quaternary.opacity(0.5))

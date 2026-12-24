@@ -75,6 +75,15 @@
             window.setContentSize(NSSize(width: 900, height: 548))
             try await capture(personalView, name: "Offline My Drive")
 
+            let newLibrary = DriveLibrary(root: folder.root.appendingPathComponent("New"))
+            let newDrive = try DriveV3Desk(DriveV3FakeHost(), in: folder.root).storage()
+            let setup = NSHostingView(rootView: DriveWorkspace(session: cloudSession, refreshToken: 0, storage: newDrive,
+                                                               library: newLibrary, queue: queue, account: account)
+                .environment(accountStore).environment(backups).defaultAppStorage(preferences))
+            window.contentView = setup
+            window.setContentSize(NSSize(width: 900, height: 548))
+            try await capture(setup, name: "Set up My Drive")
+
             let sharedModel = DriveBrowser(storage: remote, library: library, account: account, queue: queue)
             await sharedModel.load(synchronize: false)
             let sharedFolder = try XCTUnwrap(sharedModel.catalog.items.values.first { $0.name == "Design" })

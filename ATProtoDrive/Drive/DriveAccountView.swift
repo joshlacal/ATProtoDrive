@@ -69,12 +69,8 @@ struct DriveAccountView: View {
             } else {
                 shares
             }
-        } else if let storage = try? DriveSpaces(account: account).personal() {
-            DriveWorkspace(session: session, refreshToken: refreshToken, storage: storage, library: library,
-                           queue: queue, account: account)
         } else {
-            ContentUnavailableView("Cannot Open My Drive", systemImage: "icloud.slash",
-                                   description: Text("Reconnect your account to continue."))
+            DrivePersonalView(account: account, session: session, refreshToken: refreshToken, library: library, queue: queue)
         }
     }
 
@@ -157,6 +153,50 @@ struct DriveAccountView: View {
             session.navigate(to: path)
         } catch {
             self.error = "Enter the full address of a shared ATProtoDrive copy."
+        }
+    }
+}
+
+/// Finds which kind of drive the account has before showing it.
+private struct DrivePersonalView: View {
+    private struct Attempt: Equatable {
+        var number = 0
+        var refresh: Int
+    }
+
+    let account: AccountStore.Account
+    let session: BrowserSession
+    let refreshToken: Int
+    let library: DriveLibrary
+    let queue: TransferQueue
+    @State private var storage: (any DriveCloudStorage)?
+    @State private var problem: String?
+    @State private var retries = 0
+
+    var body: some View {
+        Group {
+            if let storage = storage ?? library.openDrive(for: account) {
+                DriveWorkspace(session: session, refreshToken: refreshToken, storage: storage, library: library,
+                               queue: queue, account: account)
+            } else if let problem {
+                ContentUnavailableView {
+                    Label("Cannot Open My Drive", systemImage: "icloud.slash")
+                } description: {
+                    Text(problem)
+                } actions: {
+                    Button("Try Again") { retries += 1 }
+                }
+            } else {
+                ProgressView("Opening My Drive…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task(id: Attempt(number: retries, refresh: refreshToken)) {
+            guard storage == nil else { return }
+            problem = nil
+            do {
+                storage = try await library.cloudDrive(for: account)
+            } catch is CancellationError {
+            } catch { problem = DriveBrowser.describe(error) }
         }
     }
 }

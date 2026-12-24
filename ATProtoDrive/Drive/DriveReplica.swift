@@ -120,6 +120,9 @@ actor DriveReplica: DriveBlockStorage {
 
     func snapshot() throws -> Snapshot? { try state()?.snapshot }
 
+    /// Whether this is a copy of a drive in the format before storage v3.
+    func copiesCurrentDrive() throws -> Bool { try state().map { $0.space == nil } ?? false }
+
     func syncMode() throws -> SyncMode? { try state()?.effectiveMode }
 
     func baseRevision() throws -> Int? { try state()?.base.revision }

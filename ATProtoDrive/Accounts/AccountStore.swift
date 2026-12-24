@@ -61,6 +61,10 @@ public final class AccountStore {
             self.credentials = credentials
             self.authMode = authMode
         }
+
+        func canUpload() async -> Bool {
+            DriveSharedAuthClient.canUpload(await client.getGrantedScopes(for: id))
+        }
     }
 
     struct PersistedAccount: Codable {
@@ -109,7 +113,7 @@ public final class AccountStore {
     /// False for an account that signed in before Drive asked to upload. Reconnecting adds the permission.
     func canUpload(_ did: String) async -> Bool {
         guard let account = account(for: did) else { return false }
-        return DriveSharedAuthClient.canUpload(await account.client.getGrantedScopes(for: did))
+        return await account.canUpload()
     }
 
     /// Resolves the specific owning account for a given space item.
@@ -373,9 +377,7 @@ public final class AccountStore {
         }
         userDefaults.removeObject(forKey: SpaceListModel.customSpacesKey(for: id))
         if userDefaults === UserDefaults.standard && !DriveSharedContainer.isTestingOrFixtureEnvironment() {
-            if let ref = try? SpaceRef(spaceDID: id, spaceType: SpaceDriveStorage.personalType, skey: "self") {
-                try? KeychainDriveVaultKeyStore().removeRecoveryCode(for: ref.uriString())
-            }
+            DriveLocator.forgetCodes(for: id, in: KeychainDriveVaultKeyStore())
         }
         savePersistedAccounts()
         await onAccountRemoved?(id)

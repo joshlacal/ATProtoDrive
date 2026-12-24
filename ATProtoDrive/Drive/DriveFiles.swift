@@ -1,6 +1,16 @@
 import Darwin
 import Foundation
 
+/// A storage v3 drive saves a large import in steps. What arrived before a failure stays.
+struct DriveImportError: LocalizedError {
+    let saved: Int
+    let total: Int
+    let reason: any Error
+
+    var progress: String { "Saved \(saved) of \(total) items." }
+    var errorDescription: String? { "\(progress) \(reason.localizedDescription)" }
+}
+
 enum DriveFiles {
     /// Compare the actual open file, not URL's cached metadata. The device and
     /// inode detect replacement, while nanosecond times catch a same-size edit.
@@ -76,9 +86,19 @@ enum DriveFiles {
         // Hashing is the quick part, so it fills the first tenth of the bar.
         let result = try await index(urls, into: parent, catalog: catalog, replacing: fileID) { done, total in progress(done / 10, total) }
         let bytes = result.inputs.reduce(Int64(0)) { $0 + $1.size }
-        let saved = try await storage.save(result.catalog, replacing: catalog, from: result.content) { done, total in
-            let share = total.map { $0 > 0 ? Double(done) / Double($0) : 1 } ?? 0
-            progress(bytes / 10 + Int64(Double(bytes - bytes / 10) * share), bytes)
+        let saved: DriveCatalog
+        do {
+            saved = try await storage.save(result.catalog, replacing: catalog, from: result.content) { done, total in
+                let share = total.map { $0 > 0 ? Double(done) / Double($0) : 1 } ?? 0
+                progress(bytes / 10 + Int64(Double(bytes - bytes / 10) * share), bytes)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let new = Set(result.catalog.items.keys).subtracting(catalog.items.keys)
+            let arrived = await (storage as? DriveV3Storage)?.lastSeen()?.items.keys.filter(new.contains).count ?? 0
+            guard arrived > 0 else { throw error }
+            throw DriveImportError(saved: arrived, total: new.count, reason: error)
         }
         progress(bytes, bytes)
         return DriveChange(saved, result.selection)

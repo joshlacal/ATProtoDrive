@@ -288,7 +288,7 @@ extension DriveWorkspace {
                     ProgressView(value: Double(job.bytesCompleted), total: Double(total)).frame(width: 100)
                     Text(ByteCountFormatter.string(fromByteCount: job.bytesCompleted, countStyle: .file))
                 } else { ProgressView().controlSize(.small) }
-                Text(busy + "…")
+                Text(model.waitingLabel ?? busy + "…")
                 Button("Cancel") { model.cancel() }.buttonStyle(.link)
             } else {
                 Text("\(visible.count) \(visible.count == 1 ? "item" : "items")")

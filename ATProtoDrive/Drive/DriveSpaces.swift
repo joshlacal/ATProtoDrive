@@ -12,22 +12,20 @@ struct DriveSpaces: Sendable {
     }
 
     func personal() throws -> SpaceDriveStorage {
-        try storage(for: SpaceRef(spaceDID: account.id, spaceType: SpaceDriveStorage.personalType, skey: "self"),
+        try storage(for: DriveLocator.currentSpace(account.id),
                     access: .personal, vaultStore: KeychainDriveVaultKeyStore())
     }
 
-    func createPersonal(encrypted: Bool = false, recoveryCode: String? = nil) async throws -> SpaceDriveStorage {
-        let ref = try await create(type: SpaceDriveStorage.personalType, key: "self", policy: .personal)
-        let drive = try storage(for: ref, access: .personal, vaultStore: KeychainDriveVaultKeyStore())
-        try await drive.checkPolicy()
-        if encrypted {
-            let code = try recoveryCode ?? DriveSpaceCipher.generateRecoveryCode()
-            try await drive.initializeEncryption(recoveryCode: code)
-        } else {
-            // The owner chose an unencrypted Space to replace any earlier one.
-            try drive.forgetEncryption()
-        }
-        return drive
+    /// Makes the Space for a new storage v3 drive, then the drive in it.
+    func createPersonal(_ drive: DriveV3Storage, recoveryCode: String) async throws {
+        let ref = try DriveLocator.v3Space(account.id)
+        guard drive.spaceURI == ref.uriString() else { throw DriveError.accountChanged }
+        let creation = DriveCreation(
+            locator: .live(client: account.client, did: account.id),
+            canUpload: { await account.canUpload() },
+            createSpace: { _ = try await create(type: ref.spaceType, key: ref.skey, policy: .personal) }
+        )
+        try await creation.create(drive, recoveryCode: recoveryCode)
     }
 
     func openShare(_ address: String) throws -> SpaceDriveStorage {

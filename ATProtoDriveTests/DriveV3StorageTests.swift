@@ -142,11 +142,14 @@ struct DriveV3StorageTests {
         await host.beforeEachApply {
             if await applies.next() == 3 { try await author.put([DriveV3Author.folder("Elsewhere")]) }
         }
-        await #expect(throws: DriveError.conflict) {
+        let failure = try #require(await #expect(throws: DriveImportError.self) {
             try await DriveFiles.importItems([many], into: nil, catalog: empty, storage: storage)
-        }
+        })
         await host.beforeEachApply(nil)
         let left = try await storage.load()
+        // 300 files, their 3 folders and the one holding them. The folder from someone else is not counted.
+        #expect(failure.reason as? DriveError == .conflict)
+        #expect(failure.saved == left.items.count - 1 && failure.total == 304)
         let names = left.items.values.filter { !$0.isFolder }.map(\.name)
         #expect(!names.isEmpty && names.count < 300)
         #expect(Set(names).count == names.count)

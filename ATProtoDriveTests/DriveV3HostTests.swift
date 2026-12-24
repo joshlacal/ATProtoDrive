@@ -84,7 +84,7 @@ struct DriveV3HostTests {
     }
 }
 
-private struct DriveV3StubCalls: DriveV3Calls {
+struct DriveV3StubCalls: DriveV3Calls {
     var onListRecords: @Sendable (ComAtprotoSpaceListRecords.Parameters) throws -> ComAtprotoSpaceListRecords.Output = { _ in throw DriveError.offline }
     var onGetRecord: @Sendable (ComAtprotoSpaceGetRecord.Parameters) throws -> ComAtprotoSpaceGetRecord.Output = { _ in throw DriveError.offline }
     var onListRepoOps: @Sendable (ComAtprotoSpaceListRepoOps.Parameters) throws -> ComAtprotoSpaceListRepoOps.Output = { _ in throw DriveError.offline }

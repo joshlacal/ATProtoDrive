@@ -1,4 +1,5 @@
 import Foundation
+import Petrel
 import Testing
 @testable import ATProtoDrive
 
@@ -205,5 +206,109 @@ struct DriveExperienceTests {
         #expect(try Data(contentsOf: target.root.appendingPathComponent("Story.md")) == Data("draft".utf8))
         #expect(try await library.disk.load() == latest.catalog)
         #expect(try await DriveFiles.read(item.versions[1], from: library.disk, maximum: 20) == Data("published".utf8))
+    }
+
+    // MARK: Storage v3
+
+    @MainActor private func finish(_ browser: DriveBrowser) async throws {
+        let clock = ContinuousClock(), timeout = clock.now.advanced(by: .seconds(30))
+        while browser.busy != nil && clock.now < timeout { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(browser.busy == nil)
+    }
+
+    @MainActor @Test func aFailedImportShowsWhatArrived() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let host = DriveV3FakeHost(), code = try DriveSpaceCipher.generateRecoveryCode()
+        let storage = try DriveV3Desk(host, in: folder.root).storage()
+        _ = try await storage.create(recoveryCode: code)
+        let browser = DriveBrowser(storage: storage, library: DriveLibrary(root: folder.root.appending(path: "Library")), queue: .inMemory())
+        await browser.load()
+        let urls = try (0..<300).map { try folder.file("File \($0).txt", bytes: Data("file \($0)".utf8)) }
+
+        let applies = DriveV3Count(), lost = URLError(.notConnectedToInternet)
+        await host.beforeEachApply { if await applies.next() > 2 { throw lost } }
+        browser.importFiles(urls)
+        try await finish(browser)
+        let arrived = await host.stored(.item).count
+        #expect(arrived > 0 && arrived < 300)
+        #expect(browser.problem == "Saved \(arrived) of 300 items. \(lost.localizedDescription)")
+        #expect(browser.visible.count == arrived)
+
+        // The rest can follow without starting over.
+        await host.beforeEachApply(nil)
+        let shown = Set(browser.visible.map(\.name))
+        browser.importFiles(urls.filter { !shown.contains($0.lastPathComponent) })
+        try await finish(browser)
+        #expect(browser.problem == nil)
+        #expect(browser.visible.count == 300)
+    }
+
+    @MainActor @Test func itemsFromANewerAppAreMentioned() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let host = DriveV3FakeHost(), code = try DriveSpaceCipher.generateRecoveryCode()
+        let storage = try DriveV3Desk(host, in: folder.root).storage()
+        _ = try await storage.create(recoveryCode: code)
+        let browser = DriveBrowser(storage: storage, library: DriveLibrary(root: folder.root.appending(path: "Library")), queue: .inMemory())
+        await browser.load()
+        #expect(browser.newerItemsNote == nil)
+
+        let author = try await DriveV3Author(host, code: code)
+        func link() -> DriveV3Entry {
+            let id = UUID()
+            return .unknown(id: id, plain: Data(#"{"id":"\#(id.uuidString)","kind":"link"}"#.utf8))
+        }
+        try await author.put([link()])
+        await browser.load()
+        #expect(browser.newerItemsNote == "1 item was made with a newer version of ATProtoDrive. Update the app to see it.")
+        try await author.put([link()])
+        await browser.load()
+        #expect(browser.newerItemsNote == "2 items were made with a newer version of ATProtoDrive. Update the app to see them.")
+    }
+
+    @MainActor @Test func aWaitSaysWhenItEnds() throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        #expect(browser.busyLabel == nil)
+        browser.busy = "Uploading files"
+        #expect(browser.busyLabel == "Uploading files")
+        let until = Date.now.addingTimeInterval(600)
+        library.setWaiting(until, for: nil)
+        #expect(browser.busyLabel == "Waiting for your server until \(DriveError.time(until))")
+        library.setWaiting(nil, for: nil)
+        #expect(browser.busyLabel == "Uploading files")
+    }
+
+    @MainActor @Test func droppedEditsAreNamedUntilDismissed() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let owner = "did:plc:alice"
+        let host = DriveV3FakeHost(), code = try DriveSpaceCipher.generateRecoveryCode()
+        let storage = try DriveV3Desk(host, in: folder.root).storage()
+        let empty = try await storage.create(recoveryCode: code)
+        let made = try await DriveFiles.text("one", named: "One.txt", parent: nil, catalog: empty, storage: storage)
+        let id = try #require(made.selection.first)
+
+        let library = DriveLibrary(root: folder.root.appending(path: "Library")), replica = library.replica(for: owner)
+        let before = try await replica.sync(with: storage, owner: owner, enable: true, downloadAllBlocks: false).catalog
+        var draft = before
+        try draft.rename(id, to: "Mine.txt")
+        _ = try await replica.save(draft, replacing: before)
+        try await DriveV3Author(host, code: code).put([DriveV3Item](), remove: [id])
+
+        let client = await ATProtoClient(baseURL: URL(string: "https://example.com")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let account = AccountStore.Account(id: owner, handle: "alice.test", client: client,
+                                           credentials: SpaceCredentialManager(client: client, resolver: resolver), authMode: .cab)
+        let browser = DriveBrowser(storage: storage, library: library, account: account, queue: .inMemory())
+        await browser.load()
+        try await finish(browser)
+        #expect(browser.droppedNote == "Mine.txt was deleted on another device, so your changes to it could not be kept.")
+        await browser.dismissDropped()
+        #expect(browser.droppedNote == nil)
+        #expect(try await replica.snapshot()?.dropped.isEmpty == true)
     }
 }
