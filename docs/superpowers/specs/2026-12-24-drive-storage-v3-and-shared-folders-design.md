@@ -240,7 +240,7 @@ Calculated from the reference limits in §4, not measured.
 
 | Action | Today | v3 |
 |---|---|---|
-| Rename in a 10,000-file drive | About 7.5 MB, 21 records | About 2 KB, 6 points |
+| Rename in a 10,000-file drive | About 7.5 MB, 21 records | Under 3 KB, 6 points |
 | Renames per hour, same drive | About 80 | About 830 |
 | Save a small file | Contents plus the whole list | Contents plus 9 points |
 | Upload 100 MiB | 267 records, about 530 requests | 27 blobs and one commit |
