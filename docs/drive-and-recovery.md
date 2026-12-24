@@ -129,6 +129,22 @@ xcrun xcresulttool export attachments --path "$RESULT_BUNDLE" --output-path "$NE
 python3 script/test_recovery.py DriveLabyrinth/target/release/atd-recover "$NEW_ATTACHMENTS_DIRECTORY"
 ```
 
+### Package a recovery kit
+
+The [kit builder](../script/package_recovery.py) collects three already tested readers, the same guide and sample as the app, [offline instructions](recovery-kit.txt), project licenses and checksums. Run it on macOS with Python 3 and the `file` utility. Keep the newly created archive on a separate device. Use trusted inputs and keep a trusted copy of the outer checksum elsewhere.
+
+1. Build `atd-recover` with the optional Cargo feature above for each processor. Combine the tested `aarch64-apple-darwin` and `x86_64-apple-darwin` builds with `xcrun lipo -create` and sign the resulting universal executable for local use. For Linux use static builds for `aarch64-unknown-linux-musl` and `x86_64-unknown-linux-musl`.
+2. Under an input directory named `readers`, place the final binaries at `macOS/atd-recover`, `Linux-arm64/atd-recover` and `Linux-x86_64/atd-recover`. The script checks file types and architecture labels. It refuses symlinks and existing output archives. It does not sign, publish or run the executables.
+3. From the repository root, create the kit, unpack it in a new folder and check the contents. Test the Linux binaries on their target systems with the included practice file.
+
+```sh
+python3 script/package_recovery.py readers RecoveryKit.zip
+ditto -x -k RecoveryKit.zip checked-kit
+(cd checked-kit/RecoveryKit && shasum -a 256 -c SHA256SUMS)
+python3 script/test_recovery.py checked-kit/RecoveryKit/macOS/atd-recover \
+    checked-kit/RecoveryKit/Practice.atdlock
+```
+
 The [standalone recovery decision](DECISIONS.md#2026-12-24--atprotodrive--standalone-file-recovery) explains the scope and optional dependencies.
 
 ## Storage and compatibility

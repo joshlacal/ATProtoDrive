@@ -1,4 +1,4 @@
-"""Exercise the independent reader against a synthetic Swift writer attachment."""
+"""Exercise the independent reader against a synthetic Swift writer attachment or bundled practice archive."""
 import json
 from pathlib import Path
 import subprocess
@@ -10,7 +10,9 @@ import unicodedata
 PUBLIC_CODE = b"20LC ZD9E E37Z W3DN TV6M E8H6 TKNT D46N C9P1 2TJQ\n"
 
 
-def main(executable, artifacts):
+def sample_from(artifacts):
+    if artifacts.is_file():
+        return artifacts
     matches = [
         attachment["exportedFileName"]
         for test in json.loads((artifacts / "manifest.json").read_text())
@@ -20,7 +22,11 @@ def main(executable, artifacts):
     ]
     if len(matches) != 1 or Path(matches[0]).name != matches[0]:
         raise ValueError("Expected one standalone recovery attachment exported by xcresulttool")
-    archive = artifacts / matches[0]
+    return artifacts / matches[0]
+
+
+def main(executable, artifacts):
+    archive = sample_from(artifacts)
 
     def run(*args, code=PUBLIC_CODE, success=True):
         result = subprocess.run(
@@ -71,5 +77,5 @@ def main(executable, artifacts):
 
 if __name__ == "__main__":
     if len(sys.argv) != 3 or not __debug__:
-        raise SystemExit("Use python3 script/test_recovery.py ATD_RECOVER EXPORTED_ATTACHMENTS without -O")
+        raise SystemExit("Use python3 script/test_recovery.py ATD_RECOVER EXPORTED_ATTACHMENTS_OR_PUBLIC_SAMPLE without -O")
     main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
