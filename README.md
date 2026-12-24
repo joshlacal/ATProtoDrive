@@ -11,6 +11,7 @@ Open **Backups → Practice Restore** to try a verified eight-item sample withou
 - **Sharing** copies selected current files to a separate restricted Space for one or more readers. Review resolved accounts before sharing, save addresses in Shared with Me and remove individual readers in Shared by Me.
 - **Encrypted backups** use the sibling Labyrinth library. Back up a whole library, selected files, a Finder folder or an existing repository package. Save a portable `.atdlock` file to a folder, the app’s local backups or a personal Drive. Verify before restoring, pick individual files and folders, or recover the entire library with versions and Trash.
 - **Offline recovery tool** verifies encrypted Drive backups and extracts current files to a new directory on macOS or Linux. [Build and use atd-recover](docs/drive-and-recovery.md#recover-files-without-the-mac-app) or [assemble an offline kit](docs/drive-and-recovery.md#package-a-recovery-kit).
+- **Finder integration & background sync** mounts **On My Mac** and **My Drive** in Finder’s sidebar through a replicated File Provider extension with on-demand downloads, Finder badges, context-menu actions, non-destructive Trash, a menu bar status extra, and an embedded `SMAppService` background sync helper that keeps syncing when the main app is closed. See [native Finder integration and background sync](docs/drive-and-recovery.md#native-finder-integration-and-background-sync) for the one-time System Settings activation steps.
 - **Repository browser** resolves a handle or decentralized identifier (DID) and reads public data anonymously from the account’s personal data server (PDS). Account tools remain available alongside Drive.
 - **Account Overview:** per-account identity, DID document readiness (`#atproto_pds`, `#atproto_kem`, `#atproto_space_host`), loaded Spaces count, and quick navigation to every account destination.
 - **Public Records:** anonymous collection browsing, paginated record tables, search, sorting, JSON inspector, and owner-only create/edit/delete with atomic compare-and-swap (`swapRecord`) conflict detection when browsing a connected account's own repository.
@@ -61,10 +62,11 @@ In the sample repository, choose **Public Files**, load the next page and select
 Direct Xcode commands:
 
 ```bash
-# Build app
+# Build app (-skipMacroValidation avoids unapproved SwiftSyntax macro prompts for swift-serialization-simd)
 xcodebuild -project ATProtoDrive.xcodeproj \
   -scheme ATProtoDrive \
-  -destination 'platform=macOS' build
+  -destination 'platform=macOS' \
+  -skipMacroValidation build
 
 # Run the offline Public Files regression suites
 xcodebuild test -project ATProtoDrive.xcodeproj \

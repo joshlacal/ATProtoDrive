@@ -113,7 +113,7 @@ struct DriveQuery: Equatable {
 enum DriveDialog: Identifiable {
     case newFolder, rename(DriveItem), move, document(DriveItem?, String), versions(DriveItem)
     case usage(DriveUsage)
-    case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline
+    case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, finderSync
     case finderUpdate(DriveFinderUpdate)
     var id: String {
         switch self {
@@ -125,6 +125,7 @@ enum DriveDialog: Identifiable {
         case .usage: "usage"
         case .share: "share"
         case .offline: "offline"
+        case .finderSync: "finderSync"
         case .backup: "backup"
         case .backupSelection: "backupSelection"
         case .finderUpdate: "finderUpdate"
@@ -151,6 +152,7 @@ final class DriveBrowser {
     let account: AccountStore.Account?
     let queue: TransferQueue
     let readOnly: Bool
+    var onLocalChange: (@MainActor (_ accountID: String?) -> Void)?
     private(set) var visible: [DriveItem] = []
     private(set) var catalog = DriveCatalog() {
         didSet { refreshVisible() }
@@ -313,6 +315,7 @@ final class DriveBrowser {
             offlineStatus = .init(lastSync: status.lastSync, pending: true)
             syncAfterWrite = true
         }
+        onLocalChange?(account?.id)
     }
 
     func showUsage() {
@@ -364,6 +367,7 @@ final class DriveBrowser {
                 if changed {
                     self.library.changed(owner)
                     self.lastToken = self.library.token(owner)
+                    self.onLocalChange?(owner)
                 }
                 if preserve { self.notice = "An offline copy was saved in On My Mac. My Drive now shows the server’s files." }
                 if enable { self.notice = "You can now edit My Drive on this Mac without a connection." }

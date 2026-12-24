@@ -19,6 +19,21 @@ struct SpaceDriveStorage: DriveStorage {
         let latest: @Sendable () async throws -> Record?
         let read: @Sendable (_ collection: String, _ key: String) async throws -> ATProtocolUnknown
         let create: @Sendable (_ collection: String, _ key: String, _ record: ATProtocolUnknown) async throws -> Void
+        let latestRevisionNumber: (@Sendable () async throws -> Int)?
+
+        init(
+            policy: @escaping @Sendable () async throws -> SpacePolicySummary,
+            latest: @escaping @Sendable () async throws -> Record?,
+            read: @escaping @Sendable (_ collection: String, _ key: String) async throws -> ATProtocolUnknown,
+            create: @escaping @Sendable (_ collection: String, _ key: String, _ record: ATProtocolUnknown) async throws -> Void,
+            latestRevisionNumber: (@Sendable () async throws -> Int)? = nil
+        ) {
+            self.policy = policy
+            self.latest = latest
+            self.read = read
+            self.create = create
+            self.latestRevisionNumber = latestRevisionNumber
+        }
     }
 
     enum Access: Sendable { case personal, outgoing, reader }
@@ -53,6 +68,15 @@ struct SpaceDriveStorage: DriveStorage {
             return key
         }
         return (revision, blocks)
+    }
+
+    /// Cheap head check that inspects only revision keys without downloading catalog blocks.
+    func latestRevision() async throws -> Int {
+        try await checkPolicy()
+        if let latestRevisionNumber = wire.latestRevisionNumber {
+            return try await latestRevisionNumber()
+        }
+        return try await head()?.revision ?? 0
     }
 
     func load() async throws -> DriveCatalog {
@@ -168,7 +192,68 @@ extension SpaceDriveStorage {
             let expected = try ref.recordURI(authorDID: ref.spaceDID, collection: collection, recordKey: key)
             guard stored.uri == expected else { throw DriveError.invalidData }
         }
-        return Self(access: access, wire: .init(policy: policy, latest: latest, read: read, create: write))
+        let latestRev: @Sendable () async throws -> Int = {
+            let collection = Self.revisionCollection
+            guard let key = try await latestKey(fetch: { cursor in
+                let input = try ComAtprotoSpaceListRecords.Parameters(space: ref, repo: did, collection: NSID(nsidString: collection),
+                                                                      limit: 100, cursor: cursor, excludeValues: true)
+                return try await list(input)
+            }) else { return 0 }
+            guard let number = Int(key), number > 0 else { throw DriveError.invalidData }
+            return number
+        }
+        return Self(access: access, wire: .init(policy: policy, latest: latest, read: read, create: write, latestRevisionNumber: latestRev))
+    }
+
+    /// Pure Petrel-only factory for background agents and the File Provider extension.
+    /// Matches `DriveSpaces.personal()` semantics without depending on UI or AccountStore.
+    static func personal(client: ATProtoClient, did: String) throws -> Self {
+        let checkAccount: @Sendable () async throws -> Void = {
+            try Task.checkCancellation()
+            let (activeDID, _, _) = await client.getActiveAccountInfo()
+            guard activeDID == did else { throw DriveError.accountChanged }
+        }
+        let ref = try SpaceRef(spaceDID: did, spaceType: personalType, skey: "self")
+        return try make(
+            ref: ref,
+            access: .personal,
+            policy: {
+                try await checkAccount()
+                do {
+                    let (status, output) = try await client.com.atproto.space.getSpace(input: .init(space: ref))
+                    guard (200...299).contains(status), let output, output.space == ref else { throw DriveError.wrongPolicy }
+                    return SpacePolicyHelper.summarizePolicy(output.policy)
+                } catch let typed as ATProtoError<ComAtprotoSpaceGetSpace.Error> where typed.error == .spaceNotFound {
+                    throw DriveError.notConfigured
+                } catch let xrpc as ATProtoXRPCError where xrpc.error == "SpaceNotFound" {
+                    throw DriveError.notConfigured
+                }
+            },
+            list: { input in
+                try await checkAccount()
+                do {
+                    let (status, output) = try await client.com.atproto.space.listRecords(input: input)
+                    guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
+                    return output
+                } catch let typed as ATProtoError<ComAtprotoSpaceListRecords.Error> where typed.error == .repoNotFound && input.cursor == nil {
+                    return .init(records: [])
+                } catch let xrpc as ATProtoXRPCError where xrpc.error == "RepoNotFound" && input.cursor == nil {
+                    return .init(records: [])
+                }
+            },
+            get: { input in
+                try await checkAccount()
+                let (status, output) = try await client.com.atproto.space.getRecord(input: input)
+                guard (200...299).contains(status), let output else { throw DriveError.invalidBlock }
+                return output
+            },
+            create: { input in
+                try await checkAccount()
+                let (status, output) = try await client.com.atproto.space.createRecord(input: input)
+                guard (200...299).contains(status), let output else { throw DriveError.invalidData }
+                return output
+            }
+        )
     }
 
     static func latestKey(fetch: @Sendable (String?) async throws -> ComAtprotoSpaceListRecords.Output) async throws -> String? {

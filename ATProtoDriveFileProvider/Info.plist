@@ -1,0 +1,149 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>$(DEVELOPMENT_LANGUAGE)</string>
+	<key>CFBundleDisplayName</key>
+	<string>ATProtoDrive</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
+	<key>CFBundleShortVersionString</key>
+	<string>1.0</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<key>ATProtoDriveAppGroup</key>
+	<string>$(TeamIdentifierPrefix)blue.catbird.atprotodrive</string>
+	<key>CFBundleIcons</key>
+	<dict>
+		<key>CFBundlePrimaryIcon</key>
+		<dict>
+			<key>CFBundleSymbolName</key>
+			<string>externaldrive.badge.icloud</string>
+		</dict>
+	</dict>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.fileprovider-nonui</string>
+		<key>NSExtensionPrincipalClass</key>
+		<string>ATProtoDriveFileProviderExtension</string>
+		<key>NSExtensionFileProviderDocumentGroup</key>
+		<string>$(TeamIdentifierPrefix)blue.catbird.atprotodrive</string>
+		<key>NSExtensionFileProviderSupportsEnumeration</key>
+		<true/>
+		<key>NSFileProviderDecorations</key>
+		<array>
+			<dict>
+				<key>Identifier</key>
+				<string>blue.catbird.atprotodrive.FileProvider.pendingUpload</string>
+				<key>BadgeImageType</key>
+				<string>blue.catbird.atprotodrive.decoration.pending</string>
+				<key>Category</key>
+				<string>Badge</string>
+				<key>LocalizedTitle</key>
+				<string>Waiting to upload</string>
+			</dict>
+			<dict>
+				<key>Identifier</key>
+				<string>blue.catbird.atprotodrive.FileProvider.conflict</string>
+				<key>BadgeImageType</key>
+				<string>blue.catbird.atprotodrive.decoration.conflict</string>
+				<key>Category</key>
+				<string>Badge</string>
+				<key>LocalizedTitle</key>
+				<string>Sync conflict — open ATProtoDrive to resolve</string>
+			</dict>
+			<dict>
+				<key>Identifier</key>
+				<string>blue.catbird.atprotodrive.FileProvider.starred</string>
+				<key>BadgeImageType</key>
+				<string>blue.catbird.atprotodrive.decoration.starred</string>
+				<key>Category</key>
+				<string>Badge</string>
+				<key>LocalizedTitle</key>
+				<string>Starred in ATProtoDrive</string>
+			</dict>
+		</array>
+		<key>NSExtensionFileProviderActions</key>
+		<array>
+			<dict>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>blue.catbird.atprotodrive.FileProvider.syncNow</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Sync Now with ATProtoDrive</string>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>TRUEPREDICATE</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>blue.catbird.atprotodrive.FileProvider.star</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Star in ATProtoDrive</string>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>SUBQUERY(fileproviderItems, $item, $item.userInfo.atdStarred == NO).@count &gt; 0</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>blue.catbird.atprotodrive.FileProvider.unstar</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Remove Star in ATProtoDrive</string>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>SUBQUERY(fileproviderItems, $item, $item.userInfo.atdStarred == YES).@count &gt; 0</string>
+			</dict>
+		</array>
+	</dict>
+	<key>UTExportedTypeDeclarations</key>
+	<array>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>blue.catbird.atprotodrive.decoration.pending</string>
+			<key>UTTypeDescription</key>
+			<string>ATProtoDrive Pending Upload Badge</string>
+			<key>UTTypeConformsTo</key>
+			<array><string>public.image</string></array>
+			<key>UTTypeIcons</key>
+			<dict>
+				<key>UTTypeIconBadgeName</key>
+				<string>badge-pending</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>blue.catbird.atprotodrive.decoration.conflict</string>
+			<key>UTTypeDescription</key>
+			<string>ATProtoDrive Conflict Badge</string>
+			<key>UTTypeConformsTo</key>
+			<array><string>public.image</string></array>
+			<key>UTTypeIcons</key>
+			<dict>
+				<key>UTTypeIconBadgeName</key>
+				<string>badge-conflict</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeIdentifier</key>
+			<string>blue.catbird.atprotodrive.decoration.starred</string>
+			<key>UTTypeDescription</key>
+			<string>ATProtoDrive Starred Badge</string>
+			<key>UTTypeConformsTo</key>
+			<array><string>public.image</string></array>
+			<key>UTTypeIcons</key>
+			<dict>
+				<key>UTTypeIconBadgeName</key>
+				<string>badge-starred</string>
+			</dict>
+		</dict>
+	</array>
+</dict>
+</plist>

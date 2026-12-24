@@ -8,6 +8,7 @@ struct DriveWorkspace: View {
     let refreshToken: Int
     @State var model: DriveBrowser
     @Environment(AccountStore.self) var accounts
+    @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
     @AppStorage("ATProtoDrive.showGrid") var grid = false
     @FocusState var searching: Bool
     @State var dropTarget = false
@@ -77,7 +78,14 @@ struct DriveWorkspace: View {
         .onChange(of: model.preview) { old, new in
             if old != nil && new == nil { model.clearPreview() }
         }
-        .task(id: refreshToken) { await model.load() }
+        .task(id: refreshToken) {
+            if let finderController {
+                model.onLocalChange = { [weak finderController] accountID in
+                    finderController?.notifyLocalChange(accountID: accountID)
+                }
+            }
+            await model.load()
+        }
         .onChange(of: session.path, initial: true) { _, path in
             guard let path, path.source.isDrive, path.source == session.selectedSource else { return }
             model.navigate(to: path.driveFolder, section: currentSection, selecting: path.driveSelection)

@@ -50,7 +50,7 @@ actor DiskDriveStorage: DriveStorage {
     init(root: URL) { self.root = root }
 
     static func liveRoot() -> URL {
-        URL.applicationSupportDirectory.appending(path: "ATProtoDrive/Library", directoryHint: .isDirectory)
+        DriveSharedContainer.libraryRootURL()
     }
 
     private var index: URL { root.appendingPathComponent("catalog.json") }
@@ -94,6 +94,32 @@ actor DiskDriveStorage: DriveStorage {
         defer { close(fd) }
         guard flock(fd, LOCK_EX) == 0 else { throw DriveError.cannotWrite }
         defer { flock(fd, LOCK_UN) }
+        try writeLocked(bytes: bytes, catalog: catalog, replacing: revision)
+    }
+
+    func commit(_ catalog: DriveCatalog, replacing revision: Int, waitForLock: Duration?) async throws {
+        guard let waitForLock else {
+            try commit(catalog, replacing: revision)
+            return
+        }
+        let bytes = try catalog.encoded()
+        try Self.makePrivateDirectory(root)
+        let fd = open(root.appendingPathComponent(".catalog.lock").path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw DriveError.cannotWrite }
+        defer { close(fd) }
+        let deadline = ContinuousClock.now.advanced(by: waitForLock)
+        var delay: Duration = .milliseconds(25)
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw DriveError.conflict }
+            try await Task.sleep(for: delay)
+            delay = min(delay * 2, .milliseconds(150))
+        }
+        defer { flock(fd, LOCK_UN) }
+        try writeLocked(bytes: bytes, catalog: catalog, replacing: revision)
+    }
+
+    private func writeLocked(bytes: Data, catalog: DriveCatalog, replacing revision: Int) throws {
         guard try load().revision == revision, catalog.revision == revision + 1 else { throw DriveError.conflict }
         try Task.checkCancellation()
         try bytes.write(to: index, options: .atomic)
@@ -118,6 +144,23 @@ actor DiskDriveStorage: DriveStorage {
 
     func contains(_ version: DriveVersion) -> Bool {
         version.blocks.allSatisfy { DriveFormat.isDigest($0) && FileManager.default.fileExists(atPath: objects.appendingPathComponent($0).path) }
+    }
+}
+
+struct DriveHybridReadable: DriveReadable {
+    let local: DiskDriveStorage
+    let remote: any DriveStorage
+
+    func get(_ key: String) async throws -> Data {
+        try Task.checkCancellation()
+        guard DriveFormat.isDigest(key) else { throw DriveError.invalidBlock }
+        if let cached = try? await local.get(key), DriveFormat.digest(cached) == key {
+            return cached
+        }
+        let fetched = try await remote.get(key)
+        guard DriveFormat.digest(fetched) == key else { throw DriveError.invalidBlock }
+        try? await local.put(fetched, key: key)
+        return fetched
     }
 }
 

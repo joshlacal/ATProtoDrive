@@ -17,11 +17,15 @@
 	<key>CFBundleShortVersionString</key>
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.productivity</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<key>ATProtoDriveAppGroup</key>
+	<string>$(TeamIdentifierPrefix)blue.catbird.atprotodrive</string>
+	<key>ATProtoDriveSyncAgentPlist</key>
+	<string>blue.catbird.atprotodrive.syncagent.plist</string>
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>

@@ -99,6 +99,8 @@ public final class AccountStore {
     }
 
     public var activeAccountID: String?
+    public var onAccountRemoved: (@MainActor (String) async -> Void)?
+    public var onAccountAuthenticated: (@MainActor (String) async -> Void)?
 
     public func account(for did: String) -> Account? {
         accounts.first(where: { $0.id == did })
@@ -168,12 +170,20 @@ public final class AccountStore {
         )
     }
 
+    private var sharedAccessGroup: String? {
+        guard userDefaults === UserDefaults.standard, !DriveSharedContainer.isTestingOrFixtureEnvironment() else {
+            return nil
+        }
+        return DriveSharedContainer.keychainAccessGroup
+    }
+
     private func beginLogin(
         identifier: String,
         expectedDID did: String,
         requestedHandle: String
     ) async throws -> URL {
         let ns = Self.namespace(for: did)
+        let accessGroup = sharedAccessGroup
 
         // Attempt 1: CAB OAuth flow
         do {
@@ -184,7 +194,8 @@ public final class AccountStore {
                     scope: Self.scope
                 ),
                 namespace: ns,
-                authMode: .cab(backendURL: Self.cabBackendURL)
+                authMode: .cab(backendURL: Self.cabBackendURL),
+                accessGroup: accessGroup
             )
 
             let (authURL, state) = try await cabClient.startOAuthFlowWithState(identifier: identifier)
@@ -205,7 +216,8 @@ public final class AccountStore {
                     scope: Self.scope
                 ),
                 namespace: ns,
-                authMode: .publicOAuth
+                authMode: .publicOAuth,
+                accessGroup: accessGroup
             )
 
             let (authURL, state) = try await publicClient.startOAuthFlowWithState(identifier: identifier)
@@ -263,6 +275,7 @@ public final class AccountStore {
         }
 
         savePersistedAccounts()
+        await onAccountAuthenticated?(did)
     }
 
     /// Restore persisted sessions on launch (namespace per DID: "atprotodrive.<did>").
@@ -298,7 +311,8 @@ public final class AccountStore {
                         scope: Self.scope
                     ),
                     namespace: ns,
-                    authMode: authMode
+                    authMode: authMode,
+                    accessGroup: sharedAccessGroup
                 )
                 let (storedDID, storedHandle, _) = await client.getActiveAccountInfo()
                 guard let activeDID = storedDID, activeDID == item.id else { continue }
@@ -323,6 +337,7 @@ public final class AccountStore {
         if activeAccountID == nil || !accounts.contains(where: { $0.id == activeAccountID }) {
             activeAccountID = accounts.first?.id
         }
+        savePersistedAccounts()
     }
 
     /// Remove an account only after parking and cancellation-fencing every exact-account transfer.
@@ -351,12 +366,25 @@ public final class AccountStore {
         }
         userDefaults.removeObject(forKey: SpaceListModel.customSpacesKey(for: id))
         savePersistedAccounts()
+        await onAccountRemoved?(id)
     }
 
     private func savePersistedAccounts() {
         let list = accounts.map { PersistedAccount(id: $0.id, handle: $0.handle, authMode: $0.authMode) }
         if let data = try? JSONEncoder().encode(list) {
             userDefaults.set(data, forKey: Self.userDefaultsKey)
+        }
+        if userDefaults === UserDefaults.standard && !DriveSharedContainer.isTestingOrFixtureEnvironment() {
+            let mirrored = accounts.map {
+                DrivePersistedAccountRecord(
+                    id: $0.id,
+                    handle: $0.handle,
+                    authMode: $0.authMode == .cab ? "cab" : "publicOAuth"
+                )
+            }
+            Task {
+                try? await DriveSharedConfigStore().saveAccounts(mirrored)
+            }
         }
     }
 

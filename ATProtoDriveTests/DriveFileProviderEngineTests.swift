@@ -1,0 +1,420 @@
+import AppKit
+import FileProvider
+import Foundation
+import Testing
+import UniformTypeIdentifiers
+@testable import ATProtoDrive
+
+private final class TestItemTemplate: NSObject, NSFileProviderItem, @unchecked Sendable {
+    let itemIdentifier: NSFileProviderItemIdentifier
+    let parentItemIdentifier: NSFileProviderItemIdentifier
+    let filename: String
+    let contentType: UTType
+    let capabilities: NSFileProviderItemCapabilities
+    let documentSize: NSNumber?
+    let creationDate: Date?
+    let contentModificationDate: Date?
+    let symlinkTargetPath: String?
+    let itemVersion: NSFileProviderItemVersion
+
+    init(
+        id: String = UUID().uuidString.lowercased(),
+        parent: NSFileProviderItemIdentifier = .rootContainer,
+        name: String,
+        type: UTType = .plainText,
+        size: Int64? = nil,
+        modified: Date = Date(),
+        symlinkTarget: String? = nil,
+        version: NSFileProviderItemVersion = NSFileProviderItemVersion(contentVersion: Data("v1".utf8), metadataVersion: Data("m1".utf8))
+    ) {
+        self.itemIdentifier = NSFileProviderItemIdentifier(id)
+        self.parentItemIdentifier = parent
+        self.filename = name
+        self.contentType = type
+        self.capabilities = type == .folder
+            ? [.allowsReading, .allowsAddingSubItems, .allowsContentEnumerating, .allowsRenaming, .allowsReparenting, .allowsTrashing, .allowsDeleting]
+            : [.allowsReading, .allowsWriting, .allowsRenaming, .allowsReparenting, .allowsTrashing, .allowsDeleting]
+        self.documentSize = size.map { NSNumber(value: $0) }
+        self.creationDate = modified
+        self.contentModificationDate = modified
+        self.symlinkTargetPath = symlinkTarget
+        self.itemVersion = version
+        super.init()
+    }
+}
+
+private final class SignalRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [(String, Bool)] = []
+
+    func record(_ domainID: String, _ workingSet: Bool) {
+        lock.lock()
+        events.append((domainID, workingSet))
+        lock.unlock()
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return events.count
+    }
+}
+
+@Suite("File Provider Engine")
+struct DriveFileProviderEngineTests {
+    private func makeLocalEngine(_ dir: DriveTestDirectory) -> (DriveFileProviderEngine, SignalRecorder, DriveDomainStateStore) {
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let stateStore = DriveDomainStateStore(domainID: "local-drive", root: stateRoot)
+        let recorder = SignalRecorder()
+        let engine = DriveFileProviderEngine(
+            domainID: "local-drive",
+            displayName: "On My Mac",
+            backend: .local(disk: dir.disk),
+            stateStore: stateStore,
+            configStore: configStore,
+            onNotifyChange: { id, ws in recorder.record(id, ws) }
+        )
+        return (engine, recorder, stateStore)
+    }
+
+    @Test func enumerateRootSubfolderTrashAndPagination() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, _) = makeLocalEngine(dir)
+
+        var catalog = DriveCatalog()
+        let folder = try catalog.createFolder(named: "Projects", parent: nil)
+        let empty = DriveVersion(size: 0, blocks: [])
+        for i in 1...5 {
+            try catalog.insert(DriveItem(parent: nil, name: "File-\(i).txt", kind: .file, versions: [empty]))
+        }
+        try catalog.insert(DriveItem(parent: folder, name: "Nested.txt", kind: .file, versions: [empty]))
+        let trashedID = UUID()
+        try catalog.insert(DriveItem(id: trashedID, parent: nil, name: "Old.txt", kind: .file, versions: [empty]))
+        try catalog.trash([trashedID])
+        _ = try await dir.disk.save(catalog)
+
+        // Root has 1 folder + 5 files = 6 active items; paginate by 2
+        var collected: [String] = []
+        var offset = 0
+        while true {
+            let page = try await engine.enumerateItems(container: .rootContainer, pageOffset: offset, pageSize: 2)
+            collected.append(contentsOf: page.items.map(\.filename))
+            guard let next = page.nextOffset else { break }
+            offset = next
+        }
+        #expect(collected.count == 6)
+        #expect(collected.contains("Projects"))
+        #expect(!collected.contains("Nested.txt"))
+        #expect(!collected.contains("Old.txt"))
+
+        // Subfolder enumeration
+        let sub = try await engine.enumerateItems(container: NSFileProviderItemIdentifier(folder.uuidString.lowercased()))
+        #expect(sub.items.map(\.filename) == ["Nested.txt"])
+
+        // Trash enumeration
+        let trash = try await engine.enumerateItems(container: .trashContainer)
+        #expect(trash.items.map(\.filename) == ["Old.txt"])
+
+        // WorkingSet includes all active + visible trashed items, parents before children
+        let ws = try await engine.enumerateItems(container: .workingSet)
+        #expect(ws.items.count == 8)
+        let folderIdx = try #require(ws.items.firstIndex { $0.filename == "Projects" })
+        let nestedIdx = try #require(ws.items.firstIndex { $0.filename == "Nested.txt" })
+        #expect(folderIdx < nestedIdx)
+    }
+
+    @Test func incrementalChangesAndExpiredAnchor() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, stateStore) = makeLocalEngine(dir)
+
+        let baseAnchor = try await engine.currentSyncAnchor()
+        let contentFile = try dir.file("hello.txt", bytes: Data("hello".utf8))
+        let created = try await engine.createItem(
+            basedOn: TestItemTemplate(name: "hello.txt", type: .plainText, size: 5),
+            fields: [.filename, .contents],
+            contents: contentFile
+        )
+
+        let changes = try await engine.enumerateChanges(container: .workingSet, from: baseAnchor)
+        #expect(changes.updated.map(\.filename) == ["hello.txt"])
+        #expect(changes.deleted.isEmpty)
+
+        // Unchanged anchor produces empty diff
+        let emptyChanges = try await engine.enumerateChanges(container: .workingSet, from: changes.nextAnchor)
+        #expect(emptyChanges.updated.isEmpty && emptyChanges.deleted.isEmpty)
+
+        // Rename item
+        let renamed = try await engine.modifyItem(
+            TestItemTemplate(id: created.itemIdentifier.rawValue, name: "renamed.txt", type: .plainText),
+            baseVersion: created.itemVersion,
+            changedFields: [.filename],
+            contents: nil
+        )
+        let renameDiff = try await engine.enumerateChanges(container: .workingSet, from: changes.nextAnchor)
+        #expect(renameDiff.updated.map(\.filename) == ["renamed.txt"])
+        #expect(renameDiff.deleted.isEmpty)
+
+        // Trash item → removed from rootContainer, appears in trashContainer
+        let rootAnchor = try await engine.currentSyncAnchor()
+        let trashed = try await engine.modifyItem(
+            TestItemTemplate(id: renamed.itemIdentifier.rawValue, parent: .trashContainer, name: "renamed.txt"),
+            baseVersion: renamed.itemVersion,
+            changedFields: [.parentItemIdentifier],
+            contents: nil
+        )
+        let rootDiff = try await engine.enumerateChanges(container: .rootContainer, from: rootAnchor)
+        #expect(rootDiff.deleted == [trashed.itemIdentifier])
+        let trashDiff = try await engine.enumerateChanges(container: .trashContainer, from: rootAnchor)
+        #expect(trashDiff.updated.map(\.itemIdentifier) == [trashed.itemIdentifier])
+
+        // Unknown / expired generation throws syncAnchorExpired
+        let staleAnchor = DriveSyncAnchor(generation: 999_999, stateVersion: 1, hiddenTrashVersion: 0, conflictFlag: false)
+        await #expect(throws: NSFileProviderError.self) {
+            _ = try await engine.enumerateChanges(container: .workingSet, from: staleAnchor)
+        }
+        _ = stateStore
+    }
+
+    @Test func createItemHandlesMultiBlockEmptyIdempotencyCollisionAndValidation() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, recorder, _) = makeLocalEngine(dir)
+
+        // Multi-block file (>384 KiB)
+        let payload = Data(repeating: 0x3A, count: DriveFormat.blockSize + 123)
+        let multiURL = try dir.file("big.bin", bytes: payload)
+        let clientID = "client-temp-id-1"
+        let created = try await engine.createItem(
+            basedOn: TestItemTemplate(id: clientID, name: "big.bin", type: .data, size: Int64(payload.count)),
+            fields: [.filename, .contents],
+            contents: multiURL
+        )
+        #expect(created.filename == "big.bin")
+        #expect(recorder.count >= 1)
+
+        // Crash replay with identical client ID returns the exact same server item
+        let replayed = try await engine.createItem(
+            basedOn: TestItemTemplate(id: clientID, name: "big.bin", type: .data, size: Int64(payload.count)),
+            fields: [.filename, .contents],
+            contents: multiURL
+        )
+        #expect(replayed.itemIdentifier == created.itemIdentifier)
+
+        // Empty 0-byte file
+        let emptyURL = try dir.file("empty.txt", bytes: Data())
+        let emptyItem = try await engine.createItem(
+            basedOn: TestItemTemplate(name: "empty.txt", type: .plainText, size: 0),
+            fields: [.filename, .contents],
+            contents: emptyURL
+        )
+        #expect(emptyItem.documentSize?.int64Value == 0)
+
+        // Fetch multi-block file back and verify bytes
+        let fetchDir = dir.root.appendingPathComponent("FetchOut")
+        let fetched = try await engine.fetchContents(for: created.itemIdentifier, destinationDirectory: fetchDir)
+        #expect(try Data(contentsOf: fetched.url) == payload)
+
+        // Collision throws filenameCollision with colliding item attached
+        do {
+            _ = try await engine.createItem(
+                basedOn: TestItemTemplate(name: "BIG.BIN", type: .data, size: 0),
+                fields: [.filename, .contents],
+                contents: emptyURL
+            )
+            Issue.record("Expected filenameCollision")
+        } catch let error as NSError {
+            #expect(error.domain == NSFileProviderErrorDomain)
+            #expect(error.code == NSFileProviderError.filenameCollision.rawValue)
+            let colliding = error.userInfo[NSFileProviderErrorItemKey] as? NSFileProviderItem
+            #expect(colliding?.itemIdentifier == created.itemIdentifier)
+        }
+
+        // Symlink rejected with excludedFromSync
+        await #expect(throws: NSFileProviderError.self) {
+            _ = try await engine.createItem(
+                basedOn: TestItemTemplate(name: "link", type: .symbolicLink, symlinkTarget: "/tmp/x"),
+                fields: [.filename],
+                contents: nil
+            )
+        }
+
+        // Invalid filename rejected
+        await #expect(throws: CocoaError.self) {
+            _ = try await engine.createItem(
+                basedOn: TestItemTemplate(name: "bad:name.txt", type: .plainText),
+                fields: [.filename],
+                contents: nil
+            )
+        }
+
+        // Missing parent rejected with noSuchItem
+        await #expect(throws: NSFileProviderError.self) {
+            _ = try await engine.createItem(
+                basedOn: TestItemTemplate(parent: NSFileProviderItemIdentifier(UUID().uuidString.lowercased()), name: "orphan.txt", type: .plainText),
+                fields: [.filename],
+                contents: nil
+            )
+        }
+    }
+
+    @Test func modifyItemVersionsIdenticalBytesMoveRenameAndRestoreFromTrash() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, _) = makeLocalEngine(dir)
+
+        let folderA = try await engine.createItem(
+            basedOn: TestItemTemplate(name: "FolderA", type: .folder),
+            fields: [.filename],
+            contents: nil
+        )
+        let folderB = try await engine.createItem(
+            basedOn: TestItemTemplate(name: "FolderB", type: .folder),
+            fields: [.filename],
+            contents: nil
+        )
+        let v1URL = try dir.file("note-v1.txt", bytes: Data("version one".utf8))
+        let note = try await engine.createItem(
+            basedOn: TestItemTemplate(parent: folderA.itemIdentifier, name: "note.txt", type: .plainText, size: 11),
+            fields: [.filename, .contents],
+            contents: v1URL
+        )
+        let noteUUID = try #require(UUID(uuidString: note.itemIdentifier.rawValue))
+
+        // Identical bytes must NOT add a spurious version
+        _ = try await engine.modifyItem(
+            TestItemTemplate(id: note.itemIdentifier.rawValue, parent: folderA.itemIdentifier, name: "note.txt", type: .plainText),
+            baseVersion: note.itemVersion,
+            changedFields: [.contents],
+            contents: v1URL
+        )
+        #expect(try await dir.disk.load().items[noteUUID]?.versions.count == 1)
+
+        // Modified bytes append a new DriveVersion preserving history
+        let v2URL = try dir.file("note-v2.txt", bytes: Data("version two".utf8))
+        let updated = try await engine.modifyItem(
+            TestItemTemplate(id: note.itemIdentifier.rawValue, parent: folderA.itemIdentifier, name: "note.txt", type: .plainText),
+            baseVersion: note.itemVersion,
+            changedFields: [.contents],
+            contents: v2URL
+        )
+        #expect(try await dir.disk.load().items[noteUUID]?.versions.count == 2)
+
+        // Atomic move + rename
+        let moved = try await engine.modifyItem(
+            TestItemTemplate(id: note.itemIdentifier.rawValue, parent: folderB.itemIdentifier, name: "notes-final.txt", type: .plainText),
+            baseVersion: updated.itemVersion,
+            changedFields: [.parentItemIdentifier, .filename],
+            contents: nil
+        )
+        #expect(moved.parentItemIdentifier == folderB.itemIdentifier)
+        #expect(moved.filename == "notes-final.txt")
+
+        // Moving folder into itself fails cleanly
+        await #expect(throws: NSFileProviderError.self) {
+            _ = try await engine.modifyItem(
+                TestItemTemplate(id: folderA.itemIdentifier.rawValue, parent: folderA.itemIdentifier, name: "FolderA", type: .folder),
+                baseVersion: folderA.itemVersion,
+                changedFields: [.parentItemIdentifier],
+                contents: nil
+            )
+        }
+
+        // Trash then Put Back into rootContainer
+        let trashed = try await engine.modifyItem(
+            TestItemTemplate(id: note.itemIdentifier.rawValue, parent: .trashContainer, name: "notes-final.txt", type: .plainText),
+            baseVersion: moved.itemVersion,
+            changedFields: [.parentItemIdentifier],
+            contents: nil
+        )
+        #expect(trashed.isItemTrashed == true)
+        #expect(trashed.parentItemIdentifier == .trashContainer)
+
+        let restored = try await engine.modifyItem(
+            TestItemTemplate(id: note.itemIdentifier.rawValue, parent: .rootContainer, name: "notes-final.txt", type: .plainText),
+            baseVersion: trashed.itemVersion,
+            changedFields: [.parentItemIdentifier],
+            contents: nil
+        )
+        #expect(restored.isItemTrashed == false)
+        #expect(restored.parentItemIdentifier == .rootContainer)
+    }
+
+    @Test func deleteItemIsNonDestructiveAndRestoringInAppReexposesItem() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, _) = makeLocalEngine(dir)
+
+        let folder = try await engine.createItem(
+            basedOn: TestItemTemplate(name: "Docs", type: .folder),
+            fields: [.filename],
+            contents: nil
+        )
+        let fileURL = try dir.file("keep.txt", bytes: Data("important".utf8))
+        let file = try await engine.createItem(
+            basedOn: TestItemTemplate(parent: folder.itemIdentifier, name: "keep.txt", type: .plainText, size: 9),
+            fields: [.filename, .contents],
+            contents: fileURL
+        )
+
+        // Non-empty folder delete without .recursive throws directoryNotEmpty
+        await #expect(throws: NSFileProviderError.self) {
+            try await engine.deleteItem(identifier: folder.itemIdentifier, baseVersion: folder.itemVersion, options: [])
+        }
+
+        // Delete active file → trashed in catalog AND hidden from Finder Trash
+        try await engine.deleteItem(identifier: file.itemIdentifier, baseVersion: file.itemVersion, options: [])
+        await #expect(throws: NSFileProviderError.self) {
+            _ = try await engine.item(for: file.itemIdentifier)
+        }
+        let trashListing = try await engine.enumerateItems(container: .trashContainer)
+        #expect(trashListing.items.isEmpty)
+
+        // Underlying DriveCatalog STILL holds the item in Trash (non-destructive invariant!)
+        let fileUUID = try #require(UUID(uuidString: file.itemIdentifier.rawValue))
+        var catalog = try await dir.disk.load()
+        #expect(catalog.items[fileUUID]?.trashedAt != nil)
+
+        // Restoring the item in ATProtoDrive makes it reappear in Finder automatically!
+        try catalog.restore([fileUUID])
+        _ = try await dir.disk.save(catalog)
+        let reappeared = try await engine.item(for: file.itemIdentifier).value as? DriveFileProviderItem
+        #expect(reappeared?.filename == "keep.txt")
+        #expect(reappeared?.isItemTrashed == false)
+    }
+
+    @Test func thumbnailAndCustomStarAction() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, _) = makeLocalEngine(dir)
+
+        let source = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 400, pixelsHigh: 200,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+            isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        source.bitmapData?.update(repeating: 180, count: source.bytesPerPlane)
+        let png = try #require(source.representation(using: .png, properties: [:]))
+        let imgURL = try dir.file("photo.png", bytes: png)
+
+        let item = try await engine.createItem(
+            basedOn: TestItemTemplate(name: "photo.png", type: .png, size: Int64(png.count)),
+            fields: [.filename, .contents],
+            contents: imgURL
+        )
+        let thumb = try await engine.fetchThumbnail(for: item.itemIdentifier, requestedSize: CGSize(width: 128, height: 128))
+        #expect(thumb != nil && (thumb?.count ?? 0) > 100)
+
+        // Star via custom action and verify decoration + userInfo
+        try await engine.performAction(identifier: DriveCustomActionID.star, itemIDs: [item.itemIdentifier])
+        let starred = try await engine.item(for: item.itemIdentifier).value as? DriveFileProviderItem
+        #expect(starred?.decorations?.contains(DriveDecorationID.starred) == true)
+        #expect(starred?.userInfo?["atdStarred"] as? Bool == true)
+
+        try await engine.performAction(identifier: DriveCustomActionID.unstar, itemIDs: [item.itemIdentifier])
+        let unstarred = try await engine.item(for: item.itemIdentifier).value as? DriveFileProviderItem
+        #expect(unstarred?.decorations?.contains(DriveDecorationID.starred) != true)
+    }
+}

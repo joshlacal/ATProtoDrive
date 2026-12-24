@@ -147,9 +147,29 @@ python3 script/test_recovery.py checked-kit/RecoveryKit/macOS/atd-recover \
 
 The [standalone recovery decision](DECISIONS.md#2026-12-24--atprotodrive--standalone-file-recovery) explains the scope and optional dependencies.
 
+## Native Finder integration and background sync
+
+ATProtoDrive includes a replicated macOS File Provider extension (`ATProtoDriveFileProvider.appex`) and an embedded headless background sync helper (`Contents/Helpers/ATProtoDriveSyncAgent.app`) registered through `SMAppService.agent`. All three processes share the App Group container (`44U2ZPNQPK.blue.catbird.atprotodrive`), a shared Keychain access group for pinned account credentials, and advisory `flock(2)` locks (`DriveCrossProcessLock`). On first launch outside test/fixture sessions, an existing pre-App-Group local library at `Application Support/ATProtoDrive/Library` is migrated atomically once without overwriting any existing shared library data.
+
+### Mount in Finder and complete macOS activation
+
+1. In **On My Mac** or an account’s **My Drive**, click **Show in Finder…** in the bottom status bar and turn on **Show in Finder**.
+2. macOS keeps newly registered third-party File Provider domains disabled (`userEnabled == false`, returning `NSFileProviderErrorDomain` `-2011`) until you approve them once. When ATProtoDrive shows **Enable in Settings…** in the status bar (or the amber banner inside the Finder sync sheet), open **System Settings → General → Login Items & Extensions → File Providers**, click the info button, and toggle **ATProtoDrive** on.
+3. For **My Drive** cloud accounts, turn on **Sync when ATProtoDrive is closed**. If macOS reports that approval is needed, click **Open Login Items Settings…** and allow the **ATProtoDrive** background item.
+
+### Everyday behavior
+
+- **On-demand downloads:** Mounted cloud accounts use `DriveReplica` in on-demand mode (`SyncMode.onDemand`). Opening a file hydrates its chunks from the personal Space and caches them locally. Right-click any item in Finder to use macOS’s **Keep Downloaded** and **Remove Download** controls.
+- **Badges and context menu actions:** Items display **Waiting to upload**, **Sync conflict — open ATProtoDrive to resolve**, and **Starred in ATProtoDrive** badges. Right-clicking exposes **Sync Now with ATProtoDrive**, **Star in ATProtoDrive**, and **Remove Star in ATProtoDrive**.
+- **Non-destructive Trash:** Deleting an item in Finder moves it to ATProtoDrive’s Trash. Emptying Finder’s Trash records the item in `finderHiddenTrash` so it stays hidden from Finder while remaining recoverable in ATProtoDrive’s Trash view.
+- **Background sync and menu bar extra:** `ATProtoDriveSyncAgent.app` runs independently when `ATProtoDrive.app` is closed, polling on your configured interval (30 s, 1 min, 5 min, or 15 min), reacting to `NWPathMonitor` network restoration, wake from sleep, and cross-process signals, and skipping full catalog pulls when the remote revision number is unchanged. The optional menu bar icon shows aggregate health, lets you open mounted drives in Finder, trigger **Sync All Now**, pause/resume background sync, or jump straight to System Settings when approval is required.
+- **Offline edits and conflicts:** Concurrent local and remote changes merge when they touch different items. Conflicts pause publication, mark the item with the conflict badge in Finder, and prompt you to resolve them in ATProtoDrive’s offline sheet.
+
+See the [Finder integration and background sync decision](DECISIONS.md#2026-12-24--atprotodrive--native-finder-file-provider-and-closed-app-background-sync) for packaging and consent-gate rationale.
+
 ## Storage and compatibility
 
-- The local catalog lives under `Application Support/ATProtoDrive/Library` inside the app sandbox. `catalog.json` records a versioned hierarchy of UUIDs. `Objects` contains SHA-256-addressed blocks. `Offline/<hash-of-account-DID>` stores per-account copies, and `Encrypted Backups` is the optional local shelf.
+- The shared library container lives under `Group Containers/44U2ZPNQPK.blue.catbird.atprotodrive/ATProtoDrive/Library` (with a one-time non-destructive migration from `Application Support/ATProtoDrive/Library`). `catalog.json` records a versioned hierarchy of UUIDs. `Objects` contains SHA-256-addressed blocks. `Offline/<hash-of-account-DID>` stores per-account copies, and `Encrypted Backups` is the optional local shelf. `SyncState` and `Locks` hold non-secret domain configuration, sync anchors, status files, and advisory `flock(2)` lock files.
 - An import stages immutable blocks and publishes one catalog revision under a file lock. Cloud writes use `at:space/<owner-DID>/blue.catbird.drive.library/self`. A share uses `blue.catbird.drive.share` with a fresh key. `blue.catbird.drive.block` contains at most 384 KiB of binary data. `blue.catbird.drive.revision` uses a 12-digit create-only sequence key and points to the catalog blocks. The reader scans paginated revision keys and verifies the selected record and every requested block. Another writer winning the same revision produces a conflict. A lost response can be accepted only for matching content.
 - The format allows at most 100,000 items, 128 levels, 400,000 block references including history and a 32 MiB catalog. Names allow up to 255 UTF-8 bytes and exclude slash, colon, control characters, empty names and dot path components. The repository package reader has a separate 512 MiB payload limit. Server quotas, filesystem constraints, metadata growth and repeated requests can impose lower practical limits. These limits bound the file format. Practical capacity needs separate measurement.
 - Withdrawn and interrupted data can leave unreferenced objects. Keeping revision history and Trash also consumes space. There is no automatic garbage collection or remote erasure guarantee. Use a backup before moving the only copy of important files.
@@ -170,8 +190,12 @@ Run from the ATProtoDrive repository with the [sibling checkouts and toolchains]
 ```sh
 ctl run --slot xcode -- ./script/build_and_run.sh --drive-fixture --verify
 ctl run --slot xcode -- xcodebuild test -project ATProtoDrive.xcodeproj \
-  -scheme ATProtoDrive -destination 'platform=macOS' CTL_AGENT="$CTL_AGENT"
+  -scheme ATProtoDrive -destination 'platform=macOS' -derivedDataPath .build/DerivedData \
+  -skipMacroValidation CTL_AGENT="$CTL_AGENT"
 ctl run --slot xcode -- ./script/test_swan.sh --jobs 6
+codesign --verify --deep --strict --verbose=2 \
+  .build/DerivedData/Build/Products/Debug/ATProtoDrive.app
+.build/DerivedData/Build/Products/Debug/ATProtoDrive.app/Contents/Helpers/ATProtoDriveSyncAgent.app/Contents/MacOS/ATProtoDriveSyncAgent --once
 (
   cd DriveLabyrinth
   cargo fmt --check
@@ -179,6 +203,10 @@ ctl run --slot xcode -- ./script/test_swan.sh --jobs 6
   ctl run --slot cargo -- cargo test --locked
 )
 ```
+
+- **Manual closed-app Finder round trip:** After enabling **ATProtoDrive** once under **System Settings → General → Login Items & Extensions → File Providers**, mount **On My Mac** (`ATProtoDrive-OnMyMac` under `~/Library/CloudStorage/`), quit `ATProtoDrive.app` completely, create a folder and file in `~/Library/CloudStorage/ATProtoDrive-OnMyMac`, edit and rename the file, confirm `Group Containers/44U2ZPNQPK.blue.catbird.atprotodrive/ATProtoDrive/Library/catalog.json` records the folder, renamed file, and both versions while the app remains closed, then relaunch `ATProtoDrive.app` to confirm everything appears in-app.
+- **Note on `-skipMacroValidation`:** Pass `-skipMacroValidation` to direct `xcodebuild` commands (already included in `script/build_and_run.sh`) so Xcode accepts the `SIMDSerializationMacros` macro from `swift-serialization-simd` without interactive approval prompts.
+- **Note on test-host cleanup:** Running `xcodebuild test` drops `ATProtoDriveTests.xctest` inside `ATProtoDrive.app/Contents/PlugIns/`. Delete `.build/DerivedData/Build/Products/Debug/ATProtoDrive.app` and run a clean `xcodebuild build` before verifying `codesign --verify --deep --strict` or launching the app for Finder tests.
 
 - The temporary Drive sample uses disposable data. Try a nested restore, export a previous version and compare a Finder folder before and after an encrypted round trip. It skips account restoration. Avoid storing personal files or backups in its temporary library.
 - Set `TEST_RUNNER_ATPROTODRIVE_CAPTURE_SAMPLE=1` for the signed Debug test host to capture just its sample windows into the test result. Set `TEST_RUNNER_ATPROTODRIVE_LIVE_PUBLIC_SMOKE=1` separately for anonymous public enumeration. The interactive OAuth test requires its own explicit opt-in.

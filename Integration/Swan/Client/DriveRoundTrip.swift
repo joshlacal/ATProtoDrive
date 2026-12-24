@@ -102,6 +102,7 @@ struct DriveRoundTrip {
         } catch DriveError.conflict {}
 
         try await offlineRoundTrip(drive, owner: owner, root: root, parent: parent)
+        try await onDemandFinderRoundTrip(drive, owner: owner, root: root, parent: parent)
         try await updateAndBackUp(drive, root: root, input: input, parent: parent, bytes: bytes)
 
         let share = try SpaceRef(spaceDID: owner, spaceType: SpaceDriveStorage.shareType, skey: "sample")
@@ -202,6 +203,59 @@ struct DriveRoundTrip {
               try await DriveFiles.read(saved, from: local, maximum: 1024) == Data("On the bus".utf8),
               try await DriveFiles.read(remote, from: second, maximum: 1024) == Data("At the office".utf8)
         else { throw DriveError.invalidData }
+    }
+
+    private static func onDemandFinderRoundTrip(_ drive: SpaceDriveStorage, owner: String, root: URL, parent: UUID) async throws {
+        // Confirm cheap latestRevision() head check matches the loaded catalog revision.
+        let before = try await drive.load()
+        let rev = try await drive.latestRevision()
+        guard rev == before.revision else { throw DriveError.invalidData }
+
+        // Put a multi-block file on the server that a fresh on-demand replica has never downloaded.
+        let remoteBytes = Data(repeating: 0x6D, count: DriveFormat.blockSize + 99)
+        let remoteFile = root.appendingPathComponent("stream-me.bin")
+        try remoteBytes.write(to: remoteFile)
+        let uploaded = try await DriveFiles.importItems([remoteFile], into: parent, catalog: before, storage: drive)
+        guard let remoteID = uploaded.selection.first,
+              let remoteKey = uploaded.catalog.items[remoteID]?.current?.blocks.first,
+              try await drive.latestRevision() == before.revision + 1 else { throw DriveError.invalidData }
+
+        // Sync in on-demand mode: catalog arrives, untouched remote block is NOT eagerly fetched.
+        let replica = DriveReplica(root: root.appendingPathComponent("FinderOnDemand"), account: owner)
+        let snap = try await replica.sync(with: drive, owner: owner, enable: true, downloadAllBlocks: false)
+        guard try await replica.syncMode() == .onDemand,
+              snap.catalog.items[remoteID] != nil else { throw DriveError.invalidData }
+        do {
+            _ = try await replica.localDisk().get(remoteKey)
+            throw DriveError.invalidData
+        } catch DriveError.invalidBlock {
+            throw DriveError.invalidData
+        } catch {}
+
+        // Create a local edit in on-demand mode and push it without downloading untouched remote blocks.
+        let localCreated = try await DriveFiles.text("From Finder", named: "FinderNote.txt", parent: parent, catalog: snap.catalog, storage: replica)
+        guard let localID = localCreated.selection.first else { throw DriveError.missing }
+        let pushed = try await replica.sync(with: drive, owner: owner, downloadAllBlocks: false)
+        guard !pushed.status.pending,
+              let serverRev = try? await drive.latestRevision(),
+              serverRev == before.revision + 2,
+              let serverItem = try await drive.load().items[localID]?.current,
+              try await DriveFiles.read(serverItem, from: drive, maximum: 64) == Data("From Finder".utf8) else {
+            throw DriveError.invalidData
+        }
+
+        // Stream the untouched remote block via DriveHybridReadable and verify bytes + local cache population.
+        let hybrid = await replica.hybridReadable(remote: drive)
+        let version = try pushed.catalog.items[remoteID]?.current
+        guard let version else { throw DriveError.missing }
+        var assembled = Data()
+        for (idx, key) in version.blocks.enumerated() {
+            assembled.append(try await hybrid.verified(key, size: version.sizeOfBlock(at: idx)))
+        }
+        guard assembled == remoteBytes,
+              try await replica.localDisk().get(remoteKey).count == DriveFormat.blockSize else {
+            throw DriveError.invalidBlock
+        }
     }
 
     private static func expectDenied(_ storage: SpaceDriveStorage) async throws {

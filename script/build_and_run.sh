@@ -86,6 +86,7 @@ build_app() {
     -configuration "$CONFIGURATION"
     -destination "platform=macOS"
     -derivedDataPath "$DERIVED_DATA"
+    -skipMacroValidation
   )
   if [[ -n "${ATD_CODE_SIGNING_ALLOWED:-}" ]]; then
     build_arguments+=("CODE_SIGNING_ALLOWED=$ATD_CODE_SIGNING_ALLOWED")

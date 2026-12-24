@@ -364,6 +364,64 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         self = result
     }
 
+    /// Atomically move and/or rename an active item, enforcing name validity,
+    /// cycle checks, and exact collision rejection (for File Provider sync).
+    mutating func relocate(_ id: UUID, to destination: UUID?, named newName: String, modified: Date = Date()) throws {
+        guard var item = items[id], !isTrashed(item) else { throw DriveError.missing }
+        let parent = try folder(destination)
+        if let parent, parent.id == id || ancestors(of: parent).contains(where: { $0.id == id }) {
+            throw DriveError.invalidLocation
+        }
+        try DriveFormat.validate(name: newName)
+        guard try uniqueName(newName, in: destination, ignoring: id) == newName else {
+            throw DriveError.duplicateName
+        }
+        var result = self
+        item.parent = destination
+        item.name = newName
+        item.modified = modified
+        result.items[id] = item
+        try result.validate()
+        self = result
+    }
+
+    /// Restore a trashed item to a specific active folder and name, throwing
+    /// `.duplicateName` on collision so Finder can present native conflict UI.
+    mutating func restoreFromTrash(_ id: UUID, to destination: UUID?, named newName: String? = nil, modified: Date = Date()) throws {
+        guard var item = items[id], item.trashedAt != nil else { throw DriveError.missing }
+        let parent = try folder(destination)
+        if let parent, parent.id == id || ancestors(of: parent).contains(where: { $0.id == id }) {
+            throw DriveError.invalidLocation
+        }
+        let targetName = newName ?? item.name
+        try DriveFormat.validate(name: targetName)
+        guard try uniqueName(targetName, in: destination, ignoring: id) == targetName else {
+            throw DriveError.duplicateName
+        }
+        var result = self
+        item.parent = destination
+        item.name = targetName
+        item.trashedAt = nil
+        item.modified = modified
+        result.items[id] = item
+        try result.validate()
+        self = result
+    }
+
+    mutating func updateModified(_ id: UUID, to date: Date) throws {
+        guard var item = items[id] else { throw DriveError.missing }
+        item.modified = date
+        items[id] = item
+    }
+
+    mutating func renameTrashed(_ id: UUID, to name: String, modified: Date) throws {
+        guard var item = items[id], item.trashedAt != nil else { throw DriveError.missing }
+        try DriveFormat.validate(name: name)
+        item.name = name
+        item.modified = modified
+        items[id] = item
+    }
+
     mutating func star(_ selection: Set<UUID>, value: Bool) throws {
         for id in selection {
             guard let item = items[id], !isTrashed(item) else { throw DriveError.missing }
