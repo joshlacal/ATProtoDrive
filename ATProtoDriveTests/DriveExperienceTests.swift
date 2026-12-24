@@ -282,6 +282,31 @@ struct DriveExperienceTests {
         #expect(browser.busyLabel == "Uploading files")
     }
 
+    @MainActor @Test func syncGoesOnByItselfAfterALimit() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let owner = "did:plc:alice", host = DriveV3FakeHost(), desk = try DriveV3Desk(host, in: folder.root)
+        let storage = try DriveV3Storage(store: desk.mac.store(DriveV3PacedHost(host, policy: .wait { _ in })), vaultStore: desk.mac.vaults,
+                                         journal: DriveV3Journal(file: desk.journalFile), known: nil)
+        _ = try await storage.create(recoveryCode: DriveSpaceCipher.generateRecoveryCode())
+        let library = DriveLibrary(root: folder.root.appending(path: "Library")), replica = library.replica(for: owner)
+        let before = try await replica.sync(with: storage, owner: owner, enable: true).catalog
+        _ = try await DriveFiles.text("mine", named: "Mine.txt", parent: nil, catalog: before, storage: replica)
+
+        let client = await ATProtoClient(baseURL: URL(string: "https://example.com")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let account = AccountStore.Account(id: owner, handle: "alice.test", client: client,
+                                           credentials: SpaceCredentialManager(client: client, resolver: resolver), authMode: .cab)
+        let browser = DriveBrowser(storage: storage, library: library, account: account, queue: .inMemory())
+        await host.limit("apply", headers: ["retry-after": "2"])
+        await browser.load()
+        for _ in 0..<400 where browser.problem == nil { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(browser.problem?.contains("Drive will continue") == true && browser.offlineStatus?.pending == true)
+        for _ in 0..<1_000 where browser.offlineStatus?.pending != false { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(browser.offlineStatus?.pending == false && browser.problem == nil)
+        #expect(await host.stored(.item).count == 1)
+    }
+
     @MainActor @Test func droppedEditsAreNamedUntilDismissed() async throws {
         let folder = try DriveTestDirectory()
         defer { folder.cleanUp() }
@@ -306,7 +331,7 @@ struct DriveExperienceTests {
         let browser = DriveBrowser(storage: storage, library: library, account: account, queue: .inMemory())
         await browser.load()
         try await finish(browser)
-        #expect(browser.droppedNote == "Mine.txt was deleted on another device, so your changes to it could not be kept.")
+        #expect(browser.droppedNote == "The latest version of Mine.txt is no longer on the server or on this Mac, so it could not be kept.")
         await browser.dismissDropped()
         #expect(browser.droppedNote == nil)
         #expect(try await replica.snapshot()?.dropped.isEmpty == true)

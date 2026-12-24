@@ -10,6 +10,9 @@ struct DriveV3PacedHost: DriveV3Host {
         case stop
     }
 
+    /// Set while something holds a lock that others need. Waiting could take hours.
+    @TaskLocal static var neverWaits = false
+
     private let host: any DriveV3Host
     private let pace: DriveV3Pace
 
@@ -81,7 +84,7 @@ private actor DriveV3Pace {
     /// Returns once a request may be sent.
     func turn() async throws -> Int {
         guard until > now() else { return turns }
-        guard case .wait = policy else { throw DriveError.paused(until: until) }
+        guard case .wait = policy, !DriveV3PacedHost.neverWaits else { throw DriveError.paused(until: until) }
         waiting += 1
         do {
             while until > now() {

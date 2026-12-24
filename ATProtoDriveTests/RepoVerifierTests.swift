@@ -252,8 +252,8 @@ struct RepoVerifierTests {
 
         let elapsedTime = ContinuousClock.now - startTime
         // 3,000 distinct insertions + 3,000 distinct lookups + 3,000 distinct consumptions
-        // In linear time this takes ~0.05s; quadratic would take >10s and fail this bound
-        #expect(elapsedTime < .milliseconds(500))
+        // In linear time this takes about 0.3 s, or 1 s while other tests run. Quadratic would take over 10 s.
+        #expect(elapsedTime < .seconds(5))
     }
 
     @Test("InMemorySpaceRecoveryIndex uses DAG-CBOR path order and consumes shared-CID paths individually")

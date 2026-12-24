@@ -188,9 +188,8 @@ Reversible until: a build that creates v3 drives ships. Override by: changing `D
 Chose: record everything this Mac has as pending edits to the server's older copy, then move the server's head past
 anything this Mac has seen, then sync normally (provisional). Because: an interrupted repair then finishes with the next
 sync. Rejected: moving the head and uploading in one operation, because an interruption would make the missing files look
-like files deleted on another Mac, and the next sync would remove them here too. Known limit: a second Mac that still has
-a file the repair couldn't recover will see it as deleted, so the screen suggests repairing from the Mac with the fullest
-offline copy.
+like files deleted on another Mac, and the next sync would remove them here too. A second Mac that still has
+a file the repair couldn't recover adds it at its next sync. See the entry on head history below.
 Reversible until: the app branch is merged. Override by: changing `DriveV3Storage.repair` in `DriveV3Repair.swift`.
 
 ## 2026-12-24 · Drive storage v3 app · How the recovery tool is checked against v3 drives
@@ -198,3 +197,21 @@ Chose: the app tests back up a v3 drive held by the test host, and `script/test_
 and compares every byte (provisional). Because: the backup code needs the whole app, and the Swan client compiles only the
 storage files. The Swan test separately checks that every byte survives the server. Rejected: compiling the backup
 service into the Swan client. Reversible until: the app branch is merged. Override by: extending `Integration/Swan/Client`.
+
+## 2026-12-24 · Drive storage v3 app · The head records where it came from
+Chose: each head carries the start of the last 64 state digests and up to 16 gaps left by repairs, about 1 KB in all
+(provisional). Because: the review showed that after a server restore, one Mac's repair made another Mac treat files the
+server had lost as deleted, and remove what could be the only copies. A higher number doesn't prove that a head includes
+everything before it. A Mac whose last synced state is missing from the history now adds its files instead of applying
+deletions. Cost: a file deleted after the restore can come back. Rejected: asking when unusually many files disappear,
+because it would also ask after ordinary cleanups and still miss a few lost files. Rejected: a full list of digests,
+because it grows forever. Known limit: without a repair, a Mac that was away for more than 64 commits can't tell.
+Reversible until: a build that creates v3 drives ships. Afterwards older builds couldn't open newer heads. Override by:
+changing `DriveV3History` in `DriveV3Records.swift`.
+
+## 2026-12-24 · Drive storage v3 app · A sync writes down its merge before sending it
+Chose: the offline copy stores the merged result and what is about to be sent, then sends it (provisional). Because: a
+sync that was cut short could otherwise see its own half-finished work as someone else's edit and report a conflict.
+Rejected: ordering the commits so that no step looks odd, because it can't cover a file saved again after the
+interruption. Consequence: after a failed sync the offline copy may already show other Macs' changes.
+Reversible until: the app branch is merged. Override by: changing `exchange` in `DriveReplica.swift`.

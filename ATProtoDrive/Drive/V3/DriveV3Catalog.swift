@@ -23,21 +23,27 @@ extension DriveV3State {
     /// Never fails because of a name or a parent. Two Macs repair the same state the same way,
     /// and a repair is written only when the person changes that item.
     func catalog() throws -> DriveCatalog {
-        var items: [UUID: DriveItem] = [:]
-        for item in readable { items[item.id] = DriveItem(item) }
+        let catalog = try DriveCatalog(revision: sequence, items: Self.settled(storedItems))
+        try catalog.validate()
+        return catalog
+    }
+
+    /// As stored. `catalog()` shows two items with one name differently.
+    var storedItems: [UUID: DriveItem] { Dictionary(uniqueKeysWithValues: readable.map { ($0.id, DriveItem($0)) }) }
+
+    static func settled(_ items: [UUID: DriveItem]) throws -> [UUID: DriveItem] {
+        var items = items
         let ordered = items.keys.sorted { $0.uuidString < $1.uuidString }
         for id in ordered {
             guard var item = items[id] else { continue }
-            item.name = Self.usable(item.name)
+            item.name = usable(item.name)
             if let parent = item.parent, items[parent]?.isFolder != true { item.parent = nil }
             items[id] = item
         }
-        Self.breakLoops(ordered, &items)
-        Self.limitDepth(ordered, &items)
-        try Self.separateNames(ordered, &items)
-        let catalog = DriveCatalog(revision: sequence, items: items)
-        try catalog.validate()
-        return catalog
+        breakLoops(ordered, &items)
+        limitDepth(ordered, &items)
+        try separateNames(ordered, &items)
+        return items
     }
 
     private static func usable(_ name: String) -> String {

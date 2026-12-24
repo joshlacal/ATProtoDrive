@@ -98,7 +98,7 @@ struct DriveCleanupTests {
         let browser = await browser(storage)
         #expect(browser.versions(olderThan: 90).count == 2 && browser.versions(olderThan: 90).bytes == 10)
         #expect(browser.versions(olderThan: 365).count == 0)
-        browser.removeVersions(olderThan: 90)
+        browser.removeVersions(browser.versions(olderThan: 90))
         try await finish(browser)
         let left = try #require(browser.catalog.items[id]?.versions)
         #expect(left.count == 2 && left.last?.id == current.id)
@@ -106,6 +106,27 @@ struct DriveCleanupTests {
         try await finish(browser)
         #expect(browser.catalog.items[id]?.versions.map(\.id) == [current.id])
         #expect(await host.stored(.content).count == 1)
+    }
+
+    @MainActor @Test func onlyWhatWasConfirmedIsDeleted() async throws {
+        defer { folder.cleanUp() }
+        let storage = try desk.storage()
+        _ = try await storage.create(recoveryCode: code)
+        let one = try await add("One.txt", 10, to: storage), two = try await add("Two.txt", 20, to: storage)
+        let restored = try await add("Restored.txt", 30, to: storage)
+        try await change(storage) { try $0.trash([one, restored]) }
+        let browser = await browser(storage)
+        let question = browser.trashDeletion
+        // Another window, or a sync, changes Trash while the question is open.
+        try await change(storage) {
+            try $0.restore([restored])
+            try $0.trash([two])
+        }
+        await browser.load()
+        #expect(browser.trashCount == 2)
+        browser.confirm(question)
+        try await finish(browser)
+        #expect(Set(browser.catalog.items.keys) == [two, restored])
     }
 
     @MainActor @Test func currentDrivesOfferNoDeletion() async throws {
@@ -122,8 +143,9 @@ struct DriveCleanupTests {
             == "This also deletes its earlier versions, on this server and on your other Macs. You can't undo this.")
         #expect(DriveDeletion.items([id, UUID(), UUID()]).message
             == "This also deletes their earlier versions, on this server and on your other Macs. You can't undo this.")
-        #expect(DriveDeletion.trash(12).title == "Empty Trash?")
-        #expect(DriveDeletion.trash(12).message
+        let twelve = DriveDeletion.trash(Set((0..<12).map { _ in UUID() }), holding: [])
+        #expect(twelve.title == "Empty Trash?")
+        #expect(twelve.message
             == "12 items will be deleted permanently, on this server and on your other Macs. You can't undo this.")
     }
 

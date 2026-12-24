@@ -51,6 +51,12 @@ actor DriveV3Storage: DriveCloudStorage {
 
     func load() async throws -> DriveCatalog { try await current().catalog() }
 
+    /// For an offline copy, which also needs to know where the state came from and how it is stored.
+    func received() async throws -> DriveV3State { try await current() }
+
+    /// Nil when something newer has been read meanwhile.
+    func mark(of revision: Int) -> DriveV3Mark? { state?.sequence == revision ? state?.mark : nil }
+
     func latestRevision() async throws -> Int { try await current().sequence }
 
     func newerItems() async throws -> Int { try await latest().newerItems }

@@ -3,17 +3,17 @@ import SwiftUI
 /// Something that can't be undone, waiting for a yes.
 enum DriveDeletion: Equatable, Sendable {
     case items(Set<UUID>)
-    /// The number of items shown in Trash.
-    case trash(Int)
+    /// What Trash shows, and everything in it when the question was asked.
+    case trash(Set<UUID>, holding: Set<UUID>)
     case version(UUID, of: UUID)
-    case versions(days: Int, count: Int, bytes: Int64)
+    case versions(days: Int, DriveOldVersions)
 
     var title: String {
         switch self {
         case .items(let ids): "Delete \(Self.items(ids.count)) permanently?"
         case .trash: "Empty Trash?"
         case .version: "Delete this version permanently?"
-        case .versions(let days, _, _): "Remove versions older than \(Self.age(days))?"
+        case .versions(let days, _): "Remove versions older than \(Self.age(days))?"
         }
     }
 
@@ -21,10 +21,10 @@ enum DriveDeletion: Equatable, Sendable {
         switch self {
         case .items(let ids):
             "This also deletes \(ids.count == 1 ? "its" : "their") earlier versions, \(Self.everywhere)"
-        case .trash(let count): "\(Self.items(count)) will be deleted permanently, \(Self.everywhere)"
+        case .trash(let shown, _): "\(Self.items(shown.count)) will be deleted permanently, \(Self.everywhere)"
         case .version: "It will be deleted \(Self.everywhere)"
-        case .versions(_, let count, let bytes):
-            "\(Self.versions(count, bytes)) will be deleted permanently, \(Self.everywhere) Every file keeps its current version."
+        case .versions(_, let old):
+            "\(Self.versions(old.count, old.bytes)) will be deleted permanently, \(Self.everywhere) Every file keeps its current version."
         }
     }
 
@@ -45,6 +45,13 @@ enum DriveDeletion: Equatable, Sendable {
     }
 
     static func age(_ days: Int) -> String { days == 365 ? "1 year" : "\(days) days" }
+}
+
+/// Old versions as they were when counted.
+struct DriveOldVersions: Equatable, Sendable {
+    var ids: [UUID: Set<UUID>] = [:]
+    var bytes: Int64 = 0
+    var count: Int { ids.values.reduce(0) { $0 + $1.count } }
 }
 
 extension DriveBrowser {
@@ -68,6 +75,14 @@ extension DriveBrowser {
         }
     }
 
+    var trashDeletion: DriveDeletion { .trash(trashed, holding: contents(of: trashed)) }
+
+    private func contents(of roots: Set<UUID>) -> Set<UUID> {
+        Set(catalog.items.values.filter { item in
+            roots.contains(item.id) || catalog.ancestors(of: item).contains { roots.contains($0.id) }
+        }.map(\.id))
+    }
+
     func emptyTrash() { deletePermanently(trashed) }
 
     func removeVersions(_ versions: Set<UUID>, of id: UUID) {
@@ -78,26 +93,29 @@ extension DriveBrowser {
         }
     }
 
-    func removeVersions(olderThan days: Int) {
-        guard canDelete else { return }
-        let date = Self.date(days)
+    func removeVersions(_ old: DriveOldVersions) {
+        guard canDelete, old.count > 0 else { return }
         update("Removing old versions") { catalog in
-            _ = catalog.removeVersions(before: date)
+            for (id, versions) in old.ids {
+                guard let item = catalog.items[id], let current = item.current else { continue }
+                let left = versions.intersection(item.versions.map(\.id)).subtracting([current.id])
+                if !left.isEmpty { try catalog.removeVersions(left, of: id) }
+            }
             return []
         }
     }
 
-    /// What `removeVersions(olderThan:)` would remove.
-    func versions(olderThan days: Int) -> (count: Int, bytes: Int64) {
+    /// Never a file's current version.
+    func versions(olderThan days: Int) -> DriveOldVersions {
         let date = Self.date(days)
-        var count = 0, bytes: Int64 = 0
+        var old = DriveOldVersions()
         for item in catalog.items.values {
             for version in item.versions where version.id != item.current?.id && version.date < date {
-                count += 1
-                bytes += version.size
+                old.ids[item.id, default: []].insert(version.id)
+                old.bytes += version.size
             }
         }
-        return (count, bytes)
+        return old
     }
 
     private static func date(_ days: Int) -> Date { Date() - TimeInterval(days) * 24 * 60 * 60 }
@@ -106,11 +124,13 @@ extension DriveBrowser {
         self.deletion = nil
         switch deletion {
         case .items(let ids): deletePermanently(ids)
-        case .trash: emptyTrash()
+        case .trash(let shown, let holding):
+            // Only what the question was about, and only if it is still in Trash.
+            deletePermanently(shown.intersection(trashed).filter { contents(of: [$0]).isSubset(of: holding) })
         case .version(let version, let id): removeVersions([version], of: id)
-        case .versions(let days, _, _):
+        case .versions(_, let old):
             dialog = nil
-            removeVersions(olderThan: days)
+            removeVersions(old)
         }
     }
 }

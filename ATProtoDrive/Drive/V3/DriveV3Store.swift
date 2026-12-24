@@ -57,6 +57,9 @@ struct DriveV3State: Codable, Equatable, Sendable {
     var entries: [UUID: DriveV3Entry]
     /// Each item's record key and the SHA-256 of its `sealed` bytes.
     var hashes: [String: Data]
+    var history = DriveV3History()
+
+    var mark: DriveV3Mark { DriveV3Mark(sequence: sequence, digest: DriveV3Codec.stateDigest(hashes)) }
 }
 
 actor DriveV3Store {
@@ -224,6 +227,7 @@ actor DriveV3Store {
                 continue
             }
             state.sequence = head.sequence
+            state.history = head.history
             state.rev = rev
             try marks.advance(to: DriveV3Mark(sequence: head.sequence, digest: head.digest), for: space)
             return state
@@ -239,6 +243,7 @@ actor DriveV3Store {
             let rev = try await host.latestRev()
             guard let head = try await currentHead(keys), var state = try await items(from: nil, keys), matches(state, head) else { continue }
             state.sequence = head.sequence
+            state.history = head.history
             state.rev = rev
             _ = try mark(ahead: state)
             return state

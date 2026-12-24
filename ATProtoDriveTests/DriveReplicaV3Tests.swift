@@ -177,6 +177,135 @@ struct DriveReplicaV3Tests {
         #expect(await host.requests.isEmpty)
     }
 
+    /// Saves everything on the server, but the answers get lost and the sync stops.
+    private func interrupted(_ mac: DriveReplica, _ remote: DriveV3Storage) async throws {
+        let host = host
+        await host.loseEveryResponse(true)
+        await host.beforeNextApply { await host.hide(.head) }
+        await #expect(throws: (any Error).self) { try await mac.sync(with: remote, owner: owner) }
+        await host.loseEveryResponse(false)
+        await host.show(.head)
+    }
+
+    @Test func savingAgainAfterAnInterruptionIsNoConflict() async throws {
+        defer { files.cleanUp() }
+        let (remote, empty) = try await created()
+        let one = try await text("one", "One.txt", in: remote, empty)
+        let mac = replica()
+        var draft = try await mac.sync(with: remote, owner: owner, enable: true).catalog
+        draft = try await text("two", "One.txt", in: mac, draft, replacing: one.id).catalog
+        let new = try await text("new", "New.txt", in: mac, draft)
+        try await interrupted(mac, remote)
+        draft = try await text("three", "One.txt", in: mac, mac.load(), replacing: one.id).catalog
+        _ = try await text("newer", "New.txt", in: mac, draft, replacing: new.id)
+        _ = try await mac.sync(with: desk(), owner: owner)
+        #expect(try await contents(one.id, desk()) == ["one", "two", "three"])
+        #expect(try await contents(new.id, desk()) == ["new", "newer"])
+    }
+
+    @Test func aFileWhoseFolderIsGoneSurvivesAnInterruption() async throws {
+        defer { files.cleanUp() }
+        let (remote, empty) = try await created()
+        var draft = empty
+        let folder = try draft.createFolder(named: "Folder", parent: nil)
+        _ = try await remote.save(draft, replacing: empty)
+        let mac = replica()
+        let start = try await mac.sync(with: remote, owner: owner, enable: true).catalog
+        let inside = try await DriveFiles.text("in", named: "Inside.txt", parent: folder, catalog: start, storage: mac)
+        let id = try #require(inside.selection.first)
+        try await DriveV3Author(host, code: code).put([DriveV3Item](), remove: [folder])
+        try await interrupted(mac, remote)
+        let synced = try await mac.sync(with: desk(), owner: owner).catalog
+        #expect(Array(synced.items.keys) == [id] && synced.items[id]?.parent == nil)
+    }
+
+    @Test func swappedNamesSurviveAnInterruption() async throws {
+        defer { files.cleanUp() }
+        let (remote, empty) = try await created()
+        let a = try await text("a", "A.txt", in: remote, empty)
+        let b = try await text("b", "B.txt", in: remote, a.catalog)
+        // Each way round, because the lower ID keeps a name that both have.
+        for (first, second) in [(a.id, b.id), (b.id, a.id)] {
+            let mac = replica(UUID().uuidString)
+            let start = try await mac.sync(with: desk(), owner: owner, enable: true).catalog
+            let one = try #require(start.items[first]?.name), two = try #require(start.items[second]?.name)
+            var draft = start
+            try draft.rename(first, to: "Aside.txt")
+            try draft.rename(second, to: one)
+            try draft.rename(first, to: two)
+            draft = try await mac.save(draft, replacing: start)
+            // The second file also has new contents, so it is sent later than the first one's name.
+            _ = try await text("more", one, in: mac, draft, replacing: second)
+            let applies = DriveV3Count()
+            await host.beforeEachApply { if await applies.next() == 2 { throw URLError(.networkConnectionLost) } }
+            await #expect(throws: URLError.self) { try await mac.sync(with: desk(), owner: owner) }
+            await host.beforeEachApply(nil)
+            let synced = try await mac.sync(with: desk(), owner: owner).catalog
+            #expect(synced.items[first]?.name == two && synced.items[second]?.name == one)
+        }
+    }
+
+    // MARK: Contents that are gone
+
+    @Test func keepingBothSkipsWhatNobodyHas() async throws {
+        defer { files.cleanUp() }
+        let (remote, empty) = try await created()
+        let gone = try await text("gone", "Gone.txt", in: remote, empty)
+        let both = try await text("both", "Both.txt", in: remote, gone.catalog)
+        let mac = replica()
+        let start = try await mac.sync(with: remote, owner: owner, enable: true, downloadAllBlocks: false).catalog
+        var here = start, there = both.catalog
+        try here.rename(both.id, to: "Here.txt")
+        _ = try await mac.save(here, replacing: start)
+        try there.rename(both.id, to: "There.txt")
+        try there.trash([gone.id])
+        try there.deletePermanently([gone.id])
+        there = try await remote.save(there, replacing: both.catalog)
+        await #expect(throws: DriveError.offlineConflict) { try await mac.sync(with: remote, owner: owner) }
+        let resolved = try await mac.preserveAndRefresh(with: remote, owner: owner, library: files.disk)
+        #expect(resolved.catalog.items == there.items && resolved.dropped == ["Gone.txt"])
+        #expect(try await files.disk.load().items.values.map(\.name).sorted() == ["Here.txt", "Offline copy"])
+    }
+
+    @Test func aDuplicateWhoseOriginalIsGoneIsNamed() async throws {
+        defer { files.cleanUp() }
+        let (remote, empty) = try await created()
+        let one = try await text("one", "One.txt", in: remote, empty)
+        let mac = replica()
+        let start = try await mac.sync(with: remote, owner: owner, enable: true, downloadAllBlocks: false).catalog
+        var draft = start
+        _ = try draft.append(start.projection(of: [one.id]), into: nil)
+        _ = try await mac.save(draft, replacing: start)
+        let mine = try await text("mine", "Mine.txt", in: mac, mac.load())
+        try await DriveV3Author(host, code: code).put([DriveV3Item](), remove: [one.id])
+        let synced = try await mac.sync(with: remote, owner: owner)
+        #expect(Array(synced.catalog.items.keys) == [mine.id])
+        #expect(synced.dropped == ["One (2).txt"])
+    }
+
+    // MARK: Limits
+
+    @Test func aLimitLeavesTheOfflineCopyUsable() async throws {
+        defer { files.cleanUp() }
+        let (remote, empty) = try await created()
+        _ = try await text("one", "One.txt", in: remote, empty)
+        let mac = replica(), clock = DriveV3TestClock(), side = try DriveV3Desk(host, in: files.root, code: code)
+        let paced = DriveV3PacedHost(host, policy: .wait { _ in }, clock: clock, now: { clock.date })
+        let drive = try DriveV3Storage(store: side.mac.store(paced), vaultStore: side.mac.vaults,
+                                   journal: DriveV3Journal(file: side.journalFile), known: nil)
+        // Nothing needs the copy before it exists, so the first download may wait.
+        await host.limit("rev", headers: ["retry-after": "3600"])
+        let start = try await mac.sync(with: drive, owner: owner, enable: true).catalog
+        #expect(clock.sleeps == 1)
+        _ = try await text("mine", "Mine.txt", in: mac, start)
+        await host.limit("apply", headers: ["retry-after": "3600"])
+        await #expect(throws: DriveError.paused(until: clock.date + 3600)) { try await mac.sync(with: drive, owner: owner) }
+        #expect(clock.sleeps == 1)
+        _ = try await text("more", "More.txt", in: mac, mac.load())
+        try await clock.sleep(for: .seconds(3601))
+        #expect(try await mac.sync(with: drive, owner: owner).catalog.items.count == 3)
+    }
+
     @Test(arguments: [2, 3]) func aRaceIsRetried(times: Int) async throws {
         defer { files.cleanUp() }
         let (remote, _) = try await created()
@@ -195,7 +324,9 @@ struct DriveReplicaV3Tests {
             await #expect(throws: DriveError.conflict) { try await mac.sync(with: remote, owner: owner) }
             let kept = try await mac.snapshot()
             #expect(kept?.status.pending == true)
-            #expect(kept?.catalog == edited.catalog)
+            #expect(kept?.catalog.items[edited.id] == edited.catalog.items[edited.id])
+            // Merged with what had arrived until then, so the next sync starts from there.
+            #expect((1...3).contains(kept?.catalog.items.count ?? 0))
         }
     }
 

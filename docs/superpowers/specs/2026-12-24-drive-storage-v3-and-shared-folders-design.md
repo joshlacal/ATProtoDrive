@@ -175,6 +175,8 @@ If another Mac committed first, `head/<N>` is gone and the whole batch fails. A 
 
 The head, once decrypted, holds the sequence number, the item count and a **state digest**: the SHA-256 of a fixed prefix followed by every item's record key and the SHA-256 of its `sealed` bytes, sorted by key. It also covers `pin` and `folderKey` records (§8) wherever a repo has them. Sequence numbers always rise but may skip.
 
+The head also holds a short **history**: the first 6 bytes of the last 64 state digests, and up to 16 *rewinds*. A rewind is a pair of numbers left by a repair (§6.4). It says that the states between them were lost when a server was restored.
+
 **Order of work for a file**
 
 1. Check the Space's access policy once.
@@ -203,7 +205,11 @@ Content records are fetched only when a file is opened, kept offline or exported
 
 **Rollback check.** Each Mac stores the highest sequence number and digest it has accepted, in the Keychain beside its encryption marker. A lower number, or the same number with another digest, stops the sync. This also covers Macs without an offline copy, which today's format doesn't.
 
-**When the rollback is legitimate,** such as a host restored from a backup, Drive must not lock the person out. It shows what the server's copy is missing and offers **Repair from This Mac**. After confirmation, Drive uploads the missing items it has contents for, lists those it doesn't, and commits a head numbered above the highest it has seen. Other Macs then accept it normally.
+**When the rollback is legitimate,** such as a host restored from a backup, Drive must not lock the person out. It shows what the server's copy is missing and offers **Repair from This Mac**. After confirmation, Drive uploads the missing items it has contents for, lists those it doesn't, and commits a head numbered above the highest it has seen. That head records the rewind.
+
+**Other Macs after a restore.** A higher number alone doesn't show that a head includes everything a Mac has seen. Before merging, a Mac with an offline copy looks up its last synced state in the head's history. If that state was lost, whatever the server lacks was lost too, not deleted. The Mac then adds its own files instead of removing them. Where both have a file, the newer contents count, all versions stay, and the server's name and place count unless this Mac has unsent changes. A file deleted after the restore can come back this way.
+
+The digests also cover a Mac that never noticed the restore and carried on from the older copy, so no repair took place. They reach back 64 commits. A Mac that was away for longer than that, with no repair in between, can't tell and treats missing files as deleted.
 
 ### 6.5 Merging
 

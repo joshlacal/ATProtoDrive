@@ -7,7 +7,10 @@ struct DriveMerge: Sendable {
     /// Edited here, deleted elsewhere, and without contents on this Mac.
     let dropped: [DriveItem]
 
-    init(base: DriveCatalog, local: DriveCatalog, remote: DriveCatalog, hasContents: (DriveVersion) -> Bool) throws {
+    /// `stored` holds items of `remote` as their storage has them. While a save is under way two may share a name,
+    /// and showing one of them as "Notes (2)" is nobody's edit.
+    init(base: DriveCatalog, local: DriveCatalog, remote: DriveCatalog, stored: [UUID: DriveItem] = [:],
+         hasContents: (DriveVersion) -> Bool) throws {
         guard remote.revision >= base.revision,
               remote.revision != base.revision || remote.items == base.items else { throw DriveError.offlineConflict }
         let deletedHere = Set(base.items.keys).subtracting(local.items.keys)
@@ -15,7 +18,7 @@ struct DriveMerge: Sendable {
 
         // Deleted here: an edit there wins. So does restoring or changing a folder, for everything in it.
         var gone = deletedThere
-        func editedThere(_ id: UUID) -> Bool { deletedHere.contains(id) && remote.items[id] != base.items[id] }
+        func editedThere(_ id: UUID) -> Bool { deletedHere.contains(id) && remote.items[id] != base.items[id] && stored[id] != base.items[id] }
         for id in deletedHere.subtracting(deletedThere) {
             guard let item = remote.items[id] else { continue }
             if !editedThere(id), !remote.ancestors(of: item).contains(where: { editedThere($0.id) }) { gone.insert(id) }
@@ -41,7 +44,7 @@ struct DriveMerge: Sendable {
             copy.starred = item.starred
             returning.append(copy)
         }
-        catalog = try DriveCatalog.combine(base: base, local: local, remote: remote, gone: gone, returning: returning)
+        catalog = try DriveCatalog.combine(base: base, local: local, remote: remote, stored: stored, gone: gone, returning: returning)
         self.dropped = dropped
     }
 
@@ -57,11 +60,13 @@ struct DriveMerge: Sendable {
 extension DriveCatalog {
     /// Edits to different items combine. Anything ambiguous throws `.offlineConflict`. Items whose folder is in
     /// `gone` move to the top of the drive, still in Trash if that is where they were.
-    static func combine(base: Self, local: Self, remote: Self, gone: Set<UUID> = [], returning: [DriveItem] = []) throws -> Self {
+    static func combine(base: Self, local: Self, remote: Self, stored: [UUID: DriveItem] = [:], gone: Set<UUID> = [],
+                        returning: [DriveItem] = []) throws -> Self {
         var items = remote.items.filter { !gone.contains($0.key) }
         var edits = Set<UUID>()
         for (id, item) in local.items where !gone.contains(id) && base.items[id] != item {
-            guard remote.items[id] == base.items[id] || remote.items[id] == item else { throw DriveError.offlineConflict }
+            let shown = remote.items[id], kept = stored[id] ?? shown
+            guard [base.items[id], item].contains(where: { $0 == shown || $0 == kept }) else { throw DriveError.offlineConflict }
             items[id] = item
             edits.insert(id)
         }

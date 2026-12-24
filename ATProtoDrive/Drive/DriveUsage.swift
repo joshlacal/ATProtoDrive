@@ -75,7 +75,7 @@ struct DriveUsageSheet: View {
                         ForEach([30, 90, 365], id: \.self) { days in
                             let old = model.versions(olderThan: days)
                             Button("Older than \(DriveDeletion.age(days)): \(DriveDeletion.versions(old.count, old.bytes))") {
-                                model.deletion = .versions(days: days, count: old.count, bytes: old.bytes)
+                                model.deletion = .versions(days: days, old)
                             }
                             .disabled(old.count == 0)
                         }

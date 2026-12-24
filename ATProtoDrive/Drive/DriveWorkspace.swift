@@ -319,7 +319,7 @@ struct DriveWorkspace: View {
                         .accessibilityLabel("Selection actions")
                 }
                 if model.query.section == .trash, model.canDelete {
-                    Button("Empty Trash…", systemImage: "trash") { model.deletion = .trash(model.trashCount) }
+                    Button("Empty Trash…", systemImage: "trash") { model.deletion = model.trashDeletion }
                         .disabled(model.trashCount == 0 || model.busy != nil)
                 }
                 Menu {

@@ -14,9 +14,10 @@ struct DriveRepairView: View {
             if let plan = model.repairPlan {
                 Text(plan.summary).fontWeight(.medium).fixedSize(horizontal: false, vertical: true)
                 if !plan.missing.isEmpty { names("Will be put back", plan.missing) }
+                if !plan.outdated.isEmpty { names("Will have an earlier version", plan.outdated) }
                 if !plan.lost.isEmpty { names("Can't be recovered", plan.lost) }
-                if !plan.lost.isEmpty || !plan.comparesFiles {
-                    Text("If another Mac keeps this drive offline, open Drive on that Mac first and repair from there.")
+                if !plan.lost.isEmpty || !plan.outdated.isEmpty || !plan.comparesFiles {
+                    Text("If another Mac keeps this drive offline, open Drive on that Mac too. It puts back what only it still has.")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }

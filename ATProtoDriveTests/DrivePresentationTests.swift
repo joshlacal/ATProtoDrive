@@ -119,7 +119,7 @@
             window.setContentSize(cloudStorage.fittingSize)
             try await capture(cloudStorage, name: "Storage of My Drive")
             let old = deleting.versions(olderThan: 90)
-            for deletion in [DriveDeletion.trash(12), .versions(days: 90, count: old.count, bytes: old.bytes)] {
+            for deletion in [DriveDeletion.trash(Set((0..<12).map { _ in UUID() }), holding: []), .versions(days: 90, old)] {
                 deleting.deletion = deletion
                 try await Task.sleep(for: .milliseconds(600))
                 XCTAssertNotNil(window.attachedSheet)

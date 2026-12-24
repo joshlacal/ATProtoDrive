@@ -29,7 +29,7 @@ enum DriveV3Batches {
     static let maximumBytes = 900_000
     /// Room for the request itself and the head swap.
     private static let reservedWrites = 2
-    private static let reservedBytes = 2_000
+    private static let reservedBytes = 4_000
 
     static func plan(_ edits: DriveV3Edits, on state: DriveV3State, _ keys: DriveV3Keys) throws -> [DriveV3Batch] {
         var parents = state.entries.mapValues { entry -> UUID? in
@@ -170,8 +170,9 @@ extension DriveV3Store {
         let keys = try await keys()
         var next = older
         next.sequence = try mark(ahead: older).sequence + 1
-        let head = DriveV3Head(sequence: next.sequence, count: next.hashes.count,
-                               digest: DriveV3Codec.stateDigest(next.hashes), commit: UUID())
+        let digest = older.mark.digest
+        next.history = older.history.adding(digest, at: older.sequence, next: next.sequence)
+        let head = DriveV3Head(sequence: next.sequence, count: next.hashes.count, digest: digest, commit: UUID(), history: next.history)
         let sealed = try DriveV3Codec.seal(head, keys)
         try await host.checkPolicy()
         do {
@@ -263,6 +264,7 @@ extension DriveV3Store {
         guard batch.movesHead else { return (state, nil) }
         var next = state
         next.sequence += 1
+        next.history = state.history.adding(state.mark.digest, at: state.sequence, next: next.sequence)
         for sealed in batch.sealed {
             // Read back what other Macs will see, such as dates in whole milliseconds.
             let (entry, hash) = try DriveV3Codec.entry(sealed.record, key: sealed.key, keys)
@@ -275,7 +277,7 @@ extension DriveV3Store {
         }
         let head = DriveV3Head(
             sequence: next.sequence, count: next.hashes.count,
-            digest: DriveV3Codec.stateDigest(next.hashes), commit: UUID()
+            digest: DriveV3Codec.stateDigest(next.hashes), commit: UUID(), history: next.history
         )
         return try (next, (head, DriveV3Codec.seal(head, keys)))
     }

@@ -186,6 +186,7 @@ final class DriveBrowser {
     var job: UUID?
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var loadingID = UUID()
+    @ObservationIgnored private var resume: Task<Void, Never>?
     @ObservationIgnored private var lastToken = 0
     @ObservationIgnored private var pendingReload = false
     @ObservationIgnored private var pendingSelection: UUID?
@@ -220,9 +221,10 @@ final class DriveBrowser {
     var droppedNote: String? {
         guard !dropped.isEmpty else { return nil }
         let shown = dropped.count > 4 ? dropped.prefix(3) + ["\(dropped.count - 3) other files"] : dropped[...]
-        return Array(shown).formatted(.list(type: .and)) + (dropped.count == 1
-            ? " was deleted on another device, so your changes to it could not be kept."
-            : " were deleted on another device, so your changes to them could not be kept.")
+        let names = Array(shown).formatted(.list(type: .and))
+        return dropped.count == 1
+            ? "The latest version of \(names) is no longer on the server or on this Mac, so it could not be kept."
+            : "The latest versions of \(names) are no longer on the server or on this Mac, so they could not be kept."
     }
 
     func dismissDropped() async {
@@ -541,17 +543,38 @@ final class DriveBrowser {
                 if preserve { self.notice = "An offline copy was saved in On My Mac. My Drive now shows the server’s files." }
                 if enable { self.notice = "You can now edit My Drive on this Mac without a connection." }
             } catch DriveError.offlineConflict {
+                await self.showOfflineCopy()
                 self.offlineConflict = true
                 throw DriveError.offlineConflict
             } catch DriveError.rolledBack where self.canRepair {
                 self.rolledBack = true
             } catch is CancellationError {
+                await self.showOfflineCopy()
                 throw CancellationError()
             } catch {
+                await self.showOfflineCopy()
+                if case DriveError.paused(let until) = error, !preserve { self.syncAgain(at: until) }
                 if self.offlineStatus != nil {
                     self.problem = "Sync paused. The offline copy is still available. " + Self.describe(error)
                 } else { throw error }
             }
+        }
+    }
+
+    /// A sync that stopped may already have merged what other Macs did.
+    private func showOfflineCopy() async {
+        guard offlineStatus != nil, let snapshot = try? await replica?.snapshot() else { return }
+        (catalog, offlineStatus, dropped) = (snapshot.catalog, snapshot.status, snapshot.dropped)
+        if let id = query.folder, (try? catalog.folder(id)) == nil { query.folder = nil }
+    }
+
+    /// The offline copy stays usable until the server takes requests again.
+    private func syncAgain(at date: Date) {
+        resume?.cancel()
+        resume = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(1, date.timeIntervalSinceNow)))
+            guard !Task.isCancelled, let self else { return }
+            if self.busy == nil { self.sync() } else { self.syncAfterWrite = true }
         }
     }
 

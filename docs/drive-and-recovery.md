@@ -53,11 +53,13 @@ This works in a My Drive created with storage v3. On My Mac and older drives kee
 
 ### When the server asks Drive to wait
 
-A server can limit how much an account sends. Drive then shows when it will continue and carries on by itself. Nothing already uploaded is sent again. You can cancel, and a later attempt picks up where this one stopped.
+A server can limit how much an account sends. Drive then shows when it will continue and carries on by itself. Nothing already uploaded is sent again. You can cancel, and a later attempt picks up where this one stopped. An offline copy stays usable in Drive and Finder meanwhile.
 
 ### Repair after a server restore
 
-If your server is restored from a backup, it has an older copy than this Mac has seen. Drive stops syncing and says so instead of treating newer files as deleted. Choose **Repair…** to see what this Mac can put back and what it can’t. **Repair from This Mac** sends those files again and removes nothing the server has. Without an offline copy Drive can’t tell what is missing, and **Open the Server’s Copy** continues with what the server has. If several Macs use the drive, repair from the one with the fullest offline copy. The others then see anything it couldn’t recover as deleted.
+If your server is restored from a backup, it has an older copy than this Mac has seen. Drive stops syncing and says so instead of treating newer files as deleted. Choose **Repair…** to see what this Mac can put back and what it can’t. **Repair from This Mac** sends those files again and removes nothing the server has. Without an offline copy Drive can’t tell what is missing, and **Open the Server’s Copy** continues with what the server has. If the newest version of a file is gone but an earlier one is left, the file comes back with the earlier one.
+
+Other Macs with an offline copy add what only they still have when they next sync, so the order doesn’t matter. A file you deleted after the restore can come back that way. One case can’t be recognized: nobody repaired the drive, another Mac kept saving to the older copy, and yours was away for more than 64 of those saves. Files the server lost then look deleted. An encrypted backup protects you from that.
 
 ### Work offline
 

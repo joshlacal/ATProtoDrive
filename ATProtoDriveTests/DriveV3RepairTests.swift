@@ -138,13 +138,99 @@ struct DriveV3RepairTests {
         _ = try await mine.sync(with: here.storage(), owner: owner, enable: true, downloadAllBlocks: false)
         await restore(scene.snapshot, blobs: scene.blobs)
         let storage = try here.storage(), plan = try await storage.planRepair(from: mine)
-        #expect(plan.lost.map(\.name) == ["Added.bin", "Notes.txt"])
+        #expect(plan.lost.map(\.name) == ["Added.bin"])
         #expect(plan.missing.map(\.id) == [scene.named])
         let repaired = try await storage.repair(plan, from: mine) { _, _ in }
         #expect(repaired.items[scene.named]?.name == "After.txt" && repaired.items[scene.added] == nil)
         // The server's older version is better than nothing.
         #expect(repaired.items[scene.edited]?.versions.count == 1)
         #expect(try await mine.syncMode() == .onDemand)
+    }
+
+    // MARK: Other Macs after a repair
+
+    /// `mine` has everything but Extra.bin, which `third` has too.
+    private func repairedWithoutExtra() async throws -> (scene: Scene, extra: UUID, mine: DriveReplica, third: DriveReplica, desk: DriveV3Desk) {
+        let scene = try await scene(), mine = replica(), third = replica("Third")
+        let desk = try DriveV3Desk(host, in: folder.root, code: code)
+        _ = try await mine.sync(with: here.storage(), owner: owner, enable: true)
+        let extra = try await add("Extra.bin", 900_000, seed: 9, to: other.storage())
+        _ = try await third.sync(with: desk.storage(), owner: owner, enable: true)
+        await restore(scene.snapshot, blobs: scene.blobs)
+        let storage = try here.storage()
+        _ = try await storage.repair(storage.planRepair(from: mine), from: mine) { _, _ in }
+        return (scene, extra, mine, third, desk)
+    }
+
+    @Test func anotherMacsNewerFilesSurviveARepair() async throws {
+        defer { folder.cleanUp() }
+        let (_, extra, mine, third, desk) = try await repairedWithoutExtra()
+        let synced = try await third.sync(with: desk.storage(), owner: owner)
+        #expect(synced.catalog.items[extra]?.name == "Extra.bin" && synced.dropped.isEmpty)
+        #expect(synced.catalog.items.count == 4)
+        let fresh = try DriveV3Desk(host, in: folder.root, code: code).storage()
+        #expect(try await contents(extra, fresh) == Self.bytes(900_000, seed: 9))
+
+        // From then on a deletion is a deletion again.
+        _ = try await mine.sync(with: here.storage(), owner: owner)
+        try await change(here.storage()) {
+            try $0.trash([extra])
+            try $0.deletePermanently([extra])
+        }
+        #expect(try await third.sync(with: desk.storage(), owner: owner).catalog.items[extra] == nil)
+    }
+
+    @Test func workDoneAfterARepairCounts() async throws {
+        defer { folder.cleanUp() }
+        let (scene, extra, _, third, desk) = try await repairedWithoutExtra()
+        let storage = try here.storage()
+        _ = try await DriveFiles.text("newest", named: "Notes.txt", parent: nil, catalog: storage.load(), storage: storage, replacing: scene.edited)
+        try await change(storage) { try $0.rename(scene.named, to: "Latest.txt") }
+        let synced = try await third.sync(with: desk.storage(), owner: owner).catalog
+        #expect(synced.items[scene.edited]?.versions.count == 3 && synced.items[scene.named]?.name == "Latest.txt")
+        #expect(try await contents(scene.edited, desk.storage()) == Data("newest".utf8))
+        #expect(synced.items[extra] != nil)
+    }
+
+    @Test func aMacThatNeverSawTheNewerFilesDoesNotDeleteThem() async throws {
+        defer { folder.cleanUp() }
+        let scene = try await scene(), mine = replica()
+        _ = try await mine.sync(with: here.storage(), owner: owner, enable: true)
+        let seen = try mark(here).sequence
+        await restore(scene.snapshot, blobs: scene.blobs)
+        // To this one nothing looks wrong, and it carries on until its numbers pass what the other Mac saw.
+        let late = try DriveV3Desk(host, in: folder.root, code: code).storage()
+        while try await late.latestRevision() <= seen {
+            try await change(late) { _ = try $0.createFolder(named: UUID().uuidString, parent: nil) }
+        }
+        let synced = try await mine.sync(with: here.storage(), owner: owner).catalog
+        #expect(synced.items[scene.added] != nil && synced.items[scene.edited]?.versions.count == 2)
+        let there = try await late.load()
+        #expect(synced.items == there.items)
+    }
+
+    @Test func anOlderVersionIsPutBack() async throws {
+        defer { folder.cleanUp() }
+        let storage = try other.storage(), full = replica(), half = replica("Half")
+        _ = try await storage.create(recoveryCode: code)
+        let snapshot = await host.snapshot(), blobs = await Set(host.blobs.keys)
+        let draft = try await DriveFiles.text("first", named: "Draft.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let id = try #require(draft.selection.first), version = try #require(draft.catalog.items[id]?.current)
+        _ = try await full.sync(with: here.storage(), owner: owner, enable: true)
+        // As in Finder, where the first version was opened and the second one never was.
+        _ = try await half.sync(with: here.storage(), owner: owner, enable: true, downloadAllBlocks: false)
+        let blocks = try await full.blocks(of: version)
+        try await half.cacheBlock(Data("first".utf8), key: blocks[0])
+        try await half.remember(blocks, of: version)
+        _ = try await DriveFiles.text("second", named: "Draft.txt", parent: nil, catalog: storage.load(), storage: storage, replacing: id)
+        _ = try await half.sync(with: here.storage(), owner: owner, downloadAllBlocks: false)
+        await restore(snapshot, blobs: blobs)
+
+        let drive = try here.storage(), plan = try await drive.planRepair(from: half)
+        #expect(plan.lost.isEmpty && plan.summary.contains("earlier version"))
+        let repaired = try await drive.repair(plan, from: half) { _, _ in }
+        #expect(repaired.items[id]?.versions.count == 1)
+        #expect(try await contents(id, drive) == Data("first".utf8))
     }
 
     @Test func withoutAnOfflineCopyTheDriveStillOpens() async throws {

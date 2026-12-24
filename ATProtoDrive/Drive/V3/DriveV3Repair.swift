@@ -6,6 +6,8 @@ struct DriveRepair: Sendable {
     let missing: [DriveItem]
     /// On neither the server nor this Mac.
     let lost: [DriveItem]
+    /// The newest version is on neither, but an earlier one is.
+    let outdated: [DriveItem]
     /// The drive after the repair.
     let catalog: DriveCatalog
     /// The older copy, checked against its own head.
@@ -23,59 +25,77 @@ struct DriveRepair: Sendable {
         }
         var parts: [String] = []
         if !missing.isEmpty { parts.append("Repair from This Mac puts back \(items(missing.count)).") }
+        if !outdated.isEmpty {
+            parts.append("\(items(outdated.count)) will have an earlier version, because the newest one can't be recovered.")
+        }
         if !lost.isEmpty { parts.append("\(items(lost.count)) can't be recovered.") }
         return parts.isEmpty ? "Nothing on this Mac is missing from the server's copy." : parts.joined(separator: " ")
     }
 
     /// Where both sides have an item, this Mac's copy counts. Nothing the server has is removed, versions included.
-    init(server: DriveV3State, local: DriveCatalog?, has: (DriveVersion) async -> Bool) async throws {
+    ///
+    /// Another Mac may have repaired the drive already. `edited` then names the items changed here and not yet sent.
+    /// For the rest the server's names and places count, and the newer contents do.
+    init(server: DriveV3State, local: DriveCatalog?, edited: Set<UUID>? = nil, removed: Set<UUID> = [],
+         has: @Sendable (DriveVersion) async -> Bool) async throws {
         let theirs = try server.catalog()
         self.server = server
         localRevision = local?.revision
         guard let local else {
-            (missing, lost, catalog) = ([], [], theirs)
+            (missing, lost, outdated, catalog) = ([], [], [], theirs)
             return
         }
-        var kept: [UUID: DriveItem] = [:], missing: [DriveItem] = [], lost: [DriveItem] = []
+        var kept: [UUID: DriveItem] = [:], missing: [DriveItem] = [], lost: [DriveItem] = [], outdated: [DriveItem] = []
         for item in local.items.values {
             let there = theirs.items[item.id]
             guard there == nil || there?.kind == item.kind else { throw DriveError.invalidData }
             var mine = item
+            if let edited, let there, !edited.contains(item.id) { mine = there }
+            var isOutdated = false
             if !item.isFolder {
                 var versions: [DriveVersion] = []
                 for version in item.versions where await has(version) { versions.append(version) }
-                guard let current = item.current, versions.last?.id == current.id else {
-                    lost.append(item)
+                let theirs = there?.versions ?? []
+                guard let newest = versions.last else {
+                    if there == nil { lost.append(item) } else { outdated.append(item) }
                     continue
                 }
-                let known = Set(item.versions.map(\.id))
-                mine.versions = (there?.versions ?? []).filter { !known.contains($0.id) } + versions
+                isOutdated = newest.id != item.current?.id && !theirs.contains { $0.id == item.current?.id }
+                if edited != nil, let current = theirs.last, !versions.contains(where: { $0.id == current.id }),
+                   theirs.contains(where: { $0.id == newest.id }) || current.date > newest.date {
+                    mine.versions = versions.filter { version in !theirs.contains { $0.id == version.id } } + theirs
+                } else {
+                    let known = Set(item.versions.map(\.id))
+                    mine.versions = theirs.filter { !known.contains($0.id) } + versions
+                }
             }
             kept[item.id] = mine
-            if mine != there { missing.append(mine) }
+            if isOutdated { outdated.append(item) } else if mine != there { missing.append(mine) }
         }
 
         // Names here stay. A file only the server has makes way for them.
         var names: [UUID?: Set<String>] = [:]
         for item in kept.values where item.trashedAt == nil { names[item.parent, default: []].insert(DriveFormat.nameKey(item.name)) }
-        for var item in theirs.items.values.sorted(by: { $0.id.uuidString < $1.id.uuidString }) where kept[item.id] == nil {
+        for var item in theirs.items.values.sorted(by: { $0.id.uuidString < $1.id.uuidString }) where kept[item.id] == nil && !removed.contains(item.id) {
             if item.trashedAt == nil {
                 item.name = try DriveCatalog.uniqueName(item.name, excluding: names[item.parent] ?? [])
                 names[item.parent, default: []].insert(DriveFormat.nameKey(item.name))
             }
             kept[item.id] = item
         }
-        catalog = DriveCatalog(revision: theirs.revision, items: kept)
+        catalog = try DriveCatalog(revision: theirs.revision, items: DriveV3State.settled(kept)).storedForm()
         try catalog.validate()
         func byName(_ a: DriveItem, _ b: DriveItem) -> Bool {
             a.name == b.name ? a.id.uuidString < b.id.uuidString : a.name.localizedStandardCompare(b.name) == .orderedAscending
         }
         self.missing = missing.sorted(by: byName)
         self.lost = lost.sorted(by: byName)
+        self.outdated = outdated.sorted(by: byName)
     }
 
-    init(missing: [DriveItem], lost: [DriveItem], catalog: DriveCatalog, server: DriveV3State, localRevision: Int?) {
-        (self.missing, self.lost, self.catalog, self.server, self.localRevision) = (missing, lost, catalog, server, localRevision)
+    init(missing: [DriveItem], lost: [DriveItem], outdated: [DriveItem] = [], catalog: DriveCatalog, server: DriveV3State, localRevision: Int?) {
+        (self.missing, self.lost, self.outdated) = (missing, lost, outdated)
+        (self.catalog, self.server, self.localRevision) = (catalog, server, localRevision)
     }
 }
 
