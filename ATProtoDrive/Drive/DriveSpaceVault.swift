@@ -289,7 +289,19 @@ enum DriveSpaceCipher {
 
 /// Persists Labyrinth recovery codes keyed by Space URI so the main app, File Provider
 /// extension, and background sync agent share unlock state safely.
+/// What this Mac already knows about a Space, independent of what its host reports.
+/// It holds no secret and outlives the recovery code, so locking a drive or removing
+/// the account cannot make a hidden `vault/self` look like an unencrypted Space.
+enum DriveVaultState: String, Sendable {
+    /// `vault/self` may be stored, but the first encrypted revision is unconfirmed.
+    case upgrading
+    case encrypted
+}
+
 protocol DriveVaultKeyStore: Sendable {
+    /// Throws when the answer is unknown. Callers must not read that as "unencrypted".
+    func vaultState(for spaceURI: String) throws -> DriveVaultState?
+    func setVaultState(_ state: DriveVaultState?, for spaceURI: String) throws
     func recoveryCode(for spaceURI: String) -> String?
     func setRecoveryCode(_ code: String, for spaceURI: String) throws
     func removeRecoveryCode(for spaceURI: String) throws
@@ -297,16 +309,17 @@ protocol DriveVaultKeyStore: Sendable {
 
 struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
     static let service = "blue.catbird.atprotodrive.vault.v2"
+    static let stateService = "blue.catbird.atprotodrive.vault-state.v2"
     let accessGroup: String?
 
     init(accessGroup: String? = DriveSharedContainer.keychainAccessGroup) {
         self.accessGroup = accessGroup
     }
 
-    private func baseQuery(for spaceURI: String) -> [String: Any] {
+    private func baseQuery(for spaceURI: String, service: String = Self.service) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: Self.service,
+            kSecAttrService as String: service,
             kSecAttrAccount as String: spaceURI,
         ]
         if let accessGroup, !accessGroup.isEmpty {
@@ -329,18 +342,46 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
     func setRecoveryCode(_ code: String, for spaceURI: String) throws {
         let normalized = DriveSpaceCipher.normalizeCode(code)
         guard !normalized.isEmpty else { throw DriveError.invalidCode }
-        let data = Data(normalized.utf8)
-        let query = baseQuery(for: spaceURI)
-        SecItemDelete(query as CFDictionary)
-        var add = query
-        add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        let status = SecItemAdd(add as CFDictionary, nil)
-        guard status == errSecSuccess else { throw DriveError.cannotWrite }
+        try save(Data(normalized.utf8), query: baseQuery(for: spaceURI))
     }
 
     func removeRecoveryCode(for spaceURI: String) throws {
-        let query = baseQuery(for: spaceURI)
+        try delete(baseQuery(for: spaceURI))
+    }
+
+    func vaultState(for spaceURI: String) throws -> DriveVaultState? {
+        var query = baseQuery(for: spaceURI, service: Self.stateService)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let data = result as? Data,
+              let state = DriveVaultState(rawValue: String(decoding: data, as: UTF8.self))
+        else { throw DriveError.vaultLocked }
+        return state
+    }
+
+    func setVaultState(_ state: DriveVaultState?, for spaceURI: String) throws {
+        let query = baseQuery(for: spaceURI, service: Self.stateService)
+        guard let state else { return try delete(query) }
+        try save(Data(state.rawValue.utf8), query: query)
+    }
+
+    /// Update in place so a failed write cannot destroy the only stored copy.
+    private func save(_ data: Data, query: [String: Any]) throws {
+        let values: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        var status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
+        if status == errSecItemNotFound {
+            status = SecItemAdd(query.merging(values) { $1 } as CFDictionary, nil)
+        }
+        guard status == errSecSuccess else { throw DriveError.cannotWrite }
+    }
+
+    private func delete(_ query: [String: Any]) throws {
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else {
             throw DriveError.cannotWrite
@@ -351,6 +392,15 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
 final class InMemoryDriveVaultKeyStore: DriveVaultKeyStore, @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [String: String] = [:]
+    private var states: [String: DriveVaultState] = [:]
+
+    func vaultState(for spaceURI: String) throws -> DriveVaultState? {
+        lock.withLock { states[spaceURI] }
+    }
+
+    func setVaultState(_ state: DriveVaultState?, for spaceURI: String) throws {
+        lock.withLock { states[spaceURI] = state }
+    }
 
     func recoveryCode(for spaceURI: String) -> String? {
         lock.lock()

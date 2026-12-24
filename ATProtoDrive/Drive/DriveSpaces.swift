@@ -23,6 +23,9 @@ struct DriveSpaces: Sendable {
         if encrypted {
             let code = try recoveryCode ?? DriveSpaceCipher.generateRecoveryCode()
             try await drive.initializeEncryption(recoveryCode: code)
+        } else {
+            // The owner chose an unencrypted Space to replace any earlier one.
+            try drive.forgetEncryption()
         }
         return drive
     }

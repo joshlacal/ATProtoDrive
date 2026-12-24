@@ -8,13 +8,19 @@ private actor MockEncryptedSpaceServer {
     var policy: SpacePolicySummary = .personal
     var records: [String: ATProtocolUnknown] = [:]
     var rawCreatedKeys: [(collection: String, key: String)] = []
+    private var hidesVault = false
+    private var refusedCollection: String?
+
+    func hideVault() { hidesVault = true }
+    func refuseCreates(in collection: String?) { refusedCollection = collection }
 
     private func storageKey(_ collection: String, _ key: String) -> String {
         "\(collection)/\(key)"
     }
 
     func getVault() -> ATProtocolUnknown? {
-        records[storageKey(SpaceDriveStorage.vaultCollection, DriveSpaceVaultDescriptor.recordKey)]
+        if hidesVault { return nil }
+        return records[storageKey(SpaceDriveStorage.vaultCollection, DriveSpaceVaultDescriptor.recordKey)]
     }
 
     func latest() -> SpaceDriveStorage.Record? {
@@ -31,6 +37,7 @@ private actor MockEncryptedSpaceServer {
     }
 
     func create(_ collection: String, _ key: String, _ record: ATProtocolUnknown) throws {
+        if collection == refusedCollection { throw URLError(.networkConnectionLost) }
         let sk = storageKey(collection, key)
         if records[sk] != nil { throw DriveError.conflict }
         records[sk] = record
@@ -247,6 +254,54 @@ struct DriveEncryptedSpaceTests {
         await #expect(throws: DriveError.invalidBlock) {
             _ = try await storage.get(plainDigest)
         }
+    }
+
+    /// The host is the party encryption protects against, so its silence about
+    /// `vault/self` must never turn a known encrypted drive into a plaintext one.
+    @Test func hostHidingTheVaultCannotTriggerPlaintextWrites() async throws {
+        let server = MockEncryptedSpaceServer()
+        let store = InMemoryDriveVaultKeyStore()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await server.makeStorage(vaultStore: store).initializeEncryption(recoveryCode: code)
+        await server.hideVault()
+
+        let secret = Data("must never reach the host".utf8)
+        for locked in [false, true] {
+            if locked { try store.removeRecoveryCode(for: Self.spaceURI) }
+            let relaunched = server.makeStorage(vaultStore: store)
+            await #expect(throws: (any Error).self) { _ = try await relaunched.load() }
+            await #expect(throws: (any Error).self) {
+                try await relaunched.put(secret, key: DriveFormat.digest(secret))
+            }
+            await #expect(throws: (any Error).self) {
+                try await relaunched.commit(DriveCatalog().nextRevision(), replacing: 0)
+            }
+        }
+        #expect(try await server.allRawBytes().allSatisfy { $0.range(of: secret) == nil })
+    }
+
+    @Test func interruptedUpgradeFinishesOnTheNextLoad() async throws {
+        let server = MockEncryptedSpaceServer()
+        let store = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(vaultStore: store)
+        let before = try await DriveFiles.text("Keep me", named: "Notes.txt", parent: nil,
+                                               catalog: storage.load(), storage: storage).catalog
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+
+        // The connection drops after vault/self is stored and before the encrypted revision.
+        await server.refuseCreates(in: SpaceDriveStorage.revisionCollection)
+        await #expect(throws: (any Error).self) { _ = try await storage.upgradeToEncrypted(recoveryCode: code) }
+        #expect(await server.getVault() != nil)
+        await server.refuseCreates(in: nil)
+
+        let resumed = try await server.makeStorage(vaultStore: store).load()
+        #expect(resumed.items == before.items)
+        #expect(resumed.revision == before.revision + 1)
+
+        // Another Mac only ever sees a complete encrypted drive.
+        let other = server.makeStorage(vaultStore: InMemoryDriveVaultKeyStore())
+        try await other.unlock(with: code)
+        #expect(try await other.load() == resumed)
     }
 
     @Test func plaintextSpaceUpgradesInPlaceToLabyrinthEncryption() async throws {

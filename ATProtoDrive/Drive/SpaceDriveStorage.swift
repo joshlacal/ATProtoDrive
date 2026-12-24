@@ -78,17 +78,36 @@ struct SpaceDriveStorage: DriveStorage {
         }
     }
 
+    /// `nil` means an unencrypted Space. The host is not trusted to say so for a
+    /// Space this Mac has already seen encrypted.
     func encryptionDescriptor() async throws -> DriveSpaceVaultDescriptor? {
         if let cached = await vaultCache.get() { return cached }
-        guard let vaultFetch = wire.vault else { return nil }
-        guard let record = try await vaultFetch() else { return nil }
-        let descriptor = try DriveSpaceVaultDescriptor.fromRecord(record)
+        guard wire.vault != nil else { return nil }
+        let known = try vaultStore.vaultState(for: spaceURI)
+        guard let descriptor = try await reportedDescriptor() else {
+            guard known != .encrypted else { throw DriveError.vaultMissing }
+            return nil
+        }
+        if known == nil { try vaultStore.setVaultState(.encrypted, for: spaceURI) }
         await vaultCache.set(descriptor)
         return descriptor
     }
 
+    /// The host's answer alone, without this Mac's record of the Space.
+    private func reportedDescriptor() async throws -> DriveSpaceVaultDescriptor? {
+        guard let record = try await wire.vault?() else { return nil }
+        return try DriveSpaceVaultDescriptor.fromRecord(record)
+    }
+
     func isEncrypted() async throws -> Bool {
-        try await encryptionDescriptor() != nil
+        if try vaultStore.vaultState(for: spaceURI) == .encrypted { return true }
+        return try await encryptionDescriptor() != nil
+    }
+
+    /// Only for a Space the owner has just created without encryption.
+    func forgetEncryption() throws {
+        try vaultStore.removeRecoveryCode(for: spaceURI)
+        try vaultStore.setVaultState(nil, for: spaceURI)
     }
 
     func storedRecoveryCode() -> String? {
@@ -111,11 +130,11 @@ struct SpaceDriveStorage: DriveStorage {
     func initializeEncryption(recoveryCode: String) async throws {
         guard access == .personal, !spaceURI.isEmpty else { throw DriveError.wrongPolicy }
         try await checkPolicy()
-        guard try await encryptionDescriptor() == nil else { throw DriveError.conflict }
+        // A deliberately recreated Space has no vault even if this Mac knew an earlier one.
+        guard try await reportedDescriptor() == nil else { throw DriveError.conflict }
         let descriptor = try DriveSpaceCipher.makeDescriptor(spaceURI: spaceURI, recoveryCode: recoveryCode)
-        try await writeVaultRecord(descriptor)
-        try vaultStore.setRecoveryCode(recoveryCode, for: spaceURI)
-        await vaultCache.set(descriptor)
+        try await publishVault(descriptor, recoveryCode: recoveryCode)
+        try vaultStore.setVaultState(.encrypted, for: spaceURI)
     }
 
     func unlock(with recoveryCode: String) async throws {
@@ -134,6 +153,7 @@ struct SpaceDriveStorage: DriveStorage {
     /// Upgrade an existing plaintext personal Space to Labyrinth format 2.
     /// Encrypts and uploads every referenced block before writing `vault/self`,
     /// then immediately publishes `revision + 1` as an encrypted index snapshot.
+    /// If that last step is interrupted, the next `load()` on this Mac finishes it.
     func upgradeToEncrypted(recoveryCode: String, progress: DriveProgress = { _, _ in }) async throws -> DriveCatalog {
         guard access == .personal, !spaceURI.isEmpty else { throw DriveError.wrongPolicy }
         try await checkPolicy()
@@ -141,29 +161,67 @@ struct SpaceDriveStorage: DriveStorage {
 
         let current = try await load()
         let descriptor = try DriveSpaceCipher.makeDescriptor(spaceURI: spaceURI, recoveryCode: recoveryCode)
-        let sizes = try current.blockSizes()
+        try await encryptBlocks(of: current, descriptor: descriptor, recoveryCode: recoveryCode, progress: progress)
+        try await publishVault(descriptor, recoveryCode: recoveryCode)
+        return try await publishEncrypted(current)
+    }
+
+    private func encryptBlocks(of catalog: DriveCatalog, descriptor: DriveSpaceVaultDescriptor,
+                               recoveryCode: String, progress: DriveProgress = { _, _ in }) async throws {
+        let sizes = try catalog.blockSizes()
         let total = Int64(sizes.values.reduce(0, +))
         var done: Int64 = 0
-
         for (key, size) in sizes.sorted(by: { $0.key < $1.key }) {
-            let plain = try await verified(key, size: size)
+            let plain = try await getPlainBlock(key)
+            guard plain.count == size else { throw DriveError.invalidBlock }
             try await putEncrypted(plain, key: key, descriptor: descriptor, recoveryCode: recoveryCode)
             done += Int64(size)
             progress(done, total)
         }
+    }
 
-        try vaultStore.setRecoveryCode(recoveryCode, for: spaceURI)
-        do {
-            try await writeVaultRecord(descriptor)
-        } catch {
-            try? vaultStore.removeRecoveryCode(for: spaceURI)
-            throw error
-        }
-        await vaultCache.set(descriptor)
-
+    private func publishEncrypted(_ current: DriveCatalog) async throws -> DriveCatalog {
         let next = try current.nextRevision()
         try await commit(next, replacing: current.revision, allowPlaintextBase: true)
+        try vaultStore.setVaultState(.encrypted, for: spaceURI)
         return next
+    }
+
+    /// Complete an upgrade that this Mac started. Without the local marker a
+    /// plaintext revision beside a vault is a downgrade, and `load()` rejects it.
+    private func resumeUpgrade(_ descriptor: DriveSpaceVaultDescriptor, recoveryCode: String) async throws -> DriveCatalog? {
+        guard access == .personal, try vaultStore.vaultState(for: spaceURI) == .upgrading else { return nil }
+        guard let record = try await wire.latest(),
+              case .object(let fields) = try record.value.toData(), fields["format"]?.intValue == 1,
+              let base = try await head(descriptor: nil)
+        else {
+            // Nothing plaintext is left to carry over: the drive is empty, or the
+            // encrypted revision was stored and only its response was lost.
+            _ = try await head(descriptor: descriptor)
+            try vaultStore.setVaultState(.encrypted, for: spaceURI)
+            return nil
+        }
+        let current = try await catalog(at: base, descriptor: nil, recoveryCode: nil)
+        // Another Mac may have added plaintext blocks since the interrupted pass.
+        try await encryptBlocks(of: current, descriptor: descriptor, recoveryCode: recoveryCode)
+        return try await publishEncrypted(current)
+    }
+
+    /// Save the code first: a vault on the server whose code was lost is unrecoverable.
+    /// After an ambiguous failure keep both, because the record may have been stored.
+    private func publishVault(_ descriptor: DriveSpaceVaultDescriptor, recoveryCode: String) async throws {
+        let previous = try vaultStore.vaultState(for: spaceURI)
+        try vaultStore.setRecoveryCode(recoveryCode, for: spaceURI)
+        try vaultStore.setVaultState(.upgrading, for: spaceURI)
+        do {
+            try await writeVaultRecord(descriptor)
+        } catch DriveError.conflict {
+            // Another device's vault is there, so this code can never open it.
+            try? vaultStore.removeRecoveryCode(for: spaceURI)
+            try? vaultStore.setVaultState(previous, for: spaceURI)
+            throw DriveError.conflict
+        }
+        await vaultCache.set(descriptor)
     }
 
     private func writeVaultRecord(_ descriptor: DriveSpaceVaultDescriptor) async throws {
@@ -211,10 +269,18 @@ struct SpaceDriveStorage: DriveStorage {
         try await checkPolicy()
         let descriptor = try await encryptionDescriptor()
         let code = try descriptor.map { try requireUnlocked($0) }
+        if let descriptor, let code, let finished = try await resumeUpgrade(descriptor, recoveryCode: code) {
+            return finished
+        }
         guard let latest = try await head(descriptor: descriptor) else {
             guard access != .reader else { throw DriveError.missing }
             return DriveCatalog()
         }
+        return try await catalog(at: latest, descriptor: descriptor, recoveryCode: code)
+    }
+
+    private func catalog(at latest: (revision: Int, blocks: [String]), descriptor: DriveSpaceVaultDescriptor?,
+                         recoveryCode code: String?) async throws -> DriveCatalog {
         var index = Data()
         for (chunkIndex, key) in latest.blocks.enumerated() {
             let part: Data
