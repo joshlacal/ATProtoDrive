@@ -3,8 +3,42 @@ import XCTest
 @testable import ATProtoDrive
 
 /// Opt-in file-system work. The input, sandbox, recovered files and archive
-/// are all temporary. The result includes byte counts and phase timings only.
+/// are all temporary. The recovery sample contains only fixed, public test
+/// data and a public fixture code. Real recovery codes never enter attachments.
 final class DriveScaleTests: XCTestCase {
+    @MainActor
+    func testStandaloneRecoverySample() async throws {
+        let source = try DriveTestDirectory()
+        defer { source.cleanUp() }
+        let disk = source.disk
+        let root = source.root.appendingPathComponent("Public sample")
+        _ = try source.file("Public sample/Notes.txt", bytes: Data("First version".utf8))
+        _ = try source.file("Public sample/Hidden/Retired.txt", bytes: Data("Trashed".utf8))
+        _ = try source.file("Public sample/Été – 京都.txt", bytes: Data("Winter".utf8))
+        _ = try source.file("Public sample/.empty", bytes: Data())
+        try DiskDriveStorage.makePrivateDirectory(root.appendingPathComponent("Subfolder"))
+        var data = Data(repeating: 0x52, count: 2 * DriveFormat.blockSize)
+        data.append(Data("Final block".utf8))
+        let binary = try source.file("Public sample/Subfolder/Data.bin", bytes: data)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_612_345_678)],
+                                              ofItemAtPath: binary.path)
+
+        var catalog = try await DriveFiles.importItems([root], into: nil, catalog: DriveCatalog(), storage: disk).catalog
+        let retired = try XCTUnwrap(catalog.items.values.first { $0.name == "Hidden" })
+        let note = try XCTUnwrap(catalog.items.values.first { $0.name == "Notes.txt" })
+        try catalog.trash([retired.id])
+        let current = try await DriveFiles.text("Updated", named: note.name, parent: note.parent, catalog: catalog,
+                                                storage: disk, replacing: note.id)
+        let file = try await DriveArchive.export(.drive(current.catalog, disk), code: DriveArchiveFixture.publicCode,
+                                                 to: source.root)
+        let verified = try await DriveArchive.inspect(file, code: DriveArchiveFixture.publicCode)
+        XCTAssertEqual(verified.count, 8)
+        let sample = XCTAttachment(data: try Data(contentsOf: file), uniformTypeIdentifier: "public.data")
+        sample.name = "Public standalone recovery fixture"
+        sample.lifetime = .keepAlways
+        add(sample)
+    }
+
     @MainActor
     func testLibraryBackupAndFinderRecovery() async throws {
         let scale = ProcessInfo.processInfo.environment["ATPROTODRIVE_SCALE"]

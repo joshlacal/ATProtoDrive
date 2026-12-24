@@ -91,6 +91,42 @@ Use a different folder, a fresh Mac user or the temporary Drive sample. The orig
 
 A wrong code, changed backup, failed authentication, missing block or truncated file stops recovery. Preserve the original archive and try the matching code or another independent copy. If permissions expire or a source changes during a transfer, reselect it and start again. Activity shows interrupted jobs. File and recovery jobs require a fresh choice of access, account or recovery code after interruption.
 
+## Recover files without the Mac app
+
+Keep a trusted copy of **atd-recover** with your backup media. It is a small command-line reader for macOS and Linux. The same 40-character recovery code works here. Keep that code in a different place. The tool needs no account, network, local library or Mac app. Use ATProtoDrive for an earlier version, Trash, selective recovery or a repository package.
+
+Run the executable for your operating system and processor. Substitute your own paths. The second command requires a new directory in an existing, writable parent. Use a private destination with enough room for the unpacked files, which can be larger than the encrypted backup if several files repeat data.
+
+```sh
+./atd-recover verify "/path/to/Backup.atdlock"
+./atd-recover extract "/path/to/Backup.atdlock" "/path/to/New folder"
+```
+
+Enter the code at the hidden prompt. Do not put it in a command, environment variable or script. A password manager that can send the code directly through a pipe may use `--code-stdin` before the command. This option refuses an interactive terminal. The tool prints counts and sizes. It never needs your account password.
+
+The [reader](../DriveLabyrinth/src/recovery.rs) authenticates the complete Drive archive including history and Trash before extracting anything. It checks file blocks again as it writes. It preserves active folder names, empty files and modification dates. The new folder contains **plaintext**. Check the recovered files before discarding any other copy. Existing destinations are refused, as are filesystem operations without exclusive rename support. An abrupt system shutdown during extraction may leave a private partial directory beginning with `.atd-recover-`. Keep the original backup and retry with a fresh destination.
+
+### Build and check the standalone reader
+
+From the ATProtoDrive checkout with the Rust prerequisites installed, enable the optional `recovery-cli` feature. Build on the machine that will run it or use the appropriate target toolchain. Packaging the binary before an emergency lets you recover without fetching dependencies.
+
+```sh
+cd DriveLabyrinth
+ctl run --slot cargo -- cargo build --locked --release --features recovery-cli --bin atd-recover
+./target/release/atd-recover --help
+ctl run --slot cargo -- cargo test --locked --all-features
+ctl run --slot cargo -- cargo clippy --locked --all-features --all-targets -- -D warnings
+```
+
+On macOS, the signed test suite writes a small synthetic archive into the test result. Its code is a public fixture, never a user's code. From the checkout root, provide the path to the result bundle and export into a new directory. The [interoperability test](../script/test_recovery.py) compares all output bytes and checks rejection of damaged archives and existing destinations.
+
+```sh
+xcrun xcresulttool export attachments --path "$RESULT_BUNDLE" --output-path "$NEW_ATTACHMENTS_DIRECTORY"
+python3 script/test_recovery.py DriveLabyrinth/target/release/atd-recover "$NEW_ATTACHMENTS_DIRECTORY"
+```
+
+The [standalone recovery decision](DECISIONS.md#2026-12-24--atprotodrive--standalone-file-recovery) explains the scope and optional dependencies.
+
 ## Storage and compatibility
 
 - The local catalog lives under `Application Support/ATProtoDrive/Library` inside the app sandbox. `catalog.json` records a versioned hierarchy of UUIDs. `Objects` contains SHA-256-addressed blocks. `Offline/<hash-of-account-DID>` stores per-account copies, and `Encrypted Backups` is the optional local shelf.

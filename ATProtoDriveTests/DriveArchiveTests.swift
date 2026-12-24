@@ -2,6 +2,11 @@ import Foundation
 import Testing
 @testable import ATProtoDrive
 
+extension DriveArchiveFixture {
+    /// Widely known fixture code. Only for public, synthetic test data.
+    static let publicCode = "20LC ZD9E E37Z W3DN TV6M E8H6 TKNT D46N C9P1 2TJQ"
+}
+
 @Suite("Portable Labyrinth backups")
 struct DriveArchiveTests {
     /// Public, synthetic compatibility vector written by a standalone Rust
@@ -10,7 +15,7 @@ struct DriveArchiveTests {
     @Test func opensIndependentV1Fixture() async throws {
         let harness = try DriveTestDirectory()
         defer { harness.cleanUp() }
-        let code = "20LC ZD9E E37Z W3DN TV6M E8H6 TKNT D46N C9P1 2TJQ"
+        let code = DriveArchiveFixture.publicCode
         let data = try #require(DriveArchiveFixture.ciphertext)
         let url = try harness.file("Public-v1.atdlock", bytes: data)
         let verified = try await DriveArchive.inspect(url, code: code)

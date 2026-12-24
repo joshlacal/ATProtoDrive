@@ -1,4 +1,7 @@
 //! A narrow macOS bridge to the sibling Labyrinth package.
+
+#[cfg(feature = "recovery-cli")]
+pub mod recovery;
 use labyrinth::{
     aead, encoding,
     recovery_code::{CodeVersion, RecoveryCode},
