@@ -108,26 +108,31 @@ struct DriveRoundTrip {
         try await router.create(share, personal: false)
         let outgoing = try router.storage(share, .outgoing)
         let selection = try moved.projection(of: imported.selection)
-        let copied = try await DriveCopy.transfer(selection, from: drive, to: outgoing, catalog: DriveCatalog(), parent: nil)
         let incoming = try router.storage(share, .reader)
-        try await expectDenied(incoming)
-        let membership = ComAtprotoMemberspacePutMembers.Input(space: share, members: [.init(did: reader, read: true, write: false)])
-        _ = try await router.request("memberspace.putMembers", body: JSONEncoder().encode(membership))
         let access = try DriveShareAccess(ref: share, owner: owner, validate: { try await outgoing.checkPolicy() }, list: { input in
             let listing = try await router.request("memberspace.listMembers", input.asQueryItems())
             return try JSONDecoder().decode(ComAtprotoMemberspaceListMembers.Output.self, from: listing)
         }, remove: { input in
             _ = try await router.request("memberspace.removeMembers", body: JSONEncoder().encode(input))
         })
+        let another = "did:plc:cdefghijklmnopqrstuvwxyz"
+        let readers = try await DriveReaders.resolve(reader.description + ", " + another, owner: owner) { _ in
+            throw DriveError.invalidReaders
+        }
+        let copied = try await access.publish(selection, from: drive, to: outgoing, readers: readers) { membership in
+            try await expectDenied(incoming)
+            _ = try await router.request("memberspace.putMembers", body: JSONEncoder().encode(membership))
+        }
         let entries = try await access.members()
-        guard let grant = entries.first(where: { $0.did == reader.description }), grant.read, !grant.write else {
+        guard entries.count == 2, let grant = entries.first(where: { $0.did == reader.description }), grant.read, !grant.write else {
             throw DriveError.wrongPolicy
         }
         let fetched = try await incoming.load()
         guard fetched == copied.catalog, let shared = fetched.items.values.first?.current,
               try await DriveFiles.read(shared, from: incoming, maximum: bytes.count) == bytes else { throw DriveError.invalidBlock }
-        guard try await access.revoke(reader.description).isEmpty else { throw DriveError.wrongPolicy }
+        guard try await access.revoke(reader.description).map(\.did) == [another] else { throw DriveError.wrongPolicy }
         try await expectDenied(incoming)
+        guard try await access.revoke(another).isEmpty else { throw DriveError.wrongPolicy }
     }
 
     private static func updateAndBackUp(_ drive: SpaceDriveStorage, root: URL, input: URL,

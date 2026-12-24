@@ -7,10 +7,12 @@ enum DriveError: LocalizedError, Equatable {
     case conflict, readOnly, notConfigured, wrongPolicy, offline, accountChanged
     case tooLarge, unsupportedFile, fileChanged, cannotWrite, invalidArchive, invalidCode
     case unsupportedArchive, noSelection, unsupportedServer, disconnected
-    case offlineConflict, syncInProgress, pendingChanges
+    case offlineConflict, syncInProgress, pendingChanges, invalidReaders, unconfirmedShare
 
     var errorDescription: String? {
         switch self {
+        case .invalidReaders: "Choose 1 to 100 different recipients. Exclude your own account and any duplicate handles or identifiers."
+        case .unconfirmedShare: "Drive could not confirm read-only access for exactly those readers. Check Shared by Me before trying again."
         case .invalidName: "Choose a name up to 255 bytes without slashes, colons or control characters."
         case .duplicateName: "An item with this name already exists in that folder."
         case .missing: "This item is no longer available. Refresh and try again."

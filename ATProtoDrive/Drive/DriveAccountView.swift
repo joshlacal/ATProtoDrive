@@ -12,6 +12,7 @@ struct DriveAccountView: View {
     @State private var address = ""
     @State private var owned = false
     @State private var managing: SpaceItem?
+    @State private var forgetting: SpaceItem?
     private var source: BrowserSource { .account(did: account.id, destination: .sharedDrive) }
     private var opened: SpaceRef? {
         guard session.path?.source == source, let address = session.path?.driveShareURI else { return nil }
@@ -23,6 +24,18 @@ struct DriveAccountView: View {
         content
             .sheet(item: $managing) { space in
                 DriveShareMembersView(space: space, account: account)
+            }
+            .alert("Forget this address on this Mac?", isPresented: Binding(
+                get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }
+            ), presenting: forgetting) { space in
+                Button("Forget Address") {
+                    let list = accounts.spaceModel(for: account.id)
+                    list.removeCustomSpace(space, accountDID: account.id)
+                    Task { await list.load(account: account) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { space in
+                Text("This removes the saved address from Shared with Me and Spaces for this account. Server access and downloaded files stay unchanged. Your server may still list the copy.")
             }
     }
 
@@ -43,6 +56,8 @@ struct DriveAccountView: View {
                             }
                         } else {
                             Label("Read only", systemImage: "eye")
+                            DriveRememberAddress(space: SpaceItem(ref: opened, accountDID: account.id), storage: storage)
+                                .id(opened.uriString())
                         }
                     }
                     .padding(12)
@@ -66,6 +81,7 @@ struct DriveAccountView: View {
     private var shares: some View {
         let list = accounts.spaceModel(for: account.id)
         let sharedSpaces = list.spaces.filter { $0.accountDID == account.id && $0.isOwnAuthority == owned && $0.spaceType == SpaceDriveStorage.shareType }
+        let saved = Set(SpaceListModel.loadCustomSpaceURIs(for: account.id))
         return VStack(alignment: .leading, spacing: 14) {
             Picker("Copies", selection: $owned) {
                 Text("Shared with Me").tag(false)
@@ -115,6 +131,9 @@ struct DriveAccountView: View {
                         }.labelStyle(.iconOnly).help("Copy Space address")
                         if owned {
                             Button("Manage Access…") { managing = space }
+                        } else if saved.contains(space.ref.uriString()) {
+                            Button("Forget Address…", systemImage: "bookmark.slash") { forgetting = space }
+                                .labelStyle(.iconOnly).help("Forget this saved address on this Mac")
                         }
                     }
                     .buttonStyle(.bordered).padding(.vertical, 5)
@@ -138,6 +157,49 @@ struct DriveAccountView: View {
             session.navigate(to: path)
         } catch {
             self.error = "Enter the full address of a shared ATProtoDrive copy."
+        }
+    }
+}
+
+/// The ordinary Space list already knows how to persist addresses by account.
+/// Check that the signed reader can open this Drive before remembering a link.
+private struct DriveRememberAddress: View {
+    let space: SpaceItem
+    let storage: SpaceDriveStorage
+    @Environment(AccountStore.self) private var accounts
+    @State private var saving = false
+    @State private var saved = false
+    @State private var failed = false
+
+    var body: some View {
+        let list = accounts.spaceModel(for: space.accountDID)
+        return Group {
+            if saved || list.isCustomSpace(space, accountDID: space.accountDID) {
+                Label("Address Saved", systemImage: "bookmark.fill")
+            } else {
+                Button(saving ? "Checking Access…" : "Save Address", systemImage: "bookmark") {
+                    saving = true
+                    Task {
+                        defer { saving = false }
+                        do {
+                            try await list.openSpace(uriString: space.ref.uriString(), accountDID: space.accountDID,
+                                                     credentialTransport: { [space, storage] ref in
+                                                         guard ref == space.ref else { throw DriveError.invalidLocation }
+                                                         _ = try await storage.load()
+                                                         try Task.checkCancellation()
+                                                     })
+                            saved = true
+                        } catch { failed = true }
+                    }
+                }
+                .disabled(saving)
+                .help("Save only this address in Shared with Me and Spaces for this account on this Mac")
+            }
+        }
+        .alert("Could not save the address", isPresented: $failed) {
+            Button("OK") {}
+        } message: {
+            Text("Drive could not confirm read access. Check the address and connection, then try again.")
         }
     }
 }

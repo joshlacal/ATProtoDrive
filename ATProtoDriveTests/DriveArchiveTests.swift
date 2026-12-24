@@ -20,6 +20,42 @@ struct DriveArchiveTests {
         #expect(try Data(contentsOf: result) == Data("These are the contents of the public ATProtoDrive v1 test fixture.\n".utf8))
     }
 
+    private actor Stages {
+        var phases = [DriveArchive.Phase]()
+        func record(_ phase: DriveArchive.Phase) { phases.append(phase) }
+    }
+
+    @Test func recoveryCodeLabelMatchesSavedFilesAndProgressIncludesFullReadback() async throws {
+        let input = try DriveTestDirectory(), output = try DriveTestDirectory()
+        defer { input.cleanUp(); output.cleanUp() }
+        let source = try input.file("Private notes.txt", bytes: Data("not for the server".utf8))
+        let code = try LabyrinthFrames.generateCode()
+        let name = DriveArchive.Name()
+        #expect(name.filename.hasSuffix(".atdlock"))
+        #expect(!name.filename.contains("Private notes"))
+        #expect(!name.filename.contains(code))
+        let sequence = Stages()
+        let url = try await DriveArchive.export(.finder([source]), code: code, to: input.root, name: name,
+                                                phase: { await sequence.record($0) })
+        #expect(url.lastPathComponent == name.filename)
+        let info = try await DriveArchive.inspect(url, code: code)
+        _ = try await DriveArchive.extract(url, code: code, verified: info, to: output.root,
+                                           phase: { await sequence.record($0) })
+        _ = try await DriveArchive.restore(url, code: code, to: output.disk, repositories: output.root,
+                                           verified: info, phase: { await sequence.record($0) })
+        #expect(await sequence.phases == [.scanning, .encrypting, .verifying, .verifying, .extracting, .verifying, .restoring])
+        let target = DriveTestSpace().drive()
+        let upload = Stages()
+        let remote = try await DriveArchive.exportToDrive(.finder([source]), code: code, target: target, name: name,
+                                                          phase: { await upload.record($0) })
+        #expect(remote == name.filename)
+        #expect(await upload.phases == [.scanning, .encrypting, .verifying, .uploading])
+        await #expect(throws: DriveError.duplicateName) {
+            try await DriveArchive.exportToDrive(.finder([source]), code: code, target: target, name: name)
+        }
+        #expect(try await target.load().items.count == 1)
+    }
+
     @Test func finderOpensOnlyLocalEncryptedFiles() throws {
         let file = URL(filePath: "/tmp/Backup.ATDLOCK")
         #expect(DriveArchive.OpenFile(file)?.url == file)

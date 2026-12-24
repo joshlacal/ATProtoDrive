@@ -17,6 +17,8 @@ struct DriveArchiveSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var code = ""
+    @State private var backupName = DriveArchive.Name()
+    @State private var phase: DriveArchive.Phase?
     @State private var savedCode = false
     @State private var showCode = false
     @State private var copied = false
@@ -34,6 +36,9 @@ struct DriveArchiveSheet: View {
     @State private var task: Task<Void, Never>?
 
     private var creating: Bool { source != nil }
+    private var reportPhase: DriveArchive.PhaseHandler {
+        { @MainActor step in phase = step }
+    }
     private var busy: Bool { task != nil || job != nil }
     private var title: String {
         if success != nil { return "Complete" }
@@ -78,8 +83,8 @@ struct DriveArchiveSheet: View {
             if busy {
                 if let id = job, let record = queue.job(id: id) {
                     if let total = record.totalBytes, total > 0 {
-                        ProgressView(record.title, value: Double(record.bytesCompleted), total: Double(total))
-                    } else { ProgressView(record.title).controlSize(.small) }
+                        ProgressView(phase?.rawValue ?? record.title, value: Double(record.bytesCompleted), total: Double(total))
+                    } else { ProgressView(phase?.rawValue ?? record.title).controlSize(.small) }
                 } else { ProgressView().controlSize(.small) }
             }
             Divider()
@@ -129,7 +134,7 @@ struct DriveArchiveSheet: View {
                 }
             }
         }
-        .padding(22).frame(width: 520, height: creating ? 426 : 548)
+        .padding(22).frame(width: 520, height: creating ? 464 : 548)
         .interactiveDismissDisabled(busy)
         .onAppear {
             if let initialURL, !creating, input == nil { input = initialURL }
@@ -175,6 +180,9 @@ struct DriveArchiveSheet: View {
         case .repository:
             Text("Create an encrypted copy of these repository records. This leaves the original package unencrypted and does not download referenced files.")
         }
+        LabeledContent("Filename") {
+            Text(backupName.filename).textSelection(.enabled).font(.callout.monospaced())
+        }
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Recovery code").font(.headline)
@@ -188,7 +196,7 @@ struct DriveArchiveSheet: View {
                 .privacySensitive()
         }
         .padding(14).background(.quaternary.opacity(0.6), in: .rect(cornerRadius: 10))
-        Text("Store this code separately, for example in your password manager. Anyone with the file and the code can open it. Drive cannot replace a lost code.")
+        Text("Save the code under this filename in your password manager. Anyone with the file and the code can open it. Drive cannot replace a lost code.")
             .foregroundStyle(.secondary)
         Toggle("I saved the recovery code separately", isOn: $savedCode)
             .disabled(busy || !(showCode || copied || savedCode))
@@ -324,7 +332,7 @@ struct DriveArchiveSheet: View {
         problem = nil
         showCode = false
         task = Task {
-            defer { task = nil; job = nil }
+            defer { task = nil; job = nil; phase = nil }
             do { try await action() }
             catch is CancellationError { problem = "Cancelled. You can try again." }
             catch { problem = DriveBrowser.describe(error) }
@@ -334,14 +342,14 @@ struct DriveArchiveSheet: View {
     private func export(_ source: DriveArchive.Source, local: Bool = false) {
         let chosen = local ? nil : DrivePanels.directory("Save Encrypted Backup")
         guard local || chosen != nil else { return }
-        let secret = code, shelf = library.backups
+        let secret = code, shelf = library.backups, name = backupName, step = reportPhase
         run {
             let url = try await queue.driveOperation("Creating and verifying backup", accounts: accounts, kind: .backupExport,
                                                      recordDestination: true, onStart: { job = $0 }) { report in
                 let directory: URL
                 if let chosen { directory = chosen }
                 else { directory = try await shelf.directory() }
-                return try await DriveArchive.export(source, code: secret, to: directory, progress: report)
+                return try await DriveArchive.export(source, code: secret, to: directory, name: name, phase: step, progress: report)
             }
             code = ""
             output = url
@@ -354,12 +362,12 @@ struct DriveArchiveSheet: View {
     }
 
     private func exportToDrive(_ source: DriveArchive.Source, account: AccountStore.Account) {
-        let secret = code
+        let secret = code, planned = backupName, step = reportPhase
         run {
             let name = try await queue.driveOperation("Saving encrypted backup to My Drive", accounts: [account.id],
                                                       kind: .backupExport, onStart: { job = $0 }) { report in
                 let target = try DriveSpaces(account: account).personal()
-                return try await DriveArchive.exportToDrive(source, code: secret, target: target, progress: report)
+                return try await DriveArchive.exportToDrive(source, code: secret, target: target, name: planned, phase: step, progress: report)
             }
             code = ""
             library.changed(account.id)
@@ -388,11 +396,11 @@ struct DriveArchiveSheet: View {
     private func extract() {
         guard let input, let summary, let directory = DrivePanels.directory("Save Current Files") else { return }
         let chosen = selective ? selection : nil
-        let secret = code
+        let secret = code, step = reportPhase
         run {
             let url = try await queue.driveOperation("Recovering current files", accounts: accounts, kind: .backupExport,
                                                      recordDestination: true, onStart: { job = $0 }) { report in
-                try await DriveArchive.extract(input, code: secret, verified: summary, selection: chosen, to: directory, progress: report)
+                try await DriveArchive.extract(input, code: secret, verified: summary, selection: chosen, to: directory, phase: step, progress: report)
             }
             output = url
             success = "Saved current files to \(directory.lastPathComponent). Your library is unchanged."
@@ -403,11 +411,11 @@ struct DriveArchiveSheet: View {
     private func restore() {
         guard let input, let summary else { return }
         let chosen = selective ? selection : nil
-        let secret = code, disk = library.disk, root = store.rootDirectory, service = store.service
+        let secret = code, disk = library.disk, root = store.rootDirectory, service = store.service, step = reportPhase
         run {
             let result = try await queue.driveOperation("Restoring backup", accounts: accounts, kind: .backupExport, onStart: { job = $0 }) { report in
                 try await DriveArchive.restore(input, code: secret, to: disk, repositories: root, service: service,
-                                               verified: summary, selection: chosen, progress: report)
+                                               verified: summary, selection: chosen, phase: step, progress: report)
             }
             switch result {
             case .drive:

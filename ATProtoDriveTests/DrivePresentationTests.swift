@@ -75,6 +75,18 @@
             window.setContentSize(NSSize(width: 900, height: 548))
             try await capture(personalView, name: "Offline My Drive")
 
+            let sharedModel = DriveBrowser(storage: remote, library: library, account: account, queue: queue)
+            await sharedModel.load(synchronize: false)
+            let sharedFolder = try XCTUnwrap(sharedModel.catalog.items.values.first { $0.name == "Design" })
+            sharedModel.selection = [sharedFolder.id]
+            let sharing = DriveShareSheet(model: sharedModel)
+                .environment(accountStore)
+            let recipients = NSHostingView(rootView: sharing)
+            window.title = "Share"
+            window.contentView = recipients
+            window.setContentSize(recipients.fittingSize)
+            try await capture(recipients, name: "Share a copy")
+
             let recovery = DriveArchiveSheet(source: nil, library: library, store: backups, queue: queue)
                 .environment(accountStore)
             let form = NSHostingView(rootView: recovery)

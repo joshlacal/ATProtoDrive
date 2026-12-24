@@ -202,25 +202,31 @@ struct DriveDialogView: View {
     }
 }
 
-private struct DriveShareSheet: View {
+struct DriveShareSheet: View {
     @Bindable var model: DriveBrowser
     @Environment(AccountStore.self) private var accounts
     @State private var sender = ""
     @State private var identifier = ""
-    @State private var resolved: String?
+    @State private var resolved: DriveReaders?
     @State private var address: String?
 
     private var account: AccountStore.Account? {
         model.account ?? accounts.account(for: sender)
     }
 
+    private var selectionLabel: String {
+        if let item = model.selected { return "“\(item.name)”" }
+        return "\(model.selection.count) selected items"
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             Label("Share a Copy", systemImage: "person.badge.plus").font(.title2.bold())
-            if let address {
-                Text("Reader access granted. Send this Space address to your recipient. They can paste it in Shared with Me.")
+            if let address, let resolved {
+                let count = resolved.people.count
+                Text("Confirmed read-only access for \(count) \(count == 1 ? "account" : "accounts"). Send this address to the readers so they can open it in Shared with Me.")
                 Text(address).font(.body.monospaced()).textSelection(.enabled)
-                Text("To remove access, open Shared with Me and choose Shared by Me. Copies already saved by the recipient will remain with them.")
+                Text("To remove access, open Shared with Me and choose Shared by Me. Readers can keep their own saved copies.")
                     .foregroundStyle(.secondary)
                 HStack {
                     Button("Copy Address") { _ = PasteboardHelper.copyString(address) }
@@ -228,36 +234,48 @@ private struct DriveShareSheet: View {
                     Button("Done") { model.dialog = nil }.keyboardShortcut(.defaultAction)
                 }
             } else {
-                Text("Only current versions are included. Future changes, earlier versions and Trash stay private. The server can read this copy.")
-                if model.account == nil {
-                    Picker("Share from", selection: $sender) {
-                        ForEach(accounts.accounts) { Text($0.handle).tag($0.id) }
-                    }
-                    .onAppear { sender = accounts.activeAccount?.id ?? "" }
-                    .onChange(of: sender) { resolved = nil }
-                    .disabled(model.busy != nil)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(selectionLabel).font(.headline).lineLimit(2).truncationMode(.middle)
+                        Text("Readers get the current files, including folder contents. Future changes, earlier versions and Trash stay private. The server can read this copy.")
+                            .fixedSize(horizontal: false, vertical: true)
+                        if model.account == nil {
+                            Picker("Share from", selection: $sender) {
+                                ForEach(accounts.accounts) { Text($0.handle).tag($0.id) }
+                            }
+                            .onAppear { sender = accounts.activeAccount?.id ?? accounts.accounts.first?.id ?? "" }
+                            .onChange(of: sender) { resolved = nil }
+                            .disabled(model.busy != nil)
+                        } else if let account {
+                            LabeledContent("Share from", value: account.handle)
+                        }
+                        TextField("Reader handles or DIDs, separated by commas", text: $identifier)
+                            .textFieldStyle(.roundedBorder)
+                            .onChange(of: identifier) { resolved = nil; model.problem = nil }
+                            .disabled(model.busy != nil)
+                        if let resolved {
+                            DriveReaderList(readers: resolved)
+                        } else {
+                            Text("Enter up to 100 accounts. You’ll review the account identifiers before anyone gets access.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                    }.padding(.horizontal, 4).padding(.vertical, 3)
                 }
-                TextField("Recipient handle or DID", text: $identifier).textFieldStyle(.roundedBorder)
-                    .onChange(of: identifier) { resolved = nil }
-                    .disabled(model.busy != nil)
-                if let resolved {
-                    Text("Confirm the reader’s account identifier").font(.headline)
-                    Text(resolved).font(.body.monospaced()).textSelection(.enabled)
-                }
-                if let error = model.problem { Text(error).foregroundStyle(.red) }
+                .scrollBounceBehavior(.basedOnSize)
+                if let error = model.problem { Text(error).foregroundStyle(.red).textSelection(.enabled).lineLimit(4) }
                 HStack {
                     if let busy = model.busy { ProgressView(busy).controlSize(.small) }
                     Spacer()
                     Button("Cancel") {
                         if model.busy != nil { model.cancel() } else { model.dialog = nil }
                     }.keyboardShortcut(.cancelAction)
-                    Button(resolved == nil ? "Find Account" : "Grant Read Access") { submit() }
+                    Button(resolved == nil ? "Find Accounts" : "Grant Read Access") { submit() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(model.busy != nil || identifier.isEmpty || account == nil)
+                        .disabled(model.busy != nil || identifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || account == nil)
                 }
             }
         }
-        .padding(24).frame(width: 454)
+        .padding(22).frame(width: 510, height: address == nil ? 440 : 284)
         .interactiveDismissDisabled(model.busy != nil)
     }
 
@@ -274,7 +292,33 @@ private struct DriveShareSheet: View {
             }
         } else {
             let original = identifier
-            model.run("Looking up account") { resolved = try await service.resolveReader(original) }
+            model.run("Looking up accounts") {
+                let readers = try await service.resolveReaders(original)
+                try Task.checkCancellation()
+                guard original == identifier, readers.owner == self.account?.id else { throw DriveError.accountChanged }
+                resolved = readers
+            }
+        }
+    }
+}
+
+struct DriveReaderList: View {
+    let readers: DriveReaders
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            let count = readers.people.count
+            Text("Confirm \(count) \(count == 1 ? "reader" : "readers")").font(.headline)
+            ForEach(readers.people) { person in
+                Divider()
+                VStack(alignment: .leading, spacing: 3) {
+                    if person.entered != person.did {
+                        Text(person.entered).fontWeight(.medium).textSelection(.enabled)
+                    }
+                    Text(person.did).font(.body.monospaced()).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
         }
     }
 }

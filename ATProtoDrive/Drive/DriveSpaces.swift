@@ -29,30 +29,28 @@ struct DriveSpaces: Sendable {
         return try storage(for: ref, access: .reader)
     }
 
-    func resolveReader(_ identifier: String) async throws -> String {
+    func resolveReaders(_ input: String) async throws -> DriveReaders {
         try await checkAccount()
-        let input = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        let handle = input.hasPrefix("@") ? String(input.dropFirst()) : input
-        let did = handle.hasPrefix("did:") ? handle : try await account.client.resolveHandleToDID(handle: handle)
-        guard did != account.id, DID.isValidDID(did) else { throw SpaceAdminError.invalidMemberDID(did) }
-        return did
+        return try await DriveReaders.resolve(input, owner: account.id) { handle in
+            try await checkAccount()
+            return try await account.client.resolveHandleToDID(handle: handle)
+        }
     }
 
-    /// The recipient is added last. A failed copy cannot expose a partial directory.
+    /// Publish the selected current versions to an empty restricted Space,
+    /// confirm the catalog, and only then grant the reviewed recipients access.
     func share(selection: Set<UUID>, catalog: DriveCatalog, from source: any DriveStorage,
-               with recipient: String, progress: DriveProgress = { _, _ in }) async throws -> SpaceRef {
-        guard DID.isValidDID(recipient), recipient != account.id else { throw SpaceAdminError.invalidMemberDID(recipient) }
+               with readers: DriveReaders, progress: DriveProgress = { _, _ in }) async throws -> SpaceRef {
+        guard readers.owner == account.id else { throw DriveError.accountChanged }
         let subset = try catalog.projection(of: selection)
         let ref = try await create(type: SpaceDriveStorage.shareType, key: UUID().uuidString.lowercased(), policy: .memberList)
         let target = try storage(for: ref, access: .outgoing)
-        _ = try await DriveCopy.transfer(subset, from: source, to: target, catalog: DriveCatalog(), parent: nil, progress: progress)
-        try await target.checkPolicy()
-        let input = try SpaceDetailModel.makeUpdateMemberPermissionsInput(
-            did: recipient, read: true, write: false, space: SpaceItem(ref: ref, accountDID: account.id)
-        )
-        try await checkAccount()
-        let status = try await account.client.com.atproto.memberspace.putMembers(input: input)
-        guard (200...299).contains(status) else { throw DriveError.unsupportedServer }
+        let access = try access(to: ref)
+        _ = try await access.publish(subset, from: source, to: target, readers: readers, progress: progress) { input in
+            try await checkAccount()
+            let status = try await account.client.com.atproto.memberspace.putMembers(input: input)
+            guard (200...299).contains(status) else { throw DriveError.unsupportedServer }
+        }
         return ref
     }
 

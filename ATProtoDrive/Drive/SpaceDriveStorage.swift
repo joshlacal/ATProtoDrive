@@ -236,6 +236,50 @@ struct DriveShareAccess: Sendable {
         return entries
     }
 
+    /// Do not release access until this fresh, restricted Space has returned the
+    /// published catalog. Never add readers to an unrelated or previously used drive.
+    func publish(_ subset: DriveCatalog, from source: any DriveStorage, to target: SpaceDriveStorage,
+                 readers: DriveReaders, progress: DriveProgress = { _, _ in },
+                 put: @Sendable (ComAtprotoMemberspacePutMembers.Input) async throws -> Void) async throws -> DriveChange {
+        guard readers.owner == ref.spaceDID else { throw DriveError.accountChanged }
+        guard target.access == .outgoing, !subset.items.isEmpty,
+              subset.items.values.allSatisfy({ !$0.starred && $0.trashedAt == nil && $0.versions.count <= 1 }),
+              try await target.load() == DriveCatalog(), try await members().isEmpty else { throw DriveError.wrongPolicy }
+        let published = try await DriveCopy.transfer(subset, from: source, to: target, catalog: DriveCatalog(), parent: nil, progress: progress)
+        guard try await target.load() == published.catalog else { throw DriveError.conflict }
+        _ = try await grantInitialAccess(readers, put: put)
+        return published
+    }
+
+    /// A new shared copy starts with no readers. Write a single membership
+    /// update, then confirm the exact resulting rights across every page.
+    /// A missing write response is safe to accept only after this readback.
+    func grantInitialAccess(_ readers: DriveReaders,
+                            put: @Sendable (ComAtprotoMemberspacePutMembers.Input) async throws -> Void)
+        async throws -> [SpaceMemberEntry] {
+        guard readers.owner == ref.spaceDID else { throw DriveError.accountChanged }
+        let grants = try readers.people.map { person in
+            try ComAtprotoMemberspaceDefs.Member(did: DID(didString: person.did), read: true, write: false)
+        }
+        guard try await members().isEmpty else { throw DriveError.wrongPolicy }
+        try Task.checkCancellation()
+        do {
+            try await put(.init(space: ref, members: grants))
+        } catch {
+            try Task.checkCancellation()
+            // Resolve an ambiguous result without retrying a permission change.
+        }
+        do {
+            let current = try await members()
+            guard Set(current.map(\.did)) == Set(readers.people.map(\.did)),
+                  current.allSatisfy({ $0.read && !$0.write }) else { throw DriveError.unconfirmedShare }
+            return current
+        } catch {
+            try Task.checkCancellation()
+            throw DriveError.unconfirmedShare
+        }
+    }
+
     func revoke(_ identifier: String) async throws -> [SpaceMemberEntry] {
         guard identifier != ref.spaceDID else { throw DriveError.readOnly }
         let did = try DID(didString: identifier)
@@ -245,5 +289,41 @@ struct DriveShareAccess: Sendable {
         let current = try await members()
         guard !current.contains(where: { $0.did == identifier }) else { throw DriveError.unsupportedServer }
         return current
+    }
+}
+
+/// Resolve handles before presenting the final confirmation. The values granted
+/// are exactly these DIDs even if a handle changes owners while the sheet is open.
+struct DriveReaders: Equatable, Sendable {
+    struct Person: Identifiable, Equatable, Sendable {
+        let entered: String
+        let did: String
+        var id: String { did }
+    }
+
+    let owner: String
+    let people: [Person]
+
+    private init(owner: String, people: [Person]) {
+        self.owner = owner
+        self.people = people
+    }
+
+    static func resolve(_ input: String, owner: String,
+                        using lookup: @Sendable (String) async throws -> String) async throws -> Self {
+        let names = input.split { $0 == "," || $0.isWhitespace }
+        guard (1...100).contains(names.count) else { throw DriveError.invalidReaders }
+        var people: [Person] = []
+        var seen = Set([owner])
+        for name in names {
+            try Task.checkCancellation()
+            let entered = String(name)
+            let identifier = entered.hasPrefix("@") ? String(entered.dropFirst()) : entered
+            guard !identifier.isEmpty else { throw DriveError.invalidReaders }
+            let did = identifier.hasPrefix("did:") ? identifier : try await lookup(identifier)
+            guard DID.isValidDID(did), seen.insert(did).inserted else { throw DriveError.invalidReaders }
+            people.append(Person(entered: entered, did: did))
+        }
+        return Self(owner: owner, people: people)
     }
 }

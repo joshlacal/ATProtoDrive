@@ -28,13 +28,15 @@ extension DriveArchive {
     }
 
     static func exportToDrive(_ source: Source, code: String, target: any DriveStorage,
-                              progress: DriveProgress = { _, _ in }) async throws -> String {
+                              name: Name = Name(), phase: PhaseHandler = { _ in }, progress: DriveProgress = { _, _ in }) async throws -> String {
         // Confirm the personal Space exists before encrypting. Never create a
         // Space silently or fall back to a public record or plaintext package.
         let catalog = try await target.load()
+        guard try catalog.uniqueName(name.filename, in: nil) == name.filename else { throw DriveError.duplicateName }
         let scratch = try scratchDirectory()
         defer { try? FileManager.default.removeItem(at: scratch) }
-        let file = try await export(source, code: code, to: scratch)
+        let file = try await export(source, code: code, to: scratch, name: name, phase: phase, progress: progress)
+        await phase(.uploading)
         let result = try await DriveFiles.importItems([file], into: nil, catalog: catalog, storage: target, verifyWrites: true, progress: progress)
         guard let id = result.selection.first, let saved = result.catalog.items[id] else { throw DriveError.invalidArchive }
         return saved.name

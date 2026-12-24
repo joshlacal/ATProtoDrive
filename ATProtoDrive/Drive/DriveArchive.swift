@@ -16,6 +16,28 @@ enum DriveArchive {
         }
     }
 
+    /// A non-secret reference chosen before the recovery code is saved. It is
+    /// independent of the source, the code and the archive's cryptographic salt.
+    struct Name: Sendable {
+        let filename: String
+
+        init() {
+            let date = Date().formatted(.iso8601.year().month().day())
+            filename = "ATProtoDrive \(date) \(UUID().uuidString.prefix(8)).\(DriveArchive.fileExtension)"
+        }
+    }
+
+    enum Phase: String, Sendable {
+        case scanning = "Reading files from Finder"
+        case encrypting = "Encrypting backup"
+        case verifying = "Verifying encrypted backup"
+        case uploading = "Uploading and checking encrypted files"
+        case restoring = "Restoring to this Mac"
+        case extracting = "Saving current files to Finder"
+    }
+
+    typealias PhaseHandler = @Sendable (Phase) async -> Void
+
     enum Source: Sendable {
         case drive(DriveCatalog, any DriveReadable)
         case finder([URL])
@@ -65,7 +87,8 @@ enum DriveArchive {
         return try catalog.projection(of: ids, currentOnly: false)
     }
 
-    static func export(_ source: Source, code: String, to directory: URL,
+    static func export(_ source: Source, code: String, to directory: URL, name: Name = Name(),
+                       phase: PhaseHandler = { _ in },
                        progress: DriveProgress = { _, _ in }) async throws -> URL {
         let access = directory.startAccessingSecurityScopedResource()
         defer { if access { directory.stopAccessingSecurityScopedResource() } }
@@ -79,15 +102,16 @@ enum DriveArchive {
         let drive: (DriveCatalog, any DriveReadable)?
         switch source {
         case .drive(let catalog, let storage): drive = (catalog, storage)
-        case .finder(let urls): drive = try await DriveFiles.finderSnapshot(urls, progress: progress)
+        case .finder(let urls):
+            await phase(.scanning)
+            drive = try await DriveFiles.finderSnapshot(urls, progress: progress)
         case .repository: drive = nil
         }
         try Task.checkCancellation()
         let manager = FileManager.default
         let id = UUID().uuidString
         let stage = directory.appendingPathComponent(".\(id).partial")
-        let date = Date().formatted(.iso8601.year().month().day())
-        let destination = directory.appendingPathComponent("ATProtoDrive \(date) \(id.prefix(8)).\(fileExtension)")
+        let destination = directory.appendingPathComponent(name.filename)
         let fd = open(stage.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw DriveError.cannotWrite }
         let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -95,6 +119,7 @@ enum DriveArchive {
             try? file.close()
             try? manager.removeItem(at: stage)
         }
+        await phase(.encrypting)
         var writer = try LabyrinthFrames.Writer(file: file, code: code)
         let service: BackupService
         if let (catalog, storage) = drive {
@@ -105,8 +130,10 @@ enum DriveArchive {
             let sizes = try catalog.blockSizes()
             let total = Int64(sizes.values.reduce(0, +))
             var done: Int64 = 0
+            progress(0, total)
             for key in sizes.keys.sorted() {
-                let bytes = try await storage.verified(key, size: sizes[key]!)
+                guard let size = sizes[key] else { throw DriveError.invalidBlock }
+                let bytes = try await storage.verified(key, size: size)
                 try writer.write(bytes, as: .content)
                 done += Int64(bytes.count)
                 progress(done, total)
@@ -125,7 +152,8 @@ enum DriveArchive {
         } else { throw DriveError.invalidArchive }
         try writer.finish()
         // Read back the completed ciphertext, including the terminator, before publishing.
-        _ = try await inspect(stage, code: code, service: service)
+        await phase(.verifying)
+        _ = try await inspect(stage, code: code, service: service, progress: progress)
         try Task.checkCancellation()
         try manager.moveItem(at: stage, to: destination)
         return destination
@@ -140,9 +168,12 @@ enum DriveArchive {
     /// Always restore into the local library. A cloud upload is a separate explicit action.
     static func restore(_ url: URL, code: String, to disk: DiskDriveStorage,
                         repositories: URL, service: BackupService = BackupService(), verified: Summary? = nil,
-                        selection: Set<UUID>? = nil, progress: DriveProgress = { _, _ in }) async throws -> Result {
+                        selection: Set<UUID>? = nil, phase: PhaseHandler = { _ in },
+                        progress: DriveProgress = { _, _ in }) async throws -> Result {
+        await phase(.verifying)
         let (contents, identity) = try await read(url, code: code, service: service, expected: verified?.identity, progress: progress)
         try Task.checkCancellation()
+        await phase(.restoring)
         switch contents {
         case .drive(let recovered, _):
             var current = try await disk.load()
@@ -170,12 +201,14 @@ enum DriveArchive {
     /// the entire archive before writing. Each seek is authenticated at the
     /// original frame number, then checked against the catalog's content hash.
     static func extract(_ url: URL, code: String, verified: Summary, selection: Set<UUID>? = nil,
-                        to directory: URL, progress: DriveProgress = { _, _ in }) async throws -> URL {
+                        to directory: URL, phase: PhaseHandler = { _ in },
+                        progress: DriveProgress = { _, _ in }) async throws -> URL {
         guard verified.kind == .drive else { throw DriveError.invalidArchive }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        await phase(.verifying)
         let (contents, identity) = try await read(url, code: code, service: BackupService(), expected: verified.identity,
-                                                  progress: { _, _ in })
+                                                  progress: progress)
         guard case .drive(let catalog, let start) = contents else { throw DriveError.invalidArchive }
         if let selection {
             for id in selection {
@@ -190,6 +223,8 @@ enum DriveArchive {
         let reader = try LabyrinthFrames.Reader(file: file, code: code)
         guard identity.starts(with: reader.header) else { throw DriveError.fileChanged }
         let source = try ArchivedBlocks(reader: reader, start: start, catalog: catalog)
+        await phase(.extracting)
+        progress(0, current.byteCount)
         return try await DriveFiles.export(current, from: source, to: directory, progress: progress)
     }
 
@@ -238,6 +273,7 @@ enum DriveArchive {
             let sizes = try catalog.blockSizes()
             let total = Int64(sizes.values.reduce(0, +))
             var done: Int64 = 0
+            progress(0, total)
             for key in sizes.keys.sorted() {
                 let data = try reader.read(.content, expected: sizes[key])
                 guard DriveFormat.digest(data) == key else { throw DriveError.invalidBlock }
@@ -253,9 +289,11 @@ enum DriveArchive {
                   manifest.carByteCount > 0, manifest.carByteCount <= BackupService.defaultMaximumPublicCARBytes else {
                 throw DriveError.invalidArchive
             }
+            progress(0, manifest.carByteCount)
             let bytes = try reader.readChunks(.content, count: Int(manifest.carByteCount))
             try reader.finish()
             let snapshot = try verifyRepository(manifest, payload: bytes, service: service)
+            progress(manifest.carByteCount, manifest.carByteCount)
             return (.repository(manifest, bytes, snapshot), identity)
         }
     }

@@ -138,6 +138,7 @@
 		B85668EDEC9BD9654849FDD4 /* DriveArchiveFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 760E6DB43541F1B84B619977 /* DriveArchiveFixture.swift */; };
 		5687C4DC721762BFA1977F4A /* DriveFinderUpdateSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 136C8C104AFD93CB58EC08D3 /* DriveFinderUpdateSheet.swift */; };
 		4F8CE4BFD7BFA39C5721BAAB /* DriveFinderUpdateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68C90527C644FDDEEE648976 /* DriveFinderUpdateTests.swift */; };
+		AFBE194E79D28300B351444C /* DriveReaderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1CF3B8D613E30093CC33A633 /* DriveReaderTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -284,6 +285,7 @@
 		760E6DB43541F1B84B619977 /* DriveArchiveFixture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveArchiveFixture.swift; sourceTree = "<group>"; };
 		136C8C104AFD93CB58EC08D3 /* DriveFinderUpdateSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFinderUpdateSheet.swift; sourceTree = "<group>"; };
 		68C90527C644FDDEEE648976 /* DriveFinderUpdateTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFinderUpdateTests.swift; sourceTree = "<group>"; };
+		1CF3B8D613E30093CC33A633 /* DriveReaderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveReaderTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -378,6 +380,7 @@
 		A10000000000000000000007 /* ATProtoDriveTests */ = {
 			isa = PBXGroup;
 			children = (
+				1CF3B8D613E30093CC33A633 /* DriveReaderTests.swift */,
 				68C90527C644FDDEEE648976 /* DriveFinderUpdateTests.swift */,
 				760E6DB43541F1B84B619977 /* DriveArchiveFixture.swift */,
 				D84C3E280D0D6A0E389E5F7D /* DriveScaleTests.swift */,
@@ -830,6 +833,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				AFBE194E79D28300B351444C /* DriveReaderTests.swift in Sources */,
 				4F8CE4BFD7BFA39C5721BAAB /* DriveFinderUpdateTests.swift in Sources */,
 				B85668EDEC9BD9654849FDD4 /* DriveArchiveFixture.swift in Sources */,
 				5F38DDECC007A71D2DE1A48B /* DriveScaleTests.swift in Sources */,
