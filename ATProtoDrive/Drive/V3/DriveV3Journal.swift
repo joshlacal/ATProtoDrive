@@ -3,6 +3,7 @@ import Petrel
 
 /// One uploaded part that no record refers to yet.
 struct DriveV3Upload: Codable, Equatable, Sendable {
+    let date: Date
     let version: UUID
     let firstBlock: Int
     /// 32 bytes per block, in order.
@@ -14,6 +15,9 @@ struct DriveV3Upload: Codable, Equatable, Sendable {
 /// Remembers uploaded parts, so an interrupted upload resumes after a restart. The file holds part keys.
 /// Only one process may use a journal file.
 actor DriveV3Journal {
+    /// Servers may discard an upload that nothing refers to after a day or so.
+    private static let lifetime: TimeInterval = 24 * 60 * 60
+
     private let file: URL
     private var uploads: [DriveV3Upload]
 
@@ -28,31 +32,24 @@ actor DriveV3Journal {
         }
     }
 
-    func uploads(for version: UUID) -> [DriveV3Upload] { uploads.filter { $0.version == version } }
+    /// For any version, because importing the same file again gives it new IDs.
+    func recent(now: Date) -> [DriveV3Upload] {
+        uploads.filter { now.timeIntervalSince($0.date) < Self.lifetime }
+    }
 
     func add(_ upload: DriveV3Upload) throws {
         uploads.append(upload)
         try write()
     }
 
-    func finish(_ version: UUID) throws {
-        guard uploads.contains(where: { $0.version == version }) else { return }
-        uploads.removeAll { $0.version == version }
+    /// Also forgets everything too old to use.
+    func finish(keys: Set<Data>) throws {
+        let now = Date()
+        let left = uploads.filter { !keys.contains($0.key) && now.timeIntervalSince($0.date) < Self.lifetime }
+        guard left.count < uploads.count else { return }
+        uploads = left
         try write()
     }
 
-    private func write() throws {
-        let folder = file.deletingLastPathComponent()
-        try FileManager.default.createDirectory(
-            at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
-        )
-        let stage = folder.appending(path: ".\(file.lastPathComponent).\(UUID().uuidString)")
-        guard try FileManager.default.createFile(
-            atPath: stage.path, contents: JSONEncoder().encode(uploads), attributes: [.posixPermissions: 0o600]
-        ) else { throw DriveError.cannotWrite }
-        guard rename(stage.path, file.path) == 0 else {
-            unlink(stage.path)
-            throw DriveError.cannotWrite
-        }
-    }
+    private func write() throws { try JSONEncoder().encode(uploads).writePrivately(to: file) }
 }

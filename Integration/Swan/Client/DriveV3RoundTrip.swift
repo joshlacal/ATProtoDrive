@@ -68,11 +68,12 @@ extension DriveRoundTrip {
         let large = Data((0..<1_048_576).map { UInt8(truncatingIfNeeded: $0 &* 31 ^ ($0 >> 9)) })
         for (name, bytes) in [("Small.txt", small), ("Large.bin", large)] {
             state = try await store.save(
-                version: UUID(), date: date, size: Int64(bytes.count), reusing: [], journal: journal, on: state,
-                progress: { _, _ in },
-                block: { bytes.subdata(in: $0 * DriveFormat.blockSize..<min(bytes.count, ($0 + 1) * DriveFormat.blockSize)) }
+                [.init(version: UUID(), date: date, size: Int64(bytes.count)) {
+                    bytes.subdata(in: $0 * DriveFormat.blockSize..<min(bytes.count, ($0 + 1) * DriveFormat.blockSize))
+                }], journal: journal, on: state, progress: { _, _ in }
             ) { prepared in
-                .init(put: [item(name, in: inner.id, prepared.version)], remove: [], contents: prepared.contents, dropContents: [])
+                .init(put: prepared.map { item(name, in: inner.id, $0.version) }, remove: [],
+                      contents: prepared.flatMap(\.contents), dropContents: [])
             }
         }
 

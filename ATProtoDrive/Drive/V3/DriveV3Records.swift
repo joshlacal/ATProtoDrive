@@ -10,14 +10,14 @@ struct DriveV3ContentRef: Codable, Hashable, Sendable {
     let digest: Data
 }
 
-struct DriveV3Version: Hashable, Identifiable, Sendable {
+struct DriveV3Version: Codable, Hashable, Identifiable, Sendable {
     let id: UUID
     let date: Date
     let size: Int64
     let content: [DriveV3ContentRef]
 }
 
-struct DriveV3Item: Hashable, Identifiable, Sendable {
+struct DriveV3Item: Codable, Hashable, Identifiable, Sendable {
     let id: UUID
     var parent: UUID?
     var name: String
@@ -29,7 +29,7 @@ struct DriveV3Item: Hashable, Identifiable, Sendable {
     var versions: [DriveV3Version]
 }
 
-enum DriveV3Entry: Equatable, Sendable {
+enum DriveV3Entry: Codable, Equatable, Sendable {
     case item(DriveV3Item)
     /// Written by a newer app. Its exact bytes are kept, and it can't be edited.
     case unknown(id: UUID, plain: Data)

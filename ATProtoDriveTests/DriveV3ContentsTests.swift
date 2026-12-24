@@ -99,11 +99,11 @@ struct DriveV3ContentsTests {
         await host.setUploadsLeft(.max)
         await host.clearRequests()
         let journal = try DriveV3Journal(file: journalFile)
-        #expect(try await journal.uploads(for: version).count == 10)
+        #expect(try await journal.recent(now: Date()).count == 10)
         let (_, saved) = try await save(data, version: version, journal: journal, mac.store(host), on: state)
         #expect(await uploads() == 17)
         #expect(try await read(saved, store) == data)
-        #expect(try await DriveV3Journal(file: journalFile).uploads(for: version).isEmpty)
+        #expect(try await DriveV3Journal(file: journalFile).recent(now: Date()).isEmpty)
     }
 
     @Test func aResumedUploadOfAnotherFileIsNotReused() async throws {
@@ -372,5 +372,17 @@ private actor DriveV3Counter {
     func next(_ index: Int) -> Int {
         counts[index, default: 0] += 1
         return counts[index]!
+    }
+}
+
+extension DriveV3Store {
+    /// One version at a time, with the file hashed here.
+    func save(
+        version: UUID, date: Date, size: Int64, reusing earlier: [DriveV3Content], journal: DriveV3Journal,
+        on state: DriveV3State, progress: @escaping DriveProgress, block: @escaping @Sendable (Int) async throws -> Data,
+        edits: @Sendable (DriveV3Prepared) throws -> DriveV3Edits
+    ) async throws -> DriveV3State {
+        let new = DriveV3NewVersion(version: version, date: date, size: size, reusing: earlier, block: block)
+        return try await save([new], journal: journal, on: state, progress: progress) { try edits($0[0]) }
     }
 }

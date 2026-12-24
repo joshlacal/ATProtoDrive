@@ -1,0 +1,250 @@
+import Foundation
+
+/// What the interface needs from either kind of cloud drive.
+protocol DriveCloudStorage: DriveStorage {
+    var spaceURI: String { get }
+    func isEncrypted() async throws -> Bool
+    func unlock(with recoveryCode: String) async throws
+    func lockLocally() async throws
+    func storedRecoveryCode() async -> String?
+    /// The server's current revision, without reading file lists when it matches what is known.
+    func latestRevision() async throws -> Int
+}
+
+extension SpaceDriveStorage: DriveCloudStorage {}
+
+/// A storage v3 drive behind the interface every other drive uses.
+actor DriveV3Storage: DriveCloudStorage {
+    /// With their contents records and the head, this many files fit in one batch.
+    private static let filesAtOnce = 99
+    /// Sealed contents held in memory before they are committed.
+    private static let bytesAtOnce = 600_000
+    private static let keptContents = 4
+
+    nonisolated let spaceURI: String
+    nonisolated var v3Space: String? { spaceURI }
+
+    private let store: DriveV3Store
+    private let vaultStore: any DriveVaultKeyStore
+    private let journal: DriveV3Journal
+    private let known: DriveV3StateFile?
+    private var state: DriveV3State?
+    private var versions: [UUID: DriveV3Version] = [:]
+    /// Recently used contents records, oldest first.
+    private var contents: [(version: UUID, records: [DriveV3Content])] = []
+
+    init(store: DriveV3Store, vaultStore: any DriveVaultKeyStore, journal: DriveV3Journal, known: DriveV3StateFile?) {
+        spaceURI = store.space
+        self.store = store
+        self.vaultStore = vaultStore
+        self.journal = journal
+        self.known = known
+    }
+
+    // MARK: The drive
+
+    func create(recoveryCode: String) async throws -> DriveCatalog {
+        let created = try await store.create(recoveryCode: recoveryCode)
+        remember(created)
+        return try created.catalog()
+    }
+
+    func load() async throws -> DriveCatalog { try await current().catalog() }
+
+    func latestRevision() async throws -> Int { try await current().sequence }
+
+    func newerItems() async throws -> Int { try await latest().newerItems }
+
+    func isEncrypted() -> Bool { true }
+
+    func unlock(with recoveryCode: String) async throws { try await store.unlock(recoveryCode: recoveryCode) }
+
+    func storedRecoveryCode() -> String? { vaultStore.recoveryCode(for: spaceURI) }
+
+    func lockLocally() async throws {
+        try vaultStore.removeRecoveryCode(for: spaceURI)
+        await store.lock()
+        (state, versions, contents) = (nil, [:], [])
+        // It holds names.
+        try known?.remove()
+    }
+
+    private func current() async throws -> DriveV3State {
+        let before = state ?? known?.read()
+        let next = try await store.sync(from: before)
+        remember(next, unchanged: before?.sequence == next.sequence && before?.rev == next.rev)
+        return next
+    }
+
+    private func latest() async throws -> DriveV3State {
+        if let state { return state }
+        return try await current()
+    }
+
+    private func remember(_ next: DriveV3State, unchanged: Bool = false) {
+        // Another call may have seen something newer meanwhile.
+        if let state, state.sequence > next.sequence || (unchanged && state.sequence == next.sequence) { return }
+        state = next
+        versions = next.storedVersions
+        // Without the file, the next launch reads the whole list again.
+        if !unchanged { try? known?.write(next) }
+    }
+
+    // MARK: Reading
+
+    func blocks(of version: DriveVersion) async throws -> [String] {
+        if let blocks = version.blocks { return blocks }
+        return try await records(of: version).flatMap { record in
+            stride(from: 0, to: record.hashes.count, by: 32).map { start in
+                record.hashes.dropFirst(start).prefix(32).map { String(format: "%02x", $0) }.joined()
+            }
+        }
+    }
+
+    func get(_ block: DriveBlock) async throws -> Data {
+        try await store.block(block.index, of: records(of: block.version), size: block.version.size)
+    }
+
+    private func records(of version: DriveVersion) async throws -> [DriveV3Content] {
+        if state == nil { _ = try await current() }
+        guard let stored = versions[version.id] ?? version.copyOf.flatMap({ versions[$0] }), stored.size == version.size else {
+            throw DriveError.invalidBlock
+        }
+        return try await records(of: stored)
+    }
+
+    private func records(of version: DriveV3Version) async throws -> [DriveV3Content] {
+        if let known = contents.first(where: { $0.version == version.id }) { return known.records }
+        let found = try await store.content(of: version)
+        contents.removeAll { $0.version == version.id }
+        contents.append((version.id, found))
+        if contents.count > Self.keptContents { contents.removeFirst() }
+        return found
+    }
+
+    // MARK: Saving
+
+    /// Folders and small changes go first, then new files a few at a time, then deletions. Whatever was saved
+    /// before an interruption is whole, and stays.
+    func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                progress: @escaping DriveProgress) async throws -> DriveCatalog {
+        try catalog.validate()
+        var state = try await latest()
+        if state.sequence < before.revision { state = try await current() }
+        guard state.sequence == before.revision else { throw DriveError.conflict }
+
+        let changes = try DriveV3Changes(from: state.catalog(), to: catalog, state: state)
+        var stored = state.storedVersions
+        var edits = DriveV3Edits(put: try (changes.folders + changes.items).map { try Self.item($0, stored) },
+                                 remove: [], contents: [], dropContents: [])
+        if !changes.uploads.isEmpty {
+            if !edits.put.isEmpty {
+                state = try await store.commit(edits, on: state)
+                remember(state)
+                edits.put = []
+            }
+            let originals = Dictionary(catalog.items.values.flatMap(\.versions).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            var sizes: [UUID: Int64] = [:]
+            for version in changes.uploads.flatMap(\.new) { sizes[version.id] = version.size }
+            let total = sizes.values.reduce(0, +)
+            var done: Int64 = 0, waiting = changes.uploads
+            progress(0, total)
+            while !waiting.isEmpty {
+                let group = Self.nextGroup(&waiting, stored)
+                var versions: [DriveV3NewVersion] = []
+                for (item, new) in group {
+                    for version in new {
+                        try await versions.append(prepare(originals[version.id] ?? version, stored: version, of: item, in: state, from: source))
+                    }
+                }
+                let start = done, known = stored
+                let next = try await store.save(versions, journal: journal, on: state, progress: { sent, _ in
+                    progress(start + sent, total)
+                }, edits: { prepared in
+                    var known = known
+                    for new in prepared { known[new.version.id] = new.version }
+                    return DriveV3Edits(put: try group.map { try Self.item($0.item, known) }, remove: [],
+                                        contents: prepared.flatMap(\.contents), dropContents: [])
+                })
+                state = next
+                remember(next)
+                stored = next.storedVersions
+                done += versions.reduce(0) { $0 + $1.size }
+            }
+        }
+        edits.remove = changes.remove
+        edits.dropContents = changes.dropContents
+        if !edits.put.isEmpty || !edits.remove.isEmpty || !edits.dropContents.isEmpty {
+            state = try await store.commit(edits, on: state)
+            remember(state)
+        }
+        return try state.catalog()
+    }
+
+    /// New contents belong to the first item that uses them. Others that share them wait for the next batch.
+    private static func nextGroup(
+        _ waiting: inout [(item: DriveItem, new: [DriveVersion])], _ stored: [UUID: DriveV3Version]
+    ) -> [(item: DriveItem, new: [DriveVersion])] {
+        var group: [(item: DriveItem, new: [DriveVersion])] = [], later: [(item: DriveItem, new: [DriveVersion])] = []
+        var claimed = Set<UUID>(), bytes = 0, taken = 0
+        for next in waiting {
+            guard group.count < filesAtOnce, bytes < bytesAtOnce else { break }
+            taken += 1
+            let new = next.new.filter { stored[$0.id] == nil }
+            guard claimed.isDisjoint(with: new.map(\.id)) else {
+                later.append(next)
+                continue
+            }
+            claimed.formUnion(new.map(\.id))
+            bytes += new.reduce(0) { $0 + sealedSize($1) }
+            group.append((next.item, new))
+        }
+        waiting.replaceSubrange(0..<taken, with: later)
+        return group
+    }
+
+    /// About how much a version's contents records take. Only one-block files carry their bytes in them.
+    private static func sealedSize(_ version: DriveVersion) -> Int {
+        version.blockCount == 1 ? Int(version.size) * 4 / 3 : version.blockCount * 90
+    }
+
+    private func prepare(_ original: DriveVersion, stored version: DriveVersion, of item: DriveItem, in state: DriveV3State,
+                         from source: any DriveReadable) async throws -> DriveV3NewVersion {
+        let parts = try await source.parts(of: original)
+        var earlier: [DriveV3Content] = []
+        if version.blockCount > 1, case .item(let old) = state.entries[item.id],
+           let last = old.versions.last(where: { $0.size > Int64(DriveFormat.blockSize) }) {
+            // Only saves uploading unchanged parts again.
+            earlier = (try? await records(of: last)) ?? []
+            try Task.checkCancellation()
+        }
+        return DriveV3NewVersion(version: version.id, date: version.date, size: version.size,
+                                 hashes: try Self.hashes(parts), reusing: earlier) { index in
+            try await source.verified(parts[index])
+        }
+    }
+
+    private static func hashes(_ parts: [DriveBlock]) throws -> Data {
+        var bytes = Data(capacity: parts.count * 32)
+        for part in parts {
+            var digits = part.key.utf8.makeIterator()
+            while let high = digits.next(), let low = digits.next() {
+                guard let byte = UInt8(String(decoding: [high, low], as: UTF8.self), radix: 16) else { throw DriveError.invalidBlock }
+                bytes.append(byte)
+            }
+        }
+        return bytes
+    }
+
+    private static func item(_ item: DriveItem, _ stored: [UUID: DriveV3Version]) throws -> DriveV3Item {
+        DriveV3Item(id: item.id, parent: item.parent, name: item.name, kind: item.kind, created: item.created,
+                    modified: item.modified, starred: item.starred, trashedAt: item.trashedAt,
+                    versions: try item.versions.map { version in
+            guard version.size > 0 else { return .init(id: version.id, date: version.date, size: 0, content: []) }
+            guard let same = stored[version.id] ?? version.copyOf.flatMap({ stored[$0] }), same.size == version.size else {
+                throw DriveError.invalidData
+            }
+            return .init(id: version.id, date: version.date, size: version.size, content: same.content)
+        })
+    }
+}

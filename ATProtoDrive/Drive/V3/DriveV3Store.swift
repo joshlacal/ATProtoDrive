@@ -50,7 +50,7 @@ final class InMemoryDriveV3MarkStore: DriveV3MarkStore, @unchecked Sendable {
 }
 
 /// One verified copy of the file list.
-struct DriveV3State: Equatable, Sendable {
+struct DriveV3State: Codable, Equatable, Sendable {
     var sequence: Int
     /// Where the server's change log stood when this was read. It may be older than the state, never newer.
     var rev: String?
@@ -99,6 +99,11 @@ actor DriveV3Store {
     func unlock(recoveryCode: String) async throws {
         let keys = try await storedVault().open(space: space, recoveryCode: recoveryCode)
         try remember(keys, code: recoveryCode)
+    }
+
+    func lock() {
+        unlocked = nil
+        openedParts = []
     }
 
     private func remember(_ keys: DriveV3Keys, code: String) throws {

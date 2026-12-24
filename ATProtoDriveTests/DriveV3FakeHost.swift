@@ -26,6 +26,7 @@ actor DriveV3FakeHost: DriveV3Host {
     private var losesNextResponse = false
     private var forgetsLog = false
     private var beforeApply: (@Sendable () async throws -> Void)?
+    private var beforeEveryApply: (@Sendable () async throws -> Void)?
     private var policyFails = false
     private var uploading = 0
     private var uploadsLeft = Int.max
@@ -40,6 +41,8 @@ actor DriveV3FakeHost: DriveV3Host {
     func omitItem(_ key: String) { omitted.insert(key) }
     func loseNextResponse() { losesNextResponse = true }
     func beforeNextApply(_ action: @escaping @Sendable () async throws -> Void) { beforeApply = action }
+    /// The action's own saves don't run it again.
+    func beforeEachApply(_ action: (@Sendable () async throws -> Void)?) { beforeEveryApply = action }
     func forgetLog() { forgetsLog = true }
     func failPolicy() { policyFails = true }
     func setMaximumBlobBytes(_ count: Int) { maximumBlobBytes = count }
@@ -94,6 +97,11 @@ actor DriveV3FakeHost: DriveV3Host {
         if let action = beforeApply {
             beforeApply = nil
             try await action()
+        }
+        if let action = beforeEveryApply {
+            beforeEveryApply = nil
+            try await action()
+            beforeEveryApply = action
         }
         guard !writes.isEmpty, writes.count <= 200 else { throw Self.refusal }
         var next = records
