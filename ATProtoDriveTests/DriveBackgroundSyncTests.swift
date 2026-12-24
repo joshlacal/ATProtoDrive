@@ -55,7 +55,7 @@ struct DriveBackgroundSyncTests {
             storage: server
         )
         let remoteID = try #require(uploaded.selection.first)
-        let remoteBlockKey = try #require(uploaded.catalog.items[remoteID]?.current?.blocks.first)
+        let remoteBlockKey = try #require(uploaded.catalog.items[remoteID]?.current?.blocks?.first)
 
         let offlineRoot = dir.root.appendingPathComponent("Offline")
         let stateRoot = dir.root.appendingPathComponent("SyncState")

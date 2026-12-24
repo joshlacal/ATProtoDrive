@@ -86,11 +86,11 @@ struct DriveReplicaTests {
         let versions = try #require(edit.catalog.items[id]?.versions)
         let hash = DriveFormat.digest(Data(owner.utf8))
         let blocks = harness.root.appendingPathComponent(hash).appendingPathComponent("Objects")
-        let old = blocks.appendingPathComponent(try #require(versions.first?.blocks.first))
-        let pending = blocks.appendingPathComponent(try #require(versions.last?.blocks.first))
+        let old = blocks.appendingPathComponent(try #require(versions.first?.blocks?.first))
+        let pending = blocks.appendingPathComponent(try #require(versions.last?.blocks?.first))
         try Data("damaged!".utf8).write(to: old)
         let before = try await mac.snapshot()
-        await #expect(throws: DriveError.invalidBlock) { try await mac.get(versions[0].blocks[0]) }
+        await #expect(throws: DriveError.invalidBlock) { try await mac.get(try #require(versions[0].blocks?[0])) }
         #expect(try await mac.verifyOfflineFiles(with: server, owner: owner) == 1)
         #expect(try await mac.verifyOfflineFiles(with: server, owner: owner) == 0)
         #expect(try await mac.snapshot()?.status == before?.status)

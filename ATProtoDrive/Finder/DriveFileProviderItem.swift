@@ -111,7 +111,7 @@ final class DriveFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderI
         if item.isFolder {
             contentVer = Data("folder".utf8)
         } else if let ver = item.current {
-            contentVer = Data("\(ver.id.uuidString.lowercased()):\(ver.size):\(ver.blocks.count)".utf8)
+            contentVer = Data("\(ver.id.uuidString.lowercased()):\(ver.size):\(ver.blockCount)".utf8)
         } else {
             contentVer = Data("empty".utf8)
         }

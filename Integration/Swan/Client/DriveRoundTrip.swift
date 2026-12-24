@@ -98,11 +98,11 @@ struct DriveRoundTrip {
         var draft = loaded
         let parent = try draft.createFolder(named: "Project", parent: nil)
         try draft.move(imported.selection, into: parent)
-        let moved = try await drive.save(draft)
+        let moved = try await drive.save(draft, replacing: loaded)
         guard try await drive.load() == moved else { throw DriveError.invalidData }
-        guard try await drive.store(Data(bytes.prefix(DriveFormat.blockSize))) == current.blocks.first else { throw DriveError.invalidBlock }
+        guard try await drive.store(Data(bytes.prefix(DriveFormat.blockSize))) == current.blocks?.first else { throw DriveError.invalidBlock }
         do {
-            _ = try await drive.save(loaded)
+            _ = try await drive.save(loaded, replacing: loaded)
             throw DriveError.invalidData
         } catch DriveError.conflict {}
 
@@ -207,7 +207,7 @@ struct DriveRoundTrip {
         )
         let rawBlocksListData = try await router.request("space.listRecords", listBlocksQuery.asQueryItems())
         let rawBlocksList = try JSONDecoder().decode(ComAtprotoSpaceListRecords.Output.self, from: rawBlocksListData)
-        let plainBlockKeys = Set(importedVersion.blocks)
+        let plainBlockKeys = Set(importedVersion.blocks ?? [])
         for rec in rawBlocksList.records {
             guard !plainBlockKeys.contains(rec.rkey.description) else { throw DriveError.invalidData }
             guard let recValue = rec.value,
@@ -244,8 +244,8 @@ struct DriveRoundTrip {
         let snap = try await replica.sync(with: secondDrive, owner: owner, enable: true, downloadAllBlocks: false)
         let hybrid = await replica.hybridReadable(remote: secondDrive)
         var hydrated = Data()
-        for (idx, key) in remoteVersion.blocks.enumerated() {
-            hydrated.append(try await hybrid.verified(key, size: remoteVersion.sizeOfBlock(at: idx)))
+        for block in try await hybrid.parts(of: remoteVersion) {
+            hydrated.append(try await hybrid.verified(block))
         }
         guard hydrated == secretPayload else { throw DriveError.invalidBlock }
         _ = try await DriveFiles.text("Encrypted Finder edit", named: "FinderEncNote.txt", parent: nil, catalog: snap.catalog, storage: replica)
@@ -306,7 +306,7 @@ struct DriveRoundTrip {
         guard let encrypted = DriveArchiveFixture.ciphertext else { throw DriveError.invalidArchive }
         let archive = root.appendingPathComponent("Public-v1.atdlock")
         try encrypted.write(to: archive)
-        let uploaded = try await DriveFiles.importItems([archive], into: nil, catalog: after, storage: drive, verifyWrites: true)
+        let uploaded = try await DriveFiles.importItems([archive], into: nil, catalog: after, storage: drive)
         let fresh = try await drive.load()
         guard let id = uploaded.selection.first, let backup = fresh.items[id]?.current,
               try await DriveFiles.read(backup, from: drive, maximum: encrypted.count) == encrypted else {
@@ -360,7 +360,7 @@ struct DriveRoundTrip {
         try remoteBytes.write(to: remoteFile)
         let uploaded = try await DriveFiles.importItems([remoteFile], into: parent, catalog: before, storage: drive)
         guard let remoteID = uploaded.selection.first,
-              let remoteKey = uploaded.catalog.items[remoteID]?.current?.blocks.first,
+              let remoteKey = uploaded.catalog.items[remoteID]?.current?.blocks?.first,
               try await drive.latestRevision() == before.revision + 1 else { throw DriveError.invalidData }
 
         // Sync in on-demand mode: catalog arrives, untouched remote block is NOT eagerly fetched.
@@ -392,8 +392,8 @@ struct DriveRoundTrip {
         let version = pushed.catalog.items[remoteID]?.current
         guard let version else { throw DriveError.missing }
         var assembled = Data()
-        for (idx, key) in version.blocks.enumerated() {
-            assembled.append(try await hybrid.verified(key, size: version.sizeOfBlock(at: idx)))
+        for block in try await hybrid.parts(of: version) {
+            assembled.append(try await hybrid.verified(block))
         }
         guard assembled == remoteBytes,
               try await replica.localDisk().get(remoteKey).count == DriveFormat.blockSize else {

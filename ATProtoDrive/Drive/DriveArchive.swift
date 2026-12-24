@@ -122,18 +122,19 @@ enum DriveArchive {
         await phase(.encrypting)
         var writer = try LabyrinthFrames.Writer(file: file, code: code)
         let service: BackupService
-        if let (catalog, storage) = drive {
+        if let (original, storage) = drive {
             service = BackupService()
+            // The archive format stores every block list, wherever the drive keeps them.
+            let catalog = try await storage.listed(original)
             let index = try catalog.encoded()
             try writer.write(JSONEncoder().encode(Descriptor(kind: .drive, indexLength: index.count)), as: .descriptor)
             try writer.writeChunks(index, as: .index)
-            let sizes = try catalog.blockSizes()
-            let total = Int64(sizes.values.reduce(0, +))
+            let blocks = try catalog.blocks().values.sorted { $0.key < $1.key }
+            let total = blocks.reduce(Int64(0)) { $0 + Int64($1.size) }
             var done: Int64 = 0
             progress(0, total)
-            for key in sizes.keys.sorted() {
-                guard let size = sizes[key] else { throw DriveError.invalidBlock }
-                let bytes = try await storage.verified(key, size: size)
+            for block in blocks {
+                let bytes = try await storage.verified(block)
                 try writer.write(bytes, as: .content)
                 done += Int64(bytes.count)
                 progress(done, total)
@@ -179,13 +180,15 @@ enum DriveArchive {
             var current = try await disk.load()
             let subset = try selection.map { try recovered.recoverySelection($0) } ?? recovered
             let added = try current.append(subset, into: nil)
-            let keys = Set(try subset.blockSizes().keys)
+            let keys = Set(try subset.blocks().keys)
             _ = try current.encoded()
             // No plaintext reaches local storage until the whole backup has authenticated.
             // During pass two we also re-check the index and every content hash.
             _ = try await read(url, code: code, service: service, destination: disk, selectedKeys: keys,
                                expected: identity, progress: progress)
-            return .drive(DriveChange(try await disk.save(current), added))
+            let restored = try current.nextRevision()
+            try await disk.commit(restored, replacing: current.revision, waitForLock: nil)
+            return .drive(DriveChange(restored, added))
         case .repository(let manifest, let payload, let snapshot):
             guard selection == nil else { throw DriveError.invalidArchive }
             let package = try service.writePackageAtomically(
@@ -234,19 +237,17 @@ enum DriveArchive {
 
         init(reader: LabyrinthFrames.Reader, start: LabyrinthFrames.Position, catalog: DriveCatalog) throws {
             self.reader = reader
-            let sizes = try catalog.blockSizes()
             var next = start
             var entries = [String: (LabyrinthFrames.Position, Int)]()
-            for key in sizes.keys.sorted() {
-                guard let size = sizes[key] else { throw DriveError.invalidBlock }
-                entries[key] = (next, size)
-                next = next.after(contentSize: size)
+            for block in try catalog.blocks().values.sorted(by: { $0.key < $1.key }) {
+                entries[block.key] = (next, block.size)
+                next = next.after(contentSize: block.size)
             }
             self.entries = entries
         }
 
-        func get(_ key: String) throws -> Data {
-            guard let (position, size) = entries[key] else { throw DriveError.invalidBlock }
+        func get(_ block: DriveBlock) throws -> Data {
+            guard let (position, size) = entries[block.key] else { throw DriveError.invalidBlock }
             return try reader.readContent(at: position, size: size)
         }
     }
@@ -270,12 +271,13 @@ enum DriveArchive {
         case .drive:
             let catalog = try DriveCatalog.decode(index)
             let contentStart = try reader.position()
-            let sizes = try catalog.blockSizes()
-            let total = Int64(sizes.values.reduce(0, +))
+            let blocks = try catalog.blocks().values.sorted { $0.key < $1.key }
+            let total = blocks.reduce(Int64(0)) { $0 + Int64($1.size) }
             var done: Int64 = 0
             progress(0, total)
-            for key in sizes.keys.sorted() {
-                let data = try reader.read(.content, expected: sizes[key])
+            for block in blocks {
+                let key = block.key
+                let data = try reader.read(.content, expected: block.size)
                 guard DriveFormat.digest(data) == key else { throw DriveError.invalidBlock }
                 if let destination, selectedKeys.contains(key) { try await destination.put(data, key: key) }
                 done += Int64(data.count)

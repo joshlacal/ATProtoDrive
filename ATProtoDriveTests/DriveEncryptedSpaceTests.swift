@@ -173,7 +173,7 @@ struct DriveEncryptedSpaceTests {
             #expect(fields["format"]?.intValue == 2)
         }
         let rawBlockKeys = await server.rawCreatedKeys.filter { $0.collection == SpaceDriveStorage.blockCollection }.map(\.key)
-        for plainKey in version.blocks {
+        for plainKey in version.blocks ?? [] {
             #expect(!rawBlockKeys.contains(plainKey))
         }
         for json in try await server.allRawJSONStrings() {

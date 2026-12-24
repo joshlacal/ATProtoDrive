@@ -16,8 +16,8 @@ extension DriveArchive {
             let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
             defer { try? file.close() }
             var done: Int64 = 0
-            for (i, key) in version.blocks.enumerated() {
-                let bytes = try await storage.verified(key, size: version.sizeOfBlock(at: i))
+            for block in try await storage.parts(of: version) {
+                let bytes = try await storage.verified(block)
                 try file.write(contentsOf: bytes)
                 done += Int64(bytes.count)
                 progress(done, version.size)
@@ -28,7 +28,7 @@ extension DriveArchive {
     }
 
     static func exportToDrive(_ source: Source, code: String, target: any DriveStorage,
-                              name: Name = Name(), phase: PhaseHandler = { _ in }, progress: DriveProgress = { _, _ in }) async throws -> String {
+                              name: Name = Name(), phase: PhaseHandler = { _ in }, progress: @escaping DriveProgress = { _, _ in }) async throws -> String {
         // Confirm the personal Space exists before encrypting. Never create a
         // Space silently or fall back to a public record or plaintext package.
         let catalog = try await target.load()
@@ -37,8 +37,17 @@ extension DriveArchive {
         defer { try? FileManager.default.removeItem(at: scratch) }
         let file = try await export(source, code: code, to: scratch, name: name, phase: phase, progress: progress)
         await phase(.uploading)
-        let result = try await DriveFiles.importItems([file], into: nil, catalog: catalog, storage: target, verifyWrites: true, progress: progress)
-        guard let id = result.selection.first, let saved = result.catalog.items[id] else { throw DriveError.invalidArchive }
+        let result = try await DriveFiles.importItems([file], into: nil, catalog: catalog, storage: target, progress: progress)
+        guard let id = result.selection.first, let saved = result.catalog.items[id], let version = saved.current else { throw DriveError.invalidArchive }
+        // Read everything back. A backup that can't be read must not look like a good one.
+        do {
+            for block in try await target.parts(of: version) { _ = try await target.verified(block) }
+        } catch DriveError.invalidBlock {
+            var draft = result.catalog
+            try draft.trash([id])
+            _ = try await target.save(draft, replacing: result.catalog)
+            throw DriveError.invalidArchive
+        }
         return saved.name
     }
 

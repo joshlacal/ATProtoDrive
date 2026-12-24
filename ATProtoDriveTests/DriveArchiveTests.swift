@@ -321,7 +321,7 @@ struct DriveArchiveTests {
         let archive = try await DriveArchive.export(.finder([folder]), code: code, to: folder)
         let info = try await DriveArchive.inspect(archive, code: code)
         #expect(info.count == 6)
-        #expect(try info.catalog?.blockSizes().count == 3)
+        #expect(try info.catalog?.blocks().count == 3)
         #expect(!FileManager.default.fileExists(atPath: source.root.appendingPathComponent("Library").path))
         let encrypted = try Data(contentsOf: archive)
         #expect(encrypted.range(of: Data("Original.bin".utf8)) == nil)
@@ -357,10 +357,12 @@ struct DriveArchiveTests {
         let url = try source.file("Sample.txt", bytes: Data("check my upload".utf8))
         let damaged = UnverifiedUpload(disk: target.disk)
         let code = try LabyrinthFrames.generateCode()
-        await #expect(throws: DriveError.invalidBlock) {
+        await #expect(throws: DriveError.invalidArchive) {
             try await DriveArchive.exportToDrive(.finder([url]), code: code, target: damaged)
         }
-        #expect(try await target.disk.load().revision == 0)
+        let after = try await target.disk.load()
+        #expect(after.items.count == 1)
+        #expect(after.items.values.allSatisfy { after.isTrashed($0) })
     }
 
     @Test func shelfListsOnlyLocalEncryptedFilesAndNeverFollowsLinks() async throws {
@@ -425,10 +427,10 @@ struct DriveArchiveTests {
     private struct UnverifiedUpload: DriveStorage {
         let disk: DiskDriveStorage
         func load() async throws -> DriveCatalog { try await disk.load() }
-        func commit(_ catalog: DriveCatalog, replacing revision: Int) async throws {
-            try await disk.commit(catalog, replacing: revision)
+        func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                    progress: @escaping DriveProgress) async throws -> DriveCatalog {
+            try await disk.commit(catalog, replacing: before, from: source, progress: progress)
         }
-        func put(_ data: Data, key: String) async throws { try await disk.put(data, key: key) }
-        func get(_ key: String) async throws -> Data { Data("damaged copy".utf8) }
+        func get(_ block: DriveBlock) async throws -> Data { Data("damaged copy".utf8) }
     }
 }

@@ -4,7 +4,7 @@ import Foundation
 /// A complete opt-in copy of one personal Drive. Only the explicitly connected
 /// account can sync it. A single atomic file holds both sides of the merge base.
 /// The file never contains an access token, a recovery code or a shared Space.
-actor DriveReplica: DriveStorage {
+actor DriveReplica: DriveBlockStorage {
     enum SyncMode: String, Codable, Equatable, Sendable {
         case fullOffline
         case onDemand
@@ -140,8 +140,14 @@ actor DriveReplica: DriveStorage {
         try await disk.put(data, key: key)
     }
 
-    func commit(_ catalog: DriveCatalog, replacing revision: Int) async throws {
-        try await commit(catalog, replacing: revision, waitForLock: nil)
+    func holds(_ key: String) async -> Bool { await disk.holds(key) }
+
+    func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                progress: @escaping DriveProgress) async throws -> DriveCatalog {
+        guard try load().revision == before.revision else { throw DriveError.conflict }
+        try await storeContents(of: catalog, replacing: before, from: source, progress: progress)
+        try await commit(catalog, replacing: before.revision, waitForLock: nil)
+        return catalog
     }
 
     func commit(_ catalog: DriveCatalog, replacing revision: Int, waitForLock: Duration?) async throws {
@@ -162,7 +168,7 @@ actor DriveReplica: DriveStorage {
     /// blocks are fetched only when opened while local edits still upload completely.
     func sync(with remote: any DriveStorage, owner: String, enable: Bool = false,
               downloadAllBlocks: Bool = true, waitForLock: Duration? = nil,
-              progress: DriveProgress = { _, _ in }) async throws -> Snapshot {
+              progress: @escaping DriveProgress = { _, _ in }) async throws -> Snapshot {
         guard owner == account else { throw DriveError.accountChanged }
         let fd = try await lock(wait: waitForLock)
         defer { close(fd) }
@@ -192,32 +198,25 @@ actor DriveReplica: DriveStorage {
 
     private func exchange(before: State?, latest: DriveCatalog, merged: DriveCatalog,
                           remote: any DriveStorage, mode: SyncMode, downloadAllBlocks: Bool,
-                          progress: DriveProgress) async throws -> Snapshot {
+                          progress: @escaping DriveProgress) async throws -> Snapshot {
         _ = try merged.encoded()
-        let sizes = try merged.blockSizes()
-        let remoteKeys = Set(try latest.blockSizes().keys)
-        let onDisk = try (before?.edits ?? before?.base)?.blockSizes() ?? [:]
-        let download = downloadAllBlocks ? sizes.keys.filter { onDisk[$0] == nil && remoteKeys.contains($0) } : []
-        let upload = sizes.keys.filter { !remoteKeys.contains($0) }
-        let total = (download + upload).reduce(Int64(0)) { $0 + Int64(sizes[$1] ?? 0) }
+        let blocks = try merged.blocks()
+        let remoteKeys = Set(try latest.blocks().keys)
+        let onDisk = try (before?.edits ?? before?.base)?.blocks() ?? [:]
+        let download = downloadAllBlocks ? blocks.values.filter { onDisk[$0.key] == nil && remoteKeys.contains($0.key) } : []
+        let received = download.reduce(Int64(0)) { $0 + Int64($1.size) }
+        let total = blocks.values.reduce(received) { $0 + (remoteKeys.contains($1.key) ? 0 : Int64($1.size)) }
         var done: Int64 = 0
         progress(0, total)
-        for key in download {
-            guard let size = sizes[key] else { throw DriveError.invalidBlock }
-            let bytes = try await remote.verified(key, size: size)
-            try await disk.put(bytes, key: key)
-            done += Int64(size)
-            progress(done, total)
-        }
-        for key in upload {
-            guard let size = sizes[key] else { throw DriveError.invalidBlock }
-            let bytes = try await disk.verified(key, size: size)
-            try await remote.put(bytes, key: key)
-            done += Int64(size)
+        for block in download {
+            let bytes = try await remote.verified(block)
+            try await disk.put(bytes, key: block.key)
+            done += Int64(block.size)
             progress(done, total)
         }
         try Task.checkCancellation()
-        let published = merged.items == latest.items ? latest : try await remote.save(merged)
+        let published = merged.items == latest.items ? latest
+            : try await remote.save(merged, replacing: latest, from: disk) { sent, _ in progress(received + sent, total) }
         let generation: Int
         if let before {
             let changed = before.snapshot.catalog.items != published.items
@@ -243,26 +242,26 @@ actor DriveReplica: DriveStorage {
         let fd = try await lock(wait: waitForLock)
         defer { close(fd) }
         guard let current = try state() else { throw DriveError.offline }
-        let sizes = try current.snapshot.catalog.blockSizes()
-        let total = sizes.values.reduce(Int64(0)) { $0 + Int64($1) }
-        var available: [String: Int]?
+        let blocks = try current.snapshot.catalog.blocks()
+        let total = blocks.values.reduce(Int64(0)) { $0 + Int64($1.size) }
+        var available: [String: DriveBlock]?
         var repaired = 0
         var done: Int64 = 0
         progress(0, total)
-        for (key, size) in sizes {
+        for (key, block) in blocks {
             try Task.checkCancellation()
             do {
-                _ = try await disk.verified(key, size: size)
+                _ = try await disk.verified(block)
             } catch {
                 try Task.checkCancellation()
-                if available == nil { available = try await remote.load().blockSizes() }
-                guard available?[key] == size else { throw DriveError.invalidBlock }
-                let downloaded = try await remote.verified(key, size: size)
+                if available == nil { available = try await remote.load().blocks() }
+                guard let source = available?[key], source.size == block.size else { throw DriveError.invalidBlock }
+                let downloaded = try await remote.verified(source)
                 try await disk.put(downloaded, key: key)
-                _ = try await disk.verified(key, size: size)
+                _ = try await disk.verified(block)
                 repaired += 1
             }
-            done += Int64(size)
+            done += Int64(block.size)
             progress(done, total)
         }
         return repaired
@@ -274,40 +273,22 @@ actor DriveReplica: DriveStorage {
     /// copy every remote file block intact into On My Mac.
     func preserveAndRefresh(with remote: any DriveStorage, owner: String, library: DiskDriveStorage,
                             waitForLock: Duration? = nil,
-                            progress: DriveProgress = { _, _ in }) async throws -> Snapshot {
+                            progress: @escaping DriveProgress = { _, _ in }) async throws -> Snapshot {
         guard account == owner else { throw DriveError.accountChanged }
         let fd = try await lock(wait: waitForLock)
         defer { close(fd) }
         guard let previous = try state() else { throw DriveError.offline }
         let latest = try await remote.load()
         let contents = previous.snapshot.catalog
-        var local = try await library.load()
+        let before = try await library.load()
+        var local = before
         let name = try local.uniqueName("Offline copy", in: nil)
         let parent = try local.createFolder(named: name, parent: nil)
         let source = DriveHybridReadable(local: disk, remote: remote)
-        _ = try await Self.transferHybrid(contents, from: source, to: library, catalog: local, parent: parent, progress: progress)
+        _ = try await DriveCopy.transfer(contents, from: source, to: library, catalog: local, parent: parent, progress: progress)
         let mode = previous.effectiveMode
         return try await exchange(before: previous, latest: latest, merged: latest, remote: remote,
                                   mode: mode, downloadAllBlocks: mode == .fullOffline, progress: progress)
-    }
-
-    private static func transferHybrid(_ subset: DriveCatalog, from source: any DriveReadable,
-                                       to target: any DriveStorage, catalog: DriveCatalog, parent: UUID?,
-                                       progress: DriveProgress) async throws -> DriveChange {
-        var result = catalog
-        let selection = try result.append(subset, into: parent)
-        _ = try result.encoded()
-        let sizes = try subset.blockSizes()
-        let total = Int64(sizes.values.reduce(0, +))
-        var done: Int64 = 0
-        for (key, size) in sizes {
-            let data = try await source.verified(key, size: size)
-            try Task.checkCancellation()
-            try await target.put(data, key: key)
-            done += Int64(size)
-            progress(done, total)
-        }
-        return DriveChange(try await target.save(result), selection)
     }
 
     func moveToTrash(waitForLock: Duration? = nil) async throws {

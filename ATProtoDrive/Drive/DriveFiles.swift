@@ -67,18 +67,21 @@ enum DriveFiles {
         }
     }
 
+    /// Hash the chosen files first, then let the storage read what it needs. A file that
+    /// changes in between is refused, and nothing is added.
     static func importItems(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, storage: any DriveStorage,
-                            replacing fileID: UUID? = nil, verifyWrites: Bool = false, progress: DriveProgress = { _, _ in }) async throws -> DriveChange {
+                            replacing fileID: UUID? = nil, progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveChange {
         let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
         defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
-        let result = try await scan(urls, into: parent, catalog: catalog, replacing: fileID, progress: progress) { _, _, key, data in
-            try await storage.put(data, key: key)
-            if verifyWrites {
-                let storedBytes = try await storage.verified(key, size: data.count)
-                guard storedBytes == data else { throw DriveError.invalidBlock }
-            }
+        // Hashing is the quick part, so it fills the first tenth of the bar.
+        let result = try await index(urls, into: parent, catalog: catalog, replacing: fileID) { done, total in progress(done / 10, total) }
+        let bytes = result.inputs.reduce(Int64(0)) { $0 + $1.size }
+        let saved = try await storage.save(result.catalog, replacing: catalog, from: result.content) { done, total in
+            let share = total.map { $0 > 0 ? Double(done) / Double($0) : 1 } ?? 0
+            progress(bytes / 10 + Int64(Double(bytes - bytes / 10) * share), bytes)
         }
-        return DriveChange(try await storage.save(result.catalog), result.selection)
+        progress(bytes, bytes)
+        return DriveChange(saved, result.selection)
     }
 
     private struct Reference: Sendable {
@@ -90,8 +93,8 @@ enum DriveFiles {
     private struct FinderBlocks: DriveReadable {
         var references = [String: Reference]()
 
-        func get(_ key: String) async throws -> Data {
-            guard let reference = references[key] else { throw DriveError.invalidBlock }
+        func get(_ block: DriveBlock) async throws -> Data {
+            guard let reference = references[block.key] else { throw DriveError.invalidBlock }
             let file = try DiskDriveStorage.openRegularFile(reference.input.url)
             defer { try? file.close() }
             try FileIdentity.check(file, against: reference.input.identity)
@@ -121,13 +124,21 @@ enum DriveFiles {
     /// Record how to find each block again, without copying anything during review.
     /// A second source with the same name would make name-based matching ambiguous.
     static func comparison(_ urls: [URL], requireUniqueNames: Bool = true, progress: DriveProgress) async throws -> Comparison {
+        let index = try await index(urls, into: nil, catalog: DriveCatalog(), replacing: nil,
+                                    requireUniqueNames: requireUniqueNames, progress: progress)
+        let inputs = index.inputs
+        return Comparison(catalog: index.catalog, content: index.content, recheck: { try recheck(inputs) })
+    }
+
+    private static func index(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, replacing fileID: UUID?,
+                              requireUniqueNames: Bool = false, progress: DriveProgress) async throws
+        -> (catalog: DriveCatalog, selection: Set<UUID>, inputs: [Input], content: FinderBlocks) {
         var blocks = FinderBlocks()
-        let scan = try await scan(urls, into: nil, catalog: DriveCatalog(), replacing: nil,
-                                  requireUniqueNames: requireUniqueNames, progress: progress) { input, offset, key, data in
+        let result = try await scan(urls, into: parent, catalog: catalog, replacing: fileID,
+                                    requireUniqueNames: requireUniqueNames, progress: progress) { input, offset, key, data in
             blocks.references[key] = Reference(input: input, offset: offset, count: data.count)
         }
-        let inputs = scan.inputs
-        return Comparison(catalog: scan.catalog, content: blocks, recheck: { try recheck(inputs) })
+        return (result.catalog, result.selection, result.inputs, blocks)
     }
 
     private static func scan(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, replacing fileID: UUID?,
@@ -217,26 +228,23 @@ enum DriveFiles {
         guard bytes.count <= 4 * 1024 * 1024 else { throw DriveError.tooLarge }
         _ = try catalog.folder(parent)
         var result = catalog
-        var keys: [String] = []
-        for offset in stride(from: 0, to: bytes.count, by: DriveFormat.blockSize) {
-            keys.append(try await storage.store(bytes.subdata(in: offset..<min(offset + DriveFormat.blockSize, bytes.count))))
-        }
-        let version = DriveVersion(size: Int64(bytes.count), blocks: keys)
+        let source = DriveMemoryBlocks(bytes)
+        let version = DriveVersion(size: Int64(bytes.count), blocks: source.keys)
         if let id {
             try result.addVersion(version, to: id)
-            return DriveChange(try await storage.save(result), [id])
+            return DriveChange(try await storage.save(result, replacing: catalog, from: source), [id])
         }
         let item = DriveItem(parent: parent, name: try catalog.uniqueName(name, in: parent), kind: .file, versions: [version])
         try result.insert(item)
-        return DriveChange(try await storage.save(result), [item.id])
+        return DriveChange(try await storage.save(result, replacing: catalog, from: source), [item.id])
     }
 
-    static func read(_ version: DriveVersion, from storage: any DriveStorage, maximum: Int) async throws -> Data {
+    static func read(_ version: DriveVersion, from storage: any DriveReadable, maximum: Int) async throws -> Data {
         try version.validate()
         guard version.size <= maximum else { throw DriveError.tooLarge }
         var result = Data(capacity: Int(version.size))
-        for (i, key) in version.blocks.enumerated() {
-            result.append(try await storage.verified(key, size: version.sizeOfBlock(at: i)))
+        for block in try await storage.parts(of: version) {
+            result.append(try await storage.verified(block))
         }
         return result
     }
@@ -273,8 +281,8 @@ enum DriveFiles {
                 guard fd >= 0 else { throw DriveError.cannotWrite }
                 let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                 defer { try? file.close() }
-                for (i, key) in version.blocks.enumerated() {
-                    let data = try await storage.verified(key, size: version.sizeOfBlock(at: i))
+                for block in try await storage.parts(of: version) {
+                    let data = try await storage.verified(block)
                     try file.write(contentsOf: data)
                     done += Int64(data.count)
                     progress(done, total)

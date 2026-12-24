@@ -23,7 +23,7 @@ actor DriveThumbnails {
     func image(_ item: DriveItem, from storage: any DriveStorage) async throws -> CGImage? {
         guard Self.supports(item), let version = item.current else { return nil }
         try Task.checkCancellation()
-        let key = version.blocks.joined() as NSString
+        let key = version.id.uuidString as NSString
         if let hit = cache.object(forKey: key) { return hit }
         let data = try await DriveFiles.read(version, from: storage, maximum: Self.maximumBytes)
         try Task.checkCancellation()

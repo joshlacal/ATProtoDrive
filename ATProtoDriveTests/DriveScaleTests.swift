@@ -69,7 +69,7 @@ final class DriveScaleTests: XCTestCase {
         let catalog = try await library.load()
         XCTAssertEqual(imported.catalog, catalog)
         XCTAssertEqual(catalog.items.count, count + count / 64 + 2)
-        XCTAssertEqual(try catalog.blockSizes().count, count + parts + 1)
+        XCTAssertEqual(try catalog.blocks().count, count + parts + 1)
         XCTAssertEqual(DriveQuery(search: "Note ").results(in: catalog).count, count)
         let code = try LabyrinthFrames.generateCode()
         let url = try await DriveArchive.export(.drive(catalog, library), code: code, to: source.root)

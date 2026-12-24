@@ -136,7 +136,7 @@ actor DriveFileProviderEngine {
         }
     }
 
-    private func localStorage() -> any DriveStorage {
+    private func localStorage() -> any DriveBlockStorage {
         switch backend {
         case .local(let disk): return disk
         case .cloud(_, let replica, _, _): return replica
@@ -445,15 +445,14 @@ actor DriveFileProviderEngine {
         var remoteStorage: (any DriveStorage)?
         var written: Int64 = 0
 
-        for (index, key) in version.blocks.enumerated() {
+        for block in try await localStorage().parts(of: version) {
             try Task.checkCancellation()
-            let expectedSize = version.sizeOfBlock(at: index)
             let data: Data
             switch backend {
             case .local(let disk):
-                data = try await disk.verified(key, size: expectedSize)
+                data = try await disk.verified(block)
             case .cloud(_, let replica, let remoteProvider, let remoteLockURL):
-                if let cached = try? await replica.localDisk().verified(key, size: expectedSize) {
+                if let cached = try? await replica.localDisk().verified(block) {
                     data = cached
                 } else {
                     if remoteStorage == nil {
@@ -468,12 +467,12 @@ actor DriveFileProviderEngine {
                     guard let remote = remoteStorage else { throw NSFileProviderError(.serverUnreachable) }
                     do {
                         data = try await DriveCrossProcessLock.withLock(at: remoteLockURL, timeout: .seconds(30)) {
-                            try await remote.verified(key, size: expectedSize)
+                            try await remote.verified(block)
                         }
                     } catch {
                         throw mapToFileProviderError(error)
                     }
-                    try? await replica.cacheBlock(data, key: key)
+                    try? await replica.cacheBlock(data, key: block.key)
                 }
             }
             try handle.write(contentsOf: data)

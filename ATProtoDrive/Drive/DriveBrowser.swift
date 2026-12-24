@@ -474,7 +474,7 @@ final class DriveBrowser {
         run(label) {
             var draft = before
             let selected = try change(&draft)
-            let after = try await target.save(draft)
+            let after = try await target.save(draft, replacing: before)
             self.apply(DriveChange(after, selected))
             self.dialog = nil
         }
@@ -530,11 +530,11 @@ final class DriveBrowser {
 
     func compareFinderFiles(_ urls: [URL]) {
         guard canAdd, dialog == nil else { return }
-        let folder = query.folder, snapshot = catalog
+        let folder = query.folder, snapshot = catalog, source = storage
         run("Comparing Finder files") {
             let plan = try await self.queue.driveOperation("Comparing Finder files", accounts: self.accounts,
                                                            onStart: { self.job = $0 }) { report in
-                try await DriveFinderUpdate.compare(urls, into: folder, catalog: snapshot, progress: report)
+                try await DriveFinderUpdate.compare(urls, into: folder, catalog: snapshot, storage: source, progress: report)
             }
             guard self.query.folder == folder, self.query.section == .files, self.dialog == nil else { throw CancellationError() }
             self.dialog = .finderUpdate(plan)

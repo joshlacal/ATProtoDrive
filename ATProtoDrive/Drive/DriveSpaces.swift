@@ -47,7 +47,7 @@ struct DriveSpaces: Sendable {
     /// Publish the selected current versions to an empty restricted Space,
     /// confirm the catalog, and only then grant the reviewed recipients access.
     func share(selection: Set<UUID>, catalog: DriveCatalog, from source: any DriveStorage,
-               with readers: DriveReaders, progress: DriveProgress = { _, _ in }) async throws -> SpaceRef {
+               with readers: DriveReaders, progress: @escaping DriveProgress = { _, _ in }) async throws -> SpaceRef {
         guard readers.owner == account.id else { throw DriveError.accountChanged }
         let subset = try catalog.projection(of: selection)
         let ref = try await create(type: SpaceDriveStorage.shareType, key: UUID().uuidString.lowercased(), policy: .memberList)
