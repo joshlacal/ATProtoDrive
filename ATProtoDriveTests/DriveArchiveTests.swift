@@ -11,20 +11,7 @@ struct DriveArchiveTests {
         let harness = try DriveTestDirectory()
         defer { harness.cleanUp() }
         let code = "20LC ZD9E E37Z W3DN TV6M E8H6 TKNT D46N C9P1 2TJQ"
-        let encoded = """
-        QVRETE9DSwFQdWJsaWMgdGVzdCBmaWxlAAAAawIVslzSS+y+2HD5AyETDNZS9PFnW6ZMKN4+Yf/tRjvUpUpiHYfCTR4xX/xXyFvF
-        dOx9yVJ/j2gEhSSPf6WyTVL0NDi9Jx4K5+iallf3Kqf4epilYF/A2VKHiX1FGzsgo+KEWWvM/IeWxBYqAAABgQKkMnaTEQEAVNix
-        +x1oatZKUQ80+i+dgt/O2opU9jipTvPiCUDXBtSDkLs/qh1ZcTT86iKrugNkoQ8xRVD7k7O0/ByEvIWePD8GWzulUg27RASbNptf
-        OTPlWJ84YEO0rlRX+2gvzSdWCulmxQFRjnpLIi2Z6uRi9G4jbqncDJHO+y9ZnXl8IDx8V2ED/4t1hORC8FtPfZpTVwep/X0RKjCz
-        kxBGPV0NK+DwNLrIT+na4ZZT6hHlXGfSFdwPSZYlITcTRp4Y5443S5ftpMdwhrON0lwiL+Xx9W7o23FaKN6RPTg7zHWHtw0w9lfu
-        CMrbsYbxpzUsLnrMrZqENIBgssyvxv4sMeHFykPpqM2YgBcQryFjPIuoe+AdGg1QY85ARM3pYBzSI3njQH9/X7lFiDVHSXLqvbTR
-        7rcrBx85b5yOrasSQ1DkGGoq5i+17Rr0ieYUvIKmorW69K1b+akU/DRakVim1eYrUvcaNF9YDXSskU2sRSrV3uaF03TpFw/QnFMA
-        AACMAnfSfnrEmipCyIvY4d6P3oNfdd4o6QLMYZ2Ms0+jlV2I1Lj8BEnZfO6LlwSBzltjuWy1KTNzQe/IPN5Bu2xmiIf0alKBqZoA
-        EtQKHkjv25Y1nhDT/EC0sfX91YJLiCRgbmUhP40tq8s8u6a39cPlMsZvQ1+asqIk1a5+ALpONIEV48CrJfmN24JhIlcAAABRAja9
-        SgprXBkVJthvjcxeeLmLWBnEyWRk+0hWdhplkQC+NLvTM1C1O/w+5bSdEDQ0C5QS1/lDE7gHXjcupM80SXEW40GjbEiPwNQFpAwT
-        2Ro0
-        """
-        let data = try #require(Data(base64Encoded: encoded, options: .ignoreUnknownCharacters))
+        let data = try #require(DriveArchiveFixture.ciphertext)
         let url = try harness.file("Public-v1.atdlock", bytes: data)
         let verified = try await DriveArchive.inspect(url, code: code)
         #expect(verified.count == 1)

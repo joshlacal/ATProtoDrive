@@ -113,6 +113,7 @@ struct DriveQuery: Equatable {
 enum DriveDialog: Identifiable {
     case newFolder, rename(DriveItem), move, document(DriveItem?, String), versions(DriveItem)
     case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline
+    case finderUpdate(DriveFinderUpdate)
     var id: String {
         switch self {
         case .newFolder: "newFolder"
@@ -124,6 +125,7 @@ enum DriveDialog: Identifiable {
         case .offline: "offline"
         case .backup: "backup"
         case .backupSelection: "backupSelection"
+        case .finderUpdate: "finderUpdate"
         case .recover: "recover"
         case .openBackup: "openBackup"
         }
@@ -421,6 +423,38 @@ final class DriveBrowser {
             }
             self.apply(result)
             self.notice = id == nil ? "Added \(result.selection.count) \(result.selection.count == 1 ? "item" : "items")" : "Version saved"
+        }
+    }
+
+    func compareFinderFiles(_ urls: [URL]) {
+        guard canAdd, dialog == nil else { return }
+        let folder = query.folder, snapshot = catalog
+        run("Comparing Finder files") {
+            let plan = try await self.queue.driveOperation("Comparing Finder files", accounts: self.accounts,
+                                                           onStart: { self.job = $0 }) { report in
+                try await DriveFinderUpdate.compare(urls, into: folder, catalog: snapshot, progress: report)
+            }
+            guard self.query.folder == folder, self.query.section == .files, self.dialog == nil else { throw CancellationError() }
+            self.dialog = .finderUpdate(plan)
+        }
+    }
+
+    func applyFinderUpdate(_ plan: DriveFinderUpdate, selected: Set<UUID>) {
+        guard canAdd, !selected.isEmpty else { return }
+        let target = storage
+        run("Applying Finder changes") {
+            do {
+                let result = try await self.queue.driveOperation("Applying Finder changes", accounts: self.accounts,
+                                                                 onStart: { self.job = $0 }) { report in
+                    try await plan.apply(selected, to: target, progress: report)
+                }
+                self.apply(result)
+                self.dialog = nil
+                self.notice = "Applied \(selected.count) \(selected.count == 1 ? "change" : "changes") from Finder"
+            } catch DriveError.conflict {
+                self.pendingReload = true
+                throw DriveError.conflict
+            }
         }
     }
 

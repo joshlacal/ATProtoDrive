@@ -102,6 +102,7 @@ struct DriveRoundTrip {
         } catch DriveError.conflict {}
 
         try await offlineRoundTrip(drive, owner: owner, root: root, parent: parent)
+        try await updateAndBackUp(drive, root: root, input: input, parent: parent, bytes: bytes)
 
         let share = try SpaceRef(spaceDID: owner, spaceType: SpaceDriveStorage.shareType, skey: "sample")
         try await router.create(share, personal: false)
@@ -127,6 +128,41 @@ struct DriveRoundTrip {
               try await DriveFiles.read(shared, from: incoming, maximum: bytes.count) == bytes else { throw DriveError.invalidBlock }
         guard try await access.revoke(reader.description).isEmpty else { throw DriveError.wrongPolicy }
         try await expectDenied(incoming)
+    }
+
+    private static func updateAndBackUp(_ drive: SpaceDriveStorage, root: URL, input: URL,
+                                        parent: UUID, bytes: Data) async throws {
+        // A repeat import must skip an unchanged multi-block file. Editing the tail
+        // reuses the first block, creates a version and leaves unrelated entries out.
+        let before = try await drive.load()
+        let unchanged = try await DriveFinderUpdate.compare([input], into: parent, catalog: before)
+        guard unchanged.unchanged == 1, unchanged.rows.isEmpty else { throw DriveError.invalidData }
+        let updated = bytes + Data([0x71])
+        try updated.write(to: input)
+        let skip = root.appendingPathComponent("Never uploaded.txt")
+        try Data("private".utf8).write(to: skip)
+        let comparison = try await DriveFinderUpdate.compare([input, skip], into: parent, catalog: before)
+        guard let edit = comparison.rows.first(where: { $0.action == .version }), comparison.rows.count == 2 else {
+            throw DriveError.invalidData
+        }
+        _ = try await comparison.apply([edit.id], to: drive)
+        let after = try await drive.load()
+        guard after.items.count == before.items.count, let file = after.items.values.first(where: { $0.name == input.lastPathComponent }),
+              file.versions.count == 2, !after.items.values.contains(where: { $0.name == skip.lastPathComponent }),
+              try await DriveFiles.read(file.versions[1], from: drive, maximum: updated.count) == updated,
+              try await DriveFiles.read(file.versions[0], from: drive, maximum: bytes.count) == bytes else {
+            throw DriveError.invalidBlock
+        }
+        // Send the same encrypted bytes opened independently in the app tests.
+        guard let encrypted = DriveArchiveFixture.ciphertext else { throw DriveError.invalidArchive }
+        let archive = root.appendingPathComponent("Public-v1.atdlock")
+        try encrypted.write(to: archive)
+        let uploaded = try await DriveFiles.importItems([archive], into: nil, catalog: after, storage: drive, verifyWrites: true)
+        let fresh = try await drive.load()
+        guard let id = uploaded.selection.first, let backup = fresh.items[id]?.current,
+              try await DriveFiles.read(backup, from: drive, maximum: encrypted.count) == encrypted else {
+            throw DriveError.invalidArchive
+        }
     }
 
     private static func offlineRoundTrip(_ drive: SpaceDriveStorage, owner: String, root: URL, parent: UUID) async throws {

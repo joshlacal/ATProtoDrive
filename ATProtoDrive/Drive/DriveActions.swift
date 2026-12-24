@@ -28,19 +28,24 @@ enum DrivePanels {
 }
 
 extension DriveWorkspace {
-    func chooseFiles(replacing id: UUID? = nil) {
+    func chooseFiles(replacing id: UUID? = nil, compare: Bool = false) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = id == nil
         panel.allowsMultipleSelection = id == nil
         panel.resolvesAliases = false
         panel.prompt = id == nil ? (model.account == nil ? "Import" : "Upload") : "Add Version"
-        if let id, let item = model.catalog.items[id] {
+        if compare {
+            panel.prompt = "Compare"
+            panel.message = "Select the same files or folders you brought into this folder earlier. You can review changes, including hidden files, before applying them."
+        } else if let id, let item = model.catalog.items[id] {
             panel.message = "Choose the new contents of “\(item.name)”. The original version will be kept."
         } else if model.account != nil {
             panel.message = "The server can read these files. Uploaded folders include hidden files. Use Backups to encrypt a folder before uploading."
         }
-        if panel.runModal() == .OK { model.importFiles(panel.urls, replacing: id) }
+        guard panel.runModal() == .OK else { return }
+        if compare { model.compareFinderFiles(panel.urls) }
+        else { model.importFiles(panel.urls, replacing: id) }
     }
 
     func saveToFinder() {

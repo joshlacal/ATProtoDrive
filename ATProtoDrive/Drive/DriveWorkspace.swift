@@ -146,14 +146,18 @@ struct DriveWorkspace: View {
                     }
                     .menuStyle(.button).buttonStyle(.borderedProminent)
                     .fixedSize().disabled(!model.canAdd)
-                    Button {
-                        chooseFiles()
+                    Menu {
+                        Button(model.account == nil ? "Import Copies…" : "Upload Copies…", systemImage: "arrow.up.doc") { chooseFiles() }
+                            .keyboardShortcut("u", modifiers: .command)
+                        Button("Update from Finder…", systemImage: "arrow.triangle.2.circlepath") { chooseFiles(compare: true) }
+                            .keyboardShortcut("u", modifiers: [.command, .option])
                     } label: {
                         Label(model.account == nil ? "Import" : "Upload", systemImage: "arrow.up.doc")
+                    } primaryAction: {
+                        chooseFiles()
                     }
-                    .keyboardShortcut("u", modifiers: .command)
-                    .disabled(!model.canAdd)
-                    .help("Choose files or folders (⌘U)")
+                    .menuStyle(.button).fixedSize().disabled(!model.canAdd)
+                    .help("Choose files or folders (⌘U). Use the arrow to compare changes with Finder (⌥⌘U).")
                 }
                 Menu {
                     Button("Back Up Selection…", systemImage: "lock.doc") { model.backUpSelection(model.selection) }

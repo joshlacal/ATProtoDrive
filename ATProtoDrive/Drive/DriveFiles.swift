@@ -108,15 +108,32 @@ enum DriveFiles {
     /// Index hashes and offsets first, then stream the selected bytes straight
     /// into Labyrinth. No plaintext block store or imported library is needed.
     static func finderSnapshot(_ urls: [URL], progress: DriveProgress = { _, _ in }) async throws -> (DriveCatalog, any DriveReadable) {
+        let snapshot = try await comparison(urls, requireUniqueNames: false, progress: progress)
+        return (snapshot.catalog, snapshot.content)
+    }
+
+    struct Comparison: Sendable {
+        let catalog: DriveCatalog
+        let content: any DriveReadable
+        let recheck: @Sendable () throws -> Void
+    }
+
+    /// Record how to find each block again, without copying anything during review.
+    /// A second source with the same name would make name-based matching ambiguous.
+    static func comparison(_ urls: [URL], requireUniqueNames: Bool = true, progress: DriveProgress) async throws -> Comparison {
         var blocks = FinderBlocks()
-        let result = try await scan(urls, into: nil, catalog: DriveCatalog(), replacing: nil, progress: progress) { input, offset, key, data in
+        let scan = try await scan(urls, into: nil, catalog: DriveCatalog(), replacing: nil,
+                                  requireUniqueNames: requireUniqueNames, progress: progress) { input, offset, key, data in
             blocks.references[key] = Reference(input: input, offset: offset, count: data.count)
         }
-        return (result.catalog, blocks)
+        let inputs = scan.inputs
+        return Comparison(catalog: scan.catalog, content: blocks, recheck: { try recheck(inputs) })
     }
 
     private static func scan(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, replacing fileID: UUID?,
-                             progress: DriveProgress, visit: (Input, Int64, String, Data) async throws -> Void) async throws -> DriveChange {
+                             requireUniqueNames: Bool = false, progress: DriveProgress,
+                             visit: (Input, Int64, String, Data) async throws -> Void) async throws
+        -> (catalog: DriveCatalog, selection: Set<UUID>, inputs: [Input]) {
         guard !urls.isEmpty else { throw DriveError.noSelection }
         _ = try catalog.folder(parent)
         var inputs: [Input] = []
@@ -147,6 +164,7 @@ enum DriveFiles {
         for input in inputs {
             try Task.checkCancellation()
             let name = try DriveCatalog.uniqueName(input.url.lastPathComponent, excluding: names[input.parent, default: []])
+            if requireUniqueNames && name != input.url.lastPathComponent { throw DriveError.duplicateName }
             names[input.parent, default: []].insert(DriveFormat.nameKey(name))
             var item = DriveItem(id: input.id, parent: input.parent, name: name, kind: input.folder ? .folder : .file, date: input.modified)
             if !input.folder {
@@ -181,12 +199,16 @@ enum DriveFiles {
             try result.insert(item)
             if item.parent == parent { selection.insert(item.id) }
         }
+        try recheck(inputs)
+        return (result, selection, inputs)
+    }
+
+    private static func recheck(_ inputs: [Input]) throws {
         for input in inputs {
             try Task.checkCancellation()
             var info = stat()
             guard lstat(input.url.path, &info) == 0, FileIdentity(info) == input.identity else { throw DriveError.fileChanged }
         }
-        return DriveChange(result, selection)
     }
 
     static func text(_ text: String, named name: String, parent: UUID?, catalog: DriveCatalog,

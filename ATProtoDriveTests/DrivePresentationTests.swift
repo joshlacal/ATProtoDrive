@@ -99,6 +99,19 @@
             window.contentView = selectedSheet
             window.setContentSize(selectedSheet.fittingSize)
             try await capture(selectedSheet, name: "Back up selection")
+
+            let note = try folder.file("Design/Color reference.txt", bytes: Data("Updated sample".utf8))
+            _ = try folder.file("Design/Sketches/Proposal.txt", bytes: Data("Concept".utf8))
+            let conflict = try folder.file("Receipts", bytes: Data("Folder conflict".utf8))
+            let comparison = try await DriveFinderUpdate.compare([note.deletingLastPathComponent(), conflict],
+                                                                 into: nil, catalog: snapshot)
+            let browser = DriveBrowser(storage: library.disk, library: library, queue: queue)
+            await browser.load()
+            let review = NSHostingView(rootView: DriveFinderUpdateSheet(plan: comparison, model: browser))
+            window.title = "Files"
+            window.contentView = review
+            window.setContentSize(review.fittingSize)
+            try await capture(review, name: "Update from Finder")
         }
 
         @MainActor

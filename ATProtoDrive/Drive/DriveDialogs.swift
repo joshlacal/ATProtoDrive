@@ -29,6 +29,8 @@ struct DriveDialogView: View {
                 DriveArchiveSheet(source: nil, library: model.library, store: backups, queue: model.queue)
             case .offline:
                 DriveOfflineSheet(model: model)
+            case .finderUpdate(let plan):
+                DriveFinderUpdateSheet(plan: plan, model: model)
             case .share:
                 DriveShareSheet(model: model)
             default:

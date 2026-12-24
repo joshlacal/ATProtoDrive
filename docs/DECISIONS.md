@@ -75,3 +75,9 @@ The [Drive and recovery plan](drive-and-recovery.md) also covers working without
 Sync compares the last shared snapshot with the local and server versions. Independent edits can merge. A disagreement over an item or its location stops publication and offers to preserve the offline tree in On My Mac before adopting the cloud copy. A silent last-writer-wins policy could discard offline work. Automatically linking the entire On My Mac library would also upload unrelated files without the user selecting them.
 
 Reversible until the Drive feature merges. To change the scope, restrict offline copies to selected folders and preserve the same per-account checks and conflict tests.
+
+## 2026-12-23 · ATProtoDrive · Reviewed Finder updates
+
+A second import of an exported folder can create many duplicates. [Update from Finder](drive-and-recovery.md#bring-in-a-later-export-or-edits-made-in-other-mac-apps) compares local bytes with the selected Drive folder before transferring any changes. The provisional choice is an explicit one-way update with new files checked and new versions unchecked. A missing file is ambiguous after an export or a rename, so it cannot trigger a deletion.
+
+The ordinary import still creates independent copies. A continuously linked Finder folder would require long-lived filesystem access and a policy for reconciling deletions and renames. This choice is reversible until the Drive feature merges. Override it by changing which rows start selected or removing the additional menu action. The stored file format and cloud permissions are unchanged.
