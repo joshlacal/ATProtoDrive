@@ -94,6 +94,8 @@ ATProtoDrive uses OAuth 2.0 with DPoP for all account sessions:
   - Confidential Client Metadata: `https://atprotodrive.catbird.blue/oauth-client-metadata.json`
   - Public Client Metadata: `https://atprotodrive.catbird.blue/public-client-metadata.json`
 
+- **Permissions:** The app asks for Space access and `blob:application/octet-stream`, which lets My Drive upload large files. Both metadata documents must list the full scope from `DriveSharedAuthClient.scope` before a build that asks for it ships. Accounts connected earlier need **Reconnect Account** once.
+
 ### Why Two Metadata Documents Exist
 Some personal data servers require native apps to use client authentication method `none`. The two metadata documents let ATProtoDrive negotiate that choice with each account’s server.
 

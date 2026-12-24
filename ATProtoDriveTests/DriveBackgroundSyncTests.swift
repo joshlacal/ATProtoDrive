@@ -173,6 +173,60 @@ struct DriveBackgroundSyncTests {
         _ = phoneID
     }
 
+    private func runner(in dir: DriveTestDirectory, _ storage: any DriveStorage) async throws -> DriveBackgroundSyncRunner {
+        let configStore = DriveSharedConfigStore(root: dir.root.appending(path: "SyncState"))
+        try await configStore.saveAccounts([DrivePersistedAccountRecord(id: owner, handle: "owner.test", authMode: "publicOAuth")])
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [owner], accountHandles: [owner: "owner.test"], localDriveEnabled: false,
+            backgroundSyncEnabled: true, showMenuBarExtra: true, syncPaused: false, pollIntervalSeconds: 60
+        ))
+        return DriveBackgroundSyncRunner(
+            configStore: configStore, offlineRoot: dir.root.appending(path: "Offline"),
+            locksRoot: dir.root.appending(path: "Locks"), storageFactory: { _ in storage }, signalDomain: { _ in }
+        )
+    }
+
+    @Test func theHelperKeepsTheEdit() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let host = DriveV3FakeHost()
+        let storage = try DriveV3Desk(host, in: dir.root).storage()
+        _ = try await storage.create(recoveryCode: DriveSpaceCipher.generateRecoveryCode())
+        let runner = try await runner(in: dir, storage)
+        #expect(await runner.syncAll().map(\.state) == [.upToDate])
+
+        let replica = DriveReplica(root: dir.root.appending(path: "Offline"), account: owner)
+        let bytes = Data(repeating: 7, count: 3_000_000)
+        let edited = try await DriveFiles.importItems(
+            [try dir.file("Large.bin", bytes: bytes)], into: nil, catalog: replica.load(), storage: replica
+        )
+        await host.allowUploads(false)
+        let refused = try #require(await runner.syncAll().first)
+        #expect(refused.state == .authRequired && refused.pendingChangesCount == 1)
+        #expect(refused.lastError == DriveError.uploadPermissionMissing.localizedDescription)
+        #expect(try await replica.snapshot()?.catalog == edited.catalog)
+        #expect(await host.stored(.item).isEmpty)
+
+        // Reconnected.
+        await host.allowUploads(true)
+        let sent = try #require(await runner.syncAll().first)
+        #expect(sent.state == .upToDate && sent.pendingChangesCount == 0)
+        #expect(await host.stored(.item).count == 1)
+    }
+
+    @Test func olderDrivesNeedNothing() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        // Today's format keeps contents in records, so it never uploads a blob.
+        let server = DriveTestSpace().drive()
+        let runner = try await runner(in: dir, server)
+        #expect(await runner.syncAll().map(\.state) == [.upToDate])
+        let replica = DriveReplica(root: dir.root.appending(path: "Offline"), account: owner)
+        _ = try await DriveFiles.text("mine", named: "Mine.txt", parent: nil, catalog: replica.load(), storage: replica)
+        #expect(await runner.syncAll().map(\.state) == [.upToDate])
+        #expect(try await server.load().items.count == 1)
+    }
+
     @Test func crossProcessLockSerializesConcurrentTasks() async throws {
         let dir = try DriveTestDirectory()
         defer { dir.cleanUp() }

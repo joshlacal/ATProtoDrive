@@ -31,6 +31,7 @@ actor DriveV3FakeHost: DriveV3Host {
     private var policyFails = false
     private var uploading = 0
     private var uploadsLeft = Int.max
+    private var uploadsAllowed = true
     private var maximumBlobBytes = 5 << 20
     private var maximumUploads = Int.max
     private var busyUploads = 0
@@ -59,6 +60,8 @@ actor DriveV3FakeHost: DriveV3Host {
         limits[request] = (skip, times, together, headers)
     }
     func setUploadTime(_ time: Duration) { uploadTime = time }
+    /// An account that signed in before Drive asked for permission to upload.
+    func allowUploads(_ allowed: Bool) { uploadsAllowed = allowed }
     func setUploadsLeft(_ count: Int) { uploadsLeft = count }
     func forgetBlob(_ cid: String) { blobs[cid] = nil }
     func damageBlob(_ cid: String) { blobs[cid]?[200] ^= 1 }
@@ -142,6 +145,7 @@ actor DriveV3FakeHost: DriveV3Host {
     func upload(_ bytes: Data) async throws -> Blob {
         requests.append("upload")
         try await checkLimit("upload")
+        guard uploadsAllowed else { throw DriveError.uploadPermissionMissing }
         guard bytes.count <= maximumBlobBytes else { throw DriveError.tooLarge }
         if busyUploads > 0 {
             busyUploads -= 1

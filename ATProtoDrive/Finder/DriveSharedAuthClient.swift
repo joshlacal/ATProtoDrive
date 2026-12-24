@@ -22,7 +22,13 @@ enum DriveSharedAuthClient {
     static let publicClientId = "https://atprotodrive.catbird.blue/public-client-metadata.json"
     static let cabBackendURL = URL(string: "https://atprotodrive.catbird.blue")!
     static let redirectUri = "blue.catbird.atprotodrive:/callback"
-    static let scope = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete"
+    /// Every sign-in asks for this. Both client metadata documents must list all of it, or servers refuse the sign-in.
+    static let scope = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete blob:application/octet-stream"
+
+    /// Whether these granted scopes let Drive upload files.
+    static func canUpload(_ granted: Set<String>) -> Bool {
+        ATProtoScopeSet(rawScopes: granted).allowsBlob(.init(mime: "application/octet-stream"))
+    }
 
     static func namespace(for did: String) -> String {
         "atprotodrive.\(did)"
@@ -58,7 +64,7 @@ enum DriveSharedAuthClient {
         if let auth = error as? DriveSyncAuthError, auth == .authenticationRequired || auth == .accountNotFound {
             return true
         }
-        if let drive = error as? DriveError, drive == .disconnected || drive == .accountChanged {
+        if let drive = error as? DriveError, [.disconnected, .accountChanged, .uploadPermissionMissing].contains(drive) {
             return true
         }
         if let petrelAuth = error as? AuthError {

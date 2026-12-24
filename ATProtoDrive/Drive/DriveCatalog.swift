@@ -8,7 +8,7 @@ enum DriveError: LocalizedError, Equatable {
     case tooLarge, unsupportedFile, fileChanged, cannotWrite, invalidArchive, invalidCode
     case unsupportedArchive, noSelection, unsupportedServer, disconnected
     case offlineConflict, syncInProgress, pendingChanges, invalidReaders, unconfirmedShare
-    case vaultLocked, vaultMissing, rolledBack, storageFull
+    case vaultLocked, vaultMissing, rolledBack, storageFull, uploadPermissionMissing
     /// The account server takes no more requests until then.
     case paused(until: Date)
 
@@ -44,6 +44,7 @@ enum DriveError: LocalizedError, Equatable {
         case .vaultLocked: "My Drive is end-to-end encrypted with Labyrinth. Enter your 40-character recovery code to unlock it on this Mac."
         case .vaultMissing: "This drive is end-to-end encrypted, but your server no longer reports its encryption record. Drive stopped so nothing is uploaded unencrypted."
         case .storageFull: "Your account server's storage is full. Free some space there, then try again."
+        case .uploadPermissionMissing: "Reconnect this account so Drive can upload files. Your changes are safe on this Mac."
         case .paused(let until): "Your account server's limit was reached. Drive will continue at \(Self.time(until))."
         case .rolledBack: "Your server returned an older copy of this drive than this Mac has already seen. Nothing was changed."
         }

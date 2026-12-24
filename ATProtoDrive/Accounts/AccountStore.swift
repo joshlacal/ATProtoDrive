@@ -81,7 +81,7 @@ public final class AccountStore {
     nonisolated public static let publicClientId = "https://atprotodrive.catbird.blue/public-client-metadata.json"
     nonisolated public static let cabBackendURL = URL(string: "https://atprotodrive.catbird.blue")!
     nonisolated public static let redirectUri = "blue.catbird.atprotodrive:/callback"
-    nonisolated public static let scope = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete"
+    nonisolated public static let scope = DriveSharedAuthClient.scope
 
     private static let userDefaultsKey = "blue.catbird.atprotodrive.accounts"
     private let userDefaults: UserDefaults
@@ -105,6 +105,13 @@ public final class AccountStore {
     public func account(for did: String) -> Account? {
         accounts.first(where: { $0.id == did })
     }
+
+    /// False for an account that signed in before Drive asked to upload. Reconnecting adds the permission.
+    func canUpload(_ did: String) async -> Bool {
+        guard let account = account(for: did) else { return false }
+        return DriveSharedAuthClient.canUpload(await account.client.getGrantedScopes(for: did))
+    }
+
     /// Resolves the specific owning account for a given space item.
     /// If the owning account is not present in `accounts`, returns `nil` (never falls back to another account).
     nonisolated public static func resolveDetailAccount(for space: SpaceItem, in accounts: [Account]) -> Account? {
