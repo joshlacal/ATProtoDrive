@@ -1,0 +1,313 @@
+import CryptoKit
+import Foundation
+import Petrel
+
+struct DriveV3ContentRef: Codable, Hashable, Sendable {
+    /// The account holding the record, or nil for the drive's own.
+    let repo: String?
+    let key: String
+    /// SHA-256 of the content record's `sealed` bytes.
+    let digest: Data
+}
+
+struct DriveV3Version: Hashable, Identifiable, Sendable {
+    let id: UUID
+    let date: Date
+    let size: Int64
+    let content: [DriveV3ContentRef]
+}
+
+struct DriveV3Item: Hashable, Identifiable, Sendable {
+    let id: UUID
+    var parent: UUID?
+    var name: String
+    let kind: DriveItem.Kind
+    let created: Date
+    var modified: Date
+    var starred: Bool
+    var trashedAt: Date?
+    var versions: [DriveV3Version]
+}
+
+enum DriveV3Entry: Equatable, Sendable {
+    case item(DriveV3Item)
+    /// Written by a newer app. Its exact bytes are kept, and it can't be edited.
+    case unknown(id: UUID, plain: Data)
+
+    var id: UUID {
+        switch self {
+        case .item(let item): item.id
+        case .unknown(let id, _): id
+        }
+    }
+}
+
+/// How to rebuild up to 4 GiB of one version of one file.
+struct DriveV3Content: Equatable, Sendable {
+    static let maximumBlocks = 10_923
+    static let maximumPartBlocks = 10
+
+    struct Part: Equatable, Sendable {
+        let key: Data
+        let blocks: Int
+        let blob: Blob
+    }
+
+    enum Body: Equatable, Sendable { case inline(Data), parts([Part]) }
+
+    let version: UUID
+    /// 32 bytes per block, in order.
+    let hashes: Data
+    let body: Body
+
+    func validate() throws {
+        let count = hashes.count / 32
+        guard hashes.count == count * 32, (1...Self.maximumBlocks).contains(count) else { throw DriveError.invalidData }
+        switch body {
+        case .inline(let bytes):
+            guard (1...DriveFormat.blockSize).contains(bytes.count), hashes == Data(SHA256.hash(data: bytes)) else {
+                throw DriveError.invalidData
+            }
+        case .parts(let parts):
+            guard parts.allSatisfy({
+                (1...Self.maximumPartBlocks).contains($0.blocks) && $0.key.count == 32 && $0.blob.ref != nil
+            }), parts.reduce(0, { $0 + $1.blocks }) == count else { throw DriveError.invalidData }
+        }
+    }
+}
+
+struct DriveV3Head: Codable, Equatable, Sendable {
+    let sequence: Int
+    let count: Int
+    let digest: Data
+    /// Lets a Mac recognize its own commit when the server's answer is lost.
+    let commit: UUID
+}
+
+struct DriveV3Sealed: Equatable, Sendable {
+    let key: String
+    let record: ATProtocolUnknown
+    /// SHA-256 of the record's `sealed` bytes.
+    let hash: Data
+}
+
+enum DriveV3Codec {
+    static let maximumSequence = 999_999_999_999
+
+    // MARK: Items
+
+    static func seal(_ entry: DriveV3Entry, _ keys: DriveV3Keys) throws -> DriveV3Sealed {
+        let plain = switch entry {
+        case .item(let item): try encode(ItemWire(item))
+        case .unknown(_, let plain): plain
+        }
+        return try record(plain, .item, key: keys.recordKey(.item, id: entry.id), keys)
+    }
+
+    static func entry(
+        _ record: ATProtocolUnknown, key: String, _ keys: DriveV3Keys
+    ) throws -> (DriveV3Entry, hash: Data) {
+        let (plain, hash, _) = try open(record, .item, key: key, keys)
+        let id = try decode(Identity.self, plain).id
+        guard try keys.recordKey(.item, id: id) == key else { throw DriveError.invalidData }
+        // Anything this version doesn't fully understand fails to reproduce the same bytes.
+        guard let wire = try? decode(ItemWire.self, plain), try encode(wire) == plain else {
+            return (.unknown(id: id, plain: plain), hash)
+        }
+        return (.item(wire.item), hash)
+    }
+
+    // MARK: Contents
+
+    static func seal(_ content: DriveV3Content, index: Int, _ keys: DriveV3Keys) throws -> DriveV3Sealed {
+        try content.validate()
+        var wire = ContentWire(version: content.version, hashes: content.hashes)
+        var blobs: [Blob]?
+        switch content.body {
+        case .inline(let bytes): wire.inline = bytes
+        case .parts(let parts):
+            wire.parts = parts.map { .init(key: $0.key, blocks: $0.blocks) }
+            blobs = parts.map(\.blob)
+        }
+        let key = try keys.recordKey(.content, id: content.version, index: index)
+        return try record(encode(wire), .content, key: key, blobs: blobs, keys)
+    }
+
+    static func content(
+        _ record: ATProtocolUnknown, ref: DriveV3ContentRef, _ keys: DriveV3Keys
+    ) throws -> DriveV3Content {
+        let (plain, hash, blobs) = try open(record, .content, key: ref.key, keys)
+        guard hash == ref.digest else { throw DriveError.invalidData }
+        let wire = try decode(ContentWire.self, plain)
+        let body: DriveV3Content.Body
+        switch (wire.inline, wire.parts) {
+        case (let bytes?, nil): body = .inline(bytes)
+        case (nil, let parts?):
+            guard parts.count == blobs.count else { throw DriveError.invalidData }
+            body = .parts(zip(parts, blobs).map { .init(key: $0.key, blocks: $0.blocks, blob: $1) })
+        default: throw DriveError.invalidData
+        }
+        let content = DriveV3Content(version: wire.version, hashes: wire.hashes, body: body)
+        try content.validate()
+        return content
+    }
+
+    // MARK: Heads
+
+    static func seal(_ head: DriveV3Head, _ keys: DriveV3Keys) throws -> DriveV3Sealed {
+        guard (1...maximumSequence).contains(head.sequence) else { throw DriveError.tooLarge }
+        return try record(encode(head), .head, key: headKey(head.sequence), keys)
+    }
+
+    static func head(_ record: ATProtocolUnknown, key: String, _ keys: DriveV3Keys) throws -> DriveV3Head {
+        let head = try decode(DriveV3Head.self, open(record, .head, key: key, keys).plain)
+        guard (1...maximumSequence).contains(head.sequence), headKey(head.sequence) == key,
+              head.count >= 0, head.digest.count == 32 else { throw DriveError.invalidData }
+        return head
+    }
+
+    static func headKey(_ sequence: Int) -> String { String(format: "%012ld", sequence) }
+
+    /// Covers every item, so a server can't quietly leave one out.
+    static func stateDigest(_ hashes: [String: Data]) -> Data {
+        var hasher = SHA256()
+        hasher.update(data: Data("blue.catbird.drive.v3|state".utf8))
+        for (key, hash) in hashes.sorted(by: { $0.key < $1.key }) {
+            hasher.update(data: Data(key.utf8))
+            hasher.update(data: hash)
+        }
+        return Data(hasher.finalize())
+    }
+
+    // MARK: The shared record shape
+
+    private static func record(
+        _ plain: Data, _ kind: DriveV3Kind, key: String, blobs: [Blob]? = nil, _ keys: DriveV3Keys
+    ) throws -> DriveV3Sealed {
+        let sealed = try keys.seal(plain, kind, key: key)
+        var fields: [String: ATProtoData] = [
+            "$type": .string(kind.collection), "v": .integer(3), "key": .integer(1),
+            "sealed": .bytes(Bytes(data: sealed)),
+        ]
+        if let blobs { fields["blobs"] = try .array(blobs.map(blobData)) }
+        return DriveV3Sealed(
+            key: key, record: ATProtocolUnknown(data: .object(fields)), hash: Data(SHA256.hash(data: sealed))
+        )
+    }
+
+    private static func open(
+        _ record: ATProtocolUnknown, _ kind: DriveV3Kind, key: String, _ keys: DriveV3Keys
+    ) throws -> (plain: Data, hash: Data, blobs: [Blob]) {
+        guard case .object(let fields) = try? record.toData(),
+              fields["$type"]?.stringValue == kind.collection,
+              fields["v"]?.intValue == 3, fields["key"]?.intValue == 1,
+              case .bytes(let sealed) = fields["sealed"]
+        else { throw DriveError.invalidData }
+        var blobs: [Blob] = []
+        if let field = fields["blobs"] {
+            guard case .array(let values) = field else { throw DriveError.invalidData }
+            blobs = try values.map(blob)
+        }
+        let plain = try keys.open(sealed.data, kind, key: key)
+        return (plain, Data(SHA256.hash(data: sealed.data)), blobs)
+    }
+
+    private static func blobData(_ blob: Blob) throws -> ATProtoData {
+        guard let ref = blob.ref else { throw DriveError.invalidData }
+        return .object([
+            "$type": .string("blob"), "ref": .link(ref),
+            "mimeType": .string(blob.mimeType), "size": .integer(blob.size),
+        ])
+    }
+
+    private static func blob(_ value: ATProtoData) throws -> Blob {
+        guard case .object(let fields) = value, fields["$type"]?.stringValue == "blob",
+              case .link(let ref) = fields["ref"], let type = fields["mimeType"]?.stringValue,
+              let size = fields["size"]?.intValue, size >= 0
+        else { throw DriveError.invalidData }
+        return Blob(ref: ref, mimeType: type, size: size)
+    }
+
+    // MARK: Inner JSON
+
+    private struct Identity: Decodable { let id: UUID }
+
+    private struct ContentWire: Codable {
+        struct Part: Codable { let key: Data; let blocks: Int }
+        let version: UUID
+        let hashes: Data
+        var inline: Data?
+        var parts: [Part]?
+    }
+
+    private struct ItemWire: Codable {
+        struct Version: Codable {
+            let id: UUID
+            let date: Milliseconds
+            let size: Int64
+            let content: [DriveV3ContentRef]
+        }
+
+        let id: UUID
+        let parent: UUID?
+        let name: String
+        let kind: DriveItem.Kind
+        let created, modified: Milliseconds
+        let starred: Bool
+        let trashedAt: Milliseconds?
+        let versions: [Version]
+
+        init(_ item: DriveV3Item) {
+            id = item.id
+            parent = item.parent
+            name = item.name
+            kind = item.kind
+            created = Milliseconds(date: item.created)
+            modified = Milliseconds(date: item.modified)
+            starred = item.starred
+            trashedAt = item.trashedAt.map { Milliseconds(date: $0) }
+            versions = item.versions.map {
+                Version(id: $0.id, date: Milliseconds(date: $0.date), size: $0.size, content: $0.content)
+            }
+        }
+
+        var item: DriveV3Item {
+            DriveV3Item(
+                id: id, parent: parent, name: name, kind: kind, created: created.date, modified: modified.date,
+                starred: starred, trashedAt: trashedAt?.date,
+                versions: versions.map {
+                    DriveV3Version(id: $0.id, date: $0.date.date, size: $0.size, content: $0.content)
+                }
+            )
+        }
+    }
+
+    private struct Milliseconds: Codable {
+        let date: Date
+
+        init(date: Date) { self.date = date }
+
+        init(from decoder: Decoder) throws {
+            date = try Date(timeIntervalSince1970: Double(decoder.singleValueContainer().decode(Int64.self)) / 1000)
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            guard let value = Int64(exactly: (date.timeIntervalSince1970 * 1000).rounded()) else {
+                throw DriveError.invalidData
+            }
+            try container.encode(value)
+        }
+    }
+
+    private static func encode(_ value: some Encodable) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return try encoder.encode(value)
+    }
+
+    private static func decode<T: Decodable>(_ type: T.Type, _ data: Data) throws -> T {
+        do { return try JSONDecoder().decode(type, from: data) }
+        catch { throw DriveError.invalidData }
+    }
+}

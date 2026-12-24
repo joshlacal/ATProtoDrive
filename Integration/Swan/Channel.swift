@@ -6,6 +6,8 @@ struct DriveRequest: Codable {
     let owner: Bool
     let uri: String
     let body: Data?
+    /// JSON when absent.
+    var contentType: String?
 }
 
 struct DriveResponse: Codable {

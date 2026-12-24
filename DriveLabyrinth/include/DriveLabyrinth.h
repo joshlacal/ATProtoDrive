@@ -22,3 +22,13 @@ size_t atd_labyrinth_space_aead(
     const uint8_t *aad, size_t aad_len,
     const uint8_t *input, size_t input_len,
     uint8_t *output, size_t capacity);
+size_t atd_labyrinth_v3_wrapping_key(
+    const uint8_t *recovery, size_t recovery_len,
+    const uint8_t *salt, size_t salt_len,
+    const uint8_t *space_uri, size_t space_uri_len,
+    uint8_t *output, size_t capacity);
+size_t atd_labyrinth_v3_aead(
+    bool open, const uint8_t *key, size_t key_len,
+    const uint8_t *aad, size_t aad_len,
+    const uint8_t *input, size_t input_len,
+    uint8_t *output, size_t capacity);

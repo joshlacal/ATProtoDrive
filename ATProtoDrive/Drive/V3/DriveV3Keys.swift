@@ -1,0 +1,171 @@
+import CryptoKit
+import DriveLabyrinth
+import Foundation
+import Petrel
+
+enum DriveV3Kind: String, Sendable {
+    case vault, head, item, content
+
+    var collection: String { "blue.catbird.drive.\(rawValue)" }
+}
+
+/// The keys of one storage v3 Space, all derived from its random drive key.
+struct DriveV3Keys: Sendable {
+    let space: String
+    private let drive: SymmetricKey
+    private let head, item, content, name: SymmetricKey
+
+    init(drive: Data, space: String) throws {
+        guard drive.count == 32 else { throw DriveError.invalidData }
+        self.init(SymmetricKey(data: drive), space: space)
+    }
+
+    static func generate(space: String) -> DriveV3Keys {
+        DriveV3Keys(SymmetricKey(size: .bits256), space: space)
+    }
+
+    private init(_ drive: SymmetricKey, space: String) {
+        func derive(_ purpose: String) -> SymmetricKey {
+            HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: drive, info: Data("blue.catbird.drive.v3|key|\(purpose)".utf8), outputByteCount: 32
+            )
+        }
+        self.space = space
+        self.drive = drive
+        head = derive("head")
+        item = derive("item")
+        content = derive("content")
+        name = derive("name")
+    }
+
+    /// `index` numbers the content records of one version. Every other record uses 0.
+    func recordKey(_ kind: DriveV3Kind, id: UUID, index: Int = 0) throws -> String {
+        guard kind == .item || kind == .content, index >= 0 else { throw DriveError.invalidData }
+        let suffix = index == 0 ? "" : "-\(index)"
+        let label = "\(kind.rawValue)|\(id.uuidString.lowercased())\(suffix)"
+        return HMAC<SHA256>.authenticationCode(for: Data(label.utf8), using: name)
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    func seal(_ plain: Data, _ kind: DriveV3Kind, key: String) throws -> Data {
+        try DriveV3Cipher.run(open: false, plain, key: secret(kind), aad: DriveV3Cipher.aad(kind, space: space, key: key))
+    }
+
+    func open(_ sealed: Data, _ kind: DriveV3Kind, key: String) throws -> Data {
+        try DriveV3Cipher.run(open: true, sealed, key: secret(kind), aad: DriveV3Cipher.aad(kind, space: space, key: key))
+    }
+
+    func vault(recoveryCode: String) throws -> DriveV3Vault {
+        let salt = try DriveSpaceCipher.generateSalt()
+        let wrapping = try DriveV3Cipher.wrappingKey(recoveryCode: recoveryCode, salt: salt, space: space)
+        let sealed = try drive.withUnsafeBytes {
+            try DriveV3Cipher.run(open: false, Data($0), key: wrapping, aad: DriveV3Vault.aad(space))
+        }
+        return DriveV3Vault(salt: salt, sealed: sealed)
+    }
+
+    private func secret(_ kind: DriveV3Kind) throws -> SymmetricKey {
+        switch kind {
+        case .head: head
+        case .item: item
+        case .content: content
+        case .vault: throw DriveError.invalidData
+        }
+    }
+}
+
+/// The drive key, encrypted with a key derived from the recovery code.
+struct DriveV3Vault: Equatable, Sendable {
+    static let recordKey = "self"
+
+    let salt: Data, sealed: Data
+
+    fileprivate static func aad(_ space: String) -> Data {
+        DriveV3Cipher.aad(.vault, space: space, key: recordKey)
+    }
+
+    func open(space: String, recoveryCode: String) throws -> DriveV3Keys {
+        let wrapping = try DriveV3Cipher.wrappingKey(recoveryCode: recoveryCode, salt: salt, space: space)
+        guard let drive = try? DriveV3Cipher.run(open: true, sealed, key: wrapping, aad: Self.aad(space)) else {
+            throw DriveError.invalidCode
+        }
+        return try DriveV3Keys(drive: drive, space: space)
+    }
+
+    func toRecord() -> ATProtocolUnknown {
+        ATProtocolUnknown(data: .object([
+            "$type": .string(DriveV3Kind.vault.collection),
+            "v": .integer(3),
+            "salt": .bytes(Bytes(data: salt)),
+            "sealed": .bytes(Bytes(data: sealed)),
+        ]))
+    }
+
+    static func fromRecord(_ value: ATProtocolUnknown) throws -> Self {
+        guard case .object(let fields) = try value.toData(),
+              fields["$type"]?.stringValue == DriveV3Kind.vault.collection,
+              fields["v"]?.intValue == 3,
+              case .bytes(let salt) = fields["salt"], salt.data.count == DriveSpaceCipher.saltLength,
+              case .bytes(let sealed) = fields["sealed"], sealed.data.count == 32 + DriveSpaceCipher.overhead
+        else { throw DriveError.invalidData }
+        return Self(salt: salt.data, sealed: sealed.data)
+    }
+}
+
+/// A run of blocks stored as one blob. Its encryption names no Space or account, so it can move between them.
+enum DriveV3Part {
+    static func seal(_ plain: Data, key: Data) throws -> Data {
+        try DriveV3Cipher.run(open: false, plain, key: SymmetricKey(data: key), aad: DriveV3Cipher.partAAD)
+    }
+
+    static func open(_ sealed: Data, key: Data) throws -> Data {
+        try DriveV3Cipher.run(open: true, sealed, key: SymmetricKey(data: key), aad: DriveV3Cipher.partAAD)
+    }
+}
+
+private enum DriveV3Cipher {
+    static let maximumPlain = 4 << 20
+    static let partAAD = Data("blue.catbird.drive.v3|part".utf8)
+
+    static func aad(_ kind: DriveV3Kind, space: String, key: String) -> Data {
+        Data("blue.catbird.drive.v3|\(kind.rawValue)|\(space)|\(key)".utf8)
+    }
+
+    static func wrappingKey(recoveryCode: String, salt: Data, space: String) throws -> SymmetricKey {
+        var code = Array(DriveSpaceCipher.normalizeCode(recoveryCode).utf8)
+        var output = [UInt8](repeating: 0, count: 32)
+        defer {
+            code.withUnsafeMutableBufferPointer { atd_labyrinth_clear($0.baseAddress, $0.count) }
+            output.withUnsafeMutableBufferPointer { atd_labyrinth_clear($0.baseAddress, $0.count) }
+        }
+        let uri = Array(space.utf8), salt = Array(salt), codeLength = code.count
+        let written = atd_labyrinth_v3_wrapping_key(
+            &code, codeLength, salt, salt.count, uri, uri.count, &output, output.count
+        )
+        guard written == 32 else { throw DriveError.invalidCode }
+        return SymmetricKey(data: output)
+    }
+
+    static func run(open: Bool, _ input: Data, key: SymmetricKey, aad: Data) throws -> Data {
+        let expected = input.count + (open ? -DriveSpaceCipher.overhead : DriveSpaceCipher.overhead)
+        guard expected > 0, (open ? expected : input.count) <= maximumPlain else { throw DriveError.invalidData }
+        var output = Data(count: expected)
+        let written = output.withUnsafeMutableBytes { out in
+            key.withUnsafeBytes { key in
+                aad.withUnsafeBytes { aad in
+                    input.withUnsafeBytes { input in
+                        atd_labyrinth_v3_aead(
+                            open,
+                            key.bindMemory(to: UInt8.self).baseAddress, key.count,
+                            aad.bindMemory(to: UInt8.self).baseAddress, aad.count,
+                            input.bindMemory(to: UInt8.self).baseAddress, input.count,
+                            out.bindMemory(to: UInt8.self).baseAddress, out.count
+                        )
+                    }
+                }
+            }
+        }
+        guard written == expected else { throw DriveError.invalidData }
+        return output
+    }
+}

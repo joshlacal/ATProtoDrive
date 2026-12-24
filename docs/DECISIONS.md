@@ -135,3 +135,21 @@ Chose: the [storage v3 and shared folders design](superpowers/specs/2026-12-24-d
 Because: today every rename rewrites the whole file list, deleted files never free space, and shared folders can't be edited by more than one person. Rejected: a server of our own for Mode 1, and iroh as the only transport, because two Macs are rarely awake together.
 
 Reversible until: a build that creates v3 drives ships. Existing drives keep today's format until migration, which is a later stage. Override by: changing the design before the [storage engine plan](superpowers/plans/2026-12-24-drive-storage-v3-engine.md) is merged.
+
+## 2026-12-24 · ATProtoDrive · Storage v3 engine: rules the design left open
+
+Chose: the engine described in the [storage engine plan](superpowers/plans/2026-12-24-drive-storage-v3-engine.md), with these additions (provisional). No app screen uses the engine yet.
+
+- **Deleting contents replaces `head`, as every other commit does.** An item may refer only to contents the drive already lists or that arrive in the same change. Otherwise one Mac could restore a file while another deletes its contents.
+- **A failed attempt to create a drive can be repeated.** The recovery code is saved before the request. If the request was stored after all, the same code opens that drive.
+- **After an unexplained refusal, Drive compares the contents records once and retries.** An interrupted upload may have stored some of them.
+- **A busy server gets fewer uploads at once.** Drive starts four. Swan accepts two per account and answers 503 to the rest, so Drive puts those parts back in line and continues with fewer.
+- **A contents record lists at most 1,093 blobs.** On a server that accepts only small blobs, a full record would not fit in one batch.
+- **Every block of a larger file is read twice, even when its upload is reused.** Otherwise a file rewritten during a save could be stored half old and half new. A large file with one small change takes longer to check, but no longer to upload.
+- **Drive checks the policy and the current `head` before it uploads or stores any contents.** This adds a few small requests to each save.
+- **Contents never change under their record key.** Saving a version that already landed returns the stored one.
+- **While a drive holds items from a newer app version, Drive won't delete contents it can't account for.** Those items may use them. Unused contents stay until the app is updated.
+
+Because: the server gives no usable reason when it refuses a batch, so Drive has to work it out from what is stored. Rejected: deleting contents without a new `head`, which saves one small write but allows the race above.
+
+Reversible until: a build that creates v3 drives ships. Override by: changing `DriveV3Commit.swift`, `DriveV3Store.swift` or `DriveV3Contents.swift` before then.
