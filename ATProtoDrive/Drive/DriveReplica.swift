@@ -18,8 +18,11 @@ actor DriveReplica: DriveBlockStorage {
     struct Snapshot: Sendable {
         let catalog: DriveCatalog
         let status: Status
+        /// Files deleted on another Mac whose edits here could not be kept. Stays until someone has seen it.
+        var dropped: [String] = []
     }
 
+    /// `base` and `edits` of a v3 drive are in stored form. Their block lists are in `Lists`.
     private struct State: Codable {
         let schema: Int
         let owner: String
@@ -28,11 +31,23 @@ actor DriveReplica: DriveBlockStorage {
         let base: DriveCatalog
         let edits: DriveCatalog?
         let mode: SyncMode?
+        /// The v3 drive this is a copy of. Older apps refuse schema 2, which comes with it.
+        var space: String?
+        var dropped: [String]?
+
+        var isValid: Bool {
+            switch schema {
+            case 1: space == nil && base.isListed && edits?.isListed != false
+            case 2: space != nil
+            default: false
+            }
+        }
 
         var effectiveMode: SyncMode { mode ?? .fullOffline }
 
         var snapshot: Snapshot {
-            Snapshot(catalog: (edits ?? base).atRevision(generation), status: Status(lastSync: lastSync, pending: edits != nil))
+            Snapshot(catalog: (edits ?? base).atRevision(generation), status: Status(lastSync: lastSync, pending: edits != nil),
+                     dropped: dropped ?? [])
         }
     }
 
@@ -41,6 +56,10 @@ actor DriveReplica: DriveBlockStorage {
     private let lockURL: URL
     private let disk: DiskDriveStorage
     private var metadata: URL { root.appendingPathComponent("state.json") }
+    private var lists: URL { root.appending(path: "Lists", directoryHint: .isDirectory) }
+    /// For `DriveV3StateFile` and `DriveV3Journal`. The sync lock covers both.
+    nonisolated var stateFile: URL { root.appending(path: "server.json") }
+    nonisolated var journalFile: URL { root.appending(path: "uploads.json") }
     private static let maxBytes = 2 * DriveFormat.maximumIndexBytes + 4096
 
     init(root: URL, account: String) {
@@ -84,7 +103,7 @@ actor DriveReplica: DriveBlockStorage {
         guard FileManager.default.fileExists(atPath: metadata.path) else { return nil }
         let bytes = try DiskDriveStorage.readBounded(metadata, maximum: Self.maxBytes)
         guard let saved = try? JSONDecoder().decode(State.self, from: bytes),
-              saved.schema == 1, saved.owner == account, (1...999_999_999_999).contains(saved.generation),
+              saved.isValid, saved.owner == account, (1...999_999_999_999).contains(saved.generation),
               saved.edits == nil || saved.edits?.revision == saved.generation else { throw DriveError.invalidData }
         return saved
     }
@@ -120,12 +139,73 @@ actor DriveReplica: DriveBlockStorage {
     func localDisk() -> DiskDriveStorage { disk }
 
     func hybridReadable(remote: any DriveStorage) -> DriveHybridReadable {
-        DriveHybridReadable(local: disk, remote: remote)
+        DriveHybridReadable(local: self, remote: remote)
     }
 
     func cacheBlock(_ data: Data, key: String) async throws {
         guard FileManager.default.fileExists(atPath: metadata.path) else { throw DriveError.offline }
         try await disk.put(data, key: key)
+    }
+
+    /// Someone has read which edits were dropped.
+    func acknowledgeDropped() async throws {
+        let fd = try await lock(wait: .seconds(10))
+        defer { close(fd) }
+        guard var current = try state(), current.dropped != nil else { return }
+        current.dropped = nil
+        try write(current)
+    }
+
+    // MARK: Block lists
+
+    /// Nil when missing or damaged. A list is written after its blocks, so having it means having them.
+    private func list(_ id: UUID, of version: DriveVersion) -> [String]? {
+        let file = lists.appending(path: "\(id.uuidString).json")
+        guard let bytes = try? DiskDriveStorage.readBounded(file, maximum: DriveFormat.maximumIndexBytes),
+              let list = try? JSONDecoder().decode([String].self, from: bytes),
+              (try? version.validate(list: list)) != nil else { return nil }
+        return list
+    }
+
+    private func list(of version: DriveVersion) -> [String]? {
+        list(version.id, of: version) ?? version.copyOf.flatMap { list($0, of: version) }
+    }
+
+    private func write(_ list: [String], of version: DriveVersion) throws {
+        try JSONEncoder().encode(list).writePrivately(to: lists.appending(path: "\(version.id.uuidString).json"))
+    }
+
+    func blocks(of version: DriveVersion) async throws -> [String] {
+        if let blocks = version.blocks { return blocks }
+        guard let list = list(of: version) else { throw DriveError.offline }
+        return list
+    }
+
+    func contains(_ version: DriveVersion) async -> Bool {
+        version.blocks == nil ? list(of: version) != nil : await disk.contains(version)
+    }
+
+    /// Records that this Mac has every block of a version.
+    func remember(_ blocks: [String], of version: DriveVersion) async throws {
+        try version.validate(list: blocks)
+        guard version.size > 0, list(version.id, of: version) != blocks else { return }
+        guard await disk.contains(DriveVersion(id: version.id, date: version.date, size: version.size, blocks: blocks)) else {
+            throw DriveError.invalidBlock
+        }
+        try write(blocks, of: version)
+    }
+
+    /// Copies one version here unless it is here already.
+    private func keep(_ version: DriveVersion, from source: any DriveReadable, progress: (Int64) -> Void = { _ in }) async throws {
+        guard version.size > 0, list(version.id, of: version) == nil else { return }
+        if let list = list(of: version) { return try write(list, of: version) }
+        let parts = try await source.parts(of: version)
+        for part in parts {
+            try Task.checkCancellation()
+            if await !disk.holds(part.key) { try await disk.put(source.verified(part), key: part.key) }
+            progress(Int64(part.size))
+        }
+        try write(parts.map(\.key), of: version)
     }
 
     func load() throws -> DriveCatalog {
@@ -145,9 +225,22 @@ actor DriveReplica: DriveBlockStorage {
     func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
                 progress: @escaping DriveProgress) async throws -> DriveCatalog {
         guard try load().revision == before.revision else { throw DriveError.conflict }
-        try await storeContents(of: catalog, replacing: before, from: source, progress: progress)
+        if try state()?.space == nil {
+            try await storeContents(of: catalog, replacing: before, from: source, progress: progress)
+        } else {
+            let known = Set(before.items.values.flatMap { $0.versions.map(\.id) })
+            let new = catalog.items.values.flatMap(\.versions).filter { !known.contains($0.id) }
+            let total = new.reduce(Int64(0)) { $0 + $1.size }
+            var done: Int64 = 0
+            for version in new {
+                do { try await keep(version, from: source) }
+                catch where version.copyOf.map(known.contains) == true { try Task.checkCancellation() } // The server has it.
+                done += version.size
+                progress(done, total)
+            }
+        }
         try await commit(catalog, replacing: before.revision, waitForLock: nil)
-        return catalog
+        return try load()
     }
 
     func commit(_ catalog: DriveCatalog, replacing revision: Int, waitForLock: Duration?) async throws {
@@ -156,10 +249,21 @@ actor DriveReplica: DriveBlockStorage {
         guard let before = try state(), before.generation == revision, catalog.revision == revision + 1 else {
             throw DriveError.conflict
         }
-        _ = try catalog.encoded()
+        var catalog = catalog
+        if before.space == nil {
+            _ = try catalog.encoded()
+        } else {
+            try catalog.validate()
+            let known = Set(before.snapshot.catalog.items.values.flatMap { $0.versions.map(\.id) })
+            for version in catalog.items.values.flatMap(\.versions) where version.size > 0 && !known.contains(version.id) {
+                if let blocks = version.blocks { try await remember(blocks, of: version) }
+                guard version.copyOf.map(known.contains) == true || list(of: version) != nil else { throw DriveError.invalidBlock }
+            }
+            catalog = catalog.storedForm()
+        }
         let pending = before.base.items == catalog.items ? nil : catalog
-        try write(State(schema: 1, owner: account, generation: catalog.revision, lastSync: before.lastSync,
-                        base: before.base, edits: pending, mode: before.effectiveMode))
+        try write(State(schema: before.schema, owner: account, generation: catalog.revision, lastSync: before.lastSync,
+                        base: before.base, edits: pending, mode: before.effectiveMode, space: before.space, dropped: before.dropped))
     }
 
     /// Enabling requires an explicit request. Failure never creates an empty
@@ -174,7 +278,8 @@ actor DriveReplica: DriveBlockStorage {
         defer { close(fd) }
         let previous = try state()
         guard previous != nil || enable else { throw DriveError.offline }
-        let latest = try await remote.load()
+        // A copy of another drive has nothing to compare with.
+        if let previous, previous.space != remote.v3Space { throw DriveError.offlineConflict }
         let targetMode: SyncMode
         if let previous {
             targetMode = (previous.effectiveMode == .fullOffline || downloadAllBlocks) ? .fullOffline : .onDemand
@@ -182,6 +287,10 @@ actor DriveReplica: DriveBlockStorage {
             targetMode = downloadAllBlocks ? .fullOffline : .onDemand
         }
         let shouldDownloadAll = targetMode == .fullOffline
+        if remote.v3Space != nil {
+            return try await exchange(before: previous, with: remote, mode: targetMode, progress: progress)
+        }
+        let latest = try await remote.load()
         if let previous, let edits = previous.edits {
             let merged = try DriveCatalog.merge(base: previous.base, local: edits, remote: latest)
             return try await exchange(before: previous, latest: latest, merged: merged, remote: remote,
@@ -194,6 +303,68 @@ actor DriveReplica: DriveBlockStorage {
         }
         return try await exchange(before: previous, latest: latest, merged: latest, remote: remote,
                                   mode: targetMode, downloadAllBlocks: shouldDownloadAll, progress: progress)
+    }
+
+    /// Until everything is saved, `state.json` keeps the old base and the edits. Repeating the merge then finds
+    /// the saved items equal. Another Mac may save meanwhile, so it is tried three times.
+    private func exchange(before: State?, with remote: any DriveStorage, mode: SyncMode, keepsEdits: Bool = true,
+                          progress: @escaping DriveProgress) async throws -> Snapshot {
+        var attempt = 1
+        while true {
+            let latest = try await remote.load()
+            var merged = latest, dropped: [String] = []
+            if keepsEdits, let before {
+                let found = Set(((try? FileManager.default.contentsOfDirectory(atPath: lists.path)) ?? []))
+                func has(_ id: UUID) -> Bool { found.contains("\(id.uuidString).json") }
+                let merge = try DriveMerge(base: before.base, local: before.edits ?? before.base, remote: latest) {
+                    $0.size == 0 || has($0.id) || $0.copyOf.map(has) == true
+                }
+                (merged, dropped) = (merge.catalog, merge.dropped.map(\.name).sorted())
+            }
+            let there = Set(latest.items.values.flatMap { $0.versions.map(\.id) })
+            let versions = merged.items.values.flatMap(\.versions)
+            let download = mode == .fullOffline ? versions.filter { there.contains($0.id) && list($0.id, of: $0) == nil } : []
+            let received = download.reduce(Int64(0)) { $0 + $1.size }
+            let total = versions.reduce(received) { $0 + (there.contains($1.id) ? 0 : $1.size) }
+            var done: Int64 = 0
+            progress(0, total)
+            for version in download {
+                try await keep(version, from: remote) {
+                    done += $0
+                    progress(done, total)
+                }
+            }
+            // Give copies lists of their own, since the server's versions don't say what they were copied from.
+            for version in versions where version.copyOf != nil && version.size > 0 {
+                if list(version.id, of: version) == nil, let list = list(of: version) { try write(list, of: version) }
+            }
+            try Task.checkCancellation()
+            do {
+                let published = merged.items == latest.items ? latest
+                    : try await remote.save(merged, replacing: latest, from: self) { sent, _ in progress(received + sent, total) }
+                let seen = keepsEdits ? before?.dropped ?? [] : []
+                return try finish(before, published, mode: mode, space: remote.v3Space, dropped: seen + dropped)
+            } catch DriveError.conflict where attempt < 3 {
+                attempt += 1
+            }
+        }
+    }
+
+    private func finish(_ before: State?, _ published: DriveCatalog, mode: SyncMode, space: String?,
+                        dropped: [String]) throws -> Snapshot {
+        let generation: Int
+        if let before {
+            let changed = before.snapshot.catalog.items != published.items
+            generation = before.generation + (changed ? 1 : 0)
+        } else {
+            // Re-enabling must invalidate editors still holding an earlier copy.
+            generation = Int.random(in: 1...900_000_000_000)
+        }
+        guard generation <= 999_999_999_999 else { throw DriveError.tooLarge }
+        let updated = State(schema: space == nil ? 1 : 2, owner: account, generation: generation, lastSync: Date(),
+                            base: published, edits: nil, mode: mode, space: space, dropped: dropped.isEmpty ? nil : dropped)
+        try write(updated)
+        return updated.snapshot
     }
 
     private func exchange(before: State?, latest: DriveCatalog, merged: DriveCatalog,
@@ -217,19 +388,7 @@ actor DriveReplica: DriveBlockStorage {
         try Task.checkCancellation()
         let published = merged.items == latest.items ? latest
             : try await remote.save(merged, replacing: latest, from: disk) { sent, _ in progress(received + sent, total) }
-        let generation: Int
-        if let before {
-            let changed = before.snapshot.catalog.items != published.items
-            generation = before.generation + (changed ? 1 : 0)
-        } else {
-            // Re-enabling must invalidate editors still holding an earlier copy.
-            generation = Int.random(in: 1...900_000_000_000)
-        }
-        guard generation <= 999_999_999_999 else { throw DriveError.tooLarge }
-        let updated = State(schema: 1, owner: account, generation: generation, lastSync: Date(),
-                            base: published, edits: nil, mode: mode)
-        try write(updated)
-        return updated.snapshot
+        return try finish(before, published, mode: mode, space: nil, dropped: [])
     }
 
     /// Verify every cached block, including history and Trash. Repair only
@@ -242,6 +401,10 @@ actor DriveReplica: DriveBlockStorage {
         let fd = try await lock(wait: waitForLock)
         defer { close(fd) }
         guard let current = try state() else { throw DriveError.offline }
+        if let space = current.space {
+            guard remote.v3Space == space else { throw DriveError.offlineConflict }
+            return try await verifyVersions(of: current, with: remote, progress: progress)
+        }
         let blocks = try current.snapshot.catalog.blocks()
         let total = blocks.values.reduce(Int64(0)) { $0 + Int64($1.size) }
         var available: [String: DriveBlock]?
@@ -267,6 +430,42 @@ actor DriveReplica: DriveBlockStorage {
         return repaired
     }
 
+    private func verifyVersions(of current: State, with remote: any DriveStorage, progress: DriveProgress) async throws -> Int {
+        let versions = current.snapshot.catalog.items.values.flatMap(\.versions).filter {
+            // Files that Finder hasn't downloaded aren't damaged. A list that can't be read is.
+            $0.size > 0 && (current.effectiveMode == .fullOffline
+                || FileManager.default.fileExists(atPath: lists.appending(path: "\($0.id.uuidString).json").path))
+        }
+        let total = versions.reduce(Int64(0)) { $0 + $1.size }
+        var repaired = 0, done: Int64 = 0
+        progress(0, total)
+        for version in versions {
+            let known = list(of: version)
+            // The list may be damaged in a way that still reads as one, so the server's is used for repairs.
+            let keys: [String]
+            if let known { keys = known } else { keys = try await remote.blocks(of: version) }
+            try version.validate(list: keys)
+            for (index, key) in keys.enumerated() {
+                try Task.checkCancellation()
+                let block = version.block(key, at: index)
+                do {
+                    _ = try await disk.verified(block)
+                } catch {
+                    try Task.checkCancellation()
+                    try await disk.put(remote.verified(block), key: key)
+                    if known != nil { repaired += 1 }
+                }
+                done += Int64(block.size)
+                progress(done, total)
+            }
+            if known == nil {
+                try write(keys, of: version)
+                repaired += 1
+            }
+        }
+        return repaired
+    }
+
     /// Resolve a conflict without discarding the user's edits or sending them
     /// anywhere. Only replace the offline snapshot after its local copy commits.
     /// Uses a hybrid readable source so partially-cached on-demand replicas still
@@ -278,15 +477,18 @@ actor DriveReplica: DriveBlockStorage {
         let fd = try await lock(wait: waitForLock)
         defer { close(fd) }
         guard let previous = try state() else { throw DriveError.offline }
-        let latest = try await remote.load()
         let contents = previous.snapshot.catalog
         let before = try await library.load()
         var local = before
         let name = try local.uniqueName("Offline copy", in: nil)
         let parent = try local.createFolder(named: name, parent: nil)
-        let source = DriveHybridReadable(local: disk, remote: remote)
+        let source = DriveHybridReadable(local: self, remote: remote)
         _ = try await DriveCopy.transfer(contents, from: source, to: library, catalog: local, parent: parent, progress: progress)
         let mode = previous.effectiveMode
+        if remote.v3Space != nil {
+            return try await exchange(before: previous, with: remote, mode: mode, keepsEdits: false, progress: progress)
+        }
+        let latest = try await remote.load()
         return try await exchange(before: previous, latest: latest, merged: latest, remote: remote,
                                   mode: mode, downloadAllBlocks: mode == .fullOffline, progress: progress)
     }

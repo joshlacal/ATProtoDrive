@@ -265,6 +265,7 @@
 		E940E5A682DF060CA869F685 /* DriveV3PacedHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */; };
 		E9E6ED635AD5858F8906A9AA /* DriveV3PacedHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */; };
 		E94D63B717E87BDEC68E4D4C /* DriveV3PacedHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */; };
+		E9C41D3DC0A3A9F7E73057C4 /* DriveReplicaV3Tests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E93531BD255A11D3154DDB9F /* DriveReplicaV3Tests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -528,6 +529,7 @@
 		E9BB9ADF43441CCB626D4B02 /* DriveV3StateFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3StateFile.swift; sourceTree = "<group>"; };
 		E983F0994E39E95093F66182 /* DriveV3LimitTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3LimitTests.swift; sourceTree = "<group>"; };
 		E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3PacedHost.swift; sourceTree = "<group>"; };
+		E93531BD255A11D3154DDB9F /* DriveReplicaV3Tests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveReplicaV3Tests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -644,6 +646,7 @@
 		A10000000000000000000007 /* ATProtoDriveTests */ = {
 			isa = PBXGroup;
 			children = (
+				E93531BD255A11D3154DDB9F /* DriveReplicaV3Tests.swift */,
 				E983F0994E39E95093F66182 /* DriveV3LimitTests.swift */,
 				E9E219C8A7E6A5BAA637D89E /* DriveV3StorageTests.swift */,
 				E9517937FCA4524C54D38FF6 /* DriveMergeTests.swift */,
@@ -1292,6 +1295,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E9C41D3DC0A3A9F7E73057C4 /* DriveReplicaV3Tests.swift in Sources */,
 				E9A3BA094B6917FC4AE70EFC /* DriveV3LimitTests.swift in Sources */,
 				E99CF75F28D2AC526CE75FFF /* DriveV3StorageTests.swift in Sources */,
 				E9DA20E91E5EDE8678ACAA49 /* DriveMergeTests.swift in Sources */,

@@ -374,6 +374,9 @@ struct SpaceDriveStorage: DriveBlockStorage {
         try await putPlainBlock(data, key: key)
     }
 
+    /// Asking would cost a request for each block.
+    func holds(_ key: String) -> Bool { true }
+
     func get(_ key: String) async throws -> Data {
         try Task.checkCancellation()
         guard DriveFormat.isDigest(key) else { throw DriveError.invalidBlock }

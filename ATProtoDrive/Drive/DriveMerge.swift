@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// A three-way merge for drives where items can be deleted for good.
@@ -28,9 +29,13 @@ struct DriveMerge: Sendable {
                 dropped.append(item)
                 continue
             }
-            var copy = DriveItem(parent: item.parent, name: item.name, kind: item.kind, date: item.created,
+            // The same edit gives the same IDs, so a sync that was cut short doesn't bring it back twice.
+            let edit = "\(id) \(current.id) \(item.parent?.uuidString ?? "") \(item.name)"
+            let copyID = Self.id(edit)
+            guard remote.items[copyID] == nil else { continue }
+            var copy = DriveItem(id: copyID, parent: item.parent, name: item.name, kind: item.kind, date: item.created,
                                  versions: item.versions.filter(hasContents).map {
-                DriveVersion(date: $0.date, size: $0.size, blocks: $0.blocks, copyOf: $0.id)
+                DriveVersion(id: Self.id("\(edit) \($0.id)"), date: $0.date, size: $0.size, blocks: $0.blocks, copyOf: $0.id)
             })
             copy.modified = item.modified
             copy.starred = item.starred
@@ -38,6 +43,14 @@ struct DriveMerge: Sendable {
         }
         catalog = try DriveCatalog.combine(base: base, local: local, remote: remote, gone: gone, returning: returning)
         self.dropped = dropped
+    }
+
+    private static func id(_ text: String) -> UUID {
+        var bytes = Array(SHA256.hash(data: Data(text.utf8)).prefix(16))
+        // Marked as made from a hash (RFC 9562, version 8).
+        bytes[6] = bytes[6] & 0x0F | 0x80
+        bytes[8] = bytes[8] & 0x3F | 0x80
+        return bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
     }
 }
 

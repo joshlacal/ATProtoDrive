@@ -24,6 +24,7 @@ actor DriveV3FakeHost: DriveV3Host {
     private var hidden: Set<DriveV3Kind> = []
     private var omitted: Set<String> = []
     private var losesNextResponse = false
+    private var losesEveryResponse = false
     private var forgetsLog = false
     private var beforeApply: (@Sendable () async throws -> Void)?
     private var beforeEveryApply: (@Sendable () async throws -> Void)?
@@ -40,8 +41,10 @@ actor DriveV3FakeHost: DriveV3Host {
     // MARK: Switches
 
     func hide(_ kind: DriveV3Kind) { hidden.insert(kind) }
+    func show(_ kind: DriveV3Kind) { hidden.remove(kind) }
     func omitItem(_ key: String) { omitted.insert(key) }
     func loseNextResponse() { losesNextResponse = true }
+    func loseEveryResponse(_ loses: Bool) { losesEveryResponse = loses }
     func beforeNextApply(_ action: @escaping @Sendable () async throws -> Void) { beforeApply = action }
     /// The action's own saves don't run it again.
     func beforeEachApply(_ action: (@Sendable () async throws -> Void)?) { beforeEveryApply = action }
@@ -130,7 +133,7 @@ actor DriveV3FakeHost: DriveV3Host {
         rev += 1
         for write in writes { log.append((rev, write.kind, write.key)) }
         batches.append(writes)
-        if losesNextResponse {
+        if losesNextResponse || losesEveryResponse {
             losesNextResponse = false
             throw URLError(.networkConnectionLost)
         }
@@ -159,8 +162,9 @@ actor DriveV3FakeHost: DriveV3Host {
     }
 
     /// Serves a blob only while some record refers to it.
-    func download(_ cid: String) throws -> Data {
+    func download(_ cid: String) async throws -> Data {
         requests.append("download")
+        try await checkLimit("download")
         let used = stored(.content).values.contains { references($0).contains(cid) }
         guard used, let bytes = blobs[cid] else { throw DriveError.invalidBlock }
         return bytes

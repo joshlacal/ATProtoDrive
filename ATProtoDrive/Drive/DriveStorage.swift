@@ -105,7 +105,6 @@ protocol DriveBlockStorage: DriveStorage {
 }
 
 extension DriveBlockStorage {
-    func holds(_ key: String) async -> Bool { true }
     func get(_ block: DriveBlock) async throws -> Data { try await get(block.key) }
 
     func store(_ bytes: Data) async throws -> String {
@@ -263,7 +262,7 @@ actor DiskDriveStorage: DriveBlockStorage {
 }
 
 struct DriveHybridReadable: DriveReadable {
-    let local: DiskDriveStorage
+    let local: any DriveBlockStorage
     let remote: any DriveStorage
 
     func blocks(of version: DriveVersion) async throws -> [String] {
