@@ -50,6 +50,7 @@
 		A100000000000000000000B3 /* RepoVerifierTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B4 /* RepoVerifierTests.swift */; };
 		A100000000000000000000B5 /* TestCARFixtureHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B6 /* TestCARFixtureHelper.swift */; };
 		A10000000000000000000070 /* Petrel in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000060 /* Petrel */; };
+		A10000000000000000000072 /* PetrelGroups in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000062 /* PetrelGroups */; };
 		A10000000000000000000071 /* SwanSpaces in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000061 /* SwanSpaces */; };
 		B10000000000000000000021 /* AccessClassification.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000011 /* AccessClassification.swift */; };
 		B10000000000000000000022 /* ResourceReference.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000012 /* ResourceReference.swift */; };
@@ -229,6 +230,9 @@
 		E9793BF3E202EE281BF283ED /* DriveV3PetrelHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = E984CC8E82C3A2254589E080 /* DriveV3PetrelHost.swift */; };
 		E94A09CF404E2AF85D37D57B /* DriveV3AccountCalls.swift in Sources */ = {isa = PBXBuildFile; fileRef = E93DFE9EFAD1AC65610B65DB /* DriveV3AccountCalls.swift */; };
 		E986988717ACC6B6993244B8 /* DriveV3HostTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E9F029F8A7B235C1A373648F /* DriveV3HostTests.swift */; };
+		A76000000000000000000002 /* DriveV3GroupHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = A76000000000000000000001 /* DriveV3GroupHost.swift */; };
+		A76000000000000000000004 /* DriveV3TeamDriveBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A76000000000000000000003 /* DriveV3TeamDriveBridge.swift */; };
+		A76000000000000000000006 /* DriveV3GroupHostTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A76000000000000000000005 /* DriveV3GroupHostTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -482,6 +486,9 @@
 		E984CC8E82C3A2254589E080 /* DriveV3PetrelHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3PetrelHost.swift; sourceTree = "<group>"; };
 		E93DFE9EFAD1AC65610B65DB /* DriveV3AccountCalls.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3AccountCalls.swift; sourceTree = "<group>"; };
 		E9F029F8A7B235C1A373648F /* DriveV3HostTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3HostTests.swift; sourceTree = "<group>"; };
+		A76000000000000000000001 /* DriveV3GroupHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3GroupHost.swift; sourceTree = "<group>"; };
+		A76000000000000000000003 /* DriveV3TeamDriveBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3TeamDriveBridge.swift; sourceTree = "<group>"; };
+		A76000000000000000000005 /* DriveV3GroupHostTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3GroupHostTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -490,6 +497,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A10000000000000000000070 /* Petrel in Frameworks */,
+				A10000000000000000000072 /* PetrelGroups in Frameworks */,
 				A10000000000000000000071 /* SwanSpaces in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -598,6 +606,7 @@
 		A10000000000000000000007 /* ATProtoDriveTests */ = {
 			isa = PBXGroup;
 			children = (
+				A76000000000000000000005 /* DriveV3GroupHostTests.swift */,
 				E9F029F8A7B235C1A373648F /* DriveV3HostTests.swift */,
 				E94B55B860A281C7F687E1FF /* DriveV3ContentsTests.swift */,
 				E988F03012D5789363E65E92 /* DriveV3CommitTests.swift */,
@@ -914,6 +923,8 @@
 		E993FE2672479E033EB315C8 /* V3 */ = {
 			isa = PBXGroup;
 			children = (
+				A76000000000000000000001 /* DriveV3GroupHost.swift */,
+				A76000000000000000000003 /* DriveV3TeamDriveBridge.swift */,
 				E93DFE9EFAD1AC65610B65DB /* DriveV3AccountCalls.swift */,
 				E984CC8E82C3A2254589E080 /* DriveV3PetrelHost.swift */,
 				E91B3008E332BB75444AC214 /* DriveV3Contents.swift */,
@@ -951,6 +962,7 @@
 			name = ATProtoDrive;
 			packageProductDependencies = (
 				A10000000000000000000060 /* Petrel */,
+				A10000000000000000000062 /* PetrelGroups */,
 				A10000000000000000000061 /* SwanSpaces */,
 			);
 			productName = ATProtoDrive;
@@ -1111,6 +1123,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A76000000000000000000002 /* DriveV3GroupHost.swift in Sources */,
+				A76000000000000000000004 /* DriveV3TeamDriveBridge.swift in Sources */,
 				E94A09CF404E2AF85D37D57B /* DriveV3AccountCalls.swift in Sources */,
 				E9793BF3E202EE281BF283ED /* DriveV3PetrelHost.swift in Sources */,
 				E924C01888093F2126E352E6 /* DriveV3Contents.swift in Sources */,
@@ -1231,6 +1245,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A76000000000000000000006 /* DriveV3GroupHostTests.swift in Sources */,
 				E986988717ACC6B6993244B8 /* DriveV3HostTests.swift in Sources */,
 				E96EE67FFC6C1A043D259BBE /* DriveV3ContentsTests.swift in Sources */,
 				E9B1F519D7367EA0F2B4F035 /* DriveV3CommitTests.swift in Sources */,
@@ -1781,6 +1796,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */;
 			productName = Petrel;
+		};
+		A10000000000000000000062 /* PetrelGroups */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */;
+			productName = PetrelGroups;
 		};
 		A10000000000000000000061 /* SwanSpaces */ = {
 			isa = XCSwiftPackageProductDependency;
