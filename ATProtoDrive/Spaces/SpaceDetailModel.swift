@@ -78,7 +78,7 @@ public enum EditableSpacePolicy: Equatable, Hashable, Sendable {
                 publishPolicy: publishPolicy,
                 publishMembers: publishMembers
             )
-        case .managed, .other, nil:
+        case .managed, .group, .other, nil:
             self = .memberList(
                 publicRead: false,
                 publicWrite: false,
@@ -594,7 +594,7 @@ public final class SpaceDetailModel {
 
             let policyAllowsMembers: Bool
             switch fetchedPolicy {
-            case .personal, .managed:
+            case .personal, .managed, .group:
                 policyAllowsMembers = false
             case .memberList, .other, nil:
                 policyAllowsMembers = true
