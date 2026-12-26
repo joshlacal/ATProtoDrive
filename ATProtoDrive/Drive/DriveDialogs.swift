@@ -68,7 +68,7 @@ struct DriveDialogView: View {
             Label("New Folder with Selection", systemImage: "folder.badge.plus").font(.title2.weight(.semibold))
             TextField("Folder name", text: $name)
                 .textFieldStyle(.roundedBorder).focused($nameFocused)
-                .onAppear { nameFocused = true }
+                .onAppear { name = ""; nameFocused = true }
             Text(ids.count == 1 ? "Move this item into the new folder" : "Move \(ids.count) items into the new folder")
                 .foregroundStyle(.secondary)
             ScrollView {

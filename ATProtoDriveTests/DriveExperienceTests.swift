@@ -80,6 +80,10 @@ struct DriveExperienceTests {
     @Test func gridRangeFollowsVisibleOrderInEitherDirection() {
         let items = (1...5).map { DriveItem(name: "\($0).txt", kind: .file) }
         let anchor = items[2].id
+        let remaining: Set<UUID> = [items[1].id, items[3].id]
+        #expect(DriveGridRange.anchor(anchor, selected: remaining, in: items) == items[1].id)
+        #expect(DriveGridRange.anchor(items[3].id, selected: remaining, in: items) == items[3].id)
+        #expect(DriveGridRange.anchor(anchor, selected: [], in: items) == nil)
         #expect(DriveGridRange.ids(from: anchor, through: items[4].id, in: items) == Set(items[2...].map(\.id)))
         #expect(DriveGridRange.ids(from: anchor, through: items[1].id, in: items) == Set(items[1...2].map(\.id)))
         #expect(DriveGridRange.ids(from: anchor, through: anchor, in: items) == [anchor])

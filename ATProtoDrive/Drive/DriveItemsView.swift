@@ -44,6 +44,12 @@ struct DriveIcon: View {
 }
 
 enum DriveGridRange {
+    static func anchor(_ previous: UUID?, selected: Set<UUID>, in items: [DriveItem]) -> UUID? {
+        if let previous, selected.contains(previous) { return previous }
+        guard !selected.isEmpty else { return nil }
+        return items.first(where: { selected.contains($0.id) })?.id
+    }
+
     static func ids(from anchor: UUID, through end: UUID, in items: [DriveItem]) -> Set<UUID>? {
         guard let start = items.firstIndex(where: { $0.id == anchor }),
               let finish = items.firstIndex(where: { $0.id == end }) else { return nil }
@@ -206,7 +212,7 @@ extension DriveWorkspace {
                     case .upArrow: -columns
                     default: columns
                     }
-                    let selected = lastSelection.flatMap { model.selection.contains($0) ? $0 : nil } ?? model.selected?.id
+                    let selected = DriveGridRange.anchor(lastSelection, selected: model.selection, in: items)
                     let current = items.firstIndex { $0.id == selected }
                     let next = current.map { min(max(0, $0 + delta), items.count - 1) } ?? 0
                     select(items[next], in: items, extending: press.modifiers.contains(.shift))
@@ -249,11 +255,18 @@ extension DriveWorkspace {
     }
 
     private func select(_ item: DriveItem, in items: [DriveItem], extending: Bool, toggling: Bool = false) {
-        let anchor = selectionAnchor.flatMap { model.selection.contains($0) ? $0 : nil } ?? model.selected?.id
         if toggling {
-            if !model.selection.insert(item.id).inserted { model.selection.remove(item.id) }
-            selectionAnchor = item.id
-        } else if extending, let anchor, let range = DriveGridRange.ids(from: anchor, through: item.id, in: items) {
+            if model.selection.insert(item.id).inserted {
+                selectionAnchor = item.id
+            } else {
+                model.selection.remove(item.id)
+                selectionAnchor = DriveGridRange.anchor(selectionAnchor, selected: model.selection, in: items)
+            }
+            lastSelection = selectionAnchor
+            return
+        }
+        if extending, let anchor = DriveGridRange.anchor(selectionAnchor, selected: model.selection, in: items),
+           let range = DriveGridRange.ids(from: anchor, through: item.id, in: items) {
             model.selection = range
             selectionAnchor = anchor
         } else {
