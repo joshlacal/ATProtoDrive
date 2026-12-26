@@ -88,6 +88,7 @@ struct DriveWorkspace: View {
         .navigationTitle(location)
         .navigationSubtitle(model.account?.handle ?? (model.library.isSample ? "Temporary library" : "Local files"))
         .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
+        .focusedSceneValue(\.folderBrowser, model.loaded && model.busy == nil && model.dialog == nil && model.preview == nil ? model : nil)
         .onChange(of: session.driveFindToken) { searching = true }
         .quickLookPreview($model.preview)
         .onChange(of: model.preview) { old, new in
@@ -120,7 +121,12 @@ struct DriveWorkspace: View {
             if model.busy == "Preparing preview" { model.cancel() }
         }
         .sheet(item: $model.dialog) { dialog in
-            if case .usage(let usage) = dialog {
+            if case .goToFolder = dialog {
+                DriveFolderPrompt(model: model, location: location) { folder in
+                    model.dialog = nil
+                    navigate(folder)
+                }
+            } else if case .usage(let usage) = dialog {
                 DriveUsageSheet(catalog: model.catalog, location: model.readOnly ? "Shared copy" : location, usage: usage) { item in
                     navigate(item.parent, selecting: item.id)
                 }
@@ -458,6 +464,74 @@ struct DriveWorkspace: View {
             model.navigate(to: folder, section: section, selecting: id)
         } else {
             session.navigate(to: path)
+        }
+    }
+}
+
+struct DriveFolderPrompt: View {
+    let model: DriveBrowser
+    let location: String
+    let open: (UUID?) -> Void
+    @State private var path = ""
+    @State private var missing = false
+    @State private var submitted: String?
+    @FocusState private var editing: Bool
+
+    private var currentPath: String {
+        guard let folder = model.query.folder.flatMap({ model.catalog.items[$0] }) else { return "/" }
+        return "/" + (model.catalog.ancestors(of: folder) + [folder]).map(\.name).joined(separator: "/")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "folder.fill").font(.title).foregroundStyle(.cyan.gradient)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Go to Folder").font(.headline)
+                    Text("\(location)  \(currentPath)")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(currentPath)
+                }
+            }
+            TextField("Folder path", text: $path, prompt: Text("Folder/Subfolder"))
+                .labelsHidden().focused($editing).controlSize(.large)
+                .disabled(submitted != nil)
+                .onChange(of: path) { missing = false }
+            if missing {
+                Label("Folder not found. Check the path in this drive.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.red)
+            } else {
+                Text("Start with / for the drive root, or use .. to go up one folder.")
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { model.dialog = nil }.keyboardShortcut(.cancelAction)
+                Button("Go") { submitted = path }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(path.isEmpty || submitted != nil)
+            }
+        }
+        .padding(22)
+        .frame(width: 460)
+        .onAppear { editing = true }
+        .task(id: submitted) {
+            guard let submitted else { return }
+            // A large catalog can contain 100,000 items. Resolve its snapshot
+            // off the main actor, and ignore results after the sheet closes.
+            let catalog = model.catalog
+            let current = model.query.folder
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try catalog.resolveFolder(submitted, from: current) }
+            }.value
+            guard !Task.isCancelled, case .goToFolder = model.dialog else { return }
+            if case .success(let folder) = result {
+                open(folder)
+            } else {
+                self.submitted = nil
+                missing = true
+                editing = true
+            }
         }
     }
 }

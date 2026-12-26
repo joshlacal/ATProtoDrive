@@ -4,6 +4,33 @@ import Testing
 
 @Suite("Drive navigation, search and transfers")
 struct DriveExperienceTests {
+    @Test func folderPathsResolveWithinTheCurrentCatalog() throws {
+        var catalog = DriveCatalog()
+        let travel = try catalog.createFolder(named: "Travel", parent: nil)
+        let notes = try catalog.createFolder(named: "Café notes", parent: travel)
+        let other = try catalog.createFolder(named: "Café notes", parent: nil)
+        #expect(try catalog.resolveFolder("/travel/Cafe\u{301} notes/", from: other) == notes)
+        #expect(try catalog.resolveFolder("./CAFÉ NOTES", from: travel) == notes)
+        #expect(try catalog.resolveFolder("../Café notes", from: travel) == other)
+        #expect(try catalog.resolveFolder("..", from: notes) == travel)
+        #expect(try catalog.resolveFolder("/", from: notes) == nil)
+    }
+
+    @Test func folderPathsExcludeFilesTrashAndOtherRoots() throws {
+        var catalog = DriveCatalog()
+        let trash = try catalog.createFolder(named: "Archive", parent: nil)
+        let hidden = try catalog.createFolder(named: "Drafts", parent: trash)
+        try catalog.trash([trash])
+        try catalog.insert(DriveItem(name: "Readme", kind: .file))
+        for path in ["", "..", "/../", "/Archive/Drafts", "Readme", "Readme/..", "file:///Archive",
+                     String(repeating: "./", count: DriveFormat.maximumDepth + 1)] {
+            #expect(throws: DriveError.invalidLocation) { try catalog.resolveFolder(path, from: nil) }
+        }
+        #expect(throws: DriveError.invalidLocation) { try catalog.resolveFolder(".", from: hidden) }
+        let restoredName = try catalog.createFolder(named: "Archive", parent: nil)
+        #expect(try catalog.resolveFolder("/archive", from: nil) == restoredName)
+    }
+
     @Test func searchSpansFoldersButNeverReturnsTrash() throws {
         var catalog = DriveCatalog()
         let active = try catalog.createFolder(named: "Travel", parent: nil)
