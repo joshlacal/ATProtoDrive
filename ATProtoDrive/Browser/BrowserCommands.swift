@@ -26,9 +26,11 @@ public extension FocusedValues {
 
 extension FocusedValues {
     @Entry var folderBrowser: DriveBrowser?
+    @Entry var driveTextDraft: DriveTextDraft?
 }
 
 public struct BrowserCommands: Commands {
+    @FocusedValue(\.driveTextDraft) private var editor
     @FocusedValue(\.folderBrowser) private var folderBrowser
     @FocusedValue(\.browserRefreshAction) private var refreshAction
     @FocusedValue(\.browserSession) private var session
@@ -43,7 +45,7 @@ public struct BrowserCommands: Commands {
                 session?.isLocationPickerPresented = true
             }
             .keyboardShortcut("k", modifiers: .command)
-            .disabled(session == nil || session?.isLocationPickerPresented == true)
+            .disabled(editor != nil || session == nil || session?.isLocationPickerPresented == true)
 
             Button("Go to Folder…") {
                 folderBrowser?.dialog = .goToFolder
@@ -57,7 +59,7 @@ public struct BrowserCommands: Commands {
                 Button(row.title, systemImage: row.symbolName) {
                     session?.goToLocation(row.source)
                 }
-                .disabled(session == nil || session?.isLocationPickerPresented == true)
+                .disabled(editor != nil || session == nil || session?.isLocationPickerPresented == true)
             }
         }
 
@@ -73,19 +75,19 @@ public struct BrowserCommands: Commands {
                 session?.goBack()
             }
             .keyboardShortcut("[", modifiers: .command)
-            .disabled(session?.canGoBack != true)
+            .disabled(editor != nil || session?.canGoBack != true)
 
             Button("Forward") {
                 session?.goForward()
             }
             .keyboardShortcut("]", modifiers: .command)
-            .disabled(session?.canGoForward != true)
+            .disabled(editor != nil || session?.canGoForward != true)
 
             Button(session?.isInspectorPresented == true ? "Hide Inspector" : "Show Inspector") {
                 session?.isInspectorPresented.toggle()
             }
             .keyboardShortcut("i", modifiers: [.option, .command])
-            .disabled(session?.supportsInspector != true)
+            .disabled(editor != nil || session?.supportsInspector != true)
         }
 
         CommandGroup(after: .pasteboard) {
@@ -95,15 +97,15 @@ public struct BrowserCommands: Commands {
                 }
             }
             .keyboardShortcut("r", modifiers: .command)
-            .disabled(refreshAction == nil)
+            .disabled(editor != nil || refreshAction == nil)
         }
 
         CommandGroup(after: .textEditing) {
             Button("Find…") {
-                focusSearchAction?.perform()
+                if let editor { editor.requestFind() } else { focusSearchAction?.perform() }
             }
             .keyboardShortcut("f", modifiers: .command)
-            .disabled(focusSearchAction == nil)
+            .disabled(editor == nil && focusSearchAction == nil)
         }
     }
 }
