@@ -130,3 +130,48 @@ struct DriveSidebarTests {
         #expect(rows2.contains { $0.source == .openedPublicRepository(did: "did:plc:shared") })
     }
 }
+
+extension DriveSidebarTests {
+    @Test("A location search disambiguates destinations by account, identifier and library")
+    func locationSearch() {
+        let alice = SidebarAccountSummary(did: "did:plc:one", handle: "alice.example")
+        let bob = SidebarAccountSummary(did: "did:plc:two", handle: "bob.example")
+        let recent = OpenedRepositorySummary(did: "did:plc:three", handle: "alicia.example",
+                                             pdsURL: ResolvedRepository.fixture.pdsURL)
+        let rows = DriveSidebarProjection.rows(accounts: [alice, bob], openedRepositories: [recent, recent])
+        func sources(_ query: String) -> [BrowserSource] {
+            DriveSidebarProjection.matching(rows, query: query).map(\.source)
+        }
+        #expect(sources("  ") == rows.map(\.source))
+        #expect(sources("files") == [.global(.localDrive), .account(did: alice.did, destination: .publicBlobs),
+                                      .account(did: bob.did, destination: .publicBlobs)])
+        #expect(sources("  BOB   backups ") == [.account(did: bob.did, destination: .backups)])
+        #expect(sources("Mac backups") == [.global(.recovery)])
+        #expect(sources("records did:plc:one") == [.account(did: alice.did, destination: .publicRecords)])
+        #expect(sources("alicia three") == [.openedPublicRepository(did: recent.did)])
+        #expect(sources("unknown") == [])
+    }
+
+    @MainActor
+    @Test("Location jumps preserve local navigation and isolate account history and inspector availability")
+    func locationJump() {
+        let session = BrowserSession(selectedSource: .global(.localDrive), isInspectorPresented: true)
+        var folder = BrowserPath(source: .global(.localDrive))
+        folder.driveFolder = UUID()
+        session.navigate(to: folder)
+        session.goToLocation(.global(.localStarred))
+        #expect(session.supportsInspector)
+        session.goBack()
+        #expect(session.path == folder)
+        session.goToLocation(.global(.localDrive))
+        #expect(session.path?.driveFolder == nil)
+        #expect(!session.canGoForward)
+        session.goToLocation(.account(did: "did:plc:one", destination: .drive))
+        #expect(!session.canGoBack)
+        session.goToLocation(.global(.recovery))
+        #expect(!session.supportsInspector)
+        #expect(session.isInspectorPresented)
+        session.goToLocation(.openedPublicRepository(did: "did:plc:two"))
+        #expect(session.supportsInspector)
+    }
+}

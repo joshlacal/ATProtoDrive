@@ -33,7 +33,22 @@ public struct BrowserCommands: Commands {
 
     public var body: some Commands {
         SidebarCommands()
-        InspectorCommands()
+        CommandMenu("Go") {
+            Button("Go to Location…") {
+                session?.isLocationPickerPresented = true
+            }
+            .keyboardShortcut("k", modifiers: .command)
+            .disabled(session == nil || session?.isLocationPickerPresented == true)
+
+            Divider()
+            ForEach(DriveSidebarProjection.rows(accounts: [], openedRepositories: [])) { row in
+                if row.source == .global(.openPublicRepository) { Divider() }
+                Button(row.title, systemImage: row.symbolName) {
+                    session?.goToLocation(row.source)
+                }
+                .disabled(session == nil || session?.isLocationPickerPresented == true)
+            }
+        }
 
         CommandGroup(replacing: .help) {
             Button("Files and Recovery Guide") {
@@ -54,6 +69,12 @@ public struct BrowserCommands: Commands {
             }
             .keyboardShortcut("]", modifiers: .command)
             .disabled(session?.canGoForward != true)
+
+            Button(session?.isInspectorPresented == true ? "Hide Inspector" : "Show Inspector") {
+                session?.isInspectorPresented.toggle()
+            }
+            .keyboardShortcut("i", modifiers: [.option, .command])
+            .disabled(session?.supportsInspector != true)
         }
 
         CommandGroup(after: .pasteboard) {

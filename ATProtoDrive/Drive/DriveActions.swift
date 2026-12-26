@@ -205,17 +205,18 @@ struct DriveInspector: View {
                     Text(allVisible ? "In This View" : "\(items.count) selected").font(.title3.bold())
                     LabeledContent("Files", value: files.count.formatted())
                     LabeledContent("Folders", value: folders.formatted())
-                    LabeledContent("File size", value: ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                    LabeledContent("File size", value: size == 0 ? "0 bytes" : ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
                     if previous > 0 {
                         LabeledContent("Earlier versions", value: previous.formatted())
                     }
                     if folders > 0 || previous > 0 {
-                        Text("Size counts current files only. Folder contents and earlier versions are excluded.")
+                        Text("Size counts only the files listed here, excluding earlier versions and folder contents.")
                             .font(.callout).foregroundStyle(.secondary)
                     }
                     Divider()
                     if allVisible {
-                        Text("Select a file to see its details and version history.").foregroundStyle(.secondary)
+                        Text(items.isEmpty ? "File details will appear here when you select an item." : "Select a file to see its details and version history.")
+                            .foregroundStyle(.secondary)
                     } else if model.query.section == .trash {
                         Button("Restore Selection", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
                     } else {

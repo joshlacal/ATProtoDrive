@@ -366,7 +366,9 @@ struct DriveArchiveTests {
     @Test func shelfListsOnlyLocalEncryptedFilesAndNeverFollowsLinks() async throws {
         let source = try DriveTestDirectory()
         defer { source.cleanUp() }
-        let shelf = DriveBackupShelf(root: source.root.appendingPathComponent("Backups"))
+        // macOS may enumerate /var via /private/var. Canonicalize only the
+        // temporary root, never the shelf entries or the shortcut below.
+        let shelf = DriveBackupShelf(root: source.root.resolvingSymlinksInPath().appendingPathComponent("Backups"))
         #expect(try await shelf.list().isEmpty)
         let folder = try await shelf.directory()
         let code = try LabyrinthFrames.generateCode()

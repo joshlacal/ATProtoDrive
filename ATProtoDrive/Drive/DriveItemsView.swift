@@ -129,8 +129,14 @@ extension DriveWorkspace {
                 Text(item.typeLabel).lineLimit(1).foregroundStyle(.secondary)
             }.width(min: 70, ideal: 130, max: 220)
             TableColumn(model.query.section == .trash ? "Date deleted" : "Date modified", sortUsing: DriveOrder(field: .date)) { item in
-                Text(item.trashedAt ?? item.modified, format: .dateTime.month(.abbreviated).day().year().hour().minute())
-                    .lineLimit(1).foregroundStyle(.secondary)
+                let date = item.trashedAt ?? item.modified
+                ViewThatFits(in: .horizontal) {
+                    Text(date, format: .dateTime.month(.abbreviated).day().year().hour().minute())
+                    Text(date, format: .dateTime.month(.abbreviated).day().year())
+                    Text(date, format: .dateTime.month(.twoDigits).day(.twoDigits).year(.twoDigits))
+                }
+                .lineLimit(1).foregroundStyle(.secondary)
+                .help(date.formatted(date: .complete, time: .standard))
             }.width(min: 100, ideal: 184, max: 220)
             TableColumn("Size", sortUsing: DriveOrder(field: .size)) { item in
                 Text(item.displaySize).monospacedDigit().lineLimit(1)

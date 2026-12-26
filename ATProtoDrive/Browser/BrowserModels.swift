@@ -15,6 +15,11 @@ public enum BrowserSource: Hashable, Sendable, Codable {
     case openedPublicRepository(did: String)
     case global(GlobalDestination)
 
+    var isLocalDrive: Bool {
+        if case .global = self { return isDrive }
+        return false
+    }
+
     var isDrive: Bool {
         switch self {
         case .account(_, .drive), .account(_, .sharedDrive), .global(.localDrive), .global(.localRecent),
