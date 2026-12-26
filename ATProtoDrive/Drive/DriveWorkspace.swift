@@ -486,6 +486,7 @@ struct DriveFolderPrompt: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 10) {
                 Image(systemName: "folder.fill").font(.title).foregroundStyle(.cyan.gradient)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Go to Folder").font(.headline)
                     Text("\(location)  \(currentPath)")
@@ -495,6 +496,7 @@ struct DriveFolderPrompt: View {
             }
             TextField("Folder path", text: $path, prompt: Text("Folder/Subfolder"))
                 .labelsHidden().focused($editing).controlSize(.large)
+                .accessibilityLabel("Folder path")
                 .disabled(submitted != nil)
                 .onChange(of: path) { missing = false }
             if missing {
