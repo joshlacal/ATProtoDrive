@@ -105,6 +105,20 @@ struct DriveWorkspace: View {
                 }
             }
             await model.load()
+            #if DEBUG
+            if !Task.isCancelled, model.loaded, model.library.isSample, model.account == nil,
+               let destination = model.library.sampleDocument,
+               let brief = model.visible.first(where: { $0.name == "Project brief.txt" }) {
+                model.library.sampleDocument = nil
+                model.selection = [brief.id]
+                if destination == .editor {
+                    model.edit(brief)
+                } else {
+                    session.isInspectorPresented = true
+                    if destination == .comparison { model.dialog = .compare(brief) }
+                }
+            }
+            #endif
         }
         .onChange(of: session.path, initial: true) { _, path in
             guard let path, path.source.isDrive, path.source == session.selectedSource else { return }
@@ -272,7 +286,7 @@ struct DriveWorkspace: View {
                             }
                             .keyboardShortcut("n", modifiers: [.command, .control])
                         }
-                        Button("Text Document…", systemImage: "doc.badge.plus") { model.dialog = .document(nil, "") }
+                        Button("Text Document…", systemImage: "doc.badge.plus") { model.newTextDocument() }
                     } label: {
                         toolbarLabel("New", symbol: "plus")
                     }

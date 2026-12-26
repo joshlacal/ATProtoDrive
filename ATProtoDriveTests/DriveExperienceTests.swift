@@ -271,6 +271,78 @@ struct DriveExperienceTests {
         #expect(!queue.canRetry(jobID: jobID))
     }
 
+    @MainActor @Test func newTextDocumentClearsOnlyAnEarlierProblem() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.problem = "Earlier failure"
+        browser.newTextDocument()
+        #expect(browser.problem == nil)
+        guard case .document(nil, "") = browser.dialog else {
+            Issue.record("Expected a new blank document")
+            return
+        }
+        browser.problem = "Current failure"
+        browser.newTextDocument()
+        #expect(browser.problem == "Current failure")
+    }
+
+    @MainActor @Test func newDocumentsProtectNameChangesAndValidateTheFinalFilename() {
+        let draft = DriveTextDraft(item: nil, value: "")
+        #expect(!draft.changed && draft.canSave)
+        draft.name = "Trip notes"
+        #expect(draft.changed && draft.canSave)
+        #expect(draft.filename == "Trip notes.txt")
+        draft.name = "Trip.md"
+        #expect(draft.filename == "Trip.md")
+        for invalid in ["", " ", ".", "..", "Bad/name", "A:B", "Name\n", String(repeating: "x", count: 252)] {
+            draft.name = invalid
+            #expect(!draft.canSave && draft.changed)
+        }
+        draft.name = "Untitled.txt"
+        #expect(!draft.changed)
+        draft.text = "é"
+        #expect(draft.changed && draft.canSave)
+        draft.text = String(repeating: "é", count: 2 * 1024 * 1024)
+        #expect(draft.canSave)
+        draft.text.append("x")
+        #expect(!draft.canSave && draft.changed)
+    }
+
+    @MainActor @Test func draftChangesRespectSavedBytesAndUndo() {
+        let item = DriveItem(name: "Essay", kind: .file)
+        let draft = DriveTextDraft(item: item, value: "Café")
+        #expect(draft.filename == "Essay")
+        #expect(!draft.changed && !draft.canSave)
+        draft.text = "Cafe\u{301}"
+        #expect(draft.changed && draft.canSave)
+        draft.text = "Café"
+        #expect(!draft.changed && !draft.canSave)
+        draft.text = ""
+        #expect(draft.changed && draft.canSave)
+    }
+
+    @MainActor @Test func documentFindWrapsAndResetsAfterEditing() throws {
+        let draft = DriveTextDraft(item: nil, value: "😀 first, FIRST")
+        draft.query = "first"
+        let first = try #require(draft.find())
+        draft.query = "first" // TextField commits the same value on Return.
+        let second = try #require(draft.find())
+        #expect(draft.text[first] == "first" && draft.text[second] == "FIRST")
+        #expect(draft.find() == first)
+        #expect(draft.find(backwards: true) == second)
+        #expect(!draft.changed)
+        draft.text = "x"
+        #expect(draft.find() == nil && draft.noMatch)
+        draft.query = "X"
+        #expect(!draft.noMatch)
+        #expect(draft.find() == draft.text.startIndex..<draft.text.endIndex)
+        draft.query = ""
+        #expect(draft.find() == nil && !draft.noMatch)
+    }
+
     @MainActor @Test func secondWindowCannotReplaceAnOpenDraft() async throws {
         let folder = try DriveTestDirectory()
         defer { folder.cleanUp() }

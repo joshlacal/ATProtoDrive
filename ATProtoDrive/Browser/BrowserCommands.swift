@@ -26,13 +26,24 @@ public extension FocusedValues {
 
 extension FocusedValues {
     @Entry var folderBrowser: DriveBrowser?
+    @Entry var driveTextDraft: DriveTextDraft?
+    @Entry var driveComparisonPresented: Bool?
 }
 
 public struct BrowserCommands: Commands {
+    @FocusedValue(\.driveTextDraft) private var editor
     @FocusedValue(\.folderBrowser) private var folderBrowser
-    @FocusedValue(\.browserRefreshAction) private var refreshAction
-    @FocusedValue(\.browserSession) private var session
-    @FocusedValue(\.browserFocusSearchAction) private var focusSearchAction
+    @FocusedValue(\.browserRefreshAction) private var focusedRefreshAction
+    @FocusedValue(\.browserSession) private var focusedSession
+    @FocusedValue(\.browserFocusSearchAction) private var focusedSearchAction
+
+    @FocusedValue(\.driveComparisonPresented) private var comparing
+
+    // A comparison has its own navigation. Do not send keyboard commands
+    // through the sheet to the file list or to a second presentation.
+    private var session: BrowserSession? { comparing == true ? nil : focusedSession }
+    private var refreshAction: BrowserRefreshAction? { comparing == true ? nil : focusedRefreshAction }
+    private var focusSearchAction: BrowserFocusSearchAction? { comparing == true ? nil : focusedSearchAction }
 
     public init() {}
 
@@ -43,13 +54,16 @@ public struct BrowserCommands: Commands {
                 session?.isLocationPickerPresented = true
             }
             .keyboardShortcut("k", modifiers: .command)
-            .disabled(session == nil || session?.isLocationPickerPresented == true)
+            .disabled(editor != nil || session == nil || session?.isLocationPickerPresented == true)
 
-            Button("Go to Folder…") {
-                folderBrowser?.dialog = .goToFolder
+            // In an editor, ⇧⌘G is the standard Find Previous shortcut.
+            if editor == nil {
+                Button("Go to Folder…") {
+                    folderBrowser?.dialog = .goToFolder
+                }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .disabled(folderBrowser == nil || session?.isLocationPickerPresented == true)
             }
-            .keyboardShortcut("g", modifiers: [.command, .shift])
-            .disabled(folderBrowser == nil || session?.isLocationPickerPresented == true)
 
             Divider()
             ForEach(DriveSidebarProjection.rows(accounts: [], openedRepositories: [])) { row in
@@ -57,7 +71,7 @@ public struct BrowserCommands: Commands {
                 Button(row.title, systemImage: row.symbolName) {
                     session?.goToLocation(row.source)
                 }
-                .disabled(session == nil || session?.isLocationPickerPresented == true)
+                .disabled(editor != nil || session == nil || session?.isLocationPickerPresented == true)
             }
         }
 
@@ -73,19 +87,19 @@ public struct BrowserCommands: Commands {
                 session?.goBack()
             }
             .keyboardShortcut("[", modifiers: .command)
-            .disabled(session?.canGoBack != true)
+            .disabled(editor != nil || session?.canGoBack != true)
 
             Button("Forward") {
                 session?.goForward()
             }
             .keyboardShortcut("]", modifiers: .command)
-            .disabled(session?.canGoForward != true)
+            .disabled(editor != nil || session?.canGoForward != true)
 
             Button(session?.isInspectorPresented == true ? "Hide Inspector" : "Show Inspector") {
                 session?.isInspectorPresented.toggle()
             }
             .keyboardShortcut("i", modifiers: [.option, .command])
-            .disabled(session?.supportsInspector != true)
+            .disabled(editor != nil || session?.supportsInspector != true)
         }
 
         CommandGroup(after: .pasteboard) {
@@ -95,15 +109,21 @@ public struct BrowserCommands: Commands {
                 }
             }
             .keyboardShortcut("r", modifiers: .command)
-            .disabled(refreshAction == nil)
+            .disabled(editor != nil || refreshAction == nil)
         }
 
         CommandGroup(after: .textEditing) {
             Button("Find…") {
-                focusSearchAction?.perform()
+                if let editor { editor.requestFind() } else { focusSearchAction?.perform() }
             }
             .keyboardShortcut("f", modifiers: .command)
-            .disabled(focusSearchAction == nil)
+            .disabled(editor == nil && focusSearchAction == nil)
+            if let editor {
+                Button("Find Next") { editor.requestFind(.next) }
+                    .keyboardShortcut("g", modifiers: .command)
+                Button("Find Previous") { editor.requestFind(.previous) }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+            }
         }
     }
 }

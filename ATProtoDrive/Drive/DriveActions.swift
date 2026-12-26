@@ -64,7 +64,7 @@ extension DriveWorkspace {
     @ViewBuilder var addActions: some View {
         if model.canAdd {
             Button("New Folder…", systemImage: "folder.badge.plus") { model.dialog = .newFolder }
-            Button("New Text Document…", systemImage: "doc.badge.plus") { model.dialog = .document(nil, "") }
+            Button("New Text Document…", systemImage: "doc.badge.plus") { model.newTextDocument() }
             Button(model.account == nil ? "Import…" : "Upload…", systemImage: "arrow.up.doc") { chooseFiles() }
         }
     }

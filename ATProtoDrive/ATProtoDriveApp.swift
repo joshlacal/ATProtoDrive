@@ -20,6 +20,7 @@ private struct BrowserSceneRoot: View {
     private let isFixtureMode: Bool
     #if DEBUG
     @State private var fixtureReadiness: FixtureReadiness = .idle
+    private static let fixtureDefaults = UserDefaults(suiteName: "ATProtoDrive.Sample.\(UUID().uuidString)")!
     #endif
 
     init(
@@ -56,6 +57,7 @@ private struct BrowserSceneRoot: View {
                         publicRepositoryStore: publicRepositoryStore,
                         recentRepositoryStore: recentRepositoryStore
                     )
+                    .defaultAppStorage(Self.fixtureDefaults)
                     .accessibilityIdentifier("public-browser-ready")
                 case .failed(let failure):
                     VStack(spacing: 12) {
@@ -201,6 +203,11 @@ struct ATProtoDriveApp: App {
                 root: FileManager.default.temporaryDirectory.appendingPathComponent("ATD-Sample-\(UUID().uuidString)"),
                 isSample: driveSample
             )
+            #if DEBUG
+            if driveSample, let destination = env["ATPROTODRIVE_INITIAL_DESTINATION"] {
+                sampleLibrary.sampleDocument = DriveLibrary.SampleDocument(rawValue: destination)
+            }
+            #endif
             _driveLibrary = State(initialValue: sampleLibrary)
             _finderController = State(initialValue: DriveFinderController(library: sampleLibrary, isDisabled: true))
         } else {

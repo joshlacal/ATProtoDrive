@@ -143,6 +143,7 @@ enum DriveDialog: Identifiable {
     case newFolder, rename(DriveItem), move, document(DriveItem?, String), versions(DriveItem)
     case group(Set<UUID>, parent: UUID?)
     case usage(DriveUsage), goToFolder
+    case compare(DriveItem)
     case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, finderSync, encryption
     case finderUpdate(DriveFinderUpdate)
     var id: String {
@@ -155,6 +156,7 @@ enum DriveDialog: Identifiable {
         case .versions: "versions"
         case .usage: "usage"
         case .goToFolder: "goToFolder"
+        case .compare: "compare"
         case .share: "share"
         case .offline: "offline"
         case .finderSync: "finderSync"
@@ -611,6 +613,12 @@ final class DriveBrowser {
                 throw DriveError.conflict
             }
         }
+    }
+
+    func newTextDocument() {
+        guard canAdd, dialog == nil else { return }
+        problem = nil
+        dialog = .document(nil, "")
     }
 
     func saveTextCopy(_ text: String, name: String) {
