@@ -103,7 +103,7 @@ struct DriveReplicaV3Tests {
         await host.clearRequests()
 
         // Restore the first version, undo it, then pick the first restore from history, all offline.
-        for index in [0, 1, 2] {
+        for index in [0, 1, 2, 3, 4] {
             let before = draft
             let source = try #require(draft.items[file.id]?.versions.dropFirst(index).first)
             try draft.restoreVersion(source.id, of: file.id)
@@ -116,7 +116,88 @@ struct DriveReplicaV3Tests {
         let synced = try await replica().sync(with: desk(), owner: owner, downloadAllBlocks: false)
         #expect(synced.dropped.isEmpty)
         #expect(synced.catalog.items[file.id]?.current?.id == newest.id)
-        #expect(try await contents(file.id, desk()) == ["first", "second", "first", "second", "first"])
+        #expect(try await contents(file.id, desk()) == ["first", "second", "first", "second", "first", "second", "first"])
+    }
+
+    @Test func savingSeveralPendingCopiesChecksTheirSourceBeforeRequiringBlocks() async throws {
+        defer { files.cleanUp() }
+        let (remote, empty) = try await created()
+        let file = try await text("first", "Note.txt", in: remote, empty)
+        let mac = replica()
+        let start = try await mac.sync(with: remote, owner: owner, enable: true, downloadAllBlocks: false).catalog
+        let original = try #require(start.items[file.id]?.current)
+        let first = DriveVersion(size: original.size, blocks: nil, copyOf: original.id)
+        let second = DriveVersion(size: original.size, blocks: nil, copyOf: first.id)
+        var draft = start
+        try draft.addVersion(first, to: file.id)
+        try draft.addVersion(second, to: file.id)
+        let cycle = draft.mapVersions { version in
+            version.id == first.id ? DriveVersion(id: first.id, size: first.size, blocks: nil, copyOf: second.id) : version
+        }
+        await #expect(throws: DriveError.invalidData) { try await mac.save(cycle, replacing: start) }
+        #expect(try await mac.load() == start)
+        let result = try await mac.save(draft, replacing: start)
+        #expect(result.items[file.id]?.current?.copyOf == original.id)
+    }
+
+    @Test func legacyPendingCopiesSurviveSyncButCyclesDoNotReplaceTheSnapshot() async throws {
+        defer { files.cleanUp() }
+        let (remote, empty) = try await created()
+        let file = try await text("first", "Note.txt", in: remote, empty)
+        let mac = replica()
+        let start = try await mac.sync(with: remote, owner: owner, enable: true, downloadAllBlocks: false).catalog
+        let original = try #require(start.items[file.id]?.current)
+        var draft = start
+        for _ in 0..<3 {
+            let last = try #require(draft.items[file.id]?.current)
+            try draft.addVersion(DriveVersion(size: last.size, blocks: nil, copyOf: last.id), to: file.id)
+        }
+        // Recreate a previously saved replica without running the current client's save checks.
+        let url = folder().appending(path: "state.json")
+        var state = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        func writeEdits(_ catalog: DriveCatalog) throws {
+            state["edits"] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(catalog))
+            try JSONSerialization.data(withJSONObject: state).write(to: url, options: .atomic)
+        }
+        let latest = try #require(draft.items[file.id]?.current)
+        try writeEdits(draft.mapVersions { version in
+            version.id == original.id
+                ? DriveVersion(id: original.id, date: original.date, size: original.size, blocks: nil, copyOf: latest.id)
+                : version
+        })
+        let damaged = try Data(contentsOf: url)
+        await #expect(throws: DriveError.invalidData) { try await mac.sync(with: remote, owner: owner) }
+        #expect(try Data(contentsOf: url) == damaged)
+
+        try writeEdits(draft)
+        #expect(try await replica().load().items[file.id]?.current?.copyOf == original.id)
+        let synced = try await replica().sync(with: desk(), owner: owner, downloadAllBlocks: false)
+        #expect(synced.dropped.isEmpty)
+        #expect(synced.catalog.items[file.id]?.current?.id == latest.id)
+        #expect(try await contents(file.id, desk()) == Array(repeating: "first", count: 4))
+    }
+
+    @Test func cachedRestoreReturnsAfterDeletionOnAnotherMac() async throws {
+        defer { files.cleanUp() }
+        let (remote, empty) = try await created()
+        let file = try await text("first", "Note.txt", in: remote, empty)
+        _ = try await text("second", "Note.txt", in: remote, file.catalog, replacing: file.id)
+        let mac = replica()
+        let start = try await mac.sync(with: remote, owner: owner, enable: true).catalog
+        let original = try #require(start.items[file.id]?.versions.first)
+        var draft = start
+        try draft.restoreVersion(original.id, of: file.id)
+        let restored = try #require(draft.items[file.id]?.current)
+        // Only the original version has a list. The restore reuses it until the next sync.
+        try await mac.commit(draft.nextRevision(), replacing: start.revision, waitForLock: nil)
+        #expect(await mac.contains(restored))
+        #expect(!FileManager.default.fileExists(atPath: folder().appending(path: "Lists/\(restored.id).json").path))
+        try await DriveV3Author(host, code: code).put([DriveV3Item](), remove: [file.id])
+        let synced = try await replica().sync(with: desk(), owner: owner)
+        let returned = try #require(synced.catalog.items.values.first)
+        #expect(returned.id != file.id)
+        #expect(synced.dropped.isEmpty)
+        #expect(try await contents(returned.id, desk()) == ["first", "second", "first"])
     }
 
     @Test func aLostAnswerIsNotAConflict() async throws {

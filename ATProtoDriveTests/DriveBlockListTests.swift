@@ -163,6 +163,27 @@ struct DriveBlockListTests {
         }
     }
 
+    @Test func restoringAnOlderChainFindsItsOriginalAndRejectsCycles() throws {
+        let original = DriveVersion(size: 1, blocks: nil)
+        let first = DriveVersion(size: 1, blocks: nil, copyOf: original.id)
+        let second = DriveVersion(size: 1, blocks: nil, copyOf: first.id)
+        let third = DriveVersion(size: 1, blocks: nil, copyOf: second.id)
+        let item = DriveItem(name: "Note", kind: .file, versions: [original, first, second, third])
+        var catalog = DriveCatalog()
+        try catalog.insert(item)
+        try catalog.restoreVersion(third.id, of: item.id)
+        #expect(catalog.items[item.id]?.current?.copyOf == original.id)
+
+        for target in [first.id, third.id] {
+            let cycle = DriveVersion(id: first.id, size: 1, blocks: nil, copyOf: target)
+            let broken = DriveItem(name: "Broken", kind: .file, versions: [cycle, second, third])
+            var damaged = DriveCatalog()
+            try damaged.insert(broken)
+            #expect(throws: DriveError.invalidData) { try damaged.restoreVersion(third.id, of: broken.id) }
+            #expect(damaged.items[broken.id]?.versions.count == 3)
+        }
+    }
+
     @Test func aSourceHintIsNotPartOfAVersion() {
         let id = UUID(), date = Date()
         let plain = DriveVersion(id: id, date: date, size: 3, blocks: nil)

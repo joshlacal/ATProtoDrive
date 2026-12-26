@@ -50,7 +50,7 @@ actor DriveReplica: DriveBlockStorage {
         let generation: Int
         let lastSync: Date
         let base: DriveCatalog
-        let edits: DriveCatalog?
+        var edits: DriveCatalog?
         let mode: SyncMode?
         /// The v3 drive this is a copy of. Older apps refuse schema 2, which comes with it.
         var space: String?
@@ -129,9 +129,11 @@ actor DriveReplica: DriveBlockStorage {
     private func state() throws -> State? {
         guard FileManager.default.fileExists(atPath: metadata.path) else { return nil }
         let bytes = try DiskDriveStorage.readBounded(metadata, maximum: Self.maxBytes)
-        guard let saved = try? JSONDecoder().decode(State.self, from: bytes),
+        guard var saved = try? JSONDecoder().decode(State.self, from: bytes),
               saved.isValid, saved.owner == account, (1...999_999_999_999).contains(saved.generation),
               saved.edits == nil || saved.edits?.revision == saved.generation else { throw DriveError.invalidData }
+        // Make legacy pending copies usable by every reader, including merge and on-demand list lookup.
+        if saved.space != nil { saved.edits = try saved.edits?.resolvingCopySources() }
         return saved
     }
 
@@ -259,7 +261,7 @@ actor DriveReplica: DriveBlockStorage {
             try await storeContents(of: catalog, replacing: before, from: source, progress: progress)
         } else {
             let known = Set(before.items.values.flatMap { $0.versions.map(\.id) })
-            let new = catalog.items.values.flatMap(\.versions).filter { !known.contains($0.id) }
+            let new = try catalog.resolvingCopySources().items.values.flatMap(\.versions).filter { !known.contains($0.id) }
             let total = new.reduce(Int64(0)) { $0 + $1.size }
             var done: Int64 = 0
             for version in new {
@@ -284,6 +286,7 @@ actor DriveReplica: DriveBlockStorage {
             _ = try catalog.encoded()
         } else {
             try catalog.validate()
+            catalog = try catalog.resolvingCopySources()
             let known = Set(before.snapshot.catalog.items.values.flatMap { $0.versions.map(\.id) })
             for version in catalog.items.values.flatMap(\.versions) where version.size > 0 && !known.contains(version.id) {
                 if let blocks = version.blocks { try await remember(blocks, of: version) }
