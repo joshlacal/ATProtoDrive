@@ -115,11 +115,11 @@ extension DriveWorkspace {
                 Button("Share a Copy…", systemImage: "person.badge.plus") { model.selection = ids; model.dialog = .share }
             }
             Divider()
+            Button("Get Info", systemImage: "info.circle") {
+                model.selection = ids
+                session.isInspectorPresented = true
+            }
             if let single {
-                Button("Get Info", systemImage: "info.circle") {
-                    model.selection = ids
-                    session.isInspectorPresented = true
-                }
                 if single.parent != model.query.folder || !model.query.term.isEmpty || model.query.section != .files {
                     Button("Show in Folder", systemImage: "folder") { navigate(single.parent, selecting: single.id) }
                 }
@@ -131,6 +131,9 @@ extension DriveWorkspace {
                 }
                 if let single {
                     Button("Rename…", systemImage: "pencil") { model.selection = ids; model.dialog = .rename(single) }
+                }
+                if model.canAdd {
+                    Button("New Folder with Selection…", systemImage: "folder.badge.plus") { model.prepareGroup(ids) }
                 }
                 Button("Move to…", systemImage: "folder") { model.selection = ids; model.dialog = .move }
                 Button("Duplicate", systemImage: "plus.square.on.square") { model.selection = ids; model.duplicate() }
@@ -147,6 +150,7 @@ extension DriveWorkspace {
 struct DriveInspector: View {
     @Bindable var model: DriveBrowser
     let title: String
+    let reveal: (DriveItem) -> Void
 
     var body: some View {
         ScrollView {
@@ -174,6 +178,9 @@ struct DriveInspector: View {
                     if model.query.section == .trash {
                         Button("Restore", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
                     } else {
+                        if model.query.showsLocation {
+                            Button("Show in Folder", systemImage: "folder") { reveal(item) }
+                        }
                         if !item.isFolder {
                             Button("Quick Look", systemImage: "eye") { model.quickLook(item) }
                             if !model.readOnly {
@@ -187,14 +194,43 @@ struct DriveInspector: View {
                         }
                     }
                 } else {
-                    let items = model.catalog.items.values.filter { model.selection.isEmpty || model.selection.contains($0.id) }
-                    Text(model.selection.isEmpty ? title : "\(items.count) selected").font(.title3.bold())
-                    LabeledContent("Files", value: items.filter { !$0.isFolder }.count.formatted())
-                    LabeledContent("Folders", value: items.filter(\.isFolder).count.formatted())
-                    let bytes = items.reduce(Int64(0)) { $0 + ($1.current?.size ?? 0) }
-                    LabeledContent("Current size", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
+                    let allVisible = model.selection.isEmpty
+                    let items = allVisible ? model.visible : model.visible.filter { model.selection.contains($0.id) }
+                    let files = items.filter { !$0.isFolder }
+                    let folders = items.count - files.count
+                    let size = files.reduce(Int64(0)) { $0 + ($1.current?.size ?? 0) }
+                    let previous = files.reduce(0) { $0 + max(0, $1.versions.count - 1) }
+                    Image(systemName: allVisible ? "folder" : "doc.on.doc")
+                        .font(.largeTitle).foregroundStyle(.secondary)
+                    Text(allVisible ? "In This View" : "\(items.count) selected").font(.title3.bold())
+                    LabeledContent("Files", value: files.count.formatted())
+                    LabeledContent("Folders", value: folders.formatted())
+                    LabeledContent("File size", value: ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                    if previous > 0 {
+                        LabeledContent("Earlier versions", value: previous.formatted())
+                    }
+                    if folders > 0 || previous > 0 {
+                        Text("Size counts current files only. Folder contents and earlier versions are excluded.")
+                            .font(.callout).foregroundStyle(.secondary)
+                    }
                     Divider()
-                    Text("Select one file to see its details and version history.").foregroundStyle(.secondary)
+                    if allVisible {
+                        Text("Select a file to see its details and version history.").foregroundStyle(.secondary)
+                    } else if model.query.section == .trash {
+                        Button("Restore Selection", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
+                    } else {
+                        Button("Back Up Selection…", systemImage: "lock.doc") { model.backUpSelection(model.selection) }
+                        if !model.readOnly {
+                            if model.canAdd {
+                                Button("New Folder with Selection…", systemImage: "folder.badge.plus") {
+                                    model.prepareGroup(model.selection)
+                                }
+                            }
+                            Button("Move to…", systemImage: "folder") { model.dialog = .move }
+                            Button(model.selectedAreStarred ? "Remove from Starred" : "Add to Starred",
+                                   systemImage: model.selectedAreStarred ? "star.slash" : "star") { model.toggleStars() }
+                        }
+                    }
                 }
             }
             .disabled(model.busy != nil)

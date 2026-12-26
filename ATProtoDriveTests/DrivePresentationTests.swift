@@ -141,6 +141,61 @@
         }
 
         @MainActor
+        func testScopedDriveSearch() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let library = DriveLibrary(root: folder.root.appendingPathComponent("Drive"), isSample: true)
+            let suite = "ATProtoDrive.Search." + UUID().uuidString
+            let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { preferences.removePersistentDomain(forName: suite) }
+            let session = BrowserSession(selectedSource: .global(.localDrive))
+            try await DriveSample.seed(library.disk)
+            let catalog = try await library.disk.load()
+            let design = try XCTUnwrap(catalog.items.values.first { $0.name == "Design" })
+            var path = BrowserPath(source: .global(.localDrive))
+            path.driveFolder = design.id
+            session.navigate(to: path)
+            let model = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+            let root = DriveWorkspace(session: session, refreshToken: 0, model: model)
+                .environment(AccountStore(userDefaults: preferences)).defaultAppStorage(preferences)
+            let view = NSHostingView(rootView: root)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 940, height: 540),
+                                  styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.title = "On My Mac · Sample"
+            window.contentView = view
+            window.center()
+            window.orderBack(nil)
+            try await Task.sleep(for: .milliseconds(450))
+            XCTAssertTrue(model.loaded)
+            model.query = DriveQuery(folder: design.id, search: ".", filter: .documents, searchInFolder: true)
+            XCTAssertEqual(model.visible.count, 2)
+            model.selection = Set(model.visible.map(\.id))
+            session.isInspectorPresented = true
+            try await capture(view, name: "Folder search")
+            preferences.set(true, forKey: "ATProtoDrive.showGrid")
+            model.query.searchInFolder = false
+            window.appearance = NSAppearance(named: .darkAqua)
+            try await capture(view, name: "All files grid")
+            model.query.criterion = .large
+            XCTAssertTrue(model.selection.isEmpty)
+            window.setContentSize(NSSize(width: 680, height: 540))
+            try await capture(view, name: "Compact filters")
+
+            model.query = DriveQuery()
+            let selected = Set(model.visible.filter { !$0.isFolder }.map(\.id))
+            let form = DriveDialogView(dialog: .group(selected, parent: nil), model: model)
+                .environment(BackupStore(rootDirectory: folder.root.appendingPathComponent("Backups")))
+            let group = NSHostingView(rootView: form)
+            window.title = "Organize files"
+            window.contentView = group
+            window.setContentSize(group.fittingSize)
+            try await capture(group, name: "New folder with selection")
+        }
+
+        @MainActor
         private func capture(_ view: NSView, name: String) async throws {
             // Allow the SwiftUI task to load its catalog and AppKit to lay out table rows.
             try await Task.sleep(for: .milliseconds(450))

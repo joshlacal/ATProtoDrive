@@ -43,6 +43,14 @@ struct DriveIcon: View {
     }
 }
 
+enum DriveGridRange {
+    static func ids(from anchor: UUID, through end: UUID, in items: [DriveItem]) -> Set<UUID>? {
+        guard let start = items.firstIndex(where: { $0.id == anchor }),
+              let finish = items.firstIndex(where: { $0.id == end }) else { return nil }
+        return Set(items[min(start, finish)...max(start, finish)].map(\.id))
+    }
+}
+
 extension DriveWorkspace {
     private var revealID: UUID? {
         guard let id = session.path?.driveSelection, model.selection.contains(id) else { return nil }
@@ -102,7 +110,7 @@ extension DriveWorkspace {
                         DriveIcon(item: item, size: 26)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(item.name).lineLimit(1).truncationMode(.middle)
-                            if model.query.section != .files || !model.query.term.isEmpty {
+                            if model.query.showsLocation {
                                 Text(path(for: item)).lineLimit(1).truncationMode(.head)
                                     .font(.caption).foregroundStyle(.secondary)
                             }
@@ -157,14 +165,20 @@ extension DriveWorkspace {
                                         }
                                     }
                                     Text(item.name).lineLimit(1).truncationMode(.middle).fontWeight(.medium)
-                                    Text(item.isFolder ? "Folder" : item.displaySize).font(.caption).foregroundStyle(.secondary)
+                                    Text(model.query.showsLocation ? path(for: item) : (item.isFolder ? "Folder" : item.displaySize))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                        .lineLimit(1).truncationMode(.head)
                                 }
                                 .frame(maxWidth: .infinity).padding(12)
                                 .background(selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.06), in: .rect(cornerRadius: 12))
                                 .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? Color.accentColor : Color.clear))
                                 .contentShape(.rect)
                                 .onTapGesture(count: 2) { open(item) }
-                                .onTapGesture { select(item, in: items) }
+                                .onTapGesture {
+                                    let modifiers = NSEvent.modifierFlags
+                                    select(item, in: items, extending: modifiers.contains(.shift), toggling: modifiers.contains(.command))
+                                }
+                                .help(model.query.showsLocation ? "\(path(for: item))  ›  \(item.name)" : item.name)
                                 .contextMenu { actions(selected ? model.selection : [item.id]) }
                                 .accessibilityElement(children: .combine)
                                 .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
@@ -189,16 +203,18 @@ extension DriveWorkspace {
                     let selected = lastSelection.flatMap { model.selection.contains($0) ? $0 : nil } ?? model.selected?.id
                     let current = items.firstIndex { $0.id == selected }
                     let next = current.map { min(max(0, $0 + delta), items.count - 1) } ?? 0
-                    select(items[next], in: items)
+                    select(items[next], in: items, extending: press.modifiers.contains(.shift))
                     scroll.scrollTo(items[next].id)
                     return .handled
                 }
                 .onKeyPress(keys: ["a"]) { press in
                     guard press.modifiers.contains(.command), !searching else { return .ignored }
                     model.selection = Set(items.map(\.id))
+                    selectionAnchor = items.first?.id
+                    lastSelection = items.last?.id
                     return .handled
                 }
-                .onExitCommand { model.selection = []; lastSelection = nil }
+                .onExitCommand { model.selection = []; lastSelection = nil; selectionAnchor = nil }
             }
         }
     }
@@ -226,14 +242,18 @@ extension DriveWorkspace {
         }
     }
 
-    private func select(_ item: DriveItem, in items: [DriveItem]) {
-        if NSEvent.modifierFlags.contains(.command) {
+    private func select(_ item: DriveItem, in items: [DriveItem], extending: Bool, toggling: Bool = false) {
+        let anchor = selectionAnchor.flatMap { model.selection.contains($0) ? $0 : nil } ?? model.selected?.id
+        if toggling {
             if !model.selection.insert(item.id).inserted { model.selection.remove(item.id) }
-        } else if NSEvent.modifierFlags.contains(.shift), let lastSelection,
-                  let start = items.firstIndex(where: { $0.id == lastSelection }),
-                  let end = items.firstIndex(of: item) {
-            model.selection = Set(items[min(start, end)...max(start, end)].map(\.id))
-        } else { model.selection = [item.id] }
+            selectionAnchor = item.id
+        } else if extending, let anchor, let range = DriveGridRange.ids(from: anchor, through: item.id, in: items) {
+            model.selection = range
+            selectionAnchor = anchor
+        } else {
+            model.selection = [item.id]
+            selectionAnchor = item.id
+        }
         lastSelection = item.id
     }
 
@@ -243,7 +263,7 @@ extension DriveWorkspace {
     }
 
     private var emptyView: some View {
-        let filtered = !model.query.term.isEmpty || model.query.filter != .all
+        let filtered = !model.query.term.isEmpty || model.query.hasFilters
         let section = model.query.section
         let title: String = switch section {
         case .files where model.readOnly: "This shared folder is empty"
@@ -264,10 +284,17 @@ extension DriveWorkspace {
         return ContentUnavailableView {
             Label(filtered ? "No matching items" : title, systemImage: filtered ? "magnifyingglass" : section.icon)
         } description: {
-            Text(filtered ? "Try another name or remove the file type filter." : hint)
+            Text(filtered ? "Try another name or broaden your search." : hint)
         } actions: {
             if filtered {
-                Button("Clear Filters") { model.query.search = ""; model.query.filter = .all }
+                if model.query.scopedFolder != nil {
+                    Button("Search All Files") { model.query.searchInFolder = false }.buttonStyle(.borderedProminent)
+                }
+                if model.query.hasFilters {
+                    Button("Clear Filters") { model.query.clearFilters() }
+                } else {
+                    Button("Clear Search") { model.query.search = "" }
+                }
             } else if model.canAdd {
                 HStack {
                     Button(model.account == nil ? "Choose Files…" : "Upload Files…") { chooseFiles() }.buttonStyle(.borderedProminent)
@@ -291,8 +318,12 @@ extension DriveWorkspace {
                 Text(busy + "…")
                 Button("Cancel") { model.cancel() }.buttonStyle(.link)
             } else {
-                Text("\(visible.count) \(visible.count == 1 ? "item" : "items")")
-                if !model.selection.isEmpty { Text("·  \(model.selection.count) selected") }
+                if !compactControls || model.selection.isEmpty {
+                    Text("\(visible.count) \(visible.count == 1 ? "item" : "items")").monospacedDigit()
+                }
+                if !model.selection.isEmpty {
+                    Text("\(compactControls ? "" : "·  ")\(model.selection.count) selected").monospacedDigit()
+                }
                 Spacer()
                 if model.account != nil && !model.readOnly {
                     Button {
@@ -339,12 +370,25 @@ extension DriveWorkspace {
             }
         }
         .font(.callout).foregroundStyle(.secondary)
+        .labelStyle(DriveStatusLabelStyle(compact: compactControls && model.account != nil))
         .padding(.horizontal, 18).frame(height: 34)
     }
 
     @ViewBuilder
     private var finderStatusControl: some View {
         DriveFinderStatusButton(model: model)
+    }
+}
+
+private struct DriveStatusLabelStyle: LabelStyle {
+    let compact: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        if compact {
+            Label(configuration).labelStyle(.iconOnly)
+        } else {
+            Label(configuration).labelStyle(.titleAndIcon)
+        }
     }
 }
 

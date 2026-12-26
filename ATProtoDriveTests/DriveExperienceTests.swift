@@ -29,6 +29,104 @@ struct DriveExperienceTests {
         #expect(share.items[hidden.id] == nil)
     }
 
+    @Test func folderSearchIncludesDescendantsAndKeepsOtherSectionsIndependent() throws {
+        var catalog = DriveCatalog()
+        let parent = try catalog.createFolder(named: "Trip", parent: nil)
+        let child = try catalog.createFolder(named: "Notes", parent: parent)
+        let deleted = try catalog.createFolder(named: "Removed", parent: child)
+        let direct = DriveItem(parent: parent, name: "Trip.txt", kind: .file)
+        let nested = DriveItem(parent: child, name: "Trip.md", kind: .file)
+        let other = DriveItem(name: "Trip.csv", kind: .file)
+        let hidden = DriveItem(parent: deleted, name: "Trip.jpg", kind: .file)
+        for item in [direct, nested, other, hidden] { try catalog.insert(item) }
+        try catalog.trash([deleted])
+        try catalog.star([other.id], value: true)
+        var query = DriveQuery(folder: parent, search: " trip ")
+        #expect(query.results(in: catalog).count == 4)
+        query.searchInFolder = true
+        #expect(Set(query.results(in: catalog).map(\.id)) == [direct.id, nested.id])
+        query.search = " "
+        #expect(query.results(in: catalog).map(\.id) == [child, direct.id])
+        query.search = "trip"
+        query.section = .starred
+        #expect(query.results(in: catalog).map(\.id) == [other.id])
+    }
+
+    @Test func detailFiltersCombineWithTypeAndResetWithoutChangingOrderOrScope() throws {
+        var catalog = DriveCatalog()
+        let parent = try catalog.createFolder(named: "Reports", parent: nil)
+        let large = DriveVersion(size: 10_000_000, blocks: [])
+        let small = DriveVersion(size: 9_999_999, blocks: [])
+        let report = DriveItem(parent: parent, name: "Annual.txt", kind: .file, versions: [large, small])
+        let image = DriveItem(parent: parent, name: "Annual.jpg", kind: .file, versions: [large])
+        for item in [report, image] { try catalog.insert(item) }
+        try catalog.star([image.id], value: true)
+        var query = DriveQuery(folder: parent, search: "Annual", filter: .documents, criterion: .versions,
+                               searchInFolder: true, sort: .size, ascending: false)
+        #expect(query.results(in: catalog).map(\.id) == [report.id])
+        query.criterion = .large
+        #expect(query.results(in: catalog).isEmpty)
+        query.filter = .all
+        #expect(query.results(in: catalog).map(\.id) == [image.id])
+        query.criterion = .starred
+        #expect(query.results(in: catalog).map(\.id) == [image.id])
+        query.clearFilters()
+        #expect(!query.hasFilters)
+        #expect(query.scopedFolder == parent)
+        #expect(query.term == "Annual")
+        #expect(query.results(in: catalog).map(\.id) == [image.id, report.id])
+    }
+
+    @Test func gridRangeFollowsVisibleOrderInEitherDirection() {
+        let items = (1...5).map { DriveItem(name: "\($0).txt", kind: .file) }
+        let anchor = items[2].id
+        #expect(DriveGridRange.ids(from: anchor, through: items[4].id, in: items) == Set(items[2...].map(\.id)))
+        #expect(DriveGridRange.ids(from: anchor, through: items[1].id, in: items) == Set(items[1...2].map(\.id)))
+        #expect(DriveGridRange.ids(from: anchor, through: anchor, in: items) == [anchor])
+        #expect(DriveGridRange.ids(from: UUID(), through: anchor, in: items) == nil)
+    }
+
+    @MainActor @Test func groupSelectionSavesOncePreservesHistoryAndRejectsConflicts() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        let original = browser.catalog
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let reading = try #require(browser.visible.first { $0.name == "Reading list.md" })
+        let ids: Set<UUID> = [brief.id, reading.id]
+        browser.query.filter = .documents
+        browser.prepareGroup(ids)
+        @MainActor func finish() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while browser.busy != nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            #expect(browser.busy == nil)
+        }
+        browser.group(ids, in: nil, named: "Design")
+        try await finish()
+        #expect(browser.problem != nil)
+        #expect(try await library.disk.load() == original)
+        #expect(browser.dialog != nil)
+        browser.group(ids, in: nil, named: "Reference")
+        try await finish()
+        #expect(browser.problem == nil)
+        #expect(browser.dialog == nil)
+        #expect(browser.query.filter == .all)
+        let group = try #require(browser.selected)
+        #expect(group.name == "Reference")
+        let saved = try await library.disk.load()
+        #expect(saved.revision == original.revision + 1)
+        #expect(saved.items[brief.id]?.parent == group.id)
+        #expect(saved.items[brief.id]?.versions == brief.versions)
+        #expect(saved.items[reading.id]?.parent == group.id)
+        #expect(saved.items[reading.id]?.starred == true)
+        browser.query.search = "Project"
+        browser.prepareGroup(ids)
+        #expect(browser.dialog == nil)
+    }
+
     @MainActor @Test func driveCommandsReachOnlyTheWindowThatProvidesThem() async {
         let first = BrowserSession(selectedSource: .global(.localDrive))
         let other = BrowserSession(selectedSource: .global(.localDrive))

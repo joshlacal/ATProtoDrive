@@ -40,9 +40,23 @@ enum DriveFilter: String, CaseIterable, Identifiable {
         case .folders: return item.isFolder
         case .images: return item.contentType.conforms(to: .image)
         case .documents: return item.contentType.conforms(to: .text) || item.contentType.conforms(to: .pdf)
-            || ["docx", "xlsx", "pptx", "pages", "numbers", "key", "odt"].contains(item.fileExtension)
+            || ["md", "csv", "docx", "xlsx", "pptx", "pages", "numbers", "key", "odt"].contains(item.fileExtension)
         case .media: return item.contentType.conforms(to: .audiovisualContent)
         case .archives: return item.contentType.conforms(to: .archive) || item.fileExtension == DriveArchive.fileExtension
+        }
+    }
+}
+
+enum DriveCriterion: String, CaseIterable, Identifiable {
+    case any = "Any item", starred = "Starred", versions = "With earlier versions", large = "10 MB or larger"
+    var id: Self { self }
+
+    func matches(_ item: DriveItem) -> Bool {
+        switch self {
+        case .any: true
+        case .starred: item.starred
+        case .versions: item.versions.count > 1
+        case .large: (item.current?.size ?? 0) >= 10_000_000
         }
     }
 }
@@ -71,10 +85,21 @@ struct DriveQuery: Equatable {
     var section: DriveSection = .files
     var search = ""
     var filter: DriveFilter = .all
+    var criterion: DriveCriterion = .any
+    var searchInFolder = false
     var sort: DriveSort = .name
     var ascending = true
 
     var term: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var hasFilters: Bool { filter != .all || criterion != .any }
+    var showsLocation: Bool { section != .files || !term.isEmpty }
+    var scopedFolder: UUID? { section == .files && searchInFolder && !term.isEmpty ? folder : nil }
+
+    mutating func clearFilters() {
+        filter = .all
+        criterion = .any
+    }
 
     var sortOrder: [DriveOrder] {
         get { [DriveOrder(field: sort, order: ascending ? .forward : .reverse)] }
@@ -86,8 +111,9 @@ struct DriveQuery: Equatable {
     }
 
     func results(in catalog: DriveCatalog) -> [DriveItem] {
-        let text = term
+        let text = term, scope = scopedFolder
         let items = catalog.items.values.filter { item in
+            if !text.isEmpty && !item.name.localizedStandardContains(text) { return false }
             switch section {
             case .trash:
                 guard item.trashedAt != nil, !catalog.ancestors(of: item).contains(where: { $0.trashedAt != nil }) else { return false }
@@ -95,9 +121,12 @@ struct DriveQuery: Equatable {
                 if section == .files && text.isEmpty && item.parent != folder { return false }
                 if section == .starred && !item.starred { return false }
                 if section == .recent && item.isFolder { return false }
-                guard !catalog.isTrashed(item) else { return false }
+                if item.trashedAt != nil { return false }
+                let ancestors = catalog.ancestors(of: item)
+                if let scope, !ancestors.contains(where: { $0.id == scope }) { return false }
+                if ancestors.contains(where: { $0.trashedAt != nil }) { return false }
             }
-            return (text.isEmpty || item.name.localizedStandardContains(text)) && filter.matches(item)
+            return criterion.matches(item) && filter.matches(item)
         }
         let comparator = DriveOrder(field: sort, order: ascending ? .forward : .reverse)
         return items.sorted { a, b in
@@ -112,12 +141,14 @@ struct DriveQuery: Equatable {
 
 enum DriveDialog: Identifiable {
     case newFolder, rename(DriveItem), move, document(DriveItem?, String), versions(DriveItem)
+    case group(Set<UUID>, parent: UUID?)
     case usage(DriveUsage)
     case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, finderSync, encryption
     case finderUpdate(DriveFinderUpdate)
     var id: String {
         switch self {
         case .newFolder: "newFolder"
+        case .group: "group"
         case .rename: "rename"
         case .move: "move"
         case .document: "document"
@@ -475,6 +506,7 @@ final class DriveBrowser {
             var draft = before
             let selected = try change(&draft)
             let after = try await target.save(draft)
+            if case .group = self.dialog { self.query.clearFilters() }
             self.apply(DriveChange(after, selected))
             self.dialog = nil
         }
@@ -504,6 +536,26 @@ final class DriveBrowser {
             let subset = try await DriveArchive.selectedItems(ids, in: snapshot)
             try Task.checkCancellation()
             self.dialog = .backupSelection(subset)
+        }
+    }
+
+    func prepareGroup(_ ids: Set<UUID>) {
+        guard canAdd, !ids.isEmpty, dialog == nil else { return }
+        selection = ids
+        dialog = .group(ids, parent: query.folder)
+    }
+
+    /// The catalog draft is saved once. A collision or invalid move leaves the
+    /// original folder and all of its children intact.
+    func group(_ ids: Set<UUID>, in parent: UUID?, named name: String) {
+        guard canAdd, !ids.isEmpty, query.folder == parent else { return }
+        update("Organizing selection") { catalog in
+            for id in ids {
+                guard let item = catalog.items[id], item.parent == parent else { throw DriveError.invalidLocation }
+            }
+            let folder = try catalog.createFolder(named: name, parent: parent)
+            try catalog.move(ids, into: folder)
+            return [folder]
         }
     }
 
