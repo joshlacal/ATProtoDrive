@@ -10,6 +10,43 @@
     /// ephemeral sample are used. Recovery codes are never shown in attachments.
     final class DrivePresentationTests: XCTestCase {
         @MainActor
+        func testActivityWindow() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let suite = "ATProtoDrive.Activity." + UUID().uuidString
+            let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { preferences.removePersistentDomain(forName: suite) }
+            let queue = TransferQueue.inMemory()
+            queue.seedActivitySample()
+            let root = MainWindowView(
+                session: BrowserSession(selectedSource: .global(.localActivity)),
+                publicRepositoryStore: PublicRepositoryStore(service: FixturePublicRepositoryService(),
+                                                             blobService: FixturePublicBlobService()),
+                recentRepositoryStore: RecentRepositoryStore(persistence: MemoryRecentRepositoryPersistence())
+            )
+            .defaultAppStorage(preferences)
+            .environment(AccountStore(userDefaults: preferences))
+            .environment(DriveLibrary(root: folder.root.appendingPathComponent("Drive"), isSample: true))
+            .environment(BackupStore(rootDirectory: folder.root.appendingPathComponent("Backups")))
+            .environment(queue)
+
+            let view = NSHostingView(rootView: root)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1160, height: 720),
+                                  styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = view
+            window.appearance = NSAppearance(named: .aqua)
+            window.center()
+            window.orderBack(nil)
+            try await capture(view, name: "Activity Light")
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.setContentSize(NSSize(width: 620, height: 740))
+            try await capture(view, name: "Activity Dark")
+        }
+
+        @MainActor
         func testDriveWindowAndBackupPrompts() async throws {
             try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
             let folder = try DriveTestDirectory()
