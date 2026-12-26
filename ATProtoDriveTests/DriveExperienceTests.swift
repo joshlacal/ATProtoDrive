@@ -377,10 +377,11 @@ extension DriveExperienceTests {
         let missing = DriveVersion(size: 1, blocks: [DriveFormat.digest(Data([0]))])
         #expect(await disk.inspectorPreview(missing) == nil)
         let manager = FileManager.default
+        let diskRoot = await disk.root
         let symlink = directory.root.appendingPathComponent("Alias")
-        try manager.createSymbolicLink(at: symlink, withDestinationURL: disk.root)
+        try manager.createSymbolicLink(at: symlink, withDestinationURL: diskRoot)
         #expect(await DiskDriveStorage(root: symlink).inspectorPreview(version) == nil)
-        let object = disk.root.appendingPathComponent("Objects").appendingPathComponent(key)
+        let object = diskRoot.appendingPathComponent("Objects").appendingPathComponent(key)
         try Data(repeating: 65, count: DriveTextPreview.maximumBytes + 1).write(to: object)
         #expect(await disk.inspectorPreview(version) == nil)
         try Data(repeating: 65, count: data.count).write(to: object)
