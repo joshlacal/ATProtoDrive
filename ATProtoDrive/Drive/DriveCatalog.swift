@@ -293,6 +293,33 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         return item
     }
 
+    /// A leading slash means this catalog's root. Resolve only when submitted,
+    /// using the same case and Unicode rules as folder creation.
+    func resolveFolder(_ path: String, from current: UUID?) throws -> UUID? {
+        guard !path.isEmpty, path.utf8.count <= 256 * DriveFormat.maximumDepth else {
+            throw DriveError.invalidLocation
+        }
+        var parent = path.hasPrefix("/") ? nil : try folder(current)?.id
+        let components = path.split(separator: "/")
+        guard components.count <= DriveFormat.maximumDepth else { throw DriveError.invalidLocation }
+        if components.isEmpty { return nil }
+        let children = Dictionary(grouping: items.values.lazy.filter { $0.isFolder && $0.trashedAt == nil }, by: \.parent)
+        for component in components {
+            if component == "." { continue }
+            if component == ".." {
+                guard let id = parent else { throw DriveError.invalidLocation }
+                parent = items[id]?.parent
+                continue
+            }
+            let key = DriveFormat.nameKey(String(component))
+            guard let next = children[parent]?.first(where: { DriveFormat.nameKey($0.name) == key }) else {
+                throw DriveError.invalidLocation
+            }
+            parent = next.id
+        }
+        return parent
+    }
+
     func roots(of selection: Set<UUID>) throws -> [DriveItem] {
         guard !selection.isEmpty else { throw DriveError.noSelection }
         return try selection.compactMap { id in
