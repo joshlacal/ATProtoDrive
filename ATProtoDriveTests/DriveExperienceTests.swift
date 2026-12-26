@@ -311,6 +311,20 @@ struct DriveExperienceTests {
 }
 
 extension DriveExperienceTests {
+    @Test func documentIdentityKeepsHistoryOpenWhenStarChangesAndResetsForNewContents() {
+        let empty = DriveVersion(size: 0, blocks: [])
+        var item = DriveItem(name: "Notes.md", kind: .file, versions: [empty, DriveVersion(size: 0, blocks: [])])
+        let original = DriveInspectorDocumentID(item)
+        item.starred.toggle()
+        item.modified = .distantFuture
+        #expect(DriveInspectorDocumentID(item) == original)
+        item.name = "Notes.dat"
+        #expect(DriveInspectorDocumentID(item) != original)
+        item.name = "Notes.md"
+        item.versions.append(DriveVersion(size: 0, blocks: []))
+        #expect(DriveInspectorDocumentID(item) != original)
+    }
+
     @Test func inspectorCountsCurrentListedBytesAndHistorySeparately() {
         let folder = DriveItem(name: "Folder", kind: .folder)
         let text = DriveItem(name: "Notes.txt", kind: .file,
