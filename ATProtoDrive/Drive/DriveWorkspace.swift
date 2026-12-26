@@ -288,7 +288,11 @@ struct DriveWorkspace: View {
                     } primaryAction: {
                         chooseFiles()
                     }
-                    .menuStyle(.button).fixedSize().disabled(!model.canAdd)
+                    // AppKit caches the split button's initial icon-only width during window restoration.
+                    .menuStyle(.button)
+                    .id(compactControls)
+                    .frame(width: compactControls ? 50 : 114)
+                    .disabled(!model.canAdd)
                     .help("Choose files or folders (⌘U). Use the arrow to compare changes with Finder (⌥⌘U).")
                 }
                 Menu {
