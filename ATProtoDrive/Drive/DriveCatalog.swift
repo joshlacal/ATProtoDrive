@@ -177,6 +177,36 @@ struct DriveItem: Codable, Hashable, Identifiable, Sendable {
         self.versions = versions
     }
 
+    /// Pending restores from older clients can point to other pending restores. Resolve each
+    /// link once, within its file. A source outside this history may still have a cached list.
+    func resolvingCopySources() throws -> Self {
+        guard versions.contains(where: { $0.copyOf != nil }) else { return self }
+        var byID: [UUID: DriveVersion] = [:]
+        for version in versions {
+            guard byID.updateValue(version, forKey: version.id) == nil else { throw DriveError.invalidData }
+        }
+        var resolved: [UUID: UUID] = [:]
+        var item = self
+        item.versions = try versions.map { version in
+            guard let source = version.copyOf else { return version }
+            var id = source
+            var path: Set<UUID> = [version.id]
+            while let previous = byID[id] {
+                guard previous.size == version.size, path.insert(id).inserted else { throw DriveError.invalidData }
+                guard let next = previous.copyOf else { break }
+                if let origin = resolved[id] {
+                    id = origin
+                    break
+                }
+                id = next
+            }
+            for visited in path { resolved[visited] = id }
+            guard id != source else { return version }
+            return DriveVersion(id: version.id, date: version.date, size: version.size, blocks: version.blocks, copyOf: id)
+        }
+        return item
+    }
+
     var isFolder: Bool { kind == .folder }
     var current: DriveVersion? { versions.last }
     var fileExtension: String { (name as NSString).pathExtension.lowercased() }
@@ -305,6 +335,12 @@ struct DriveCatalog: Codable, Equatable, Sendable {
             copy.items[id]?.versions = try item.versions.map(change)
         }
         return copy
+    }
+
+    func resolvingCopySources() throws -> Self {
+        var result = self
+        result.items = try items.mapValues { try $0.resolvingCopySources() }
+        return result
     }
 
     func unlisted() -> DriveCatalog {
@@ -561,7 +597,11 @@ struct DriveCatalog: Codable, Equatable, Sendable {
     }
 
     mutating func restoreVersion(_ versionID: UUID, of id: UUID) throws {
-        guard let old = items[id]?.versions.first(where: { $0.id == versionID }) else { throw DriveError.missing }
-        try addVersion(DriveVersion(size: old.size, blocks: old.blocks, copyOf: old.blocks == nil ? old.id : nil), to: id)
+        guard let old = try items[id]?.resolvingCopySources().versions.first(where: { $0.id == versionID }) else {
+            throw DriveError.missing
+        }
+        // An offline restore may still have no block list of its own. Keep the source the server knows.
+        let source = old.blocks == nil ? (old.copyOf ?? old.id) : nil
+        try addVersion(DriveVersion(size: old.size, blocks: old.blocks, copyOf: source), to: id)
     }
 }

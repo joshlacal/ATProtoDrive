@@ -131,6 +131,23 @@ struct DriveMergeTests {
         #expect(stale.catalog.items.count == 4)
     }
 
+    @Test func returningARestoreUsesTheAvailableList() throws {
+        let sample = try Sample()
+        var local = sample.base.unlisted()
+        let original = try #require(local.items[sample.note]?.versions.first)
+        try local.restoreVersion(original.id, of: sample.note)
+        let restored = try #require(local.items[sample.note]?.current)
+
+        for cached in [original.id, restored.id] {
+            let result = try merge(sample, local, sample.deleting(sample.note)) { version in
+                version.id == cached || version.copyOf == cached
+            }
+            let returned = try #require(result.catalog.items.values.first { $0.name == "Note.txt" })
+            #expect(result.dropped.isEmpty)
+            #expect(returned.current?.copyOf == cached)
+        }
+    }
+
     @Test func throwingAwayAFileTwiceIsNotAnEdit() throws {
         let sample = try Sample()
         var trashed = sample.base
