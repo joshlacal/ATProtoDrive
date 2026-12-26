@@ -271,6 +271,24 @@ struct DriveExperienceTests {
         #expect(!queue.canRetry(jobID: jobID))
     }
 
+    @MainActor @Test func newTextDocumentClearsOnlyAnEarlierProblem() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.problem = "Earlier failure"
+        browser.newTextDocument()
+        #expect(browser.problem == nil)
+        guard case .document(nil, "") = browser.dialog else {
+            Issue.record("Expected a new blank document")
+            return
+        }
+        browser.problem = "Current failure"
+        browser.newTextDocument()
+        #expect(browser.problem == "Current failure")
+    }
+
     @MainActor @Test func newDocumentsProtectNameChangesAndValidateTheFinalFilename() {
         let draft = DriveTextDraft(item: nil, value: "")
         #expect(!draft.changed && draft.canSave)

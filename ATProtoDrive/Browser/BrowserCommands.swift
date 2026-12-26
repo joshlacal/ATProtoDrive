@@ -47,11 +47,14 @@ public struct BrowserCommands: Commands {
             .keyboardShortcut("k", modifiers: .command)
             .disabled(editor != nil || session == nil || session?.isLocationPickerPresented == true)
 
-            Button("Go to Folder…") {
-                folderBrowser?.dialog = .goToFolder
+            // In an editor, ⇧⌘G is the standard Find Previous shortcut.
+            if editor == nil {
+                Button("Go to Folder…") {
+                    folderBrowser?.dialog = .goToFolder
+                }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .disabled(folderBrowser == nil || session?.isLocationPickerPresented == true)
             }
-            .keyboardShortcut("g", modifiers: [.command, .shift])
-            .disabled(folderBrowser == nil || session?.isLocationPickerPresented == true)
 
             Divider()
             ForEach(DriveSidebarProjection.rows(accounts: [], openedRepositories: [])) { row in
@@ -106,6 +109,12 @@ public struct BrowserCommands: Commands {
             }
             .keyboardShortcut("f", modifiers: .command)
             .disabled(editor == nil && focusSearchAction == nil)
+            if let editor {
+                Button("Find Next") { editor.requestFind(.next) }
+                    .keyboardShortcut("g", modifiers: .command)
+                Button("Find Previous") { editor.requestFind(.previous) }
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+            }
         }
     }
 }

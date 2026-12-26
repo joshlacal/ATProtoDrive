@@ -224,7 +224,9 @@ final class DriveTextDraft {
     var query = "" {
         didSet { if oldValue != query { resetFind() } }
     }
+    enum FindAction { case show, next, previous }
     private(set) var findRequest = 0
+    private(set) var findAction: FindAction = .show
     private(set) var noMatch = false
     @ObservationIgnored private var match: Range<String.Index>?
 
@@ -259,7 +261,10 @@ final class DriveTextDraft {
 
     var canSave: Bool { validation == nil && (item == nil || changed) }
 
-    func requestFind() { findRequest &+= 1 }
+    func requestFind(_ action: FindAction = .show) {
+        findAction = action
+        findRequest &+= 1
+    }
 
     private func resetFind() {
         match = nil
@@ -337,9 +342,9 @@ struct DriveDocumentEditor: View {
                     if draft.noMatch { Text("No matches").foregroundStyle(.secondary) }
                     Group {
                         Button("Previous Match", systemImage: "chevron.up") { find(backwards: true) }
-                            .help("Previous Match")
+                            .help("Previous Match (⇧⌘G)")
                         Button("Next Match", systemImage: "chevron.down") { find() }
-                            .help("Next Match (Return)")
+                            .help("Next Match (⌘G or Return)")
                     }
                     .labelStyle(.iconOnly).disabled(draft.query.isEmpty)
                     Button("Done") { finding = false; focus = .body }
@@ -378,7 +383,10 @@ struct DriveDocumentEditor: View {
         .interactiveDismissDisabled(draft.changed || model.busy != nil)
         .focusedSceneValue(\.driveTextDraft, draft)
         .onAppear { focus = draft.item == nil ? .name : .body }
-        .onChange(of: draft.findRequest) { showFind() }
+        .onChange(of: draft.findRequest) {
+            showFind()
+            if draft.findAction != .show { find(backwards: draft.findAction == .previous) }
+        }
         .alert("Discard unsaved changes?", isPresented: $confirmingDiscard) {
             Button("Keep Editing", role: .cancel) { focus = resumeFocus ?? .body }
                 .keyboardShortcut(.defaultAction)

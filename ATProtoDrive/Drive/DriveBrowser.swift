@@ -613,6 +613,12 @@ final class DriveBrowser {
         }
     }
 
+    func newTextDocument() {
+        guard canAdd, dialog == nil else { return }
+        problem = nil
+        dialog = .document(nil, "")
+    }
+
     func saveTextCopy(_ text: String, name: String) {
         guard !readOnly else { return }
         let folder = query.folder, target = storage
