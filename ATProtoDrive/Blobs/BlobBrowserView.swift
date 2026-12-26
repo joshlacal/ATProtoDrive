@@ -9,6 +9,7 @@ public struct BlobBrowserView: View {
 
     @FocusState private var isSearchFocused: Bool
     @State private var searchInput = ""
+    @State private var isCompact = false
     @State private var sortOrder: [KeyPathComparator<BlobTableItem>] = [
         KeyPathComparator(\.suggestedFilename, order: .forward)
     ]
@@ -34,30 +35,27 @@ public struct BlobBrowserView: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            BrowserTableShell(state: store.loadState, retry: {
-                Task { await store.reload() }
-            }) { snapshot in
-                browserContent(snapshot)
+        BrowserTableShell(state: store.loadState, retry: {
+            Task { await store.reload() }
+        }) { snapshot in
+            let surface = BlobBrowserPresentation.surface(blobs: snapshot.blobs, query: session.searchQuery)
+            VStack(spacing: 0) {
+                browserContent(surface, snapshot: snapshot)
+                footer(visibleCount: surface.visibleCount)
             }
-            footer
         }
-        .searchable(text: $searchInput, prompt: Text("Search files by CID, MIME type, or metadata token"))
+        .onGeometryChange(for: Bool.self) { $0.size.width < 820 } action: { isCompact = $0 }
+        .searchable(text: $searchInput, prompt: Text("File name, CID or type"))
         .searchFocused($isSearchFocused)
-        .focusedSceneValue(\.browserFocusSearchAction, BrowserFocusSearchAction {
-            isSearchFocused = true
-        })
+        .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
+        .onChange(of: session.driveFindToken) { isSearchFocused = true }
         .onChange(of: searchInput) { _, value in
             session.searchQuery = SearchQueryParser.parse(value)
             pruneSelectionToVisibleItems()
         }
-        .onChange(of: store.snapshot.blobs) { _, blobs in
-            let pruned = BlobBrowserPresentation.prunedSelection(
-                currentSelectedReferences: session.selectedReferences,
-                repositoryScope: store.repository.scope,
-                refreshedBlobs: blobs
-            )
-            replaceSelectionIfChanged(pruned)
+        .onChange(of: store.snapshot.blobs) {
+            // A scan can change which files match, even when every identifier stays the same.
+            pruneSelectionToVisibleItems()
         }
         .onChange(of: sortOrder) { _, order in
             updateSessionSort(order)
@@ -65,25 +63,24 @@ public struct BlobBrowserView: View {
     }
 
     @ViewBuilder
-    private func browserContent(_ snapshot: BlobInventorySnapshot) -> some View {
-        switch BlobBrowserPresentation.surface(blobs: snapshot.blobs, query: session.searchQuery) {
+    private func browserContent(_ surface: BlobBrowserSurfaceState, snapshot: BlobInventorySnapshot) -> some View {
+        let coverage = BlobSearchCoverage(snapshot: snapshot, stale: store.loadState.isStale)
+        switch surface {
         case .emptyInventory:
             ContentUnavailableView(
-                "No public files",
+                coverage == .complete ? "No public files" : "No files loaded",
                 systemImage: "doc",
-                description: Text("This repository did not enumerate any public file blobs.")
+                description: Text(coverage == .complete ? "This repository lists no public files." : coverage.guidance)
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .noMatches:
             ContentUnavailableView {
-                Label("No files match this search", systemImage: "magnifyingglass")
+                Label(coverage.title, systemImage: "magnifyingglass")
             } description: {
-                Text("Try a different CID, MIME type, or filter.")
+                Text(coverage.guidance)
             } actions: {
-                Button("Clear Search") {
-                    searchInput = ""
-                    session.searchQuery = SearchQuery()
-                }
+                Button("Clear Search") { clearSearch() }
+                    .buttonStyle(.bordered)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .unsupportedTokens(let tokens):
@@ -92,10 +89,8 @@ public struct BlobBrowserView: View {
             } description: {
                 Text("Unsupported filter: \(tokens.map(\.id).joined(separator: ", ")). Use source, owner, kind, mime, or verification.")
             } actions: {
-                Button("Clear Search") {
-                    searchInput = ""
-                    session.searchQuery = SearchQuery()
-                }
+                Button("Clear Search") { clearSearch() }
+                    .buttonStyle(.bordered)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .rows(let rows):
@@ -103,45 +98,65 @@ public struct BlobBrowserView: View {
         }
     }
 
+    private func clearSearch() {
+        searchInput = ""
+        session.searchQuery = SearchQuery()
+        isSearchFocused = true
+    }
+
     private func fileTable(_ rows: [BlobTableItem]) -> some View {
         let sorted = rows.sorted(by: session.sort)
         return Table(sorted, selection: selectionBinding(items: rows), sortOrder: $sortOrder) {
             TableColumn("Suggested Name", value: \.suggestedFilename) { item in
                 Label {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 3) {
                         Text(item.suggestedFilename)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Text("Suggested from CID and MIME type")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                        if isCompact {
+                            Text(item.compactDetails)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(item.referenceSummary)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
+                    .help(item.suggestedFilename)
+                    .frame(minHeight: isCompact ? 56 : 36)
                 } icon: {
-                    Image(systemName: item.blob.fileSymbolName)
-                        .foregroundStyle(.secondary)
+                    Image(systemName: item.blob.fileSymbolName).foregroundStyle(.secondary)
                 }
             }
-            TableColumn("CID", value: \.cid) { item in
-                Text(item.cid)
-                    .font(.system(.caption, design: .monospaced))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            TableColumn("MIME Type", value: \.mimeType) { item in
-                Text(item.mimeType)
-                    .foregroundStyle(item.blob.mimeType == nil ? .secondary : .primary)
-            }
-            TableColumn("Declared Size", value: \.sizeSortValue) { item in
-                Text(item.declaredSizeLabel)
-                    .foregroundStyle(item.blob.declaredSize == nil ? .secondary : .primary)
-            }
-            TableColumn("References", value: \.referenceCount) { item in
-                Text(item.referenceCountLabel)
-                    .foregroundStyle(item.blob.referenceIndexComplete ? .primary : .secondary)
-            }
-            TableColumn("Verification", value: \.verification) { item in
-                Text(item.verification)
-                    .foregroundStyle(.secondary)
+            if !isCompact {
+                TableColumn("CID", value: \.cid) { item in
+                    Text(item.cid)
+                        .font(.system(.caption, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(item.cid)
+                }
+                TableColumn("MIME Type", value: \.mimeType) { item in
+                    Text(item.mimeType)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(item.mimeType)
+                        .foregroundStyle(item.blob.mimeType == nil ? .secondary : .primary)
+                }
+                .width(min: 120, ideal: 140)
+                TableColumn("Declared Size", value: \.sizeSortValue) { item in
+                    Text(item.declaredSizeLabel)
+                        .foregroundStyle(item.blob.declaredSize == nil ? .secondary : .primary)
+                }
+                TableColumn("References", value: \.referenceCount) { item in
+                    Text(item.referenceSummary)
+                        .foregroundStyle(item.blob.referenceIndexComplete ? .primary : .secondary)
+                        .help(item.referenceCountLabel)
+                }
+                TableColumn("Verification", value: \.verification) { item in
+                    Text(item.verification).foregroundStyle(.secondary)
+                }
+                .width(min: 110, ideal: 126)
             }
         }
         .contextMenu(forSelectionType: BlobTableItem.ID.self) { selection in
@@ -176,41 +191,57 @@ public struct BlobBrowserView: View {
     }
 
     @ViewBuilder
-    private var footer: some View {
+    private func footer(visibleCount: Int) -> some View {
         VStack(spacing: 0) {
             if let actionError {
-                InlineErrorBanner(message: actionError, actionTitle: "Dismiss") {
-                    self.actionError = nil
-                }
+                InlineErrorBanner(message: actionError, actionTitle: "Dismiss") { self.actionError = nil }
             }
-            if let failure = store.appendFailure {
-                InlineErrorBanner(message: failure.localizedDescription, actionTitle: "Retry Page") {
-                    Task { await store.retryPage() }
-                }
+            if let failure = store.appendFailure, !store.loadState.isStale {
+                InlineErrorBanner(message: failure.localizedDescription)
             }
             if let failure = store.referenceFailure {
-                InlineErrorBanner(message: failure.localizedDescription, actionTitle: "Retry Scan") {
-                    Task { await store.scanReferences() }
-                }
+                InlineErrorBanner(message: failure.localizedDescription)
             }
-            HStack(spacing: 12) {
-                pagingControls
-                Divider().frame(height: 18)
-                referenceControls
-                if let selected = selectedSingleBlob {
-                    Divider().frame(height: 18)
-                    ViewThatFits(in: .horizontal) {
-                        selectionActionControls(for: selected)
-                            .fixedSize(horizontal: true, vertical: false)
-                        selectionActionControls(for: selected)
-                            .labelStyle(.iconOnly)
+            Divider()
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 10) {
+                    let total = store.snapshot.blobs.count
+                    Text(visibleCount == total ? (total == 1 ? "1 file listed" : "\(total) files listed") : "\(visibleCount) of \(total) shown")
+                        .monospacedDigit()
+                    if !isCompact {
+                        Text("Metadata only").foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    if !isCompact {
+                        pagingControls
+                        referenceControls
+                    }
+                    if let selected = selectedSingleBlob {
+                        ViewThatFits(in: .horizontal) {
+                            selectionActionControls(for: selected).fixedSize()
+                            selectionActionControls(for: selected).labelStyle(.iconOnly)
+                        }
                     }
                 }
-                Spacer()
-                completionSummary
+                if isCompact {
+                    HStack(spacing: 8) {
+                        pagingControls
+                        Spacer(minLength: 0)
+                        referenceControls
+                    }
+                }
+                if store.isScanningReferences {
+                    let progress = store.referenceProgress
+                    Text("\(progress.collectionsScanned) collections · \(progress.recordsScanned) records · \(progress.referencesFound) references")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if !store.snapshot.referenceScanComplete && !store.snapshot.blobs.isEmpty && visibleCount > 0 {
+                    Text("Scan public records to find file types and sizes without downloading files.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
             .background(.bar)
         }
     }
@@ -256,17 +287,15 @@ public struct BlobBrowserView: View {
     @ViewBuilder
     private var pagingControls: some View {
         if store.isLoadingPage {
-            ProgressView().controlSize(.small)
-            Text("Loading files…").font(.subheadline).foregroundStyle(.secondary)
+            ProgressView().controlSize(.small).accessibilityLabel("Loading files")
         } else if store.canRetryPage {
             Button("Retry Page") { Task { await store.retryPage() } }
-                .buttonStyle(.bordered)
         } else if store.canLoadMore {
             Button("Load More") { Task { await store.loadMore() } }
-                .buttonStyle(.bordered)
-        } else {
-            Text(store.snapshot.blobEnumerationComplete ? "All blob pages loaded" : "Blob enumeration pending")
-                .font(.subheadline)
+                .help("Load the next page and keep the current search")
+        } else if store.snapshot.blobEnumerationComplete && !store.loadState.isStale {
+            Text("All pages loaded")
+                .font(.caption)
                 .foregroundStyle(.secondary)
         }
     }
@@ -274,34 +303,12 @@ public struct BlobBrowserView: View {
     @ViewBuilder
     private var referenceControls: some View {
         if store.isScanningReferences {
-            ProgressView().controlSize(.small)
-            Text("\(store.referenceProgress.collectionsScanned) collections · \(store.referenceProgress.recordsScanned) records · \(store.referenceProgress.referencesFound) references")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-            Button("Cancel") { store.cancelReferenceScan() }
-                .buttonStyle(.bordered)
-        } else {
-            Button(store.referenceFailure == nil ? "Scan References" : "Retry Scan") {
-                Task { await store.scanReferences() }
-            }
-            .buttonStyle(.bordered)
+            Button("Cancel Scan") { store.cancelReferenceScan() }
+        } else if !store.snapshot.blobs.isEmpty {
+            let title = store.referenceFailure != nil ? "Retry Scan" : store.snapshot.referenceScanComplete ? "Scan Again" : "Scan References"
+            Button(title) { Task { await store.scanReferences() } }
+                .help("Look for references, file types and declared sizes in public records")
         }
-    }
-
-    private var completionSummary: some View {
-        Text(completionSummaryText)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-    }
-
-    private var completionSummaryText: String {
-        if store.loadState.isStale {
-            return "Showing previous file inventory · refresh failed"
-        }
-        if store.snapshot.isComplete {
-            return "Inventory and reference scan complete"
-        }
-        return "Metadata only · file bytes not fetched"
     }
 
     private func isPublicBlob(_ blob: BlobDescriptor) -> Bool {
