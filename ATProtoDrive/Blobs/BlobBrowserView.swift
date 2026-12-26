@@ -39,9 +39,11 @@ public struct BlobBrowserView: View {
             Task { await store.reload() }
         }) { snapshot in
             let surface = BlobBrowserPresentation.surface(blobs: snapshot.blobs, query: session.searchQuery)
+            let coverage = BlobSearchCoverage(snapshot: snapshot, stale: store.loadState.isStale)
+            let recovery = surface == .noMatches || surface == .emptyInventory ? coverage : nil
             VStack(spacing: 0) {
-                browserContent(surface, snapshot: snapshot)
-                footer(visibleCount: surface.visibleCount)
+                browserContent(surface, coverage: coverage)
+                footer(visibleCount: surface.visibleCount, recovery: recovery)
             }
         }
         .onGeometryChange(for: Bool.self) { $0.size.width < 820 } action: { isCompact = $0 }
@@ -63,15 +65,16 @@ public struct BlobBrowserView: View {
     }
 
     @ViewBuilder
-    private func browserContent(_ surface: BlobBrowserSurfaceState, snapshot: BlobInventorySnapshot) -> some View {
-        let coverage = BlobSearchCoverage(snapshot: snapshot, stale: store.loadState.isStale)
+    private func browserContent(_ surface: BlobBrowserSurfaceState, coverage: BlobSearchCoverage) -> some View {
         switch surface {
         case .emptyInventory:
-            ContentUnavailableView(
-                coverage == .complete ? "No public files" : "No files loaded",
-                systemImage: "doc",
-                description: Text(coverage == .complete ? "This repository lists no public files." : coverage.guidance)
-            )
+            ContentUnavailableView {
+                Label(coverage == .complete ? "No public files" : "No files loaded", systemImage: "doc")
+            } description: {
+                Text(coverage == .complete ? "This repository lists no public files." : coverage.guidance)
+            } actions: {
+                recoveryControl(coverage)
+            }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .noMatches:
             ContentUnavailableView {
@@ -79,6 +82,7 @@ public struct BlobBrowserView: View {
             } description: {
                 Text(coverage.guidance)
             } actions: {
+                recoveryControl(coverage)
                 Button("Clear Search") { clearSearch() }
                     .buttonStyle(.bordered)
             }
@@ -95,6 +99,19 @@ public struct BlobBrowserView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .rows(let rows):
             fileTable(rows)
+        }
+    }
+
+    @ViewBuilder
+    private func recoveryControl(_ coverage: BlobSearchCoverage) -> some View {
+        if coverage == .morePages {
+            pagingControls.buttonStyle(.borderedProminent)
+        } else if coverage == .needsReferences {
+            if store.isScanningReferences {
+                referenceControls
+            } else {
+                referenceControls.buttonStyle(.borderedProminent)
+            }
         }
     }
 
@@ -148,17 +165,20 @@ public struct BlobBrowserView: View {
                     Text(item.declaredSizeLabel)
                         .foregroundStyle(item.blob.declaredSize == nil ? .secondary : .primary)
                 }
+                .width(min: 112, ideal: 120)
                 TableColumn("References", value: \.referenceCount) { item in
                     Text(item.referenceSummary)
                         .foregroundStyle(item.blob.referenceIndexComplete ? .primary : .secondary)
                         .help(item.referenceCountLabel)
                 }
+                .width(min: 108, ideal: 120)
                 TableColumn("Verification", value: \.verification) { item in
                     Text(item.verification).foregroundStyle(.secondary)
                 }
                 .width(min: 110, ideal: 126)
             }
         }
+        .id(isCompact)
         .contextMenu(forSelectionType: BlobTableItem.ID.self) { selection in
             if let id = selection.first, let item = rows.first(where: { $0.id == id }) {
                 let isPublic = isPublicBlob(item.blob)
@@ -191,7 +211,7 @@ public struct BlobBrowserView: View {
     }
 
     @ViewBuilder
-    private func footer(visibleCount: Int) -> some View {
+    private func footer(visibleCount: Int, recovery: BlobSearchCoverage?) -> some View {
         VStack(spacing: 0) {
             if let actionError {
                 InlineErrorBanner(message: actionError, actionTitle: "Dismiss") { self.actionError = nil }
@@ -213,8 +233,8 @@ public struct BlobBrowserView: View {
                     }
                     Spacer(minLength: 0)
                     if !isCompact {
-                        pagingControls
-                        referenceControls
+                        if recovery != .morePages { pagingControls }
+                        if recovery != .needsReferences { referenceControls }
                     }
                     if let selected = selectedSingleBlob {
                         ViewThatFits(in: .horizontal) {
@@ -225,9 +245,9 @@ public struct BlobBrowserView: View {
                 }
                 if isCompact {
                     HStack(spacing: 8) {
-                        pagingControls
+                        if recovery != .morePages { pagingControls }
                         Spacer(minLength: 0)
-                        referenceControls
+                        if recovery != .needsReferences { referenceControls }
                     }
                 }
                 if store.isScanningReferences {
