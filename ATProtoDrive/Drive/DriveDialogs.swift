@@ -41,6 +41,7 @@ struct DriveDialogView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     switch dialog {
                     case .newFolder: nameEditor(nil)
+                    case .group(let ids, let parent): groupEditor(ids, in: parent)
                     case .rename(let item): nameEditor(item)
                     case .move: move
                     case .document(let item, let value): editor(item: item, value: value)
@@ -59,6 +60,41 @@ struct DriveDialogView: View {
 
     private var cancel: some View {
         Button("Cancel") { model.dialog = nil }.keyboardShortcut(.cancelAction)
+    }
+
+    private func groupEditor(_ ids: Set<UUID>, in parent: UUID?) -> some View {
+        let items = model.visible.filter { ids.contains($0.id) }
+        return VStack(alignment: .leading, spacing: 14) {
+            Label("New Folder with Selection", systemImage: "folder.badge.plus").font(.title2.weight(.semibold))
+            TextField("Folder name", text: $name)
+                .textFieldStyle(.roundedBorder).focused($nameFocused)
+                .onAppear { name = ""; nameFocused = true }
+            Text(ids.count == 1 ? "Move this item into the new folder" : "Move \(ids.count) items into the new folder")
+                .foregroundStyle(.secondary)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(items) { item in
+                        HStack(spacing: 8) {
+                            DriveIcon(item: item, size: 20)
+                            Text(item.name).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            Text(item.isFolder ? "Folder" : item.displaySize).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .padding(10)
+            }
+            .frame(height: min(180, CGFloat(items.count) * 28 + 16))
+            .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+            HStack {
+                Spacer()
+                cancel
+                Button("Create and Move") { model.group(ids, in: parent, named: name) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(items.count != ids.count || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .frame(width: 384)
     }
 
     private func nameEditor(_ item: DriveItem?) -> some View {

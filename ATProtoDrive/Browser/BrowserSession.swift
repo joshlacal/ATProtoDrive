@@ -12,6 +12,7 @@ public final class BrowserSession {
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
+    var isLocationPickerPresented = false
     public var isInspectorPresented: Bool
     public var columnVisibility: NavigationSplitViewVisibility
     public var sort: BrowserSort
@@ -73,6 +74,24 @@ public final class BrowserSession {
             return component.scope
         }
         return nil
+    }
+
+    var supportsInspector: Bool {
+        switch selectedSource {
+        case .openedPublicRepository, .account(_, .publicRecords), .account(_, .publicBlobs): true
+        default: selectedSource?.isDrive == true
+        }
+    }
+
+    /// Keep local folder history across jumps, but never revive an account
+    /// or a public repository from another source's navigation stack.
+    func goToLocation(_ source: BrowserSource) {
+        if let current = selectedSource, current.isDrive, source.isDrive,
+           (current == source || (current.isLocalDrive && source.isLocalDrive)) {
+            navigate(to: BrowserPath(source: source))
+        } else {
+            selectSource(source)
+        }
     }
 
     public var canGoBack: Bool {

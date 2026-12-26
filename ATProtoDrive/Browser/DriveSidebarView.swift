@@ -24,6 +24,16 @@ public struct DriveSidebarRow: Identifiable, Hashable, Sendable {
     public let subtitle: String?
     public let symbolName: String
     public let section: DriveSidebarSection
+    let accountHandle: String?
+
+    var locationName: String {
+        switch section {
+        case .library: "On My Mac"
+        case .account(let did): accountHandle ?? did
+        case .openedAndRecent: "Public Repository"
+        case .utilities: "Utilities"
+        }
+    }
 
     public var accountDID: String? {
         guard case .account(let did, _) = source else { return nil }
@@ -40,17 +50,38 @@ public struct DriveSidebarRow: Identifiable, Hashable, Sendable {
         title: String,
         subtitle: String? = nil,
         symbolName: String,
-        section: DriveSidebarSection
+        section: DriveSidebarSection,
+        accountHandle: String? = nil
     ) {
         self.source = source
         self.title = title
         self.subtitle = subtitle
         self.symbolName = symbolName
         self.section = section
+        self.accountHandle = accountHandle
     }
 }
 
 public enum DriveSidebarProjection {
+    static func matching(_ rows: [DriveSidebarRow], query: String) -> [DriveSidebarRow] {
+        let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        guard !terms.isEmpty else { return rows }
+        // Keep the familiar sidebar order within each group of matches.
+        var titles: [DriveSidebarRow] = []
+        var contextual: [DriveSidebarRow] = []
+        for row in rows {
+            if terms.allSatisfy({ row.title.localizedStandardContains($0) }) {
+                titles.append(row)
+            } else {
+                let fields = [row.title, row.locationName, row.subtitle, row.accountDID].compactMap { $0 }
+                if terms.allSatisfy({ term in fields.contains(where: { $0.localizedStandardContains(term) }) }) {
+                    contextual.append(row)
+                }
+            }
+        }
+        return titles + contextual
+    }
+
     public static func rows(
         accounts: [SidebarAccountSummary],
         openedRepositories: [OpenedRepositorySummary]
@@ -149,7 +180,8 @@ public enum DriveSidebarProjection {
             title: title,
             subtitle: nil,
             symbolName: symbolName,
-            section: section
+            section: section,
+            accountHandle: account.handle.isEmpty ? nil : account.handle
         )
     }
 }
@@ -170,32 +202,23 @@ public struct DriveSidebarView: View {
         }
     }
 
-    private var mergedOpenedRepositories: [OpenedRepositorySummary] {
-        var result = session.openedPublicRepositories
-        var seenIDs = Set(result.map(\.id))
-        for entry in recentRepositoryStore.entries {
-            if seenIDs.insert(entry.id).inserted {
-                result.append(entry)
-            }
-        }
-        return result
-    }
-
     private var rows: [DriveSidebarRow] {
         DriveSidebarProjection.rows(
             accounts: accountSummaries,
-            openedRepositories: mergedOpenedRepositories
+            openedRepositories: session.openedPublicRepositories + recentRepositoryStore.entries
         )
     }
 
     public var body: some View {
+        let rows = rows
         List(selection: Binding(
             get: { session.selectedSource },
             set: { newSource in
+                guard newSource != session.selectedSource else { return }
                 if let newSource {
-                    session.selectSource(newSource)
+                    session.goToLocation(newSource)
                 } else {
-                    session.selectedSource = nil
+                    session.selectSource(nil)
                 }
             }
         )) {
@@ -234,6 +257,27 @@ public struct DriveSidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 0) {
+                Divider()
+                Button {
+                    session.isLocationPickerPresented = true
+                } label: {
+                    HStack(spacing: 8) {
+                        Label("Go to Location…", systemImage: "arrow.right.circle")
+                        Spacer(minLength: 4)
+                        Text("⌘K").foregroundStyle(.secondary).accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 8)
+                    .frame(minHeight: 32)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .padding(8)
+                .help("Go to Location (⌘K)")
+            }
+            .background(.bar)
+        }
     }
 
     @ViewBuilder
@@ -241,8 +285,12 @@ public struct DriveSidebarView: View {
         Label {
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.title)
-                if let subtitle = row.subtitle {
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if let subtitle = row.subtitle, subtitle != row.title {
                     Text(subtitle)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -250,6 +298,7 @@ public struct DriveSidebarView: View {
         } icon: {
             Image(systemName: row.symbolName)
         }
+        .help(row.subtitle ?? row.title)
         .tag(row.source)
     }
 }
