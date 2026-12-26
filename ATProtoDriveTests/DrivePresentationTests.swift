@@ -165,3 +165,26 @@
         }
     }
 #endif
+
+#if DEBUG
+extension DrivePresentationTests {
+    @MainActor
+    func testLocationPicker() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
+        let locations = DriveSidebarProjection.rows(
+            accounts: [.init(did: "did:plc:example", handle: "demo.example")],
+            openedRepositories: []
+        )
+        let root = BrowserLocationList(rows: locations, current: .global(.localDrive)) { _ in }
+        let view = NSHostingView(rootView: root)
+        let window = NSWindow(contentRect: .init(origin: .zero, size: view.fittingSize),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView = view
+        window.center()
+        window.orderBack(nil)
+        try await capture(view, name: "Go to Location")
+    }
+}
+#endif
