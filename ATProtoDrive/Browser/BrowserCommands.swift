@@ -24,7 +24,12 @@ public extension FocusedValues {
     @Entry var browserFocusSearchAction: BrowserFocusSearchAction?
 }
 
+extension FocusedValues {
+    @Entry var folderBrowser: DriveBrowser?
+}
+
 public struct BrowserCommands: Commands {
+    @FocusedValue(\.folderBrowser) private var folderBrowser
     @FocusedValue(\.browserRefreshAction) private var refreshAction
     @FocusedValue(\.browserSession) private var session
     @FocusedValue(\.browserFocusSearchAction) private var focusSearchAction
@@ -39,6 +44,12 @@ public struct BrowserCommands: Commands {
             }
             .keyboardShortcut("k", modifiers: .command)
             .disabled(session == nil || session?.isLocationPickerPresented == true)
+
+            Button("Go to Folder…") {
+                folderBrowser?.dialog = .goToFolder
+            }
+            .keyboardShortcut("g", modifiers: [.command, .shift])
+            .disabled(folderBrowser == nil || session?.isLocationPickerPresented == true)
 
             Divider()
             ForEach(DriveSidebarProjection.rows(accounts: [], openedRepositories: [])) { row in

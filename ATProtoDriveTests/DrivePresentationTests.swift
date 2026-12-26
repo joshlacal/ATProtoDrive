@@ -217,6 +217,13 @@
             window.contentView = group
             window.setContentSize(group.fittingSize)
             try await capture(group, name: "New folder with selection")
+
+            model.query = DriveQuery(folder: design.id)
+            let prompt = NSHostingView(rootView: DriveFolderPrompt(model: model, location: "On My Mac · Sample") { _ in })
+            window.title = "Files"
+            window.contentView = prompt
+            window.setContentSize(prompt.fittingSize)
+            try await capture(prompt, name: "Go to Folder")
         }
 
         @MainActor
