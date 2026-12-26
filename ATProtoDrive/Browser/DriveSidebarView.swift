@@ -214,10 +214,11 @@ public struct DriveSidebarView: View {
         List(selection: Binding(
             get: { session.selectedSource },
             set: { newSource in
+                guard newSource != session.selectedSource else { return }
                 if let newSource {
-                    session.selectSource(newSource)
+                    session.goToLocation(newSource)
                 } else {
-                    session.selectedSource = nil
+                    session.selectSource(nil)
                 }
             }
         )) {

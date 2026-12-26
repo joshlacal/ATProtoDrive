@@ -109,8 +109,6 @@ struct BrowserLocationList: View {
                     .textFieldStyle(.plain)
                     .focused($searching)
                     .onSubmit { openHighlightedLocation() }
-                    .onKeyPress(.upArrow) { move(-1, in: matches); return .handled }
-                    .onKeyPress(.downArrow) { move(1, in: matches); return .handled }
                     .onChange(of: query) { highlighted = nil }
                     .accessibilityLabel("Go to Location")
                     .accessibilityHint("Use the arrow keys to choose a location and Return to open it.")
@@ -165,6 +163,8 @@ struct BrowserLocationList: View {
             .frame(height: 44)
         }
         .frame(width: 500)
+        .onKeyPress(.upArrow) { move(-1); return .handled }
+        .onKeyPress(.downArrow) { move(1); return .handled }
         .onAppear { searching = true }
     }
 
@@ -177,7 +177,8 @@ struct BrowserLocationList: View {
         }
     }
 
-    private func move(_ offset: Int, in matches: [DriveSidebarRow]) {
+    private func move(_ offset: Int) {
+        let matches = DriveSidebarProjection.matching(rows, query: query)
         guard !matches.isEmpty else { return }
         let index = matches.firstIndex { $0.source == highlighted } ?? 0
         highlighted = matches[min(max(index + offset, 0), matches.count - 1)].source
