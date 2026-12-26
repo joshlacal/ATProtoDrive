@@ -220,6 +220,39 @@
         }
 
         @MainActor
+        func testCompareVersions() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let disk = folder.disk
+            var versions: [DriveVersion] = []
+            for (index, text) in [
+                "North Atlantic field guide",
+                "North Atlantic field guide\n\nReview on Friday\nChapter 1 · Sandpipers\nChapter 2 · Gulls",
+                "North Atlantic field guide\n\nReview on Thursday\nChapter 1 · Sandpipers\nChapter 2 · Gulls\nChapter 3 · Puffins"
+            ].enumerated() {
+                let data = Data(text.utf8)
+                let key = try await disk.store(data)
+                versions.append(DriveVersion(date: Date(timeIntervalSince1970: 1_787_760_000 + Double(index * 86400)),
+                                             size: Int64(data.count), blocks: [key]))
+            }
+            let item = DriveItem(name: "Field guide.txt", kind: .file, versions: versions)
+            let view = NSHostingView(rootView: DriveVersionComparison(disk: disk, item: item, previous: versions[1], current: versions[2]))
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.title = "Compare Versions"
+            window.contentView = view
+            window.appearance = NSAppearance(named: .aqua)
+            window.center()
+            window.orderBack(nil)
+            try await capture(view, name: "Compare current")
+            window.appearance = NSAppearance(named: .darkAqua)
+            try await capture(view, name: "Compare dark")
+        }
+
+        @MainActor
         private func capture(_ view: NSView, name: String) async throws {
             // Allow the SwiftUI task to load its catalog and AppKit to lay out table rows.
             try await Task.sleep(for: .milliseconds(450))

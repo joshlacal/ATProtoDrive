@@ -82,6 +82,12 @@ struct DriveTextPreview: Equatable, Sendable {
             && (0...Int64(maximumBytes)).contains(version.size)
     }
 
+    /// The immediate predecessor can be too large even when an older version is readable.
+    static func comparisonHistory(for item: DriveItem) -> [DriveVersion] {
+        guard let current = item.current, supports(item, version: current) else { return [] }
+        return item.versions.dropLast().reversed().filter { supports(item, version: $0) }
+    }
+
     @MainActor
     static func localSource(for item: DriveItem, in model: DriveBrowser) -> DiskDriveStorage? {
         guard model.account == nil, !model.readOnly, model.query.section != .trash,
@@ -90,11 +96,16 @@ struct DriveTextPreview: Equatable, Sendable {
         return disk
     }
 
-    init?(data: Data) {
+    static func decodedText(_ data: Data) -> String? {
         guard data.count <= Self.maximumBytes, let source = String(data: data, encoding: .utf8),
               !source.unicodeScalars.contains(where: {
                   ($0.value < 32 && ![9, 10, 13].contains($0.value)) || (127...159).contains($0.value)
               }) else { return nil }
+        return source
+    }
+
+    init?(data: Data) {
+        guard let source = Self.decodedText(data) else { return nil }
         // Cap layout work even for a single very long line or combining sequence.
         let excerpt = source.unicodeScalars.prefix(512)
         text = String(excerpt) + (excerpt.endIndex == source.unicodeScalars.endIndex ? "" : "…")
@@ -102,12 +113,23 @@ struct DriveTextPreview: Equatable, Sendable {
 }
 
 extension DiskDriveStorage {
+    func inspectorPreview(_ version: DriveVersion) -> DriveTextPreview? {
+        guard let data = inspectorData(version) else { return nil }
+        return DriveTextPreview(data: data)
+    }
+
+    /// The comparison must never use a shortened excerpt as a complete document.
+    func inspectorDocument(_ version: DriveVersion) -> String? {
+        guard let data = inspectorData(version) else { return nil }
+        return DriveTextPreview.decodedText(data)
+    }
+
     /// A snippet fits in one immutable block. Restrict the synchronous read
     /// to regular, already-local bytes and verify length and digest on that fd.
-    func inspectorPreview(_ version: DriveVersion) -> DriveTextPreview? {
+    private func inspectorData(_ version: DriveVersion) -> Data? {
         guard root.isFileURL, !Task.isCancelled, version.size <= DriveTextPreview.maximumBytes,
               (try? version.validate()) != nil else { return nil }
-        guard let key = version.blocks.first else { return DriveTextPreview(data: Data()) }
+        guard let key = version.blocks.first else { return Data() }
         guard version.blocks.count == 1 else { return nil }
 
         // Darwin's policy is thread-scoped. Never suspend between set and restore.
@@ -130,6 +152,6 @@ extension DiskDriveStorage {
               fstatfs(fd, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0,
               let data = try? handle.read(upToCount: Int(version.size) + 1),
               data.count == version.size, DriveFormat.digest(data) == key, !Task.isCancelled else { return nil }
-        return DriveTextPreview(data: data)
+        return data
     }
 }
