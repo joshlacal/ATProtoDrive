@@ -43,7 +43,8 @@ public final class TransferQueue {
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var activeTasks: [UUID: ActiveTaskHandle] = [:]
     @ObservationIgnored private var executionGenerations: [UUID: UInt64] = [:]
-    @ObservationIgnored private var retryOperations: [UUID: TransferOperation] = [:]
+    // Removing an account can revoke retry without changing a finished job's state.
+    private var retryOperations: [UUID: TransferOperation] = [:]
 
     public init(
         store: TransferStore = TransferStore(),
@@ -398,3 +399,32 @@ public final class TransferQueue {
         return String(stripped.prefix(297)) + "…"
     }
 }
+
+#if DEBUG
+extension TransferQueue {
+    /// Sample history for the isolated public-browser fixture. No files, accounts or network operations.
+    func seedActivitySample() {
+        guard !persistChanges, jobs.isEmpty else { return }
+        let failed = TransferJobRecord(kind: .blobDownload, title: "Coastline.jpg", state: .failed,
+                                       bytesCompleted: 2_000_000, totalBytes: 8_000_000,
+                                       errorMessage: "The connection was lost during the download.",
+                                       updatedAt: Date.now.addingTimeInterval(-120))
+        jobs = [
+            TransferJobRecord(kind: .backupExport, title: "December backup", state: .running,
+                              bytesCompleted: 144_000_000, totalBytes: 240_000_000),
+            failed,
+            TransferJobRecord(kind: .blobDownload, title: "Field recordings.aiff", state: .interrupted,
+                              errorMessage: TransferStore.relaunchInterruptionMessage,
+                              updatedAt: Date.now.addingTimeInterval(-600)),
+            TransferJobRecord(kind: .blobPreview, title: "Harbour.pdf", state: .completed,
+                              bytesCompleted: 960_000, totalBytes: 960_000, updatedAt: Date.now.addingTimeInterval(-3600)),
+            TransferJobRecord(kind: .blobDownload, title: "Field notes.pdf", state: .cancelled,
+                              updatedAt: Date.now.addingTimeInterval(-7200))
+        ]
+        retryOperations[failed.id] = { report in
+            report(.running, 8_000_000, 8_000_000)
+            return nil
+        }
+    }
+}
+#endif
