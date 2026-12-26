@@ -309,3 +309,94 @@ struct DriveExperienceTests {
         #expect(try await DriveFiles.read(item.versions[1], from: library.disk, maximum: 20) == Data("published".utf8))
     }
 }
+
+extension DriveExperienceTests {
+    @Test func documentIdentityKeepsHistoryOpenWhenStarChangesAndResetsForNewContents() {
+        let empty = DriveVersion(size: 0, blocks: [])
+        var item = DriveItem(name: "Notes.md", kind: .file, versions: [empty, DriveVersion(size: 0, blocks: [])])
+        let original = DriveInspectorDocumentID(item)
+        item.starred.toggle()
+        item.modified = .distantFuture
+        #expect(DriveInspectorDocumentID(item) == original)
+        item.name = "Notes.dat"
+        #expect(DriveInspectorDocumentID(item) != original)
+        item.name = "Notes.md"
+        item.versions.append(DriveVersion(size: 0, blocks: []))
+        #expect(DriveInspectorDocumentID(item) != original)
+    }
+
+    @Test func inspectorCountsCurrentListedBytesAndHistorySeparately() {
+        let folder = DriveItem(name: "Folder", kind: .folder)
+        let text = DriveItem(name: "Notes.txt", kind: .file,
+                             versions: [DriveVersion(size: 10, blocks: []), DriveVersion(size: 125, blocks: [])])
+        let summary = DriveInspectorSummary([folder, text])
+        #expect(summary.files == 1)
+        #expect(summary.folders == 1)
+        #expect(summary.bytes == 125)
+        #expect(summary.earlierVersions == 1)
+        #expect(DriveInspectorSummary([folder]).displaySize == "0 bytes")
+    }
+
+    @MainActor @Test func inspectorOnlyReadsLocalTextOutsideTrash() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        let disk = library.disk
+        let model = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        let version = DriveVersion(size: 0, blocks: [])
+        var item = DriveItem(name: "Notes.MD", kind: .file, versions: [version])
+        #expect(DriveTextPreview.localSource(for: item, in: model) === disk)
+        let other = DriveBrowser(storage: directory.disk, library: library, queue: .inMemory())
+        #expect(DriveTextPreview.localSource(for: item, in: other) == nil)
+        let remote = DriveBrowser(storage: DriveTestSpace().drive(), library: library, queue: .inMemory())
+        #expect(DriveTextPreview.localSource(for: item, in: remote) == nil)
+        let shared = DriveBrowser(storage: disk, library: library, queue: .inMemory(), readOnly: true)
+        #expect(DriveTextPreview.localSource(for: item, in: shared) == nil)
+        model.query.section = .trash
+        #expect(DriveTextPreview.localSource(for: item, in: model) == nil)
+        model.query.section = .files
+        item.trashedAt = Date()
+        #expect(DriveTextPreview.localSource(for: item, in: model) == nil)
+        item.trashedAt = nil
+        item.name = "Backup.atdlock"
+        #expect(DriveTextPreview.localSource(for: item, in: model) == nil)
+        #expect(await disk.inspectorPreview(version)?.text == "")
+    }
+
+    @Test func localPreviewChecksActualBytesAndDigestWithoutFollowingLinks() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let disk = directory.disk
+        let data = Data("# Current\n[link](https://example.invalid/)".utf8)
+        let key = try await disk.store(data)
+        let version = DriveVersion(size: Int64(data.count), blocks: [key])
+        #expect(await disk.inspectorPreview(version)?.text == String(decoding: data, as: UTF8.self))
+        let earlier = Data("Earlier".utf8)
+        let prior = DriveVersion(size: Int64(earlier.count), blocks: [try await disk.store(earlier)])
+        #expect(await disk.inspectorPreview(prior)?.text == "Earlier")
+        let missing = DriveVersion(size: 1, blocks: [DriveFormat.digest(Data([0]))])
+        #expect(await disk.inspectorPreview(missing) == nil)
+        let manager = FileManager.default
+        let diskRoot = await disk.root
+        let symlink = directory.root.appendingPathComponent("Alias")
+        try manager.createSymbolicLink(at: symlink, withDestinationURL: diskRoot)
+        #expect(await DiskDriveStorage(root: symlink).inspectorPreview(version) == nil)
+        let object = diskRoot.appendingPathComponent("Objects").appendingPathComponent(key)
+        try Data(repeating: 65, count: DriveTextPreview.maximumBytes + 1).write(to: object)
+        #expect(await disk.inspectorPreview(version) == nil)
+        try Data(repeating: 65, count: data.count).write(to: object)
+        #expect(await disk.inspectorPreview(version) == nil)
+        let target = try directory.file("target", bytes: data)
+        try manager.moveItem(at: object, to: directory.root.appendingPathComponent("bad-object"))
+        try manager.createSymbolicLink(at: object, withDestinationURL: target)
+        #expect(await disk.inspectorPreview(version) == nil)
+    }
+
+    @Test func localPreviewRejectsBinaryAndOversizedTextAndBoundsLayout() {
+        #expect(DriveTextPreview(data: Data([255])) == nil)
+        #expect(DriveTextPreview(data: Data([65, 0, 66])) == nil)
+        #expect(DriveTextPreview(data: Data(repeating: 65, count: DriveTextPreview.maximumBytes + 1)) == nil)
+        let long = DriveTextPreview(data: Data(repeating: 65, count: DriveTextPreview.maximumBytes))
+        #expect(long?.text == String(repeating: "A", count: 512) + "…")
+    }
+}

@@ -65,8 +65,8 @@
             let replica = library.replica(for: account.id)
             _ = try await replica.sync(with: remote, owner: account.id, enable: true)
             let cloudSession = BrowserSession(selectedSource: .account(did: account.id, destination: .drive))
-            let personal = DriveWorkspace(session: cloudSession, refreshToken: 0, storage: remote,
-                                          library: library, queue: queue, account: account)
+            let cloudModel = DriveBrowser(storage: remote, library: library, account: account, queue: queue)
+            let personal = DriveWorkspace(session: cloudSession, refreshToken: 0, model: cloudModel)
                 .environment(accountStore).environment(backups).defaultAppStorage(preferences)
             let personalView = NSHostingView(rootView: personal)
             window.toolbar = nil
@@ -74,6 +74,11 @@
             window.contentView = personalView
             window.setContentSize(NSSize(width: 900, height: 548))
             try await capture(personalView, name: "Offline My Drive")
+            let offlineItem = try XCTUnwrap(cloudModel.visible.first { $0.name == "Project brief.txt" })
+            cloudModel.selection = [offlineItem.id]
+            cloudSession.isInspectorPresented = true
+            XCTAssertNil(DriveTextPreview.localSource(for: offlineItem, in: cloudModel))
+            try await capture(personalView, name: "Offline inspector")
 
             let sharedModel = DriveBrowser(storage: remote, library: library, account: account, queue: queue)
             await sharedModel.load(synchronize: false)
@@ -185,6 +190,25 @@
             try await capture(view, name: "Compact filters")
 
             model.query = DriveQuery()
+            preferences.set(false, forKey: "ATProtoDrive.showGrid")
+            window.setContentSize(NSSize(width: 940, height: 620))
+            let brief = try XCTUnwrap(model.visible.first { $0.name == "Project brief.txt" })
+            model.selection = [brief.id]
+            try await capture(view, name: "Current version")
+            let designFolder = try XCTUnwrap(model.visible.first { $0.name == "Design" })
+            model.selection = [designFolder.id]
+            window.appearance = NSAppearance(named: .aqua)
+            try await capture(view, name: "Folder inspector")
+
+            let previous = DriveItemDetails(model: model, item: brief, title: "On My Mac · Sample",
+                                            openFolder: { _ in }, reveal: { _ in }, showingPrevious: true)
+            let comparison = NSHostingView(rootView: VStack(alignment: .leading, spacing: 14) {
+                previous
+                Spacer()
+            }.padding(16).frame(width: 264, height: 580))
+            window.contentView = comparison
+            window.setContentSize(comparison.fittingSize)
+            try await capture(comparison, name: "Previous version")
             let selected = Set(model.visible.filter { !$0.isFolder }.map(\.id))
             let form = DriveDialogView(dialog: .group(selected, parent: nil), model: model)
                 .environment(BackupStore(rootDirectory: folder.root.appendingPathComponent("Backups")))

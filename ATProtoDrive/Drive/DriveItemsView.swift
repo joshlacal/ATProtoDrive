@@ -130,10 +130,10 @@ extension DriveWorkspace {
                     .contentShape(.rect)
                     .frame(minHeight: 38)
                 }
-            }.width(min: 145, ideal: 350)
+            }.width(min: 145, ideal: 210)
             TableColumn("Kind", sortUsing: DriveOrder(field: .kind)) { item in
                 Text(item.typeLabel).lineLimit(1).foregroundStyle(.secondary)
-            }.width(min: 70, ideal: 130, max: 220)
+            }.width(min: 70, ideal: 100, max: 220)
             TableColumn(model.query.section == .trash ? "Date deleted" : "Date modified", sortUsing: DriveOrder(field: .date)) { item in
                 let date = item.trashedAt ?? item.modified
                 ViewThatFits(in: .horizontal) {
@@ -143,12 +143,15 @@ extension DriveWorkspace {
                 }
                 .lineLimit(1).foregroundStyle(.secondary)
                 .help(date.formatted(date: .complete, time: .standard))
-            }.width(min: 100, ideal: 184, max: 220)
+            }.width(min: 100, ideal: 135, max: 220)
             TableColumn("Size", sortUsing: DriveOrder(field: .size)) { item in
                 Text(item.displaySize).monospacedDigit().lineLimit(1)
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
             }.width(min: 60, ideal: 84, max: 124)
         }
+        // Sections use different row heights and sort descriptors. Let AppKit
+        // build the new table before it measures or reuses the old rows.
+        .id(model.query.section)
         .tableStyle(.inset(alternatesRowBackgrounds: false))
         .contextMenu(forSelectionType: UUID.self) { selected in
             if selected.isEmpty { addActions } else { actions(selected) }
