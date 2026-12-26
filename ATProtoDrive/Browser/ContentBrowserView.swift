@@ -349,7 +349,6 @@ public struct ContentBrowserView: View {
             }
         }
         .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
-        .focusedSceneValue(\.browserSession, session)
         .focusedSceneValue(\.browserRefreshAction, currentRefreshAction)
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {

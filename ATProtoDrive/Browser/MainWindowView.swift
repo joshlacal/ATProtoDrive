@@ -34,6 +34,7 @@ public struct MainWindowView: View {
                     .frame(maxHeight: .infinity)
             }
         }
+        .focusedSceneValue(\.browserSession, session)
         .sheet(isPresented: $bindableSession.isLocationPickerPresented) {
             BrowserLocationPicker(session: session, recentRepositoryStore: recentRepositoryStore)
         }
@@ -107,7 +108,7 @@ struct BrowserLocationList: View {
                 TextField("Go to a location, account, or repository", text: $query)
                     .textFieldStyle(.plain)
                     .focused($searching)
-                    .onSubmit { if let selected { open(selected.source) } }
+                    .onSubmit { openHighlightedLocation() }
                     .onKeyPress(.upArrow) { move(-1, in: matches); return .handled }
                     .onKeyPress(.downArrow) { move(1, in: matches); return .handled }
                     .onChange(of: query) { highlighted = nil }
@@ -165,6 +166,15 @@ struct BrowserLocationList: View {
         }
         .frame(width: 500)
         .onAppear { searching = true }
+    }
+
+    // SwiftUI can retain the text field's submit action while editing.
+    // Read the live query and highlight when Return arrives.
+    private func openHighlightedLocation() {
+        let matches = DriveSidebarProjection.matching(rows, query: query)
+        if let selected = matches.first(where: { $0.source == highlighted }) ?? matches.first {
+            open(selected.source)
+        }
     }
 
     private func move(_ offset: Int, in matches: [DriveSidebarRow]) {
