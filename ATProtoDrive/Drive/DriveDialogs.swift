@@ -214,8 +214,16 @@ final class DriveTextDraft {
     let item: DriveItem?
     private let original: String
     var name: String
-    var text: String { didSet { resetFind() } }
-    var query = "" { didSet { resetFind() } }
+    var text: String {
+        didSet {
+            if match != nil || noMatch, !oldValue.utf8.elementsEqual(text.utf8) { resetFind() }
+        }
+    }
+    // The field writes the current value again on Return. Only a new
+    // search term should reset the cursor to the first match.
+    var query = "" {
+        didSet { if oldValue != query { resetFind() } }
+    }
     private(set) var findRequest = 0
     private(set) var noMatch = false
     @ObservationIgnored private var match: Range<String.Index>?
@@ -275,6 +283,7 @@ struct DriveDocumentEditor: View {
     let model: DriveBrowser
     @State private var draft: DriveTextDraft
     @State private var confirmingDiscard = false
+    @State private var resumeFocus: Field?
     @State private var finding = false
     @State private var selection: TextSelection?
     @FocusState private var focus: Field?
@@ -301,7 +310,12 @@ struct DriveDocumentEditor: View {
                 Button("Find in Document", systemImage: "magnifyingglass") { showFind() }
                     .labelStyle(.iconOnly).help("Find in Document (⌘F)")
                 Button("Cancel") {
-                    if draft.changed { confirmingDiscard = true } else { model.dialog = nil }
+                    if draft.changed {
+                        resumeFocus = focus
+                        confirmingDiscard = true
+                    } else {
+                        model.dialog = nil
+                    }
                 }
                 .keyboardShortcut(finding ? nil : .cancelAction)
                 if model.problem != nil, draft.item != nil {
@@ -366,7 +380,7 @@ struct DriveDocumentEditor: View {
         .onAppear { focus = draft.item == nil ? .name : .body }
         .onChange(of: draft.findRequest) { showFind() }
         .alert("Discard unsaved changes?", isPresented: $confirmingDiscard) {
-            Button("Keep Editing", role: .cancel) { focus = .body }
+            Button("Keep Editing", role: .cancel) { focus = resumeFocus ?? .body }
                 .keyboardShortcut(.defaultAction)
             Button("Discard Changes", role: .destructive) { model.dialog = nil }
         } message: {

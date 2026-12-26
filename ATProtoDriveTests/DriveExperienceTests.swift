@@ -310,6 +310,7 @@ struct DriveExperienceTests {
         let draft = DriveTextDraft(item: nil, value: "😀 first, FIRST")
         draft.query = "first"
         let first = try #require(draft.find())
+        draft.query = "first" // TextField commits the same value on Return.
         let second = try #require(draft.find())
         #expect(draft.text[first] == "first" && draft.text[second] == "FIRST")
         #expect(draft.find() == first)
