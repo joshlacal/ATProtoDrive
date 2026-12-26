@@ -562,6 +562,8 @@ struct DriveCatalog: Codable, Equatable, Sendable {
 
     mutating func restoreVersion(_ versionID: UUID, of id: UUID) throws {
         guard let old = items[id]?.versions.first(where: { $0.id == versionID }) else { throw DriveError.missing }
-        try addVersion(DriveVersion(size: old.size, blocks: old.blocks, copyOf: old.blocks == nil ? old.id : nil), to: id)
+        // An offline restore may still have no block list of its own. Keep the source the server knows.
+        let source = old.blocks == nil ? (old.copyOf ?? old.id) : nil
+        try addVersion(DriveVersion(size: old.size, blocks: old.blocks, copyOf: source), to: id)
     }
 }

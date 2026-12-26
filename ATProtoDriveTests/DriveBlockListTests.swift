@@ -153,6 +153,13 @@ struct DriveBlockListTests {
             #expect(restored.size == 3)
             #expect(restored.blocks == list)
             #expect(restored.copyOf == (list == nil ? old.id : nil))
+
+            try catalog.restoreVersion(current.id, of: item.id)
+            try catalog.restoreVersion(restored.id, of: item.id)
+            let repeated = try #require(catalog.items[item.id]?.current)
+            #expect(repeated.id != restored.id)
+            #expect(repeated.blocks == list)
+            #expect(repeated.copyOf == (list == nil ? old.id : nil))
         }
     }
 

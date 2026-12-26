@@ -91,6 +91,34 @@ struct DriveReplicaV3Tests {
         #expect(await host.requests.isEmpty)
     }
 
+    @Test func restoringAnUnsyncedVersionOnDemandSurvivesSync() async throws {
+        defer { files.cleanUp() }
+        let (remote, empty) = try await created()
+        let file = try await text("first", "Note.txt", in: remote, empty)
+        _ = try await text("second", "Note.txt", in: remote, file.catalog, replacing: file.id)
+        let mac = replica()
+        var draft = try await mac.sync(with: remote, owner: owner, enable: true, downloadAllBlocks: false).catalog
+        let original = try #require(draft.items[file.id]?.versions.first)
+        #expect(await !mac.contains(original))
+        await host.clearRequests()
+
+        // Restore the first version, undo it, then pick the first restore from history, all offline.
+        for index in [0, 1, 2] {
+            let before = draft
+            let source = try #require(draft.items[file.id]?.versions.dropFirst(index).first)
+            try draft.restoreVersion(source.id, of: file.id)
+            draft = try await mac.save(draft, replacing: before)
+        }
+        let newest = try #require(draft.items[file.id]?.current)
+        #expect(newest.copyOf == original.id)
+        #expect(await host.requests.isEmpty)
+
+        let synced = try await replica().sync(with: desk(), owner: owner, downloadAllBlocks: false)
+        #expect(synced.dropped.isEmpty)
+        #expect(synced.catalog.items[file.id]?.current?.id == newest.id)
+        #expect(try await contents(file.id, desk()) == ["first", "second", "first", "second", "first"])
+    }
+
     @Test func aLostAnswerIsNotAConflict() async throws {
         defer { files.cleanUp() }
         let (remote, _) = try await created()
