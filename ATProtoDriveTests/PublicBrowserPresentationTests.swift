@@ -5,6 +5,49 @@ import Testing
 
 @Suite("Public browser presentation")
 struct PublicBrowserPresentationTests {
+    @Test("An empty inspector distinguishes an unfinished scan from a complete result")
+    func emptyReferencePage() {
+        let pending = BlobReferencePage([], complete: false, start: 0)
+        #expect(pending.summary.contains("Scan references"))
+        let empty = BlobReferencePage([], complete: true, start: 3)
+        #expect(empty.summary == "No references found.")
+        #expect(empty.rows.isEmpty)
+        #expect(empty.previous == nil && empty.next == nil)
+    }
+
+    @Test("Reference pages preserve distinct fields, exact record versions and unfamiliar collections")
+    func fileReferencePages() throws {
+        let scope = ResolvedRepository.fixture.scope
+        let blob = BlobLocator(scope: scope, cid: "file")
+        func record(_ collection: String, _ key: String) -> RecordLocator {
+            RecordLocator(
+                scope: scope, uri: "at://\(ResolvedRepository.fixture.did)/\(collection)/\(key)",
+                collection: collection, rkey: key, cid: "version-\(key)"
+            )
+        }
+        let post = record("app.bsky.feed.post", "third")
+        let other = record("com.example.files.entry", "fourth")
+        let references = (0..<7).map { index in
+            BlobReferenceOccurrence(
+                blob: blob, record: index < 3 ? post : other, jsonPointer: "/images/\(index)/image"
+            )
+        }
+        let first = BlobReferencePage(references, complete: false, start: 0)
+        #expect(first.summary == "1–3 of 7 · Scan incomplete")
+        #expect(first.previous == nil)
+        #expect(first.rows.count == 3)
+        #expect(BlobReferencePage.title(for: post) == "Posts · third")
+        #expect(BlobReferencePage.title(for: other) == "com.example.files.entry · fourth")
+        let middle = BlobReferencePage(references, complete: true, start: try #require(first.next))
+        let last = BlobReferencePage(references, complete: true, start: try #require(middle.next))
+        #expect(last.summary == "7 of 7")
+        #expect(last.next == nil && last.previous == middle.rows.startIndex)
+        #expect(Array(first.rows) + Array(middle.rows) + Array(last.rows) == references)
+        let rescanned = BlobReferencePage(Array(references.prefix(1)), complete: true, start: 6)
+        #expect(rescanned.rows.first?.record == post)
+        #expect(rescanned.summary == "1 found")
+    }
+
     @Test("collection projection preserves server order and stable selection")
     func collectionProjection() {
         let description = RepositoryDescription.fixture(collections: [

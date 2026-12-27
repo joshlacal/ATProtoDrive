@@ -43,6 +43,36 @@ enum BlobSavePanelHelper {
     }
 }
 
+/// Page occurrences, not just records. One record can use a file in several fields.
+struct BlobReferencePage {
+    let rows: ArraySlice<BlobReferenceOccurrence>
+    let summary: String
+    let previous: Int?
+    let next: Int?
+
+    init(_ references: [BlobReferenceOccurrence], complete: Bool, start: Int) {
+        let count = references.count
+        let limit = 3
+        let lower = references.indices.contains(start) ? start : 0
+        let upper = min(count, lower + limit)
+        rows = references[lower..<upper]
+        previous = lower > 0 ? max(0, lower - limit) : nil
+        next = upper < count ? upper : nil
+        if count == 0 {
+            summary = complete ? "No references found." : "Scan references to find records that use this file."
+        } else {
+            let span = upper == lower + 1 ? "\(upper)" : "\(lower + 1)–\(upper)"
+            let range = count > limit ? "\(span) of \(count)" : "\(count) found"
+            summary = complete ? range : "\(range) · Scan incomplete"
+        }
+    }
+
+    static func title(for record: RecordLocator) -> String {
+        let collection = KnownCollectionNames.title(for: record.collection) ?? record.collection
+        return "\(collection) · \(record.rkey)"
+    }
+}
+
 public struct BlobInspectorView: View {
     public let blob: BlobDescriptor
     public let references: [BlobReferenceOccurrence]
@@ -60,6 +90,7 @@ public struct BlobInspectorView: View {
     @State private var statusMessage: String?
     @State private var errorMessage: String?
     @State private var copiedCID = false
+    @State private var referenceStart = 0
 
     public init(
         blob: BlobDescriptor,
@@ -111,6 +142,8 @@ public struct BlobInspectorView: View {
                     previewSection
                 }
 
+                referenceSection
+
                 inspectorSection("Identity & Location") {
                     metadataRow("CID", blob.locator.cid, lines: 3)
                     metadataRow("Owner DID", blob.ownerDID, lines: 2)
@@ -150,19 +183,6 @@ public struct BlobInspectorView: View {
                             : "This file belongs to a permissioned Space and never falls back to anonymous public sync endpoints."
                     )
                 }
-
-                inspectorSection("Record References") {
-                    note(referenceSummary)
-                    if references.isEmpty {
-                        note(blob.referenceIndexComplete
-                            ? "No references found."
-                            : "Scan references to find record usage.")
-                    } else {
-                        ForEach(Array(references.enumerated()), id: \.offset) { _, occurrence in
-                            referenceRow(occurrence)
-                        }
-                    }
-                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
@@ -170,7 +190,9 @@ public struct BlobInspectorView: View {
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onChange(of: blob.id) { _, _ in
             resetTransientState()
+            referenceStart = 0
         }
+        .onChange(of: references) { referenceStart = 0 }
     }
 
     private var fileHeader: some View {
@@ -308,11 +330,6 @@ public struct BlobInspectorView: View {
         case .available: "Available"
         case .missing: "Missing"
         }
-    }
-
-    private var referenceSummary: String {
-        let suffix = blob.referenceIndexComplete ? "scan complete" : "scan incomplete"
-        return "\(references.count) occurrence\(references.count == 1 ? "" : "s") · \(suffix)"
     }
 
     private func previewBlob() {
@@ -523,38 +540,84 @@ public struct BlobInspectorView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder
-    private func referenceRow(_ occurrence: BlobReferenceOccurrence) -> some View {
-        if let onOpenRecord {
-            Button {
-                onOpenRecord(occurrence.record)
-            } label: {
-                referenceLabel(occurrence)
+    private var referenceSection: some View {
+        let page = BlobReferencePage(references, complete: blob.referenceIndexComplete, start: referenceStart)
+        return inspectorSection("Record References") {
+            HStack(spacing: 6) {
+                note(page.summary)
+                if page.previous != nil || page.next != nil {
+                    Button {
+                        if let start = page.previous { referenceStart = start }
+                    } label: {
+                        Label("Previous references", systemImage: "chevron.left")
+                    }
+                    .disabled(page.previous == nil)
+                    .help("Previous references")
+                    Button {
+                        if let start = page.next { referenceStart = start }
+                    } label: {
+                        Label("Next references", systemImage: "chevron.right")
+                    }
+                    .disabled(page.next == nil)
+                    .help("Next references")
+                }
             }
-            .buttonStyle(.plain)
-        } else {
-            referenceLabel(occurrence)
+            .labelStyle(.iconOnly)
+            ForEach(page.rows.indices, id: \.self) { index in
+                if index != page.rows.startIndex { Divider() }
+                referenceRow(page.rows[index])
+            }
         }
     }
 
-    private func referenceLabel(_ occurrence: BlobReferenceOccurrence) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(occurrence.record.uri)
+    private func referenceRow(_ occurrence: BlobReferenceOccurrence) -> some View {
+        let title = BlobReferencePage.title(for: occurrence.record)
+        let details = "\(occurrence.record.uri)\nJSON Pointer: \(occurrence.jsonPointer)"
+        return Group {
+            if let onOpenRecord {
+                Button {
+                    onOpenRecord(occurrence.record)
+                } label: {
+                    HStack {
+                        referenceLabel(title, pointer: occurrence.jsonPointer)
+                        Label("Open", systemImage: "arrow.up.forward")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.tint)
+                            .fixedSize()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(verbatim: "Open \(title)"))
+                .accessibilityValue(Text(verbatim: details))
+            } else {
+                referenceLabel(title, pointer: occurrence.jsonPointer)
+            }
+        }
+        .help(Text(verbatim: details))
+        .contextMenu {
+            Button("Copy Record URI") { copyReference(occurrence.record.uri) }
+            Button("Copy JSON Pointer") { copyReference(occurrence.jsonPointer) }
+        }
+    }
+
+    private func referenceLabel(_ title: String, pointer: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(verbatim: title)
+                .font(.body.weight(.medium))
+                .lineLimit(2)
+                .truncationMode(.middle)
+            Text(verbatim: pointer.isEmpty ? "Record root" : pointer)
                 .font(.system(.caption, design: .monospaced))
-                .lineLimit(3)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Text("JSON Pointer: \(occurrence.jsonPointer)")
-                .font(.system(.caption2, design: .monospaced))
                 .foregroundStyle(.secondary)
-                .lineLimit(3)
+                .lineLimit(1)
                 .truncationMode(.middle)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
+    }
+
+    private func copyReference(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
     }
 }
