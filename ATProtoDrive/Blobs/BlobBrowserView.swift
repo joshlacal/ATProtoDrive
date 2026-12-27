@@ -21,11 +21,17 @@ final class PublicFileQuickLook {
         let id = UUID()
         let locator: BlobLocator
         let search: String
+        let fromInspector: Bool
     }
 
     private var request: Request?
     private(set) var url: URL?
-    var pending: BlobLocator? { url == nil ? request?.locator : nil }
+    var pending: BlobLocator? { url == nil && request?.fromInspector == false ? request?.locator : nil }
+    var pendingInspector: UUID? { url == nil && request?.fromInspector == true ? request?.id : nil }
+
+    func dismissInspector() {
+        if request?.fromInspector == true { dismiss() }
+    }
 
     func dismiss() {
         request = nil
@@ -35,7 +41,7 @@ final class PublicFileQuickLook {
     /// A second Space press toggles off a pending preview as well as a visible one.
     /// The Activity entry can finish without taking over the window later.
     func dismissIfRequested(for locator: BlobLocator) -> Bool {
-        guard request?.locator == locator else { return false }
+        guard request?.locator == locator, pendingInspector == nil else { return false }
         dismiss()
         return true
     }
@@ -48,7 +54,22 @@ final class PublicFileQuickLook {
               !BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: blob.mimeType),
               pending != blob.locator,
               session.replaceSelection(with: [.blob(blob.locator)]) else { return nil }
-        let next = Request(locator: blob.locator, search: session.publicFileSearch)
+        return start(blob.locator, in: session, fromInspector: false)
+    }
+
+    /// A filtered-out inspector can still preview its own file. It must never
+    /// restore the hidden row or take the selection away from a different file.
+    func beginInspector(_ blob: BlobDescriptor, in session: BrowserSession) -> UUID? {
+        guard session.isInspectorPresented, session.inspectedFile == blob.locator,
+              case .publicRepository = blob.locator.scope,
+              session.path?.repositoryDestination == .files,
+              session.currentRepositoryScope == blob.locator.scope,
+              !BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: blob.mimeType) else { return nil }
+        return start(blob.locator, in: session, fromInspector: true)
+    }
+
+    private func start(_ locator: BlobLocator, in session: BrowserSession, fromInspector: Bool) -> UUID {
+        let next = Request(locator: locator, search: session.publicFileSearch, fromInspector: fromInspector)
         request = next
         url = nil
         return next.id
@@ -61,6 +82,10 @@ final class PublicFileQuickLook {
               session.publicFileSearch == request.search,
               let blob = store.blob(for: request.locator) else { return dismiss() }
         if url != nil, case .failed = blob.verification { return dismiss() }
+        if request.fromInspector {
+            if !session.isInspectorPresented || session.inspectedFile != request.locator { dismiss() }
+            return
+        }
         if session.selectedReferences.count == 1, session.primarySelection == .blob(request.locator) { return }
         // A successful check can remove its own row from “Not verified”.
         // This is the only case where a preview may finish without a selection.
@@ -75,7 +100,8 @@ final class PublicFileQuickLook {
     /// False for stale results, so an old failure cannot replace a newer preview.
     @discardableResult
     func finish(
-        _ id: UUID, file: URL?, in session: BrowserSession, store: BlobInventoryStore
+        _ id: UUID, file: URL?, in session: BrowserSession, store: BlobInventoryStore,
+        inline: Bool = false
     ) -> Bool {
         guard request?.id == id else { return false }
         reconcile(session, store: store)
@@ -89,7 +115,11 @@ final class PublicFileQuickLook {
             dismiss()
             return false
         }
-        url = file
+        if inline {
+            dismiss()
+        } else {
+            url = file
+        }
         return true
     }
 }
@@ -108,7 +138,7 @@ public struct BlobBrowserView: View {
     ]
     @State private var actionError: String?
     @State private var activeActionCID: String?
-    @State private var preview = PublicFileQuickLook()
+    private var preview: PublicFileQuickLook { session.publicFilePreview }
 
     public init(
         store: BlobInventoryStore,
@@ -147,8 +177,15 @@ public struct BlobBrowserView: View {
         .quickLookPreview(Binding(get: { preview.url }, set: { if $0 == nil { preview.dismiss() } }))
         .onDisappear { preview.dismiss() }
         .onChange(of: session.path) { preview.dismiss() }
-        .onChange(of: session.publicFileSearch) { preview.reconcile(session, store: store) }
-        .onChange(of: session.selectedItemIDs) { preview.reconcile(session, store: store) }
+        .onChange(of: session.publicFileSearch) {
+            actionError = nil
+            preview.reconcile(session, store: store)
+        }
+        .onChange(of: session.selectedItemIDs) {
+            if !session.selectedItemIDs.isEmpty { actionError = nil }
+            preview.reconcile(session, store: store)
+        }
+        .onChange(of: preview.pendingInspector) { if preview.pendingInspector != nil { actionError = nil } }
         .searchable(text: Binding(
             get: { session.publicFileSearch },
             set: updateSearch
