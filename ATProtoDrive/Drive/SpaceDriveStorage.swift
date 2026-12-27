@@ -274,6 +274,14 @@ struct SpaceDriveStorage: DriveStorage {
         String(format: "%012lld", Int64(revision))
     }
 
+    static func personalSpaceURI(forAccountDID did: String) throws -> String {
+        try SpaceRef(spaceDID: did, spaceType: personalType, skey: "self").uriString()
+    }
+
+    func requireLocallyUnlocked() throws {
+        try vaultStore.requireNotLocked(for: spaceURI)
+    }
+
     func checkPolicy(forceRefresh: Bool = false) async throws {
         try Task.checkCancellation()
         if access == .reader { return }

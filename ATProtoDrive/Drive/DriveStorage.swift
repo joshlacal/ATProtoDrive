@@ -44,6 +44,73 @@ extension DriveReadable {
     }
 }
 
+/// Shared helper for creating backup-excluded private directories (`0o700`) and
+/// atomically writing backup-excluded private files (`0o600`).
+public enum PrivateFileStorage {
+    public static let directoryPermissions = 0o700
+    public static let filePermissions = 0o600
+
+    /// Marks an existing file or directory as excluded from Time Machine and cloud backups.
+    public static func excludeFromBackup(_ url: URL) throws {
+        var target = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try target.setResourceValues(values)
+    }
+
+    /// Creates (if needed) and hardens a private directory with `0o700` POSIX permissions
+    /// and `isExcludedFromBackup = true`.
+    public static func createPrivateDirectory(
+        at directory: URL,
+        withIntermediateDirectories: Bool = true
+    ) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(
+            at: directory,
+            withIntermediateDirectories: withIntermediateDirectories,
+            attributes: [.posixPermissions: directoryPermissions]
+        )
+        try fm.setAttributes([.posixPermissions: directoryPermissions], ofItemAtPath: directory.path)
+        try excludeFromBackup(directory)
+    }
+
+    /// Atomically writes `data` to `destination` by staging a `0o600`, backup-excluded
+    /// temporary file in the same directory and renaming it into place.
+    public static func writePrivateFile(
+        _ data: Data,
+        to destination: URL,
+        hardenDirectory: Bool = true
+    ) throws {
+        let folder = destination.deletingLastPathComponent()
+        let fm = FileManager.default
+        if hardenDirectory {
+            try createPrivateDirectory(at: folder, withIntermediateDirectories: true)
+        } else {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let stage = folder.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp", isDirectory: false)
+        guard fm.createFile(
+            atPath: stage.path,
+            contents: data,
+            attributes: [.posixPermissions: filePermissions]
+        ) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        do {
+            try fm.setAttributes([.posixPermissions: filePermissions], ofItemAtPath: stage.path)
+            try excludeFromBackup(stage)
+        } catch {
+            try? fm.removeItem(at: stage)
+            throw error
+        }
+        guard rename(stage.path, destination.path) == 0 else {
+            let err = errno
+            unlink(stage.path)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+    }
+}
+
 actor DiskDriveStorage: DriveStorage {
     let root: URL
 
@@ -57,8 +124,7 @@ actor DiskDriveStorage: DriveStorage {
     private var objects: URL { root.appendingPathComponent("Objects", isDirectory: true) }
 
     static func makePrivateDirectory(_ directory: URL) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
+        try PrivateFileStorage.createPrivateDirectory(at: directory)
     }
 
     static func openRegularFile(_ url: URL) throws -> FileHandle {
@@ -122,7 +188,7 @@ actor DiskDriveStorage: DriveStorage {
     private func writeLocked(bytes: Data, catalog: DriveCatalog, replacing revision: Int) throws {
         guard try load().revision == revision, catalog.revision == revision + 1 else { throw DriveError.conflict }
         try Task.checkCancellation()
-        try bytes.write(to: index, options: .atomic)
+        try PrivateFileStorage.writePrivateFile(bytes, to: index, hardenDirectory: false)
     }
 
     func put(_ data: Data, key: String) throws {
@@ -131,8 +197,7 @@ actor DiskDriveStorage: DriveStorage {
         }
         let url = objects.appendingPathComponent(key)
         if let existing = try? Self.readBounded(url, maximum: DriveFormat.blockSize), existing == data { return }
-        try Self.makePrivateDirectory(objects)
-        try data.write(to: url, options: .atomic)
+        try PrivateFileStorage.writePrivateFile(data, to: url)
     }
 
     func get(_ key: String) throws -> Data {

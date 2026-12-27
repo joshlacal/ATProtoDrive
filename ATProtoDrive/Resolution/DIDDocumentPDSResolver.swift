@@ -26,34 +26,7 @@ public protocol DIDDocumentPDSResolving: Sendable {
     ) async throws -> ResolvedPDSIdentity
 }
 
-final class DIDFetchRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    let allowLocalhostDevelopment: Bool
-    private(set) var redirectFailure: Error?
-
-    init(allowLocalhostDevelopment: Bool) {
-        self.allowLocalhostDevelopment = allowLocalhostDevelopment
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        guard let targetURL = newRequest.url,
-              DIDDocumentPDSResolver.validateFetchURL(
-                  targetURL,
-                  allowLocalhostDevelopment: allowLocalhostDevelopment
-              )
-        else {
-            redirectFailure = BrowserFailure.transport("Redirect rejected by policy")
-            completionHandler(nil)
-            return
-        }
-        completionHandler(newRequest)
-    }
-}
+typealias DIDFetchRedirectDelegate = AnonymousHTTPRedirectDelegate
 
 public actor DIDDocumentPDSResolver: DIDDocumentPDSResolving {
     public static func validateHost(
@@ -130,6 +103,12 @@ public actor DIDDocumentPDSResolver: DIDDocumentPDSResolving {
             return false
         }
 
+        if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let encodedHost = components.percentEncodedHost,
+           encodedHost.contains("%") {
+            return false
+        }
+
         guard validateHost(host, allowLocalhostDevelopment: allowLocalhostDevelopment) else {
             return false
         }
@@ -144,52 +123,40 @@ public actor DIDDocumentPDSResolver: DIDDocumentPDSResolving {
     }
 
     public static func makeLiveFetch(
-        allowLocalhostDevelopment: Bool = false
+        allowLocalhostDevelopment: Bool = false,
+        dnsResolver: @escaping HostIPAddressResolver = AnonymousHTTPTransport.systemResolveIPAddresses,
+        sessionConfiguration: URLSessionConfiguration? = nil
     ) -> DIDDocumentFetch {
         return { url in
-            guard validateFetchURL(url, allowLocalhostDevelopment: allowLocalhostDevelopment) else {
-                throw BrowserFailure.transport("URL rejected by policy")
-            }
-
-            let config = URLSessionConfiguration.ephemeral
-            config.httpCookieAcceptPolicy = .never
-            config.httpShouldSetCookies = false
-            let session = URLSession(configuration: config)
-
             var request = URLRequest(url: url)
+            request.httpMethod = "GET"
             request.httpShouldHandleCookies = false
             request.timeoutInterval = 30
 
-            let delegate = DIDFetchRedirectDelegate(
-                allowLocalhostDevelopment: allowLocalhostDevelopment
-            )
-
             do {
-                let (asyncBytes, response) = try await session.bytes(for: request, delegate: delegate)
-                guard let httpResponse = response as? HTTPURLResponse else {
-                    throw BrowserFailure.transport("Invalid HTTP response")
-                }
-
-                if let redirectError = delegate.redirectFailure {
-                    throw redirectError
-                }
-
-                if (300 ... 399).contains(httpResponse.statusCode) {
-                    throw BrowserFailure.transport("Redirect rejected by policy")
-                }
-
-                var data = Data()
-                let maxBytes = 1024 * 1024 // 1 MiB limit enforced while streaming
-                for try await byte in asyncBytes {
-                    data.append(byte)
-                    if data.count > maxBytes {
-                        throw BrowserFailure.transport("DID document exceeded 1 MiB limit")
-                    }
-                }
-
-                return (httpResponse.statusCode, data)
+                let response = try await AnonymousHTTPTransport.fetch(
+                    request: request,
+                    maxBytes: 1024 * 1024, // 1 MiB limit enforced while streaming
+                    allowLocalhostDevelopment: allowLocalhostDevelopment,
+                    dnsResolver: dnsResolver,
+                    sessionConfiguration: sessionConfiguration
+                )
+                return (response.statusCode, response.data)
             } catch let failure as BrowserFailure {
                 throw failure
+            } catch let transportError as AnonymousHTTPTransportError {
+                switch transportError {
+                case .urlRejectedByPolicy:
+                    throw BrowserFailure.transport("URL rejected by policy")
+                case .redirectRejectedByPolicy, .redirectDowngradeRejected, .redirectLimitExceeded:
+                    throw BrowserFailure.transport("Redirect rejected by policy")
+                case .responseTooLarge:
+                    throw BrowserFailure.transport("DID document exceeded 1 MiB limit")
+                case .nonHTTPResponse:
+                    throw BrowserFailure.transport("Invalid HTTP response")
+                case .dnsResolutionFailed, .restrictedIPAddress:
+                    throw BrowserFailure.transport(transportError.localizedDescription)
+                }
             } catch {
                 throw BrowserFailure.normalize(error)
             }
@@ -312,7 +279,7 @@ public actor DIDDocumentPDSResolver: DIDDocumentPDSResolving {
                 throw BrowserFailure.invalidDIDDocument("PDS endpoint must be an allowed origin")
             }
         } else if scheme == "https" {
-            if encodedHost == "localhost" && !allowLocalhostDevelopment {
+            guard validateHost(encodedHost, allowLocalhostDevelopment: allowLocalhostDevelopment) else {
                 throw BrowserFailure.invalidDIDDocument("PDS endpoint must be an allowed origin")
             }
         } else {

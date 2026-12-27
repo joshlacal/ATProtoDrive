@@ -193,12 +193,24 @@ public struct BackupService: Sendable {
         request.timeoutInterval = 180
         request.setValue("application/vnd.ipld.car", forHTTPHeaderField: "Accept")
 
-        let downloader = AnonymousCARDownloadSession(
-            maxBytes: defaultMaximumPublicCARBytes,
-            allowLocalhostDevelopment: false,
-            progressHandler: progress
-        )
-        let (statusCode, data) = try await downloader.start(request: request)
+        let response: AnonymousHTTPResponse
+        do {
+            response = try await AnonymousHTTPTransport.fetch(
+                request: request,
+                maxBytes: defaultMaximumPublicCARBytes,
+                allowLocalhostDevelopment: false,
+                onProgress: progress
+            )
+        } catch AnonymousHTTPTransportError.responseTooLarge(let limit) {
+            throw BackupError.archiveTooLarge(maxBytes: limit)
+        } catch AnonymousHTTPTransportError.nonHTTPResponse {
+            throw BackupError.emptyResponse(endpoint: "com.atproto.sync.getRepo")
+        } catch let transportError as AnonymousHTTPTransportError {
+            throw BackupError.invalidURL(transportError.localizedDescription)
+        }
+
+        let statusCode = response.statusCode
+        let data = response.data
         guard (200 ... 299).contains(statusCode) else {
             let message = ATProtoErrorParser.parseGeneric(data: data, statusCode: statusCode)?.errorDescription
                 ?? String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -654,8 +666,13 @@ public struct BackupService: Sendable {
         rootDirectory: URL
     ) throws -> BackupPackageSummary {
         let fm = FileManager.default
+        let isPrivate = accessClassification.requiresPrivateStorage
         do {
-            try fm.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+            if isPrivate {
+                try PrivateFileStorage.createPrivateDirectory(at: rootDirectory, withIntermediateDirectories: true)
+            } else {
+                try fm.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+            }
         } catch {
             throw BackupError.stagingFailed("Unable to create backups directory: \(error.localizedDescription)")
         }
@@ -668,7 +685,11 @@ public struct BackupService: Sendable {
         )
 
         do {
-            try fm.createDirectory(at: stagingURL, withIntermediateDirectories: false)
+            if isPrivate {
+                try PrivateFileStorage.createPrivateDirectory(at: stagingURL, withIntermediateDirectories: false)
+            } else {
+                try fm.createDirectory(at: stagingURL, withIntermediateDirectories: false)
+            }
         } catch {
             throw BackupError.stagingFailed("Unable to create staging directory: \(error.localizedDescription)")
         }
@@ -676,7 +697,11 @@ public struct BackupService: Sendable {
         do {
             let carFilename = BackupManifest.defaultCARFilename
             let carURL = stagingURL.appendingPathComponent(carFilename, isDirectory: false)
-            try carData.write(to: carURL, options: .atomic)
+            if isPrivate {
+                try PrivateFileStorage.writePrivateFile(carData, to: carURL, hardenDirectory: false)
+            } else {
+                try carData.write(to: carURL, options: .atomic)
+            }
 
             let carSHA256 = BackupCoding.sha256Hex(of: carData)
             let encoder = BackupCoding.makeEncoder()
@@ -686,7 +711,11 @@ public struct BackupService: Sendable {
                 BackupManifest.recordsIndexFilename,
                 isDirectory: false
             )
-            try recordsIndexData.write(to: recordsIndexURL, options: .atomic)
+            if isPrivate {
+                try PrivateFileStorage.writePrivateFile(recordsIndexData, to: recordsIndexURL, hardenDirectory: false)
+            } else {
+                try recordsIndexData.write(to: recordsIndexURL, options: .atomic)
+            }
 
             let collectionCounts = Dictionary(grouping: snapshot.records, by: \.collection)
                 .mapValues(\.count)
@@ -719,7 +748,11 @@ public struct BackupService: Sendable {
                 BackupManifest.manifestFilename,
                 isDirectory: false
             )
-            try manifestData.write(to: manifestURL, options: .atomic)
+            if isPrivate {
+                try PrivateFileStorage.writePrivateFile(manifestData, to: manifestURL, hardenDirectory: false)
+            } else {
+                try manifestData.write(to: manifestURL, options: .atomic)
+            }
 
             let timestamp = Self.formatPackageTimestamp(createdAt)
             var candidateName = "\(sanitizedBaseName)-\(timestamp).\(BackupManifest.packageExtension)"
@@ -1369,176 +1402,4 @@ public struct BackupService: Sendable {
     }
 }
 
-// MARK: - Anonymous Public CAR Download Delegate
 
-private final class AnonymousCARDownloadSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let lock = NSLock()
-    private let maxBytes: Int
-    private let allowLocalhostDevelopment: Bool
-    private let progressHandler: BackupService.Operations.ProgressHandler?
-
-    private var buffer = Data()
-    private var expectedLength: Int64?
-    private var statusCode: Int?
-    private var redirectError: Error?
-    private var continuation: CheckedContinuation<(statusCode: Int, data: Data), Error>?
-    private var activeTask: URLSessionDataTask?
-    private var didFinish = false
-
-    init(
-        maxBytes: Int,
-        allowLocalhostDevelopment: Bool,
-        progressHandler: BackupService.Operations.ProgressHandler?
-    ) {
-        self.maxBytes = maxBytes
-        self.allowLocalhostDevelopment = allowLocalhostDevelopment
-        self.progressHandler = progressHandler
-    }
-
-    func start(request: URLRequest) async throws -> (statusCode: Int, data: Data) {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpCookieAcceptPolicy = .never
-        config.httpShouldSetCookies = false
-        config.urlCredentialStorage = nil
-        config.urlCache = nil
-
-        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { cont in
-                let cancelledAlready: Bool = lock.withLock {
-                    if didFinish {
-                        return true
-                    }
-                    self.continuation = cont
-                    let task = session.dataTask(with: request)
-                    self.activeTask = task
-                    task.resume()
-                    return false
-                }
-                if cancelledAlready {
-                    cont.resume(throwing: CancellationError())
-                }
-            }
-        } onCancel: {
-            let (taskToCancel, contToResume): (URLSessionDataTask?, CheckedContinuation<(statusCode: Int, data: Data), Error>?) =
-                self.lock.withLock {
-                    guard !self.didFinish else { return (nil, nil) }
-                    self.didFinish = true
-                    let task = self.activeTask
-                    self.activeTask = nil
-                    let cont = self.continuation
-                    self.continuation = nil
-                    return (task, cont)
-                }
-            taskToCancel?.cancel()
-            contToResume?.resume(throwing: CancellationError())
-        }
-    }
-
-    private func finish(with result: Result<(statusCode: Int, data: Data), Error>) {
-        let cont: CheckedContinuation<(statusCode: Int, data: Data), Error>? = lock.withLock {
-            guard !didFinish else { return nil }
-            didFinish = true
-            activeTask = nil
-            let c = continuation
-            continuation = nil
-            return c
-        }
-        cont?.resume(with: result)
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest: URLRequest,
-        completionHandler: @escaping (URLRequest?) -> Void
-    ) {
-        guard let targetURL = newRequest.url,
-              DIDDocumentPDSResolver.validateFetchURL(
-                  targetURL,
-                  allowLocalhostDevelopment: allowLocalhostDevelopment
-              )
-        else {
-            lock.withLock {
-                redirectError = BackupError.invalidURL(newRequest.url?.absoluteString ?? "redirect")
-            }
-            completionHandler(nil)
-            return
-        }
-        var sanitized = newRequest
-        sanitized.httpShouldHandleCookies = false
-        sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
-        sanitized.setValue(nil, forHTTPHeaderField: "DPoP")
-        sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
-        completionHandler(sanitized)
-    }
-
-    func urlSession(
-        _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
-    ) {
-        guard let httpResponse = response as? HTTPURLResponse else {
-            completionHandler(.cancel)
-            finish(with: .failure(BackupError.emptyResponse(endpoint: "com.atproto.sync.getRepo")))
-            return
-        }
-
-        let expected = response.expectedContentLength > 0 ? response.expectedContentLength : nil
-        if let expected, expected > Int64(maxBytes) {
-            completionHandler(.cancel)
-            finish(with: .failure(BackupError.archiveTooLarge(maxBytes: maxBytes)))
-            return
-        }
-
-        lock.withLock {
-            self.statusCode = httpResponse.statusCode
-            self.expectedLength = expected
-        }
-        progressHandler?(0, expected)
-        completionHandler(.allow)
-    }
-
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        let state: (exceeded: Bool, count: Int64, expected: Int64?) = lock.withLock {
-            guard !didFinish else { return (false, 0, nil) }
-            if buffer.count + data.count > maxBytes {
-                return (true, Int64(buffer.count + data.count), expectedLength)
-            }
-            buffer.append(data)
-            return (false, Int64(buffer.count), expectedLength)
-        }
-
-        if state.exceeded {
-            dataTask.cancel()
-            finish(with: .failure(BackupError.archiveTooLarge(maxBytes: maxBytes)))
-            return
-        }
-
-        progressHandler?(state.count, state.expected)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        let snapshot: (redirectError: Error?, statusCode: Int?, data: Data) = lock.withLock {
-            (redirectError, statusCode, buffer)
-        }
-
-        if let redirectError = snapshot.redirectError {
-            finish(with: .failure(redirectError))
-            return
-        }
-        if let error {
-            finish(with: .failure(error))
-            return
-        }
-        guard let code = snapshot.statusCode else {
-            finish(with: .failure(BackupError.emptyResponse(endpoint: "com.atproto.sync.getRepo")))
-            return
-        }
-        finish(with: .success((code, snapshot.data)))
-    }
-}

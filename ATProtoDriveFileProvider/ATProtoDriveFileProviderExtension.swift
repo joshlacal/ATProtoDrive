@@ -421,7 +421,8 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
                     let data = try await engine.fetchThumbnail(for: id, requestedSize: size)
                     perThumbBox.value(id, data, nil)
                 } catch {
-                    perThumbBox.value(id, nil, error)
+                    let mapped = await engine.mapToFileProviderError(error)
+                    perThumbBox.value(id, nil, mapped)
                 }
                 progress.completedUnitCount += 1
             }
