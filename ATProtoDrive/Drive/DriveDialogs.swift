@@ -24,6 +24,17 @@ struct DriveDialogView: View {
                 }
             case .recover:
                 DriveArchiveSheet(source: nil, library: model.library, store: backups, queue: model.queue)
+            case .compare(let item):
+                if let disk = DriveTextPreview.localSource(for: item, in: model),
+                   let previous = DriveTextPreview.comparisonHistory(for: item).first, let current = item.current {
+                    DriveVersionComparison(disk: disk, item: item, previous: previous, current: current)
+                } else {
+                    VStack(spacing: 16) {
+                        Text("This document is no longer available on this Mac.")
+                        Button("Done") { model.dialog = nil }.keyboardShortcut(.defaultAction)
+                    }
+                    .padding(24)
+                }
             case .offline:
                 DriveOfflineSheet(model: model)
             case .finderSync:
