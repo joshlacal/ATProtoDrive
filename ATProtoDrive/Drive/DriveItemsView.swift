@@ -57,6 +57,11 @@ enum DriveGridRange {
     }
 }
 
+private struct DriveTableLayout: Hashable {
+    let section: DriveSection
+    let showsLocation: Bool
+}
+
 extension DriveWorkspace {
     private var revealID: UUID? {
         guard let id = session.path?.driveSelection, model.selection.contains(id) else { return nil }
@@ -149,9 +154,9 @@ extension DriveWorkspace {
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
             }.width(min: 60, ideal: 84, max: 124)
         }
-        // Sections use different row heights and sort descriptors. Let AppKit
-        // build the new table before it measures or reuses the old rows.
-        .id(model.query.section)
+        // Search adds a second line to file rows. Don't reuse AppKit's measured
+        // rows across that transition, or recreate the table for every keystroke.
+        .id(DriveTableLayout(section: model.query.section, showsLocation: model.query.showsLocation))
         .tableStyle(.inset(alternatesRowBackgrounds: false))
         .contextMenu(forSelectionType: UUID.self) { selected in
             if selected.isEmpty { addActions } else { actions(selected) }

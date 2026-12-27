@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import Synchronization
 import Testing
 @testable import ATProtoDrive
 
@@ -69,6 +71,95 @@ struct TransferQueueTests {
     private static func makeTempStoreURL(prefix: String) throws -> (root: URL, fileURL: URL) {
         let root = try FixtureRoot.make(prefix: prefix)
         return (root, root.appendingPathComponent("transfers.json"))
+    }
+
+    @Test("Search matches visible names, subtitles and types, keeping status counts and queue order")
+    func searchResults() {
+        let jobs = [
+            TransferJobRecord(kind: .blobDownload, title: "Café.jpg", state: .running),
+            TransferJobRecord(kind: .backupExport, title: "Archive", subtitle: "Cafe", state: .interrupted),
+            TransferJobRecord(kind: .blobPreview, title: "Maps.pdf", state: .failed,
+                              requiredAccountDIDs: ["did:plc:cafe"], destinationPath: "/cafe/Maps.pdf",
+                              errorMessage: "The connection was interrupted."),
+            TransferJobRecord(kind: .blobPreview, title: "Cafe.pdf", state: .cancelled)
+        ]
+        let result = ActivityResults(jobs, search: "  CAFE\n", filter: .attention)
+        #expect(result.jobs == [jobs[1]])
+        #expect(result.active == 1)
+        #expect(result.attention == 2)
+        #expect(result.counts == [.all: 3, .active: 1, .attention: 1, .completed: 0, .cancelled: 1])
+        #expect(ActivityResults(jobs, search: "Connection", filter: .attention).jobs == [jobs[2]])
+        #expect(ActivityResults(jobs, search: "preview", filter: .all).jobs == Array(jobs.suffix(2)))
+        #expect(ActivityResults(jobs, search: "  ", filter: .all).jobs == jobs)
+        #expect(ActivityResults(jobs, search: "cafe", filter: .completed).jobs.isEmpty)
+        #expect(ActivityResults(jobs, search: "missing", filter: .all).counts[.all] == 0)
+    }
+
+    @Test("The same Find action remains responsive across changes in progress")
+    func stableFind() {
+        let find = ActivityFind()
+        let first = find.action
+        let job = TransferJobRecord(kind: .blobDownload, title: "Notes", state: .running)
+        var updated = job
+        updated.bytesCompleted = 42
+        for transfer in [job, updated] {
+            #expect(ActivityResults([transfer], search: "Notes", filter: .active).jobs == [transfer])
+            first.perform()
+            find.action.perform()
+        }
+        #expect(find.request == 4)
+    }
+
+    @Test("Each transfer appears in exactly one status in addition to All")
+    func filterCoverage() {
+        for state in TransferState.allCases {
+            let job = TransferJobRecord(kind: .custom, title: "Example", state: state)
+            let matches = ActivityFilter.allCases.filter { $0.matches(job) }
+            #expect(matches.count == 2)
+            #expect(matches.contains(.all))
+            #expect(matches.contains(.active) == state.isActive)
+            #expect(matches.contains(.attention) == (state == .failed || state == .interrupted))
+        }
+    }
+
+    @Test("Removing access updates a failed row immediately and never retries it under another account")
+    func finishedRetryRevocation() async throws {
+        let queue = TransferQueue.inMemory()
+        let jobID = queue.enqueueAndRun(kind: .blobDownload, title: "Notes", requiredAccountDIDs: ["did:plc:a"]) { _ in
+            throw TransferTestError.transientFailure
+        }
+        await queue.waitForJob(id: jobID)
+        let job = try #require(queue.job(id: jobID))
+        #expect(job.state == .failed)
+        _ = await queue.markAccountsUnavailable(["did:plc:ab"])
+        let changed = Mutex(false)
+        let eligible = withObservationTracking {
+            queue.canRetry(jobID: jobID)
+        } onChange: {
+            changed.withLock { $0 = true }
+        }
+        #expect(eligible)
+        #expect(job.recoveryHint(canRetry: eligible) == nil)
+        _ = await queue.markAccountsUnavailable(["did:plc:a"])
+        #expect(changed.withLock { $0 })
+        #expect(!queue.canRetry(jobID: jobID))
+        let missing = job.missingAccount(in: ["did:plc:ab"])
+        #expect(missing)
+        #expect(!job.missingAccount(in: ["did:plc:a"]))
+        #expect(job.recoveryHint(canRetry: false, accountMissing: missing)?.contains("original account") == true)
+        queue.retry(jobID: jobID)
+        #expect(queue.job(id: jobID) == job)
+    }
+
+    @Test("An interruption explains the next step without offering a replay of one-shot work")
+    func recoveryGuidance() {
+        var job = TransferJobRecord(kind: .backupExport, title: "Backup", state: .interrupted,
+                                    errorMessage: TransferQueue.accountRemovalInterruptionMessage)
+        #expect(job.recoveryHint(canRetry: false)?.contains("original account") == true)
+        job.errorMessage = TransferStore.relaunchInterruptionMessage
+        #expect(job.recoveryHint(canRetry: false)?.contains("Backups") == true)
+        job.state = .completed
+        #expect(job.recoveryHint(canRetry: false) == nil)
     }
 
     @Test("canonical TransferState cases encode and decode cleanly")
