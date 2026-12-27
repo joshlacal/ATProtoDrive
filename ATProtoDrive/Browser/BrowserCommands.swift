@@ -26,13 +26,22 @@ public extension FocusedValues {
 
 extension FocusedValues {
     @Entry var folderBrowser: DriveBrowser?
+    @Entry var driveComparisonPresented: Bool?
 }
 
 public struct BrowserCommands: Commands {
     @FocusedValue(\.folderBrowser) private var folderBrowser
-    @FocusedValue(\.browserRefreshAction) private var refreshAction
-    @FocusedValue(\.browserSession) private var session
-    @FocusedValue(\.browserFocusSearchAction) private var focusSearchAction
+    @FocusedValue(\.browserRefreshAction) private var focusedRefreshAction
+    @FocusedValue(\.browserSession) private var focusedSession
+    @FocusedValue(\.browserFocusSearchAction) private var focusedSearchAction
+
+    @FocusedValue(\.driveComparisonPresented) private var comparing
+
+    // A comparison has its own navigation. Do not send keyboard commands
+    // through the sheet to the file list or to a second presentation.
+    private var session: BrowserSession? { comparing == true ? nil : focusedSession }
+    private var refreshAction: BrowserRefreshAction? { comparing == true ? nil : focusedRefreshAction }
+    private var focusSearchAction: BrowserFocusSearchAction? { comparing == true ? nil : focusedSearchAction }
 
     public init() {}
 
