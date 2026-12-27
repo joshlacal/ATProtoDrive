@@ -158,6 +158,41 @@ struct DriveExperienceTests {
         #expect(browser.dialog == nil)
     }
 
+    @MainActor @Test func enclosingFolderTargetsTheCurrentFolderOrOneVisibleResult() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+        let sketches = try #require(browser.catalog.items.values.first { $0.name == "Sketches" })
+        let site = try #require(browser.catalog.items.values.first { $0.name == "Site outline.md" })
+        browser.selection = [design.id]
+        #expect(browser.enclosingFolderChild == nil)
+        browser.navigate(to: sketches.id, section: .files)
+        #expect(browser.enclosingFolderChild?.id == sketches.id)
+        #expect(browser.breadcrumbChild(of: nil) == design.id)
+        #expect(browser.breadcrumbChild(of: design.id) == sketches.id)
+        #expect(browser.breadcrumbChild(of: sketches.id) == nil)
+        browser.query.search = "."
+        #expect(browser.enclosingFolderChild == nil)
+        browser.selection = [site.id]
+        #expect(browser.enclosingFolderChild?.parent == design.id)
+        #expect(browser.breadcrumbChild(of: nil) == nil)
+        browser.dialog = .goToFolder
+        #expect(browser.enclosingFolderChild == nil)
+        browser.dialog = nil
+        browser.preview = folder.root
+        #expect(browser.enclosingFolderChild == nil)
+        browser.preview = nil
+        browser.selection = Set(browser.visible.map(\.id))
+        #expect(browser.enclosingFolderChild == nil)
+        browser.navigate(to: nil, section: .trash)
+        browser.selection = Set(browser.visible.map(\.id))
+        #expect(browser.enclosingFolderChild == nil)
+    }
+
     @MainActor @Test func driveCommandsReachOnlyTheWindowThatProvidesThem() async {
         let first = BrowserSession(selectedSource: .global(.localDrive))
         let other = BrowserSession(selectedSource: .global(.localDrive))

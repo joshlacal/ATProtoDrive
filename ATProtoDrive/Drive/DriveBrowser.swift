@@ -243,6 +243,25 @@ final class DriveBrowser {
         self.readOnly = readOnly
     }
 
+    /// In a folder, go up from the folder itself. In a flat list, reveal
+    /// the selected result in its own folder, even after a drive-wide search.
+    var enclosingFolderChild: DriveItem? {
+        guard loaded, busy == nil, dialog == nil, preview == nil, query.section != .trash else { return nil }
+        if query.showsLocation {
+            guard let selected, !catalog.isTrashed(selected) else { return nil }
+            return selected
+        }
+        guard let id = query.folder, let folder = catalog.items[id], folder.isFolder,
+              !catalog.isTrashed(folder) else { return nil }
+        return folder
+    }
+
+    func breadcrumbChild(of ancestor: UUID?) -> UUID? {
+        guard query.section == .files, query.term.isEmpty, let id = query.folder,
+              let folder = catalog.items[id] else { return nil }
+        return (catalog.ancestors(of: folder) + [folder]).first { $0.parent == ancestor }?.id
+    }
+
     func navigate(to folder: UUID?, section: DriveSection, selecting id: UUID? = nil) {
         selection.removeAll()
         var destination = DriveQuery(folder: folder, section: section)

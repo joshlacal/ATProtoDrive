@@ -35,6 +35,8 @@ This one-way update is useful after editing an exported copy in a Mac app. There
 
 ### Organize and restore
 
+Choose **Go → Enclosing Folder** (⌘↑) to go up one level with the folder you just left selected. In search results, Recent or Starred, select one item first to reveal it in its own folder. Clicking an ancestor in the path also selects the next folder down.
+
 - Use the toolbar to switch list and grid views, choose a type filter or sort. A column heading changes the list order. Search in Files looks across folders. Recent lists modified files. Search in Starred, Recent and Trash stays within that section.
 - Select one item or multiple items, then use the shortcut menu or selection actions. Move files with the folder picker or by dragging them onto a folder. **Show in Folder** opens a result’s parent and selects the item. **Get Info** shows location and version metadata.
 - Open an editable UTF-8 file, or choose **New → Text Document**. The editor accepts up to 4 MiB. Saving creates a version. **Add Version** accepts replacement content from Finder. **Version History** can save an older version to Finder or make it current while preserving the previous one.

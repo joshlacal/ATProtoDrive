@@ -25,6 +25,7 @@ public extension FocusedValues {
 }
 
 extension FocusedValues {
+    @Entry var enclosingFolderSession: BrowserSession?
     @Entry var folderBrowser: DriveBrowser?
     @Entry var driveComparisonPresented: Bool?
 }
@@ -43,11 +44,21 @@ public struct BrowserCommands: Commands {
     private var refreshAction: BrowserRefreshAction? { comparing == true ? nil : focusedRefreshAction }
     private var focusSearchAction: BrowserFocusSearchAction? { comparing == true ? nil : focusedSearchAction }
 
+    @FocusedValue(\.enclosingFolderSession) private var enclosingFolderSession
+
     public init() {}
 
     public var body: some Commands {
         SidebarCommands()
         CommandMenu("Go") {
+            Button("Enclosing Folder") {
+                guard let window = NSApp.keyWindow, window.sheetParent == nil, window.attachedSheet == nil,
+                      !(window.firstResponder is NSTextView) else { return }
+                enclosingFolderSession?.requestEnclosingFolder()
+            }
+            .keyboardShortcut(enclosingFolderSession == nil ? nil : KeyboardShortcut(.upArrow, modifiers: .command))
+            .disabled(enclosingFolderSession == nil)
+
             Button("Go to Location…") {
                 session?.isLocationPickerPresented = true
             }
