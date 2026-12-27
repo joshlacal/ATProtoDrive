@@ -12,7 +12,9 @@ struct DriveWorkspace: View {
     @AppStorage("ATProtoDrive.showGrid") var grid = false
     @FocusState var searching: Bool
     @State var dropTarget = false
+    @State var compactControls = false
     @State var lastSelection: UUID?
+    @State var selectionAnchor: UUID?
     @State private var encryptOnSetup = true
     @State private var setupRecoveryCode: String?
     @State private var setupConfirmedSaved = false
@@ -20,10 +22,14 @@ struct DriveWorkspace: View {
 
     init(session: BrowserSession, refreshToken: Int, storage: any DriveStorage,
          library: DriveLibrary, queue: TransferQueue, account: AccountStore.Account? = nil, readOnly: Bool = false) {
+        self.init(session: session, refreshToken: refreshToken,
+                  model: DriveBrowser(storage: storage, library: library, account: account, queue: queue, readOnly: readOnly))
+    }
+
+    init(session: BrowserSession, refreshToken: Int, model: DriveBrowser) {
         self.session = session
         self.refreshToken = refreshToken
-        _model = State(initialValue: DriveBrowser(storage: storage, library: library, account: account,
-                                                  queue: queue, readOnly: readOnly))
+        _model = State(initialValue: model)
     }
 
     private var location: String {
@@ -70,9 +76,12 @@ struct DriveWorkspace: View {
                 }
             }
             .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+            .onGeometryChange(for: Bool.self) { $0.size.width < 640 } action: { compactControls = $0 }
             if session.isInspectorPresented, model.loaded {
                 Divider()
-                DriveInspector(model: model, title: location)
+                DriveInspector(model: model, title: location) { item in
+                    navigate(item.parent, selecting: item.id)
+                }
                     .frame(width: 264)
             }
         }
@@ -246,16 +255,22 @@ struct DriveWorkspace: View {
     private var fileToolbar: some View {
         @Bindable var model = model
         return VStack(spacing: 12) {
-            HStack(spacing: 10) {
+            HStack(spacing: compactControls ? 6 : 10) {
                 if !model.readOnly {
                     Menu {
                         Button("New Folder…", systemImage: "folder.badge.plus") { model.dialog = .newFolder }
                             .keyboardShortcut("n", modifiers: [.command, .shift])
+                        if !model.selection.isEmpty {
+                            Button("New Folder with Selection…", systemImage: "folder.badge.plus") {
+                                model.prepareGroup(model.selection)
+                            }
+                            .keyboardShortcut("n", modifiers: [.command, .control])
+                        }
                         Button("Text Document…", systemImage: "doc.badge.plus") { model.dialog = .document(nil, "") }
                     } label: {
-                        Label("New", systemImage: "plus")
+                        toolbarLabel("New", symbol: "plus")
                     }
-                    .menuStyle(.button).buttonStyle(.borderedProminent)
+                    .menuStyle(.button).buttonStyle(.borderedProminent).help("Create a folder or text document")
                     .fixedSize().disabled(!model.canAdd)
                     Menu {
                         Button(model.account == nil ? "Import Copies…" : "Upload Copies…", systemImage: "arrow.up.doc") { chooseFiles() }
@@ -263,7 +278,7 @@ struct DriveWorkspace: View {
                         Button("Update from Finder…", systemImage: "arrow.triangle.2.circlepath") { chooseFiles(compare: true) }
                             .keyboardShortcut("u", modifiers: [.command, .option])
                     } label: {
-                        Label(model.account == nil ? "Import" : "Upload", systemImage: "arrow.up.doc")
+                        toolbarLabel(model.account == nil ? "Import" : "Upload", symbol: "arrow.up.doc")
                     } primaryAction: {
                         chooseFiles()
                     }
@@ -276,9 +291,9 @@ struct DriveWorkspace: View {
                     Button("Create Encrypted Backup…", systemImage: "lock.shield") { model.dialog = .backup }
                     Button("Verify or Restore…", systemImage: "arrow.counterclockwise") { model.dialog = .recover }
                 } label: {
-                    Label("Backups", systemImage: "lock.shield")
+                    toolbarLabel("Backups", symbol: "lock.shield")
                 }
-                .menuStyle(.button).fixedSize()
+                .menuStyle(.button).fixedSize().help("Create, verify or restore an encrypted backup")
                 .disabled(model.busy != nil)
                 Spacer(minLength: 0)
                 if model.account != nil, !model.readOnly {
@@ -287,11 +302,11 @@ struct DriveWorkspace: View {
                             Label(section.rawValue, systemImage: section.icon).tag(section)
                         }
                     }
-                    .labelsHidden().frame(width: 108)
+                    .labelsHidden().frame(width: compactControls ? 82 : 108)
                 }
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField(model.query.section == .files ? "Search all files" : "Search \(model.query.section.rawValue)", text: $model.query.search)
+                    TextField(searchPrompt, text: $model.query.search)
                         .textFieldStyle(.plain).focused($searching)
                         .onExitCommand { model.query.search = ""; searching = false }
                     if !model.query.search.isEmpty {
@@ -304,13 +319,26 @@ struct DriveWorkspace: View {
                 .background(.quaternary.opacity(0.65), in: .capsule)
                 .overlay(Capsule().strokeBorder(searching ? Color.accentColor : .clear, lineWidth: 2))
             }
+            .controlSize(compactControls ? .small : .regular)
             HStack(spacing: 8) {
-                breadcrumbs
+                if !model.query.term.isEmpty, model.query.section == .files,
+                   let id = model.query.folder, let folder = model.catalog.items[id] {
+                    Picker("Search scope", selection: $model.query.searchInFolder) {
+                        Text("All files").tag(false)
+                        Text(compactControls ? "This folder" : folder.name).lineLimit(1).truncationMode(.middle).tag(true)
+                    }
+                    .labelsHidden().pickerStyle(.segmented).frame(maxWidth: 240)
+                    .help("Search all files or just “\(folder.name)” and its subfolders")
+                } else {
+                    breadcrumbs
+                }
                 Spacer(minLength: 4)
                 if !model.selection.isEmpty {
-                    Button("Save to Finder", systemImage: "square.and.arrow.down") { saveToFinder() }
-                        .labelStyle(.iconOnly).disabled(model.query.section == .trash)
-                        .help("Save selected items to Finder")
+                    if !compactControls && model.query.section != .trash {
+                        Button("Save to Finder", systemImage: "square.and.arrow.down") { saveToFinder() }
+                            .labelStyle(.iconOnly)
+                            .help("Save selected items to Finder")
+                    }
                     Menu { actions(model.selection) } label: { Image(systemName: "ellipsis.circle") }
                         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                         .accessibilityLabel("Selection actions")
@@ -318,6 +346,12 @@ struct DriveWorkspace: View {
                 Menu {
                     Picker("Type", selection: $model.query.filter) {
                         ForEach(DriveFilter.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    Picker("Filter", selection: $model.query.criterion) {
+                        ForEach(DriveCriterion.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    if model.query.hasFilters {
+                        Button("Clear Filters", systemImage: "xmark.circle") { model.query.clearFilters() }
                     }
                     Divider()
                     Picker("Sort by", selection: $model.query.sort) {
@@ -328,10 +362,11 @@ struct DriveWorkspace: View {
                         model.query.ascending.toggle()
                     }
                 } label: {
-                    Label(model.query.filter == .all ? "Sort & Filter" : model.query.filter.rawValue,
-                          systemImage: model.query.filter == .all ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
+                    toolbarLabel("Sort & Filter", symbol: model.query.hasFilters
+                          ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                 }
                 .menuStyle(.borderlessButton).fixedSize()
+                .help("Sort and filter files")
                 Picker("Layout", selection: $grid) {
                     Image(systemName: "list.bullet").tag(false).accessibilityLabel("List")
                     Image(systemName: "square.grid.2x2").tag(true).accessibilityLabel("Grid")
@@ -339,8 +374,48 @@ struct DriveWorkspace: View {
                 .pickerStyle(.segmented).labelsHidden().frame(width: 68)
             }
             .buttonStyle(.borderless)
+            if model.query.hasFilters {
+                HStack(spacing: 8) {
+                    Text("Filters").font(.callout).foregroundStyle(.secondary)
+                    if model.query.filter != .all {
+                        filterChip(model.query.filter.rawValue) { model.query.filter = .all }
+                    }
+                    if model.query.criterion != .any {
+                        filterChip(model.query.criterion.rawValue) { model.query.criterion = .any }
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
         }
         .padding(.horizontal, 18).padding(.vertical, 14)
+    }
+
+    @ViewBuilder
+    private func toolbarLabel(_ title: String, symbol: String) -> some View {
+        if compactControls {
+            Label(title, systemImage: symbol).labelStyle(.iconOnly)
+        } else {
+            Label(title, systemImage: symbol)
+        }
+    }
+
+    private var searchPrompt: String {
+        if model.query.section != .files { return "Search \(model.query.section.rawValue)" }
+        return model.query.searchInFolder && model.query.folder != nil ? "Search this folder" : "Search all files"
+    }
+
+    private func filterChip(_ title: String, remove: @escaping () -> Void) -> some View {
+        Button(action: remove) {
+            HStack(spacing: 5) {
+                Text(title).lineLimit(1)
+                Image(systemName: "xmark.circle.fill")
+            }
+            .font(.callout).padding(.horizontal, 8).padding(.vertical, 3)
+            .background(.tint.opacity(0.12), in: .capsule)
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("Remove \(title) filter")
+        .help("Remove \(title) filter")
     }
 
     private var breadcrumbs: some View {
@@ -349,7 +424,7 @@ struct DriveWorkspace: View {
                 .lineLimit(1).font(.headline)
             if !model.query.term.isEmpty {
                 Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
-                Text("Search results").lineLimit(1)
+                Text(model.query.section == .files ? "Search results" : "Search in \(model.query.section.rawValue)").lineLimit(1)
             } else if model.query.section != .files {
                 Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                 Text(model.query.section.rawValue).fontWeight(.medium)

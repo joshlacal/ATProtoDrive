@@ -349,7 +349,6 @@ public struct ContentBrowserView: View {
             }
         }
         .frame(minWidth: 400, maxWidth: .infinity, maxHeight: .infinity)
-        .focusedSceneValue(\.browserSession, session)
         .focusedSceneValue(\.browserRefreshAction, currentRefreshAction)
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
@@ -358,6 +357,7 @@ public struct ContentBrowserView: View {
                 } label: {
                     Label("Back", systemImage: "chevron.backward")
                 }
+                .help("Back (⌘[)")
                 .disabled(!session.canGoBack)
 
                 Button {
@@ -365,6 +365,7 @@ public struct ContentBrowserView: View {
                 } label: {
                     Label("Forward", systemImage: "chevron.forward")
                 }
+                .help("Forward (⌘])")
                 .disabled(!session.canGoForward)
             }
             ToolbarItem(placement: .primaryAction) {
@@ -375,6 +376,7 @@ public struct ContentBrowserView: View {
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
+                .help("Refresh (⌘R)")
                 .disabled(currentRefreshAction == nil)
             }
             ToolbarItem(placement: .primaryAction) {
@@ -384,6 +386,7 @@ public struct ContentBrowserView: View {
                     Label("Toggle Inspector", systemImage: "sidebar.right")
                 }
                 .help("Toggle Inspector (⌥⌘I)")
+                .disabled(!session.supportsInspector)
             }
         }
         .sheet(isPresented: $showingAddAccountSheet) {

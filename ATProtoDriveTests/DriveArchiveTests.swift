@@ -376,7 +376,14 @@ struct DriveArchiveTests {
         try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("shortcut.atdlock"), withDestinationURL: url)
         try DiskDriveStorage.makePrivateDirectory(folder.appendingPathComponent("folder.atdlock"))
         let entries = try await shelf.list()
-        #expect(entries.map(\.url) == [url])
+        // Enumeration may return /private/var for a temporary folder under /var.
+        // Check the exact file identity and name without resolving shortcut targets.
+        #expect(entries.map(\.url.lastPathComponent) == [url.lastPathComponent])
+        let listed = try #require(entries.first?.url)
+        let info = try listed.resourceValues(forKeys: [.fileResourceIdentifierKey, .isSymbolicLinkKey])
+        let expected = try #require(url.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier)
+        #expect(info.isSymbolicLink == false)
+        #expect(info.fileResourceIdentifier?.isEqual(expected) == true)
         #expect(try entries.first?.size == Int64(Data(contentsOf: url).count))
         #expect(try await DriveArchive.inspect(url, code: code).count == 0)
     }
