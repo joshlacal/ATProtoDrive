@@ -584,10 +584,9 @@ final class DriveBrowser {
     }
 
     func duplicate() {
-        let ids = selection, parent = query.folder
+        let ids = selection
         update("Duplicating") { catalog in
-            let subset = try catalog.projection(of: ids, currentOnly: false)
-            return try catalog.append(subset, into: parent)
+            try catalog.duplicateBesideOriginals(ids)
         }
     }
 

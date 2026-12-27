@@ -222,6 +222,26 @@
             window.orderBack(nil)
             try await Task.sleep(for: .milliseconds(450))
             XCTAssertTrue(model.loaded)
+            // A drive-wide search started in Design includes files in other folders.
+            let field = try XCTUnwrap(catalog.items.values.first { $0.name == "Field recordings" })
+            model.query.search = "August"
+            let source = try XCTUnwrap(model.visible.first)
+            XCTAssertEqual(source.parent, field.id)
+            model.selection = [source.id]
+            model.duplicate()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while model.busy != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertNil(model.problem)
+            let copy = try XCTUnwrap(model.selected)
+            XCTAssertNotEqual(copy.id, source.id)
+            XCTAssertEqual(copy.name, "August checklist (2).txt")
+            let saved = try await library.disk.load()
+            XCTAssertEqual(saved.items[copy.id]?.parent, field.id)
+            XCTAssertEqual(saved.revision, catalog.revision + 1)
+            XCTAssertEqual(model.query.folder, design.id)
+            try await capture(view, name: "Duplicate beside original")
+            model.query.search = ""
+
             let sketches = try XCTUnwrap(model.visible.first { $0.name == "Sketches" })
             var nested = path
             nested.driveFolder = sketches.id
