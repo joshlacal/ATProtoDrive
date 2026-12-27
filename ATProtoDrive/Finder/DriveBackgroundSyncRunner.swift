@@ -77,7 +77,6 @@ actor DriveBackgroundSyncRunner {
         let vaultStore = self.vaultStore
         let storageFactory = self.storageFactory
         let signalDomain = self.signalDomain
-        let syncPaused = config.syncPaused
 
         var outcomes: [AccountSyncOutcome] = []
         outcomes.reserveCapacity(orderedAccounts.count)
@@ -89,12 +88,13 @@ actor DriveBackgroundSyncRunner {
                 guard nextIndex < orderedAccounts.count, !Task.isCancelled else { return }
                 let item = orderedAccounts[nextIndex]
                 nextIndex += 1
+                let accountPaused = config.isPaused(accountDID: item.did)
                 group.addTask {
                     await Self.syncAccount(
                         index: item.index,
                         did: item.did,
                         record: item.record,
-                        syncPaused: syncPaused,
+                        syncPaused: accountPaused,
                         force: force,
                         configStore: configStore,
                         offlineRoot: offlineRoot,
@@ -172,7 +172,13 @@ actor DriveBackgroundSyncRunner {
         }
 
         if syncPaused && !force {
-            let pending = (try? await replica.pendingItemIDs().count) ?? 0
+            let snap = try? await replica.snapshot()
+            let pendingIDs = (try? await replica.pendingItemIDs()) ?? []
+            let transferItems = DriveFileProviderEngine.makeTransferItems(
+                from: snap?.catalog,
+                pendingIDs: pendingIDs,
+                state: .pending
+            )
             let status = DriveDomainSyncStatus(
                 domainID: domainID,
                 accountDID: did,
@@ -180,9 +186,10 @@ actor DriveBackgroundSyncRunner {
                 state: .paused,
                 lastCheckedAt: Date(),
                 lastSyncedAt: priorStatus?.lastSyncedAt,
-                pendingChangesCount: pending,
+                pendingChangesCount: pendingIDs.count,
                 remoteRevision: try? await replica.baseRevision(),
-                localGeneration: try? await replica.snapshot()?.catalog.revision
+                localGeneration: snap?.catalog.revision,
+                transferItems: transferItems
             )
             try? configStore.saveStatus(status)
             return AccountSyncOutcome(index: index, status: status, sawTransientFailure: false)

@@ -7,19 +7,15 @@ enum DriveWorkspaceStage: Equatable {
     case document(DriveTextDraft)
     case quickPreview(DriveItem)
 
-    static func == (lhs: Self, rhs: Self) -> Bool {
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         switch (lhs, rhs) {
         case (.document(let a), .document(let b)):
             return ObjectIdentifier(a) == ObjectIdentifier(b)
         case (.quickPreview(let a), .quickPreview(let b)):
-            return a.id == b.id && a.current == rhsItemVersion(b)
+            return a.id == b.id && a.current == b.current
         default:
             return false
         }
-    }
-
-    private static func rhsItemVersion(_ item: DriveItem) -> DriveVersion? {
-        item.current
     }
 
     var draft: DriveTextDraft? {

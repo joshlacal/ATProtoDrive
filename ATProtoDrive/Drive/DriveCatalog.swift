@@ -844,4 +844,35 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         guard let old = items[id]?.versions.first(where: { $0.id == versionID }) else { throw DriveError.missing }
         try addVersion(DriveVersion(size: old.size, blocks: old.blocks), to: id)
     }
+
+    /// Permanently remove all trashed items and descendants of trashed folders.
+    @discardableResult
+    mutating func emptyTrash() throws -> Int {
+        let trashedIDs = Set(items.values.filter { isTrashed($0) }.map(\.id))
+        guard !trashedIDs.isEmpty else { return 0 }
+        var result = self
+        for id in trashedIDs {
+            result.items.removeValue(forKey: id)
+        }
+        try result.validate()
+        self = result
+        return trashedIDs.count
+    }
+
+    /// Permanently drop earlier versions of active files, keeping each file's current version.
+    @discardableResult
+    mutating func prunePreviousVersions() throws -> Int {
+        var result = self
+        var pruned = 0
+        for (id, var item) in result.items where !item.isFolder && !isTrashed(item) && item.versions.count > 1 {
+            guard let current = item.current else { continue }
+            pruned += item.versions.count - 1
+            item.versions = [current]
+            result.items[id] = item
+        }
+        guard pruned > 0 else { return 0 }
+        try result.validate()
+        self = result
+        return pruned
+    }
 }

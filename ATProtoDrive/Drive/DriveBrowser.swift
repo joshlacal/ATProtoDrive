@@ -144,9 +144,9 @@ struct DriveQuery: Equatable {
 enum DriveDialog: Identifiable {
     case newFolder, rename(DriveItem), move, document(DriveItem?, String), versions(DriveItem)
     case group(Set<UUID>, parent: UUID?)
-    case usage(DriveUsage), goToFolder
+    case goToFolder
     case compare(DriveItem)
-    case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, finderSync, encryption
+    case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, encryption
     case finderUpdate(DriveFinderUpdate)
     var id: String {
         switch self {
@@ -156,12 +156,10 @@ enum DriveDialog: Identifiable {
         case .move: "move"
         case .document: "document"
         case .versions: "versions"
-        case .usage: "usage"
         case .goToFolder: "goToFolder"
         case .compare: "compare"
         case .share: "share"
         case .offline: "offline"
-        case .finderSync: "finderSync"
         case .encryption: "encryption"
         case .backup: "backup"
         case .backupSelection: "backupSelection"
@@ -254,6 +252,10 @@ final class DriveBrowser {
     var problem: String?
     var notice: String?
     var dialog: DriveDialog?
+    var isShowingStorageLens = false
+    private(set) var usage: DriveUsage?
+    private(set) var isMeasuringUsage = false
+    @ObservationIgnored private var usageTask: Task<Void, Never>?
     var stage: DriveWorkspaceStage?
     var popOutPreview: URL?
     var movePopoverPresented = false
@@ -277,11 +279,17 @@ final class DriveBrowser {
         if let folder = query.folder, (try? latest.folder(folder)) == nil {
             query.folder = nil
         }
+        if isShowingStorageLens {
+            refreshUsage()
+        }
     }
 
     private func refreshVisible() {
         visible = query.results(in: catalog)
-        if !selection.isEmpty { selection.formIntersection(Set(visible.map(\.id))) }
+        if !selection.isEmpty {
+            let valid = isShowingStorageLens ? Set(catalog.items.keys) : Set(visible.map(\.id))
+            selection.formIntersection(valid)
+        }
         if let hiddenResult { reportHidden(hiddenResult.ids, kind: hiddenResult.kind) }
     }
 
@@ -531,6 +539,7 @@ final class DriveBrowser {
             hiddenResult = nil
             dialog = nil
             movePopoverPresented = false
+            closeStorageLens()
             closeStage()
             loaded = false
             vaultLocked = true
@@ -611,16 +620,64 @@ final class DriveBrowser {
     }
 
     func showUsage() {
-        guard loaded, dialog == nil else { return }
-        // Prepare the report outside the main actor and present its final
-        // dimensions once. Replacing a spinner while AppKit sizes a sheet
-        // can trigger recursive layout on large libraries.
+        guard loaded else { return }
+        isShowingStorageLens = true
+        refreshUsage()
+    }
+
+    func closeStorageLens() {
+        usageTask?.cancel()
+        usageTask = nil
+        isMeasuringUsage = false
+        isShowingStorageLens = false
+    }
+
+    func refreshUsage() {
+        guard loaded else { return }
+        usageTask?.cancel()
         let snapshot = catalog
-        run("Calculating file sizes") {
-            let usage = try await DriveUsage.measure(snapshot)
-            try Task.checkCancellation()
-            guard self.dialog == nil else { return }
-            self.dialog = .usage(usage)
+        isMeasuringUsage = true
+        usageTask = Task {
+            do {
+                let measured = try await Task.detached(priority: .userInitiated) {
+                    try await DriveUsage.measure(snapshot)
+                }.value
+                guard !Task.isCancelled, self.isShowingStorageLens else { return }
+                self.usage = measured
+                self.isMeasuringUsage = false
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isMeasuringUsage = false
+                self.problem = Self.describe(error)
+            }
+        }
+    }
+
+    func emptyTrash() {
+        guard !readOnly, loaded else { return }
+        let before = catalog, target = storage
+        run("Emptying Trash") {
+            var draft = before
+            let removed = try draft.emptyTrash()
+            guard removed > 0 else { return }
+            let after = try await target.save(draft)
+            self.apply(DriveChange(after, []))
+            self.notice = removed == 1 ? "Emptied 1 item from Trash." : "Emptied \(removed.formatted()) items from Trash."
+        }
+    }
+
+    func prunePreviousVersions() {
+        guard !readOnly, loaded else { return }
+        let before = catalog, target = storage
+        run("Pruning previous versions") {
+            var draft = before
+            let pruned = try draft.prunePreviousVersions()
+            guard pruned > 0 else { return }
+            let after = try await target.save(draft)
+            self.apply(DriveChange(after, []))
+            self.notice = pruned == 1 ? "Pruned 1 previous version." : "Pruned \(pruned.formatted()) previous versions."
         }
     }
 
@@ -815,7 +872,7 @@ final class DriveBrowser {
     }
 
     func trashOrRestore() {
-        let ids = selection, restore = query.section == .trash
+        let ids = selection, restore = !isShowingStorageLens && query.section == .trash
         update(restore ? "Restoring" : "Moving to Trash", reveal: restore ? .restored : nil) { catalog in
             if restore {
                 // Restoration can change the parent or choose a noncolliding
@@ -1018,7 +1075,8 @@ final class DriveBrowser {
     /// Selection changes cancel only the preview read, never an import or another job.
     @discardableResult
     func quickLook(_ item: DriveItem) -> Bool {
-        guard !item.isFolder, selected == item, query.section != .trash, dialog == nil,
+        let allowed = isShowingStorageLens ? !catalog.isTrashed(item) : query.section != .trash
+        guard !item.isFolder, selected == item, allowed, dialog == nil,
               busy == nil || preparingPreview else { return false }
         if preview != nil || pendingPreview != nil {
             invalidateQuickLook()
@@ -1030,25 +1088,25 @@ final class DriveBrowser {
 
     /// Opens or updates the inline Quick-Preview Stage for the given item without toggling it off.
     func openInlinePreview(for item: DriveItem) {
-        guard query.section != .trash, dialog == nil else { return }
+        let allowed = isShowingStorageLens ? !catalog.isTrashed(item) : query.section != .trash
+        guard allowed, dialog == nil else { return }
         if item.isFolder {
             invalidateQuickLook()
             stage = .quickPreview(item)
             return
         }
         guard busy == nil || preparingPreview else { return }
-        startInlinePreview(for: item)
+        _ = startInlinePreview(for: item)
     }
 
     @discardableResult
     private func startInlinePreview(for item: DriveItem) -> Bool {
-        if previewDirectory != nil { clearPreview() }
         if let version = item.current, version.size > DriveFormat.maximumQuickLookBytes {
-            if stage?.isQuickPreview == true { stage = nil }
             problem = DriveError.previewTooLarge.localizedDescription
             return false
         }
         stage = .quickPreview(item)
+        if previewDirectory != nil { clearPreview() }
         pendingPreview = (item, UUID())
         guard !preparingPreview else { return true }
         preparingPreview = true

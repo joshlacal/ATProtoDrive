@@ -111,8 +111,6 @@ struct DriveDialogView: View {
                 }
             case .offline:
                 DriveOfflineSheet(model: model)
-            case .finderSync:
-                DriveFinderSyncSheet(model: model)
             case .encryption:
                 DriveEncryptionSheet(model: model)
             case .finderUpdate(let plan):
