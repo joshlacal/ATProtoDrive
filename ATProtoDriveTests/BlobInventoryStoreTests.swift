@@ -92,6 +92,108 @@ private actor LateRecordService: PublicRepositoryServing {
 
 @Suite("Blob inventory store") @MainActor
 struct BlobInventoryStoreTests {
+    @Test("Quick Look needs a verified local file and only the latest request can present it")
+    func quickLookRequests() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let bytes = Data("Preview this file".utf8)
+        let repo = ResolvedRepository.fixture
+        let locator = BlobLocator(scope: repo.scope, cid: CID.fromBlob(bytes).string)
+        let other = BlobLocator(scope: repo.scope, cid: "other")
+        let store = BlobInventoryStore(
+            repository: repo, blobService: InventoryBlobService([nil: .init(cids: [locator.cid, other.cid])]),
+            recordService: StoreRecordService(blobCID: locator.cid)
+        )
+        let session = BrowserSession()
+        let source = BrowserSource.openedPublicRepository(did: repo.did)
+        session.navigate(to: .init(source: source, components: [.repository(repo.scope)], repositoryDestination: .files))
+        await store.reload()
+        let item = try #require(store.blob(for: locator))
+        let preview = PublicFileQuickLook()
+        let unverified = try #require(preview.begin(item, in: session))
+        #expect(!preview.finish(unverified, file: folder.root, in: session, store: store))
+        #expect(preview.url == nil)
+
+        let first = try #require(preview.begin(item, in: session))
+        #expect(preview.begin(item, in: session) == nil)
+        session.replaceSelection(with: [.blob(other)])
+        preview.reconcile(session, store: store)
+        let current = try #require(preview.begin(item, in: session))
+        let actions = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
+            BlobPayloadResponse(data: bytes, contentType: "text/plain")
+        }, inventory: store)
+        let local = try await actions.materializePreview(for: locator, mimeType: "text/plain")
+        #expect(!preview.finish(first, file: local.fileURL, in: session, store: store))
+        #expect(!preview.finish(first, file: nil, in: session, store: store))
+        #expect(preview.url == nil)
+        #expect(preview.pending == locator)
+        #expect(preview.finish(current, file: local.fileURL, in: session, store: store))
+        #expect(preview.url == local.fileURL)
+        #expect(preview.pending == nil)
+        preview.dismiss()
+        #expect(!preview.finish(current, file: local.fileURL, in: session, store: store))
+        let remote = try #require(preview.begin(item, in: session))
+        #expect(!preview.finish(remote, file: repo.pdsURL, in: session, store: store))
+        #expect(preview.url == nil)
+    }
+
+    @Test("A verification filter can hide its own Quick Look row, but search and navigation supersede the preview")
+    func quickLookFilteredFile() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let bytes = Data("Filtered preview".utf8)
+        let repo = ResolvedRepository.fixture
+        let locator = BlobLocator(scope: repo.scope, cid: CID.fromBlob(bytes).string)
+        let store = BlobInventoryStore(
+            repository: repo, blobService: InventoryBlobService([nil: .init(cids: [locator.cid])]),
+            recordService: StoreRecordService(blobCID: locator.cid)
+        )
+        let session = BrowserSession()
+        let source = BrowserSource.openedPublicRepository(did: repo.did)
+        let root = BrowserPath(source: source, components: [.repository(repo.scope)])
+        session.navigate(to: root)
+        session.navigate(to: .init(source: source, components: root.components, repositoryDestination: .files))
+        await store.reload()
+        session.searchPublicFiles("verification:not-verified")
+        let preview = PublicFileQuickLook()
+        let item = try #require(store.blob(for: locator))
+        let token = try #require(preview.begin(item, in: session))
+        let actions = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
+            BlobPayloadResponse(data: bytes)
+        }, inventory: store)
+        let local = try await actions.materializePreview(for: locator, mimeType: "text/plain")
+        session.replaceSelection(with: [])
+        #expect(preview.finish(token, file: local.fileURL, in: session, store: store))
+        #expect(preview.url == local.fileURL)
+        #expect(session.primarySelection == nil)
+        #expect(session.publicFileSearch == "verification:not-verified")
+        session.searchPublicFiles("")
+        preview.reconcile(session, store: store)
+        #expect(preview.url == nil)
+        let next = try #require(preview.begin(item, in: session))
+        session.goBack()
+        #expect(!preview.finish(next, file: local.fileURL, in: session, store: store))
+        #expect(preview.url == nil)
+    }
+
+    @Test("Space does not start a preview for download-only content", arguments: ["image/svg+xml", "text/html"])
+    func quickLookSkipsDownloadOnly(type: String) {
+        let scope = ResolvedRepository.fixture.scope
+        let session = BrowserSession()
+        session.navigate(to: BrowserPath(
+            source: .openedPublicRepository(did: ResolvedRepository.fixture.did),
+            components: [.repository(scope)], repositoryDestination: .files
+        ))
+        let blob = BlobDescriptor(
+            locator: BlobLocator(scope: scope, cid: "download"), mimeType: type, referenceCount: 1,
+            referenceIndexComplete: true, availability: .unknown, verification: .notVerified
+        )
+        let preview = PublicFileQuickLook()
+        #expect(preview.begin(blob, in: session) == nil)
+        #expect(session.primarySelection == nil)
+        #expect(preview.pending == nil)
+    }
+
     @Test("A verified preview updates only the matching inventory and outlives a scan and a stale refresh")
     func verifiedPreview() async throws {
         let folder = try DriveTestDirectory()
