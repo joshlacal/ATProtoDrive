@@ -16,14 +16,17 @@ struct DriveTextChanges: Sendable {
         let text: String
         let ending: String
 
-        fileprivate var endingChanged = false
-        fileprivate var alternateSpelling: String?
+        fileprivate(set) var endingChanged = false
+        fileprivate(set) var alternateSpelling: String?
 
         var endingName: String {
             switch ending {
             case "\r\n": return "Carriage return and line feed"
             case "\n": return "Line feed"
             case "\r": return "Carriage return"
+            case "\u{000B}": return "Vertical tab"
+            case "\u{000C}": return "Form feed"
+            case "\u{0085}": return "Next line"
             case "\u{2028}": return "Line separator"
             case "\u{2029}": return "Paragraph separator"
             default: return "No line ending"
@@ -41,11 +44,27 @@ struct DriveTextChanges: Sendable {
 
         func display(showWhitespace: Bool) -> String {
             guard showWhitespace else { return text.isEmpty ? " " : text }
-            let visible = text.replacingOccurrences(of: " ", with: "·").replacingOccurrences(of: "\t", with: "→")
+            var visible = ""
+            for scalar in text.unicodeScalars {
+                switch scalar {
+                case " ": visible += "·"
+                case "\t": visible += "→"
+                case "\u{00A0}": visible += "⍽"
+                default:
+                    if scalar.properties.isWhitespace {
+                        visible += String(format: "⟨U+%04X⟩", scalar.value)
+                    } else {
+                        visible.unicodeScalars.append(scalar)
+                    }
+                }
+            }
             switch ending {
             case "\n": return visible + "↵"
             case "\r\n": return visible + "␍↵"
             case "\r": return visible + "␍"
+            case "\u{000B}": return visible + "␋"
+            case "\u{000C}": return visible + "␌"
+            case "\u{0085}": return visible + "⟨NEL⟩"
             case "\u{2028}": return visible + "␤"
             case "\u{2029}": return visible + "¶"
             default: return visible
@@ -67,7 +86,7 @@ struct DriveTextChanges: Sendable {
         for start in blocks {
             let changed = rows.indices[start...].prefix { rows[$0].changed }
             let groups = Dictionary(grouping: changed) { index in
-                rows[index].text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                rows[index].text.filter { !$0.isWhitespace }
             }
             for group in groups.values {
                 let removed = group.filter { rows[$0].removed }
@@ -79,10 +98,11 @@ struct DriveTextChanges: Sendable {
                         rows[left].endingChanged = true
                         rows[right].endingChanged = true
                     }
-                    if old.text != new.text {
-                        spacing = true
-                    } else if let different = zip(old.text.unicodeScalars, new.text.unicodeScalars)
-                        .first(where: { $0 != $1 }) {
+                    if old.text != new.text { spacing = true }
+                    // Spacing and the scalar spelling of a letter may both change.
+                    let oldLetters = old.text.unicodeScalars.lazy.filter { !$0.properties.isWhitespace }
+                    let newLetters = new.text.unicodeScalars.lazy.filter { !$0.properties.isWhitespace }
+                    if let different = zip(oldLetters, newLetters).first(where: { $0 != $1 }) {
                         rows[left].alternateSpelling = String(format: "U+%04X", different.0.value)
                         rows[right].alternateSpelling = String(format: "U+%04X", different.1.value)
                     }

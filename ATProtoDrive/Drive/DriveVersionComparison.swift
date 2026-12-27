@@ -142,7 +142,7 @@ private struct ComparisonRows: View {
                     Spacer()
                     Toggle("Changes only", isOn: $changesOnly)
                     Toggle("Show spaces", isOn: $showWhitespace)
-                        .help("Show spaces, tabs and line endings")
+                        .help("Show spaces (·), tabs (→), nonbreaking spaces (⍽) and line endings")
                     if !changes.changedBlocks.isEmpty {
                         if let active {
                             Text("\(active + 1) of \(changes.changedBlocks.count)")
