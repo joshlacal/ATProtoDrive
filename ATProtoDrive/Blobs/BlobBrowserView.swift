@@ -371,10 +371,10 @@ public struct BlobBrowserView: View {
                 let isPublic = isPublicBlob(item.blob)
                 let isDownloadOnly = BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: item.blob.mimeType)
 
-                Button("Preview") {
+                Button("Quick Look") {
                     previewBlob(item.blob)
                 }
-                .disabled(!isPublic || isDownloadOnly || preview.pending == item.blob.locator)
+                .disabled(!isPublic || isDownloadOnly || preview.pending == item.blob.locator || activeActionCID == item.blob.locator.cid)
 
                 Button("Download…") {
                     downloadBlob(item.blob)
@@ -460,24 +460,26 @@ public struct BlobBrowserView: View {
     @ViewBuilder
     private func selectionActionControls(for blob: BlobDescriptor) -> some View {
         let isPublic = isPublicBlob(blob)
-        let isBusy = activeActionCID == blob.locator.cid || preview.pending == blob.locator
+        let isPreviewing = preview.pending == blob.locator
+        let isDownloading = activeActionCID == blob.locator.cid
+        let isBusy = isPreviewing || isDownloading
         let isDownloadOnly = BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: blob.mimeType)
 
         HStack(spacing: 6) {
             Button {
                 previewBlob(blob)
             } label: {
-                Label(isBusy ? "Verifying…" : "Preview", systemImage: "eye")
+                Label(isPreviewing ? "Verifying…" : "Quick Look", systemImage: "eye")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(!isPublic || isBusy || isDownloadOnly)
-            .help(isBusy ? "Verifying…" : "Preview")
+            .help(isDownloadOnly ? "Download this file to view it" : "Verify and preview the selected file in Quick Look (Space)")
 
             Button {
                 downloadBlob(blob)
             } label: {
-                Label("Download…", systemImage: "arrow.down.circle")
+                Label(isDownloading ? "Downloading…" : "Download…", systemImage: "arrow.down.circle")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
