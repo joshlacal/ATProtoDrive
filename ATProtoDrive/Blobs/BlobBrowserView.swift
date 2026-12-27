@@ -295,7 +295,7 @@ public struct BlobBrowserView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         if isCompact {
-                            Text(item.compactDetails)
+                            Text(item.compactDetails(verifiedSize: store.verifiedSize(for: item.blob.locator)))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Text(item.referenceSummary)
@@ -337,7 +337,15 @@ public struct BlobBrowserView: View {
                 }
                 .width(min: 108, ideal: 120)
                 TableColumn("Verification", value: \.verification) { item in
-                    Text(item.verification).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.verification)
+                        if let size = item.verifiedSizeLabel(store.verifiedSize(for: item.blob.locator)) {
+                            Text(size)
+                                .font(.caption)
+                                .accessibilityLabel("Verified size: \(size)")
+                        }
+                    }
+                    .foregroundStyle(.secondary)
                 }
                 .width(min: 110, ideal: 126)
             }
