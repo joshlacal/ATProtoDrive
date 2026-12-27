@@ -127,11 +127,16 @@ actor DriveFileProviderEngine {
 
     // MARK: - Initialization & Storage Access
 
-    private func requireVaultUnlocked(for accountDID: String) throws {
+    private func requireVaultUnlocked(for accountDID: String) async throws {
         guard let spaceURI = try? SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID) else {
             return
         }
-        try vaultStore.requireNotLocked(for: spaceURI)
+        do {
+            try vaultStore.requireNotLocked(for: spaceURI)
+        } catch {
+            await invalidateRemoteStorage()
+            throw error
+        }
     }
 
     private func resolveRemoteStorage() async throws -> (storage: any DriveStorage, generation: UInt64) {
@@ -188,6 +193,7 @@ actor DriveFileProviderEngine {
         if remoteStorageGeneration != failedGeneration, let existing = cachedRemoteStorage {
             return existing
         }
+        (cachedRemoteStorage as? SpaceDriveStorage)?.invalidateUnlockedCache()
         cachedRemoteStorage = nil
         remoteStorageLoadTask = nil
         remoteStorageGeneration &+= 1
@@ -196,11 +202,14 @@ actor DriveFileProviderEngine {
         let rebuilt = try await remoteProvider()
         if remoteStorageGeneration == nextGeneration {
             cachedRemoteStorage = rebuilt
+        } else {
+            (rebuilt as? SpaceDriveStorage)?.invalidateUnlockedCache()
         }
         return rebuilt
     }
 
     func invalidateRemoteStorage() async {
+        (cachedRemoteStorage as? SpaceDriveStorage)?.invalidateUnlockedCache()
         cachedRemoteStorage = nil
         remoteStorageLoadTask = nil
         remoteStorageGeneration &+= 1
@@ -213,12 +222,12 @@ actor DriveFileProviderEngine {
         guard case .cloud(let did, let replica, _, _) = backend else {
             return
         }
-        try requireVaultUnlocked(for: did)
+        try await requireVaultUnlocked(for: did)
         if try await replica.snapshot() != nil {
             return
         }
         let (remote, generation) = try await resolveRemoteStorage()
-        try requireVaultUnlocked(for: did)
+        try await requireVaultUnlocked(for: did)
         do {
             _ = try await replica.sync(
                 with: remote,
@@ -265,7 +274,7 @@ actor DriveFileProviderEngine {
             let catalog = try await disk.load()
             return (catalog, [], false)
         case .cloud(let did, let replica, _, _):
-            try requireVaultUnlocked(for: did)
+            try await requireVaultUnlocked(for: did)
             if let snapshot = try await replica.snapshot() {
                 let pending = (try? await replica.pendingItemIDs()) ?? []
                 let conflict = await stateStore.hasConflict()
@@ -668,6 +677,7 @@ actor DriveFileProviderEngine {
             }
             try Task.checkCancellation()
             if progressBox.value.isCancelled { throw CancellationError() }
+            try await self.requireVaultUnlocked(for: did)
             try? await replica.cacheBlock(data, key: key)
             return (index, data)
         }
@@ -749,7 +759,7 @@ actor DriveFileProviderEngine {
             throw NSFileProviderError(.excludedFromSync)
         }
         if case .cloud(let did, _, _, _) = backend {
-            try requireVaultUnlocked(for: did)
+            try await requireVaultUnlocked(for: did)
         }
         do {
             try DriveFormat.validate(name: template.filename)
@@ -881,7 +891,7 @@ actor DriveFileProviderEngine {
             throw NSFileProviderError(.noSuchItem)
         }
         if case .cloud(let did, _, _, _) = backend {
-            try requireVaultUnlocked(for: did)
+            try await requireVaultUnlocked(for: did)
         }
 
         if changedFields.contains(.filename) {
@@ -1293,7 +1303,7 @@ actor DriveFileProviderEngine {
             return false
         }
         do {
-            try requireVaultUnlocked(for: did)
+            try await requireVaultUnlocked(for: did)
         } catch {
             lastRemoteCheckAt = Date()
             handleSyncError(error, pendingCount: 0)
@@ -1357,7 +1367,7 @@ actor DriveFileProviderEngine {
                 } catch DriveError.offlineConflict {
                     throw DriveError.offlineConflict
                 } catch {
-                    if DriveSharedAuthClient.isAuthError(error) {
+                    if DriveSharedAuthClient.isAuthError(error) || (error as? DriveError) == .vaultLocked {
                         await invalidateRemoteStorage()
                     }
                     lastRemoteCheckAt = Date()
@@ -1367,6 +1377,9 @@ actor DriveFileProviderEngine {
                     }
                     throw error
                 }
+            }
+            if (error as? DriveError) == .vaultLocked {
+                await invalidateRemoteStorage()
             }
             lastRemoteCheckAt = Date()
             handleSyncError(error, pendingCount: pendingBefore.count)

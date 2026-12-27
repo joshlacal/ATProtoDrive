@@ -153,6 +153,8 @@ actor DriveReplica: DriveStorage {
     }
 
     func cacheBlock(_ data: Data, key: String) async throws {
+        let fd = try await lock(wait: .seconds(5))
+        defer { close(fd) }
         guard FileManager.default.fileExists(atPath: metadata.path) else { throw DriveError.offline }
         try await disk.put(data, key: key)
     }
@@ -165,6 +167,8 @@ actor DriveReplica: DriveStorage {
     func get(_ key: String) async throws -> Data { try await disk.get(key) }
 
     func put(_ data: Data, key: String) async throws {
+        let fd = try await lock(wait: .seconds(5))
+        defer { close(fd) }
         guard FileManager.default.fileExists(atPath: metadata.path) else { throw DriveError.offline }
         try await disk.put(data, key: key)
     }
@@ -430,6 +434,8 @@ actor DriveReplica: DriveStorage {
     }
 
     func moveToTrash(waitForLock: Duration? = nil) async throws {
+        let syncFD = try await lock(at: syncLockURL, wait: waitForLock)
+        defer { close(syncFD) }
         let fd = try await lock(wait: waitForLock)
         defer { close(fd) }
         guard let current = try state() else { throw DriveError.offline }
@@ -438,13 +444,15 @@ actor DriveReplica: DriveStorage {
     }
 
     /// Permanently deletes the local plaintext replica directory (`state.json` and `Objects/`)
-    /// directly from disk while holding the replica file lock. Never moves files to Finder Trash.
+    /// directly from disk while holding the replica sync and state locks. Never moves files to Finder Trash.
     /// Succeeds as a no-op if no replica directory exists on disk.
     func purgePermanently(
         discardingPendingEdits: Bool = false,
         waitForLock: Duration? = nil,
         beforeRemove: (@Sendable () throws -> Void)? = nil
     ) async throws {
+        let syncFD = try await lock(at: syncLockURL, wait: waitForLock)
+        defer { close(syncFD) }
         let fd = try await lock(wait: waitForLock)
         defer { close(fd) }
         if !discardingPendingEdits, let current = try state(), current.edits != nil {
