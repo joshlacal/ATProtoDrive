@@ -13,6 +13,24 @@ actor DriveReplica: DriveStorage {
     struct Status: Equatable, Sendable {
         let lastSync: Date
         let pending: Bool
+        let conflicts: [DriveConflictItem]
+
+        init(lastSync: Date, pending: Bool, conflicts: [DriveConflictItem] = []) {
+            self.lastSync = lastSync
+            self.pending = pending
+            self.conflicts = conflicts
+        }
+
+        var hasConflicts: Bool { !conflicts.isEmpty }
+        var conflictItemIDs: Set<UUID> { Set(conflicts.map(\.id)) }
+
+        func catalogConflictIDs(in catalog: DriveCatalog) -> Set<UUID> {
+            var ids = Set<UUID>()
+            for conflict in conflicts {
+                ids.formUnion(conflict.catalogConflictIDs(in: catalog))
+            }
+            return ids
+        }
     }
 
     struct Snapshot: Sendable {
@@ -29,11 +47,31 @@ actor DriveReplica: DriveStorage {
         let edits: DriveCatalog?
         let mode: SyncMode?
         let remoteCheckpoint: DriveRemoteCommitCheckpoint?
+        let conflicts: [DriveConflictItem]?
+
+        init(schema: Int, owner: String, generation: Int, lastSync: Date,
+             base: DriveCatalog, edits: DriveCatalog?, mode: SyncMode?,
+             remoteCheckpoint: DriveRemoteCommitCheckpoint? = nil,
+             conflicts: [DriveConflictItem]? = nil) {
+            self.schema = schema
+            self.owner = owner
+            self.generation = generation
+            self.lastSync = lastSync
+            self.base = base
+            self.edits = edits
+            self.mode = mode
+            self.remoteCheckpoint = remoteCheckpoint
+            self.conflicts = conflicts
+        }
 
         var effectiveMode: SyncMode { mode ?? .fullOffline }
+        var activeConflicts: [DriveConflictItem] { conflicts ?? [] }
 
         var snapshot: Snapshot {
-            Snapshot(catalog: (edits ?? base).atRevision(generation), status: Status(lastSync: lastSync, pending: edits != nil))
+            Snapshot(
+                catalog: (edits ?? base).atRevision(generation),
+                status: Status(lastSync: lastSync, pending: edits != nil, conflicts: activeConflicts)
+            )
         }
     }
 
@@ -43,7 +81,7 @@ actor DriveReplica: DriveStorage {
     private let syncLockURL: URL
     private let disk: DiskDriveStorage
     private var metadata: URL { root.appendingPathComponent("state.json") }
-    private static let maxBytes = 2 * DriveFormat.maximumIndexBytes + 4096
+    private static let maxBytes = 3 * DriveFormat.maximumIndexBytes + 65536
 
     init(root: URL, account: String) {
         self.account = account
@@ -130,7 +168,8 @@ actor DriveReplica: DriveStorage {
             base: current.base,
             edits: current.edits,
             mode: current.effectiveMode,
-            remoteCheckpoint: checkpoint
+            remoteCheckpoint: checkpoint,
+            conflicts: current.conflicts
         ))
     }
 
@@ -187,13 +226,44 @@ actor DriveReplica: DriveStorage {
         let pending = before.base.items == catalog.items ? nil : catalog
         try write(State(schema: 1, owner: account, generation: catalog.revision, lastSync: before.lastSync,
                         base: before.base, edits: pending, mode: before.effectiveMode,
-                        remoteCheckpoint: before.remoteCheckpoint))
+                        remoteCheckpoint: before.remoteCheckpoint, conflicts: before.conflicts))
+    }
+
+    private static func combineConflicts(
+        existing: [DriveConflictItem],
+        new: [DriveConflictItem],
+        latest: DriveCatalog
+    ) -> [DriveConflictItem] {
+        var byID: [UUID: DriveConflictItem] = [:]
+        for prior in existing {
+            let currentRemote = latest.items[prior.id] ?? prior.remoteItem
+            if let local = prior.localItem, latest.items[prior.id] == local {
+                continue
+            }
+            byID[prior.id] = DriveConflictItem(
+                id: prior.id,
+                relativePath: prior.relativePath,
+                reason: prior.reason,
+                localItem: prior.localItem,
+                remoteItem: currentRemote
+            )
+        }
+        for item in new {
+            byID[item.id] = item
+        }
+        return byID.values.sorted { lhs, rhs in
+            let order = lhs.relativePath.localizedStandardCompare(rhs.relativePath)
+            return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
+        }
     }
 
     /// Enabling requires an explicit request. Failure never creates an empty
     /// offline Drive or replaces the last good snapshot with an incomplete one.
     /// When `downloadAllBlocks` is `false` (Finder on-demand mode), untouched remote
     /// blocks are fetched only when opened while local edits still upload completely.
+    /// Non-conflicting edits are merged and published even when other items collide;
+    /// unresolved per-item conflicts are persisted in replica state without discarding
+    /// their local block data.
     func sync(with remote: any DriveStorage, owner: String, enable: Bool = false,
               downloadAllBlocks: Bool = true, waitForLock: Duration? = nil,
               progress: DriveProgress = { _, _ in }) async throws -> Snapshot {
@@ -224,20 +294,166 @@ actor DriveReplica: DriveStorage {
         }
         let shouldDownloadAll = targetMode == .fullOffline
         if let previous, let edits = previous.edits {
-            let merged = try DriveCatalog.merge(base: previous.base, local: edits, remote: latest)
-            return try await exchange(before: previous, latest: latest, merged: merged, remote: remote,
+            let mergeResult = try DriveCatalog.mergeWithConflicts(base: previous.base, local: edits, remote: latest)
+            let combined = Self.combineConflicts(existing: previous.activeConflicts, new: mergeResult.conflicts, latest: latest)
+            return try await exchange(before: previous, latest: latest, merged: mergeResult.catalog,
+                                      conflicts: combined, remote: remote,
                                       mode: targetMode, downloadAllBlocks: shouldDownloadAll, progress: progress)
         }
         if let previous {
             guard latest.revision >= previous.base.revision,
                   latest.revision != previous.base.revision || latest == previous.base,
                   previous.base.items.keys.allSatisfy({ latest.items[$0] != nil }) else { throw DriveError.offlineConflict }
+            let carried = Self.combineConflicts(existing: previous.activeConflicts, new: [], latest: latest)
+            return try await exchange(before: previous, latest: latest, merged: latest,
+                                      conflicts: carried, remote: remote,
+                                      mode: targetMode, downloadAllBlocks: shouldDownloadAll, progress: progress)
         }
-        return try await exchange(before: previous, latest: latest, merged: latest, remote: remote,
+        return try await exchange(before: previous, latest: latest, merged: latest,
+                                  conflicts: [], remote: remote,
                                   mode: targetMode, downloadAllBlocks: shouldDownloadAll, progress: progress)
     }
 
+    /// Resolve a single conflicting item without copying unaffected files into On My Mac.
+    func resolveConflict(_ id: UUID, resolution: DriveConflictResolution,
+                         with remote: any DriveStorage, owner: String,
+                         waitForLock: Duration? = nil,
+                         progress: DriveProgress = { _, _ in }) async throws -> Snapshot {
+        try await resolveConflicts([id: resolution], with: remote, owner: owner,
+                                   waitForLock: waitForLock, progress: progress)
+    }
+
+    /// Resolve one or more conflicting items atomically, uploading any required local
+    /// blocks for items kept locally or kept as sibling conflicted copies.
+    func resolveConflicts(_ resolutions: [UUID: DriveConflictResolution],
+                          with remote: any DriveStorage, owner: String,
+                          waitForLock: Duration? = nil,
+                          progress: DriveProgress = { _, _ in }) async throws -> Snapshot {
+        guard owner == account else { throw DriveError.accountChanged }
+        let syncFD = try await lock(at: syncLockURL, wait: waitForLock)
+        defer { close(syncFD) }
+        guard let previous = try await readStateLocked() else { throw DriveError.offline }
+        let latest = try await remote.load()
+
+        var workingCatalog: DriveCatalog
+        var activeConflicts: [DriveConflictItem]
+        if let edits = previous.edits {
+            let mergeResult = try DriveCatalog.mergeWithConflicts(base: previous.base, local: edits, remote: latest)
+            workingCatalog = mergeResult.catalog
+            activeConflicts = Self.combineConflicts(existing: previous.activeConflicts, new: mergeResult.conflicts, latest: latest)
+        } else {
+            guard latest.revision >= previous.base.revision,
+                  latest.revision != previous.base.revision || latest == previous.base,
+                  previous.base.items.keys.allSatisfy({ latest.items[$0] != nil }) else {
+                throw DriveError.offlineConflict
+            }
+            workingCatalog = latest
+            activeConflicts = Self.combineConflicts(existing: previous.activeConflicts, new: [], latest: latest)
+        }
+
+        var remainingConflicts: [DriveConflictItem] = []
+        for conflict in activeConflicts {
+            guard let resolution = resolutions[conflict.id] else {
+                remainingConflicts.append(conflict)
+                continue
+            }
+            try Self.applyResolution(resolution, for: conflict, to: &workingCatalog)
+        }
+
+        try workingCatalog.validate()
+        let mode = previous.effectiveMode
+        return try await exchange(before: previous, latest: latest, merged: workingCatalog,
+                                  conflicts: remainingConflicts, remote: remote,
+                                  mode: mode, downloadAllBlocks: mode == .fullOffline, progress: progress)
+    }
+
+    private static func validActiveParent(
+        preferred: UUID?,
+        fallback: UUID? = nil,
+        excluding itemID: UUID? = nil,
+        in catalog: DriveCatalog
+    ) -> UUID? {
+        func isValid(_ candidate: UUID?) -> Bool {
+            guard let candidate else { return true }
+            guard let folder = catalog.items[candidate], folder.isFolder, !catalog.isTrashed(folder) else {
+                return false
+            }
+            if let itemID {
+                if candidate == itemID { return false }
+                if catalog.ancestors(of: folder).contains(where: { $0.id == itemID }) { return false }
+            }
+            return true
+        }
+        if isValid(preferred) { return preferred }
+        if isValid(fallback) { return fallback }
+        return nil
+    }
+
+    private static func applyResolution(
+        _ resolution: DriveConflictResolution,
+        for conflict: DriveConflictItem,
+        to catalog: inout DriveCatalog
+    ) throws {
+        switch resolution {
+        case .keepRemote:
+            // The remote item is already present in `catalog`.
+            return
+
+        case .keepLocal:
+            guard var localItem = conflict.localItem else { return }
+            if localItem.trashedAt != nil {
+                // Applying a local trash action.
+                localItem.parent = validActiveParent(preferred: localItem.parent, excluding: localItem.id, in: catalog)
+                try catalog.upsert(localItem)
+                return
+            }
+
+            let targetParent = validActiveParent(
+                preferred: localItem.parent,
+                fallback: conflict.remoteItem?.parent,
+                excluding: localItem.id,
+                in: catalog
+            )
+            localItem.parent = targetParent
+
+            if conflict.reason == .nameCollision {
+                let key = DriveFormat.nameKey(localItem.name)
+                if let colliding = catalog.items.values.first(where: {
+                    $0.parent == targetParent && $0.trashedAt == nil && $0.id != localItem.id && DriveFormat.nameKey($0.name) == key
+                }) {
+                    var trashedSibling = colliding
+                    trashedSibling.trashedAt = Date()
+                    try catalog.upsert(trashedSibling)
+                }
+            } else {
+                localItem.name = try catalog.uniqueName(localItem.name, in: targetParent, ignoring: localItem.id)
+            }
+            try catalog.upsert(localItem)
+
+        case .keepBoth:
+            guard let localItem = conflict.localItem else { return }
+            let targetParent = validActiveParent(
+                preferred: localItem.parent,
+                fallback: conflict.remoteItem?.parent,
+                in: catalog
+            )
+            let copyName = try catalog.conflictedCopyName(for: localItem.name, in: targetParent)
+            var copy = DriveItem(
+                id: UUID(),
+                parent: targetParent,
+                name: copyName,
+                kind: localItem.kind,
+                date: localItem.created,
+                versions: localItem.versions
+            )
+            copy.starred = localItem.starred
+            copy.modified = localItem.modified
+            try catalog.insert(copy)
+        }
+    }
+
     private func exchange(before: State?, latest: DriveCatalog, merged: DriveCatalog,
+                          conflicts: [DriveConflictItem] = [],
                           remote: any DriveStorage, mode: SyncMode, downloadAllBlocks: Bool,
                           progress: DriveProgress) async throws -> Snapshot {
         _ = try merged.encoded()
@@ -316,24 +532,34 @@ actor DriveReplica: DriveStorage {
             let remoteDelta = published.atRevision(1)
             let nextGeneration = current.generation + 1
             guard nextGeneration <= 999_999_999_999 else { throw DriveError.tooLarge }
-            if let mergedDelta = try? DriveCatalog.merge(
+            if let deltaMerge = try? DriveCatalog.mergeWithConflicts(
                 base: baseDelta,
                 local: localDelta,
                 remote: remoteDelta
             ) {
-                let mergedEdits = mergedDelta.items == published.items
+                let mergedEdits = deltaMerge.catalog.items == published.items
                     ? nil
-                    : mergedDelta.atRevision(nextGeneration)
+                    : deltaMerge.catalog.atRevision(nextGeneration)
+                let mergedConflicts = Self.combineConflicts(
+                    existing: conflicts,
+                    new: deltaMerge.conflicts,
+                    latest: published
+                )
                 updated = State(schema: 1, owner: account, generation: nextGeneration, lastSync: Date(),
-                                base: published, edits: mergedEdits, mode: mode, remoteCheckpoint: checkpoint)
+                                base: published, edits: mergedEdits, mode: mode,
+                                remoteCheckpoint: checkpoint,
+                                conflicts: mergedConflicts.isEmpty ? nil : mergedConflicts)
             } else {
                 updated = State(schema: 1, owner: account, generation: nextGeneration, lastSync: Date(),
                                 base: published, edits: current.snapshot.catalog.atRevision(nextGeneration),
-                                mode: mode, remoteCheckpoint: checkpoint)
+                                mode: mode, remoteCheckpoint: checkpoint,
+                                conflicts: conflicts.isEmpty ? nil : conflicts)
             }
         } else {
             updated = State(schema: 1, owner: account, generation: generation, lastSync: Date(),
-                            base: published, edits: nil, mode: mode, remoteCheckpoint: checkpoint)
+                            base: published, edits: nil, mode: mode,
+                            remoteCheckpoint: checkpoint,
+                            conflicts: conflicts.isEmpty ? nil : conflicts)
         }
         try write(updated)
         return updated.snapshot
@@ -396,14 +622,29 @@ actor DriveReplica: DriveStorage {
     private func preserveAndRefreshLocked(previous: State, remote: any DriveStorage, library: DiskDriveStorage,
                                           progress: DriveProgress) async throws -> Snapshot {
         let latest = try await remote.load()
-        let contents = previous.snapshot.catalog
+        var contents = previous.snapshot.catalog
+        for conflict in previous.activeConflicts {
+            guard var localItem = conflict.localItem else { continue }
+            let targetParent = Self.validActiveParent(
+                preferred: localItem.parent,
+                fallback: conflict.remoteItem?.parent,
+                excluding: localItem.id,
+                in: contents
+            )
+            localItem.parent = targetParent
+            if localItem.trashedAt == nil {
+                localItem.name = try contents.uniqueName(localItem.name, in: targetParent, ignoring: localItem.id)
+            }
+            try contents.upsert(localItem)
+        }
         var local = try await library.load()
         let name = try local.uniqueName("Offline copy", in: nil)
         let parent = try local.createFolder(named: name, parent: nil)
         let source = DriveHybridReadable(local: disk, remote: remote)
         _ = try await Self.transferHybrid(contents, from: source, to: library, catalog: local, parent: parent, progress: progress)
         let mode = previous.effectiveMode
-        return try await exchange(before: previous, latest: latest, merged: latest, remote: remote,
+        return try await exchange(before: previous, latest: latest, merged: latest,
+                                  conflicts: [], remote: remote,
                                   mode: mode, downloadAllBlocks: mode == .fullOffline, progress: progress)
     }
 
@@ -439,7 +680,7 @@ actor DriveReplica: DriveStorage {
         let fd = try await lock(wait: waitForLock)
         defer { close(fd) }
         guard let current = try state() else { throw DriveError.offline }
-        guard current.edits == nil else { throw DriveError.pendingChanges }
+        guard current.edits == nil && current.activeConflicts.isEmpty else { throw DriveError.pendingChanges }
         try FileManager.default.trashItem(at: root, resultingItemURL: nil)
     }
 
@@ -455,7 +696,9 @@ actor DriveReplica: DriveStorage {
         defer { close(syncFD) }
         let fd = try await lock(wait: waitForLock)
         defer { close(fd) }
-        if !discardingPendingEdits, let current = try state(), current.edits != nil {
+        if !discardingPendingEdits,
+           let current = try state(),
+           current.edits != nil || !current.activeConflicts.isEmpty {
             throw DriveError.pendingChanges
         }
         try beforeRemove?()

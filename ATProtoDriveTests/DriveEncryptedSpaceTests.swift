@@ -866,4 +866,99 @@ struct DriveEncryptedSpaceTests {
         let version = try #require(loaded.items[itemID]?.current)
         #expect(try await DriveFiles.read(version, from: reader, maximum: payload.count) == payload)
     }
+
+    @Test func invalidateUnlockedCacheEvictsCachedRecoveryCodeAfterExternalLock() async throws {
+        let server = MockEncryptedSpaceServer()
+        let store = InMemoryDriveVaultKeyStore()
+        let spaceURI = "at://did:plc:alice/blue.catbird.space.definition/personal"
+        let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: store)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: code)
+        let saved = try await DriveFiles.text("secret", named: "Note.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let blockKey = try #require(saved.catalog.items.values.first?.current?.blocks.first)
+
+        // Warm the unlocked vault cache.
+        _ = try await storage.get(blockKey)
+
+        // Simulate another process removing the Keychain recovery code and evicting the cached storage.
+        try store.removeRecoveryCode(for: spaceURI)
+        storage.invalidateUnlockedCache()
+
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.get(blockKey)
+        }
+    }
+
+    @MainActor @Test func lockVaultLocallyProtectsUnresolvedConflictsUntilExplicitlyDiscarded() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-LockConflict-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let accountDID = "did:plc:alice"
+        let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
+        let server = MockEncryptedSpaceServer()
+        let vaultStore = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: vaultStore)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: code)
+
+        let initial = try await DriveFiles.text("base", named: "Conflict.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let itemID = try #require(initial.selection.first)
+
+        let library = DriveLibrary(root: temp.appendingPathComponent("Library"), isSample: true)
+        let replica = library.replica(for: accountDID)
+        let synced = try await replica.sync(with: storage, owner: accountDID, enable: true, downloadAllBlocks: true)
+
+        // Edit both local replica and remote server to create a per-item conflict (edits becomes nil while conflicts holds the local copy).
+        _ = try await DriveFiles.text("local version", named: "Conflict.txt", parent: nil, catalog: synced.catalog, storage: replica, replacing: itemID)
+        _ = try await DriveFiles.text("remote version", named: "Conflict.txt", parent: nil, catalog: initial.catalog, storage: storage, replacing: itemID)
+
+        let conflicted = try await replica.sync(with: storage, owner: accountDID)
+        #expect(!conflicted.status.pending)
+        #expect(conflicted.status.hasConflicts)
+
+        await #expect(throws: DriveError.pendingChanges) {
+            try await replica.purgePermanently(discardingPendingEdits: false)
+        }
+
+        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(
+            id: accountDID,
+            handle: "alice.test",
+            client: client,
+            credentials: credentials,
+            authMode: .publicOAuth
+        )
+        let browser = DriveBrowser(
+            storage: storage,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: temp.appendingPathComponent("Locks"),
+            syncStateRoot: temp.appendingPathComponent("SyncState")
+        )
+        await browser.load(synchronize: false)
+        #expect(browser.loaded)
+        #expect(!browser.offlineConflicts.isEmpty)
+        #expect(await browser.hasPendingOfflineEdits())
+
+        // Without explicit discard confirmation, locking must refuse and keep conflict copies + Keychain code intact.
+        let blocked = await browser.lockVaultLocally(discardingPendingEdits: false)
+        #expect(!blocked)
+        #expect(!browser.vaultLocked)
+        #expect(browser.loaded)
+        #expect(browser.problem != nil)
+        #expect(vaultStore.recoveryCode(for: spaceURI) != nil)
+        #expect(try await replica.snapshot()?.status.hasConflicts == true)
+
+        // With explicit discard confirmation, locking purges the replica and removes the Keychain code.
+        let forced = await browser.lockVaultLocally(discardingPendingEdits: true)
+        #expect(forced)
+        #expect(browser.vaultLocked)
+        #expect(!browser.loaded)
+        #expect(vaultStore.recoveryCode(for: spaceURI) == nil)
+        #expect(try await replica.snapshot() == nil)
+    }
 }
