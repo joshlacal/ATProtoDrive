@@ -8,6 +8,21 @@ struct DriveEncryptionSheet: View {
     @State private var confirmedSaved = false
     @State private var confirmingLock = false
 
+    @discardableResult
+    nonisolated static func copyRecoveryCode(
+        _ code: String,
+        clearAfter: TimeInterval = SecurePasteboard.defaultClearDelay,
+        pasteboard: any PasteboardWriting = AppKitPasteboard(),
+        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
+    ) -> Int? {
+        SecurePasteboard.copySecret(
+            code,
+            clearAfter: clearAfter,
+            pasteboard: pasteboard,
+            schedule: schedule
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label(
@@ -121,7 +136,7 @@ struct DriveEncryptionSheet: View {
                     .textSelection(.enabled)
                 HStack {
                     Button("Copy Code", systemImage: "doc.on.doc") {
-                        _ = PasteboardHelper.copyString(revealedCode)
+                        _ = Self.copyRecoveryCode(revealedCode)
                     }
                     Button("Hide Code") {
                         self.revealedCode = nil
@@ -164,7 +179,7 @@ struct DriveEncryptionSheet: View {
                     .textSelection(.enabled)
                 HStack {
                     Button("Copy Code", systemImage: "doc.on.doc") {
-                        _ = PasteboardHelper.copyString(pendingCode)
+                        _ = Self.copyRecoveryCode(pendingCode)
                     }
                     Spacer()
                 }

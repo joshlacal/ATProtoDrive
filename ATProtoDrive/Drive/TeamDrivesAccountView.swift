@@ -485,7 +485,7 @@ struct CreateTeamDriveSheet: View {
                         .textSelection(.enabled)
                     HStack {
                         Button("Copy Code", systemImage: "doc.on.doc") {
-                            _ = PasteboardHelper.copyString(recoveryCode)
+                            _ = DriveWorkspace.copyRecoveryCode(recoveryCode)
                         }
                         Spacer()
                     }

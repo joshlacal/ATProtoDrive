@@ -9,6 +9,8 @@ enum DriveError: LocalizedError, Equatable {
     case unsupportedArchive, noSelection, unsupportedServer, disconnected
     case offlineConflict, syncInProgress, pendingChanges, invalidReaders, unconfirmedShare
     case vaultLocked, vaultMissing, rolledBack, storageFull
+    case expansionLimitExceeded, previewTooLarge
+    case insufficientDiskSpace(required: Int64, available: Int64)
 
     var errorDescription: String? {
         switch self {
@@ -43,6 +45,10 @@ enum DriveError: LocalizedError, Equatable {
         case .vaultMissing: "This drive is end-to-end encrypted, but your server no longer reports its encryption record. Drive stopped so nothing is uploaded unencrypted."
         case .storageFull: "Your account server's storage is full. Free some space there, then try again."
         case .rolledBack: "Your server returned an older copy of this drive than this Mac has already seen. Nothing was changed."
+        case .expansionLimitExceeded: "This export exceeds Drive’s expanded size or deduplication safety limits. Nothing was written."
+        case .previewTooLarge: "This file is too large for Quick Look preview. Save it to Finder to open it."
+        case .insufficientDiskSpace(let required, let available):
+            "Not enough free space at the destination. At least \(ByteCountFormatter.string(fromByteCount: required, countStyle: .file)) is required, but only \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file)) is available."
         }
     }
 }
@@ -53,6 +59,11 @@ enum DriveFormat {
     static let maximumItems = 100_000
     static let maximumDepth = 128
     static let maximumBlocks = 400_000
+    static let maximumExpandedBytes: Int64 = 16 * 1024 * 1024 * 1024
+    static let expansionBaselineBytes: Int64 = 64 * 1024 * 1024
+    static let maximumExpansionFactor: Int64 = 16
+    static let exportFreeSpaceHeadroomBytes: Int64 = 256 * 1024 * 1024
+    static let maximumQuickLookBytes: Int64 = 256 * 1024 * 1024
 
     static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -88,10 +99,12 @@ struct DriveVersion: Codable, Hashable, Identifiable, Sendable {
     }
 
     func validate() throws {
-        let capacity = Int64(blocks.count) * Int64(DriveFormat.blockSize)
-        guard size >= 0, size <= capacity, size > capacity - Int64(DriveFormat.blockSize),
-              blocks.count <= DriveFormat.maximumBlocks,
+        guard blocks.count <= DriveFormat.maximumBlocks,
               blocks.allSatisfy(DriveFormat.isDigest) else { throw DriveError.invalidData }
+        let (capacity, overflow) = Int64(blocks.count).multipliedReportingOverflow(by: Int64(DriveFormat.blockSize))
+        guard !overflow, size >= 0, size <= capacity, size > capacity - Int64(DriveFormat.blockSize) else {
+            throw DriveError.invalidData
+        }
     }
 
     func sizeOfBlock(at index: Int) -> Int {
@@ -175,6 +188,7 @@ struct DriveCatalog: Codable, Equatable, Sendable {
     static func decode(_ bytes: Data) throws -> Self {
         guard bytes.count <= DriveFormat.maximumIndexBytes else { throw DriveError.tooLarge }
         do { return try JSONDecoder().decode(Self.self, from: bytes) }
+        catch DriveError.expansionLimitExceeded { throw DriveError.expansionLimitExceeded }
         catch { throw DriveError.invalidData }
     }
 
@@ -243,6 +257,38 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         return sizes
     }
 
+    struct ExpansionBudget: Equatable, Sendable {
+        let uniqueBytes: Int64
+        let expandedBytes: Int64
+    }
+
+    func validateExpansion(
+        maximumExpandedBytes: Int64 = DriveFormat.maximumExpandedBytes,
+        expansionBaselineBytes: Int64 = DriveFormat.expansionBaselineBytes,
+        maximumExpansionFactor: Int64 = DriveFormat.maximumExpansionFactor
+    ) throws -> ExpansionBudget {
+        var expandedBytes: Int64 = 0
+        var uniqueBytes: Int64 = 0
+        var seenBlocks = Set<String>()
+        for item in items.values where !isTrashed(item) {
+            guard let version = item.current else { continue }
+            let (nextExpanded, expandedOverflow) = expandedBytes.addingReportingOverflow(version.size)
+            guard !expandedOverflow else { throw DriveError.expansionLimitExceeded }
+            expandedBytes = nextExpanded
+            for (index, key) in version.blocks.enumerated() where seenBlocks.insert(key).inserted {
+                let blockLength = Int64(version.sizeOfBlock(at: index))
+                let (nextUnique, uniqueOverflow) = uniqueBytes.addingReportingOverflow(blockLength)
+                guard !uniqueOverflow else { throw DriveError.expansionLimitExceeded }
+                uniqueBytes = nextUnique
+            }
+        }
+        guard expandedBytes <= maximumExpandedBytes else { throw DriveError.expansionLimitExceeded }
+        let (scaledUnique, scaleOverflow) = uniqueBytes.multipliedReportingOverflow(by: maximumExpansionFactor)
+        let allowedByRatio = scaleOverflow ? Int64.max : max(expansionBaselineBytes, scaledUnique)
+        guard expandedBytes <= allowedByRatio else { throw DriveError.expansionLimitExceeded }
+        return ExpansionBudget(uniqueBytes: uniqueBytes, expandedBytes: expandedBytes)
+    }
+
     func validate() throws {
         guard schema == 1, (0...999_999_999_999).contains(revision),
               items.count <= DriveFormat.maximumItems else { throw DriveError.invalidData }
@@ -271,6 +317,7 @@ struct DriveCatalog: Codable, Equatable, Sendable {
             }
         }
         _ = try blockSizes()
+        _ = try validateExpansion()
     }
 
     func ancestors(of item: DriveItem) -> [DriveItem] {

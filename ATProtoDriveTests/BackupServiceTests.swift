@@ -4,8 +4,10 @@
 //
 
 import CryptoKit
+import Darwin
 import Foundation
 import Petrel
+import PetrelCrypto
 import Testing
 @testable import ATProtoDrive
 
@@ -69,6 +71,37 @@ private enum BackupTestCBOR {
     static func link(_ cid: CID) -> Data {
         header(major: 6, argument: 42) + bytes(Data([0x00]) + cid.bytes)
     }
+
+    static func null() -> Data {
+        Data([0xf6])
+    }
+}
+
+private enum BackupTestBase58BTC {
+    private static let alphabet = Array("123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz".utf8)
+
+    static func encode(_ data: Data) -> String {
+        guard !data.isEmpty else { return "" }
+        var digits = [UInt8](repeating: 0, count: data.count * 138 / 100 + 1)
+        var digitLength = 1
+        for byte in data {
+            var carry = Int(byte)
+            for index in 0 ..< digitLength {
+                carry += Int(digits[index]) << 8
+                digits[index] = UInt8(carry % 58)
+                carry /= 58
+            }
+            while carry > 0 {
+                digits[digitLength] = UInt8(carry % 58)
+                digitLength += 1
+                carry /= 58
+            }
+        }
+        let leadingZeros = data.prefix { $0 == 0 }.count
+        var output = [UInt8](repeating: alphabet[0], count: leadingZeros)
+        output.append(contentsOf: digits[..<digitLength].reversed().map { alphabet[Int($0)] })
+        return String(decoding: output, as: UTF8.self)
+    }
 }
 
 private struct BackupTestPublicCARBuilder {
@@ -105,10 +138,24 @@ private struct BackupTestPublicCARBuilder {
         return result
     }
 
+    enum CommitSigningMode {
+        case p256
+        case secp256k1
+        case unsigned
+        case tamperedSignature
+    }
+
     static func makeSamplePublicCAR(
         did: String = "did:plc:ewvi7nxzyoun6zhxrhs64oiz",
-        rev: String = "3l3vbfz2zsk22"
-    ) -> (carData: Data, commitCID: CID, profileCID: CID, postCID: CID) {
+        rev: String = "3l3vbfz2zsk22",
+        signingMode: CommitSigningMode = .p256
+    ) throws -> (
+        carData: Data,
+        commitCID: CID,
+        profileCID: CID,
+        postCID: CID,
+        resolvedSigningKey: RepoVerifier.ResolvedAtprotoSigningKey
+    ) {
         var builder = BackupTestPublicCARBuilder()
 
         let profileCID = builder.add(BackupTestCBOR.map([
@@ -138,18 +185,75 @@ private struct BackupTestPublicCARBuilder {
             ("e", BackupTestCBOR.array([entry1, entry2])),
         ]))
 
-        let commitCID = builder.add(BackupTestCBOR.map([
+        let unsignedPairs: [(String, Data)] = [
             ("did", BackupTestCBOR.text(did)),
             ("version", BackupTestCBOR.uint(3)),
             ("data", BackupTestCBOR.link(rootMSTCID)),
             ("rev", BackupTestCBOR.text(rev)),
-        ]))
+            ("prev", BackupTestCBOR.null()),
+        ]
+        let unsignedCommitBytes = BackupTestCBOR.map(unsignedPairs)
+
+        let resolvedSigningKey: RepoVerifier.ResolvedAtprotoSigningKey
+        var commitPairs = unsignedPairs
+
+        switch signingMode {
+        case .p256:
+            let privateKey = try P256.Signing.PrivateKey(rawRepresentation: Data(repeating: 0x11, count: 32))
+            let rawMulticodec = Data([0x80, 0x24]) + privateKey.publicKey.compressedRepresentation
+            let multibase = "z" + BackupTestBase58BTC.encode(rawMulticodec)
+            let sig = try P256WireSignature.sign(unsignedCommitBytes, using: privateKey)
+            commitPairs.append(("sig", BackupTestCBOR.bytes(sig)))
+            resolvedSigningKey = RepoVerifier.ResolvedAtprotoSigningKey(
+                signingKey: .p256(privateKey.publicKey),
+                publicKeyMultibase: multibase,
+                rawMulticodecBytes: rawMulticodec
+            )
+
+        case .secp256k1:
+            let secpKey = try K256Keypair(rawRepresentation: Data(repeating: 0x22, count: 32))
+            let rawMulticodec = Data([0xe7, 0x01]) + secpKey.publicKey.compressedRepresentation
+            let multibase = "z" + BackupTestBase58BTC.encode(rawMulticodec)
+            let sig = try secpKey.sign(unsignedCommitBytes)
+            commitPairs.append(("sig", BackupTestCBOR.bytes(sig)))
+            resolvedSigningKey = RepoVerifier.ResolvedAtprotoSigningKey(
+                signingKey: .secp256k1PublicKey(secpKey.publicKey.compressedRepresentation),
+                publicKeyMultibase: multibase,
+                rawMulticodecBytes: rawMulticodec
+            )
+
+        case .unsigned:
+            let privateKey = try P256.Signing.PrivateKey(rawRepresentation: Data(repeating: 0x11, count: 32))
+            let rawMulticodec = Data([0x80, 0x24]) + privateKey.publicKey.compressedRepresentation
+            let multibase = "z" + BackupTestBase58BTC.encode(rawMulticodec)
+            resolvedSigningKey = RepoVerifier.ResolvedAtprotoSigningKey(
+                signingKey: .p256(privateKey.publicKey),
+                publicKeyMultibase: multibase,
+                rawMulticodecBytes: rawMulticodec
+            )
+
+        case .tamperedSignature:
+            let privateKey = try P256.Signing.PrivateKey(rawRepresentation: Data(repeating: 0x11, count: 32))
+            let rawMulticodec = Data([0x80, 0x24]) + privateKey.publicKey.compressedRepresentation
+            let multibase = "z" + BackupTestBase58BTC.encode(rawMulticodec)
+            var sig = try P256WireSignature.sign(unsignedCommitBytes, using: privateKey)
+            sig[0] ^= 0xff
+            commitPairs.append(("sig", BackupTestCBOR.bytes(sig)))
+            resolvedSigningKey = RepoVerifier.ResolvedAtprotoSigningKey(
+                signingKey: .p256(privateKey.publicKey),
+                publicKeyMultibase: multibase,
+                rawMulticodecBytes: rawMulticodec
+            )
+        }
+
+        let commitCID = builder.add(BackupTestCBOR.map(commitPairs))
 
         return (
             carData: builder.archive(root: commitCID),
             commitCID: commitCID,
             profileCID: profileCID,
-            postCID: postCID
+            postCID: postCID,
+            resolvedSigningKey: resolvedSigningKey
         )
     }
 }
@@ -174,8 +278,11 @@ struct BackupServiceTests {
         defer { directory.cleanUp() }
         let did = Self.aliceDID
         let pds = try #require(URL(string: "https://writer.pds.example"))
-        let sample = BackupTestPublicCARBuilder.makeSamplePublicCAR(did: did, rev: "3l3vbfz2zsk22")
-        let service = BackupService(operations: .init(fetchPublicRepoCAR: { _, _, _ in sample.carData }))
+        let sample = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: did, rev: "3l3vbfz2zsk22")
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in sample.carData },
+            resolveAtprotoSigningKey: { _ in sample.resolvedSigningKey }
+        ))
         let publicPackage = try await service.createPublicBackup(did: did, pdsURL: pds, rootDirectory: directory.root)
         let fixture = try TestSTARFixtureHelper.makeFixture(authorDID: did, spaceURI: "at:space/\(did)/app.bsky.bookmarks/shared")
         let spacePackage = try await service.createSpaceBackup(
@@ -213,7 +320,7 @@ struct BackupServiceTests {
         defer { try? FileManager.default.removeItem(at: rootDir) }
 
         let pdsURL = try #require(URL(string: "https://alice.pds.example"))
-        let fixture = BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID, rev: "3l3vbfz2zsk22")
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID, rev: "3l3vbfz2zsk22")
 
         actor ProgressRecorder {
             var updates: [(Int64, Int64?)] = []
@@ -227,7 +334,8 @@ struct BackupServiceTests {
                 #expect(requestedDID == Self.aliceDID)
                 progress?(Int64(fixture.carData.count / 2), Int64(fixture.carData.count))
                 return fixture.carData
-            }
+            },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
         ))
 
         let summary = try await service.createPublicBackup(
@@ -280,14 +388,18 @@ struct BackupServiceTests {
             "app.bsky.feed.post": 1,
         ])
         #expect(loadedManifest.verified == true)
+        #expect(loadedManifest.verificationTier == .cryptographicallyVerified)
+        #expect(loadedManifest.verifiedSigningKeyMultibase == fixture.resolvedSigningKey.publicKeyMultibase)
 
         // Independent package verification succeeds
         let report = try await service.verifyPackage(at: summary.packageURL)
         #expect(report.isValid == true)
+        #expect(report.tier == .cryptographicallyVerified)
         #expect(report.carSHA256Matches == true)
         #expect(report.manifestValid == true)
         #expect(report.recordCount == 2)
         #expect(report.commitRev == "3l3vbfz2zsk22")
+        #expect(report.verifiedSigningKeyMultibase == fixture.resolvedSigningKey.publicKeyMultibase)
         #expect(report.issues.isEmpty)
     }
 
@@ -297,9 +409,10 @@ struct BackupServiceTests {
         defer { try? FileManager.default.removeItem(at: rootDir) }
 
         let pdsURL = try #require(URL(string: "https://alice.pds.example"))
-        let fixture = BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
         let service = BackupService(operations: .init(
-            fetchPublicRepoCAR: { _, _, _ in fixture.carData }
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
         ))
 
         let summary = try await service.createPublicBackup(
@@ -328,9 +441,10 @@ struct BackupServiceTests {
         defer { try? FileManager.default.removeItem(at: rootDir) }
 
         let pdsURL = try #require(URL(string: "https://alice.pds.example"))
-        let fixture = BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
         let service = BackupService(operations: .init(
-            fetchPublicRepoCAR: { _, _, _ in fixture.carData }
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
         ))
 
         let summary = try await service.createPublicBackup(
@@ -390,9 +504,10 @@ struct BackupServiceTests {
 
         let pdsURL = try #require(URL(string: "https://alice.pds.example"))
         // CAR claims bobDID while caller requests aliceDID
-        let mismatchedFixture = BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.bobDID)
+        let mismatchedFixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.bobDID)
         let service = BackupService(operations: .init(
-            fetchPublicRepoCAR: { _, _, _ in mismatchedFixture.carData }
+            fetchPublicRepoCAR: { _, _, _ in mismatchedFixture.carData },
+            resolveAtprotoSigningKey: { _ in mismatchedFixture.resolvedSigningKey }
         ))
 
         await #expect(throws: BackupError.self) {
@@ -417,9 +532,10 @@ struct BackupServiceTests {
         defer { try? FileManager.default.removeItem(at: rootDir) }
 
         let pdsURL = try #require(URL(string: "https://alice.pds.example"))
-        let fixture = BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
         let createService = BackupService(operations: .init(
-            fetchPublicRepoCAR: { _, _, _ in fixture.carData }
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
         ))
 
         let summary = try await createService.createPublicBackup(
@@ -592,9 +708,10 @@ struct BackupServiceTests {
         }
 
         let pdsURL = try #require(URL(string: "https://alice.pds.example"))
-        let fixture = BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
         let service = BackupService(operations: .init(
-            fetchPublicRepoCAR: { _, _, _ in fixture.carData }
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
         ))
 
         let store = BackupStore(rootDirectory: rootDir, service: service)
@@ -635,5 +752,420 @@ struct BackupServiceTests {
         let reloadedStore = BackupStore(rootDirectory: rootDir, service: service)
         reloadedStore.reload()
         #expect(reloadedStore.packages.isEmpty)
+    }
+
+    @Test("Private Space backups enforce 0o700 directories, 0o600 files, and isExcludedFromBackup")
+    func testPrivateSpaceBackupEnforcesPrivateStorage() throws {
+        let parentDir = try makeIsolatedTempDirectory(prefix: "ATProtoDrivePrivateBackupTests")
+        defer { try? FileManager.default.removeItem(at: parentDir) }
+        let rootDir = parentDir.appendingPathComponent("PrivateBackups", isDirectory: true)
+
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let snapshot = try BackupService.Operations().verifyPublicCAR(fixture.carData, Self.aliceDID)
+        let service = BackupService()
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let spaceURI = "at:space/\(Self.aliceDID)/blue.catbird.drive.library/main"
+
+        let summary = try service.writePackageAtomically(
+            carData: fixture.carData,
+            snapshot: snapshot,
+            accessClassification: .permissionedSpace(spaceURI: spaceURI, writerDID: Self.aliceDID),
+            did: Self.aliceDID,
+            handle: nil,
+            pdsURL: pdsURL,
+            spaceURI: spaceURI,
+            sanitizedBaseName: "space-main",
+            rootDirectory: rootDir
+        )
+
+        let fm = FileManager.default
+        let packageDir = summary.packageURL
+        let carURL = packageDir.appendingPathComponent(BackupManifest.defaultCARFilename)
+        let recordsURL = packageDir.appendingPathComponent(BackupManifest.recordsIndexFilename)
+        let manifestURL = packageDir.appendingPathComponent(BackupManifest.manifestFilename)
+
+        for directory in [rootDir, packageDir] {
+            let mode = try fm.attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int
+            let excluded = try directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+            #expect(mode == 0o700)
+            #expect(excluded == true)
+        }
+
+        for file in [carURL, recordsURL, manifestURL] {
+            let mode = try fm.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+            let excluded = try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+            #expect(mode == 0o600)
+            #expect(excluded == true)
+        }
+    }
+
+    // MARK: - Commit Signature Verification, Offline Tier & Legacy Manifests
+
+    @Test("createPublicBackup succeeds with secp256k1 (ES256K) signed v3 commit and verifies online")
+    func testCreatePublicBackupSecp256k1SignedCommit() async throws {
+        let rootDir = try makeIsolatedTempDirectory()
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(
+            did: Self.aliceDID,
+            signingMode: .secp256k1
+        )
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+
+        let summary = try await service.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+        #expect(summary.manifest.verified == true)
+        #expect(summary.manifest.verificationTier == .cryptographicallyVerified)
+        #expect(summary.manifest.verifiedSigningKeyMultibase == fixture.resolvedSigningKey.publicKeyMultibase)
+
+        let report = try await service.verifyPackage(at: summary.packageURL)
+        #expect(report.isValid == true)
+        #expect(report.tier == .cryptographicallyVerified)
+        #expect(report.isCryptographicallyVerified == true)
+    }
+
+    @Test("createPublicBackup fails closed on unsigned, tampered-signature, wrong-key, or unresolvable CAR")
+    func testCreatePublicBackupFailsClosedOnInvalidSignatures() async throws {
+        let rootDir = try makeIsolatedTempDirectory()
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+
+        // 1. Unsigned CAR
+        let unsignedFixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(
+            did: Self.aliceDID,
+            signingMode: .unsigned
+        )
+        let unsignedService = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in unsignedFixture.carData },
+            resolveAtprotoSigningKey: { _ in unsignedFixture.resolvedSigningKey }
+        ))
+        await #expect(throws: BackupError.self) {
+            _ = try await unsignedService.createPublicBackup(did: Self.aliceDID, pdsURL: pdsURL, rootDirectory: rootDir)
+        }
+
+        // 2. Tampered signature CAR
+        let tamperedFixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(
+            did: Self.aliceDID,
+            signingMode: .tamperedSignature
+        )
+        let tamperedService = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in tamperedFixture.carData },
+            resolveAtprotoSigningKey: { _ in tamperedFixture.resolvedSigningKey }
+        ))
+        await #expect(throws: BackupError.self) {
+            _ = try await tamperedService.createPublicBackup(did: Self.aliceDID, pdsURL: pdsURL, rootDirectory: rootDir)
+        }
+
+        // 3. Validly signed CAR verified against wrong #atproto key
+        let validFixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID, signingMode: .p256)
+        let otherKey = P256.Signing.PrivateKey()
+        let otherRaw = Data([0x80, 0x24]) + otherKey.publicKey.compressedRepresentation
+        let wrongResolvedKey = RepoVerifier.ResolvedAtprotoSigningKey(
+            signingKey: .p256(otherKey.publicKey),
+            publicKeyMultibase: "z" + BackupTestBase58BTC.encode(otherRaw),
+            rawMulticodecBytes: otherRaw
+        )
+        let wrongKeyService = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in validFixture.carData },
+            resolveAtprotoSigningKey: { _ in wrongResolvedKey }
+        ))
+        await #expect(throws: BackupError.self) {
+            _ = try await wrongKeyService.createPublicBackup(did: Self.aliceDID, pdsURL: pdsURL, rootDirectory: rootDir)
+        }
+
+        // 4. DID resolution failure
+        let failingResolverService = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in validFixture.carData },
+            resolveAtprotoSigningKey: { _ in throw RepoVerifierError.missingAtprotoVerificationMethod(Self.aliceDID) }
+        ))
+        await #expect(throws: BackupError.self) {
+            _ = try await failingResolverService.createPublicBackup(did: Self.aliceDID, pdsURL: pdsURL, rootDirectory: rootDir)
+        }
+
+        // No published or staging artifacts may remain
+        let remaining = try FileManager.default.contentsOfDirectory(at: rootDir, includingPropertiesForKeys: nil, options: [])
+        #expect(remaining.isEmpty)
+    }
+
+    @Test("Online verifyPackage rejects forged commit even when SHA-256 and MST match, and fails closed on DID error; offline mode reports structurallyVerifiedOffline")
+    func testOnlineVsOfflineVerifyPackageTiers() async throws {
+        let rootDir = try makeIsolatedTempDirectory()
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let validFixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID, signingMode: .p256)
+        let createService = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in validFixture.carData },
+            resolveAtprotoSigningKey: { _ in validFixture.resolvedSigningKey }
+        ))
+        let summary = try await createService.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+
+        // 1. Online verification with a different/rotated key fails even though SHA-256 and MST match
+        let otherKey = P256.Signing.PrivateKey()
+        let otherRaw = Data([0x80, 0x24]) + otherKey.publicKey.compressedRepresentation
+        let wrongResolvedKey = RepoVerifier.ResolvedAtprotoSigningKey(
+            signingKey: .p256(otherKey.publicKey),
+            publicKeyMultibase: "z" + BackupTestBase58BTC.encode(otherRaw),
+            rawMulticodecBytes: otherRaw
+        )
+        let wrongKeyService = BackupService(operations: .init(
+            resolveAtprotoSigningKey: { _ in wrongResolvedKey }
+        ))
+        let wrongKeyReport = try await wrongKeyService.verifyPackage(at: summary.packageURL, policy: .onlineCryptographic)
+        #expect(wrongKeyReport.isValid == false)
+        #expect(wrongKeyReport.tier == .failed)
+        #expect(wrongKeyReport.carSHA256Matches == true)
+        #expect(!wrongKeyReport.issues.isEmpty)
+
+        // 2. Online verification when DID resolution fails MUST NOT silently downgrade
+        let unreachableDIDService = BackupService(operations: .init(
+            resolveAtprotoSigningKey: { _ in throw BrowserFailure.transport("Offline") }
+        ))
+        let unreachableReport = try await unreachableDIDService.verifyPackage(at: summary.packageURL)
+        #expect(unreachableReport.isValid == false)
+        #expect(unreachableReport.tier == .failed)
+        #expect(unreachableReport.isCryptographicallyVerified == false)
+
+        // 3. Explicit offline structural-only verification requires zero network calls and reports structurallyVerifiedOffline
+        actor ResolverCounter {
+            var calls = 0
+            func increment() { calls += 1 }
+        }
+        let counter = ResolverCounter()
+        let offlineService = BackupService(operations: .init(
+            resolveAtprotoSigningKey: { _ in
+                await counter.increment()
+                throw BrowserFailure.transport("Network must not be called in offline mode")
+            }
+        ))
+        let offlineReport = try await offlineService.verifyPackage(
+            at: summary.packageURL,
+            policy: .offlineStructuralOnly
+        )
+        #expect(await counter.calls == 0)
+        #expect(offlineReport.isValid == true)
+        #expect(offlineReport.tier == .structurallyVerifiedOffline)
+        #expect(offlineReport.isStructurallyVerifiedOffline == true)
+        #expect(offlineReport.isCryptographicallyVerified == false)
+        #expect(offlineReport.carSHA256Matches == true)
+        #expect(offlineReport.issues.isEmpty)
+        #expect(!offlineReport.notices.isEmpty)
+    }
+
+    @Test("Legacy schemaVersion 1 manifest without verificationTier decodes cleanly and is treated as unverified")
+    func testLegacyManifestBackwardsCompatibility() throws {
+        let legacyJSON = """
+        {
+          "accessClassification": {
+            "publicRepository": {
+              "did": "\(Self.aliceDID)"
+            }
+          },
+          "backupID": "11111111-2222-3333-4444-555555555555",
+          "carByteCount": 1234,
+          "carFilename": "repo.car",
+          "carSHA256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "collectionCounts": {
+            "app.bsky.feed.post": 1
+          },
+          "commitCID": "bafyreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+          "commitRev": "3l3vbfz2zsk22",
+          "createdAt": "2026-08-23T12:00:00Z",
+          "did": "\(Self.aliceDID)",
+          "pdsURL": "https://alice.pds.example",
+          "recordCount": 1,
+          "schemaVersion": 1,
+          "verificationSummary": "Verified CAR v1",
+          "verified": true
+        }
+        """
+        let manifest = try BackupCoding.makeDecoder().decode(BackupManifest.self, from: Data(legacyJSON.utf8))
+        #expect(manifest.schemaVersion == 1)
+        #expect(manifest.verified == true)
+        #expect(manifest.verificationTier == nil)
+        #expect(manifest.verifiedSigningKeyMultibase == nil)
+        #expect(manifest.effectiveVerificationTier == nil)
+        #expect(manifest.isCryptographicallyVerifiedInManifest == false)
+    }
+
+    // MARK: - O_NOFOLLOW Symlink, FIFO & Oversized File Hardening
+
+    @Test("Symlinks at package root or inside package are rejected by listPackages, loadManifest, loadRecords, verifyPackage, and copyPackage")
+    func testSymlinkRejectionAcrossPackageOperations() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveSymlinkTests")
+        let exportDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveSymlinkExportTests")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+
+        let realPackage = try await service.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+
+        // 1. Symlinked package root directory
+        let symlinkRootURL = rootDir.appendingPathComponent("linked.\(BackupManifest.packageExtension)", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkRootURL, withDestinationURL: realPackage.packageURL)
+
+        let listed = try service.listPackages(in: rootDir)
+        #expect(listed.count == 1)
+        #expect(listed.first?.packageURL == realPackage.packageURL)
+
+        #expect(throws: BackupError.self) {
+            _ = try service.loadManifest(at: symlinkRootURL)
+        }
+        #expect(throws: BackupError.self) {
+            _ = try service.loadRecords(at: symlinkRootURL)
+        }
+        await #expect(throws: BackupError.self) {
+            _ = try await service.verifyPackage(at: symlinkRootURL)
+        }
+        #expect(throws: BackupError.self) {
+            _ = try service.copyPackage(from: symlinkRootURL, to: exportDir.appendingPathComponent("out1.atprotodrivebackup"))
+        }
+
+        // 2. Replace repo.car inside a real package with a symlink to an external secret file
+        let secretFile = exportDir.appendingPathComponent("secret.txt")
+        try Data("top-secret".utf8).write(to: secretFile)
+        let carURL = realPackage.packageURL.appendingPathComponent("repo.car")
+        try FileManager.default.removeItem(at: carURL)
+        try FileManager.default.createSymbolicLink(at: carURL, withDestinationURL: secretFile)
+
+        let carSymlinkReport = try await service.verifyPackage(at: realPackage.packageURL, policy: .offlineStructuralOnly)
+        #expect(carSymlinkReport.isValid == false)
+        #expect(carSymlinkReport.tier == .failed)
+        #expect(throws: BackupError.self) {
+            _ = try service.copyPackage(from: realPackage.packageURL, to: exportDir.appendingPathComponent("out2.atprotodrivebackup"))
+        }
+
+        // 3. Replace records-index.json with a symlink
+        let indexURL = realPackage.packageURL.appendingPathComponent("records-index.json")
+        try FileManager.default.removeItem(at: indexURL)
+        try FileManager.default.createSymbolicLink(at: indexURL, withDestinationURL: secretFile)
+        #expect(throws: BackupError.self) {
+            _ = try service.loadRecords(at: realPackage.packageURL)
+        }
+
+        // 4. Replace manifest.json with a symlink
+        let manifestURL = realPackage.packageURL.appendingPathComponent("manifest.json")
+        try FileManager.default.removeItem(at: manifestURL)
+        try FileManager.default.createSymbolicLink(at: manifestURL, withDestinationURL: secretFile)
+        #expect(throws: BackupError.self) {
+            _ = try service.loadManifest(at: realPackage.packageURL)
+        }
+        #expect(try service.listPackages(in: rootDir).isEmpty)
+    }
+
+    @Test("FIFO special files inside a backup package fail safely without hanging")
+    func testFIFORejectionWithoutHanging() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveFIFOTests")
+        let exportDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveFIFOExportTests")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+
+        let package = try await service.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+
+        // Replace repo.car with a FIFO named pipe (O_NONBLOCK + fstat S_IFREG must reject immediately)
+        let carURL = package.packageURL.appendingPathComponent("repo.car")
+        try FileManager.default.removeItem(at: carURL)
+        let fifoResult = mkfifo(carURL.path, 0o600)
+        #expect(fifoResult == 0)
+
+        let report = try await service.verifyPackage(at: package.packageURL, policy: .offlineStructuralOnly)
+        #expect(report.isValid == false)
+        #expect(report.tier == .failed)
+
+        #expect(throws: BackupError.self) {
+            _ = try service.copyPackage(from: package.packageURL, to: exportDir.appendingPathComponent("fifo-out.atprotodrivebackup"))
+        }
+    }
+
+    @Test("Oversized manifest, records index, and archive files are rejected cleanly")
+    func testOversizedFileRejection() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveSizeTests")
+        let exportDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveSizeExportTests")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let createService = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+        let package = try await createService.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+
+        // Strict file limits smaller than the sample package files
+        let tightLimits = BackupService.FileLimits(
+            maximumManifestBytes: 64,
+            maximumRecordsIndexBytes: 32,
+            maximumArchiveBytes: 32
+        )
+        let boundedService = BackupService(
+            operations: createService.operations,
+            fileLimits: tightLimits
+        )
+
+        #expect(try boundedService.listPackages(in: rootDir).isEmpty)
+        #expect(throws: BackupError.archiveTooLarge(maxBytes: 64)) {
+            _ = try boundedService.loadManifest(at: package.packageURL)
+        }
+        #expect(throws: BackupError.archiveTooLarge(maxBytes: 32)) {
+            _ = try boundedService.loadRecords(at: package.packageURL)
+        }
+        let manifestOversizedReport = try await boundedService.verifyPackage(at: package.packageURL, policy: .offlineStructuralOnly)
+        #expect(manifestOversizedReport.isValid == false)
+        #expect(manifestOversizedReport.tier == .failed)
+
+        #expect(throws: BackupError.self) {
+            _ = try boundedService.copyPackage(from: package.packageURL, to: exportDir.appendingPathComponent("oversized.atprotodrivebackup"))
+        }
+
+        // Also test default 1 MiB cap on manifest.json directly
+        let manifestURL = package.packageURL.appendingPathComponent("manifest.json")
+        try Data(repeating: 0x20, count: BackupService.defaultMaximumManifestBytes + 1).write(to: manifestURL)
+        #expect(throws: BackupError.archiveTooLarge(maxBytes: BackupService.defaultMaximumManifestBytes)) {
+            _ = try createService.loadManifest(at: package.packageURL)
+        }
     }
 }

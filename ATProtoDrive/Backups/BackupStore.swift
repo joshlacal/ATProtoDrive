@@ -112,10 +112,12 @@ public final class BackupStore {
             reload()
             verificationReports[summary.id] = BackupVerificationReport(
                 isValid: true,
+                tier: summary.manifest.verificationTier ?? .cryptographicallyVerified,
                 carSHA256Matches: true,
                 manifestValid: true,
                 recordCount: summary.manifest.recordCount,
                 commitRev: summary.manifest.commitRev,
+                verifiedSigningKeyMultibase: summary.manifest.verifiedSigningKeyMultibase,
                 issues: []
             )
             backupStoreLogger.info(
@@ -151,6 +153,7 @@ public final class BackupStore {
             reload()
             verificationReports[summary.id] = BackupVerificationReport(
                 isValid: true,
+                tier: .cryptographicallyVerified,
                 carSHA256Matches: true,
                 manifestValid: true,
                 recordCount: summary.manifest.recordCount,
@@ -199,6 +202,7 @@ public final class BackupStore {
             reload()
             verificationReports[summary.id] = BackupVerificationReport(
                 isValid: true,
+                tier: .cryptographicallyVerified,
                 carSHA256Matches: true,
                 manifestValid: true,
                 recordCount: summary.manifest.recordCount,
@@ -215,12 +219,15 @@ public final class BackupStore {
     // MARK: - Verification, Offline Reading, Trash, Reveal & Export
 
     @discardableResult
-    public func verify(package: BackupPackageSummary) async throws -> BackupVerificationReport {
+    public func verify(
+        package: BackupPackageSummary,
+        policy: BackupVerificationPolicy = .onlineCryptographic
+    ) async throws -> BackupVerificationReport {
         verifyingPackageIDs.insert(package.id)
         defer { verifyingPackageIDs.remove(package.id) }
 
         do {
-            let report = try await service.verifyPackage(at: package.packageURL)
+            let report = try await service.verifyPackage(at: package.packageURL, policy: policy)
             verificationReports[package.id] = report
             return report
         } catch {
