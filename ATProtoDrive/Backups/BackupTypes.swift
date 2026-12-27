@@ -6,6 +6,22 @@
 import CryptoKit
 import Foundation
 
+public enum BackupVerificationTier: String, Codable, Hashable, Sendable {
+    /// Archive structure, SHA-256 digest, and cryptographic commit signature (or Space STAR commitment) were verified.
+    case cryptographicallyVerified
+    /// Local archive digests, CARv1 CIDs, MST structure, and index were verified offline without online DID/signature verification.
+    case structurallyVerifiedOffline
+    /// Verification failed due to integrity, signature, layout, or security errors.
+    case failed
+}
+
+public enum BackupVerificationPolicy: String, Codable, Hashable, Sendable {
+    /// Default policy: resolves the author's `#atproto` signing key online and verifies the ATProto v3 root commit signature.
+    case onlineCryptographic
+    /// Offline policy: verifies local SHA-256, CARv1 CIDs, MST structure, and `records-index.json` without network calls.
+    case offlineStructuralOnly
+}
+
 public struct BackupManifest: Codable, Hashable, Sendable {
     public static let currentSchemaVersion: Int = 1
     public static let defaultCARFilename: String = "repo.car"
@@ -30,6 +46,8 @@ public struct BackupManifest: Codable, Hashable, Sendable {
     public let collectionCounts: [String: Int]
     public let verified: Bool
     public let verificationSummary: String
+    public let verificationTier: BackupVerificationTier?
+    public let verifiedSigningKeyMultibase: String?
 
     public init(
         schemaVersion: Int = BackupManifest.currentSchemaVersion,
@@ -48,7 +66,9 @@ public struct BackupManifest: Codable, Hashable, Sendable {
         recordCount: Int,
         collectionCounts: [String: Int],
         verified: Bool,
-        verificationSummary: String
+        verificationSummary: String,
+        verificationTier: BackupVerificationTier? = nil,
+        verifiedSigningKeyMultibase: String? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.backupID = backupID
@@ -67,6 +87,25 @@ public struct BackupManifest: Codable, Hashable, Sendable {
         self.collectionCounts = collectionCounts
         self.verified = verified
         self.verificationSummary = verificationSummary
+        self.verificationTier = verificationTier
+        self.verifiedSigningKeyMultibase = verifiedSigningKeyMultibase
+    }
+
+    /// Effective verification tier recorded in the manifest.
+    /// Legacy public repository manifests (`schemaVersion == 1` without `verificationTier`)
+    /// are treated as unverified (`nil`) until re-verified.
+    public var effectiveVerificationTier: BackupVerificationTier? {
+        if let verificationTier {
+            return verificationTier
+        }
+        if isSpaceBackup && verified {
+            return .cryptographicallyVerified
+        }
+        return nil
+    }
+
+    public var isCryptographicallyVerifiedInManifest: Bool {
+        verified && effectiveVerificationTier == .cryptographicallyVerified
     }
 
     public var isSpaceBackup: Bool {
@@ -155,26 +194,43 @@ public struct BackupPackageSummary: Identifiable, Hashable, Sendable {
 
 public struct BackupVerificationReport: Hashable, Sendable {
     public let isValid: Bool
+    public let tier: BackupVerificationTier
     public let carSHA256Matches: Bool
     public let manifestValid: Bool
     public let recordCount: Int
     public let commitRev: String?
+    public let verifiedSigningKeyMultibase: String?
     public let issues: [String]
+    public let notices: [String]
 
     public init(
         isValid: Bool,
+        tier: BackupVerificationTier? = nil,
         carSHA256Matches: Bool,
         manifestValid: Bool,
         recordCount: Int,
         commitRev: String?,
-        issues: [String]
+        verifiedSigningKeyMultibase: String? = nil,
+        issues: [String],
+        notices: [String] = []
     ) {
         self.isValid = isValid
+        self.tier = tier ?? (isValid ? .cryptographicallyVerified : .failed)
         self.carSHA256Matches = carSHA256Matches
         self.manifestValid = manifestValid
         self.recordCount = recordCount
         self.commitRev = commitRev
+        self.verifiedSigningKeyMultibase = verifiedSigningKeyMultibase
         self.issues = issues
+        self.notices = notices
+    }
+
+    public var isCryptographicallyVerified: Bool {
+        isValid && tier == .cryptographicallyVerified
+    }
+
+    public var isStructurallyVerifiedOffline: Bool {
+        isValid && tier == .structurallyVerifiedOffline
     }
 }
 
@@ -183,17 +239,23 @@ public struct VerifiedCARSnapshot: Hashable, Sendable {
     public let commitCID: String?
     public let records: [BackupRecordEntry]
     public let verificationSummary: String
+    public let verificationTier: BackupVerificationTier
+    public let verifiedSigningKeyMultibase: String?
 
     public init(
         commitRev: String?,
         commitCID: String?,
         records: [BackupRecordEntry],
-        verificationSummary: String
+        verificationSummary: String,
+        verificationTier: BackupVerificationTier = .cryptographicallyVerified,
+        verifiedSigningKeyMultibase: String? = nil
     ) {
         self.commitRev = commitRev
         self.commitCID = commitCID
         self.records = records
         self.verificationSummary = verificationSummary
+        self.verificationTier = verificationTier
+        self.verifiedSigningKeyMultibase = verifiedSigningKeyMultibase
     }
 }
 

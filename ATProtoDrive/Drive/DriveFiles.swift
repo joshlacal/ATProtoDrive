@@ -326,15 +326,48 @@ enum DriveFiles {
         return result
     }
 
+    static func availableVolumeCapacity(at directory: URL) throws -> Int64 {
+        let values = try directory.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ])
+        if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        if let available = values.volumeAvailableCapacity {
+            return Int64(available)
+        }
+        if let important = values.volumeAvailableCapacityForImportantUsage {
+            return important
+        }
+        throw DriveError.cannotWrite
+    }
+
     /// All writes are beneath a new private directory. Nothing is published before
     /// every requested block is present, verified and closed. An existing file wins.
     static func export(_ subset: DriveCatalog, from storage: any DriveReadable, to directory: URL,
+                       maximumExpandedBytes: Int64 = DriveFormat.maximumExpandedBytes,
+                       expansionBaselineBytes: Int64 = DriveFormat.expansionBaselineBytes,
+                       maximumExpansionFactor: Int64 = DriveFormat.maximumExpansionFactor,
+                       freeSpaceHeadroomBytes: Int64 = DriveFormat.exportFreeSpaceHeadroomBytes,
+                       availableSpace: @Sendable (URL) throws -> Int64 = availableVolumeCapacity(at:),
                        maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
                        progress: DriveProgress = { _, _ in }) async throws -> URL {
         let access = directory.startAccessingSecurityScopedResource()
         defer { if access { directory.stopAccessingSecurityScopedResource() } }
         try subset.validate()
         guard !subset.items.isEmpty else { throw DriveError.noSelection }
+        let budget = try subset.validateExpansion(
+            maximumExpandedBytes: maximumExpandedBytes,
+            expansionBaselineBytes: expansionBaselineBytes,
+            maximumExpansionFactor: maximumExpansionFactor
+        )
+        let (requiredSpace, spaceOverflow) = budget.expandedBytes.addingReportingOverflow(freeSpaceHeadroomBytes)
+        guard !spaceOverflow else { throw DriveError.expansionLimitExceeded }
+        let available = try availableSpace(directory)
+        guard available >= requiredSpace else {
+            throw DriveError.insufficientDiskSpace(required: requiredSpace, available: available)
+        }
         let manager = FileManager.default
         let stage = directory.appendingPathComponent(".ATProtoDrive-\(UUID().uuidString)", isDirectory: true)
         try manager.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -344,7 +377,7 @@ enum DriveFiles {
         let existing = Set(try manager.contentsOfDirectory(atPath: directory.path).map(DriveFormat.nameKey))
         let output = directory.appendingPathComponent(try DriveCatalog.uniqueName(name, excluding: existing))
         var paths: [UUID: URL] = [:]
-        let total = subset.byteCount
+        let total = budget.expandedBytes
         var done: Int64 = 0
         let ordered = subset.items.values.map { ($0, subset.ancestors(of: $0).count) }.sorted { $0.1 < $1.1 }
         for (item, _) in ordered {
@@ -366,8 +399,12 @@ enum DriveFiles {
                         try await storage.verified(key, size: version.sizeOfBlock(at: index))
                     },
                     consume: { _, data in
+                        let (nextDone, overflow) = done.addingReportingOverflow(Int64(data.count))
+                        guard !overflow, nextDone <= budget.expandedBytes, nextDone <= maximumExpandedBytes else {
+                            throw DriveError.expansionLimitExceeded
+                        }
                         try file.write(contentsOf: data)
-                        done += Int64(data.count)
+                        done = nextDone
                         progress(done, total)
                     }
                 )
