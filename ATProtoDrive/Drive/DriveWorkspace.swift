@@ -73,7 +73,13 @@ struct DriveWorkspace: View {
                         fileToolbar
                         Divider()
                         if let problem = model.problem { banner(problem, failed: true) }
-                        if let notice = model.notice { banner(notice, failed: false) }
+                        if let addition = model.hiddenAddition {
+                            let count = addition.ids.count
+                            let title = count == 1 ? "Added outside this view" : "\(count) added outside this view"
+                            banner(title, failed: false, addition: addition.target)
+                        } else if let notice = model.notice {
+                            banner(notice, failed: false)
+                        }
                         itemsArea
                         Divider()
                         statusBar
@@ -115,7 +121,6 @@ struct DriveWorkspace: View {
         .focusedSceneValue(\.enclosingFolderSession, canGoUp ? session : nil)
         .onChange(of: session.enclosingFolderToken) {
             guard canGoUp, let child = model.enclosingFolderChild else { return }
-            if !grid && model.query.showsLocation { filesFocused = false }
             navigate(child.parent, selecting: child.id)
         }
         .quickLookPreview($model.preview)
@@ -284,14 +289,34 @@ struct DriveWorkspace: View {
         .onDisappear { setupRecoveryCode = nil }
     }
 
-    private func banner(_ message: String, failed: Bool) -> some View {
+    private func banner(_ message: String, failed: Bool, addition: DriveItem? = nil) -> some View {
         HStack {
             Image(systemName: failed ? "exclamationmark.circle" : "checkmark.circle.fill")
                 .foregroundStyle(failed ? Color.orange : Color.green)
-            Text(message).textSelection(.enabled).lineLimit(3)
-            Spacer()
-            Button("Dismiss", systemImage: "xmark") { if failed { model.problem = nil } else { model.notice = nil } }
-                .labelStyle(.iconOnly).buttonStyle(.plain)
+            if let addition {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(message).font(.caption).foregroundStyle(.secondary)
+                    Text(addition.name).lineLimit(1).truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+                Button("Show in Folder") {
+                    guard let item = model.hiddenAddition?.target, item.id == addition.id else { return }
+                    searching = false
+                    model.dismissAddition()
+                    navigate(item.parent, selecting: item.id)
+                }
+                .fixedSize()
+                .help("Show \(addition.name) in its folder")
+            } else {
+                Text(message).textSelection(.enabled).lineLimit(3)
+                Spacer()
+            }
+            Button("Dismiss", systemImage: "xmark") {
+                if failed { model.problem = nil }
+                else if addition != nil { model.dismissAddition() }
+                else { model.notice = nil }
+            }
+            .labelStyle(.iconOnly).buttonStyle(.plain)
         }
         .padding(.horizontal, 16).padding(.vertical, 8)
         .background(.quaternary.opacity(0.5))
@@ -504,6 +529,9 @@ struct DriveWorkspace: View {
 
     func navigate(_ folder: UUID?, section: DriveSection = .files, selecting id: UUID? = nil) {
         guard var source = session.selectedSource else { return }
+        // Both Enclosing Folder and Show in Folder replace the search table.
+        // Release focus so the new row can receive subsequent arrow keys.
+        if id != nil && section == .files && !grid && model.query.showsLocation { filesFocused = false }
         if model.account == nil { source = section.localSource }
         var path = BrowserPath(source: source)
         if model.readOnly { path.driveShareURI = session.path?.driveShareURI }
