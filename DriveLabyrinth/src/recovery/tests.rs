@@ -141,3 +141,179 @@ fn no_output_on_incomplete_or_inconsistent_backups() {
     assert!(recover(&input, crate::code().unwrap().as_bytes(), Some(&output)).is_err());
     assert!(!output.exists());
 }
+
+#[test]
+fn rejects_amplification_bomb_before_writing_plaintext() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("bomb.atdlock");
+    let output = root.path().join("out");
+    let code = crate::code().unwrap();
+    let code = code.as_bytes();
+    let block = vec![0x42u8; BLOCK];
+    let digest = format!("{:x}", Sha256::digest(&block));
+    // 200 references to one 384 KiB block = 75 MiB > max(64 MiB baseline, 384 KiB * 16 = 6 MiB).
+    let refs = 200usize;
+    let expanded = (refs * BLOCK) as u64;
+    let catalog = json!({
+        "schema": 1, "revision": 1,
+        "items": [{
+            "name": "bomb.bin", "kind": "file", "modified": 0,
+            "id": Uuid::from_u128(10),
+            "versions": [{
+                "date": 0, "size": expanded, "id": Uuid::from_u128(11),
+                "blocks": vec![digest; refs]
+            }]
+        }]
+    });
+    let plan_err = build(catalog.clone()).err().unwrap();
+    assert_eq!(plan_err.kind(), io::ErrorKind::InvalidData);
+    assert!(
+        plan_err
+            .to_string()
+            .contains("deduplication expansion limit")
+    );
+
+    let bytes = archive(code, catalog, &block);
+    fs::write(&input, &bytes).unwrap();
+    let err = recover(&input, code, Some(&output)).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("deduplication expansion limit"));
+    assert!(!output.exists());
+    // Only the archive file itself exists in root; no .atd-recover-* staging dir remains.
+    assert_eq!(root.path().read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn rejects_catalog_exceeding_hard_expanded_byte_ceiling() {
+    // 43,691 distinct 384 KiB blocks = 17,180,000,256 bytes (> 16 GiB) at 1x ratio.
+    let count = (MAX_EXPANDED_BYTES / BLOCK as u64 + 1) as usize;
+    let blocks: Vec<String> = (0..count).map(|i| format!("{i:064x}")).collect();
+    let expanded = (count as u64) * (BLOCK as u64);
+    assert!(expanded > MAX_EXPANDED_BYTES);
+    let catalog = json!({
+        "schema": 1, "revision": 1,
+        "items": [{
+            "name": "huge.bin", "kind": "file", "modified": 0,
+            "id": Uuid::from_u128(20),
+            "versions": [{
+                "date": 0, "size": expanded, "id": Uuid::from_u128(21),
+                "blocks": blocks
+            }]
+        }]
+    });
+    let err = build(catalog).err().unwrap();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("maximum expanded output limit"));
+}
+
+#[test]
+fn allows_small_repeated_blocks_under_baseline_floor() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("repeated.atdlock");
+    let output = root.path().join("out");
+    let code = crate::code().unwrap();
+    let code = code.as_bytes();
+    let block = vec![0x11u8; BLOCK];
+    let digest = format!("{:x}", Sha256::digest(&block));
+    // 20 references = 7.5 MiB: ratio is 20x (> 16x), but total is under the 64 MiB floor.
+    let refs = 20usize;
+    let expanded = (refs * BLOCK) as u64;
+    assert!(expanded < EXPANSION_BASELINE_BYTES);
+    let catalog = json!({
+        "schema": 1, "revision": 1,
+        "items": [{
+            "name": "padded.bin", "kind": "file", "modified": 0,
+            "id": Uuid::from_u128(30),
+            "versions": [{
+                "date": 0, "size": expanded, "id": Uuid::from_u128(31),
+                "blocks": vec![digest; refs]
+            }]
+        }]
+    });
+    let bytes = archive(code, catalog, &block);
+    fs::write(&input, &bytes).unwrap();
+    let summary = recover(&input, code, Some(&output)).unwrap();
+    assert_eq!(summary.bytes, expanded);
+    assert_eq!(
+        fs::metadata(output.join("padded.bin")).unwrap().len(),
+        expanded
+    );
+}
+
+#[test]
+fn preflight_free_space_check_rejects_before_creating_staging_dir() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(available_disk_space(root.path()).unwrap() > 0);
+
+    let input = root.path().join("backup.atdlock");
+    let output = root.path().join("out");
+    let code = crate::code().unwrap();
+    let code = code.as_bytes();
+    let bytes = archive(code, index(), b"Sample\n");
+    fs::write(&input, &bytes).unwrap();
+
+    let file = File::open(&input).unwrap();
+    let mut reader = Reader {
+        file,
+        header: [0; HEADER_LEN],
+        code,
+        ordinal: 0,
+    };
+    let plan = reader.verify().unwrap();
+
+    // Available space is 1 byte short of expanded_bytes + headroom.
+    let short_space = plan.summary.bytes + FREE_SPACE_HEADROOM_BYTES - 1;
+    let err = reader
+        .extract_with_limits(
+            &plan,
+            &output,
+            MAX_EXPANDED_BYTES,
+            EXPANSION_BASELINE_BYTES,
+            MAX_EXPANSION_FACTOR,
+            FREE_SPACE_HEADROOM_BYTES,
+            |_| Ok(short_space),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+    assert!(err.to_string().contains("Not enough free space"));
+    assert!(!output.exists());
+    // No .atd-recover-* staging directory should remain.
+    assert_eq!(root.path().read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn write_loop_byte_accounting_aborts_and_cleans_up_staging_dir() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("backup.atdlock");
+    let output = root.path().join("out");
+    let code = crate::code().unwrap();
+    let code = code.as_bytes();
+    let bytes = archive(code, index(), b"Sample\n");
+    fs::write(&input, &bytes).unwrap();
+
+    let file = File::open(&input).unwrap();
+    let mut reader = Reader {
+        file,
+        header: [0; HEADER_LEN],
+        code,
+        ordinal: 0,
+    };
+    let mut plan = reader.verify().unwrap();
+    // Simulate a runtime mismatch where summary.bytes is smaller than actual block bytes.
+    plan.summary.bytes = 3;
+    let err = reader
+        .extract_with_limits(
+            &plan,
+            &output,
+            MAX_EXPANDED_BYTES,
+            EXPANSION_BASELINE_BYTES,
+            MAX_EXPANSION_FACTOR,
+            0,
+            |_| Ok(1024 * 1024),
+        )
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("maximum expanded output limit"));
+    assert!(!output.exists());
+    assert_eq!(root.path().read_dir().unwrap().count(), 1);
+}
