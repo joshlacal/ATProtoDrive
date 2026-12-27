@@ -93,6 +93,7 @@ struct DriveFinderUpdate: Sendable {
     }
 
     func apply(_ selected: Set<UUID>, to storage: any DriveStorage,
+               maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
                progress: DriveProgress = { _, _ in }) async throws -> DriveChange {
         guard !selected.isEmpty, selected.isSubset(of: selectable) else { throw DriveError.noSelection }
         let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
@@ -126,16 +127,25 @@ struct DriveFinderUpdate: Sendable {
         _ = try result.encoded()
         let existing = try original.blockSizes()
         let needed = try result.blockSizes().filter { existing[$0.key] == nil }
+        let entries = needed.map { DriveBlockEntry(key: $0.key, size: $0.value) }
         let total = needed.values.reduce(Int64(0)) { $0 + Int64($1) }
+        let content = incoming.content
         var done: Int64 = 0
         progress(0, total)
-        for (key, size) in needed {
-            let bytes = try await incoming.content.verified(key, size: size)
-            try Task.checkCancellation()
-            try await storage.put(bytes, key: key)
-            done += Int64(bytes.count)
-            progress(done, total)
-        }
+        try await DriveBlockRunner.run(
+            entries,
+            maxConcurrency: maxConcurrency,
+            operation: { entry in
+                let bytes = try await content.verified(entry.key, size: entry.size)
+                try Task.checkCancellation()
+                try await storage.put(bytes, key: entry.key)
+                return Int64(bytes.count)
+            },
+            onComplete: { size in
+                done += size
+                progress(done, total)
+            }
+        )
         try incoming.recheck()
         return DriveChange(try await storage.save(result), roots)
     }

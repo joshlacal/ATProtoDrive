@@ -1,4 +1,6 @@
+import CoreServices
 import CryptoKit
+import Darwin
 import Foundation
 import UniformTypeIdentifiers
 
@@ -11,6 +13,8 @@ public enum BlobPayloadError: Error, LocalizedError, Equatable, Sendable {
     case blobNotFound(cid: String)
     case httpError(statusCode: Int)
     case activeFormatDownloadOnly(mimeType: String)
+    case payloadTooLarge(maxBytes: Int)
+    case quarantineFailed(path: String, reason: String)
     case transportError(String)
 
     public var errorDescription: String? {
@@ -30,7 +34,11 @@ public enum BlobPayloadError: Error, LocalizedError, Equatable, Sendable {
         case .httpError(let statusCode):
             return "Blob fetch failed with HTTP status \(statusCode)."
         case .activeFormatDownloadOnly(let mimeType):
-            return "Active web format (\(mimeType)) cannot be previewed directly. Use Download… to save it safely."
+            return "Format (\(mimeType)) is download-only and cannot be previewed directly. Use Download… to save it safely."
+        case .payloadTooLarge(let maxBytes):
+            return "Blob payload exceeded the maximum allowed size of \(maxBytes) bytes."
+        case .quarantineFailed(let path, let reason):
+            return "Could not apply macOS quarantine attribute to preview file (\(path)): \(reason)."
         case .transportError(let summary):
             return "Blob transport error: \(summary)"
         }
@@ -134,86 +142,130 @@ public typealias BlobPayloadTransport = @Sendable (
 /// Security invariant: Always uses unauthenticated `com.atproto.sync.getBlob` on the
 /// resolved target PDS and rejects `.permissionedSpace` locators before any transport call.
 public actor BlobPayloadService {
+    /// Default maximum blob payload size (50 MiB) enforced during streaming fetches.
+    public static let defaultMaxBlobBytes: Int = 50 * 1024 * 1024
+
     public static var defaultPreviewRootDirectory: URL {
         FileManager.default.temporaryDirectory
             .appendingPathComponent("ATProtoDrive", isDirectory: true)
             .appendingPathComponent("PublicBlobPreviews", isDirectory: true)
     }
 
-    private let transport: BlobPayloadTransport
+    public static let quarantineAttributeName = "com.apple.quarantine"
+
+    typealias QuarantineApplier = @Sendable (URL) throws -> Void
+
+    private let customTransport: BlobPayloadTransport?
     private let previewRootDirectory: URL
+    private let allowLocalhostDevelopment: Bool
+    private let maxBlobBytes: Int
+    private let applyQuarantine: QuarantineApplier
 
     public init(
         previewRootDirectory: URL = BlobPayloadService.defaultPreviewRootDirectory,
-        transport: @escaping BlobPayloadTransport = BlobPayloadService.liveAnonymousTransport
+        allowLocalhostDevelopment: Bool = false,
+        maxBlobBytes: Int = BlobPayloadService.defaultMaxBlobBytes,
+        transport: BlobPayloadTransport? = nil
     ) {
         self.previewRootDirectory = previewRootDirectory
-        self.transport = transport
+        self.allowLocalhostDevelopment = allowLocalhostDevelopment
+        self.maxBlobBytes = maxBlobBytes
+        self.customTransport = transport
+        self.applyQuarantine = BlobPayloadService.applyQuarantineAttribute(to:)
+    }
+
+    init(
+        previewRootDirectory: URL = BlobPayloadService.defaultPreviewRootDirectory,
+        allowLocalhostDevelopment: Bool = false,
+        maxBlobBytes: Int = BlobPayloadService.defaultMaxBlobBytes,
+        applyQuarantine: @escaping QuarantineApplier,
+        transport: BlobPayloadTransport? = nil
+    ) {
+        self.previewRootDirectory = previewRootDirectory
+        self.allowLocalhostDevelopment = allowLocalhostDevelopment
+        self.maxBlobBytes = maxBlobBytes
+        self.customTransport = transport
+        self.applyQuarantine = applyQuarantine
+    }
+
+    /// Creates a policy-validated, DNS-guarded, redirect-constrained, size-bounded streaming
+    /// anonymous `URLSession` transport that sends zero OAuth tokens, zero cookies, and zero
+    /// shared credentials.
+    public static func makeLiveAnonymousTransport(
+        allowLocalhostDevelopment: Bool = false,
+        maxBytes: Int = BlobPayloadService.defaultMaxBlobBytes,
+        maxRedirectHops: Int = AnonymousHTTPTransport.defaultMaxRedirectHops,
+        dnsResolver: @escaping HostIPAddressResolver = AnonymousHTTPTransport.systemResolveIPAddresses,
+        sessionConfiguration: URLSessionConfiguration? = nil
+    ) -> BlobPayloadTransport {
+        return { requestURL, onProgress in
+            var request = URLRequest(url: requestURL)
+            request.httpMethod = "GET"
+            request.setValue("*/*", forHTTPHeaderField: "Accept")
+            request.httpShouldHandleCookies = false
+
+            let response: AnonymousHTTPResponse
+            do {
+                response = try await AnonymousHTTPTransport.fetch(
+                    request: request,
+                    maxBytes: maxBytes,
+                    allowLocalhostDevelopment: allowLocalhostDevelopment,
+                    maxRedirectHops: maxRedirectHops,
+                    dnsResolver: dnsResolver,
+                    sessionConfiguration: sessionConfiguration,
+                    onProgress: onProgress
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch AnonymousHTTPTransportError.responseTooLarge(let limit) {
+                throw BlobPayloadError.payloadTooLarge(maxBytes: limit)
+            } catch AnonymousHTTPTransportError.nonHTTPResponse {
+                throw BlobPayloadError.transportError("Non-HTTP response from PDS")
+            } catch {
+                throw BlobPayloadError.transportError(error.localizedDescription)
+            }
+
+            guard (200 ... 299).contains(response.statusCode) else {
+                if response.statusCode == 404 {
+                    let cid = URLComponents(url: requestURL, resolvingAgainstBaseURL: false)?
+                        .queryItems?
+                        .first(where: { $0.name == "cid" })?
+                        .value ?? "unknown"
+                    throw BlobPayloadError.blobNotFound(cid: cid)
+                }
+                throw BlobPayloadError.httpError(statusCode: response.statusCode)
+            }
+
+            return BlobPayloadResponse(
+                data: response.data,
+                contentType: response.contentType
+            )
+        }
     }
 
     /// Unauthenticated ephemeral `URLSession` transport that sends zero OAuth tokens,
-    /// zero cookies, and zero shared credentials.
-    public static let liveAnonymousTransport: BlobPayloadTransport = { requestURL, onProgress in
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.httpShouldSetCookies = false
-        configuration.httpCookieAcceptPolicy = .never
-        configuration.urlCredentialStorage = nil
-        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-
-        let session = URLSession(configuration: configuration)
-        defer { session.finishTasksAndInvalidate() }
-
-        var request = URLRequest(url: requestURL)
-        request.httpMethod = "GET"
-        request.setValue("*/*", forHTTPHeaderField: "Accept")
-        request.httpShouldHandleCookies = false
-
-        onProgress(0, nil)
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw BlobPayloadError.transportError(error.localizedDescription)
-        }
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw BlobPayloadError.transportError("Non-HTTP response from PDS")
-        }
-
-        guard (200 ... 299).contains(httpResponse.statusCode) else {
-            if httpResponse.statusCode == 404 {
-                let cid = URLComponents(url: requestURL, resolvingAgainstBaseURL: false)?
-                    .queryItems?
-                    .first(where: { $0.name == "cid" })?
-                    .value ?? "unknown"
-                throw BlobPayloadError.blobNotFound(cid: cid)
-            }
-            throw BlobPayloadError.httpError(statusCode: httpResponse.statusCode)
-        }
-
-        onProgress(Int64(data.count), Int64(data.count))
-        return BlobPayloadResponse(
-            data: data,
-            contentType: httpResponse.value(forHTTPHeaderField: "Content-Type")
-        )
-    }
+    /// zero cookies, and zero shared credentials, with redirect validation, pre-flight DNS
+    /// IP-range checks, and bounded streaming (50 MiB default).
+    public static let liveAnonymousTransport: BlobPayloadTransport = makeLiveAnonymousTransport()
 
     /// Builds the canonical unauthenticated `com.atproto.sync.getBlob` endpoint URL on `pdsURL`.
     public static func buildPublicGetBlobURL(
         did: String,
         pdsURL: URL,
-        cid: String
+        cid: String,
+        allowLocalhostDevelopment: Bool = false
     ) throws -> URL {
-        guard let scheme = pdsURL.scheme?.lowercased(),
-              scheme == "https" || scheme == "http",
-              let host = pdsURL.host,
-              !host.isEmpty,
-              pdsURL.user == nil,
-              pdsURL.password == nil,
-              var components = URLComponents(url: pdsURL, resolvingAgainstBaseURL: false) else {
+        let canonicalOrigin: URL
+        do {
+            canonicalOrigin = try DIDDocumentPDSResolver.canonicalPDSOrigin(
+                from: pdsURL,
+                allowLocalhostDevelopment: allowLocalhostDevelopment
+            )
+        } catch {
+            throw BlobPayloadError.invalidPDSURL(pdsURL.absoluteString)
+        }
+
+        guard var components = URLComponents(url: canonicalOrigin, resolvingAgainstBaseURL: false) else {
             throw BlobPayloadError.invalidPDSURL(pdsURL.absoluteString)
         }
 
@@ -233,20 +285,36 @@ public actor BlobPayloadService {
     /// Fetches a public blob anonymously and verifies its bytes against the expected CIDv1 SHA-256 digest.
     public func fetchVerifiedBlob(
         _ locator: BlobLocator,
+        maxBytes: Int? = nil,
         onProgress: (@Sendable (TransferState, Int64, Int64?) -> Void)? = nil
     ) async throws -> VerifiedBlobPayload {
         guard case .publicRepository(let did, let pdsURL) = locator.scope else {
             throw BlobPayloadError.unsupportedScope
         }
 
-        let requestURL = try Self.buildPublicGetBlobURL(did: did, pdsURL: pdsURL, cid: locator.cid)
+        let requestURL = try Self.buildPublicGetBlobURL(
+            did: did,
+            pdsURL: pdsURL,
+            cid: locator.cid,
+            allowLocalhostDevelopment: allowLocalhostDevelopment
+        )
         try Task.checkCancellation()
 
+        let effectiveMaxBytes = maxBytes ?? maxBlobBytes
+        let activeTransport = customTransport ?? Self.makeLiveAnonymousTransport(
+            allowLocalhostDevelopment: allowLocalhostDevelopment,
+            maxBytes: effectiveMaxBytes
+        )
+
         onProgress?(.running, 0, nil)
-        let response = try await transport(requestURL) { completed, total in
+        let response = try await activeTransport(requestURL) { completed, total in
             onProgress?(.running, completed, total)
         }
         try Task.checkCancellation()
+
+        if response.data.count > effectiveMaxBytes {
+            throw BlobPayloadError.payloadTooLarge(maxBytes: effectiveMaxBytes)
+        }
 
         let byteCount = Int64(response.data.count)
         onProgress?(.verifying, byteCount, byteCount)
@@ -261,7 +329,7 @@ public actor BlobPayloadService {
     }
 
     /// Computes the qualified temp preview file path:
-    /// `<previewRootDirectory>/<sanitizedDID>/<cid>.<ext>` (or `<cid>` when extension is unknown).
+    /// `<previewRootDirectory>/<sanitizedDID>/<cid>.<ext>` (or `<cid>` when extension is not allowlisted).
     public func previewFileURL(
         for locator: BlobLocator,
         mimeType: String?
@@ -272,7 +340,7 @@ public actor BlobPayloadService {
         let sanitizedDID = Self.sanitizedPathComponent(did)
         let sanitizedCID = Self.sanitizedPathComponent(locator.cid)
         let filename: String
-        if let ext = Self.fileExtension(forMIMEType: mimeType), !ext.isEmpty {
+        if let ext = Self.safePreviewFileExtension(forMIMEType: mimeType), !ext.isEmpty {
             filename = "\(sanitizedCID).\(ext)"
         } else {
             filename = sanitizedCID
@@ -282,14 +350,17 @@ public actor BlobPayloadService {
             .appendingPathComponent(filename, isDirectory: false)
     }
 
-    /// Fetches, CID-verifies, and atomically writes a public blob into the qualified preview directory.
+    /// Fetches, CID-verifies, quarantines, and atomically writes a public blob into the qualified preview directory.
     ///
-    /// Active web formats (`text/html`, `application/xhtml+xml`, `image/svg+xml`) are rejected
-    /// by default so previews never render untrusted active content.
+    /// Only allowlisted passive formats (`isSafePreviewFormat(mimeType:)`) are previewable by default;
+    /// both untrusted record metadata (when present) and the verified HTTP `Content-Type` header must
+    /// match the allowlist and agree on canonical type. Every materialized preview file receives
+    /// `com.apple.quarantine` before returning, failing closed if quarantine cannot be applied.
     public func materializePreview(
         for locator: BlobLocator,
         mimeType: String? = nil,
         allowActiveFormats: Bool = false,
+        maxBytes: Int? = nil,
         onProgress: (@Sendable (TransferState, Int64, Int64?) -> Void)? = nil
     ) async throws -> BlobPreviewResult {
         guard case .publicRepository = locator.scope else {
@@ -299,17 +370,25 @@ public actor BlobPayloadService {
         let requestedMIME = Self.normalizedMIMEType(mimeType)
         if !allowActiveFormats,
            let requestedMIME,
-           Self.isActiveDownloadOnlyFormat(mimeType: requestedMIME) {
+           !Self.isSafePreviewFormat(mimeType: requestedMIME) {
             throw BlobPayloadError.activeFormatDownloadOnly(mimeType: requestedMIME)
         }
 
-        let verified = try await fetchVerifiedBlob(locator, onProgress: onProgress)
-        let effectiveMIME = requestedMIME ?? verified.contentType
+        let verified = try await fetchVerifiedBlob(locator, maxBytes: maxBytes, onProgress: onProgress)
+        let verifiedMIME = verified.contentType
 
-        if !allowActiveFormats,
-           let effectiveMIME,
-           Self.isActiveDownloadOnlyFormat(mimeType: effectiveMIME) {
-            throw BlobPayloadError.activeFormatDownloadOnly(mimeType: effectiveMIME)
+        let effectiveMIME: String?
+        if allowActiveFormats {
+            effectiveMIME = verifiedMIME ?? requestedMIME
+        } else {
+            guard let verifiedMIME, Self.isSafePreviewFormat(mimeType: verifiedMIME) else {
+                throw BlobPayloadError.activeFormatDownloadOnly(mimeType: verifiedMIME ?? "unknown")
+            }
+            if let requestedMIME,
+               Self.canonicalPreviewMIMEType(requestedMIME) != Self.canonicalPreviewMIMEType(verifiedMIME) {
+                throw BlobPayloadError.activeFormatDownloadOnly(mimeType: verifiedMIME)
+            }
+            effectiveMIME = verifiedMIME
         }
 
         let targetURL = try previewFileURL(for: locator, mimeType: effectiveMIME)
@@ -323,6 +402,12 @@ public actor BlobPayloadService {
         }
         try verified.data.write(to: targetURL, options: [.atomic])
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
+        do {
+            try applyQuarantine(targetURL)
+        } catch {
+            try? FileManager.default.removeItem(at: targetURL)
+            throw error
+        }
 
         return BlobPreviewResult(
             locator: locator,
@@ -332,21 +417,63 @@ public actor BlobPayloadService {
         )
     }
 
+    /// Applies the standard macOS `com.apple.quarantine` extended attribute to a materialized preview file
+    /// using LaunchServices `quarantineProperties` (sandbox-compatible) and verifies persistence.
+    public static func applyQuarantineAttribute(to fileURL: URL) throws {
+        var targetURL = fileURL
+        var resourceValues = URLResourceValues()
+        resourceValues.quarantineProperties = [
+            kLSQuarantineAgentNameKey as String: "ATProtoDrive",
+            kLSQuarantineAgentBundleIdentifierKey as String: Bundle.main.bundleIdentifier ?? "blue.catbird.atprotodrive",
+            kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String
+        ]
+        do {
+            try targetURL.setResourceValues(resourceValues)
+        } catch {
+            throw BlobPayloadError.quarantineFailed(
+                path: fileURL.path,
+                reason: error.localizedDescription
+            )
+        }
+
+        let xattrSize = fileURL.withUnsafeFileSystemRepresentation { path -> Int in
+            guard let path else { return -1 }
+            return getxattr(path, quarantineAttributeName, nil, 0, 0, 0)
+        }
+        guard xattrSize > 0 else {
+            let code = errno
+            let reason = code != 0
+                ? "\(String(cString: strerror(code))) (errno \(code))"
+                : "quarantine attribute not persisted"
+            throw BlobPayloadError.quarantineFailed(
+                path: fileURL.path,
+                reason: reason
+            )
+        }
+    }
+
     /// Fetches, CID-verifies, and atomically writes a public blob to a user-selected `destinationURL`
     /// with balanced security-scoped resource access.
     public func downloadBlob(
         _ locator: BlobLocator,
         to destinationURL: URL,
+        maxBytes: Int? = nil,
         onProgress: (@Sendable (TransferState, Int64, Int64?) -> Void)? = nil
     ) async throws -> BlobDownloadResult {
-        try await downloadBlob(locator, to: destinationURL, publication: nil, onProgress: onProgress)
+        try await downloadBlob(
+            locator,
+            to: destinationURL,
+            publication: nil,
+            maxBytes: maxBytes,
+            onProgress: onProgress
+        )
     }
 
     func downloadBlob(
         _ locator: BlobLocator, to destinationURL: URL,
-        publication: PublicFilePublication?, onProgress: TransferProgressHandler?
+        publication: PublicFilePublication?, maxBytes: Int? = nil, onProgress: TransferProgressHandler?
     ) async throws -> BlobDownloadResult {
-        let verified = try await fetchVerifiedBlob(locator, onProgress: onProgress)
+        let verified = try await fetchVerifiedBlob(locator, maxBytes: maxBytes, onProgress: onProgress)
         try Task.checkCancellation()
         try await publication?.begin()
         try Self.writeVerifiedDataAtomically(verified.data, to: destinationURL)
@@ -474,32 +601,70 @@ public actor BlobPayloadService {
         return Data(bytes[offset ..< (offset + 32)])
     }
 
-    public static func isActiveDownloadOnlyFormat(mimeType: String?) -> Bool {
+    private static let safeInlineImageMIMETypes: Set<String> = [
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/gif",
+        "image/webp",
+        "image/tiff",
+        "image/bmp",
+        "image/heic",
+        "image/avif"
+    ]
+
+    private static let safePreviewExtensions: [String: String] = [
+        "image/png": "png",
+        "image/jpeg": "jpg",
+        "image/jpg": "jpg",
+        "image/gif": "gif",
+        "image/webp": "webp",
+        "image/tiff": "tiff",
+        "image/bmp": "bmp",
+        "image/heic": "heic",
+        "image/avif": "avif",
+        "application/pdf": "pdf",
+        "text/plain": "txt",
+        "audio/mpeg": "mp3",
+        "audio/wav": "wav",
+        "audio/ogg": "ogg",
+        "audio/mp4": "m4a",
+        "video/mp4": "mp4",
+        "video/quicktime": "mov",
+        "video/webm": "webm"
+    ]
+
+    public static func isSafePreviewFormat(mimeType: String?) -> Bool {
         guard let normalized = normalizedMIMEType(mimeType) else { return false }
-        return normalized == "text/html"
-            || normalized == "application/xhtml+xml"
-            || normalized == "image/svg+xml"
+        return safePreviewExtensions[normalized] != nil
+    }
+
+    public static func isActiveDownloadOnlyFormat(mimeType: String?) -> Bool {
+        !isSafePreviewFormat(mimeType: mimeType)
+    }
+
+    /// Returns `true` when `mimeType` is known (non-empty) and outside the safe-preview allowlist.
+    ///
+    /// Used by UI pre-checks so blobs without scanned record metadata (`mimeType == nil`) can still
+    /// request a preview, while `materializePreview` fails closed unless the verified HTTP
+    /// `Content-Type` header is allowlisted.
+    public static func isKnownDownloadOnlyFormat(mimeType: String?) -> Bool {
+        guard let normalized = normalizedMIMEType(mimeType) else { return false }
+        return !isSafePreviewFormat(mimeType: normalized)
+    }
+
+    public static func safePreviewFileExtension(forMIMEType mimeType: String?) -> String? {
+        guard let normalized = normalizedMIMEType(mimeType) else { return nil }
+        return safePreviewExtensions[normalized]
     }
 
     public static func isInlinePreviewableImage(mimeType: String?) -> Bool {
-        guard let normalized = normalizedMIMEType(mimeType),
-              !isActiveDownloadOnlyFormat(mimeType: normalized) else {
-            return false
-        }
-        if let utType = UTType(mimeType: normalized) {
-            return utType.conforms(to: .image) && !utType.conforms(to: .svg)
-        }
-        return [
-            "image/png",
-            "image/jpeg",
-            "image/jpg",
-            "image/gif",
-            "image/webp",
-            "image/tiff",
-            "image/bmp",
-            "image/heic",
-            "image/avif"
-        ].contains(normalized)
+        guard let normalized = normalizedMIMEType(mimeType) else { return false }
+        return safeInlineImageMIMETypes.contains(normalized)
+    }
+
+    private static func canonicalPreviewMIMEType(_ normalized: String) -> String {
+        normalized == "image/jpg" ? "image/jpeg" : normalized
     }
 
     public static func normalizedMIMEType(_ raw: String?) -> String? {
