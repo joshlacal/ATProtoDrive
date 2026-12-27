@@ -107,6 +107,12 @@ private struct BrowserSceneRoot: View {
             guard isFixtureMode, fixtureReadiness == .idle else { return }
             fixtureReadiness = .loading
             do {
+                if ProcessInfo.processInfo.environment["ATPROTODRIVE_INITIAL_DESTINATION"] == "activity" {
+                    transferQueue.seedActivitySample()
+                    session.selectSource(.global(.localActivity))
+                    fixtureReadiness = .ready
+                    return
+                }
                 if library.isSample {
                     try await DriveSample.seed(library.disk)
                     session.selectSource(.global(.localDrive))

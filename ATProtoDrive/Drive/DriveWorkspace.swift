@@ -3,6 +3,19 @@ import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Measure the detail pane, since the sidebar can be resized or hidden independently.
+struct DriveInspectorLayout {
+    static let fileMinimum: CGFloat = 380
+    static let inspectorWidth: CGFloat = 264
+    let stacked: Bool
+    let height: CGFloat?
+
+    init(available: CGSize) {
+        stacked = available.width < Self.fileMinimum + 1 + Self.inspectorWidth
+        height = stacked ? min(320, available.height * 0.45) : nil
+    }
+}
+
 struct DriveWorkspace: View {
     @Bindable var session: BrowserSession
     let refreshToken: Int
@@ -49,45 +62,54 @@ struct DriveWorkspace: View {
 
     var body: some View {
         @Bindable var model = model
-        HStack(spacing: 0) {
-            VStack(spacing: 0) {
-                if model.loaded {
-                    fileToolbar
-                    Divider()
-                    if let problem = model.problem { banner(problem, failed: true) }
-                    if let notice = model.notice { banner(notice, failed: false) }
-                    itemsArea
-                    Divider()
-                    statusBar
-                } else if model.vaultLocked {
-                    unlockView
-                } else if model.setupRequired {
-                    setup
-                } else if let error = model.problem {
-                    ContentUnavailableView {
-                        Label("Drive unavailable", systemImage: "icloud.slash")
-                    } description: {
-                        Text(error)
-                    } actions: {
-                        Button("Try Again") { Task { await model.load() } }
+        GeometryReader { proxy in
+            let layout = DriveInspectorLayout(available: proxy.size)
+            // Keep the same table, focus and inspector state as the split changes direction.
+            let split = layout.stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            split {
+                VStack(spacing: 0) {
+                    if model.loaded {
+                        fileToolbar
+                        Divider()
+                        if let problem = model.problem { banner(problem, failed: true) }
+                        if let notice = model.notice { banner(notice, failed: false) }
+                        itemsArea
+                        Divider()
+                        statusBar
+                    } else if model.vaultLocked {
+                        unlockView
+                    } else if model.setupRequired {
+                        setup
+                    } else if let error = model.problem {
+                        ContentUnavailableView {
+                            Label("Drive unavailable", systemImage: "icloud.slash")
+                        } description: {
+                            Text(error)
+                        } actions: {
+                            Button("Try Again") { Task { await model.load() } }
+                        }
+                    } else {
+                        ProgressView("Opening \(location)…").frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                } else {
-                    ProgressView("Opening \(location)…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            }
-            .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
-            .onGeometryChange(for: Bool.self) { $0.size.width < 640 } action: { compactControls = $0 }
-            if session.isInspectorPresented, model.loaded {
-                Divider()
-                DriveInspector(model: model, title: location, openFolder: open) { item in
-                    navigate(item.parent, selecting: item.id)
+                .frame(minWidth: DriveInspectorLayout.fileMinimum, maxWidth: .infinity, maxHeight: .infinity)
+                .onGeometryChange(for: Bool.self) { $0.size.width < 640 } action: { compactControls = $0 }
+                if session.isInspectorPresented, model.loaded {
+                    Rectangle()
+                        .fill(.separator)
+                        .frame(width: layout.stacked ? nil : 1, height: layout.stacked ? 1 : nil)
+                        .accessibilityHidden(true)
+                    DriveInspector(model: model, title: location, openFolder: open) { item in
+                        navigate(item.parent, selecting: item.id)
+                    }
+                    .frame(width: layout.stacked ? nil : DriveInspectorLayout.inspectorWidth, height: layout.height)
                 }
-                    .frame(width: 264)
             }
         }
         .navigationTitle(location)
         .navigationSubtitle(model.account?.handle ?? (model.library.isSample ? "Temporary library" : "Local files"))
         .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
+        .focusedSceneValue(\.folderBrowser, model.loaded && model.busy == nil && model.dialog == nil && model.preview == nil ? model : nil)
         .onChange(of: session.driveFindToken) { searching = true }
         .quickLookPreview($model.preview)
         .onChange(of: model.preview) { old, new in
@@ -120,7 +142,12 @@ struct DriveWorkspace: View {
             if model.busy == "Preparing preview" { model.cancel() }
         }
         .sheet(item: $model.dialog) { dialog in
-            if case .usage(let usage) = dialog {
+            if case .goToFolder = dialog {
+                DriveFolderPrompt(model: model, location: location) { folder in
+                    model.dialog = nil
+                    navigate(folder)
+                }
+            } else if case .usage(let usage) = dialog {
                 DriveUsageSheet(catalog: model.catalog, location: model.readOnly ? "Shared copy" : location, usage: usage) { item in
                     navigate(item.parent, selecting: item.id)
                 }
@@ -282,7 +309,11 @@ struct DriveWorkspace: View {
                     } primaryAction: {
                         chooseFiles()
                     }
-                    .menuStyle(.button).fixedSize().disabled(!model.canAdd)
+                    // AppKit caches the split button's initial icon-only width during window restoration.
+                    .menuStyle(.button)
+                    .id(compactControls)
+                    .frame(width: compactControls ? 50 : 114)
+                    .disabled(!model.canAdd)
                     .help("Choose files or folders (⌘U). Use the arrow to compare changes with Finder (⌥⌘U).")
                 }
                 Menu {
@@ -458,6 +489,76 @@ struct DriveWorkspace: View {
             model.navigate(to: folder, section: section, selecting: id)
         } else {
             session.navigate(to: path)
+        }
+    }
+}
+
+struct DriveFolderPrompt: View {
+    let model: DriveBrowser
+    let location: String
+    let open: (UUID?) -> Void
+    @State private var path = ""
+    @State private var missing = false
+    @State private var submitted: String?
+    @FocusState private var editing: Bool
+
+    private var currentPath: String {
+        guard let folder = model.query.folder.flatMap({ model.catalog.items[$0] }) else { return "/" }
+        return "/" + (model.catalog.ancestors(of: folder) + [folder]).map(\.name).joined(separator: "/")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "folder.fill").font(.title).foregroundStyle(.cyan.gradient)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Go to Folder").font(.headline)
+                    Text("\(location)  \(currentPath)")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle).help(currentPath)
+                }
+            }
+            TextField("Folder path", text: $path, prompt: Text("Folder/Subfolder"))
+                .labelsHidden().focused($editing).controlSize(.large)
+                .accessibilityLabel("Folder path")
+                .disabled(submitted != nil)
+                .onChange(of: path) { missing = false }
+            if missing {
+                Label("Folder not found. Check the path in this drive.", systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.red)
+            } else {
+                Text("Start with / for the drive root, or use .. to go up one folder.")
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel") { model.dialog = nil }.keyboardShortcut(.cancelAction)
+                Button("Go") { submitted = path }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(path.isEmpty || submitted != nil)
+            }
+        }
+        .padding(22)
+        .frame(width: 460)
+        .onAppear { editing = true }
+        .task(id: submitted) {
+            guard let submitted else { return }
+            // A large catalog can contain 100,000 items. Resolve its snapshot
+            // off the main actor, and ignore results after the sheet closes.
+            let catalog = model.catalog
+            let current = model.query.folder
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try catalog.resolveFolder(submitted, from: current) }
+            }.value
+            guard !Task.isCancelled, case .goToFolder = model.dialog else { return }
+            if case .success(let folder) = result {
+                open(folder)
+            } else {
+                self.submitted = nil
+                missing = true
+                editing = true
+            }
         }
     }
 }
