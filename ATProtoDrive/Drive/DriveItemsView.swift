@@ -465,7 +465,9 @@ extension DriveWorkspace {
                     .help(model.isEncrypted ? "Labyrinth end-to-end encryption is active for My Drive" : "Encrypt My Drive end-to-end with Labyrinth")
                     Divider().frame(height: 14)
                     if model.offlineConflict {
-                        Button("Resolve Changes…", systemImage: "exclamationmark.icloud") { model.dialog = .offline }
+                        let count = model.offlineConflicts.count
+                        let label = count > 0 ? "Resolve \(count) \(count == 1 ? "Conflict" : "Conflicts")…" : "Resolve Changes…"
+                        Button(label, systemImage: "exclamationmark.icloud") { model.dialog = .offline }
                             .buttonStyle(.link)
                     } else if let status = model.offlineStatus {
                         Button(status.pending ? "Changes pending" : "Available offline", systemImage: status.pending ? "icloud.and.arrow.up" : "checkmark.icloud") {
@@ -486,12 +488,20 @@ extension DriveWorkspace {
                     Divider().frame(height: 14)
                 }
                 Button {
-                    model.showUsage()
+                    if model.isShowingStorageLens {
+                        model.closeStorageLens()
+                    } else {
+                        model.showUsage()
+                    }
                 } label: {
                     Label("Storage", systemImage: model.account == nil ? "internaldrive" : "icloud")
+                        .foregroundStyle(model.isShowingStorageLens ? Color.accentColor : Color.secondary)
                 }
                 .buttonStyle(.link)
-                .help("Review current files, previous versions, Trash and the largest files")
+                .accessibilityAddTraits(model.isShowingStorageLens ? [.isSelected] : [])
+                .help(model.isShowingStorageLens
+                      ? "Close Storage Lens and return to files"
+                      : "Inspect current files, previous versions, and Trash in the Storage Lens")
             }
         }
         .font(.callout).foregroundStyle(.secondary)
