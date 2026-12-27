@@ -130,9 +130,8 @@ actor DriveReplica: DriveStorage {
         encoder.outputFormatting = [.withoutEscapingSlashes]
         let data = try encoder.encode(value)
         guard data.count <= Self.maxBytes else { throw DriveError.tooLarge }
-        try DiskDriveStorage.makePrivateDirectory(root)
         try Task.checkCancellation()
-        try data.write(to: metadata, options: .atomic)
+        try PrivateFileStorage.writePrivateFile(data, to: metadata)
     }
 
     func snapshot() throws -> Snapshot? { try state()?.snapshot }

@@ -317,4 +317,27 @@ struct DriveReplicaTests {
         #expect(try await DriveFiles.read(alphaVer, from: server, maximum: 64) == Data("a-local".utf8))
         #expect(try await DriveFiles.read(betaVer, from: server, maximum: 64) == Data("b-remote".utf8))
     }
+
+    @Test func replicaStateAndDirectoryArePrivateAndExcludedFromBackup() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let remote = DriveTestSpace().drive()
+        _ = try await DriveFiles.text("secret", named: "Private.txt", parent: nil, catalog: DriveCatalog(), storage: remote)
+        let replica = DriveReplica(root: folder.root, account: owner)
+        _ = try await replica.sync(with: remote, owner: owner, enable: true)
+
+        let key = DriveFormat.digest(Data(owner.utf8))
+        let replicaDir = folder.root.appendingPathComponent(key, isDirectory: true)
+        let stateURL = replicaDir.appendingPathComponent("state.json")
+
+        let dirMode = try FileManager.default.attributesOfItem(atPath: replicaDir.path)[.posixPermissions] as? Int
+        let fileMode = try FileManager.default.attributesOfItem(atPath: stateURL.path)[.posixPermissions] as? Int
+        let dirExcluded = try replicaDir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        let fileExcluded = try stateURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+
+        #expect(dirMode == 0o700)
+        #expect(fileMode == 0o600)
+        #expect(dirExcluded == true)
+        #expect(fileExcluded == true)
+    }
 }

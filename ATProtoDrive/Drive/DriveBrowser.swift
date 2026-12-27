@@ -657,18 +657,27 @@ final class DriveBrowser {
 
     func prepareConflictPreview(for item: DriveItem, isLocal: Bool) async throws -> (file: URL, directory: URL) {
         guard !item.isFolder, let version = item.current else { throw DriveError.missing }
+        if version.size > DriveFormat.maximumQuickLookBytes {
+            throw DriveError.previewTooLarge
+        }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-conflict-preview-\(UUID().uuidString)")
         do {
-            try DiskDriveStorage.makePrivateDirectory(directory)
             var single = DriveCatalog()
             try single.insert(DriveItem(parent: nil, name: item.name, kind: .file, date: version.date, versions: [version]))
+            _ = try single.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
+            try DiskDriveStorage.makePrivateDirectory(directory)
             let readable: any DriveReadable
             if isLocal, let replica {
                 readable = await replica.hybridReadable(remote: source)
             } else {
                 readable = source
             }
-            let file = try await DriveFiles.export(single, from: readable, to: directory)
+            let file = try await DriveFiles.export(
+                single,
+                from: readable,
+                to: directory,
+                maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
+            )
             return (file, directory)
         } catch {
             try? FileManager.default.removeItem(at: directory)
@@ -912,6 +921,10 @@ final class DriveBrowser {
         }
         // Quick Look can close via its binding before the dismissal callback runs.
         if previewDirectory != nil { clearPreview() }
+        if let version = item.current, version.size > DriveFormat.maximumQuickLookBytes {
+            problem = DriveError.previewTooLarge.localizedDescription
+            return false
+        }
         pendingPreview = (item, UUID())
         guard !preparingPreview else { return true }
         preparingPreview = true
@@ -926,8 +939,18 @@ final class DriveBrowser {
                 let snapshot = self.catalog, source = self.storage
                 let read = Task {
                     try Task.checkCancellation()
+                    let subset = try snapshot.projection(of: [next.item.id])
+                    if subset.byteCount > DriveFormat.maximumQuickLookBytes {
+                        throw DriveError.previewTooLarge
+                    }
+                    _ = try subset.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
                     try DiskDriveStorage.makePrivateDirectory(directory)
-                    return try await DriveFiles.export(snapshot.projection(of: [next.item.id]), from: source, to: directory)
+                    return try await DriveFiles.export(
+                        subset,
+                        from: source,
+                        to: directory,
+                        maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
+                    )
                 }
                 self.previewRead = read
                 let result = await read.result
