@@ -345,6 +345,82 @@ struct DriveExperienceTests {
         try #require(browser.problem == nil)
     }
 
+    @MainActor @Test func trashReceiptRevealsTheSavedNameAndFolderAfterACollision() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        var catalog = try await library.disk.load()
+        let sketches = try #require(catalog.items.values.first { $0.name == "Sketches" })
+        try catalog.trash([sketches.id])
+        let replacement = try catalog.createFolder(named: sketches.name, parent: sketches.parent)
+        _ = try await library.disk.save(catalog)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.navigate(to: nil, section: .trash)
+        browser.query.search = "Sketch"
+        browser.selection = [sketches.id]
+        browser.trashOrRestore()
+        try await finishChange(browser)
+        let result = try #require(browser.hiddenResult)
+        #expect(result.kind == .restored && result.target.id == sketches.id)
+        #expect(result.target.name == "Sketches (2)")
+        #expect(result.target.parent == sketches.parent)
+        #expect(result.title(in: browser.catalog, root: "Files") == "Restored to Design")
+        #expect(browser.query.search == "Sketch" && browser.selection.isEmpty)
+        browser.navigate(to: result.target.parent, section: .files, selecting: result.target.id)
+        #expect(browser.selection == [sketches.id] && browser.hiddenResult == nil)
+        #expect(browser.catalog.items[replacement]?.name == "Sketches")
+    }
+
+    @MainActor @Test func delayedRestoreProtectsNewerSelectionsAndReportsOnlyHiddenItems() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        var catalog = try await library.disk.load()
+        let sketches = try #require(catalog.items.values.first { $0.name == "Sketches" })
+        let old = try #require(catalog.items.values.first { $0.name == "Old drafts" })
+        let design = try #require(sketches.parent)
+        try catalog.trash([sketches.id])
+        _ = try await library.disk.save(catalog)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.navigate(to: nil, section: .trash)
+        browser.selection = [old.id, sketches.id]
+        browser.trashOrRestore()
+        browser.navigate(to: nil, section: .files, selecting: design)
+        try await finishChange(browser)
+        #expect(browser.selection == [design])
+        #expect(browser.hiddenResult?.ids == [sketches.id])
+        #expect(browser.visible.contains { $0.id == old.id })
+        var updated = try await library.disk.load()
+        try updated.move([sketches.id], into: nil)
+        _ = try await library.disk.save(updated)
+        await browser.load()
+        #expect(browser.hiddenResult == nil && browser.selection == [design])
+    }
+
+    @MainActor @Test func failedRestoreDoesNotClaimSuccess() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.navigate(to: nil, section: .trash)
+        let old = try #require(browser.visible.first)
+        browser.selection = [old.id]
+        var changed = browser.catalog
+        _ = try changed.createFolder(named: "Another window", parent: nil)
+        _ = try await library.disk.save(changed)
+        browser.trashOrRestore()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(browser.problem == DriveError.conflict.localizedDescription)
+        #expect(browser.hiddenResult == nil && browser.selection == [old.id])
+    }
+
     @MainActor @Test func renameKeepsSearchAndOffersTheSameItemWhenItStopsMatching() async throws {
         let directory = try DriveTestDirectory()
         defer { directory.cleanUp() }

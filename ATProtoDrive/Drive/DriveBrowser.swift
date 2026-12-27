@@ -209,17 +209,21 @@ final class DriveBrowser {
     }
     @ObservationIgnored private var interaction: UInt = 0
 
-    enum ResultKind { case added, renamed }
+    enum ResultKind { case added, renamed, restored }
 
     struct HiddenResult {
         let ids: Set<UUID>
         let target: DriveItem
         let kind: ResultKind
 
-        var title: String {
+        func title(in catalog: DriveCatalog, root: String) -> String {
             switch kind {
-            case .renamed: "Renamed · No longer matches this view"
-            case .added: ids.count == 1 ? "Added outside this view" : "\(ids.count) added outside this view"
+            case .restored:
+                let parents = catalog.ancestors(of: target).map(\.name)
+                let folder = parents.isEmpty ? root : parents.joined(separator: " › ")
+                return ids.count == 1 ? "Restored to \(folder)" : "\(ids.count) restored · First in \(folder)"
+            case .renamed: return "Renamed · No longer matches this view"
+            case .added: return ids.count == 1 ? "Added outside this view" : "\(ids.count) added outside this view"
             }
         }
     }
@@ -611,8 +615,14 @@ final class DriveBrowser {
 
     func trashOrRestore() {
         let ids = selection, restore = query.section == .trash
-        update(restore ? "Restoring" : "Moving to Trash") { catalog in
-            if restore { try catalog.restore(ids) } else { try catalog.trash(ids) }
+        update(restore ? "Restoring" : "Moving to Trash", reveal: restore ? .restored : nil) { catalog in
+            if restore {
+                // Restoration can change the parent or choose a noncolliding
+                // name. Resolve the receipt by ID in the saved catalog.
+                try catalog.restore(ids)
+                return ids
+            }
+            try catalog.trash(ids)
             return []
         }
     }

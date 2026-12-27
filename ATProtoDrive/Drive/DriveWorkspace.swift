@@ -74,7 +74,7 @@ struct DriveWorkspace: View {
                         Divider()
                         if let problem = model.problem { banner(problem, failed: true) }
                         if let result = model.hiddenResult {
-                            banner(result.title, failed: false, result: result.target)
+                            banner(result.title(in: model.catalog, root: location), failed: false, result: result.target)
                         } else if let notice = model.notice {
                             banner(notice, failed: false)
                         }
@@ -104,7 +104,7 @@ struct DriveWorkspace: View {
                         .fill(.separator)
                         .frame(width: layout.stacked ? nil : 1, height: layout.stacked ? 1 : nil)
                         .accessibilityHidden(true)
-                    DriveInspector(model: model, title: location, openFolder: open) { item in
+                    DriveInspector(model: model, title: location, layout: layout, openFolder: open) { item in
                         navigate(item.parent, selecting: item.id)
                     }
                     .frame(width: layout.stacked ? nil : DriveInspectorLayout.inspectorWidth, height: layout.height)
@@ -311,7 +311,8 @@ struct DriveWorkspace: View {
             if let result {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(message).font(.caption).foregroundStyle(.secondary)
-                    Text(result.name).lineLimit(1).truncationMode(.middle)
+                        .lineLimit(2).truncationMode(.middle).help(message)
+                    Text(result.name).lineLimit(1).truncationMode(.middle).help(result.name)
                 }
                 Spacer(minLength: 0)
                 Button("Show in Folder") {
