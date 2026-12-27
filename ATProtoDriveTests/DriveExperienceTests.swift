@@ -31,6 +31,30 @@ struct DriveExperienceTests {
         #expect(try catalog.resolveFolder("/archive", from: nil) == restoredName)
     }
 
+    @Test func movingRequiresAnotherVisibleDestination() throws {
+        var catalog = DriveCatalog()
+        let design = try catalog.createFolder(named: "Design", parent: nil)
+        let nested = try catalog.createFolder(named: "Sketches", parent: design)
+        let child = try catalog.createFolder(named: "Old", parent: nested)
+        let archive = try catalog.createFolder(named: "Archive", parent: nil)
+        let trash = try catalog.createFolder(named: "Trash", parent: nil)
+        _ = try catalog.createFolder(named: "Hidden", parent: trash)
+        try catalog.trash([trash])
+        let targets = DriveMoveTarget.choices(in: catalog, selection: [nested, child], root: "On My Mac")
+        #expect(targets.map(\.folder) == [nil, archive])
+        #expect(DriveMoveTarget.filtered(targets, by: "missing").isEmpty)
+        #expect(DriveMoveTarget.filtered(targets, by: "archive").map(\.folder) == [archive])
+        #expect(DriveMoveTarget.filtered(targets, by: "On My Mac").map(\.folder) == [nil])
+        #expect(DriveMoveTarget.choices(in: catalog, selection: [design, archive], root: "My Drive").isEmpty)
+        #expect(DriveMoveTarget.choices(in: catalog, selection: [UUID()], root: "My Drive").isEmpty)
+        let mixed = DriveMoveTarget.choices(in: catalog, selection: [archive, child], root: "My Drive")
+        #expect(mixed.map(\.folder) == [nil, design, nested])
+        #expect(DriveMoveTarget.filtered(mixed, by: "/").map(\.folder) == [nil])
+        #expect(DriveMoveTarget.filtered(mixed, by: "/Design/").map(\.folder) == [design, nested])
+        #expect(DriveMoveTarget.filtered(mixed, by: "/ske").isEmpty)
+        #expect(DriveMoveTarget.filtered(mixed, by: " /design/ske ").map(\.folder) == [nested])
+    }
+
     @Test func searchSpansFoldersButNeverReturnsTrash() throws {
         var catalog = DriveCatalog()
         let active = try catalog.createFolder(named: "Travel", parent: nil)
