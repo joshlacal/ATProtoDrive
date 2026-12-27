@@ -56,8 +56,14 @@ actor DriveBackgroundSyncRunner {
             let replica = DriveReplica(root: offlineRoot, account: did)
             let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
 
-            if config.syncPaused && !force {
-                let pending = (try? await replica.pendingItemIDs().count) ?? 0
+            if config.isPaused(accountDID: did) && !force {
+                let snap = try? await replica.snapshot()
+                let pendingIDs = (try? await replica.pendingItemIDs()) ?? []
+                let transferItems = DriveFileProviderEngine.makeTransferItems(
+                    from: snap?.catalog,
+                    pendingIDs: pendingIDs,
+                    state: .pending
+                )
                 let status = DriveDomainSyncStatus(
                     domainID: domainID,
                     accountDID: did,
@@ -65,9 +71,10 @@ actor DriveBackgroundSyncRunner {
                     state: .paused,
                     lastCheckedAt: Date(),
                     lastSyncedAt: configStore.loadStatus(for: domainID)?.lastSyncedAt,
-                    pendingChangesCount: pending,
+                    pendingChangesCount: pendingIDs.count,
                     remoteRevision: try? await replica.baseRevision(),
-                    localGeneration: try? await replica.snapshot()?.catalog.revision
+                    localGeneration: snap?.catalog.revision,
+                    transferItems: transferItems
                 )
                 try? configStore.saveStatus(status)
                 results.append(status)

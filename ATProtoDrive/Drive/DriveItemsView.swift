@@ -520,55 +520,83 @@ private struct DriveStatusLabelStyle: LabelStyle {
 private struct DriveFinderStatusButton: View {
     @Bindable var model: DriveBrowser
     @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
+    @State private var isPopoverPresented = false
 
     var body: some View {
         if let finderController, !finderController.isDisabled {
             let mounted = finderController.isMounted(for: model.account?.id)
             let domainID = finderController.domainID(for: model.account?.id)
             let needsEnable = mounted && finderController.registeredDomainIDs.contains(domainID) && !finderController.isUserEnabled(for: model.account?.id)
-            let syncState = finderController.status(for: model.account?.id)?.state
-            if needsEnable {
-                Button {
-                    model.dialog = .finderSync
-                } label: {
-                    Label("Enable in Settings…", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange)
+            let status = finderController.status(for: model.account?.id)
+            let isPaused = model.account != nil && finderController.isPaused(accountDID: model.account?.id)
+            let syncState: DriveSyncHealthState? = isPaused ? .paused : status?.state
+            let pendingCount = status?.pendingChangesCount ?? 0
+
+            HStack(spacing: 6) {
+                if needsEnable {
+                    Button {
+                        isPopoverPresented.toggle()
+                    } label: {
+                        Label("Enable in Settings…", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
+                    .buttonStyle(.link)
+                    .help("Enable ATProtoDrive under System Settings → Login Items & Extensions → File Providers")
+                } else if mounted {
+                    Button {
+                        isPopoverPresented.toggle()
+                    } label: {
+                        Label(syncStateLabel(syncState, pendingCount: pendingCount), systemImage: syncState?.systemImage ?? "folder.badge.gearshape")
+                            .monospacedDigit()
+                            .foregroundStyle(statusButtonColor(for: syncState))
+                    }
+                    .buttonStyle(.link)
+                    .help("Inspect Finder sync status and pending files")
+
+                    Button("Open in Finder", systemImage: "folder") {
+                        Task { await finderController.openInFinder(domainID: domainID) }
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .help("Open this drive in Finder")
+                } else {
+                    Button("Show in Finder…", systemImage: "folder.badge.plus") {
+                        isPopoverPresented.toggle()
+                    }
+                    .buttonStyle(.link)
+                    .help("Mount this drive in Finder’s sidebar")
                 }
-                .buttonStyle(.link)
-                .help("Enable ATProtoDrive under System Settings → Login Items & Extensions → File Providers")
-            } else if mounted {
-                Button(syncStateLabel(syncState), systemImage: syncState?.systemImage ?? "folder.badge.gearshape") {
-                    model.dialog = .finderSync
+            }
+            .popover(isPresented: $isPopoverPresented, arrowEdge: .top) {
+                DriveFinderStatusPopover(model: model) {
+                    isPopoverPresented = false
                 }
-                .buttonStyle(.link)
-                .help("Configure Finder & background sync settings")
-                Button("Open in Finder", systemImage: "folder") {
-                    Task { await finderController.openInFinder(domainID: domainID) }
-                }
-                .labelStyle(.iconOnly)
-                .buttonStyle(.borderless)
-                .help("Open this drive in Finder")
-            } else {
-                Button("Show in Finder…", systemImage: "folder.badge.plus") {
-                    model.dialog = .finderSync
-                }
-                .buttonStyle(.link)
-                .help("Mount this drive in Finder’s sidebar")
             }
         }
     }
 
-    private func syncStateLabel(_ state: DriveSyncHealthState?) -> String {
+    private func syncStateLabel(_ state: DriveSyncHealthState?, pendingCount: Int) -> String {
         switch state {
         case .conflict: "Conflict"
         case .vaultLocked: "Unlock needed"
         case .authRequired: "Sign in needed"
-        case .pendingUpload: "Pending"
-        case .syncing: "Syncing"
+        case .pendingUpload:
+            pendingCount > 0 ? "Pending · \(pendingCount)" : "Pending"
+        case .syncing:
+            pendingCount > 0 ? "Syncing · \(pendingCount) pending" : "Syncing"
         case .paused: "Sync paused"
         case .offline: "Offline"
         case .error: "Sync error"
         case .upToDate, .none: "In Finder"
+        }
+    }
+
+    private func statusButtonColor(for state: DriveSyncHealthState?) -> Color {
+        switch state {
+        case .conflict, .vaultLocked, .authRequired: .orange
+        case .error: .red
+        case .syncing, .pendingUpload: .accentColor
+        case .upToDate, .offline, .paused, .none: .secondary
         }
     }
 }

@@ -322,4 +322,108 @@ struct DriveBackgroundSyncTests {
         #expect(await counter.headCount >= 1)
         #expect(await counter.getCount == getsAfterInit)
     }
+
+    @Test func perDomainPauseSkipsPausedAccountWhileOtherAccountSyncs() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let accountA = "did:plc:accountA000000000000000"
+        let accountB = "did:plc:accountB000000000000000"
+        let serverA = DriveTestSpace().drive()
+        let serverB = DriveTestSpace().drive()
+
+        _ = try await DriveFiles.text("initial A", named: "a.txt", parent: nil, catalog: DriveCatalog(), storage: serverA)
+        _ = try await DriveFiles.text("initial B", named: "b.txt", parent: nil, catalog: DriveCatalog(), storage: serverB)
+
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+
+        try await configStore.saveAccounts([
+            DrivePersistedAccountRecord(id: accountA, handle: "alice.test", authMode: "publicOAuth"),
+            DrivePersistedAccountRecord(id: accountB, handle: "bob.test", authMode: "publicOAuth")
+        ])
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [accountA, accountB],
+            accountHandles: [accountA: "alice.test", accountB: "bob.test"],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: false,
+            pollIntervalSeconds: 60,
+            pausedAccountDIDs: [accountA]
+        ))
+
+        let runner = DriveBackgroundSyncRunner(
+            configStore: configStore,
+            offlineRoot: offlineRoot,
+            locksRoot: locksRoot,
+            storageFactory: { did in
+                did == accountA ? serverA : serverB
+            },
+            signalDomain: { _ in }
+        )
+
+        let statuses = await runner.syncAll(force: false)
+        #expect(statuses.count == 2)
+        let statusA = try #require(statuses.first { $0.accountDID == accountA })
+        let statusB = try #require(statuses.first { $0.accountDID == accountB })
+        #expect(statusA.state == .paused)
+        #expect(statusB.state == .upToDate)
+
+        // Legacy config JSON without pausedAccountDIDs decodes cleanly with empty set
+        let legacyJSON = Data("""
+        {"enabledAccountDIDs":["\(accountA)"],"accountHandles":{},"localDriveEnabled":false,"backgroundSyncEnabled":true,"showMenuBarExtra":true,"syncPaused":false,"pollIntervalSeconds":60}
+        """.utf8)
+        let decoded = try JSONDecoder().decode(DriveFinderConfig.self, from: legacyJSON)
+        #expect(decoded.pausedAccountDIDs.isEmpty)
+        #expect(!decoded.isPaused(accountDID: accountA))
+    }
+
+    @Test func domainSyncStatusCapsSerializedTransferItemsToBound() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let configStore = DriveSharedConfigStore(root: dir.root.appendingPathComponent("SyncState"))
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+
+        let manyItems: [DriveDomainTransferItem] = (0..<40).map { index in
+            DriveDomainTransferItem(
+                itemID: UUID(),
+                filename: "File-\(index).bin",
+                relativePath: "Projects/File-\(index).bin",
+                direction: .upload,
+                byteSize: Int64(1024 * (index + 1)),
+                state: index == 0 ? .transferring : .pending,
+                errorMessage: nil
+            )
+        }
+
+        let status = DriveDomainSyncStatus(
+            domainID: domainID,
+            accountDID: owner,
+            displayName: "My Drive - owner.test",
+            state: .syncing,
+            pendingChangesCount: 40,
+            transferItems: manyItems
+        )
+        #expect(status.transferItems.count == DriveDomainSyncStatus.maxSerializedTransferItems)
+
+        try configStore.saveStatus(status)
+        let loaded = try #require(configStore.loadStatus(for: domainID))
+        #expect(loaded.transferItems.count == DriveDomainSyncStatus.maxSerializedTransferItems)
+        #expect(loaded.transferItems.first?.filename == "File-0.bin")
+        #expect(loaded.transferItems.first?.relativePath == "Projects/File-0.bin")
+        #expect(loaded.transferItems.first?.direction == .upload)
+        #expect(loaded.transferItems.first?.byteSize == 1024)
+        #expect(loaded.transferItems.first?.state == .transferring)
+
+        // Legacy status JSON without transferItems decodes cleanly with empty array
+        let legacyStatusJSON = Data("""
+        {"domainID":"\(domainID)","accountDID":"\(owner)","displayName":"My Drive - owner.test","state":"upToDate","pendingChangesCount":0,"updatedAt":0}
+        """.utf8)
+        let decodedStatus = try JSONDecoder().decode(DriveDomainSyncStatus.self, from: legacyStatusJSON)
+        #expect(decodedStatus.transferItems.isEmpty)
+    }
 }
