@@ -200,21 +200,40 @@ actor DriveReplica: DriveStorage {
         let upload = sizes.keys.filter { !remoteKeys.contains($0) }
         let total = (download + upload).reduce(Int64(0)) { $0 + Int64(sizes[$1] ?? 0) }
         var done: Int64 = 0
+        let downloadItems: [DriveBlockEntry] = try download.map { key in
+            guard let size = sizes[key] else { throw DriveError.invalidBlock }
+            return DriveBlockEntry(key: key, size: size)
+        }
+        let uploadItems: [DriveBlockEntry] = try upload.map { key in
+            guard let size = sizes[key] else { throw DriveError.invalidBlock }
+            return DriveBlockEntry(key: key, size: size)
+        }
+        let disk = self.disk
         progress(0, total)
-        for key in download {
-            guard let size = sizes[key] else { throw DriveError.invalidBlock }
-            let bytes = try await remote.verified(key, size: size)
-            try await disk.put(bytes, key: key)
-            done += Int64(size)
-            progress(done, total)
-        }
-        for key in upload {
-            guard let size = sizes[key] else { throw DriveError.invalidBlock }
-            let bytes = try await disk.verified(key, size: size)
-            try await remote.put(bytes, key: key)
-            done += Int64(size)
-            progress(done, total)
-        }
+        try await DriveBlockRunner.run(
+            downloadItems,
+            operation: { item in
+                let bytes = try await remote.verified(item.key, size: item.size)
+                try await disk.put(bytes, key: item.key)
+                return Int64(item.size)
+            },
+            onComplete: { size in
+                done += size
+                progress(done, total)
+            }
+        )
+        try await DriveBlockRunner.run(
+            uploadItems,
+            operation: { item in
+                let bytes = try await disk.verified(item.key, size: item.size)
+                try await remote.put(bytes, key: item.key)
+                return Int64(item.size)
+            },
+            onComplete: { size in
+                done += size
+                progress(done, total)
+            }
+        )
         try Task.checkCancellation()
         let published = merged.items == latest.items ? latest : try await remote.save(merged)
         let generation: Int
@@ -297,15 +316,22 @@ actor DriveReplica: DriveStorage {
         let selection = try result.append(subset, into: parent)
         _ = try result.encoded()
         let sizes = try subset.blockSizes()
+        let entries = sizes.map { DriveBlockEntry(key: $0.key, size: $0.value) }
         let total = Int64(sizes.values.reduce(0, +))
         var done: Int64 = 0
-        for (key, size) in sizes {
-            let data = try await source.verified(key, size: size)
-            try Task.checkCancellation()
-            try await target.put(data, key: key)
-            done += Int64(size)
-            progress(done, total)
-        }
+        try await DriveBlockRunner.run(
+            entries,
+            operation: { entry in
+                let data = try await source.verified(entry.key, size: entry.size)
+                try Task.checkCancellation()
+                try await target.put(data, key: entry.key)
+                return Int64(entry.size)
+            },
+            onComplete: { size in
+                done += size
+                progress(done, total)
+            }
+        )
         return DriveChange(try await target.save(result), selection)
     }
 
