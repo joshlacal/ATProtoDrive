@@ -9,6 +9,16 @@
     /// Optional native render checks. Only the test directory, test queue and
     /// ephemeral sample are used. Recovery codes are never shown in attachments.
     final class DrivePresentationTests: XCTestCase {
+        func testInspectorFitsTheAvailableDetailPane() {
+            let narrow = DriveInspectorLayout(available: CGSize(width: 510, height: 600))
+            XCTAssertTrue(narrow.stacked)
+            XCTAssertEqual(narrow.height, 270)
+            XCTAssertTrue(DriveInspectorLayout(available: CGSize(width: 644, height: 800)).stacked)
+            let wide = DriveInspectorLayout(available: CGSize(width: 645, height: 600))
+            XCTAssertFalse(wide.stacked)
+            XCTAssertNil(wide.height)
+        }
+
         @MainActor
         func testActivityWindow() async throws {
             try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
@@ -232,6 +242,12 @@
             let brief = try XCTUnwrap(model.visible.first { $0.name == "Project brief.txt" })
             model.selection = [brief.id]
             try await capture(view, name: "Current version")
+            window.setContentSize(NSSize(width: 510, height: 620))
+            try await capture(view, name: "Stacked inspector")
+            XCTAssertEqual(model.selected?.id, brief.id)
+            window.setContentSize(NSSize(width: 940, height: 620))
+            try await capture(view, name: "Restored inspector")
+            XCTAssertEqual(model.selected?.id, brief.id)
             let designFolder = try XCTUnwrap(model.visible.first { $0.name == "Design" })
             model.selection = [designFolder.id]
             window.appearance = NSAppearance(named: .aqua)

@@ -3,6 +3,19 @@ import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Measure the detail pane, since the sidebar can be resized or hidden independently.
+struct DriveInspectorLayout {
+    static let fileMinimum: CGFloat = 380
+    static let inspectorWidth: CGFloat = 264
+    let stacked: Bool
+    let height: CGFloat?
+
+    init(available: CGSize) {
+        stacked = available.width < Self.fileMinimum + 1 + Self.inspectorWidth
+        height = stacked ? min(320, available.height * 0.45) : nil
+    }
+}
+
 struct DriveWorkspace: View {
     @Bindable var session: BrowserSession
     let refreshToken: Int
@@ -49,40 +62,48 @@ struct DriveWorkspace: View {
 
     var body: some View {
         @Bindable var model = model
-        HStack(spacing: 0) {
-            VStack(spacing: 0) {
-                if model.loaded {
-                    fileToolbar
-                    Divider()
-                    if let problem = model.problem { banner(problem, failed: true) }
-                    if let notice = model.notice { banner(notice, failed: false) }
-                    itemsArea
-                    Divider()
-                    statusBar
-                } else if model.vaultLocked {
-                    unlockView
-                } else if model.setupRequired {
-                    setup
-                } else if let error = model.problem {
-                    ContentUnavailableView {
-                        Label("Drive unavailable", systemImage: "icloud.slash")
-                    } description: {
-                        Text(error)
-                    } actions: {
-                        Button("Try Again") { Task { await model.load() } }
+        GeometryReader { proxy in
+            let layout = DriveInspectorLayout(available: proxy.size)
+            // Keep the same table, focus and inspector state as the split changes direction.
+            let split = layout.stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+            split {
+                VStack(spacing: 0) {
+                    if model.loaded {
+                        fileToolbar
+                        Divider()
+                        if let problem = model.problem { banner(problem, failed: true) }
+                        if let notice = model.notice { banner(notice, failed: false) }
+                        itemsArea
+                        Divider()
+                        statusBar
+                    } else if model.vaultLocked {
+                        unlockView
+                    } else if model.setupRequired {
+                        setup
+                    } else if let error = model.problem {
+                        ContentUnavailableView {
+                            Label("Drive unavailable", systemImage: "icloud.slash")
+                        } description: {
+                            Text(error)
+                        } actions: {
+                            Button("Try Again") { Task { await model.load() } }
+                        }
+                    } else {
+                        ProgressView("Opening \(location)…").frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
-                } else {
-                    ProgressView("Opening \(location)…").frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-            }
-            .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
-            .onGeometryChange(for: Bool.self) { $0.size.width < 640 } action: { compactControls = $0 }
-            if session.isInspectorPresented, model.loaded {
-                Divider()
-                DriveInspector(model: model, title: location, openFolder: open) { item in
-                    navigate(item.parent, selecting: item.id)
+                .frame(minWidth: DriveInspectorLayout.fileMinimum, maxWidth: .infinity, maxHeight: .infinity)
+                .onGeometryChange(for: Bool.self) { $0.size.width < 640 } action: { compactControls = $0 }
+                if session.isInspectorPresented, model.loaded {
+                    Rectangle()
+                        .fill(.separator)
+                        .frame(width: layout.stacked ? nil : 1, height: layout.stacked ? 1 : nil)
+                        .accessibilityHidden(true)
+                    DriveInspector(model: model, title: location, openFolder: open) { item in
+                        navigate(item.parent, selecting: item.id)
+                    }
+                    .frame(width: layout.stacked ? nil : DriveInspectorLayout.inspectorWidth, height: layout.height)
                 }
-                    .frame(width: 264)
             }
         }
         .navigationTitle(location)
