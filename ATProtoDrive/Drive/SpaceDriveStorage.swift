@@ -366,6 +366,10 @@ struct SpaceDriveStorage: DriveStorage {
         try vaultStore.removeRecoveryCode(for: spaceURI)
     }
 
+    nonisolated func invalidateUnlockedCache() {
+        vaultCache.invalidateUnlocked()
+    }
+
     /// Upgrade an existing plaintext personal Space to Labyrinth format 2.
     /// Encrypts and uploads every referenced block before writing `vault/self`,
     /// then immediately publishes `revision + 1` as an encrypted index snapshot.
