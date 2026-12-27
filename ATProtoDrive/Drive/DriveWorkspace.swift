@@ -37,6 +37,21 @@ struct DriveWorkspace: View {
     @State private var setupConfirmedSaved = false
     @State private var unlockCode = ""
 
+    @discardableResult
+    nonisolated static func copyRecoveryCode(
+        _ code: String,
+        clearAfter: TimeInterval = SecurePasteboard.defaultClearDelay,
+        pasteboard: any PasteboardWriting = AppKitPasteboard(),
+        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
+    ) -> Int? {
+        SecurePasteboard.copySecret(
+            code,
+            clearAfter: clearAfter,
+            pasteboard: pasteboard,
+            schedule: schedule
+        )
+    }
+
     init(
         session: BrowserSession,
         refreshToken: Int,
@@ -315,7 +330,7 @@ struct DriveWorkspace: View {
                             .textSelection(.enabled)
                         HStack {
                             Button("Copy Code", systemImage: "doc.on.doc") {
-                                _ = PasteboardHelper.copyString(setupRecoveryCode)
+                                _ = Self.copyRecoveryCode(setupRecoveryCode)
                             }
                             Spacer()
                         }

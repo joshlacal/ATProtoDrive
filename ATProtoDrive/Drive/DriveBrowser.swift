@@ -849,6 +849,10 @@ final class DriveBrowser {
         }
         // Quick Look can close via its binding before the dismissal callback runs.
         if previewDirectory != nil { clearPreview() }
+        if let version = item.current, version.size > DriveFormat.maximumQuickLookBytes {
+            problem = DriveError.previewTooLarge.localizedDescription
+            return false
+        }
         pendingPreview = (item, UUID())
         guard !preparingPreview else { return true }
         preparingPreview = true
@@ -863,8 +867,18 @@ final class DriveBrowser {
                 let snapshot = self.catalog, source = self.storage
                 let read = Task {
                     try Task.checkCancellation()
+                    let subset = try snapshot.projection(of: [next.item.id])
+                    if subset.byteCount > DriveFormat.maximumQuickLookBytes {
+                        throw DriveError.previewTooLarge
+                    }
+                    _ = try subset.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
                     try DiskDriveStorage.makePrivateDirectory(directory)
-                    return try await DriveFiles.export(snapshot.projection(of: [next.item.id]), from: source, to: directory)
+                    return try await DriveFiles.export(
+                        subset,
+                        from: source,
+                        to: directory,
+                        maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
+                    )
                 }
                 self.previewRead = read
                 let result = await read.result

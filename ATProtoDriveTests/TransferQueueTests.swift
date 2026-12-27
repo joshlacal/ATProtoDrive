@@ -200,7 +200,7 @@ struct TransferQueueTests {
         let preview = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
             await started.signal()
             await release.wait()
-            return BlobPayloadResponse(data: bytes)
+            return BlobPayloadResponse(data: bytes, contentType: "text/plain")
         }, inventory: inventory)
         let pending = Task { try await preview.materializePreview(for: locator, mimeType: "text/plain") }
         await started.wait()

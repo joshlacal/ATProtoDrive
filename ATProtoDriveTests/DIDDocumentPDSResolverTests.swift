@@ -341,9 +341,12 @@ struct DIDDocumentPDSResolverTests {
             }
         }
 
-        // Allow HTTPS redirect target
+        // Allow HTTPS redirect target (using mock public DNS resolver so offline test does not hit live DNS)
         let secureRequest = URLRequest(url: URL(string: "https://redirected.example/.well-known/did.json")!)
-        let devDelegate = DIDFetchRedirectDelegate(allowLocalhostDevelopment: true)
+        let devDelegate = DIDFetchRedirectDelegate(
+            allowLocalhostDevelopment: true,
+            dnsResolver: { _ in ["93.184.216.34"] }
+        )
         await withCheckedContinuation { continuation in
             devDelegate.urlSession(
                 session,
@@ -355,6 +358,267 @@ struct DIDDocumentPDSResolverTests {
                 #expect(devDelegate.redirectFailure == nil)
                 continuation.resume()
             }
+        }
+    }
+
+    @Test(arguments: [
+        "https://127.0.0.1",
+        "https://[::1]",
+        "https://169.254.169.254",
+        "https://10.0.0.1",
+        "https://192.168.1.1",
+        "https://node.local",
+        "https://auth.internal",
+        "https://mesh.alt",
+        "https://router.in-addr.arpa",
+        "https://hidden.onion",
+        "https://identity.test",
+        "https://singlename",
+        "https://bad..domain.com",
+        "https://-example.com",
+        "https://example-.com"
+    ])
+    func canonicalPDSOriginRejectsIPLiteralsAndDisallowedHosts(endpoint: String) {
+        #expect(throws: BrowserFailure.invalidDIDDocument(
+            "PDS endpoint must be an allowed origin"
+        )) {
+            _ = try DIDDocumentPDSResolver.canonicalPDSOrigin(
+                from: endpoint,
+                allowLocalhostDevelopment: false
+            )
+        }
+
+        let document = DIDDocument(
+            id: fixtureDID,
+            service: [.init(
+                id: "#atproto_pds",
+                type: "AtprotoPersonalDataServer",
+                serviceEndpoint: endpoint
+            )]
+        )
+        #expect(throws: BrowserFailure.invalidDIDDocument(
+            "PDS endpoint must be an allowed origin"
+        )) {
+            _ = try DIDDocumentPDSResolver.validatedIdentity(
+                from: document,
+                expectedDID: fixtureDID,
+                allowLocalhostDevelopment: false
+            )
+        }
+    }
+
+    @Test("canonicalPDSOrigin allows dot-test in development mode only")
+    func canonicalPDSOriginDotTestDevelopmentMode() throws {
+        let devURL = try DIDDocumentPDSResolver.canonicalPDSOrigin(
+            from: "https://identity.test/",
+            allowLocalhostDevelopment: true
+        )
+        #expect(devURL.absoluteString == "https://identity.test")
+    }
+
+    @Test("redirect delegate rejects HTTPS-to-HTTP downgrades, hop limits, restricted DNS, and strips sensitive headers")
+    func redirectDelegateHardening() async {
+        let session = URLSession.shared
+        let dummyTask = session.dataTask(with: URL(string: "https://plc.directory")!)
+        let httpsResponse = HTTPURLResponse(
+            url: URL(string: "https://plc.directory")!,
+            statusCode: 302,
+            httpVersion: nil,
+            headerFields: nil
+        )!
+
+        // Reject HTTPS -> HTTP downgrade even when allowLocalhostDevelopment is true
+        let downgradeDelegate = AnonymousHTTPRedirectDelegate(
+            allowLocalhostDevelopment: true,
+            dnsResolver: { _ in ["93.184.216.34"] }
+        )
+        let downgradeRequest = URLRequest(url: URL(string: "http://localhost:2582/.well-known/did.json")!)
+        await withCheckedContinuation { continuation in
+            downgradeDelegate.urlSession(
+                session,
+                task: dummyTask,
+                willPerformHTTPRedirection: httpsResponse,
+                newRequest: downgradeRequest
+            ) { request in
+                #expect(request == nil)
+                #expect(downgradeDelegate.redirectFailure is AnonymousHTTPTransportError)
+                continuation.resume()
+            }
+        }
+
+        // Strip Authorization, DPoP, and Cookie headers on allowed redirects
+        let headerDelegate = AnonymousHTTPRedirectDelegate(
+            allowLocalhostDevelopment: false,
+            dnsResolver: { _ in ["93.184.216.34"] }
+        )
+        var noisyRequest = URLRequest(url: URL(string: "https://redirected.example/.well-known/did.json")!)
+        noisyRequest.setValue("Bearer secret", forHTTPHeaderField: "Authorization")
+        noisyRequest.setValue("proof-token", forHTTPHeaderField: "DPoP")
+        noisyRequest.setValue("session=abc", forHTTPHeaderField: "Cookie")
+        noisyRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        noisyRequest.httpShouldHandleCookies = true
+
+        await withCheckedContinuation { continuation in
+            headerDelegate.urlSession(
+                session,
+                task: dummyTask,
+                willPerformHTTPRedirection: httpsResponse,
+                newRequest: noisyRequest
+            ) { request in
+                #expect(request != nil)
+                #expect(request?.value(forHTTPHeaderField: "Authorization") == nil)
+                #expect(request?.value(forHTTPHeaderField: "DPoP") == nil)
+                #expect(request?.value(forHTTPHeaderField: "Cookie") == nil)
+                #expect(request?.value(forHTTPHeaderField: "Accept") == "application/json")
+                #expect(request?.httpShouldHandleCookies == false)
+                continuation.resume()
+            }
+        }
+
+        // Enforce maximum redirect hop cap
+        let hopDelegate = AnonymousHTTPRedirectDelegate(
+            allowLocalhostDevelopment: false,
+            maxRedirectHops: 2,
+            dnsResolver: { _ in ["93.184.216.34"] }
+        )
+        let validTarget = URLRequest(url: URL(string: "https://redirected.example/.well-known/did.json")!)
+        for hop in 1 ... 3 {
+            await withCheckedContinuation { continuation in
+                hopDelegate.urlSession(
+                    session,
+                    task: dummyTask,
+                    willPerformHTTPRedirection: httpsResponse,
+                    newRequest: validTarget
+                ) { request in
+                    if hop <= 2 {
+                        #expect(request != nil)
+                    } else {
+                        #expect(request == nil)
+                        #expect(
+                            (hopDelegate.redirectFailure as? AnonymousHTTPTransportError)
+                                == .redirectLimitExceeded(maxHops: 2)
+                        )
+                    }
+                    continuation.resume()
+                }
+            }
+        }
+
+        // Reject redirect whose target hostname resolves to a private/loopback IP
+        let rebindDelegate = AnonymousHTTPRedirectDelegate(
+            allowLocalhostDevelopment: false,
+            dnsResolver: { _ in ["169.254.169.254"] }
+        )
+        await withCheckedContinuation { continuation in
+            rebindDelegate.urlSession(
+                session,
+                task: dummyTask,
+                willPerformHTTPRedirection: httpsResponse,
+                newRequest: validTarget
+            ) { request in
+                #expect(request == nil)
+                #expect(
+                    (rebindDelegate.redirectFailure as? AnonymousHTTPTransportError)
+                        == .restrictedIPAddress(host: "redirected.example", address: "169.254.169.254")
+                )
+                continuation.resume()
+            }
+        }
+    }
+
+    @Test(arguments: [
+        "127.0.0.1",
+        "127.255.255.254",
+        "10.0.0.1",
+        "172.16.0.1",
+        "172.31.255.254",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "100.127.255.254",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+        "::1",
+        "::",
+        "fc00::1",
+        "fd12:3456:789a::1",
+        "fe80::1",
+        "fe80::1%en0",
+        "ff02::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:10.0.0.1",
+        "::ffff:192.168.1.10",
+        "not-an-ip"
+    ])
+    func restrictedIPAddressesAreDetected(address: String) {
+        #expect(AnonymousHTTPTransport.isRestrictedIPAddress(address))
+    }
+
+    @Test(arguments: [
+        "93.184.216.34",
+        "1.1.1.1",
+        "8.8.8.8",
+        "172.32.0.1",
+        "100.128.0.1",
+        "2606:2800:220:1:248:1893:25c8:1946",
+        "::ffff:93.184.216.34"
+    ])
+    func publicIPAddressesAreAllowed(address: String) {
+        #expect(!AnonymousHTTPTransport.isRestrictedIPAddress(address))
+    }
+
+    @Test("pre-flight DNS guard rejects restricted IPs and empty results, and allows localhost only in dev mode")
+    func preflightDNSGuardPolicy() async throws {
+        let targetURL = URL(string: "https://pds.example.com/.well-known/did.json")!
+
+        // Public IP passes
+        try await AnonymousHTTPTransport.validateResolvedHostIPs(
+            for: targetURL,
+            allowLocalhostDevelopment: false,
+            dnsResolver: { _ in ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"] }
+        )
+
+        // Mixed public + private IP fails closed
+        await #expect(throws: AnonymousHTTPTransportError.restrictedIPAddress(
+            host: "pds.example.com",
+            address: "10.0.0.5"
+        )) {
+            try await AnonymousHTTPTransport.validateResolvedHostIPs(
+                for: targetURL,
+                allowLocalhostDevelopment: false,
+                dnsResolver: { _ in ["93.184.216.34", "10.0.0.5"] }
+            )
+        }
+
+        // Empty resolution fails closed
+        await #expect(throws: AnonymousHTTPTransportError.dnsResolutionFailed(
+            host: "pds.example.com",
+            reason: "No IP addresses resolved"
+        )) {
+            try await AnonymousHTTPTransport.validateResolvedHostIPs(
+                for: targetURL,
+                allowLocalhostDevelopment: false,
+                dnsResolver: { _ in [] }
+            )
+        }
+
+        // Localhost allowed strictly when allowLocalhostDevelopment is true
+        let localhostURL = URL(string: "http://localhost:2582/.well-known/did.json")!
+        try await AnonymousHTTPTransport.validateResolvedHostIPs(
+            for: localhostURL,
+            allowLocalhostDevelopment: true,
+            dnsResolver: { _ in ["127.0.0.1"] }
+        )
+
+        // makeLiveFetch rejects hostname resolving to loopback before network I/O
+        let liveFetch = DIDDocumentPDSResolver.makeLiveFetch(
+            allowLocalhostDevelopment: false,
+            dnsResolver: { _ in ["127.0.0.1"] }
+        )
+        await #expect(throws: BrowserFailure.self) {
+            _ = try await liveFetch(targetURL)
         }
     }
 

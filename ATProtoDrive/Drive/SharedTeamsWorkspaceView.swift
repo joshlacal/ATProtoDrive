@@ -1053,7 +1053,7 @@ struct NewTeamDrivePopover: View {
                     .textSelection(.enabled)
                 HStack {
                     Button(copiedCode ? "Copied" : "Copy Code", systemImage: copiedCode ? "checkmark" : "doc.on.doc") {
-                        _ = PasteboardHelper.copyString(recoveryCode)
+                        _ = SecurePasteboard.copySecret(recoveryCode)
                         copiedCode = true
                     }
                     .controlSize(.small)

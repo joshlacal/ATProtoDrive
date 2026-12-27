@@ -175,7 +175,7 @@ public struct BlobInspectorView: View {
     }
 
     private var isActiveDownloadOnly: Bool {
-        BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: blob.mimeType)
+        BlobPayloadService.isKnownDownloadOnlyFormat(mimeType: blob.mimeType)
     }
 
     private var effectiveVerification: BlobVerificationState {
@@ -345,7 +345,7 @@ public struct BlobInspectorView: View {
             }
 
             if isActiveDownloadOnly {
-                note("HTML and SVG blobs are download-only and cannot be previewed directly.")
+                note("Non-previewable or active formats are download-only and cannot be previewed directly.")
             }
         }
     }
