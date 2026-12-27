@@ -620,6 +620,17 @@ struct PublicBrowserPresentationTests {
             foreign.stableID: foreign
         ]
 
+        let both: Set<BlobTableItem.ID> = [first.id, second.id]
+        #expect(BlobBrowserPresentation.inspectionSelection(
+            ids: both, rows: [second, first], scope: first.blob.locator.scope
+        ) == [first.reference, second.reference])
+        #expect(BlobBrowserPresentation.inspectionSelection(
+            ids: both, rows: [second], scope: first.blob.locator.scope
+        ).isEmpty)
+        #expect(BlobBrowserPresentation.inspectionSelection(
+            ids: [second.id], rows: [second, first], scope: first.blob.locator.scope
+        ) == [second.reference])
+
         let filtered = BlobBrowserPresentation.updatedSelection(
             currentSelectedReferences: current,
             repositoryScope: first.blob.locator.scope,

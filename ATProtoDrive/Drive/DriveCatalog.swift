@@ -328,12 +328,15 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         }.sorted { $0.id.uuidString < $1.id.uuidString }
     }
 
-    func uniqueName(_ original: String, in parent: UUID?, ignoring: UUID? = nil) throws -> String {
-        try DriveFormat.validate(name: original)
-        let names = Set(items.values.filter {
+    func occupiedNames(in parent: UUID?, ignoring: UUID? = nil) -> Set<String> {
+        Set(items.values.lazy.filter {
             $0.parent == parent && $0.trashedAt == nil && $0.id != ignoring
         }.map { DriveFormat.nameKey($0.name) })
-        return try Self.uniqueName(original, excluding: names)
+    }
+
+    func uniqueName(_ original: String, in parent: UUID?, ignoring: UUID? = nil) throws -> String {
+        try DriveFormat.validate(name: original)
+        return try Self.uniqueName(original, excluding: occupiedNames(in: parent, ignoring: ignoring))
     }
 
     static func uniqueName(_ original: String, excluding names: Set<String>) throws -> String {
@@ -377,6 +380,43 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         item.name = name
         item.modified = Date()
         items[id] = item
+    }
+
+    /// Duplicate each selected subtree once, beside its source. Search results
+    /// can span parents, so neither the destination nor the name pool is shared.
+    mutating func duplicateBesideOriginals(_ selection: Set<UUID>) throws -> Set<UUID> {
+        let sources = try roots(of: selection)
+        guard !sources.contains(where: isTrashed) else { throw DriveError.missing }
+
+        // Index the original snapshot once, before inserting any copies.
+        let children = Dictionary(grouping: items.values.filter { $0.trashedAt == nil }, by: \.parent)
+        var result = self
+        var copies = Set<UUID>()
+        var pending = [(source: DriveItem, parent: UUID?, name: String)]()
+        for (parent, siblings) in Dictionary(grouping: sources, by: \.parent) {
+            var taken = Set(children[parent, default: []].map { DriveFormat.nameKey($0.name) })
+            for source in siblings {
+                let name = try Self.uniqueName(source.name, excluding: taken)
+                taken.insert(DriveFormat.nameKey(name))
+                pending.append((source, parent, name))
+            }
+        }
+
+        let rootIDs = Set(sources.map(\.id))
+        while let (source, parent, name) = pending.popLast() {
+            var copy = DriveItem(parent: parent, name: name, kind: source.kind,
+                                 date: source.created, versions: source.versions)
+            copy.starred = source.starred
+            copy.modified = source.modified
+            try result.insert(copy)
+            if rootIDs.contains(source.id) { copies.insert(copy.id) }
+            for child in children[source.id, default: []] {
+                pending.append((child, copy.id, child.name))
+            }
+        }
+        try result.validate()
+        self = result
+        return copies
     }
 
     mutating func move(_ selection: Set<UUID>, into destination: UUID?) throws {

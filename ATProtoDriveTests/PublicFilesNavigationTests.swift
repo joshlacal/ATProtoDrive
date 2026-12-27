@@ -37,6 +37,67 @@ struct PublicFilesNavigationTests {
         #expect(try JSONDecoder().decode(BrowserPath.self, from: JSONEncoder().encode(files)) == files)
     }
 
+    @Test("Following an unlisted reference reads the exact version and preserves the loaded page")
+    func laterPageReference() async throws {
+        let store = PublicRepositoryStore(
+            service: FixturePublicRepositoryService(fullFirstPage: true),
+            blobService: FixturePublicBlobService()
+        )
+        await store.open(target: .publicIdentifier("fixture.test"))
+        let loaded = await store.loadCollection("app.bsky.feed.post")
+        let records = try #require(loaded)
+        let firstPage = records.rows
+        let cursor = try #require(records.nextCursor)
+        let files = try #require(store.blobStore())
+        await files.reload()
+        await files.scanReferences()
+        let jpeg = try #require(files.snapshot.blobs.first { $0.mimeType == "image/jpeg" })
+        let hit = try #require(files.references(to: jpeg.locator).first { $0.record.rkey == "third" })
+        let link = hit.record
+        #expect(store.record(for: .record(link)) == nil)
+        let row = try await store.referencedRecord(link)
+        #expect(row.uri == link.uri)
+        #expect(row.cid == link.cid)
+        #expect(records.rows == firstPage)
+        #expect(records.nextCursor == cursor)
+        #expect(records.completedCursors.isEmpty)
+
+        let outdated = RecordLocator(
+            scope: link.scope, uri: link.uri, collection: link.collection,
+            rkey: link.rkey, cid: try #require(firstPage.first?.cid)
+        )
+        await #expect(throws: BrowserFailure.notFound(resource: link.uri)) {
+            _ = try await store.referencedRecord(outdated)
+        }
+        let foreign = RecordLocator(
+            scope: ResolvedRepository.secondFixture.scope, uri: link.uri,
+            collection: link.collection, rkey: link.rkey, cid: link.cid
+        )
+        await #expect(throws: CancellationError.self) {
+            _ = try await store.referencedRecord(foreign)
+        }
+    }
+
+    @Test("Opening a cached reference works without another network request")
+    func cachedReference() async throws {
+        let collection = "app.bsky.feed.post"
+        let row = RecordRow.fixture(
+            uri: "at://\(ResolvedRepository.fixture.did)/\(collection)/one", collection: collection
+        )
+        let service = ScriptedPublicRepositoryService(pages: [nil: .init(records: [row], cursor: nil)])
+        let store = PublicRepositoryStore(service: service)
+        await store.open(target: .publicIdentifier("alice.test"))
+        _ = await store.loadCollection(collection)
+        await service.fail(with: .offline)
+        let locator = RecordLocator(
+            scope: ResolvedRepository.fixture.scope, uri: row.uri,
+            collection: collection, rkey: row.rkey, cid: row.cid
+        )
+        let result = try await store.referencedRecord(locator)
+        #expect(result == row)
+        #expect(await service.requestedCursors == [nil])
+    }
+
     @Test("anonymous files paginate, scan references and return to records without account state")
     func fixtureFiles() async throws {
         let repositoryStore = PublicRepositoryStore(service: FixturePublicRepositoryService(), blobService: FixturePublicBlobService())
