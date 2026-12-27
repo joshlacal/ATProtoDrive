@@ -206,7 +206,7 @@ Run from the ATProtoDrive repository with the [sibling checkouts and toolchains]
 ctl run --slot xcode -- ./script/build_and_run.sh --drive-fixture --verify
 ctl run --slot xcode -- xcodebuild test -project ATProtoDrive.xcodeproj \
   -scheme ATProtoDrive -destination 'platform=macOS' -derivedDataPath .build/DerivedData \
-  -skipMacroValidation CTL_AGENT="$CTL_AGENT"
+  CTL_AGENT="$CTL_AGENT"
 ctl run --slot xcode -- ./script/test_swan.sh --jobs 6
 codesign --verify --deep --strict --verbose=2 \
   .build/DerivedData/Build/Products/Debug/ATProtoDrive.app
@@ -219,8 +219,28 @@ codesign --verify --deep --strict --verbose=2 \
 )
 ```
 
+To verify a Release archive with Hardened Runtime, `Developer ID Application` signing, and secure timestamps:
+
+```sh
+ctl run --slot xcode -- xcodebuild archive \
+  -project ATProtoDrive.xcodeproj \
+  -scheme ATProtoDrive \
+  -configuration Release \
+  -destination 'generic/platform=macOS' \
+  -archivePath .build/ATProtoDrive.xcarchive \
+  CTL_AGENT="$CTL_AGENT"
+ctl run --slot xcode -- xcodebuild -exportArchive \
+  -archivePath .build/ATProtoDrive.xcarchive \
+  -exportOptionsPlist ExportOptions.plist \
+  -exportPath .build/export
+codesign --verify --deep --strict --verbose=2 .build/export/ATProtoDrive.app
+codesign -dvv .build/export/ATProtoDrive.app
+codesign -dvv .build/export/ATProtoDrive.app/Contents/PlugIns/ATProtoDriveFileProvider.appex
+codesign -dvv .build/export/ATProtoDrive.app/Contents/Helpers/ATProtoDriveSyncAgent.app
+```
+
 - **Manual closed-app Finder round trip:** After enabling **ATProtoDrive** once under **System Settings → General → Login Items & Extensions → File Providers**, mount **On My Mac** (`ATProtoDrive-OnMyMac` under `~/Library/CloudStorage/`), quit `ATProtoDrive.app` completely, create a folder and file in `~/Library/CloudStorage/ATProtoDrive-OnMyMac`, edit and rename the file, confirm `Group Containers/44U2ZPNQPK.blue.catbird.atprotodrive/ATProtoDrive/Library/catalog.json` records the folder, renamed file, and both versions while the app remains closed, then relaunch `ATProtoDrive.app` to confirm everything appears in-app.
-- **Note on `-skipMacroValidation`:** Pass `-skipMacroValidation` to direct `xcodebuild` commands (already included in `script/build_and_run.sh`) so Xcode accepts the `SIMDSerializationMacros` macro from `swift-serialization-simd` without interactive approval prompts.
+- **Swift macro approval:** Approve the `SIMDSerializationMacros` macro from `swift-serialization-simd` once in Xcode so compiler macro trust checks remain enforced. `script/build_and_run.sh` no longer passes `-skipMacroValidation` unconditionally; headless local `Debug` runs can explicitly opt in with `ATD_SKIP_MACRO_VALIDATION=1`, which the script rejects on `Release` builds.
 - **Note on test-host cleanup:** Running `xcodebuild test` drops `ATProtoDriveTests.xctest` inside `ATProtoDrive.app/Contents/PlugIns/`. Delete `.build/DerivedData/Build/Products/Debug/ATProtoDrive.app` and run a clean `xcodebuild build` before verifying `codesign --verify --deep --strict` or launching the app for Finder tests.
 
 - The temporary Drive sample uses disposable data. Try a nested restore, export a previous version and compare a Finder folder before and after an encrypted round trip. It skips account restoration. Avoid storing personal files or backups in its temporary library.

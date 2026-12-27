@@ -61,14 +61,16 @@ ATD_CODE_SIGNING_ALLOWED=NO ./script/build_and_run.sh --fixture --verify
 
 In the sample repository, choose **Public Files**, load the next page and select **Scan References** to populate file metadata and record links. This fixture validates presentation and navigation, not a live server or payload integrity. Build output defaults to `.build/DerivedData`; override it with `ATD_DERIVED_DATA` if needed.
 
+On the first build, approve the `SIMDSerializationMacros` macro from `swift-serialization-simd` once in Xcode. `script/build_and_run.sh` no longer passes `-skipMacroValidation` by default; for headless local `Debug` runs you may explicitly opt in with `ATD_SKIP_MACRO_VALIDATION=1` (rejected on `Release` builds).
+
 Direct Xcode commands:
 
 ```bash
-# Build app (-skipMacroValidation avoids unapproved SwiftSyntax macro prompts for swift-serialization-simd)
+# Build app (approve SIMDSerializationMacros once in Xcode)
 xcodebuild -project ATProtoDrive.xcodeproj \
   -scheme ATProtoDrive \
   -destination 'platform=macOS' \
-  -skipMacroValidation build
+  build
 
 # Run the offline Public Files regression suites
 xcodebuild test -project ATProtoDrive.xcodeproj \
@@ -81,6 +83,33 @@ xcodebuild test -project ATProtoDrive.xcodeproj \
   -only-testing:ATProtoDriveTests/PublicBrowserPresentationTests \
   -only-testing:ATProtoDriveTests/PublicFilesNavigationTests \
   -only-testing:ATProtoDriveTests/PublicFilesNavigationRaceTests
+```
+
+### Release Archive and Signing Verification
+
+`Release` builds enable Hardened Runtime (`ENABLE_HARDENED_RUNTIME = YES`), disable SwiftUI previews (`ENABLE_PREVIEWS = NO`), and sign `ATProtoDrive`, `ATProtoDriveFileProvider`, and `ATProtoDriveSyncAgent` with `Developer ID Application` and secure timestamps (`--timestamp`). Archive and export using the checked-in `ExportOptions.plist` template:
+
+```bash
+# Archive Release build
+xcodebuild archive \
+  -project ATProtoDrive.xcodeproj \
+  -scheme ATProtoDrive \
+  -configuration Release \
+  -destination 'generic/platform=macOS' \
+  -archivePath .build/ATProtoDrive.xcarchive \
+  CTL_AGENT="$CTL_AGENT"
+
+# Export Developer ID signed .app bundle
+xcodebuild -exportArchive \
+  -archivePath .build/ATProtoDrive.xcarchive \
+  -exportOptionsPlist ExportOptions.plist \
+  -exportPath .build/export
+
+# Verify deep signature, Developer ID authority, secure timestamp, and Hardened Runtime (0x10000(runtime))
+codesign --verify --deep --strict --verbose=2 .build/export/ATProtoDrive.app
+codesign -dvv .build/export/ATProtoDrive.app
+codesign -dvv .build/export/ATProtoDrive.app/Contents/PlugIns/ATProtoDriveFileProvider.appex
+codesign -dvv .build/export/ATProtoDrive.app/Contents/Helpers/ATProtoDriveSyncAgent.app
 ```
 
 The live public enumeration smoke test is opt-in: prefix the test command with `TEST_RUNNER_ATPROTODRIVE_LIVE_PUBLIC_SMOKE=1`. It only resolves `bsky.app` and lists up to five public blob identifiers. The full test suite isolates persisted accounts in temporary defaults. The live sign-in test requires a signed test host and an explicit `TEST_RUNNER_ATPROTODRIVE_RUN_LIVE_OAUTH=1` opt-in.
