@@ -403,23 +403,108 @@ struct DriveExperienceTests {
         #expect(draft.changed && draft.canSave)
     }
 
-    @MainActor @Test func documentFindWrapsAndResetsAfterEditing() throws {
+    @MainActor @Test func documentFindWrapsAndResetsAfterEditing() async throws {
         let draft = DriveTextDraft(item: nil, value: "😀 first, FIRST")
         draft.query = "first"
-        let first = try #require(draft.find())
+        let first = try #require(await draft.find())
         draft.query = "first" // TextField commits the same value on Return.
-        let second = try #require(draft.find())
+        let second = try #require(await draft.find())
         #expect(draft.text[first] == "first" && draft.text[second] == "FIRST")
-        #expect(draft.find() == first)
-        #expect(draft.find(backwards: true) == second)
+        #expect(await draft.find() == first)
+        #expect(await draft.find(backwards: true) == second)
         #expect(!draft.changed)
         draft.text = "x"
-        #expect(draft.find() == nil && draft.noMatch)
+        #expect(await draft.find() == nil && draft.noMatch)
         draft.query = "X"
         #expect(!draft.noMatch)
-        #expect(draft.find() == draft.text.startIndex..<draft.text.endIndex)
+        #expect(await draft.find() == draft.text.startIndex..<draft.text.endIndex)
         draft.query = ""
-        #expect(draft.find() == nil && !draft.noMatch)
+        #expect(await draft.find() == nil && !draft.noMatch)
+    }
+
+    @MainActor @Test func documentFindCountsBeforeSelectingAndFollowsTheKeyboard() async throws {
+        let draft = DriveTextDraft(item: nil, value: "📖 Field notes, FIELD guide, field")
+        draft.query = "field"
+        await draft.countMatches()
+        #expect(draft.findStatus == "3 matches")
+        #expect(draft.matchNumber == nil)
+        let last = try #require(await draft.find(backwards: true))
+        #expect(draft.text[last] == "field")
+        #expect(draft.findStatus == "3 of 3")
+        await draft.countMatches()
+        draft.query = "field"
+        let first = try #require(await draft.find())
+        #expect(draft.text[first] == "Field")
+        #expect(draft.findStatus == "1 of 3")
+        #expect(await draft.find(backwards: true) == last)
+        #expect(!draft.changed)
+    }
+
+    @MainActor @Test func documentFindInvalidatesRangesForByteChangesAndQueries() async throws {
+        let draft = DriveTextDraft(item: nil, value: "Café Café")
+        draft.query = "CAFÉ"
+        #expect(await draft.find() != nil)
+        draft.text = "Cafe\u{301} Cafe\u{301}"
+        #expect(draft.findStatus == nil && draft.matchNumber == nil)
+        let last = try #require(await draft.find(backwards: true))
+        #expect(draft.text[last].utf8.elementsEqual("Cafe\u{301}".utf8))
+        #expect(draft.findStatus == "2 of 2")
+        draft.query = "missing"
+        await draft.countMatches()
+        #expect(draft.findStatus == "No matches")
+        #expect(await draft.find() == nil)
+        draft.text += " missing"
+        await draft.countMatches()
+        #expect(draft.findStatus == "1 match")
+        draft.query = ""
+        await draft.countMatches()
+        #expect(draft.findStatus == nil && !draft.noMatch)
+    }
+
+    @MainActor @Test func documentFindOnlySelectsWholeCharacters() async throws {
+        let draft = DriveTextDraft(item: nil, value: "👩‍💻 👩 🇺🇸\r\n")
+        draft.query = "👩"
+        let standalone = try #require(await draft.find())
+        #expect(draft.text[standalone] == "👩")
+        #expect(draft.findStatus == "1 of 1")
+        for fragment in ["💻", "🇺", "\r", "\n"] {
+            draft.query = fragment
+            #expect(await draft.find() == nil)
+            #expect(draft.noMatch && draft.matchNumber == nil)
+        }
+        draft.query = "\r\n"
+        let newline = try #require(await draft.find())
+        #expect(draft.text[newline] == "\r\n")
+    }
+
+    @MainActor @Test func closingFindInvalidatesQueuedReturnsBeforeShowingTheSameQueryAgain() async throws {
+        let draft = DriveTextDraft(item: nil, value: "Field FIELD field")
+        draft.query = "field"
+        var visible = [String]()
+        let a = draft.navigateFind { visible.append(String(draft.text[$0])) }
+        let b = draft.navigateFind { visible.append(String(draft.text[$0])) }
+        draft.endFind()
+        let c = draft.navigateFind { visible.append(String(draft.text[$0])) }
+        let d = draft.navigateFind { visible.append(String(draft.text[$0])) }
+        for task in [a, b, c, d] { await task.value }
+        #expect(visible == ["Field", "FIELD"])
+        #expect(draft.findStatus == "2 of 3")
+        draft.endFind()
+        let next = try #require(await draft.find())
+        #expect(draft.text[next] == "field")
+        #expect(!draft.changed)
+    }
+
+    @MainActor @Test func documentFindCountLimitNeverTruncatesNavigation() async throws {
+        let draft = DriveTextDraft(item: nil, value: String(repeating: "a", count: 1_001) + "A")
+        draft.query = "a"
+        let last = try #require(await draft.find(backwards: true))
+        #expect(draft.text[last] == "A")
+        #expect(draft.findStatus?.contains("+") == true)
+        #expect(await draft.find()?.lowerBound == draft.text.startIndex)
+        draft.text = String(repeating: "a", count: 1_000)
+        #expect(await draft.find(backwards: true)?.upperBound == draft.text.endIndex)
+        #expect(draft.matchNumber == 1_000)
     }
 
     @MainActor @Test func secondWindowCannotReplaceAnOpenDraft() async throws {

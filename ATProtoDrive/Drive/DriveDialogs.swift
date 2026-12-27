@@ -178,7 +178,7 @@ final class DriveTextDraft {
     var name: String
     var text: String {
         didSet {
-            if match != nil || noMatch, !oldValue.utf8.elementsEqual(text.utf8) { resetFind() }
+            if !query.isEmpty, !oldValue.utf8.elementsEqual(text.utf8) { resetFind() }
         }
     }
     // The field writes the current value again on Return. Only a new
@@ -189,8 +189,24 @@ final class DriveTextDraft {
     enum FindAction { case show, next, previous }
     private(set) var findRequest = 0
     private(set) var findAction: FindAction = .show
-    private(set) var noMatch = false
+    private(set) var searchRevision = 0
+    private(set) var matchCount: Int?
+    private(set) var matchNumber: Int?
+    @ObservationIgnored private var scan: Task<[Range<String.Index>], Never>?
+    @ObservationIgnored private var navigation: Task<Void, Never>?
+    @ObservationIgnored private var matches = [Range<String.Index>]()
     @ObservationIgnored private var match: Range<String.Index>?
+    private nonisolated static let countLimit = 1_000
+
+    var noMatch: Bool { matchCount == 0 }
+
+    var findStatus: String? {
+        guard let count = matchCount else { return nil }
+        if count == 0 { return "No matches" }
+        if count > Self.countLimit { return "\(Self.countLimit.formatted())+ matches" }
+        if let matchNumber { return "\(matchNumber.formatted()) of \(count.formatted())" }
+        return count == 1 ? "1 match" : "\(count.formatted()) matches"
+    }
 
     init(item: DriveItem?, value: String) {
         self.item = item
@@ -228,22 +244,122 @@ final class DriveTextDraft {
         findRequest &+= 1
     }
 
-    private func resetFind() {
-        match = nil
-        noMatch = false
+    /// Cancel the entire sequence, including earlier key presses still
+    /// waiting for a scan. Closing Find preserves the last completed match.
+    func endFind() {
+        searchRevision &+= 1
+        navigation?.cancel()
+        navigation = nil
+        scan?.cancel()
+        scan = nil
     }
 
-    func find(backwards: Bool = false) -> Range<String.Index>? {
-        guard !query.isEmpty else { return nil }
-        let options: String.CompareOptions = backwards ? [.caseInsensitive, .backwards] : .caseInsensitive
-        let range = backwards
-            ? text.startIndex..<(match?.lowerBound ?? text.endIndex)
-            : (match?.upperBound ?? text.startIndex)..<text.endIndex
-        match = text.range(of: query, options: options, range: range)
-            ?? (match == nil ? nil : text.range(of: query, options: options))
-        noMatch = match == nil
-        return match
+    private func resetFind() {
+        endFind()
+        matches.removeAll(keepingCapacity: true)
+        matchNumber = nil
+        matchCount = nil
+        match = nil
     }
+
+    /// Use the same character boundaries for counting and navigating. A
+    /// UTF-16 substring can be just half of a flag, joined emoji or CRLF.
+    private nonisolated static func ranges(in text: String, query: String) -> [Range<String.Index>] {
+        var result = [Range<String.Index>]()
+        var start = text.startIndex
+        while start < text.endIndex && result.count <= countLimit && !Task.isCancelled {
+            guard let range = text.range(of: query, options: .caseInsensitive, range: start..<text.endIndex),
+                  !range.isEmpty else { break }
+            result.append(range)
+            start = range.upperBound
+        }
+        return result
+    }
+
+    /// The typing preview can race a newer query, an edit, or an immediate Return.
+    func countMatches() async {
+        guard !query.isEmpty, matchCount == nil else { return }
+        let revision = searchRevision
+        let job = scan ?? Task.detached(priority: .userInitiated) { [text, query] in
+            Self.ranges(in: text, query: query)
+        }
+        scan = job
+        let result = await job.value
+        guard !Task.isCancelled, revision == searchRevision, matchCount == nil else { return }
+        scan = nil
+        matches = result
+        matchCount = result.count
+    }
+
+    func find(backwards: Bool = false) async -> Range<String.Index>? {
+        let revision = searchRevision
+        await countMatches()
+        guard !Task.isCancelled, revision == searchRevision, let count = matchCount, count > 0 else { return nil }
+        if count <= Self.countLimit {
+            let index = backwards ? ((matchNumber ?? 1) + count - 2) % count : (matchNumber ?? 0) % count
+            matchNumber = index + 1
+            match = matches[index]
+            return match
+        }
+
+        // A dense document has a bounded count, but every match is reachable.
+        let next = await Task.detached(priority: .userInitiated) { [text, query, match] in
+            let options: String.CompareOptions = backwards ? [.caseInsensitive, .backwards] : .caseInsensitive
+            let range = backwards
+                ? text.startIndex..<(match?.lowerBound ?? text.endIndex)
+                : (match?.upperBound ?? text.startIndex)..<text.endIndex
+            return text.range(of: query, options: options, range: range)
+                ?? (match == nil ? nil : text.range(of: query, options: options))
+        }.value
+        guard !Task.isCancelled, revision == searchRevision else { return nil }
+        match = next
+        return next
+    }
+
+    /// Serialize Return and ⇧⌘G while the initial count is still in flight.
+    @discardableResult
+    func navigateFind(backwards: Bool = false, reveal: @escaping @MainActor (Range<String.Index>) -> Void) -> Task<Void, Never> {
+        let previous = navigation
+        let revision = searchRevision
+        let job = Task {
+            await previous?.value
+            guard !Task.isCancelled, revision == searchRevision,
+                  let range = await find(backwards: backwards),
+                  !Task.isCancelled, revision == searchRevision else { return }
+            reveal(range)
+        }
+        navigation = job
+        return job
+    }
+}
+
+/// TextSelection highlights a match without scrolling the macOS TextEditor
+/// while Find has keyboard focus. Locate just the editor above this background
+/// so that opening several document windows never scrolls an unrelated one.
+private struct DriveFindViewport: NSViewRepresentable {
+    @MainActor
+    final class Target {
+        weak var background: NSView?
+
+        func reveal(_ range: NSRange) {
+            guard let background, let content = background.window?.contentView else { return }
+            let center = NSPoint(x: background.bounds.midX, y: background.bounds.midY)
+            let point = background.convert(center, to: content.superview)
+            guard let editor = content.hitTest(point) as? NSTextView, !editor.isFieldEditor,
+                  let storage = editor.textStorage, NSMaxRange(range) <= storage.length else { return }
+            editor.scrollRangeToVisible(range)
+        }
+    }
+
+    let target: Target
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        target.background = view
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 struct DriveDocumentEditor: View {
@@ -253,6 +369,7 @@ struct DriveDocumentEditor: View {
     @State private var resumeFocus: Field?
     @State private var finding = false
     @State private var selection: TextSelection?
+    @State private var viewport = DriveFindViewport.Target()
     @FocusState private var focus: Field?
     private enum Field { case name, body, find }
 
@@ -301,22 +418,34 @@ struct DriveDocumentEditor: View {
                         .textFieldStyle(.roundedBorder).focused($focus, equals: .find)
                         .accessibilityLabel("Find in document")
                         .onSubmit { find() }
-                    if draft.noMatch { Text("No matches").foregroundStyle(.secondary) }
+                        .task(id: draft.searchRevision) {
+                            guard !draft.query.isEmpty else { return }
+                            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                            await draft.countMatches()
+                        }
+                    if let status = draft.findStatus {
+                        Text(status)
+                            .monospacedDigit().foregroundStyle(.secondary)
+                            .fixedSize()
+                            .accessibilityLabel(draft.matchNumber == nil ? status : "Match \(status)")
+                    }
                     Group {
                         Button("Previous Match", systemImage: "chevron.up") { find(backwards: true) }
                             .help("Previous Match (⇧⌘G)")
                         Button("Next Match", systemImage: "chevron.down") { find() }
                             .help("Next Match (⌘G or Return)")
                     }
-                    .labelStyle(.iconOnly).disabled(draft.query.isEmpty)
-                    Button("Done") { finding = false; focus = .body }
+                    .labelStyle(.iconOnly).disabled(draft.query.isEmpty || draft.noMatch)
+                    Button("Done") { draft.endFind(); finding = false; focus = .body }
                         .keyboardShortcut(.cancelAction)
                 }
+                .onDisappear { if finding { draft.endFind() } }
             }
             TextEditor(text: $draft.text, selection: $selection)
                 .font(.body.monospaced())
                 .focused($focus, equals: .body)
                 .accessibilityLabel("Document text")
+                .background(DriveFindViewport(target: viewport).allowsHitTesting(false))
                 .scrollContentBackground(.hidden)
                 .padding(10)
                 .background(.background, in: .rect(cornerRadius: 10))
@@ -364,8 +493,9 @@ struct DriveDocumentEditor: View {
     }
 
     private func find(backwards: Bool = false) {
-        if let range = draft.find(backwards: backwards) {
+        draft.navigateFind(backwards: backwards) { range in
             selection = TextSelection(range: range)
+            viewport.reveal(NSRange(range, in: draft.text))
         }
     }
 }

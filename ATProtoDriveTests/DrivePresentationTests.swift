@@ -193,6 +193,70 @@
         }
 
         @MainActor
+        func testFindScrollsWithoutMovingFocusFromSearch() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let library = DriveLibrary(root: folder.root.appendingPathComponent("Drive"), isSample: true)
+            let model = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+            let text = (1...176).map { line in
+                [79, 154].contains(line) ? "Chapter \(line) — field notes" : "Chapter \(line) — Observations about birds."
+            }.joined(separator: "\n") + "\n"
+            let content = Data(text.utf8)
+            let key = try await library.disk.store(content)
+            let version = DriveVersion(date: Date(), size: Int64(content.count), blocks: [key])
+            let item = DriveItem(name: "Bird guide.txt", kind: .file, versions: [version])
+            let draft = DriveTextDraft(item: item, value: text)
+            let view = NSHostingView(rootView: DriveDocumentEditor(model: model, draft: draft))
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.title = "Edit Text"
+            window.contentView = view
+            window.center()
+            window.orderBack(nil)
+            try await Task.sleep(for: .milliseconds(300))
+            draft.requestFind()
+            draft.query = "field"
+
+            @MainActor func first<T: NSView>(_ type: T.Type, in root: NSView, matching: (T) -> Bool) -> T? {
+                if let field = root as? T, matching(field) { return field }
+                for child in root.subviews {
+                    if let found = first(type, in: child, matching: matching) { return found }
+                }
+                return nil
+            }
+            let deadline = ContinuousClock.now + .seconds(4)
+            while draft.matchCount == nil && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            window.setContentSize(view.fittingSize)
+            XCTAssertEqual(draft.matchCount, 2)
+            let search = try XCTUnwrap(first(NSTextField.self, in: view) { $0.isEditable })
+            let editor = try XCTUnwrap(first(NSTextView.self, in: view) { !$0.isFieldEditor && $0.isEditable })
+            search.selectText(nil)
+            let field = try XCTUnwrap(search.currentEditor())
+            let firstMatch = (text as NSString).range(of: "field")
+            let lastMatch = (text as NSString).range(of: "field", options: .backwards)
+            for (offset, target) in [firstMatch, lastMatch, firstMatch, lastMatch].enumerated() {
+                draft.requestFind(offset == 3 ? .previous : .next)
+                let limit = ContinuousClock.now + .seconds(4)
+                while editor.selectedRange() != target && ContinuousClock.now < limit {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                XCTAssertEqual(editor.selectedRange(), target)
+                // A selected range can be far outside the visible document.
+                let visible = window.convertToScreen(editor.convert(editor.visibleRect, to: nil))
+                let match = editor.firstRect(forCharacterRange: target, actualRange: nil)
+                XCTAssertTrue(visible.intersects(match), "Find selected an offscreen match at step \(offset)")
+                XCTAssertTrue(window.firstResponder === field)
+                XCTAssertTrue(draft.text.utf8.elementsEqual(text.utf8))
+            }
+            try await capture(view, name: "Find in long document")
+        }
+
+        @MainActor
         func testScopedDriveSearch() async throws {
             try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
             let folder = try DriveTestDirectory()
@@ -324,7 +388,20 @@
             draft.query = "field"
             window.appearance = NSAppearance(named: .darkAqua)
             window.setContentSize(editor.fittingSize)
+            let countDeadline = ContinuousClock.now + .seconds(4)
+            while draft.matchCount == nil && ContinuousClock.now < countDeadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
             try await capture(editor, name: "Document find")
+            XCTAssertEqual(draft.matchCount, 2)
+            XCTAssertNil(draft.matchNumber)
+            draft.requestFind(.previous)
+            let selectionDeadline = ContinuousClock.now + .seconds(4)
+            while draft.matchNumber == nil && ContinuousClock.now < selectionDeadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try await capture(editor, name: "Document match")
+            XCTAssertEqual(draft.matchNumber, 2)
         }
 
         @MainActor
