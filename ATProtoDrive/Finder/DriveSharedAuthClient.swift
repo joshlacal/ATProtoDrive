@@ -27,6 +27,11 @@ actor DriveAuthClientCache<Value: Sendable> {
     private var entries: [String: Entry] = [:]
     private var inFlight: [String: Task<Value, Error>] = [:]
     private var generations: [String: UInt64] = [:]
+    private let onEvict: (@Sendable (Value) -> Void)?
+
+    init(onEvict: (@Sendable (Value) -> Void)? = nil) {
+        self.onEvict = onEvict
+    }
 
     func getOrCreate(
         for did: String,
@@ -74,6 +79,8 @@ actor DriveAuthClientCache<Value: Sendable> {
             }
             if generations[did, default: 0] == startGeneration {
                 entries[did] = Entry(value: value, generation: startGeneration)
+            } else {
+                onEvict?(value)
             }
             return (value, generations[did, default: startGeneration])
         } catch {
@@ -116,13 +123,17 @@ actor DriveAuthClientCache<Value: Sendable> {
         let value = try await factory()
         if generations[did, default: 0] == nextGeneration {
             entries[did] = Entry(value: value, generation: nextGeneration)
+        } else {
+            onEvict?(value)
         }
         return value
     }
 
     func invalidate(for did: String) {
         generations[did, default: 0] &+= 1
-        entries.removeValue(forKey: did)
+        if let removed = entries.removeValue(forKey: did) {
+            onEvict?(removed.value)
+        }
         inFlight.removeValue(forKey: did)
     }
 
@@ -130,8 +141,12 @@ actor DriveAuthClientCache<Value: Sendable> {
         for did in Set(entries.keys).union(inFlight.keys).union(generations.keys) {
             generations[did, default: 0] &+= 1
         }
+        let evicted = Array(entries.values)
         entries.removeAll()
         inFlight.removeAll()
+        for entry in evicted {
+            onEvict?(entry.value)
+        }
     }
 
     @discardableResult
@@ -190,7 +205,9 @@ enum DriveSharedAuthClient {
     static let redirectUri = "blue.catbird.atprotodrive:/callback"
     static let scope = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete"
 
-    private static let storageCache = DriveAuthClientCache<CachedPersonalStorage>()
+    private static let storageCache = DriveAuthClientCache<CachedPersonalStorage>(onEvict: { cached in
+        cached.storage.invalidateUnlockedCache()
+    })
 
     static func namespace(for did: String) -> String {
         "atprotodrive.\(did)"

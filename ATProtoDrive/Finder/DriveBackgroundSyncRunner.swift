@@ -64,6 +64,7 @@ actor DriveBackgroundSyncRunner {
                 do {
                     try vaultStore.requireNotLocked(for: spaceURI)
                 } catch {
+                    await DriveSharedAuthClient.invalidateCachedStorage(for: did)
                     let status = DriveDomainSyncStatus(
                         domainID: domainID,
                         accountDID: did,
@@ -135,6 +136,7 @@ actor DriveBackgroundSyncRunner {
                     await signalDomain(domain)
                 }
             } catch DriveError.vaultLocked {
+                await DriveSharedAuthClient.invalidateCachedStorage(for: did)
                 if let updatedStatus = configStore.loadStatus(for: domainID) {
                     results.append(updatedStatus)
                 }
