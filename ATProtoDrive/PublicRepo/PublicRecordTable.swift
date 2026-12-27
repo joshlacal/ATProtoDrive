@@ -248,6 +248,35 @@ public extension Array where Element == PublicRecordItem {
     }
 }
 
+enum RecordPageStatus: Equatable {
+    case loading, more, retry, stale, end
+
+    @MainActor
+    init(_ store: PublicRecordStore) {
+        if store.isLoadingPage {
+            self = .loading
+        } else if store.state.isStale {
+            self = .stale
+        } else if store.canRetryPage {
+            self = .retry
+        } else {
+            self = store.canLoadMore ? .more : .end
+        }
+    }
+
+    func message(loaded: Int) -> String {
+        switch self {
+        case .more:
+            loaded == 0 ? "This page is empty. More pages are available."
+                : "No matches in the first \(loaded.formatted()) \(loaded == 1 ? "record" : "records"). Load more to keep searching."
+        case .retry: "The next page couldn’t load. Retry to continue."
+        case .loading: "Checking for more records…"
+        case .stale: "These results may be out of date. Retry the refresh above."
+        case .end: "Try changing your search terms or filters."
+        }
+    }
+}
+
 public struct PublicRecordTable: View {
     let store: PublicRecordStore
     @Bindable var session: BrowserSession
@@ -317,7 +346,6 @@ public struct PublicRecordTable: View {
                 Divider()
             }
             contentView
-            footerView
         }
         .searchable(
             text: $searchInput,
@@ -333,9 +361,9 @@ public struct PublicRecordTable: View {
             tokenView(token)
         }
         .searchFocused($isSearchFocused)
-        .focusedSceneValue(\.browserFocusSearchAction, BrowserFocusSearchAction {
-            isSearchFocused = true
-        })
+        .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
+        .onChange(of: session.driveFindToken) { isSearchFocused = true }
+        .onAppear { searchInput = session.searchQuery.text }
         .onChange(of: searchInput) { _, newValue in
             handleSearchInputChange(newValue)
         }
@@ -541,10 +569,16 @@ public struct PublicRecordTable: View {
         }
     }
 
+    private var isFiltering: Bool {
+        !session.searchQuery.tokens.isEmpty ||
+            !session.searchQuery.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     @ViewBuilder
     private var contentView: some View {
+        let page = RecordPageStatus(store)
         switch surfaceState {
-        case .emptyCollection:
+        case .emptyCollection where page == .end:
             ContentUnavailableView {
                 Label("No records in this collection", systemImage: "doc.text")
             } description: {
@@ -561,15 +595,25 @@ public struct PublicRecordTable: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-        case .noMatches:
+        case .emptyCollection, .noMatches:
             ContentUnavailableView {
-                Label("No records match this search", systemImage: "magnifyingglass")
+                if page == .end {
+                    Label("No matching records", systemImage: "magnifyingglass")
+                } else if store.rows.isEmpty {
+                    Label("No records loaded", systemImage: "doc.text")
+                } else {
+                    Label("No matches yet", systemImage: "magnifyingglass")
+                }
             } description: {
-                Text("Try changing your search terms or filters.")
+                Text(page.message(loaded: store.rows.count))
             } actions: {
-                Button("Clear Search") {
-                    searchInput = ""
-                    session.searchQuery = SearchQuery()
+                pageAction(page)
+                    .buttonStyle(.borderedProminent)
+                if isFiltering {
+                    Button("Clear Search") {
+                        searchInput = ""
+                        session.searchQuery = SearchQuery()
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -605,8 +649,12 @@ public struct PublicRecordTable: View {
                 TableColumn("Type", value: \.record.collection) { item in
                     Text(item.record.collection)
                         .onAppear {
-                            if item.id == sorted.last?.id && store.canLoadMore && !store.isLoadingPage {
-                                Task { await store.loadNextPage() }
+                            // A filter can bring the last matching row into view on every keystroke.
+                            if item.id == sorted.last?.id && page == .more && !isFiltering {
+                                Task {
+                                    guard !isFiltering else { return }
+                                    await store.loadNextPage()
+                                }
                             }
                         }
                 }
@@ -677,37 +725,39 @@ public struct PublicRecordTable: View {
                 }
                 editorMode = .edit(record: item.record)
             }
+            if isFiltering || (page != .end && page != .stale) {
+                Divider()
+                HStack(spacing: 10) {
+                    if isFiltering {
+                        Text("\(items.count) of \(store.rows.count) shown")
+                            .monospacedDigit()
+                    }
+                    if page == .retry {
+                        Text("Page unavailable")
+                    }
+                    pageAction(page)
+                        .buttonStyle(.bordered)
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .padding(.vertical, 8)
+            }
         }
     }
 
     @ViewBuilder
-    private var footerView: some View {
-        if store.isLoadingPage {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text("Loading more records…")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.vertical, 8)
-        } else if store.canRetryPage {
-            HStack(spacing: 12) {
-                Text("Failed to load next page")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Button("Retry Page") {
-                    Task { await store.retryFailedPage() }
-                }
-                .buttonStyle(.bordered)
-            }
-            .padding(.vertical, 8)
-        } else if store.canLoadMore {
-            Button("Load More") {
-                Task { await store.loadNextPage() }
-            }
-            .buttonStyle(.bordered)
-            .padding(.vertical, 8)
+    private func pageAction(_ page: RecordPageStatus) -> some View {
+        switch page {
+        case .loading:
+            ProgressView()
+                .controlSize(.small)
+                .accessibilityLabel("Loading records")
+        case .retry:
+            Button("Retry Page") { Task { await store.retryFailedPage() } }
+        case .more:
+            Button("Load More") { Task { await store.loadNextPage() } }
+        case .stale, .end:
+            EmptyView()
         }
     }
 

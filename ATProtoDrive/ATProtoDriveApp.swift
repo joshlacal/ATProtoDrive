@@ -151,7 +151,9 @@ struct ATProtoDriveApp: App {
         let fixtureMode = env["ATPROTODRIVE_FIXTURE_MODE"] == "public-browser" || driveSample
         self.isFixtureMode = fixtureMode
         if fixtureMode {
-            self.publicRepositoryService = FixturePublicRepositoryService()
+            self.publicRepositoryService = FixturePublicRepositoryService(
+                fullFirstPage: env["ATPROTODRIVE_FIXTURE_FULL_PAGE"] == "1"
+            )
             self.publicBlobService = FixturePublicBlobService()
             self.recentRepositoryStore = RecentRepositoryStore(
                 persistence: MemoryRecentRepositoryPersistence()
