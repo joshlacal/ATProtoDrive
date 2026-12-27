@@ -345,6 +345,93 @@ struct DriveExperienceTests {
         try #require(browser.problem == nil)
     }
 
+    @MainActor @Test func quickLookLatestSpaceWinsAndRepeatedSpaceCloses() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+        let first = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let second = try #require(browser.visible.first { $0.name == "Reading list.md" })
+        browser.selection = [first.id]
+        browser.quickLook(first)
+        browser.quickLook(first)
+        try await finishChange(browser)
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+
+        browser.quickLook(first)
+        browser.selection = [second.id]
+        browser.selection = [first.id]
+        try await finishChange(browser)
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+
+        browser.quickLook(first)
+        browser.selection = [second.id]
+        browser.quickLook(second)
+        try await finishChange(browser)
+        let file = try #require(browser.preview)
+        let directory = try #require(browser.previewDirectory)
+        #expect(file.lastPathComponent == second.name)
+        #expect(try String(contentsOf: file, encoding: .utf8).contains("The Peregrine"))
+        browser.quickLook(second)
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+
+        var unrelatedFinished = false
+        browser.run("Importing files") {
+            try Task.checkCancellation()
+            unrelatedFinished = true
+        }
+        browser.selection = [first.id]
+        #expect(!browser.quickLook(first))
+        try await finishChange(browser)
+        #expect(unrelatedFinished && browser.preview == nil)
+    }
+
+    @MainActor @Test func quickLookLatestSelectionRejectsALateReadAfterReturningToTheSameItem() async throws {
+        actor PausedRead: DriveStorage {
+            let disk: DiskDriveStorage
+            private var gate: CheckedContinuation<Void, Never>?
+            var waiting: Bool { gate != nil }
+            init(_ disk: DiskDriveStorage) { self.disk = disk }
+            func load() async throws -> DriveCatalog { try await disk.load() }
+            func get(_ key: String) async throws -> Data {
+                await withCheckedContinuation { gate = $0 }
+                // Simulate a storage provider returning an error after cancellation.
+                throw DriveError.invalidBlock
+            }
+            func resume() { gate?.resume(); gate = nil }
+            func commit(_ catalog: DriveCatalog, replacing revision: Int) async throws { throw DriveError.cannotWrite }
+            func put(_ data: Data, key: String) async throws { throw DriveError.cannotWrite }
+        }
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let source = PausedRead(library.disk)
+        let browser = DriveBrowser(storage: source, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+        let first = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let second = try #require(browser.visible.first { $0.name == "Reading list.md" })
+        browser.selection = [first.id]
+        browser.quickLook(first)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !(await source.waiting), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let waiting = await source.waiting
+        try #require(waiting)
+        browser.selection = [second.id]
+        browser.selection = [first.id]
+        await source.resume()
+        try await finishChange(browser)
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+        #expect(browser.selection == [first.id])
+    }
+
     @MainActor @Test func trashReceiptRevealsTheSavedNameAndFolderAfterACollision() async throws {
         let directory = try DriveTestDirectory()
         defer { directory.cleanUp() }

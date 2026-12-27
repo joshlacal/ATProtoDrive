@@ -127,8 +127,7 @@ extension DriveWorkspace {
         }
         .onKeyPress(.space) {
             guard !searching, let item = model.selected, !item.isFolder, model.query.section != .trash else { return .ignored }
-            if model.preview != nil { model.clearPreview() } else { model.quickLook(item) }
-            return .handled
+            return model.quickLook(item) ? .handled : .ignored
         }
         .onKeyPress(.return) {
             guard !searching, let item = model.selected, model.query.section != .trash else { return .ignored }

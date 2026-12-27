@@ -194,7 +194,12 @@ final class DriveBrowser {
     var onVaultUnlocked: (@MainActor (_ accountID: String?) -> Void)?
     private(set) var visible: [DriveItem] = []
     private(set) var catalog = DriveCatalog() {
-        didSet { refreshVisible() }
+        didSet {
+            refreshVisible()
+            if let selected, oldValue.items[selected.id]?.current != selected.current {
+                invalidateQuickLook()
+            }
+        }
     }
     var query = DriveQuery() {
         didSet {
@@ -205,7 +210,12 @@ final class DriveBrowser {
         }
     }
     var selection = Set<UUID>() {
-        didSet { if oldValue != selection { interaction &+= 1 } }
+        didSet {
+            if oldValue != selection {
+                interaction &+= 1
+                invalidateQuickLook()
+            }
+        }
     }
     @ObservationIgnored private var interaction: UInt = 0
 
@@ -240,7 +250,10 @@ final class DriveBrowser {
     var notice: String?
     var dialog: DriveDialog?
     var preview: URL?
-    var previewDirectory: URL?
+    private(set) var previewDirectory: URL?
+    @ObservationIgnored private var preparingPreview = false
+    @ObservationIgnored private var pendingPreview: (item: DriveItem, request: UUID)?
+    @ObservationIgnored private var previewRead: Task<URL, Error>?
     var job: UUID?
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var loadingID = UUID()
@@ -474,6 +487,7 @@ final class DriveBrowser {
     }
 
     func cancel() {
+        previewRead?.cancel()
         task?.cancel()
         if let job { queue.cancel(jobID: job) }
     }
@@ -795,23 +809,59 @@ final class DriveBrowser {
         }
     }
 
-    func quickLook(_ item: DriveItem) {
-        guard !item.isFolder else { return }
-        let snapshot = catalog, source = storage
+    /// A second Space toggles the same preview off, even before the first read starts.
+    /// Selection changes cancel only the preview read, never an import or another job.
+    @discardableResult
+    func quickLook(_ item: DriveItem) -> Bool {
+        guard !item.isFolder, selected == item, query.section != .trash, dialog == nil,
+              busy == nil || preparingPreview else { return false }
+        if preview != nil || pendingPreview != nil {
+            invalidateQuickLook()
+            return true
+        }
+        // Quick Look can close via its binding before the dismissal callback runs.
+        if previewDirectory != nil { clearPreview() }
+        pendingPreview = (item, UUID())
+        guard !preparingPreview else { return true }
+        preparingPreview = true
         run("Preparing preview") {
-            self.clearPreview()
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-preview-\(UUID().uuidString)")
-            try DiskDriveStorage.makePrivateDirectory(directory)
-            self.previewDirectory = directory
-            do {
-                let file = try await DriveFiles.export(snapshot.projection(of: [item.id]), from: source, to: directory)
+            defer {
+                self.pendingPreview = nil
+                self.preparingPreview = false
+            }
+            while let next = self.pendingPreview {
                 try Task.checkCancellation()
+                let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-preview-\(UUID().uuidString)")
+                let snapshot = self.catalog, source = self.storage
+                let read = Task {
+                    try Task.checkCancellation()
+                    try DiskDriveStorage.makePrivateDirectory(directory)
+                    return try await DriveFiles.export(snapshot.projection(of: [next.item.id]), from: source, to: directory)
+                }
+                self.previewRead = read
+                let result = await read.result
+                self.previewRead = nil
+                // Until published, the temporary directory belongs only to this read.
+                defer {
+                    if self.previewDirectory != directory { try? FileManager.default.removeItem(at: directory) }
+                }
+                try Task.checkCancellation()
+                // Even A → B → A must discard the first A, including its errors.
+                guard self.pendingPreview?.request == next.request else { continue }
+                guard self.selected == next.item, self.dialog == nil else { return }
+                let file = try result.get()
+                self.previewDirectory = directory
                 self.preview = file
-            } catch {
-                self.clearPreview()
-                throw error
+                return
             }
         }
+        return true
+    }
+
+    private func invalidateQuickLook() {
+        pendingPreview = nil
+        previewRead?.cancel()
+        if previewDirectory != nil || preview != nil { clearPreview() }
     }
 
     func clearPreview() {
