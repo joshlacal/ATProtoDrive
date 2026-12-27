@@ -47,7 +47,21 @@ public struct MainWindowView: View {
 
     private var inspectorContent: some View {
         Group {
-            if let locator = session.inspectedFile,
+            if case .account(_, .spaces) = session.selectedSource {
+                if let inspection = session.inspectedSpaceRecord {
+                    RecordInspectorView(
+                        record: inspection.record,
+                        commit: inspection.commit,
+                        space: inspection.space,
+                        repo: inspection.repo,
+                        account: inspection.account,
+                        model: inspection.model
+                    )
+                    .id(inspection.record.id)
+                } else {
+                    RecordInspectorView(record: nil)
+                }
+            } else if let locator = session.inspectedFile,
                let store = publicRepositoryStore.blobStore(for: locator.scope),
                let blob = store.blob(for: locator) {
                 FileReferenceInspector(

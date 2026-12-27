@@ -235,7 +235,8 @@ public struct ContentBrowserView: View {
                         SpacesBrowserView(
                             accountDID: did,
                             pendingOpenSpaceURI: $pendingOpenSpaceURI,
-                            refreshToken: spacesRefreshToken
+                            refreshToken: spacesRefreshToken,
+                            session: session
                         )
                     case .publicRecords, .publicBlobs:
                         repositoryContentView(
