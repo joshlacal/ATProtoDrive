@@ -9,6 +9,53 @@
     /// Optional native render checks. Only the test directory, test queue and
     /// ephemeral sample are used. Recovery codes are never shown in attachments.
     final class DrivePresentationTests: XCTestCase {
+        func testInspectorFitsTheAvailableDetailPane() {
+            let narrow = DriveInspectorLayout(available: CGSize(width: 510, height: 600))
+            XCTAssertTrue(narrow.stacked)
+            XCTAssertEqual(narrow.height, 270)
+            XCTAssertTrue(DriveInspectorLayout(available: CGSize(width: 644, height: 800)).stacked)
+            let wide = DriveInspectorLayout(available: CGSize(width: 645, height: 600))
+            XCTAssertFalse(wide.stacked)
+            XCTAssertNil(wide.height)
+        }
+
+        @MainActor
+        func testActivityWindow() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let suite = "ATProtoDrive.Activity." + UUID().uuidString
+            let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { preferences.removePersistentDomain(forName: suite) }
+            let queue = TransferQueue.inMemory()
+            queue.seedActivitySample()
+            let root = MainWindowView(
+                session: BrowserSession(selectedSource: .global(.localActivity)),
+                publicRepositoryStore: PublicRepositoryStore(service: FixturePublicRepositoryService(),
+                                                             blobService: FixturePublicBlobService()),
+                recentRepositoryStore: RecentRepositoryStore(persistence: MemoryRecentRepositoryPersistence())
+            )
+            .defaultAppStorage(preferences)
+            .environment(AccountStore(userDefaults: preferences))
+            .environment(DriveLibrary(root: folder.root.appendingPathComponent("Drive"), isSample: true))
+            .environment(BackupStore(rootDirectory: folder.root.appendingPathComponent("Backups")))
+            .environment(queue)
+
+            let view = NSHostingView(rootView: root)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1160, height: 720),
+                                  styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = view
+            window.appearance = NSAppearance(named: .aqua)
+            window.center()
+            window.orderBack(nil)
+            try await capture(view, name: "Activity Light")
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.setContentSize(NSSize(width: 620, height: 740))
+            try await capture(view, name: "Activity Dark")
+        }
+
         @MainActor
         func testDriveWindowAndBackupPrompts() async throws {
             try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
@@ -195,6 +242,12 @@
             let brief = try XCTUnwrap(model.visible.first { $0.name == "Project brief.txt" })
             model.selection = [brief.id]
             try await capture(view, name: "Current version")
+            window.setContentSize(NSSize(width: 510, height: 620))
+            try await capture(view, name: "Stacked inspector")
+            XCTAssertEqual(model.selected?.id, brief.id)
+            window.setContentSize(NSSize(width: 940, height: 620))
+            try await capture(view, name: "Restored inspector")
+            XCTAssertEqual(model.selected?.id, brief.id)
             let designFolder = try XCTUnwrap(model.visible.first { $0.name == "Design" })
             model.selection = [designFolder.id]
             window.appearance = NSAppearance(named: .aqua)
@@ -250,6 +303,39 @@
             }
             try await capture(editor, name: "Document match")
             XCTAssertEqual(draft.matchNumber, 2)
+        }
+
+        @MainActor
+        func testCompareVersions() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let disk = folder.disk
+            var versions: [DriveVersion] = []
+            for (index, text) in [
+                "North Atlantic field guide",
+                "North Atlantic field guide\n\nReview on Friday\nChapter 1 · Sandpipers\nChapter 2 · Gulls",
+                "North Atlantic field guide\n\nReview on Thursday\nChapter 1 · Sandpipers\nChapter 2 · Gulls\nChapter 3 · Puffins"
+            ].enumerated() {
+                let data = Data(text.utf8)
+                let key = try await disk.store(data)
+                versions.append(DriveVersion(date: Date(timeIntervalSince1970: 1_787_760_000 + Double(index * 86400)),
+                                             size: Int64(data.count), blocks: [key]))
+            }
+            let item = DriveItem(name: "Field guide.txt", kind: .file, versions: versions)
+            let view = NSHostingView(rootView: DriveVersionComparison(disk: disk, item: item, previous: versions[1], current: versions[2]))
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.title = "Compare Versions"
+            window.contentView = view
+            window.appearance = NSAppearance(named: .aqua)
+            window.center()
+            window.orderBack(nil)
+            try await capture(view, name: "Compare current")
+            window.appearance = NSAppearance(named: .darkAqua)
+            try await capture(view, name: "Compare dark")
         }
 
         @MainActor

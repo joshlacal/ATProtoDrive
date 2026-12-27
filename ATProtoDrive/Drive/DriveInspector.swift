@@ -194,6 +194,10 @@ struct DriveItemDetails: View {
                 let version = showingPrevious ? previous ?? current : current
                 DriveExcerpt(disk: disk, version: version)
                     .id(version)
+                if !DriveTextPreview.comparisonHistory(for: item).isEmpty {
+                    Button("Compare Versions…", systemImage: "arrow.left.arrow.right") { model.dialog = .compare(item) }
+                        .help("See the changes in this local document without restoring a version")
+                }
             }
         } else if !trash && DriveThumbnails.supports(item) && (model.storage is DiskDriveStorage || model.offlineStatus != nil) {
             DriveThumbnail(model: model, item: item, size: 112).frame(maxWidth: .infinity)
