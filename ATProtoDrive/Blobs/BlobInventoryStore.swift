@@ -49,6 +49,7 @@ public final class BlobInventoryStore {
     private var generation = 0
     private var scanGeneration = 0
     @ObservationIgnored private var referenceTask: Task<Void, Never>?
+    private var verified: [BlobLocator: BlobVerificationResult] = [:]
     private var referenceCache: [BlobLocator: [BlobReferenceOccurrence]] = [:]
 
     public init(
@@ -68,7 +69,6 @@ public final class BlobInventoryStore {
         cancelReferenceScan()
         generation &+= 1
         let requestGeneration = generation
-        let previous = snapshot
         let preRequestLoadState = loadState
         let previousForLoadState = preRequestLoadState.snapshot
         isLoadingPage = true
@@ -84,10 +84,10 @@ public final class BlobInventoryStore {
         } catch is CancellationError {
             guard generation == requestGeneration else { return }
             loadState = preRequestLoadState
+            if previousForLoadState != nil { republishSnapshot() }
         } catch {
             guard generation == requestGeneration else { return }
-            loadState = .failed(previous: previousForLoadState, failure: .normalize(error))
-            snapshot = previous
+            loadState = .failed(previous: loadState.snapshot, failure: .normalize(error))
         }
     }
 
@@ -187,6 +187,45 @@ public final class BlobInventoryStore {
         snapshot.blobs.first { $0.locator == locator }
     }
 
+    func verifiedSize(for locator: BlobLocator) -> Int64? {
+        verified[locator]?.byteCount
+    }
+
+    // Only a typed payload result or an explicit digest mismatch changes this
+    // window's inventory. A queued job's status and byte count are insufficient.
+    fileprivate func recordVerification(
+        _ outcome: Result<BlobVerificationResult, BlobPayloadError>, for locator: BlobLocator
+    ) {
+        guard !Task.isCancelled, locator.scope == repository.scope,
+              let index = snapshot.blobs.firstIndex(where: { $0.locator == locator }) else { return }
+        let state: BlobVerificationState
+        switch outcome {
+        case .success(let result) where result.cid == locator.cid:
+            verified[locator] = result
+            state = result.state
+        case .failure(let error):
+            guard case .cidDigestMismatch(let cid, _, _) = error, cid == locator.cid else { return }
+            verified[locator] = nil
+            state = .failed(reason: error.localizedDescription)
+        default:
+            return
+        }
+        let old = snapshot.blobs[index]
+        guard old.verification != state else { return }
+        var blobs = snapshot.blobs
+        blobs[index] = BlobDescriptor(
+            locator: locator, mimeType: old.mimeType, declaredSize: old.declaredSize,
+            referenceCount: old.referenceCount, referenceIndexComplete: old.referenceIndexComplete,
+            availability: old.availability, verification: state
+        )
+        snapshot = .init(
+            blobs: blobs, nextCursor: snapshot.nextCursor,
+            blobEnumerationComplete: snapshot.blobEnumerationComplete,
+            referenceScanComplete: snapshot.referenceScanComplete
+        )
+        republishSnapshot()
+    }
+
     private func publish(page: BlobCIDPage, replacing: Bool, requestedCursor: String?) {
         if let requestedCursor { completedCursors.insert(requestedCursor) }
         var descriptors = replacing ? [] : snapshot.blobs
@@ -207,7 +246,7 @@ public final class BlobInventoryStore {
                 referenceCount: refs.count,
                 referenceIndexComplete: referencesAreCurrent,
                 availability: old?.availability ?? .unknown,
-                verification: old?.verification ?? .notVerified
+                verification: old?.verification ?? verified[locator]?.state ?? .notVerified
             ))
         }
         let cursorCycle = page.cursor.map { $0 == requestedCursor || completedCursors.contains($0) } ?? false
@@ -256,6 +295,12 @@ public final class BlobInventoryStore {
             blobEnumerationComplete: snapshot.blobEnumerationComplete,
             referenceScanComplete: true
         )
+        republishSnapshot()
+        isScanningReferences = false
+        referenceFailure = nil
+    }
+
+    private func republishSnapshot() {
         switch loadState {
         case .failed(_, let failure):
             loadState = .failed(previous: snapshot, failure: failure)
@@ -264,8 +309,44 @@ public final class BlobInventoryStore {
         case .idle, .loaded:
             loadState = .loaded(snapshot)
         }
-        isScanningReferences = false
-        referenceFailure = nil
+    }
+}
+
+// Activity can retry a transfer after its window closes. Keep the original
+// inventory weakly bound to this action, independent of the current selection.
+struct BlobFileActions: Sendable {
+    let service: BlobPayloadService
+    weak var inventory: BlobInventoryStore?
+
+    func materializePreview(
+        for locator: BlobLocator, mimeType: String?, onProgress: TransferProgressHandler? = nil
+    ) async throws -> BlobPreviewResult {
+        try await track(locator) {
+            let result = try await service.materializePreview(for: locator, mimeType: mimeType, onProgress: onProgress)
+            return (result, result.verification)
+        }
+    }
+
+    func downloadBlob(
+        _ locator: BlobLocator, to destination: URL, onProgress: TransferProgressHandler? = nil
+    ) async throws -> BlobDownloadResult {
+        try await track(locator) {
+            let result = try await service.downloadBlob(locator, to: destination, onProgress: onProgress)
+            return (result, result.verification)
+        }
+    }
+
+    private func track<Value: Sendable>(
+        _ locator: BlobLocator, operation: () async throws -> (Value, BlobVerificationResult)
+    ) async throws -> Value {
+        do {
+            let (result, verification) = try await operation()
+            await inventory?.recordVerification(.success(verification), for: locator)
+            return result
+        } catch let error as BlobPayloadError {
+            await inventory?.recordVerification(.failure(error), for: locator)
+            throw error
+        }
     }
 }
 
