@@ -239,13 +239,15 @@
             let field = try XCTUnwrap(search.currentEditor())
             let firstMatch = (text as NSString).range(of: "field")
             let lastMatch = (text as NSString).range(of: "field", options: .backwards)
-            for (offset, target) in [firstMatch, lastMatch, firstMatch, lastMatch].enumerated() {
-                draft.requestFind(offset == 3 ? .previous : .next)
+            for (offset, target) in [lastMatch, firstMatch, lastMatch, firstMatch, lastMatch].enumerated() {
+                // Two consecutive commands in one render pass must land on the second result.
+                if offset == 0 { draft.requestFind(.next) }
+                draft.requestFind(offset == 4 ? .previous : .next)
                 let limit = ContinuousClock.now + .seconds(4)
                 while editor.selectedRange() != target && ContinuousClock.now < limit {
                     try await Task.sleep(for: .milliseconds(25))
                 }
-                XCTAssertEqual(editor.selectedRange(), target)
+                XCTAssertEqual(editor.selectedRange(), target, "Wrong selection at step \(offset)")
                 // A selected range can be far outside the visible document.
                 let visible = window.convertToScreen(editor.convert(editor.visibleRect, to: nil))
                 let match = editor.firstRect(forCharacterRange: target, actualRange: nil)

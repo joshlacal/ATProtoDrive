@@ -188,7 +188,7 @@ final class DriveTextDraft {
     }
     enum FindAction { case show, next, previous }
     private(set) var findRequest = 0
-    private(set) var findAction: FindAction = .show
+    @ObservationIgnored private var pendingFindActions: [FindAction] = []
     private(set) var searchRevision = 0
     private(set) var matchCount: Int?
     private(set) var matchNumber: Int?
@@ -240,13 +240,25 @@ final class DriveTextDraft {
     var canSave: Bool { validation == nil && (item == nil || changed) }
 
     func requestFind(_ action: FindAction = .show) {
-        findAction = action
+        pendingFindActions.append(action)
         findRequest &+= 1
+    }
+
+    /// Several menu shortcuts can arrive before the next SwiftUI update.
+    /// Keep their order, including changes of direction.
+    func takeFindActions() -> [FindAction] {
+        defer { pendingFindActions = [] }
+        return pendingFindActions
     }
 
     /// Cancel the entire sequence, including earlier key presses still
     /// waiting for a scan. Closing Find preserves the last completed match.
     func endFind() {
+        pendingFindActions = []
+        cancelNavigation()
+    }
+
+    private func cancelNavigation() {
         searchRevision &+= 1
         navigation?.cancel()
         navigation = nil
@@ -255,7 +267,8 @@ final class DriveTextDraft {
     }
 
     private func resetFind() {
-        endFind()
+        pendingFindActions.removeAll { $0 != .show }
+        cancelNavigation()
         matches.removeAll(keepingCapacity: true)
         matchNumber = nil
         matchCount = nil
@@ -347,6 +360,9 @@ private struct DriveFindViewport: NSViewRepresentable {
             let point = background.convert(center, to: content.superview)
             guard let editor = content.hitTest(point) as? NSTextView, !editor.isFieldEditor,
                   let storage = editor.textStorage, NSMaxRange(range) <= storage.length else { return }
+            // The binding can take another display pass to update. Keep the
+            // native selection and the scrolled range together without moving focus.
+            if editor.selectedRange() != range { editor.setSelectedRange(range) }
             editor.scrollRangeToVisible(range)
         }
     }
@@ -475,8 +491,10 @@ struct DriveDocumentEditor: View {
         .focusedSceneValue(\.driveTextDraft, draft)
         .onAppear { focus = draft.item == nil ? .name : .body }
         .onChange(of: draft.findRequest) {
+            let actions = draft.takeFindActions()
+            guard !actions.isEmpty else { return }
             showFind()
-            if draft.findAction != .show { find(backwards: draft.findAction == .previous) }
+            for action in actions where action != .show { find(backwards: action == .previous) }
         }
         .alert("Discard unsaved changes?", isPresented: $confirmingDiscard) {
             Button("Keep Editing", role: .cancel) { focus = resumeFocus ?? .body }

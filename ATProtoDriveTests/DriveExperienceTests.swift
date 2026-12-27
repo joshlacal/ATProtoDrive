@@ -587,6 +587,26 @@ struct DriveExperienceTests {
         #expect(draft.text[newline] == "\r\n")
     }
 
+    @MainActor @Test func findKeepsEveryShortcutInOneDisplayPassAndDropsStaleSteps() {
+        let draft = DriveTextDraft(item: nil, value: "one two one")
+        draft.requestFind()
+        draft.query = "one"
+        draft.requestFind(.next)
+        draft.requestFind(.next)
+        draft.requestFind(.previous)
+        #expect(draft.takeFindActions() == [.show, .next, .next, .previous])
+        #expect(draft.takeFindActions().isEmpty)
+        draft.requestFind(.next)
+        draft.query = "two"
+        #expect(draft.takeFindActions().isEmpty)
+        draft.requestFind(.previous)
+        draft.text += " two"
+        #expect(draft.takeFindActions().isEmpty)
+        draft.requestFind(.next)
+        draft.endFind()
+        #expect(draft.takeFindActions().isEmpty)
+    }
+
     @MainActor @Test func closingFindInvalidatesQueuedReturnsBeforeShowingTheSameQueryAgain() async throws {
         let draft = DriveTextDraft(item: nil, value: "Field FIELD field")
         draft.query = "field"
