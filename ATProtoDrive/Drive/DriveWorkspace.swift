@@ -104,7 +104,7 @@ struct DriveWorkspace: View {
                         .fill(.separator)
                         .frame(width: layout.stacked ? nil : 1, height: layout.stacked ? 1 : nil)
                         .accessibilityHidden(true)
-                    DriveInspector(model: model, title: location, openFolder: open) { item in
+                    DriveInspector(model: model, title: location, layout: layout, openFolder: open) { item in
                         navigate(item.parent, selecting: item.id)
                     }
                     .frame(width: layout.stacked ? nil : DriveInspectorLayout.inspectorWidth, height: layout.height)

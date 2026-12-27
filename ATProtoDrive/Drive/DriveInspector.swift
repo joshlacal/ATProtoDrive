@@ -59,9 +59,22 @@ struct DriveInspectorDocumentID: Hashable {
     }
 }
 
+extension DriveInspectorLayout {
+    enum CurrentActions { case beforePreview, belowPreview, hidden }
+
+    func currentActions(hasTextPreview: Bool, showingPrevious: Bool) -> CurrentActions {
+        if showingPrevious { return .hidden }
+        return stacked && hasTextPreview ? .beforePreview : .belowPreview
+    }
+
+    // Leave room for the primary actions and version comparison in the shorter pane.
+    var excerptLineLimit: Int { stacked ? 3 : 6 }
+}
+
 struct DriveInspector: View {
     let model: DriveBrowser
     let title: String
+    let layout: DriveInspectorLayout
     let openFolder: (DriveItem) -> Void
     let reveal: (DriveItem) -> Void
 
@@ -69,7 +82,7 @@ struct DriveInspector: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if let item = model.selected {
-                    DriveItemDetails(model: model, item: item, title: title, openFolder: openFolder, reveal: reveal)
+                    DriveItemDetails(model: model, item: item, title: title, layout: layout, openFolder: openFolder, reveal: reveal)
                         .id(DriveInspectorDocumentID(item))
                 } else {
                     let allVisible = model.selection.isEmpty
@@ -149,6 +162,7 @@ struct DriveItemDetails: View {
     let model: DriveBrowser
     let item: DriveItem
     let title: String
+    let layout: DriveInspectorLayout
     let openFolder: (DriveItem) -> Void
     let reveal: (DriveItem) -> Void
     @State var showingPrevious = false
@@ -182,7 +196,9 @@ struct DriveItemDetails: View {
                 .accessibilityLabel(item.starred ? "Remove from Starred" : "Add to Starred")
             }
         }
-        if let disk = DriveTextPreview.localSource(for: item, in: model), let current = item.current {
+        let source = DriveTextPreview.localSource(for: item, in: model)
+        let placement = layout.currentActions(hasTextPreview: source != nil, showingPrevious: showingPrevious)
+        if let disk = source, let current = item.current {
             VStack(spacing: 8) {
                 if previous != nil {
                     Picker("Preview version", selection: $showingPrevious) {
@@ -191,8 +207,11 @@ struct DriveItemDetails: View {
                     }
                     .pickerStyle(.segmented).labelsHidden()
                 }
+                if placement == .beforePreview {
+                    currentActions
+                }
                 let version = showingPrevious ? previous ?? current : current
-                DriveExcerpt(disk: disk, version: version)
+                DriveExcerpt(disk: disk, version: version, lineLimit: layout.excerptLineLimit)
                     .id(version)
                 if !DriveTextPreview.comparisonHistory(for: item).isEmpty {
                     Button("Compare Versions…", systemImage: "arrow.left.arrow.right") { model.dialog = .compare(item) }
@@ -203,7 +222,7 @@ struct DriveItemDetails: View {
             DriveThumbnail(model: model, item: item, size: 112).frame(maxWidth: .infinity)
         }
         if !trash {
-            actions
+            actions(showCurrent: placement == .belowPreview)
         } else if !model.readOnly {
             Button("Restore", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
         }
@@ -232,20 +251,24 @@ struct DriveItemDetails: View {
         }
     }
 
-    @ViewBuilder private var actions: some View {
+    private var currentActions: some View {
+        HStack(spacing: 8) {
+            Button("Quick Look", systemImage: "eye") { model.quickLook(item) }
+            if item.canEditText && !model.readOnly {
+                Button("Edit Text…", systemImage: "pencil") { model.edit(item) }
+            }
+        }
+    }
+
+    @ViewBuilder private func actions(showCurrent: Bool) -> some View {
         if item.isFolder {
             Button("Open Folder", systemImage: "folder") { openFolder(item) }
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 if item.fileExtension == DriveArchive.fileExtension {
                     Button("Verify or Restore…", systemImage: "lock.open") { model.dialog = .openBackup(item) }
-                } else if !showingPrevious {
-                    HStack(spacing: 8) {
-                        Button("Quick Look", systemImage: "eye") { model.quickLook(item) }
-                        if item.canEditText && !model.readOnly {
-                            Button("Edit Text…", systemImage: "pencil") { model.edit(item) }
-                        }
-                    }
+                } else if showCurrent {
+                    currentActions
                 }
                 if !model.readOnly {
                     Button("Version History…", systemImage: "clock.arrow.circlepath") { model.dialog = .versions(item) }
@@ -260,6 +283,7 @@ struct DriveItemDetails: View {
 private struct DriveExcerpt: View {
     let disk: DiskDriveStorage
     let version: DriveVersion
+    let lineLimit: Int
     @State private var preview: DriveTextPreview?
     @State private var loading = true
 
@@ -270,7 +294,7 @@ private struct DriveExcerpt: View {
             } else if let preview, !preview.text.isEmpty {
                 Text(verbatim: preview.text)
                     .font(.callout.monospaced())
-                    .lineLimit(6)
+                    .lineLimit(lineLimit)
                     .textSelection(.enabled)
             } else {
                 Text(preview == nil ? "Preview unavailable" : "Empty document")
