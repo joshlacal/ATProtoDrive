@@ -85,10 +85,7 @@ extension DriveWorkspace {
             else {
                 ScrollViewReader { scroll in
                     table(items).onChange(of: revealID, initial: true) { _, id in
-                        if let id {
-                            scroll.scrollTo(id)
-                            if !searching { filesFocused = true }
-                        }
+                        if let id { scroll.scrollTo(id) }
                     }
                 }
             }
@@ -175,8 +172,16 @@ extension DriveWorkspace {
         }
         // Search adds a second line to file rows. Don't reuse AppKit's measured
         // rows across that transition, or recreate the table for every keystroke.
-        .id(DriveTableLayout(section: model.query.section, showsLocation: model.query.showsLocation))
         .focused($filesFocused)
+        .task(id: revealID) {
+            // A search result and the one-line row in its folder live in
+            // different tables. Let the old field editor release focus first.
+            guard let id = revealID, !searching else { return }
+            await Task.yield()
+            guard !Task.isCancelled, !searching, revealID == id, model.dialog == nil else { return }
+            filesFocused = true
+        }
+        .id(DriveTableLayout(section: model.query.section, showsLocation: model.query.showsLocation))
         .tableStyle(.inset(alternatesRowBackgrounds: false))
         .contextMenu(forSelectionType: UUID.self) { selected in
             if selected.isEmpty { addActions } else { actions(selected) }
