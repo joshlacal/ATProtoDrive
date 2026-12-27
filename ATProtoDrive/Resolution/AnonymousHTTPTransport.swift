@@ -451,9 +451,248 @@ public enum AnonymousHTTPTransport {
             }
         }
     }
+}
 
-    /// Performs a policy-validated, DNS-guarded, redirect-constrained, size-bounded streaming
-    /// anonymous HTTP fetch using `URLSession.bytes(for:delegate:)`.
+private final class AnonymousHTTPDataSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct State {
+        var buffer = Data()
+        var httpResponse: HTTPURLResponse?
+        var expectedLength: Int64?
+        var lastReportedBytes: Int64 = -1
+        var continuation: CheckedContinuation<AnonymousHTTPResponse, Error>?
+        var activeTask: URLSessionDataTask?
+        var didFinish = false
+    }
+
+    private let initialURL: URL
+    private let maxBytes: Int
+    private let redirectDelegate: AnonymousHTTPRedirectDelegate
+    private let onProgress: (@Sendable (Int64, Int64?) -> Void)?
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(
+        initialURL: URL,
+        maxBytes: Int,
+        redirectDelegate: AnonymousHTTPRedirectDelegate,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)?
+    ) {
+        self.initialURL = initialURL
+        self.maxBytes = max(0, maxBytes)
+        self.redirectDelegate = redirectDelegate
+        self.onProgress = onProgress
+    }
+
+    func start(
+        request: URLRequest,
+        configuration: URLSessionConfiguration
+    ) async throws -> AnonymousHTTPResponse {
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+        var completedNormally = false
+        defer {
+            if completedNormally {
+                session.finishTasksAndInvalidate()
+            } else {
+                session.invalidateAndCancel()
+            }
+        }
+
+        onProgress?(0, nil)
+        let response = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let cancelledAlready: Bool = state.withLock { s in
+                    if s.didFinish {
+                        return true
+                    }
+                    s.continuation = cont
+                    let task = session.dataTask(with: request)
+                    s.activeTask = task
+                    task.resume()
+                    return false
+                }
+                if cancelledAlready {
+                    cont.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            let (taskToCancel, contToResume): (
+                URLSessionDataTask?,
+                CheckedContinuation<AnonymousHTTPResponse, Error>?
+            ) = self.state.withLock { s in
+                guard !s.didFinish else { return (nil, nil) }
+                s.didFinish = true
+                let task = s.activeTask
+                s.activeTask = nil
+                let cont = s.continuation
+                s.continuation = nil
+                return (task, cont)
+            }
+            taskToCancel?.cancel()
+            contToResume?.resume(throwing: CancellationError())
+        }
+        completedNormally = true
+        return response
+    }
+
+    private func finish(with result: Result<AnonymousHTTPResponse, Error>) {
+        let cont: CheckedContinuation<AnonymousHTTPResponse, Error>? = state.withLock { s in
+            guard !s.didFinish else { return nil }
+            s.didFinish = true
+            s.activeTask = nil
+            let c = s.continuation
+            s.continuation = nil
+            return c
+        }
+        cont?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        redirectDelegate.urlSession(
+            session,
+            task: task,
+            willPerformHTTPRedirection: response,
+            newRequest: newRequest,
+            completionHandler: completionHandler
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if let redirectError = redirectDelegate.redirectFailure {
+            completionHandler(.cancel)
+            finish(with: .failure(redirectError))
+            return
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            finish(with: .failure(AnonymousHTTPTransportError.nonHTTPResponse))
+            return
+        }
+
+        if (300 ... 399).contains(httpResponse.statusCode) {
+            completionHandler(.cancel)
+            finish(with: .failure(AnonymousHTTPTransportError.redirectRejectedByPolicy(
+                httpResponse.url?.absoluteString ?? initialURL.absoluteString
+            )))
+            return
+        }
+
+        let expectedLength: Int64? = {
+            if response.expectedContentLength > 0 {
+                return response.expectedContentLength
+            }
+            if let header = httpResponse.value(forHTTPHeaderField: "Content-Length"),
+               let parsed = Int64(header.trimmingCharacters(in: .whitespaces)),
+               parsed > 0 {
+                return parsed
+            }
+            return nil
+        }()
+
+        if let expectedLength, expectedLength > Int64(maxBytes) {
+            completionHandler(.cancel)
+            finish(with: .failure(AnonymousHTTPTransportError.responseTooLarge(maxBytes: maxBytes)))
+            return
+        }
+
+        let shouldReportExpected: Bool = state.withLock { s in
+            guard !s.didFinish else { return false }
+            s.httpResponse = httpResponse
+            s.expectedLength = expectedLength
+            if let expectedLength, expectedLength <= Int64(maxBytes) {
+                s.buffer.reserveCapacity(min(Int(expectedLength), 1024 * 1024))
+            }
+            if expectedLength != nil {
+                s.lastReportedBytes = 0
+                return true
+            }
+            return false
+        }
+
+        if shouldReportExpected {
+            onProgress?(0, expectedLength)
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let outcome: (exceeded: Bool, count: Int64, expected: Int64?, finished: Bool) = state.withLock { s in
+            guard !s.didFinish else { return (false, 0, nil, true) }
+            if s.buffer.count + data.count > maxBytes {
+                return (true, Int64(s.buffer.count + data.count), s.expectedLength, false)
+            }
+            s.buffer.append(data)
+            let count = Int64(s.buffer.count)
+            s.lastReportedBytes = count
+            return (false, count, s.expectedLength, false)
+        }
+        guard !outcome.finished else { return }
+        if outcome.exceeded {
+            dataTask.cancel()
+            finish(with: .failure(AnonymousHTTPTransportError.responseTooLarge(maxBytes: maxBytes)))
+            return
+        }
+        onProgress?(outcome.count, outcome.expected)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let redirectError = redirectDelegate.redirectFailure {
+            finish(with: .failure(redirectError))
+            return
+        }
+        if let error {
+            if let urlError = error as? URLError, urlError.code == .cancelled {
+                finish(with: .failure(CancellationError()))
+            } else {
+                finish(with: .failure(error))
+            }
+            return
+        }
+
+        let snapshot: (
+            response: HTTPURLResponse?,
+            data: Data,
+            expected: Int64?,
+            lastReported: Int64,
+            finished: Bool
+        ) = state.withLock { s in
+            guard !s.didFinish else { return (nil, Data(), nil, -1, true) }
+            return (s.httpResponse, s.buffer, s.expectedLength, s.lastReportedBytes, false)
+        }
+        guard !snapshot.finished else { return }
+
+        guard let httpResponse = snapshot.response else {
+            finish(with: .failure(AnonymousHTTPTransportError.nonHTTPResponse))
+            return
+        }
+
+        let total = Int64(snapshot.data.count)
+        if total != snapshot.lastReported || total == 0 {
+            onProgress?(total, snapshot.expected ?? total)
+        }
+
+        finish(with: .success(AnonymousHTTPResponse(
+            statusCode: httpResponse.statusCode,
+            data: snapshot.data,
+            contentType: httpResponse.value(forHTTPHeaderField: "Content-Type"),
+            finalURL: httpResponse.url
+        )))
+    }
+}
+
+extension AnonymousHTTPTransport {
+    /// Performs a policy-validated, DNS-guarded, redirect-constrained, size-bounded chunked
+    /// streaming anonymous HTTP fetch using `URLSessionDataDelegate`.
     public static func fetch(
         request: URLRequest,
         maxBytes: Int,
@@ -483,104 +722,20 @@ public enum AnonymousHTTPTransport {
 
         let sanitizedRequest = sanitizedAnonymousRequest(request)
         let configuration = sessionConfiguration ?? makeEphemeralConfiguration()
-        let session = URLSession(configuration: configuration)
-        var completedNormally = false
-        defer {
-            if completedNormally {
-                session.finishTasksAndInvalidate()
-            } else {
-                session.invalidateAndCancel()
-            }
-        }
-
-        let delegate = AnonymousHTTPRedirectDelegate(
+        let redirectDelegate = AnonymousHTTPRedirectDelegate(
             allowLocalhostDevelopment: allowLocalhostDevelopment,
             maxRedirectHops: maxRedirectHops,
             dnsResolver: dnsResolver
         )
-
-        onProgress?(0, nil)
-        let asyncBytes: URLSession.AsyncBytes
-        let response: URLResponse
-        do {
-            (asyncBytes, response) = try await session.bytes(
-                for: sanitizedRequest,
-                delegate: delegate
-            )
-        } catch {
-            if let redirectError = delegate.redirectFailure {
-                throw redirectError
-            }
-            throw error
-        }
-
-        if let redirectError = delegate.redirectFailure {
-            throw redirectError
-        }
-
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw AnonymousHTTPTransportError.nonHTTPResponse
-        }
-
-        if (300 ... 399).contains(httpResponse.statusCode) {
-            throw AnonymousHTTPTransportError.redirectRejectedByPolicy(
-                httpResponse.url?.absoluteString ?? url.absoluteString
-            )
-        }
-
-        let expectedLength: Int64? = {
-            if response.expectedContentLength > 0 {
-                return response.expectedContentLength
-            }
-            if let header = httpResponse.value(forHTTPHeaderField: "Content-Length"),
-               let parsed = Int64(header.trimmingCharacters(in: .whitespaces)),
-               parsed > 0 {
-                return parsed
-            }
-            return nil
-        }()
-
-        let effectiveMaxBytes = max(0, maxBytes)
-        if let expectedLength, expectedLength > Int64(effectiveMaxBytes) {
-            throw AnonymousHTTPTransportError.responseTooLarge(maxBytes: effectiveMaxBytes)
-        }
-
-        if let expectedLength {
-            onProgress?(0, expectedLength)
-        }
-
-        var data = Data()
-        if let expectedLength, expectedLength <= Int64(effectiveMaxBytes) {
-            data.reserveCapacity(min(Int(expectedLength), 1024 * 1024))
-        }
-
-        var totalBytes = 0
-        var lastReportedBytes = 0
-        let progressStride = 65_536
-
-        for try await byte in asyncBytes {
-            try Task.checkCancellation()
-            totalBytes += 1
-            if totalBytes > effectiveMaxBytes {
-                throw AnonymousHTTPTransportError.responseTooLarge(maxBytes: effectiveMaxBytes)
-            }
-            data.append(byte)
-            if totalBytes - lastReportedBytes >= progressStride {
-                lastReportedBytes = totalBytes
-                onProgress?(Int64(totalBytes), expectedLength)
-            }
-        }
-
-        if totalBytes != lastReportedBytes || totalBytes == 0 {
-            onProgress?(Int64(totalBytes), expectedLength ?? Int64(totalBytes))
-        }
-
-        completedNormally = true
-        return AnonymousHTTPResponse(
-            statusCode: httpResponse.statusCode,
-            data: data,
-            contentType: httpResponse.value(forHTTPHeaderField: "Content-Type"),
-            finalURL: httpResponse.url
+        let dataSession = AnonymousHTTPDataSession(
+            initialURL: url,
+            maxBytes: maxBytes,
+            redirectDelegate: redirectDelegate,
+            onProgress: onProgress
+        )
+        return try await dataSession.start(
+            request: sanitizedRequest,
+            configuration: configuration
         )
     }
 }
