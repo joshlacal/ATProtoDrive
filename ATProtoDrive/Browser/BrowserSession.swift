@@ -21,6 +21,12 @@ public final class BrowserSession {
     // Keep scene commands stable while focus moves between the sidebar
     // and search. A newly captured closure on every redraw can republish
     // focused values repeatedly in the same SwiftUI update.
+    private(set) var enclosingFolderToken = 0
+    func requestEnclosingFolder() {
+        guard !isLocationPickerPresented else { return }
+        enclosingFolderToken &+= 1
+    }
+
     private(set) var driveRefreshToken = 0
     private(set) var driveFindToken = 0
     @ObservationIgnored lazy var driveRefreshAction = BrowserRefreshAction { [weak self] in

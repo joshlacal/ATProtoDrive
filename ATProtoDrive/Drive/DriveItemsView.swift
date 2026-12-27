@@ -85,7 +85,10 @@ extension DriveWorkspace {
             else {
                 ScrollViewReader { scroll in
                     table(items).onChange(of: revealID, initial: true) { _, id in
-                        if let id { scroll.scrollTo(id) }
+                        if let id {
+                            scroll.scrollTo(id)
+                            if !searching { filesFocused = true }
+                        }
                     }
                 }
             }
@@ -173,6 +176,7 @@ extension DriveWorkspace {
         // Search adds a second line to file rows. Don't reuse AppKit's measured
         // rows across that transition, or recreate the table for every keystroke.
         .id(DriveTableLayout(section: model.query.section, showsLocation: model.query.showsLocation))
+        .focused($filesFocused)
         .tableStyle(.inset(alternatesRowBackgrounds: false))
         .contextMenu(forSelectionType: UUID.self) { selected in
             if selected.isEmpty { addActions } else { actions(selected) }
@@ -225,11 +229,16 @@ extension DriveWorkspace {
                     }.padding(16)
                 }
                 .onChange(of: revealID, initial: true) { _, id in
-                    if let id { scroll.scrollTo(id) }
+                    if let id {
+                        scroll.scrollTo(id)
+                        if !searching { filesFocused = true }
+                    }
                 }
                 .focusable()
+                .focused($filesFocused)
                 .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { press in
                     guard !searching, !items.isEmpty else { return .ignored }
+                    if press.key == .upArrow, press.modifiers.contains(.command) { return .ignored }
                     let delta = switch press.key {
                     case .leftArrow: -1
                     case .rightArrow: 1
