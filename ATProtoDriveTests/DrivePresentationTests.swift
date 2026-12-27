@@ -9,6 +9,16 @@
     /// Optional native render checks. Only the test directory, test queue and
     /// ephemeral sample are used. Recovery codes are never shown in attachments.
     final class DrivePresentationTests: XCTestCase {
+        func testInspectorFitsTheAvailableDetailPane() {
+            let narrow = DriveInspectorLayout(available: CGSize(width: 510, height: 600))
+            XCTAssertTrue(narrow.stacked)
+            XCTAssertEqual(narrow.height, 270)
+            XCTAssertTrue(DriveInspectorLayout(available: CGSize(width: 644, height: 800)).stacked)
+            let wide = DriveInspectorLayout(available: CGSize(width: 645, height: 600))
+            XCTAssertFalse(wide.stacked)
+            XCTAssertNil(wide.height)
+        }
+
         @MainActor
         func testActivityWindow() async throws {
             try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
@@ -232,6 +242,12 @@
             let brief = try XCTUnwrap(model.visible.first { $0.name == "Project brief.txt" })
             model.selection = [brief.id]
             try await capture(view, name: "Current version")
+            window.setContentSize(NSSize(width: 510, height: 620))
+            try await capture(view, name: "Stacked inspector")
+            XCTAssertEqual(model.selected?.id, brief.id)
+            window.setContentSize(NSSize(width: 940, height: 620))
+            try await capture(view, name: "Restored inspector")
+            XCTAssertEqual(model.selected?.id, brief.id)
             let designFolder = try XCTUnwrap(model.visible.first { $0.name == "Design" })
             model.selection = [designFolder.id]
             window.appearance = NSAppearance(named: .aqua)
@@ -320,6 +336,71 @@
             try await capture(view, name: "Compare current")
             window.appearance = NSAppearance(named: .darkAqua)
             try await capture(view, name: "Compare dark")
+        }
+
+        @MainActor
+        func testMoveByKeyboard() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let library = DriveLibrary(root: folder.root.appendingPathComponent("Drive"), isSample: true)
+            try await DriveSample.seed(library.disk)
+            let model = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+            await model.load(synchronize: false)
+            let file = try XCTUnwrap(model.catalog.items.values.first { $0.name == "Site outline.md" })
+            let target = try XCTUnwrap(model.catalog.items.values.first { $0.name == "Sketches" })
+            model.query = DriveQuery(folder: file.parent)
+            model.selection = [file.id]
+            model.dialog = .move
+            let form = DriveDialogView(dialog: .move, model: model)
+                .environment(BackupStore(rootDirectory: folder.root.appendingPathComponent("Backups")))
+            let view = NSHostingView(rootView: form)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.title = "On My Mac · Sample"
+            window.contentView = view
+            window.center()
+            window.orderBack(nil)
+            try await capture(view, name: "Move choices")
+            // A background test host does not always grant the field initial focus.
+            // Target its own editor without bringing the app to the foreground.
+            @MainActor func field(in view: NSView) -> NSTextField? {
+                if let field = view as? NSTextField, field.isEditable { return field }
+                return view.subviews.lazy.compactMap { field(in: $0) }.first
+            }
+            let search = try XCTUnwrap(field(in: view))
+            search.selectText(nil)
+            let editor = try XCTUnwrap(search.currentEditor())
+            XCTAssertTrue(window.firstResponder === editor)
+            func press(_ code: UInt16, _ text: String) throws {
+                let event = try XCTUnwrap(NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: code == 125 ? [.function, .numericPad] : [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code))
+                window.sendEvent(event)
+            }
+            try press(36, "\r")
+            try press(125, "\u{F701}")
+            try await Task.sleep(for: .milliseconds(150))
+            try press(7, "x")
+            try await capture(view, name: "No matching folders")
+            XCTAssertEqual(editor.string, "x")
+            try press(36, "\r")
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertEqual(model.catalog.items[file.id]?.parent, file.parent)
+            try press(51, "\u{7F}")
+            try press(1, "s")
+            try press(40, "k")
+            try await Task.sleep(for: .milliseconds(150))
+            try press(125, "\u{F701}")
+            try await capture(view, name: "Move to Sketches")
+            XCTAssertEqual(editor.string, "sk")
+            try press(36, "\r")
+            try await Task.sleep(for: .milliseconds(450))
+            let saved = try await library.disk.load()
+            XCTAssertEqual(saved.items[file.id]?.parent, target.id)
         }
 
         @MainActor

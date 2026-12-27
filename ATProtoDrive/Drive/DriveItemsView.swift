@@ -12,6 +12,15 @@ private struct DriveDrag: Codable, Transferable {
 }
 
 extension DriveItem {
+    /// Used only when the full system description cannot fit in the table.
+    var compactKindLabel: String {
+        if isFolder { return typeLabel }
+        let suffix = fileExtension
+        guard (1...8).contains(suffix.utf8.count),
+              suffix.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return "File" }
+        return suffix.uppercased()
+    }
+
     var displaySize: String { current.map { ByteCountFormatter.string(fromByteCount: $0.size, countStyle: .file) } ?? "—" }
 
     var canEditText: Bool {
@@ -55,6 +64,11 @@ enum DriveGridRange {
               let finish = items.firstIndex(where: { $0.id == end }) else { return nil }
         return Set(items[min(start, finish)...max(start, finish)].map(\.id))
     }
+}
+
+private struct DriveTableLayout: Hashable {
+    let section: DriveSection
+    let showsLocation: Bool
 }
 
 extension DriveWorkspace {
@@ -132,7 +146,14 @@ extension DriveWorkspace {
                 }
             }.width(min: 145, ideal: 210)
             TableColumn("Kind", sortUsing: DriveOrder(field: .kind)) { item in
-                Text(item.typeLabel).lineLimit(1).foregroundStyle(.secondary)
+                let label = item.typeLabel
+                ViewThatFits(in: .horizontal) {
+                    Text(verbatim: label).fixedSize()
+                    Text(verbatim: item.compactKindLabel)
+                }
+                .foregroundStyle(.secondary).lineLimit(1)
+                .help(label)
+                .accessibilityLabel(Text(verbatim: label))
             }.width(min: 70, ideal: 100, max: 220)
             TableColumn(model.query.section == .trash ? "Date deleted" : "Date modified", sortUsing: DriveOrder(field: .date)) { item in
                 let date = item.trashedAt ?? item.modified
@@ -149,9 +170,9 @@ extension DriveWorkspace {
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
             }.width(min: 60, ideal: 84, max: 124)
         }
-        // Sections use different row heights and sort descriptors. Let AppKit
-        // build the new table before it measures or reuses the old rows.
-        .id(model.query.section)
+        // Search adds a second line to file rows. Don't reuse AppKit's measured
+        // rows across that transition, or recreate the table for every keystroke.
+        .id(DriveTableLayout(section: model.query.section, showsLocation: model.query.showsLocation))
         .tableStyle(.inset(alternatesRowBackgrounds: false))
         .contextMenu(forSelectionType: UUID.self) { selected in
             if selected.isEmpty { addActions } else { actions(selected) }
