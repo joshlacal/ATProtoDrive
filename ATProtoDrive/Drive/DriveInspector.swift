@@ -1,0 +1,288 @@
+import SwiftUI
+
+/// Count just the listed files, not nested files or older versions.
+struct DriveInspectorSummary {
+    var files = 0
+    var folders = 0
+    var bytes: Int64 = 0
+    var earlierVersions = 0
+
+    init(_ items: [DriveItem]) {
+        for item in items {
+            if item.isFolder {
+                folders += 1
+            } else {
+                files += 1
+                bytes += item.current?.size ?? 0
+                earlierVersions += max(0, item.versions.count - 1)
+            }
+        }
+    }
+
+    var displaySize: String {
+        bytes == 0 ? "0 bytes" : ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
+}
+
+private struct DriveInfoRow: View {
+    let label: String
+    let value: String
+
+    init(_ label: String, _ value: String) {
+        self.label = label
+        self.value = value
+    }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Text(value).monospacedDigit().multilineTextAlignment(.trailing)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Star and date changes do not invalidate preview state. A different file,
+/// different contents, or a change in preview eligibility must start fresh.
+struct DriveInspectorDocumentID: Hashable {
+    let itemID: UUID
+    let current: UUID?
+    let previous: UUID?
+    let fileExtension: String
+
+    init(_ item: DriveItem) {
+        itemID = item.id
+        current = item.current?.id
+        previous = item.versions.dropLast().last?.id
+        fileExtension = item.fileExtension
+    }
+}
+
+struct DriveInspector: View {
+    let model: DriveBrowser
+    let title: String
+    let openFolder: (DriveItem) -> Void
+    let reveal: (DriveItem) -> Void
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if let item = model.selected {
+                    DriveItemDetails(model: model, item: item, title: title, openFolder: openFolder, reveal: reveal)
+                        .id(DriveInspectorDocumentID(item))
+                } else {
+                    let allVisible = model.selection.isEmpty
+                    let items = allVisible ? model.visible : model.visible.filter { model.selection.contains($0.id) }
+                    let totals = DriveInspectorSummary(items)
+                    HStack(spacing: 10) {
+                        Image(systemName: allVisible ? "folder.fill" : "doc.on.doc.fill")
+                            .font(.title)
+                            .foregroundStyle(.cyan.gradient)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(allVisible ? "In This View" : "Selection").font(.headline)
+                            Text(items.count == 1 ? "1 item" : "\(items.count.formatted()) items")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Divider()
+                    if items.isEmpty {
+                        Text("File details will appear here when you select an item.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        VStack(spacing: 10) {
+                            DriveInfoRow("Files", totals.files.formatted())
+                            DriveInfoRow("Folders", totals.folders.formatted())
+                            DriveInfoRow("File size", totals.displaySize)
+                            if totals.earlierVersions > 0 {
+                                DriveInfoRow("Earlier versions", totals.earlierVersions.formatted())
+                            }
+                        }
+                        if totals.folders > 0 || totals.earlierVersions > 0 {
+                            Text("Size counts only the files listed here, excluding earlier versions and folder contents.")
+                                .font(.callout).foregroundStyle(.secondary)
+                        }
+                        Divider()
+                        if allVisible {
+                            Text("Select a file to see its details and version history.")
+                                .foregroundStyle(.secondary)
+                            Button("Select All", systemImage: "checkmark.circle") {
+                                model.selection = Set(model.visible.map(\.id))
+                            }
+                        } else {
+                            selectionActions
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .disabled(model.busy != nil)
+            .padding(16)
+        }
+        .id(model.selected?.id)
+    }
+
+    @ViewBuilder private var selectionActions: some View {
+        if model.query.section == .trash {
+            if !model.readOnly {
+                Button("Restore Selection", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                Button("Back Up Selection…", systemImage: "lock.doc") { model.backUpSelection(model.selection) }
+                if !model.readOnly {
+                    if model.canAdd {
+                        Button("New Folder with Selection…", systemImage: "folder.badge.plus") {
+                            model.prepareGroup(model.selection)
+                        }
+                    }
+                    Button("Move to…", systemImage: "folder") { model.dialog = .move }
+                    Button(model.selectedAreStarred ? "Remove from Starred" : "Add to Starred",
+                           systemImage: model.selectedAreStarred ? "star.slash" : "star") { model.toggleStars() }
+                }
+            }
+        }
+    }
+}
+
+struct DriveItemDetails: View {
+    let model: DriveBrowser
+    let item: DriveItem
+    let title: String
+    let openFolder: (DriveItem) -> Void
+    let reveal: (DriveItem) -> Void
+    @State var showingPrevious = false
+
+    private var previous: DriveVersion? {
+        guard let version = item.versions.dropLast().last, DriveTextPreview.supports(item, version: version) else { return nil }
+        return version
+    }
+
+    var body: some View {
+        let trash = model.query.section == .trash
+        HStack(spacing: 10) {
+            DriveIcon(item: item, size: 36)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.name).font(.headline).textSelection(.enabled)
+                    .lineLimit(3).truncationMode(.middle).help(item.name)
+                Text(item.typeLabel).foregroundStyle(.secondary).lineLimit(2)
+            }
+            Spacer(minLength: 0)
+            if !model.readOnly && !trash {
+                Button {
+                    model.toggleStars()
+                } label: {
+                    Image(systemName: item.starred ? "star.fill" : "star")
+                        .font(.title3)
+                        .foregroundStyle(item.starred ? Color.yellow : Color.secondary)
+                        .frame(width: 24, height: 28)
+                }
+                .buttonStyle(.plain)
+                .help(item.starred ? "Remove from Starred" : "Add to Starred")
+                .accessibilityLabel(item.starred ? "Remove from Starred" : "Add to Starred")
+            }
+        }
+        if let disk = DriveTextPreview.localSource(for: item, in: model), let current = item.current {
+            VStack(spacing: 8) {
+                if previous != nil {
+                    Picker("Preview version", selection: $showingPrevious) {
+                        Text("Current").tag(false)
+                        Text("Previous").tag(true)
+                    }
+                    .pickerStyle(.segmented).labelsHidden()
+                }
+                let version = showingPrevious ? previous ?? current : current
+                DriveExcerpt(disk: disk, version: version)
+                    .id(version)
+            }
+        } else if !trash && DriveThumbnails.supports(item) && (model.storage is DiskDriveStorage || model.offlineStatus != nil) {
+            DriveThumbnail(model: model, item: item, size: 112).frame(maxWidth: .infinity)
+        }
+        if !trash {
+            actions
+        } else if !model.readOnly {
+            Button("Restore", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
+        }
+        Divider()
+        VStack(spacing: 10) {
+            if item.isFolder {
+                let children = model.catalog.items.values.filter { $0.parent == item.id && $0.trashedAt == nil }
+                let summary = DriveInspectorSummary(children)
+                DriveInfoRow("Files", summary.files.formatted())
+                DriveInfoRow("Folders", summary.folders.formatted())
+            } else {
+                DriveInfoRow("Current size", item.displaySize)
+                DriveInfoRow("Versions", item.versions.count.formatted())
+            }
+            DriveInfoRow("Created", item.created.formatted(date: .abbreviated, time: .omitted))
+            DriveInfoRow("Modified", item.modified.formatted(date: .abbreviated, time: .omitted))
+        }
+        Divider()
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Location").foregroundStyle(.secondary)
+            Text(([title] + model.catalog.ancestors(of: item).map(\.name)).joined(separator: "  ›  "))
+                .textSelection(.enabled)
+            if !trash && model.query.showsLocation {
+                Button("Show in Folder", systemImage: "folder") { reveal(item) }.buttonStyle(.link)
+            }
+        }
+    }
+
+    @ViewBuilder private var actions: some View {
+        if item.isFolder {
+            Button("Open Folder", systemImage: "folder") { openFolder(item) }
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                if item.fileExtension == DriveArchive.fileExtension {
+                    Button("Verify or Restore…", systemImage: "lock.open") { model.dialog = .openBackup(item) }
+                } else if !showingPrevious {
+                    HStack(spacing: 8) {
+                        Button("Quick Look", systemImage: "eye") { model.quickLook(item) }
+                        if item.canEditText && !model.readOnly {
+                            Button("Edit Text…", systemImage: "pencil") { model.edit(item) }
+                        }
+                    }
+                }
+                if !model.readOnly {
+                    Button("Version History…", systemImage: "clock.arrow.circlepath") { model.dialog = .versions(item) }
+                        .buttonStyle(.link)
+                        .help("Save an earlier version to Finder or restore it as a new version")
+                }
+            }
+        }
+    }
+}
+
+private struct DriveExcerpt: View {
+    let disk: DiskDriveStorage
+    let version: DriveVersion
+    @State private var preview: DriveTextPreview?
+    @State private var loading = true
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if loading {
+                ProgressView().controlSize(.small)
+            } else if let preview, !preview.text.isEmpty {
+                Text(verbatim: preview.text)
+                    .font(.callout.monospaced())
+                    .lineLimit(6)
+                    .textSelection(.enabled)
+            } else {
+                Text(preview == nil ? "Preview unavailable" : "Empty document")
+                    .foregroundStyle(.secondary)
+            }
+            Text(version.date.formatted(date: .abbreviated, time: .shortened))
+                .font(.caption).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 10))
+        .task {
+            let result = await disk.inspectorPreview(version)
+            guard !Task.isCancelled else { return }
+            preview = result
+            loading = false
+        }
+    }
+}

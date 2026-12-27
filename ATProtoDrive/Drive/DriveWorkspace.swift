@@ -79,7 +79,7 @@ struct DriveWorkspace: View {
             .onGeometryChange(for: Bool.self) { $0.size.width < 640 } action: { compactControls = $0 }
             if session.isInspectorPresented, model.loaded {
                 Divider()
-                DriveInspector(model: model, title: location) { item in
+                DriveInspector(model: model, title: location, openFolder: open) { item in
                     navigate(item.parent, selecting: item.id)
                 }
                     .frame(width: 264)
