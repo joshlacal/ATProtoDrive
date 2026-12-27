@@ -144,7 +144,7 @@ struct DriveQuery: Equatable {
 enum DriveDialog: Identifiable {
     case newFolder, rename(DriveItem), move, document(DriveItem?, String), versions(DriveItem)
     case group(Set<UUID>, parent: UUID?)
-    case usage(DriveUsage)
+    case usage(DriveUsage), goToFolder
     case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, finderSync, encryption
     case finderUpdate(DriveFinderUpdate)
     var id: String {
@@ -156,6 +156,7 @@ enum DriveDialog: Identifiable {
         case .document: "document"
         case .versions: "versions"
         case .usage: "usage"
+        case .goToFolder: "goToFolder"
         case .share: "share"
         case .offline: "offline"
         case .finderSync: "finderSync"

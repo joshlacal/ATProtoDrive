@@ -66,6 +66,11 @@ enum DriveGridRange {
     }
 }
 
+private struct DriveTableLayout: Hashable {
+    let section: DriveSection
+    let showsLocation: Bool
+}
+
 extension DriveWorkspace {
     private var revealID: UUID? {
         guard let id = session.path?.driveSelection, model.selection.contains(id) else { return nil }
@@ -139,7 +144,7 @@ extension DriveWorkspace {
                     .contentShape(.rect)
                     .frame(minHeight: 38)
                 }
-            }.width(min: 145, ideal: 350)
+            }.width(min: 145, ideal: 210)
             TableColumn("Kind", sortUsing: DriveOrder(field: .kind)) { item in
                 let label = item.typeLabel
                 ViewThatFits(in: .horizontal) {
@@ -149,7 +154,7 @@ extension DriveWorkspace {
                 .foregroundStyle(.secondary).lineLimit(1)
                 .help(label)
                 .accessibilityLabel(Text(verbatim: label))
-            }.width(min: 70, ideal: 130, max: 220)
+            }.width(min: 70, ideal: 100, max: 220)
             TableColumn(model.query.section == .trash ? "Date deleted" : "Date modified", sortUsing: DriveOrder(field: .date)) { item in
                 let date = item.trashedAt ?? item.modified
                 ViewThatFits(in: .horizontal) {
@@ -159,12 +164,15 @@ extension DriveWorkspace {
                 }
                 .lineLimit(1).foregroundStyle(.secondary)
                 .help(date.formatted(date: .complete, time: .standard))
-            }.width(min: 100, ideal: 184, max: 220)
+            }.width(min: 100, ideal: 135, max: 220)
             TableColumn("Size", sortUsing: DriveOrder(field: .size)) { item in
                 Text(item.displaySize).monospacedDigit().lineLimit(1)
                     .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
             }.width(min: 60, ideal: 84, max: 124)
         }
+        // Search adds a second line to file rows. Don't reuse AppKit's measured
+        // rows across that transition, or recreate the table for every keystroke.
+        .id(DriveTableLayout(section: model.query.section, showsLocation: model.query.showsLocation))
         .tableStyle(.inset(alternatesRowBackgrounds: false))
         .contextMenu(forSelectionType: UUID.self) { selected in
             if selected.isEmpty { addActions } else { actions(selected) }

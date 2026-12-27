@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import ImageIO
 import SwiftUI
@@ -66,5 +67,69 @@ struct DriveThumbnail: View {
             guard !Task.isCancelled else { return }
             rendered = thumbnail
         }
+    }
+}
+
+/// Local snippets are always plain text. They never use Quick Look, create a
+/// temporary copy, or ask a replica or network-backed store for bytes.
+struct DriveTextPreview: Equatable, Sendable {
+    static let maximumBytes = 64 * 1024
+    private static let extensions: Set<String> = ["txt", "md", "csv", "log", "json", "yaml", "yml", "toml"]
+    let text: String
+
+    static func supports(_ item: DriveItem, version: DriveVersion) -> Bool {
+        !item.isFolder && item.trashedAt == nil && extensions.contains(item.fileExtension)
+            && (0...Int64(maximumBytes)).contains(version.size)
+    }
+
+    @MainActor
+    static func localSource(for item: DriveItem, in model: DriveBrowser) -> DiskDriveStorage? {
+        guard model.account == nil, !model.readOnly, model.query.section != .trash,
+              let disk = model.storage as? DiskDriveStorage, disk === model.library.disk,
+              let current = item.current, supports(item, version: current) else { return nil }
+        return disk
+    }
+
+    init?(data: Data) {
+        guard data.count <= Self.maximumBytes, let source = String(data: data, encoding: .utf8),
+              !source.unicodeScalars.contains(where: {
+                  ($0.value < 32 && ![9, 10, 13].contains($0.value)) || (127...159).contains($0.value)
+              }) else { return nil }
+        // Cap layout work even for a single very long line or combining sequence.
+        let excerpt = source.unicodeScalars.prefix(512)
+        text = String(excerpt) + (excerpt.endIndex == source.unicodeScalars.endIndex ? "" : "…")
+    }
+}
+
+extension DiskDriveStorage {
+    /// A snippet fits in one immutable block. Restrict the synchronous read
+    /// to regular, already-local bytes and verify length and digest on that fd.
+    func inspectorPreview(_ version: DriveVersion) -> DriveTextPreview? {
+        guard root.isFileURL, !Task.isCancelled, version.size <= DriveTextPreview.maximumBytes,
+              (try? version.validate()) != nil else { return nil }
+        guard let key = version.blocks.first else { return DriveTextPreview(data: Data()) }
+        guard version.blocks.count == 1 else { return nil }
+
+        // Darwin's policy is thread-scoped. Never suspend between set and restore.
+        let policy = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES
+        let original = getiopolicy_np(policy, IOPOL_SCOPE_THREAD)
+        guard original >= 0, setiopolicy_np(policy, IOPOL_SCOPE_THREAD, IOPOL_MATERIALIZE_DATALESS_FILES_OFF) == 0 else { return nil }
+        defer { _ = setiopolicy_np(policy, IOPOL_SCOPE_THREAD, original) }
+
+        let path = root.appendingPathComponent("Objects").appendingPathComponent(key).path
+        // Foundation's temporary directory uses the system /var alias on some Macs.
+        let localPath = path.hasPrefix("/var/") ? "/private" + path : path
+        let fd = open(localPath, O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        var volume = statfs()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_flags & UInt32(SF_DATALESS) == 0, info.st_size == version.size,
+              fstatfs(fd, &volume) == 0, volume.f_flags & UInt32(MNT_LOCAL) != 0,
+              let data = try? handle.read(upToCount: Int(version.size) + 1),
+              data.count == version.size, DriveFormat.digest(data) == key, !Task.isCancelled else { return nil }
+        return DriveTextPreview(data: data)
     }
 }
