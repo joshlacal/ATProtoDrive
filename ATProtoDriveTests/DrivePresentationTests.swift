@@ -1,6 +1,7 @@
 #if DEBUG
     import AppKit
     import Petrel
+    import PetrelCore
     @preconcurrency import ScreenCaptureKit
     import SwiftUI
     import XCTest
@@ -67,6 +68,59 @@
             window.appearance = NSAppearance(named: .darkAqua)
             window.setContentSize(NSSize(width: 620, height: 740))
             try await capture(view, name: "Activity Dark")
+        }
+
+        @MainActor
+        func testVerifiedPublicFile() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let library = DriveLibrary(root: folder.root.appendingPathComponent("Drive"), isSample: true)
+            let suite = "ATProtoDrive.Verified." + UUID().uuidString
+            let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { preferences.removePersistentDomain(forName: suite) }
+            let bytes = Data("A public file from the temporary library.".utf8)
+            let cid = CID.fromBlob(bytes).string
+            let records = FixturePublicRepositoryService()
+            let files = InventoryBlobService([nil: .init(cids: [cid, PublicBrowserFixture.blobCIDs[0]])])
+            let store = PublicRepositoryStore(service: records, blobService: files)
+            let session = BrowserSession(isInspectorPresented: true)
+            let recents = RecentRepositoryStore(persistence: MemoryRecentRepositoryPersistence())
+            await PublicRepositoryOpenCoordinator.open(.publicIdentifier("fixture.test"), store: store, session: session, recents: recents)
+            let inventory = try XCTUnwrap(store.blobStore())
+            let locator = BlobLocator(scope: inventory.repository.scope, cid: cid)
+            session.navigate(to: .init(
+                source: try XCTUnwrap(session.selectedSource), components: [.repository(locator.scope)], repositoryDestination: .files
+            ))
+            await inventory.reload()
+            await inventory.scanReferences()
+            session.searchPublicFiles("verification:not-verified")
+            session.replaceSelection(with: [.blob(locator)])
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1190, height: 790),
+                                  styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            let root = MainWindowView(session: session, publicRepositoryStore: store, recentRepositoryStore: recents)
+                .defaultAppStorage(preferences)
+                .environment(AccountStore(userDefaults: preferences)).environment(TransferQueue.inMemory()).environment(library)
+            let view = NSHostingView(rootView: root)
+            window.contentView = view
+            window.center()
+            window.orderBack(nil)
+            try await capture(view, name: "Public files before verification")
+            XCTAssertEqual(session.primarySelection, .blob(locator))
+            let actions = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
+                BlobPayloadResponse(data: bytes, contentType: "text/plain")
+            }, inventory: inventory)
+            let result = try await actions.materializePreview(for: locator, mimeType: nil)
+            XCTAssertEqual(inventory.blob(for: locator)?.verification, result.verification.state)
+            try await capture(view, name: "Public files unverified")
+            XCTAssertTrue(session.selectedItemIDs.isEmpty)
+            XCTAssertEqual(inventory.snapshot.blobs.filter { session.searchQuery.matches(blob: $0) }.count, 1)
+            session.searchPublicFiles("")
+            session.replaceSelection(with: [.blob(locator)])
+            try await capture(view, name: "Public file verified")
+            XCTAssertEqual(session.primarySelection, .blob(locator))
         }
 
         @MainActor

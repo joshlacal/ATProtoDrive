@@ -1,8 +1,9 @@
 import Foundation
+import PetrelCore
 import Testing
 @testable import ATProtoDrive
 
-private actor InventoryBlobService: PublicBlobServing {
+actor InventoryBlobService: PublicBlobServing {
     var pages: [String?: BlobCIDPage]
     var failure: BrowserFailure?
     init(_ pages: [String?: BlobCIDPage]) { self.pages = pages }
@@ -91,6 +92,95 @@ private actor LateRecordService: PublicRepositoryServing {
 
 @Suite("Blob inventory store") @MainActor
 struct BlobInventoryStoreTests {
+    @Test("A verified preview updates only the matching inventory and outlives a scan and a stale refresh")
+    func verifiedPreview() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let bytes = Data("photo sample".utf8)
+        let locator = BlobLocator(scope: ResolvedRepository.fixture.scope, cid: CID.fromBlob(bytes).string)
+        let listing = InventoryBlobService([nil: .init(cids: [locator.cid, "other"], cursor: "next")])
+        let store = BlobInventoryStore(repository: .fixture, blobService: listing, recordService: StoreRecordService(blobCID: locator.cid))
+        let actions = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
+            BlobPayloadResponse(data: bytes, contentType: "text/plain")
+        }, inventory: store)
+        await store.reload()
+        let otherScope = RepositoryScope.publicRepository(
+            did: ResolvedRepository.fixture.did, pdsURL: try #require(URL(string: "https://other.invalid"))
+        )
+        _ = try await actions.materializePreview(for: .init(scope: otherScope, cid: locator.cid), mimeType: nil)
+        #expect(store.blob(for: locator)?.verification == .notVerified)
+        await listing.setFailure(.offline)
+        await store.reload()
+        let preview = try await actions.materializePreview(for: locator, mimeType: nil)
+        #expect(store.loadState.isStale)
+        #expect(store.loadState.snapshot == store.snapshot)
+        #expect(store.snapshot.nextCursor == "next")
+        #expect(store.verifiedSize(for: locator) == Int64(bytes.count))
+        #expect(store.blob(for: locator)?.verification == preview.verification.state)
+        let query = SearchQueryParser.parse("verification:not-verified")
+        #expect(store.snapshot.blobs.filter { query.matches(blob: $0) }.map(\.locator.cid) == ["other"])
+        await listing.setFailure(nil)
+        await store.reload()
+        await store.scanReferences()
+        let selected = try #require(store.blob(for: locator))
+        #expect(selected.referenceCount == 1)
+        #expect(selected.verificationLabel == "Hash Verified")
+        #expect(BlobTableItem(blob: selected).compactDetails.contains("Hash Verified"))
+        #expect(selected.declaredSize == 42)
+        #expect(store.verifiedSize(for: locator) == Int64(bytes.count))
+    }
+
+    @Test("An Activity retry revokes a verified download on mismatch even while its page is absent")
+    func downloadRetry() async throws {
+        actor Response {
+            var attempts = 0
+            func next(_ bytes: Data) throws -> BlobPayloadResponse {
+                attempts += 1
+                if !attempts.isMultiple(of: 2) { throw BlobPayloadError.transportError("offline") }
+                return BlobPayloadResponse(data: attempts == 2 ? bytes : Data("different".utf8))
+            }
+        }
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let bytes = Data("demo".utf8)
+        let locator = BlobLocator(scope: ResolvedRepository.fixture.scope, cid: CID.fromBlob(bytes).string)
+        let listing = InventoryBlobService([
+            nil: .init(cids: ["first"], cursor: "next"), "next": .init(cids: [locator.cid])
+        ])
+        let store = BlobInventoryStore(repository: .fixture, blobService: listing, recordService: StoreRecordService(blobCID: locator.cid))
+        await store.reload()
+        await store.loadMore()
+        let response = Response()
+        let actions = BlobFileActions(service: BlobPayloadService { _, _ in try await response.next(bytes) }, inventory: store)
+        let destination = folder.root.appendingPathComponent("demo.txt")
+        let queue = TransferQueue.inMemory()
+        let download: TransferOperation = { report in
+            try await actions.downloadBlob(locator, to: destination, onProgress: report).destinationURL
+        }
+        let id = queue.enqueueAndRun(kind: .blobDownload, title: "demo", operation: download)
+        await queue.waitForJob(id: id)
+        #expect(queue.job(id: id)?.state == .failed)
+        #expect(store.blob(for: locator)?.verification == .notVerified)
+        queue.retry(jobID: id)
+        await queue.waitForJob(id: id)
+        #expect(queue.job(id: id)?.state == .completed)
+        #expect(store.blob(for: locator)?.verificationLabel == "Hash Verified")
+        let second = queue.enqueueAndRun(kind: .blobDownload, title: "demo", operation: download)
+        await queue.waitForJob(id: second)
+        #expect(queue.job(id: second)?.state == .failed)
+        #expect(store.blob(for: locator)?.verificationLabel == "Hash Verified")
+        await store.reload()
+        #expect(store.blob(for: locator) == nil)
+        queue.retry(jobID: second)
+        await queue.waitForJob(id: second)
+        #expect(queue.job(id: second)?.state == .failed)
+        #expect(store.snapshot.blobs.map(\.locator.cid) == ["first"])
+        await store.loadMore()
+        #expect(store.blob(for: locator)?.verificationLabel == "Verification Failed")
+        #expect(store.verifiedSize(for: locator) == nil)
+        #expect(try Data(contentsOf: destination) == bytes)
+    }
+
     #if DEBUG
     @Test("A PDF search remains partial until the matching page and its references are loaded")
     func metadataSearch() async throws {
@@ -185,6 +275,61 @@ struct BlobInventoryStoreTests {
         #expect(store.snapshot.blobEnumerationComplete == false)
         #expect(store.canRetryPage)
         #expect(store.appendFailure != nil)
+    }
+
+    @Test("A first check survives a refresh while its page is unloaded")
+    func firstVerificationAfterReload() async throws {
+        enum Check: Sendable { case success, mismatch, cancelled, otherServer }
+        let bytes = Data("later page".utf8)
+        let repository = ResolvedRepository.fixture
+        let locator = BlobLocator(scope: repository.scope, cid: CID.fromBlob(bytes).string)
+        let other = RepositoryScope.publicRepository(
+            did: repository.did, pdsURL: try #require(URL(string: "https://other.invalid"))
+        )
+        for check in [Check.success, .mismatch, .cancelled, .otherServer] {
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let listing = InventoryBlobService([
+                nil: .init(cids: ["first"], cursor: "next"), "next": .init(cids: [locator.cid])
+            ])
+            let store = BlobInventoryStore(repository: repository, blobService: listing, recordService: StoreRecordService(blobCID: locator.cid))
+            await store.reload()
+            await store.loadMore()
+            #expect(store.blob(for: locator)?.verification == .notVerified)
+            let gate = DeferredBlobService()
+            let service = BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
+                _ = try await gate.listBlobs(in: repository, cursor: nil, limit: 1)
+                return BlobPayloadResponse(data: check == .mismatch ? Data("different".utf8) : bytes)
+            }
+            let actions = BlobFileActions(service: service, inventory: store)
+            let target = check == .otherServer ? BlobLocator(scope: other, cid: locator.cid) : locator
+            let preview = Task { try await actions.materializePreview(for: target, mimeType: nil) }
+            await gate.waitUntilStarted()
+            await store.reload()
+            if check == .cancelled { preview.cancel() }
+            await gate.finish(.success(.init(cids: [])))
+            let result = await preview.result
+            #expect(store.snapshot.blobs.map(\.locator.cid) == ["first"])
+            await store.loadMore()
+            let row = try #require(store.blob(for: locator))
+            switch check {
+            case .success:
+                let value = try result.get()
+                #expect(row.verification == value.verification.state)
+                #expect(store.verifiedSize(for: locator) == Int64(bytes.count))
+            case .mismatch:
+                #expect(row.verificationLabel == "Verification Failed")
+                #expect(store.verifiedSize(for: locator) == nil)
+            case .cancelled, .otherServer:
+                if check == .cancelled {
+                    #expect(throws: CancellationError.self) { _ = try result.get() }
+                } else {
+                    _ = try result.get()
+                }
+                #expect(row.verification == .notVerified)
+                #expect(store.verifiedSize(for: target) == nil)
+            }
+        }
     }
 
     @Test("failed refresh retains the last loaded snapshot as stale content")

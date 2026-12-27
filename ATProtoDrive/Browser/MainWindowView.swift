@@ -50,6 +50,7 @@ public struct MainWindowView: View {
                     blob: blob, references: store.references(to: locator),
                     session: session, store: publicRepositoryStore
                 )
+                .environment(store)
                 .id(blob.locator)
             } else {
                 BrowserInspectorView(

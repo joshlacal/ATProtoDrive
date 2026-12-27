@@ -79,6 +79,7 @@ public struct BlobInspectorView: View {
     public let onOpenRecord: ((RecordLocator) -> Void)?
 
     private let payloadService: BlobPayloadService
+    @Environment(BlobInventoryStore.self) private var inventory: BlobInventoryStore?
     @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
 
     @State private var isLoadingPreview = false
@@ -118,7 +119,12 @@ public struct BlobInspectorView: View {
     }
 
     private var effectiveVerification: BlobVerificationState {
-        verifiedState ?? blob.verification
+        inventory == nil ? (verifiedState ?? blob.verification) : blob.verification
+    }
+
+    private var effectiveByteCount: Int64? {
+        if let inventory { return inventory.verifiedSize(for: blob.locator) }
+        return verifiedByteCount
     }
 
     private var effectiveVerificationLabel: String {
@@ -156,7 +162,7 @@ public struct BlobInspectorView: View {
                 inspectorSection("Metadata") {
                     metadataRow("MIME Type", blob.displayMIMEType)
                     metadataRow("Declared Size", BlobTableItem(blob: blob).declaredSizeLabel, monospaced: false)
-                    if let verifiedByteCount {
+                    if let verifiedByteCount = effectiveByteCount {
                         metadataRow(
                             "Verified Size",
                             ByteCountFormatter.string(fromByteCount: verifiedByteCount, countStyle: .file),
@@ -193,6 +199,15 @@ public struct BlobInspectorView: View {
             referenceStart = 0
         }
         .onChange(of: references) { referenceStart = 0 }
+        .onChange(of: blob.verification) { _, state in
+            if case .failed = state {
+                previewImage = nil
+                previewResult = nil
+                statusMessage = nil
+            } else if case .hashVerified = state {
+                errorMessage = nil
+            }
+        }
     }
 
     private var fileHeader: some View {
@@ -336,7 +351,7 @@ public struct BlobInspectorView: View {
         guard isPublicBlob, !isLoadingPreview else { return }
         let locator = blob.locator
         let mimeType = blob.mimeType
-        let service = payloadService
+        let service = BlobFileActions(service: payloadService, inventory: inventory)
         let currentBlobID = blob.id
 
         isLoadingPreview = true
@@ -385,7 +400,7 @@ public struct BlobInspectorView: View {
         let locator = blob.locator
         let suggestedFilename = blob.suggestedFilename
         let mimeType = blob.mimeType
-        let service = payloadService
+        let service = BlobFileActions(service: payloadService, inventory: inventory)
         let queue = transferQueue
         let currentBlobID = blob.id
 

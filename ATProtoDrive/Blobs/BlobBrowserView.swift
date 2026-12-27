@@ -243,7 +243,7 @@ public struct BlobBrowserView: View {
                     let total = store.snapshot.blobs.count
                     Text(visibleCount == total ? (total == 1 ? "1 file listed" : "\(total) files listed") : "\(visibleCount) of \(total) shown")
                         .monospacedDigit()
-                    if !isCompact {
+                    if !isCompact && store.snapshot.blobs.allSatisfy({ $0.verification == .notVerified }) {
                         Text("Metadata only").foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
@@ -358,7 +358,7 @@ public struct BlobBrowserView: View {
         let locator = blob.locator
         let mimeType = blob.mimeType
         let suggestedFilename = blob.suggestedFilename
-        let service = payloadService
+        let service = BlobFileActions(service: payloadService, inventory: store)
         let queue = transferQueue
 
         actionError = nil
@@ -412,7 +412,7 @@ public struct BlobBrowserView: View {
         let locator = blob.locator
         let suggestedFilename = blob.suggestedFilename
         let mimeType = blob.mimeType
-        let service = payloadService
+        let service = BlobFileActions(service: payloadService, inventory: store)
         let queue = transferQueue
 
         actionError = nil
