@@ -8,7 +8,7 @@ public struct BlobBrowserView: View {
     @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
 
     @FocusState private var isSearchFocused: Bool
-    @State private var searchInput = ""
+    @State private var restoredID: String?
     @State private var isCompact = false
     @State private var sortOrder: [KeyPathComparator<BlobTableItem>] = [
         KeyPathComparator(\.suggestedFilename, order: .forward)
@@ -47,14 +47,18 @@ public struct BlobBrowserView: View {
             }
         }
         .onGeometryChange(for: Bool.self) { $0.size.width < 820 } action: { isCompact = $0 }
-        .searchable(text: $searchInput, prompt: Text("File name, CID or type"))
+        .onAppear { restoredID = session.restorePublicFileSelection(from: store) }
+        .searchable(text: Binding(
+            get: { session.publicFileSearch },
+            set: { value in
+                guard isCurrentFilesView else { return }
+                session.searchPublicFiles(value)
+                pruneSelectionToVisibleItems()
+            }
+        ), prompt: Text("File name, CID or type"))
         .searchFocused($isSearchFocused)
         .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
         .onChange(of: session.driveFindToken) { isSearchFocused = true }
-        .onChange(of: searchInput) { _, value in
-            session.searchQuery = SearchQueryParser.parse(value)
-            pruneSelectionToVisibleItems()
-        }
         .onChange(of: store.snapshot.blobs) {
             // A scan can change which files match, even when every identifier stays the same.
             pruneSelectionToVisibleItems()
@@ -98,7 +102,11 @@ public struct BlobBrowserView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .rows(let rows):
-            fileTable(rows)
+            ScrollViewReader { scroll in
+                fileTable(rows).onChange(of: restoredID, initial: true) { _, id in
+                    if let id, session.selectedItemIDs.contains(id) { scroll.scrollTo(id) }
+                }
+            }
         }
     }
 
@@ -115,9 +123,12 @@ public struct BlobBrowserView: View {
         }
     }
 
+    private var isCurrentFilesView: Bool {
+        session.path?.repositoryDestination == .files && session.currentRepositoryScope == store.repository.scope
+    }
+
     private func clearSearch() {
-        searchInput = ""
-        session.searchQuery = SearchQuery()
+        session.searchPublicFiles("")
         isSearchFocused = true
     }
 
@@ -479,7 +490,7 @@ public struct BlobBrowserView: View {
     }
 
     private func replaceSelectionIfChanged(_ references: Set<ResourceReference>) {
-        guard references != Set(session.selectedReferences.values) else { return }
+        guard isCurrentFilesView, references != Set(session.selectedReferences.values) else { return }
         session.replaceSelection(with: references)
     }
 
