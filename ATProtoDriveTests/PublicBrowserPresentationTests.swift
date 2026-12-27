@@ -588,6 +588,46 @@ struct PublicBrowserPresentationTests {
         #expect(!unsupported.matches(blob: blob))
     }
 
+    @Test("verification filters distinguish unchecked files, verified hashes and explicit failures")
+    func verificationSearchResults() {
+        let states: [BlobVerificationState] = [.notVerified, .hashVerified(sha256: "digest"), .failed(reason: "mismatch")]
+        let blobs = states.enumerated().map { index, state in
+            BlobDescriptor(
+                locator: .fixturePublic(cid: "bafkrei\(index)"), mimeType: "image/png",
+                referenceCount: 1, referenceIndexComplete: true, availability: .unknown, verification: state
+            )
+        }
+        for (index, token) in ["not-verified", "VERIFIED", "failed"].enumerated() {
+            let query = SearchQueryParser.parse("owner:did:plc:alice mime:image/png verification:\(token)")
+            #expect(query.unsupportedTokens(for: .publicBlob).isEmpty)
+            #expect(query.unsupportedTokens(for: .publicRecord) == [.mimeType("image/png"), .verification(token)])
+            let surface = BlobBrowserPresentation.surface(blobs: blobs, query: query)
+            #expect(surface == .rows([BlobTableItem(blob: blobs[index])]))
+        }
+        let invalid = SearchQueryParser.parse("verification:any")
+        #expect(BlobBrowserPresentation.surface(blobs: blobs, query: invalid) == .unsupportedTokens([.verification("any")]))
+        #expect(!invalid.matches(blob: blobs[0]))
+        let conflict = SearchQueryParser.parse("verification:verified verification:failed")
+        #expect(BlobBrowserPresentation.surface(blobs: blobs, query: conflict) == .noMatches)
+    }
+
+    @Test("changing the verification menu edits only real verification tokens")
+    func verificationMenuSearch() {
+        let raw = #"owner:"John \"Doe\" verification:failed"  mime:"image/png" "hi verification:verified here" 🐦"#
+        let filtered = SearchQueryParser.settingVerification(.notVerified, in: raw)
+        #expect(filtered == raw + " verification:not-verified")
+        #expect(SearchQueryParser.settingVerification(nil, in: filtered) == raw)
+        let typed = #"VerifiCation:"VERIFIED" "# + raw + " verification:invalid"
+        #expect(SearchQueryParser.parse(typed).verificationValues == ["verified", "invalid"])
+        let failed = SearchQueryParser.settingVerification(.failed, in: typed)
+        #expect(failed == "verification:failed " + raw)
+        #expect(SearchQueryParser.settingVerification(nil, in: failed) == raw)
+        #expect(SearchQueryParser.settingVerification(.verified, in: "") == "verification:verified")
+        #expect(SearchQueryParser.settingVerification(nil, in: "verification:failed") == "")
+        #expect(SearchQueryParser.settingVerification(.verified, in: "mime:image/png verification:failed photo")
+            == "mime:image/png verification:verified photo")
+    }
+
     @Test("public file projection labels inferred and unknown metadata honestly")
     func publicFileProjectionLabels() {
         let png = BlobDescriptor(
