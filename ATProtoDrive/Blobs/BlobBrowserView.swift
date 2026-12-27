@@ -66,8 +66,16 @@ public struct BlobBrowserView: View {
         ), prompt: Text("File name, CID or type"))
         .searchFocused($isSearchFocused)
         .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
+        .onChange(of: session.filteredInspectorFile) { old, new in
+            if new != nil {
+                restoredID = nil
+            } else if let old, session.primarySelection == .blob(old) {
+                restoredID = old.stableID
+            }
+        }
         .onChange(of: session.driveFindToken) { isSearchFocused = true }
         .onChange(of: store.snapshot.blobs) {
+            if isCurrentFilesView { session.reconcileFilteredInspectorFile(in: store) }
             // A scan can change which files match, even when every identifier stays the same.
             pruneSelectionToVisibleItems()
         }
@@ -554,6 +562,7 @@ public struct BlobBrowserView: View {
 
     private func replaceSelectionIfChanged(_ references: Set<ResourceReference>) {
         guard isCurrentFilesView, references != Set(session.selectedReferences.values) else { return }
+        if references.isEmpty, session.retainFilteredInspectorFile(in: store) { return }
         session.replaceSelection(with: references)
     }
 

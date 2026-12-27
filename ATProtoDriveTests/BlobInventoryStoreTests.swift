@@ -130,6 +130,92 @@ struct BlobInventoryStoreTests {
         #expect(store.verifiedSize(for: locator) == Int64(bytes.count))
     }
 
+    @Test("An inspector check keeps the result visible without selecting a hidden row")
+    func filteredInspectorCheck() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let bytes = Data("sample".utf8)
+        let repo = ResolvedRepository.fixture
+        let locator = BlobLocator(scope: repo.scope, cid: CID.fromBlob(bytes).string)
+        let store = BlobInventoryStore(
+            repository: repo, blobService: InventoryBlobService([nil: .init(cids: [locator.cid])]),
+            recordService: StoreRecordService(blobCID: locator.cid)
+        )
+        await store.reload()
+        await store.scanReferences()
+        let session = BrowserSession(isInspectorPresented: true)
+        let source = BrowserSource.openedPublicRepository(did: repo.did)
+        let root = BrowserPath(source: source, components: [.repository(repo.scope)])
+        let path = BrowserPath(source: source, components: root.components, repositoryDestination: .files)
+        session.navigate(to: root)
+        session.navigate(to: path)
+        let otherTerms = #"mime:"image/png"  kind:file"#
+        let search = otherTerms + " verification:not-verified"
+        session.searchPublicFiles(search)
+        session.replaceSelection(with: [.blob(locator)])
+        #expect(!session.retainFilteredInspectorFile(in: store))
+        let actions = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
+            BlobPayloadResponse(data: bytes)
+        }, inventory: store)
+        let check = try #require(session.beginInspectorCheck(for: locator))
+        _ = try await actions.materializePreview(for: locator, mimeType: nil)
+        // The table observed the new status before the preview returned.
+        #expect(session.retainFilteredInspectorFile(in: store))
+        session.finishInspectorCheck(check, in: store)
+        #expect(session.publicFileSearch == search)
+        #expect(session.selectedReferences.isEmpty)
+        #expect(session.inspectedFile == locator)
+        let verified = try #require(store.blob(for: locator))
+        session.revealInspectorFile(verified)
+        #expect(session.publicFileSearch == otherTerms)
+        #expect(session.primarySelection == .blob(locator))
+        #expect(session.filteredInspectorFile == nil)
+
+        session.searchPublicFiles("verification:verified")
+        let download = try #require(session.beginInspectorCheck(for: locator))
+        let mismatch = BlobFileActions(service: BlobPayloadService { _, _ in
+            BlobPayloadResponse(data: Data("wrong".utf8))
+        }, inventory: store)
+        let url = folder.root.appendingPathComponent("sample")
+        do {
+            _ = try await mismatch.downloadBlob(locator, to: url)
+            Issue.record("Expected a hash mismatch")
+        } catch BlobPayloadError.cidDigestMismatch { }
+        // The download finished before the table observed the mismatch.
+        session.finishInspectorCheck(download, in: store)
+        #expect(session.selectedReferences.isEmpty)
+        #expect(session.filteredInspectorFile == locator)
+        #expect(store.blob(for: locator)?.verificationLabel == "Verification Failed")
+        session.goBack()
+        session.goForward()
+        #expect(session.publicFileSearch == "verification:verified")
+        #expect(session.inspectedFile == nil)
+        #expect(session.restorePublicFileSelection(from: store) == nil)
+
+        // Returning to the same file must not revive an earlier request.
+        session.searchPublicFiles("verification:failed")
+        session.replaceSelection(with: [.blob(locator)])
+        let oldSelection = try #require(session.beginInspectorCheck(for: locator))
+        session.replaceSelection(with: [])
+        session.replaceSelection(with: [.blob(locator)])
+        let oldQuery = try #require(session.beginInspectorCheck(for: locator))
+        session.searchPublicFiles("")
+        session.searchPublicFiles("verification:failed")
+        let oldInspector = try #require(session.beginInspectorCheck(for: locator))
+        session.isInspectorPresented = false
+        session.isInspectorPresented = true
+        let oldVisit = try #require(session.beginInspectorCheck(for: locator))
+        session.goBack()
+        session.goForward()
+        #expect(session.restorePublicFileSelection(from: store) == locator.stableID)
+        _ = try await actions.materializePreview(for: locator, mimeType: nil)
+        for id in [oldSelection, oldQuery, oldInspector, oldVisit] {
+            session.finishInspectorCheck(id, in: store)
+        }
+        #expect(session.filteredInspectorFile == nil)
+        #expect(!session.retainFilteredInspectorFile(in: store))
+    }
+
     @Test("An Activity retry revokes a verified download on mismatch even while its page is absent")
     func downloadRetry() async throws {
         actor Response {

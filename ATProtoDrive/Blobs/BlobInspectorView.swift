@@ -79,6 +79,7 @@ public struct BlobInspectorView: View {
     public let onOpenRecord: ((RecordLocator) -> Void)?
 
     private let payloadService: BlobPayloadService
+    @Environment(BrowserSession.self) private var session: BrowserSession?
     @Environment(BlobInventoryStore.self) private var inventory: BlobInventoryStore?
     @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
 
@@ -142,6 +143,15 @@ public struct BlobInspectorView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18) {
                 fileHeader
+                if let session, session.filteredInspectorFile == blob.locator {
+                    HStack {
+                        Text(session.searchQuery.matches(blob: blob) ? "File matches again" : "Hidden by verification filter")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Reveal") { session.revealInspectorFile(blob) }
+                            .help("Show this file in the list by removing the verification filter")
+                    }
+                }
                 actionBar
 
                 if isLoadingPreview || previewImage != nil || previewResult != nil || errorMessage != nil || statusMessage != nil {
@@ -354,12 +364,14 @@ public struct BlobInspectorView: View {
         let service = BlobFileActions(service: payloadService, inventory: inventory)
         let currentBlobID = blob.id
 
+        let check = session?.beginInspectorCheck(for: locator)
         isLoadingPreview = true
         errorMessage = nil
         statusMessage = nil
 
         Task {
             defer {
+                session?.finishInspectorCheck(check, in: inventory)
                 if blob.id == currentBlobID {
                     isLoadingPreview = false
                 }
@@ -370,6 +382,7 @@ public struct BlobInspectorView: View {
                     mimeType: mimeType
                 )
                 guard blob.id == currentBlobID else { return }
+                if let session, !session.isInspectorPresented || session.inspectedFile != locator { return }
                 previewResult = result
                 verifiedState = result.verification.state
                 verifiedByteCount = result.verification.byteCount
@@ -404,7 +417,9 @@ public struct BlobInspectorView: View {
         let queue = transferQueue
         let currentBlobID = blob.id
 
+        let check = session?.beginInspectorCheck(for: locator)
         Task {
+            defer { session?.finishInspectorCheck(check, in: inventory) }
             guard let destinationURL = await BlobSavePanelHelper.presentSavePanel(
                 suggestedFilename: suggestedFilename,
                 mimeType: mimeType
