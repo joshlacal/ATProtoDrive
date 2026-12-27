@@ -317,4 +317,23 @@ actor DriveReplica: DriveStorage {
         guard current.edits == nil else { throw DriveError.pendingChanges }
         try FileManager.default.trashItem(at: root, resultingItemURL: nil)
     }
+
+    /// Permanently deletes the local plaintext replica directory (`state.json` and `Objects/`)
+    /// directly from disk while holding the replica file lock. Never moves files to Finder Trash.
+    /// Succeeds as a no-op if no replica directory exists on disk.
+    func purgePermanently(
+        discardingPendingEdits: Bool = false,
+        waitForLock: Duration? = nil,
+        beforeRemove: (@Sendable () throws -> Void)? = nil
+    ) async throws {
+        let fd = try await lock(wait: waitForLock)
+        defer { close(fd) }
+        if !discardingPendingEdits, let current = try state(), current.edits != nil {
+            throw DriveError.pendingChanges
+        }
+        try beforeRemove?()
+        if FileManager.default.fileExists(atPath: root.path) {
+            try FileManager.default.removeItem(at: root)
+        }
+    }
 }
