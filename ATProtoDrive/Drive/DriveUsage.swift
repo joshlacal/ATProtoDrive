@@ -1,8 +1,74 @@
+import AppKit
 import SwiftUI
+
+enum DriveUsageCategory: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case current = "Current files"
+    case previous = "Previous versions"
+    case trash = "Trash, including history"
+
+    var id: Self { self }
+
+    var shortLabel: String {
+        switch self {
+        case .current: "Current files"
+        case .previous: "Previous versions"
+        case .trash: "Trash"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .current: "doc"
+        case .previous: "clock.arrow.circlepath"
+        case .trash: "trash"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .current: .accentColor
+        case .previous: .indigo
+        case .trash: .secondary
+        }
+    }
+
+    func countLabel(_ count: Int) -> String {
+        switch self {
+        case .current, .trash:
+            count == 1 ? "1 item" : "\(count.formatted()) items"
+        case .previous:
+            count == 1 ? "1 revision" : "\(count.formatted()) revisions"
+        }
+    }
+
+    var emptyTitle: String {
+        switch self {
+        case .current: "No current files"
+        case .previous: "No previous versions"
+        case .trash: "Trash is empty"
+        }
+    }
+
+    var emptyDescription: String {
+        switch self {
+        case .current: "Active files in this library will appear here sorted largest first."
+        case .previous: "Earlier versions saved when files are updated will appear here."
+        case .trash: "Items moved to Trash will appear here until you empty Trash."
+        }
+    }
+}
+
+struct DriveUsageEntry: Identifiable, Hashable, Sendable {
+    let item: DriveItem
+    let bytes: Int64
+    let detailCount: Int
+
+    var id: UUID { item.id }
+}
 
 /// Logical file sizes in a single validated snapshot. Never infer a server
 /// quota or disk use from reachable blocks. A host may retain older records.
-struct DriveUsage: Sendable {
+struct DriveUsage: Equatable, Sendable {
     private(set) var currentBytes: Int64 = 0
     private(set) var previousBytes: Int64 = 0
     private(set) var trashBytes: Int64 = 0
@@ -11,159 +77,514 @@ struct DriveUsage: Sendable {
     private(set) var trashCount = 0
     /// Nil when the drive keeps its block lists to itself.
     private(set) var distinctBytes: Int64?
-    private(set) var largest: [DriveItem] = []
+    private(set) var currentItems: [DriveUsageEntry] = []
+    private(set) var previousItems: [DriveUsageEntry] = []
+    private(set) var trashItems: [DriveUsageEntry] = []
 
     var total: Int64 { currentBytes + previousBytes + trashBytes }
     var sharedBytes: Int64? { distinctBytes.map { total - $0 } }
+    var largest: [DriveItem] { currentItems.map(\.item) }
+
+    func bytes(for category: DriveUsageCategory) -> Int64 {
+        switch category {
+        case .current: currentBytes
+        case .previous: previousBytes
+        case .trash: trashBytes
+        }
+    }
+
+    func count(for category: DriveUsageCategory) -> Int {
+        switch category {
+        case .current: fileCount
+        case .previous: previousCount
+        case .trash: trashCount
+        }
+    }
+
+    func entries(for category: DriveUsageCategory) -> [DriveUsageEntry] {
+        switch category {
+        case .current: currentItems
+        case .previous: previousItems
+        case .trash: trashItems
+        }
+    }
+
+    static func formatSize(_ bytes: Int64) -> String {
+        if bytes == 0 { return "0 bytes" }
+        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    }
 
     static func measure(_ catalog: DriveCatalog) async throws -> Self {
         var result = Self()
-        let order = DriveOrder(field: .size, order: .reverse)
+        var currentEntries: [DriveUsageEntry] = []
+        var previousEntries: [DriveUsageEntry] = []
+        var trashEntries: [DriveUsageEntry] = []
+
         for item in catalog.items.values {
             try Task.checkCancellation()
             let trashed = catalog.isTrashed(item)
-            if trashed { result.trashCount += 1 }
-            guard let current = item.current else { continue }
             if trashed {
-                result.trashBytes += item.versions.reduce(0) { $0 + $1.size }
-            } else {
-                result.fileCount += 1
-                result.currentBytes += current.size
-                result.previousCount += item.versions.count - 1
-                result.previousBytes += item.versions.dropLast().reduce(0) { $0 + $1.size }
-
-                // Retain only the six largest files. Resolve size ties in a
-                // stable order even when several folders use the same name.
-                if current.size > 0 {
-                    let rank = result.largest.firstIndex { other in
-                        let comparison = order.compare(item, other)
-                        if comparison != .orderedSame { return comparison == .orderedAscending }
-                        if item.name != other.name { return item.name < other.name }
-                        return item.id.uuidString < other.id.uuidString
-                    } ?? result.largest.count
-                    if rank < 6 {
-                        result.largest.insert(item, at: rank)
-                        if result.largest.count > 6 { result.largest.removeLast() }
-                    }
-                }
+                result.trashCount += 1
+                let itemTrashBytes = item.versions.reduce(0) { $0 + $1.size }
+                result.trashBytes += itemTrashBytes
+                trashEntries.append(DriveUsageEntry(item: item, bytes: itemTrashBytes, detailCount: item.versions.count))
+                continue
+            }
+            guard let current = item.current else { continue }
+            result.fileCount += 1
+            result.currentBytes += current.size
+            if current.size > 0 {
+                currentEntries.append(DriveUsageEntry(item: item, bytes: current.size, detailCount: 1))
+            }
+            if item.versions.count > 1 {
+                let olderCount = item.versions.count - 1
+                let olderBytes = item.versions.dropLast().reduce(0) { $0 + $1.size }
+                result.previousCount += olderCount
+                result.previousBytes += olderBytes
+                previousEntries.append(DriveUsageEntry(item: item, bytes: olderBytes, detailCount: olderCount))
             }
         }
+
+        let rank: (DriveUsageEntry, DriveUsageEntry) -> Bool = { lhs, rhs in
+            if lhs.bytes != rhs.bytes { return lhs.bytes > rhs.bytes }
+            if lhs.item.name != rhs.item.name { return lhs.item.name < rhs.item.name }
+            return lhs.item.id.uuidString < rhs.item.id.uuidString
+        }
+        result.currentItems = currentEntries.sorted(by: rank)
+        result.previousItems = previousEntries.sorted(by: rank)
+        result.trashItems = trashEntries.sorted(by: rank)
         if catalog.isListed { result.distinctBytes = try catalog.blocks().values.reduce(0) { $0 + Int64($1.size) } }
         return result
     }
 }
 
-struct DriveUsageSheet: View {
-    let catalog: DriveCatalog
+struct DriveStorageLensView: View {
+    @Bindable var model: DriveBrowser
     let location: String
-    let usage: DriveUsage
-    var model: DriveBrowser?
+    let close: () -> Void
     let reveal: (DriveItem) -> Void
-    @Environment(\.dismiss) private var dismiss
+
+    @State private var selectedCategory: DriveUsageCategory = .current
+    @State private var hoveredCategory: DriveUsageCategory?
+    @State private var hoveredItemID: UUID?
+    @State private var confirmEmptyTrash = false
+    @State private var confirmPruneVersions = false
+    @AccessibilityFocusState private var focusedCategory: DriveUsageCategory?
+
+    private var usage: DriveUsage { model.usage ?? DriveUsage() }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label("Storage", systemImage: "internaldrive").font(.title2.bold())
-                Spacer()
-                Text(location).foregroundStyle(.secondary).lineLimit(1)
+        VStack(alignment: .leading, spacing: 0) {
+            header
+                .padding(.horizontal, 22)
+                .padding(.top, 18)
+                .padding(.bottom, 16)
+            Divider()
+            if model.usage == nil && model.isMeasuringUsage {
+                ProgressView("Calculating storage…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        proportionalBar
+                        categoryRows
+                        deduplicationNote
+                    }
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 16)
+                    Divider()
+                    breakdownList
+                }
+                .animation(.easeInOut(duration: 0.25), value: usage)
             }
-            report(usage)
-            HStack {
-                if let model, model.canDelete {
-                    Menu("Remove Old Versions") {
-                        ForEach([30, 90, 365], id: \.self) { days in
-                            let old = model.versions(olderThan: days)
-                            Button("Older than \(DriveDeletion.age(days)): \(DriveDeletion.versions(old.count, old.bytes))") {
-                                model.deletion = .versions(days: days, old)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onExitCommand { close() }
+        .confirmsDeletion(model)
+        .confirmationDialog("Empty Trash?", isPresented: $confirmEmptyTrash, titleVisibility: .visible) {
+            Button("Empty Trash", role: .destructive) { model.emptyTrash() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Permanently remove \(usage.trashCount.formatted()) trashed \(usage.trashCount == 1 ? "item" : "items") (\(DriveUsage.formatSize(usage.trashBytes))) from this library. This cannot be undone. Actual disk use and server quotas can differ from logical library totals.")
+        }
+        .confirmationDialog("Prune Old Versions?", isPresented: $confirmPruneVersions, titleVisibility: .visible) {
+            Button("Prune Old Versions", role: .destructive) { model.prunePreviousVersions() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Permanently remove \(usage.previousCount.formatted()) earlier \(usage.previousCount == 1 ? "version" : "versions") (\(DriveUsage.formatSize(usage.previousBytes))) while keeping the current version of every file. This cannot be undone. Actual disk use and server quotas can differ from logical library totals.")
+        }
+    }
+
+    private var header: some View {
+        HStack(alignment: .center, spacing: 14) {
+            Button {
+                close()
+            } label: {
+                Label("Back to Files", systemImage: "chevron.left")
+            }
+            .buttonStyle(.borderless)
+            .help("Return to file browser (Esc)")
+
+            Divider().frame(height: 18)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Label("Storage", systemImage: model.account == nil ? "internaldrive" : "icloud")
+                    .font(.title2.bold())
+                Text(location)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 12)
+
+            if model.canDelete {
+                Menu("Remove Old Versions") {
+                    ForEach([30, 90, 365], id: \.self) { days in
+                        let old = model.versions(olderThan: days)
+                        Button("Older than \(DriveDeletion.age(days)): \(DriveDeletion.versions(old.count, old.bytes))") {
+                            model.deletion = .versions(days: days, old)
+                        }
+                        .disabled(old.count == 0)
+                    }
+                }
+                .fixedSize()
+            }
+
+            VStack(alignment: .trailing, spacing: 2) {
+                HStack(spacing: 8) {
+                    if model.isMeasuringUsage {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text(DriveUsage.formatSize(usage.total))
+                        .font(.title.weight(.semibold))
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                }
+                Text("including history and Trash")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel("Total storage \(DriveUsage.formatSize(usage.total)), including history and Trash")
+        }
+    }
+
+    private var proportionalBar: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            GeometryReader { geometry in
+                let widths = segmentWidths(totalWidth: geometry.size.width)
+                if usage.total > 0 {
+                    HStack(spacing: 2) {
+                        ForEach(DriveUsageCategory.allCases) { category in
+                            let width = widths[category] ?? 0
+                            if width > 0 {
+                                let isSelected = selectedCategory == category
+                                let isHovered = hoveredCategory == category
+                                Button {
+                                    selectCategory(category)
+                                } label: {
+                                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                        .fill(category.tint.opacity(isSelected ? 1.0 : (isHovered ? 0.85 : 0.62)))
+                                        .overlay {
+                                            if isSelected {
+                                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                                    .strokeBorder(Color.primary.opacity(0.75), lineWidth: 1.5)
+                                            }
+                                        }
+                                        .frame(width: width, height: 14)
+                                }
+                                .buttonStyle(.plain)
+                                .onHover { hovering in
+                                    hoveredCategory = hovering ? category : (hoveredCategory == category ? nil : hoveredCategory)
+                                }
+                                .help("\(category.shortLabel) · \(DriveUsage.formatSize(usage.bytes(for: category)))")
+                                .accessibilityLabel(category.rawValue)
+                                .accessibilityValue("\(category.countLabel(usage.count(for: category))), \(DriveUsage.formatSize(usage.bytes(for: category)))")
+                                .accessibilityHint("Filter the file list to \(category.shortLabel)")
+                                .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+                                .accessibilityFocused($focusedCategory, equals: category)
                             }
-                            .disabled(old.count == 0)
                         }
                     }
-                    .fixedSize().confirmsDeletion(model)
+                } else {
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
+                        .fill(Color.secondary.opacity(0.18))
+                        .frame(height: 14)
+                        .accessibilityLabel("Storage bar")
+                        .accessibilityValue("0 bytes")
                 }
-                Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+            .frame(height: 14)
+            .focusable()
+            .onKeyPress(.leftArrow) {
+                stepCategory(by: -1)
+                return .handled
+            }
+            .onKeyPress(.rightArrow) {
+                stepCategory(by: 1)
+                return .handled
+            }
+
+            HStack(spacing: 8) {
+                Text(selectedCategory.shortLabel)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                Text("·")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                Text("\(selectedCategory.countLabel(usage.count(for: selectedCategory))) · \(DriveUsage.formatSize(usage.bytes(for: selectedCategory)))")
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
             }
         }
-        .padding(22).frame(width: 524)
     }
 
-    @ViewBuilder private func report(_ usage: DriveUsage) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(size(usage.total)).font(.largeTitle.weight(.semibold)).monospacedDigit()
-            Text("including history and Trash").foregroundStyle(.secondary)
+    private var categoryRows: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(DriveUsageCategory.allCases.enumerated()), id: \.element.id) { index, category in
+                if index > 0 { Divider() }
+                categoryRow(category)
+            }
         }
-        if usage.total > 0 {
-            GeometryReader { geometry in
-                HStack(spacing: 0) {
-                    Color.accentColor.frame(width: geometry.size.width * CGFloat(usage.currentBytes) / CGFloat(usage.total))
-                    Color.indigo.frame(width: geometry.size.width * CGFloat(usage.previousBytes) / CGFloat(usage.total))
-                    Color.secondary
+        .clipShape(.rect(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+        )
+    }
+
+    private func categoryRow(_ category: DriveUsageCategory) -> some View {
+        let isSelected = selectedCategory == category
+        let bytes = usage.bytes(for: category)
+        let count = usage.count(for: category)
+
+        return HStack(spacing: 12) {
+            Button {
+                selectCategory(category)
+            } label: {
+                HStack(spacing: 10) {
+                    RoundedRectangle(cornerRadius: 1.5, style: .continuous)
+                        .fill(category.tint)
+                        .frame(width: 3, height: 16)
+                        .accessibilityHidden(true)
+                    Text(category.rawValue)
+                        .fontWeight(isSelected ? .semibold : .regular)
+                        .foregroundStyle(.primary)
+                    Text(category.countLabel(count))
+                        .font(.callout)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                }
+                .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(category.rawValue)
+            .accessibilityValue("\(category.countLabel(count)), \(DriveUsage.formatSize(bytes))")
+            .accessibilityAddTraits(isSelected ? [.isSelected] : [])
+
+            if !model.readOnly {
+                if category == .previous && count > 0 {
+                    Button("Prune Old Versions…") {
+                        confirmPruneVersions = true
+                    }
+                    .controlSize(.small)
+                    .disabled(model.busy != nil)
+                    .help("Remove earlier versions while keeping the current version of every file")
+                } else if category == .trash && count > 0 {
+                    Button("Empty Trash…", role: .destructive) {
+                        confirmEmptyTrash = true
+                    }
+                    .controlSize(.small)
+                    .disabled(model.busy != nil)
+                    .help("Permanently remove all items in Trash")
                 }
             }
-            .frame(height: 9).clipShape(.capsule).accessibilityHidden(true)
+
+            Text(DriveUsage.formatSize(bytes))
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .foregroundStyle(isSelected ? .primary : .secondary)
+                .frame(minWidth: 78, alignment: .trailing)
+                .help("\(bytes.formatted()) bytes")
         }
-        VStack(spacing: 8) {
-            amount("Current files", usage.fileCount, usage.currentBytes, .accentColor)
-            amount("Previous versions", usage.previousCount, usage.previousBytes, .indigo)
-            amount("Trash, including history", usage.trashCount, usage.trashBytes, .secondary)
-        }
-        VStack(alignment: .leading, spacing: 4) {
+        .padding(.horizontal, 12)
+        .frame(height: 38)
+        .background(isSelected ? Color.primary.opacity(0.06) : Color.clear)
+    }
+
+    private var deduplicationNote: some View {
+        HStack(spacing: 6) {
             if let distinct = usage.distinctBytes {
-                Text("Unique content  ·  \(size(distinct))").fontWeight(.medium)
+                Text("Unique content · \(DriveUsage.formatSize(distinct))")
+                    .fontWeight(.medium)
+                    .monospacedDigit()
             }
             if let shared = usage.sharedBytes, shared > 0 {
-                Text("Repeated data counted once  ·  \(size(shared))")
+                Text("·")
+                    .foregroundStyle(.tertiary)
+                Text("Repeated data counted once · \(DriveUsage.formatSize(shared))")
+                    .monospacedDigit()
             }
-            Text("These totals describe this library. Actual disk use and server quotas can differ. Moving files to Trash keeps their data" + (model?.canDelete == true ? " until you empty it." : "."))
+            Spacer(minLength: 8)
+            Text("Actual disk use and server quotas can differ.")
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
-        .font(.callout).fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading).padding(11)
-        .background(.quaternary.opacity(0.6), in: .rect(cornerRadius: 9))
-        if !usage.largest.isEmpty {
-            Text("Largest current files").font(.headline)
-            ScrollView {
-                VStack(spacing: 9) {
-                    ForEach(usage.largest) { item in
-                        let parents = catalog.ancestors(of: item).map(\.name)
-                        let folder = parents.isEmpty ? location : parents.joined(separator: "  ›  ")
-                        HStack(spacing: 10) {
-                            DriveIcon(item: item, size: 26)
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(item.name).lineLimit(1).truncationMode(.middle)
-                                Text(folder).lineLimit(1).truncationMode(.head).font(.caption).foregroundStyle(.secondary)
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    private var breakdownList: some View {
+        let entries = usage.entries(for: selectedCategory)
+        return Group {
+            if entries.isEmpty {
+                ContentUnavailableView {
+                    Label(selectedCategory.emptyTitle, systemImage: selectedCategory.systemImage)
+                } description: {
+                    Text(selectedCategory.emptyDescription)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(entries.enumerated()), id: \.element.id) { index, entry in
+                            if index > 0 {
+                                Divider().padding(.leading, 56)
                             }
-                            .help(folder + "  ›  " + item.name)
-                            Spacer()
-                            Text(item.displaySize).monospacedDigit().foregroundStyle(.secondary)
-                            Button {
-                                dismiss()
-                                reveal(item)
-                            } label: { Image(systemName: "arrow.forward.circle") }
-                                .buttonStyle(.borderless)
-                                .accessibilityLabel("Show \(item.name) in Folder")
-                                .help("Show in Folder")
-                        }.frame(height: 34)
+                            fileRow(entry)
+                        }
                     }
-                }.padding(.trailing, 8)
-            }.frame(height: CGFloat(min(usage.largest.count, 4)) * 43)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
     }
 
-    private func amount(_ label: String, _ count: Int, _ bytes: Int64, _ color: Color) -> some View {
-        HStack {
-            Circle().fill(color).frame(width: 9, height: 9).accessibilityHidden(true)
-            Text(label)
-            Text(count, format: .number).foregroundStyle(.secondary)
-            Spacer()
-            Text(size(bytes)).monospacedDigit().help("\(bytes.formatted()) bytes")
-        }.accessibilityElement(children: .combine)
+    private func fileRow(_ entry: DriveUsageEntry) -> some View {
+        let item = entry.item
+        let isSelected = model.selection.contains(item.id)
+        let isHovered = hoveredItemID == item.id
+        let isTrashed = selectedCategory == .trash
+        let parents = model.catalog.ancestors(of: item).map(\.name)
+        let folderPath = parents.isEmpty ? location : parents.joined(separator: "  ›  ")
+
+        return HStack(spacing: 10) {
+            DriveIcon(item: item, size: 24)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
+                    Text(item.name)
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if selectedCategory == .previous && entry.detailCount > 0 {
+                        Text(entry.detailCount == 1 ? "1 earlier version" : "\(entry.detailCount) earlier versions")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Text(folderPath)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.head)
+            }
+            .help(folderPath + "  ›  " + item.name)
+
+            Spacer(minLength: 12)
+
+            HStack(spacing: 6) {
+                if !item.isFolder && !isTrashed {
+                    Button {
+                        model.selection = [item.id]
+                        model.quickLook(item)
+                    } label: {
+                        Image(systemName: "eye")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(model.busy != nil)
+                    .accessibilityLabel("Quick Look \(item.name)")
+                    .help("Quick Look")
+                }
+
+                if !isTrashed {
+                    Button {
+                        reveal(item)
+                    } label: {
+                        Image(systemName: "folder")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Show \(item.name) in Folder")
+                    .help("Show in Folder")
+                }
+
+                if !model.readOnly && !isTrashed {
+                    Button(role: .destructive) {
+                        model.selection = [item.id]
+                        model.trashOrRestore()
+                    } label: {
+                        Image(systemName: "trash")
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(model.busy != nil)
+                    .accessibilityLabel("Move \(item.name) to Trash")
+                    .help("Move to Trash")
+                }
+            }
+            .opacity(isHovered || isSelected || NSWorkspace.shared.isVoiceOverEnabled ? 1 : 0.45)
+
+            Text(DriveUsage.formatSize(entry.bytes))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(minWidth: 78, alignment: .trailing)
+                .help("\(entry.bytes.formatted()) bytes")
+        }
+        .padding(.horizontal, 22)
+        .frame(height: 38)
+        .background(isSelected ? Color.accentColor.opacity(0.14) : (isHovered ? Color.primary.opacity(0.04) : Color.clear))
+        .contentShape(.rect)
+        .onTapGesture {
+            model.selection = [item.id]
+        }
+        .onHover { hovering in
+            hoveredItemID = hovering ? item.id : (hoveredItemID == item.id ? nil : hoveredItemID)
+        }
+        .accessibilityElement(children: .contain)
     }
 
-    private func size(_ bytes: Int64) -> String {
-        if bytes == 0 { return "0 bytes" }
-        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+    private func selectCategory(_ category: DriveUsageCategory) {
+        selectedCategory = category
+        focusedCategory = category
+    }
+
+    private func stepCategory(by delta: Int) {
+        let all = DriveUsageCategory.allCases
+        guard let currentIndex = all.firstIndex(of: selectedCategory) else { return }
+        let nextIndex = (currentIndex + delta + all.count) % all.count
+        selectCategory(all[nextIndex])
+    }
+
+    private func segmentWidths(totalWidth: CGFloat) -> [DriveUsageCategory: CGFloat] {
+        guard usage.total > 0, totalWidth > 0 else { return [:] }
+        let active = DriveUsageCategory.allCases.filter { usage.bytes(for: $0) > 0 }
+        guard !active.isEmpty else { return [:] }
+        let spacing = CGFloat(max(0, active.count - 1)) * 2
+        let usable = max(0, totalWidth - spacing)
+        let minSegment: CGFloat = min(14, usable / CGFloat(active.count))
+
+        var raw: [DriveUsageCategory: CGFloat] = [:]
+        var clampedTotal: CGFloat = 0
+        for category in active {
+            let share = usable * CGFloat(usage.bytes(for: category)) / CGFloat(usage.total)
+            let width = max(minSegment, share)
+            raw[category] = width
+            clampedTotal += width
+        }
+        guard clampedTotal > 0 else { return raw }
+        let scale = usable / clampedTotal
+        return raw.mapValues { $0 * scale }
     }
 }

@@ -356,23 +356,24 @@ struct DriveArchiveSheet: View {
         selective = false
     }
 
+    @discardableResult
+    nonisolated static func copyRecoveryCode(
+        _ code: String,
+        clearAfter: TimeInterval = TimeInterval(DriveCodeCopyFeedback.lifetime),
+        pasteboard: any PasteboardWriting = AppKitPasteboard(),
+        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
+    ) -> Int? {
+        SecurePasteboard.copySecret(
+            code,
+            clearAfter: clearAfter,
+            pasteboard: pasteboard,
+            schedule: schedule
+        )
+    }
+
     private func copyCode() {
-        let board = NSPasteboard.general
-        board.clearContents()
-        let item = NSPasteboardItem()
-        item.setString(code, forType: .string)
-        item.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
-        item.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
-        guard board.writeObjects([item]) else {
-            copyFeedback.record(nil)
-            return
-        }
-        let generation = board.changeCount
+        let generation = Self.copyRecoveryCode(code)
         copyFeedback.record(generation)
-        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(DriveCodeCopyFeedback.lifetime)) {
-            let current = NSPasteboard.general
-            if current.changeCount == generation { current.clearContents() }
-        }
     }
 
     private func run(_ action: @escaping @MainActor () async throws -> Void) {

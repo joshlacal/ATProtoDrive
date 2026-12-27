@@ -342,10 +342,11 @@ struct DriveRoundTrip {
         _ = try await DriveFiles.text("At the office", named: "Journey.txt", parent: parent, catalog: refreshed.catalog, storage: first, replacing: id)
         _ = try await DriveFiles.text("On the bus", named: "Journey.txt", parent: parent, catalog: joined.catalog, storage: second, replacing: id)
         _ = try await first.sync(with: drive, owner: owner)
-        do {
-            _ = try await second.sync(with: drive, owner: owner)
+        let conflicted = try await second.sync(with: drive, owner: owner)
+        guard conflicted.status.hasConflicts,
+              conflicted.status.conflicts.contains(where: { $0.id == id }) else {
             throw DriveError.invalidData
-        } catch DriveError.offlineConflict {}
+        }
         let local = DiskDriveStorage(root: root.appendingPathComponent("Preserved"))
         let recovered = try await second.preserveAndRefresh(with: drive, owner: owner, library: local)
         let preserved = try await local.load()

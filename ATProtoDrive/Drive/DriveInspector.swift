@@ -77,6 +77,7 @@ struct DriveInspector: View {
     let layout: DriveInspectorLayout
     let openFolder: (DriveItem) -> Void
     let reveal: (DriveItem) -> Void
+    @State private var showMovePopover = false
 
     var body: some View {
         ScrollView {
@@ -156,7 +157,12 @@ struct DriveInspector: View {
                             model.prepareGroup(model.selection)
                         }
                     }
-                    Button("Move to…", systemImage: "folder") { model.dialog = .move }
+                    Button("Move to…", systemImage: "folder") { showMovePopover = true }
+                        .popover(isPresented: $showMovePopover, arrowEdge: .leading) {
+                            DriveMoveTreePopover(model: model, selection: model.selection) {
+                                showMovePopover = false
+                            }
+                        }
                     Button(model.selectedAreStarred ? "Remove from Starred" : "Add to Starred",
                            systemImage: model.selectedAreStarred ? "star.slash" : "star") { model.toggleStars() }
                 }

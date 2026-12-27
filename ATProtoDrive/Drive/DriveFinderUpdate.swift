@@ -93,6 +93,7 @@ struct DriveFinderUpdate: Sendable {
     }
 
     func apply(_ selected: Set<UUID>, to storage: any DriveStorage,
+               maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
                progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveChange {
         guard !selected.isEmpty, selected.isSubset(of: selectable) else { throw DriveError.noSelection }
         let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
@@ -124,6 +125,7 @@ struct DriveFinderUpdate: Sendable {
             }
         }
         // Each part is checked against the hash that was reviewed, so a file that changes now can't slip in.
+        _ = maxConcurrency
         return DriveChange(try await storage.save(result, replacing: original, from: incoming.content, progress: progress), roots)
     }
 }
