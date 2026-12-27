@@ -382,7 +382,7 @@ public actor DIDDocumentPDSResolver: DIDDocumentPDSResolving {
         )
     }
 
-    public func resolvePDS(for did: String) async throws -> ResolvedPDSIdentity {
+    public func resolveDIDDocument(for did: String) async throws -> DIDDocument {
         let url = try Self.documentURL(for: did, allowLocalhostDevelopment: allowLocalhostDevelopment)
         let (statusCode, data) = try await fetchDocument(url)
 
@@ -401,6 +401,15 @@ public actor DIDDocumentPDSResolver: DIDDocumentPDSResolving {
             throw BrowserFailure.decodeFailure(endpoint: url.absoluteString, statusCode: statusCode)
         }
 
+        guard document.id == did else {
+            throw BrowserFailure.identityMismatch(expected: did, actual: document.id)
+        }
+
+        return document
+    }
+
+    public func resolvePDS(for did: String) async throws -> ResolvedPDSIdentity {
+        let document = try await resolveDIDDocument(for: did)
         return try Self.validatedIdentity(
             from: document,
             expectedDID: did,

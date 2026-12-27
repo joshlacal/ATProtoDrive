@@ -421,6 +421,19 @@ public struct BackupsView: View {
                 }
             }
 
+            if let report, report.tier == .structurallyVerifiedOffline, !report.notices.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(report.notices, id: \.self) { notice in
+                        Label(notice, systemImage: "info.circle.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+            }
+
             if let report, !report.isValid, !report.issues.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(report.issues, id: \.self) { issue in
@@ -443,9 +456,15 @@ public struct BackupsView: View {
             }
 
             Button {
-                Task { await verifyPackage(package) }
+                Task { await verifyPackage(package, policy: .onlineCryptographic) }
             } label: {
-                Label("Verify Integrity", systemImage: "checkmark.shield")
+                Label("Verify Integrity (Online)", systemImage: "checkmark.shield")
+            }
+
+            Button {
+                Task { await verifyPackage(package, policy: .offlineStructuralOnly) }
+            } label: {
+                Label("Verify Offline (Structure Only)", systemImage: "shield")
             }
 
             Button {
@@ -487,14 +506,22 @@ public struct BackupsView: View {
                 .font(.caption2.weight(.medium))
                 .foregroundStyle(.secondary)
         } else if let report {
-            if report.isValid {
-                Label("Verified", systemImage: "checkmark.seal.fill")
+            switch report.tier {
+            case .cryptographicallyVerified where report.isValid:
+                Label("Cryptographically Verified", systemImage: "checkmark.seal.fill")
                     .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(Color.green.opacity(0.14), in: Capsule())
                     .foregroundStyle(.green)
-            } else {
+            case .structurallyVerifiedOffline where report.isValid:
+                Label("Structurally Intact (Offline)", systemImage: "checkmark.shield")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+                    .foregroundStyle(.orange)
+            default:
                 Label("Integrity Failed", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption2.weight(.semibold))
                     .padding(.horizontal, 6)
@@ -502,13 +529,20 @@ public struct BackupsView: View {
                     .background(Color.red.opacity(0.14), in: Capsule())
                     .foregroundStyle(.red)
             }
-        } else if package.manifest.verified {
-            Label("Verified", systemImage: "checkmark.seal")
+        } else if package.manifest.isCryptographicallyVerifiedInManifest {
+            Label("Cryptographically Verified", systemImage: "checkmark.seal")
                 .font(.caption2.weight(.medium))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
                 .background(Color.green.opacity(0.10), in: Capsule())
                 .foregroundStyle(.green)
+        } else if package.manifest.effectiveVerificationTier == .structurallyVerifiedOffline {
+            Label("Offline Structural Only", systemImage: "checkmark.shield")
+                .font(.caption2.weight(.medium))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.orange.opacity(0.14), in: Capsule())
+                .foregroundStyle(.orange)
         } else {
             Label("Unverified", systemImage: "questionmark.circle")
                 .font(.caption2.weight(.medium))
@@ -589,9 +623,12 @@ public struct BackupsView: View {
         }
     }
 
-    private func verifyPackage(_ package: BackupPackageSummary) async {
+    private func verifyPackage(
+        _ package: BackupPackageSummary,
+        policy: BackupVerificationPolicy = .onlineCryptographic
+    ) async {
         do {
-            _ = try await backupStore.verify(package: package)
+            _ = try await backupStore.verify(package: package, policy: policy)
         } catch {
             actionError = error.localizedDescription
         }
