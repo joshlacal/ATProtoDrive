@@ -80,7 +80,7 @@ extension TransferJobRecord {
             return "Reconnect the original account, then start the transfer again."
         }
         switch kind {
-        case .blobDownload: return "Select the file and start the download again."
+        case .blobDownload: return "Return to the selection and start the download again."
         case .blobPreview: return "Open the file again to load its preview."
         case .backupExport: return "Open Backups and choose the operation again."
         case .recordAttachment: return "Open the record and select the attachment again."

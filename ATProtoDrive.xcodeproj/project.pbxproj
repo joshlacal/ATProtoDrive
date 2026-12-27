@@ -99,6 +99,7 @@
 		617F8B54C334FD7C4F280F9D /* BlobBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8593B4EE2B39FA1FB61857C6 /* BlobBrowserView.swift */; };
 		44E8CCA03036E0A0BFB98730 /* BlobInspectorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 118B45487EC4F0D53E0F52C9 /* BlobInspectorView.swift */; };
 		3928F4B5520CB129204D2847 /* BlobTableProjection.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF240E089BCBD466CB86CEE0 /* BlobTableProjection.swift */; };
+		0F7B159A6B55D236BE0BDCA4 /* PublicFileBatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFB30DD61D670A0C74F42E6A /* PublicFileBatch.swift */; };
 		0380A2C67E18EEC7AA7F9EA9 /* PublicFilesNavigationRaceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A286521D48C1E45C4BED8907 /* PublicFilesNavigationRaceTests.swift */; };
 		D10000000000000000000051 /* AccountOverviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000011 /* AccountOverviewView.swift */; };
 		D10000000000000000000052 /* AccountStatusModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000012 /* AccountStatusModel.swift */; };
@@ -386,6 +387,7 @@
 		8593B4EE2B39FA1FB61857C6 /* BlobBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlobBrowserView.swift; sourceTree = "<group>"; };
 		118B45487EC4F0D53E0F52C9 /* BlobInspectorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlobInspectorView.swift; sourceTree = "<group>"; };
 		EF240E089BCBD466CB86CEE0 /* BlobTableProjection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlobTableProjection.swift; sourceTree = "<group>"; };
+		AFB30DD61D670A0C74F42E6A /* PublicFileBatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicFileBatch.swift; sourceTree = "<group>"; };
 		A286521D48C1E45C4BED8907 /* PublicFilesNavigationRaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicFilesNavigationRaceTests.swift; sourceTree = "<group>"; };
 		D10000000000000000000011 /* AccountOverviewView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountOverviewView.swift; sourceTree = "<group>"; };
 		D10000000000000000000012 /* AccountStatusModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountStatusModel.swift; sourceTree = "<group>"; };
@@ -763,6 +765,7 @@
 			isa = PBXGroup;
 			children = (
 				EF240E089BCBD466CB86CEE0 /* BlobTableProjection.swift */,
+				AFB30DD61D670A0C74F42E6A /* PublicFileBatch.swift */,
 				118B45487EC4F0D53E0F52C9 /* BlobInspectorView.swift */,
 				8593B4EE2B39FA1FB61857C6 /* BlobBrowserView.swift */,
 				D404B0B90C6D5EE5EA3B4AB5 /* RecordInventoryScanner.swift */,
@@ -1188,6 +1191,7 @@
 				F7EBB4A14896D8688B1E1BE4 /* DriveCatalog.swift in Sources */,
 				3F9E69CDC37A6F9466BE70C6 /* DriveArchive.swift in Sources */,
 				3928F4B5520CB129204D2847 /* BlobTableProjection.swift in Sources */,
+				0F7B159A6B55D236BE0BDCA4 /* PublicFileBatch.swift in Sources */,
 				44E8CCA03036E0A0BFB98730 /* BlobInspectorView.swift in Sources */,
 				617F8B54C334FD7C4F280F9D /* BlobBrowserView.swift in Sources */,
 				72A66D261919148E8BF0A2F1 /* RecordInventoryScanner.swift in Sources */,

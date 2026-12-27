@@ -580,4 +580,102 @@ struct BlobInventoryStoreTests {
         #expect(store.snapshot.referenceScanComplete)
         #expect(store.isScanningReferences == false)
     }
+
+    @Test("A folder download requires all selected rows in the current public repository")
+    func batchSelection() throws {
+        let scope = ResolvedRepository.fixture.scope
+        let other = RepositoryScope.publicRepository(
+            did: ResolvedRepository.fixture.did, pdsURL: try #require(URL(string: "https://another.invalid"))
+        )
+        let space = RepositoryScope.permissionedSpace(spaceURI: "at:space/test", writerDID: "writer", accountDID: "reader")
+        func row(_ scope: RepositoryScope, _ name: String) -> BlobTableItem {
+            BlobTableItem(blob: BlobDescriptor(
+                locator: BlobLocator(scope: scope, cid: name), referenceCount: 0, referenceIndexComplete: false,
+                availability: .unknown, verification: .notVerified
+            ))
+        }
+        let rows = [row(scope, "a"), row(scope, "b")]
+        let ids = Set(rows.map(\.id))
+        #expect(PublicFileBatch(ids: ids, rows: rows, scope: scope) != nil)
+        #expect(PublicFileBatch(ids: [rows[0].id], rows: rows, scope: scope) == nil)
+        #expect(PublicFileBatch(ids: ids, rows: [rows[0]], scope: scope) == nil)
+        #expect(PublicFileBatch(ids: ids, rows: [rows[0], rows[0]], scope: scope) == nil)
+        let mixed = [rows[0], row(other, "b")]
+        #expect(PublicFileBatch(ids: Set(mixed.map(\.id)), rows: mixed, scope: scope) == nil)
+        let privateRows = [row(space, "a"), row(space, "b")]
+        #expect(PublicFileBatch(ids: Set(privateRows.map(\.id)), rows: privateRows, scope: space) == nil)
+    }
+
+    @Test("Folder downloads stage privately, survive a name collision and discard partial results on failure or cancellation")
+    func batchDownload() async throws {
+        enum Outcome: Sendable { case success, mismatch, cancelled, stageMoved }
+        let first = Data("first file".utf8), second = Data("second file".utf8)
+        let a = CID.fromBlob(first).string, b = CID.fromBlob(second).string
+        let repository = ResolvedRepository.fixture
+        let manager = FileManager.default
+        for outcome in [Outcome.success, .mismatch, .cancelled, .stageMoved] {
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let listing = InventoryBlobService([nil: .init(cids: [a, b])])
+            let inventory = BlobInventoryStore(repository: repository, blobService: listing, recordService: StoreRecordService(blobCID: a))
+            await inventory.reload()
+            let rows = inventory.snapshot.blobs.map(BlobTableItem.init)
+            let batch = try #require(PublicFileBatch(ids: Set(rows.map(\.id)), rows: rows, scope: repository.scope))
+            let gate = DeferredBlobService()
+            let actions = BlobFileActions(service: BlobPayloadService { url, _ in
+                if url.query?.contains(a) == true { return BlobPayloadResponse(data: first) }
+                _ = try await gate.listBlobs(in: repository, cursor: nil, limit: 1)
+                return BlobPayloadResponse(data: outcome == .mismatch ? first : second)
+            }, inventory: inventory)
+            let queue = TransferQueue.inMemory()
+            let id = batch.enqueue(in: queue, to: folder.root, using: actions)
+            await gate.waitUntilStarted()
+            let path = folder.root.appendingPathComponent("Public Files")
+            #expect(!manager.fileExists(atPath: path.path))
+            #expect(queue.job(id: id)?.destinationPath == nil)
+            #expect(inventory.verifiedSize(for: rows[0].blob.locator) == Int64(first.count))
+            if outcome == .success {
+                try first.write(to: path)
+                try manager.createSymbolicLink(atPath: path.path + " (2)", withDestinationPath: path.path)
+            } else if outcome == .cancelled {
+                queue.cancel(jobID: id)
+            } else if outcome == .stageMoved {
+                let contents = try manager.contentsOfDirectory(at: folder.root, includingPropertiesForKeys: nil)
+                let stage = try #require(contents.first { $0.lastPathComponent.hasPrefix(".ATProtoDrive-") })
+                try manager.moveItem(at: stage, to: folder.root.appendingPathComponent("Moved"))
+                try manager.createDirectory(at: stage, withIntermediateDirectories: false)
+            }
+            await gate.finish(.success(.init(cids: [])))
+            await queue.waitForJob(id: id)
+            let job = try #require(queue.job(id: id))
+            #expect(queue.jobs.count == 1 && job.kind == .blobDownload)
+            #expect(job.requiredAccountDIDs.isEmpty)
+            #expect(!queue.canRetry(jobID: id))
+            let entries = try manager.contentsOfDirectory(atPath: folder.root.path)
+            let verification = inventory.blob(for: rows[1].blob.locator)?.verificationLabel
+            switch outcome {
+            case .success:
+                let output = try #require(job.destinationURL)
+                #expect(job.state == .completed && output.lastPathComponent == "Public Files (3)")
+                #expect(entries.count == 3)
+                #expect(try Data(contentsOf: path) == first)
+                #expect(try manager.destinationOfSymbolicLink(atPath: path.path + " (2)") == path.path)
+                #expect(try Data(contentsOf: output.appendingPathComponent(a)) == first)
+                #expect(try Data(contentsOf: output.appendingPathComponent(b)) == second)
+                #expect(verification == "Hash Verified")
+            case .mismatch:
+                #expect(job.state == .failed && job.destinationURL == nil)
+                #expect(job.errorMessage?.contains("File 2 of 2") == true)
+                #expect(entries.isEmpty && verification == "Verification Failed")
+            case .stageMoved:
+                #expect(job.state == .failed && job.destinationURL == nil)
+                #expect(entries.count == 2 && entries.contains("Moved"))
+                #expect(entries.contains { $0.hasPrefix(".ATProtoDrive-") })
+                #expect(try manager.contentsOfDirectory(atPath: folder.root.appendingPathComponent("Moved").path).isEmpty)
+            case .cancelled:
+                #expect(job.state == .cancelled && job.destinationURL == nil)
+                #expect(entries.isEmpty && verification == "Not Verified")
+            }
+        }
+    }
 }

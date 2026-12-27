@@ -331,6 +331,13 @@ struct BlobFileActions: Sendable {
         }
     }
 
+    func verifiedPayload(_ locator: BlobLocator, onProgress: TransferProgressHandler?) async throws -> VerifiedBlobPayload {
+        try await track(locator) {
+            let payload = try await service.fetchVerifiedBlob(locator, onProgress: onProgress)
+            return (payload, payload.verification)
+        }
+    }
+
     func downloadBlob(
         _ locator: BlobLocator, to destination: URL, onProgress: TransferProgressHandler? = nil
     ) async throws -> BlobDownloadResult {

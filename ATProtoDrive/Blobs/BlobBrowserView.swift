@@ -139,7 +139,7 @@ public struct BlobBrowserView: View {
                 verificationFilter
                 Divider()
                 browserContent(surface, coverage: coverage)
-                footer(visibleCount: surface.visibleCount, recovery: recovery)
+                footer(surface: surface, recovery: recovery)
             }
         }
         .onGeometryChange(for: Bool.self) { $0.size.width < 820 } action: { isCompact = $0 }
@@ -386,6 +386,11 @@ public struct BlobBrowserView: View {
                 Button("Copy CID") { copyCID(item.cid) }
                 Button("Inspect") { inspect(selection, in: rows) }
             } else if selection.count > 1 {
+                if transferQueue != nil {
+                    Button("Download \(selection.count) Files…", systemImage: "arrow.down.circle") {
+                        downloadSelection(selection)
+                    }
+                }
                 Button("Inspect \(selection.count) Files") { inspect(selection, in: rows) }
             }
         } primaryAction: { selection in
@@ -402,7 +407,9 @@ public struct BlobBrowserView: View {
     }
 
     @ViewBuilder
-    private func footer(visibleCount: Int, recovery: BlobSearchCoverage?) -> some View {
+    private func footer(surface: BlobBrowserSurfaceState, recovery: BlobSearchCoverage?) -> some View {
+        let visibleCount = surface.visibleCount
+        let selectedIDs = session.selectedItemIDs
         VStack(spacing: 0) {
             if let actionError {
                 InlineErrorBanner(message: actionError, actionTitle: "Dismiss") { self.actionError = nil }
@@ -419,7 +426,7 @@ public struct BlobBrowserView: View {
                     let total = store.snapshot.blobs.count
                     Text(visibleCount == total ? (total == 1 ? "1 file listed" : "\(total) files listed") : "\(visibleCount) of \(total) shown")
                         .monospacedDigit()
-                    if !isCompact && store.snapshot.blobs.allSatisfy({ $0.verification == .notVerified }) {
+                    if !isCompact && selectedIDs.count < 2 && store.snapshot.blobs.allSatisfy({ $0.verification == .notVerified }) {
                         Text("Metadata only").foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
@@ -432,6 +439,18 @@ public struct BlobBrowserView: View {
                             selectionActionControls(for: selected).fixedSize()
                             selectionActionControls(for: selected).labelStyle(.iconOnly)
                         }
+                    } else if transferQueue != nil, selectedIDs.count > 1, case .rows(let rows) = surface,
+                              PublicFileBatch(ids: selectedIDs, rows: rows, scope: store.repository.scope) != nil {
+                        let download = Button("Download \(selectedIDs.count) Files…", systemImage: "arrow.down.circle") {
+                            downloadSelection(selectedIDs)
+                        }
+                        ViewThatFits(in: .horizontal) {
+                            download.fixedSize()
+                            download.labelStyle(.iconOnly)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Download \(selectedIDs.count) files to a new folder and track progress in Activity")
                     }
                 }
                 if isCompact {
@@ -578,6 +597,30 @@ public struct BlobBrowserView: View {
                 }
             }
         }
+    }
+
+    private func downloadSelection(_ ids: Set<String>) {
+        guard isCurrentFilesView, let queue = transferQueue else { return }
+        let selection = session.selectedItemIDs
+        let search = session.publicFileSearch
+        let panel = NSOpenPanel()
+        panel.title = "Download \(ids.count) Files"
+        panel.message = "Drive will create a new “Public Files” folder here after all \(ids.count) files pass verification. Track progress in Activity."
+        panel.prompt = "Download Here"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let directory = panel.url, isCurrentFilesView else { return }
+
+        // A refresh or reference scan may have changed the table during the picker.
+        guard selection == session.selectedItemIDs, search == session.publicFileSearch,
+              case .rows(let rows) = BlobBrowserPresentation.surface(blobs: store.snapshot.blobs, query: session.searchQuery),
+              let batch = PublicFileBatch(ids: ids, rows: rows.sorted(by: session.sort), scope: store.repository.scope) else {
+            actionError = "The file list changed. Select the files again to download them."
+            return
+        }
+        actionError = nil
+        batch.enqueue(in: queue, to: directory, using: BlobFileActions(service: payloadService, inventory: store))
     }
 
     private func downloadBlob(_ blob: BlobDescriptor) {
