@@ -24,7 +24,7 @@ actor DriveBackgroundSyncRunner {
         offlineRoot: URL = DriveSharedContainer.offlineRootURL(),
         locksRoot: URL = DriveSharedContainer.locksRootURL(),
         storageFactory: @escaping @Sendable (String) async throws -> any DriveStorage = { did in
-            try await DriveSharedAuthClient.makePersonalStorage(for: did)
+            try await DriveSharedAuthClient.makePersonalStorage(for: did, acquireAuthLock: false)
         },
         signalDomain: @escaping @Sendable (NSFileProviderDomain) async -> Void = { domain in
             if let manager = NSFileProviderManager(for: domain) {
@@ -190,7 +190,12 @@ actor DriveBackgroundSyncRunner {
         for name in [DriveDistributedSignals.syncRequested, DriveDistributedSignals.configDidChange, DriveDistributedSignals.authResolved] {
             let token = DriveDistributedSignals.observe(name) { [weak self] _ in
                 guard let self else { return }
-                Task { await self.triggerWakeup() }
+                Task {
+                    if name == DriveDistributedSignals.authResolved {
+                        await DriveSharedAuthClient.invalidateAllCachedStorage()
+                    }
+                    await self.triggerWakeup()
+                }
             }
             notificationTokens.append(token)
         }
