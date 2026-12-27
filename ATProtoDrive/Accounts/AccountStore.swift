@@ -88,6 +88,7 @@ public final class AccountStore {
 
     public private(set) var accounts: [Account] = []
     public private(set) var spaceModels: [String: SpaceListModel] = [:]
+    private var teamDriveModels: [String: DriveV3TeamDriveModel] = [:]
 
     public func spaceModel(for accountID: String) -> SpaceListModel {
         if let existing = spaceModels[accountID] {
@@ -95,6 +96,15 @@ public final class AccountStore {
         }
         let model = SpaceListModel()
         spaceModels[accountID] = model
+        return model
+    }
+
+    func teamDriveModel(for accountID: String) -> DriveV3TeamDriveModel {
+        if let existing = teamDriveModels[accountID] {
+            return existing
+        }
+        let model = DriveV3TeamDriveModel()
+        teamDriveModels[accountID] = model
         return model
     }
 
@@ -361,6 +371,7 @@ public final class AccountStore {
         }
         accounts.removeAll { $0.id == id }
         spaceModels.removeValue(forKey: id)
+        teamDriveModels.removeValue(forKey: id)
         if activeAccountID == id {
             activeAccountID = accounts.first?.id
         }

@@ -61,6 +61,15 @@ struct DriveSpaces: Sendable {
         return ref
     }
 
+    func addReaders(_ readers: DriveReaders, to ref: SpaceRef) async throws -> [SpaceMemberEntry] {
+        let shareAccess = try access(to: ref)
+        return try await shareAccess.addReaders(readers) { input in
+            try await checkAccount()
+            let status = try await account.client.com.atproto.memberspace.putMembers(input: input)
+            guard (200...299).contains(status) else { throw DriveError.unsupportedServer }
+        }
+    }
+
     func access(to ref: SpaceRef) throws -> DriveShareAccess {
         let drive = try storage(for: ref, access: .outgoing)
         return try DriveShareAccess(ref: ref, owner: account.id, validate: { try await drive.checkPolicy() }, list: { input in

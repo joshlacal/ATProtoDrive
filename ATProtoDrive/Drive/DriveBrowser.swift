@@ -190,8 +190,11 @@ final class DriveBrowser {
     let queue: TransferQueue
     let readOnly: Bool
     var spaceStorage: SpaceDriveStorage? { source as? SpaceDriveStorage }
+    var teamDriveStorage: DriveV3TeamDriveStorage? { source as? DriveV3TeamDriveStorage }
     var onLocalChange: (@MainActor (_ accountID: String?) -> Void)?
     var onVaultUnlocked: (@MainActor (_ accountID: String?) -> Void)?
+    var onCatalogLoaded: (@MainActor (_ catalog: DriveCatalog) -> Void)?
+    var inlineSharePresented = false
     private(set) var visible: [DriveItem] = []
     private(set) var catalog = DriveCatalog() {
         didSet {
@@ -306,7 +309,7 @@ final class DriveBrowser {
     init(storage: any DriveStorage, library: DriveLibrary, account: AccountStore.Account? = nil,
          queue: TransferQueue, readOnly: Bool = false) {
         self.source = storage
-        self.replica = readOnly ? nil : account.map { library.replica(for: $0.id) }
+        self.replica = (readOnly || storage is DriveV3TeamDriveStorage) ? nil : account.map { library.replica(for: $0.id) }
         self.library = library
         self.account = account
         self.queue = queue
@@ -369,7 +372,9 @@ final class DriveBrowser {
                 }
             } else {
                 latest = try await source.load()
-                if let space = spaceStorage, !readOnly {
+                if teamDriveStorage != nil {
+                    isEncrypted = true
+                } else if let space = spaceStorage, !readOnly {
                     isEncrypted = (try? await space.isEncrypted()) ?? false
                 }
             }
@@ -379,6 +384,7 @@ final class DriveBrowser {
             offlineStatus = snapshot?.status
             if offlineStatus?.pending != true { offlineConflict = false }
             install(latest)
+            onCatalogLoaded?(latest)
             loaded = true
             vaultLocked = false
             selectDestination()
@@ -417,7 +423,16 @@ final class DriveBrowser {
     }
 
     func unlockVault(recoveryCode: String) {
-        guard let space = spaceStorage, !readOnly else { return }
+        guard !readOnly else { return }
+        if let team = teamDriveStorage {
+            run("Unlocking Team Drive") {
+                try await team.unlock(recoveryCode: recoveryCode)
+                self.vaultLocked = false
+                self.isEncrypted = true
+            }
+            return
+        }
+        guard let space = spaceStorage else { return }
         run("Unlocking My Drive") {
             try await space.unlock(with: recoveryCode)
             self.vaultLocked = false
@@ -444,7 +459,20 @@ final class DriveBrowser {
     }
 
     func lockVaultLocally() {
-        guard let space = spaceStorage, !readOnly else { return }
+        guard !readOnly else { return }
+        if let team = teamDriveStorage {
+            run("Locking Team Drive") {
+                try await team.lockLocally()
+                self.dialog = nil
+                self.loaded = false
+                self.vaultLocked = true
+                self.catalog = DriveCatalog()
+                self.selection = []
+                self.notice = nil
+            }
+            return
+        }
+        guard let space = spaceStorage else { return }
         do {
             try space.lockLocally()
             dialog = nil
@@ -459,7 +487,7 @@ final class DriveBrowser {
     }
 
     func storedRecoveryCode() -> String? {
-        spaceStorage?.storedRecoveryCode()
+        teamDriveStorage?.storedRecoveryCode() ?? spaceStorage?.storedRecoveryCode()
     }
 
     func run(_ label: String, retainingResult: Bool = false, _ operation: @escaping @MainActor () async throws -> Void) {

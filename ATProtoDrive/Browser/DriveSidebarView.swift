@@ -156,7 +156,7 @@ public enum DriveSidebarProjection {
         case .drive:
             ("My Drive", "icloud")
         case .sharedDrive:
-            ("Shared with Me", "person.2")
+            ("Shared & Teams", "person.2")
         case .overview:
             ("Overview", "house")
         case .publicRecords:
@@ -190,6 +190,11 @@ public struct DriveSidebarView: View {
     @Bindable var session: BrowserSession
     let recentRepositoryStore: RecentRepositoryStore
     @Environment(AccountStore.self) private var accountStore
+    @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
+    @Environment(DriveLibrary.self) private var driveLibrary: DriveLibrary?
+    @State private var expandedTeamDriveAccounts: Set<String> = []
+    @State private var dropTargetedTeamURI: String?
+    @State private var newTeamDriveAccountID: String?
 
     public init(session: BrowserSession, recentRepositoryStore: RecentRepositoryStore) {
         self.session = session
@@ -229,11 +234,15 @@ public struct DriveSidebarView: View {
             }
 
             // Group by account if any
-            ForEach(accountSummaries, id: \.did) { account in
-                let accountRows = rows.filter { $0.section == .account(account.did) }
-                Section(header: Text(account.handle.isEmpty ? account.did : account.handle)) {
+            ForEach(accountSummaries, id: \.did) { accountSummary in
+                let accountRows = rows.filter { $0.section == .account(accountSummary.did) }
+                Section(header: Text(accountSummary.handle.isEmpty ? accountSummary.did : accountSummary.handle)) {
                     ForEach(accountRows) { row in
                         rowView(for: row)
+                        if row.accountDestination == .sharedDrive,
+                           let account = accountStore.account(for: accountSummary.did) {
+                            teamDrivesDisclosure(for: account)
+                        }
                     }
                 }
             }
@@ -278,6 +287,144 @@ public struct DriveSidebarView: View {
             }
             .background(.bar)
         }
+    }
+
+    @ViewBuilder
+    private func teamDrivesDisclosure(for account: AccountStore.Account) -> some View {
+        let teamModel = accountStore.teamDriveModel(for: account.id)
+        let spaceList = accountStore.spaceModel(for: account.id)
+        let isExpanded = Binding<Bool>(
+            get: { !expandedTeamDriveAccounts.contains(account.id) },
+            set: { expanded in
+                if expanded {
+                    expandedTeamDriveAccounts.remove(account.id)
+                } else {
+                    expandedTeamDriveAccounts.insert(account.id)
+                }
+            }
+        )
+
+        DisclosureGroup(isExpanded: isExpanded) {
+            ForEach(teamModel.teamDrives) { drive in
+                teamDriveSidebarRow(drive, account: account, teamModel: teamModel)
+            }
+            Button {
+                newTeamDriveAccountID = account.id
+            } label: {
+                Label("New Team Drive", systemImage: "plus")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .padding(.vertical, 2)
+            .popover(
+                isPresented: Binding(
+                    get: { newTeamDriveAccountID == account.id },
+                    set: { if !$0 { newTeamDriveAccountID = nil } }
+                ),
+                arrowEdge: .trailing
+            ) {
+                NewTeamDrivePopover(
+                    account: account,
+                    teamModel: teamModel,
+                    spaceList: spaceList,
+                    onCreated: { created in
+                        newTeamDriveAccountID = nil
+                        openTeamDrive(created, accountID: account.id)
+                    },
+                    onCancel: { newTeamDriveAccountID = nil }
+                )
+            }
+        } label: {
+            Label("Team Drives", systemImage: "person.3")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+        .task(id: account.id) {
+            if teamModel.teamDrives.isEmpty {
+                await teamModel.loadTeamDrives(account: account, spaceList: spaceList)
+            }
+        }
+    }
+
+    private func teamDriveSidebarRow(
+        _ drive: TeamDriveSummary,
+        account: AccountStore.Account,
+        teamModel: DriveV3TeamDriveModel
+    ) -> some View {
+        let isActive = session.path?.source == .account(did: account.id, destination: .sharedDrive)
+            && session.path?.driveTeamURI == drive.id
+        let isDropTarget = dropTargetedTeamURI == drive.id
+        return Button {
+            openTeamDrive(drive, accountID: account.id)
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "folder.fill")
+                    .foregroundStyle(.cyan.gradient)
+                Text(drive.displayName)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+                if drive.isEncrypted {
+                    Image(systemName: "lock.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(isActive ? Color.accentColor.opacity(0.18) : Color.clear)
+            )
+            .overlay {
+                if isDropTarget {
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 1.5, dash: [4, 2]))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("\(drive.displayName) · \(drive.memberCount) \(drive.memberCount == 1 ? "member" : "members")")
+        .dropDestination(for: URL.self) { urls, _ in
+            guard let transferQueue, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+            Task { await teamModel.uploadFinderURLs(urls, to: drive, account: account, queue: transferQueue) }
+            return true
+        } isTargeted: { targeted in
+            dropTargetedTeamURI = targeted ? drive.id : (dropTargetedTeamURI == drive.id ? nil : dropTargetedTeamURI)
+        }
+        .dropDestination(for: DriveDrag.self) { payloads, _ in
+            guard let transferQueue, let payload = payloads.first, !payload.ids.isEmpty else { return false }
+            let sourceStorage: (any DriveStorage)?
+            if let sourceAccountID = payload.sourceAccountID,
+               let sourceAccount = accountStore.account(for: sourceAccountID) {
+                sourceStorage = try? DriveSpaces(account: sourceAccount).personal()
+            } else {
+                sourceStorage = driveLibrary?.disk
+            }
+            guard let sourceStorage else { return false }
+            Task {
+                await teamModel.uploadDriveItems(
+                    payload.ids,
+                    from: sourceStorage,
+                    to: drive,
+                    account: account,
+                    queue: transferQueue
+                )
+            }
+            return true
+        } isTargeted: { targeted in
+            dropTargetedTeamURI = targeted ? drive.id : (dropTargetedTeamURI == drive.id ? nil : dropTargetedTeamURI)
+        }
+    }
+
+    private func openTeamDrive(_ drive: TeamDriveSummary, accountID: String) {
+        let source: BrowserSource = .account(did: accountID, destination: .sharedDrive)
+        var path = BrowserPath(source: source)
+        path.driveTeamURI = drive.id
+        session.navigate(to: path)
     }
 
     @ViewBuilder

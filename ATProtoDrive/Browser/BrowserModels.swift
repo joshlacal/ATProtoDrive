@@ -77,6 +77,7 @@ public struct BrowserPath: Hashable, Sendable, Codable {
     var driveSelection: UUID?
     var driveSection: String?
     var driveShareURI: String?
+    var driveTeamURI: String?
 
     public init(
         source: BrowserSource,

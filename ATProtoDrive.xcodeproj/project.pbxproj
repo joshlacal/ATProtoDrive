@@ -240,6 +240,10 @@
 		A76000000000000000000002 /* DriveV3GroupHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = A76000000000000000000001 /* DriveV3GroupHost.swift */; };
 		A76000000000000000000004 /* DriveV3TeamDriveBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A76000000000000000000003 /* DriveV3TeamDriveBridge.swift */; };
 		A76000000000000000000006 /* DriveV3GroupHostTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A76000000000000000000005 /* DriveV3GroupHostTests.swift */; };
+		A77000000000000000000002 /* DriveV3TeamDriveModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A77000000000000000000001 /* DriveV3TeamDriveModel.swift */; };
+		A77000000000000000000004 /* DriveAccessInspectorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A77000000000000000000003 /* DriveAccessInspectorView.swift */; };
+		A77000000000000000000006 /* SharedTeamsWorkspaceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A77000000000000000000005 /* SharedTeamsWorkspaceView.swift */; };
+		A77000000000000000000008 /* SharedTeamsWorkspaceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A77000000000000000000007 /* SharedTeamsWorkspaceTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -503,6 +507,10 @@
 		A76000000000000000000001 /* DriveV3GroupHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3GroupHost.swift; sourceTree = "<group>"; };
 		A76000000000000000000003 /* DriveV3TeamDriveBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3TeamDriveBridge.swift; sourceTree = "<group>"; };
 		A76000000000000000000005 /* DriveV3GroupHostTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3GroupHostTests.swift; sourceTree = "<group>"; };
+		A77000000000000000000001 /* DriveV3TeamDriveModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3TeamDriveModel.swift; sourceTree = "<group>"; };
+		A77000000000000000000003 /* DriveAccessInspectorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveAccessInspectorView.swift; sourceTree = "<group>"; };
+		A77000000000000000000005 /* SharedTeamsWorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedTeamsWorkspaceView.swift; sourceTree = "<group>"; };
+		A77000000000000000000007 /* SharedTeamsWorkspaceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedTeamsWorkspaceTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -621,6 +629,7 @@
 			isa = PBXGroup;
 			children = (
 				A76000000000000000000005 /* DriveV3GroupHostTests.swift */,
+				A77000000000000000000007 /* SharedTeamsWorkspaceTests.swift */,
 				E9F029F8A7B235C1A373648F /* DriveV3HostTests.swift */,
 				E94B55B860A281C7F687E1FF /* DriveV3ContentsTests.swift */,
 				E988F03012D5789363E65E92 /* DriveV3CommitTests.swift */,
@@ -869,6 +878,8 @@
 				058B69B1940843BF96520075 /* DriveTextChanges.swift */,
 				4CEB3D9BD1044A53B057DA21 /* DriveVersionComparison.swift */,
 				DF1D6721A69A5D39D0F9588B /* DriveAccountView.swift */,
+				A77000000000000000000003 /* DriveAccessInspectorView.swift */,
+				A77000000000000000000005 /* SharedTeamsWorkspaceView.swift */,
 				36AA376A6959486CBC240BCC /* SpaceDriveStorage.swift */,
 				E80000000000000000000101 /* DriveSpaceVault.swift */,
 				E80000000000000000000111 /* DriveEncryptionSheet.swift */,
@@ -946,6 +957,7 @@
 			children = (
 				A76000000000000000000001 /* DriveV3GroupHost.swift */,
 				A76000000000000000000003 /* DriveV3TeamDriveBridge.swift */,
+				A77000000000000000000001 /* DriveV3TeamDriveModel.swift */,
 				E93DFE9EFAD1AC65610B65DB /* DriveV3AccountCalls.swift */,
 				E984CC8E82C3A2254589E080 /* DriveV3PetrelHost.swift */,
 				E91B3008E332BB75444AC214 /* DriveV3Contents.swift */,
@@ -1148,6 +1160,9 @@
 			files = (
 				A76000000000000000000002 /* DriveV3GroupHost.swift in Sources */,
 				A76000000000000000000004 /* DriveV3TeamDriveBridge.swift in Sources */,
+				A77000000000000000000002 /* DriveV3TeamDriveModel.swift in Sources */,
+				A77000000000000000000004 /* DriveAccessInspectorView.swift in Sources */,
+				A77000000000000000000006 /* SharedTeamsWorkspaceView.swift in Sources */,
 				E94A09CF404E2AF85D37D57B /* DriveV3AccountCalls.swift in Sources */,
 				E9793BF3E202EE281BF283ED /* DriveV3PetrelHost.swift in Sources */,
 				E924C01888093F2126E352E6 /* DriveV3Contents.swift in Sources */,
@@ -1273,6 +1288,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A76000000000000000000006 /* DriveV3GroupHostTests.swift in Sources */,
+				A77000000000000000000008 /* SharedTeamsWorkspaceTests.swift in Sources */,
 				E986988717ACC6B6993244B8 /* DriveV3HostTests.swift in Sources */,
 				E96EE67FFC6C1A043D259BBE /* DriveV3ContentsTests.swift in Sources */,
 				E9B1F519D7367EA0F2B4F035 /* DriveV3CommitTests.swift in Sources */,

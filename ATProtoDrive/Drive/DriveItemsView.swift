@@ -2,9 +2,16 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-private struct DriveDrag: Codable, Transferable {
+struct DriveDrag: Codable, Transferable {
     let windowID: UUID
     let ids: Set<UUID>
+    let sourceAccountID: String?
+
+    init(windowID: UUID, ids: Set<UUID>, sourceAccountID: String? = nil) {
+        self.windowID = windowID
+        self.ids = ids
+        self.sourceAccountID = sourceAccountID
+    }
 
     static var transferRepresentation: some TransferRepresentation {
         CodableRepresentation(contentType: UTType(exportedAs: "blue.catbird.atprotodrive.move"))
@@ -348,7 +355,11 @@ extension DriveWorkspace {
                     model.importFiles(urls, into: item.isFolder ? item.id : nil)
                     return true
                 }
-                .draggable(DriveDrag(windowID: model.windowID, ids: model.selection.contains(item.id) ? model.selection : [item.id]))
+                .draggable(DriveDrag(
+                    windowID: model.windowID,
+                    ids: model.selection.contains(item.id) ? model.selection : [item.id],
+                    sourceAccountID: model.account?.id
+                ))
                 .dropDestination(for: DriveDrag.self) { payloads, _ in
                     guard item.isFolder, let payload = payloads.first, payload.windowID == model.windowID else { return false }
                     model.update("Moving files") { catalog in

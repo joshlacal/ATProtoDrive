@@ -218,8 +218,8 @@ public struct AccountOverviewView: View {
             ),
             (
                 .sharedDrive,
-                "Shared with Me",
-                "Open read-only copies shared with your account.",
+                "Shared & Teams",
+                "Collaborate in encrypted Team Drives and read-only shared copies.",
                 "person.2",
                 .indigo
             ),

@@ -796,6 +796,28 @@ struct DriveShareAccess: Sendable {
         }
     }
 
+    func addReaders(_ readers: DriveReaders,
+                    put: @Sendable (ComAtprotoMemberspacePutMembers.Input) async throws -> Void)
+        async throws -> [SpaceMemberEntry] {
+        guard readers.owner == ref.spaceDID else { throw DriveError.accountChanged }
+        try await validate()
+        let grants = try readers.people.map { person in
+            try ComAtprotoMemberspaceDefs.Member(did: DID(didString: person.did), read: true, write: false)
+        }
+        try Task.checkCancellation()
+        try await put(.init(space: ref, members: grants))
+        let current = try await members()
+        let expectedDIDs = Set(readers.people.map(\.did))
+        let currentByDID = Dictionary(uniqueKeysWithValues: current.map { ($0.did, $0) })
+        guard expectedDIDs.allSatisfy({ did in
+            guard let member = currentByDID[did] else { return false }
+            return member.read && !member.write
+        }) else {
+            throw DriveError.unconfirmedShare
+        }
+        return current
+    }
+
     func revoke(_ identifier: String) async throws -> [SpaceMemberEntry] {
         guard identifier != ref.spaceDID else { throw DriveError.readOnly }
         let did = try DID(didString: identifier)

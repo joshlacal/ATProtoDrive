@@ -20,6 +20,9 @@ struct DriveWorkspace: View {
     @Bindable var session: BrowserSession
     let refreshToken: Int
     @State var model: DriveBrowser
+    var customLocation: String? = nil
+    var accessInspectorTarget: DriveAccessInspectorTarget? = nil
+    var openShareStorage: SpaceDriveStorage? = nil
     @Environment(AccountStore.self) var accounts
     @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
     @AppStorage("ATProtoDrive.showGrid") var grid = false
@@ -34,22 +37,56 @@ struct DriveWorkspace: View {
     @State private var setupConfirmedSaved = false
     @State private var unlockCode = ""
 
-    init(session: BrowserSession, refreshToken: Int, storage: any DriveStorage,
-         library: DriveLibrary, queue: TransferQueue, account: AccountStore.Account? = nil, readOnly: Bool = false) {
-        self.init(session: session, refreshToken: refreshToken,
-                  model: DriveBrowser(storage: storage, library: library, account: account, queue: queue, readOnly: readOnly))
+    init(
+        session: BrowserSession,
+        refreshToken: Int,
+        storage: any DriveStorage,
+        library: DriveLibrary,
+        queue: TransferQueue,
+        account: AccountStore.Account? = nil,
+        readOnly: Bool = false,
+        customLocation: String? = nil,
+        accessInspectorTarget: DriveAccessInspectorTarget? = nil,
+        openShareStorage: SpaceDriveStorage? = nil,
+        onCatalogLoaded: (@MainActor (DriveCatalog) -> Void)? = nil
+    ) {
+        let browser = DriveBrowser(storage: storage, library: library, account: account, queue: queue, readOnly: readOnly)
+        browser.onCatalogLoaded = onCatalogLoaded
+        self.init(
+            session: session,
+            refreshToken: refreshToken,
+            model: browser,
+            customLocation: customLocation,
+            accessInspectorTarget: accessInspectorTarget,
+            openShareStorage: openShareStorage
+        )
     }
 
-    init(session: BrowserSession, refreshToken: Int, model: DriveBrowser) {
+    init(
+        session: BrowserSession,
+        refreshToken: Int,
+        model: DriveBrowser,
+        customLocation: String? = nil,
+        accessInspectorTarget: DriveAccessInspectorTarget? = nil,
+        openShareStorage: SpaceDriveStorage? = nil
+    ) {
         self.session = session
         self.refreshToken = refreshToken
         _model = State(initialValue: model)
+        self.customLocation = customLocation
+        self.accessInspectorTarget = accessInspectorTarget
+        self.openShareStorage = openShareStorage
     }
 
     private var location: String {
+        if let customLocation, !customLocation.isEmpty { return customLocation }
         if model.readOnly { return "Shared with Me" }
         if model.account != nil { return "My Drive" }
         return model.library.isSample ? "On My Mac · Sample" : "On My Mac"
+    }
+
+    private var isInsideSharedOrTeamSpace: Bool {
+        session.path?.driveTeamURI != nil || session.path?.driveShareURI != nil
     }
 
     private var rootSection: DriveSection {
@@ -104,10 +141,24 @@ struct DriveWorkspace: View {
                         .fill(.separator)
                         .frame(width: layout.stacked ? nil : 1, height: layout.stacked ? 1 : nil)
                         .accessibilityHidden(true)
-                    DriveInspector(model: model, title: location, layout: layout, openFolder: open) { item in
-                        navigate(item.parent, selecting: item.id)
+                    if model.inlineSharePresented {
+                        DriveInlineShareInspectorView(model: model)
+                            .frame(width: layout.stacked ? nil : DriveAccessInspectorView.defaultWidth, height: layout.height)
+                    } else if let accessInspectorTarget, model.selection.isEmpty, let account = model.account {
+                        DriveAccessInspectorView(
+                            target: accessInspectorTarget,
+                            account: account,
+                            teamModel: accounts.teamDriveModel(for: account.id),
+                            spaceList: accounts.spaceModel(for: account.id),
+                            openStorage: openShareStorage
+                        )
+                        .frame(width: layout.stacked ? nil : DriveAccessInspectorView.defaultWidth, height: layout.height)
+                    } else {
+                        DriveInspector(model: model, title: location, layout: layout, openFolder: open) { item in
+                            navigate(item.parent, selecting: item.id)
+                        }
+                        .frame(width: layout.stacked ? nil : DriveInspectorLayout.inspectorWidth, height: layout.height)
                     }
-                    .frame(width: layout.stacked ? nil : DriveInspectorLayout.inspectorWidth, height: layout.height)
                 }
             }
         }
@@ -196,11 +247,14 @@ struct DriveWorkspace: View {
     }
 
     private var unlockView: some View {
-        ContentUnavailableView {
-            Label("Unlock My Drive", systemImage: "lock.shield")
+        let isTeamDrive = model.teamDriveStorage != nil
+        return ContentUnavailableView {
+            Label("Unlock \(location)", systemImage: "lock.shield")
         } description: {
             VStack(spacing: 12) {
-                Text("This personal Space is end-to-end encrypted with Labyrinth. Enter your 40-character recovery code to unlock it on this Mac.")
+                Text(isTeamDrive
+                     ? "This Team Drive is end-to-end encrypted with Labyrinth. Enter its 40-character recovery code to unlock it on this Mac."
+                     : "This personal Space is end-to-end encrypted with Labyrinth. Enter your 40-character recovery code to unlock it on this Mac.")
                 TextField("XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX", text: $unlockCode)
                     .textFieldStyle(.roundedBorder)
                     .font(.body.monospaced())
@@ -218,7 +272,7 @@ struct DriveWorkspace: View {
             if let label = model.busy {
                 ProgressView(label).controlSize(.small)
             } else {
-                Button("Unlock My Drive") {
+                Button("Unlock \(location)") {
                     let code = unlockCode
                     model.unlockVault(recoveryCode: code)
                 }
@@ -530,7 +584,16 @@ struct DriveWorkspace: View {
 
     private var breadcrumbs: some View {
         HStack(spacing: 6) {
-            Button(model.readOnly ? "Shared copy" : location) { followBreadcrumb(nil) }
+            if isInsideSharedOrTeamSpace, let source = session.path?.source {
+                Button("Shared & Teams") {
+                    session.navigate(to: BrowserPath(source: source))
+                }
+                .lineLimit(1)
+                .font(.headline)
+                .foregroundStyle(.secondary)
+                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+            }
+            Button(customLocation ?? (model.readOnly ? "Shared copy" : location)) { followBreadcrumb(nil) }
                 .lineLimit(1).font(.headline)
             if !model.query.term.isEmpty {
                 Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
@@ -563,6 +626,7 @@ struct DriveWorkspace: View {
         if model.account == nil { source = section.localSource }
         var path = BrowserPath(source: source)
         if model.readOnly { path.driveShareURI = session.path?.driveShareURI }
+        if let teamURI = session.path?.driveTeamURI { path.driveTeamURI = teamURI }
         path.driveFolder = folder
         path.driveSelection = id
         path.driveSection = section.rawValue

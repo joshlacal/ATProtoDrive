@@ -112,7 +112,11 @@ extension DriveWorkspace {
                 }
             }
             if !model.readOnly && !accounts.accounts.isEmpty {
-                Button("Share a Copy…", systemImage: "person.badge.plus") { model.selection = ids; model.dialog = .share }
+                Button("Share a Copy…", systemImage: "person.badge.plus") {
+                    model.selection = ids
+                    model.inlineSharePresented = true
+                    session.isInspectorPresented = true
+                }
             }
             Divider()
             Button("Get Info", systemImage: "info.circle") {
