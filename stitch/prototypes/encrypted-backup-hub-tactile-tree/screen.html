@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>ATProtoDrive — Encrypted Backups</title>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-surface": "#e4e2e4",
+            "secondary-fixed": "#bee9ff",
+            "surface-container": "#1f1f21",
+            "tertiary": "#47e266",
+            "secondary-fixed-dim": "#68d3ff",
+            "primary-fixed-dim": "#c2c1ff",
+            "tertiary-container": "#00802d",
+            "on-secondary": "#003546",
+            "inverse-on-surface": "#303032",
+            "on-background": "#e4e2e4",
+            "on-secondary-container": "#002e3d",
+            "tertiary-fixed": "#6cff82",
+            "on-secondary-fixed-variant": "#004d64",
+            "on-surface-variant": "#c7c4d7",
+            "inverse-surface": "#e4e2e4",
+            "on-tertiary-fixed-variant": "#00531a",
+            "on-primary-fixed": "#0c006b",
+            "surface-container-lowest": "#0e0e10",
+            "on-tertiary-fixed": "#002106",
+            "surface-variant": "#353437",
+            "surface-container-highest": "#353437",
+            "on-tertiary-container": "#cdffca",
+            "outline": "#918fa0",
+            "on-tertiary": "#003910",
+            "inverse-primary": "#4d4ad5",
+            "surface-container-low": "#1b1b1d",
+            "outline-variant": "#464554",
+            "on-secondary-fixed": "#001f2a",
+            "on-primary-container": "#f4f1ff",
+            "surface-bright": "#39393b",
+            "on-primary": "#1800a7",
+            "error": "#ffb4ab",
+            "on-primary-fixed-variant": "#332dbc",
+            "primary-fixed": "#e2dfff",
+            "on-error-container": "#ffdad6",
+            "surface-container-high": "#2a2a2c",
+            "error-container": "#93000a",
+            "primary": "#c2c1ff",
+            "primary-container": "#5e5ce6",
+            "on-error": "#690005",
+            "tertiary-fixed-dim": "#47e266",
+            "secondary-container": "#139cc7",
+            "surface-tint": "#c2c1ff",
+            "background": "#131315",
+            "surface": "#131315",
+            "secondary": "#68d3ff",
+            "surface-dim": "#131315"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.25rem",
+            "lg": "0.5rem",
+            "xl": "0.75rem",
+            "full": "9999px"
+          },
+          "spacing": {
+            "margin": "1.5rem",
+            "space-lg": "1.5rem",
+            "space-md": "1rem",
+            "space-xl": "2rem",
+            "space-sm": "0.5rem",
+            "gutter": "1rem",
+            "space-xs": "0.25rem"
+          },
+          "fontFamily": {
+            "headline-md": [
+              "SF Pro Display", "-apple-system", "BlinkMacSystemFont", "sans-serif"
+            ],
+            "body-sm": [
+              "SF Pro Text", "-apple-system", "BlinkMacSystemFont", "sans-serif"
+            ],
+            "label-lg": [
+              "SF Pro Text", "-apple-system", "BlinkMacSystemFont", "sans-serif"
+            ],
+            "body-lg": [
+              "SF Pro Text", "-apple-system", "BlinkMacSystemFont", "sans-serif"
+            ],
+            "label-sm": [
+              "SF Pro Text", "-apple-system", "BlinkMacSystemFont", "sans-serif"
+            ],
+            "headline-sm": [
+              "SF Pro Display", "-apple-system", "BlinkMacSystemFont", "sans-serif"
+            ],
+            "headline-lg": [
+              "SF Pro Display", "-apple-system", "BlinkMacSystemFont", "sans-serif"
+            ],
+            "body-md": [
+              "SF Pro Text", "-apple-system", "BlinkMacSystemFont", "sans-serif"
+            ],
+            "mono-caption": [
+              "SF Mono", "ui-monospace", "SFMono-Regular", "Menlo", "monospace"
+            ],
+            "mono-body": [
+              "SF Mono", "ui-monospace", "SFMono-Regular", "Menlo", "monospace"
+            ]
+          },
+          "fontSize": {
+            "headline-md": [
+              "22px",
+              {
+                "lineHeight": "28px",
+                "letterSpacing": "-0.015em",
+                "fontWeight": "600"
+              }
+            ],
+            "body-sm": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "400"
+              }
+            ],
+            "label-lg": [
+              "13px",
+              {
+                "lineHeight": "18px",
+                "fontWeight": "500"
+              }
+            ],
+            "body-lg": [
+              "15px",
+              {
+                "lineHeight": "21px",
+                "fontWeight": "400"
+              }
+            ],
+            "label-sm": [
+              "11px",
+              {
+                "lineHeight": "14px",
+                "letterSpacing": "0.02em",
+                "fontWeight": "500"
+              }
+            ],
+            "headline-sm": [
+              "17px",
+              {
+                "lineHeight": "22px",
+                "letterSpacing": "-0.01em",
+                "fontWeight": "600"
+              }
+            ],
+            "headline-lg": [
+              "28px",
+              {
+                "lineHeight": "34px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "600"
+              }
+            ],
+            "body-md": [
+              "13px",
+              {
+                "lineHeight": "18px",
+                "fontWeight": "400"
+              }
+            ],
+            "mono-caption": [
+              "11px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "400"
+              }
+            ],
+            "mono-body": [
+              "13px",
+              {
+                "lineHeight": "19px",
+                "fontWeight": "400"
+              }
+            ]
+          }
+        },
+      },
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(145, 143, 160, 0.25);
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(145, 143, 160, 0.45);
+    }
+  </style>
+</head>
+<body class="bg-surface-container-lowest text-on-surface antialiased min-h-screen flex items-center justify-center p-4 selection:bg-primary-container selection:text-on-primary-container">
+<!-- macOS Sequoia Window Frame (1280 x 800) -->
+<div class="w-[1280px] h-[800px] bg-surface rounded-xl border border-outline-variant overflow-hidden flex shadow-2xl">
+<!-- Left Sidebar (230pt wide) -->
+<aside class="w-[230px] shrink-0 bg-surface-container-low border-r border-outline-variant flex flex-col justify-between h-full px-3 py-4 select-none">
+<div>
+<!-- macOS Traffic Light Window Controls -->
+<div class="flex items-center gap-2 px-2 pt-1 pb-5">
+<span class="w-3 h-3 rounded-full inline-block" style="background-color: #ff5f57;"></span>
+<span class="w-3 h-3 rounded-full inline-block" style="background-color: #febc2e;"></span>
+<span class="w-3 h-3 rounded-full inline-block" style="background-color: #28c840;"></span>
+</div>
+<!-- Sidebar Brand Header -->
+<div class="flex items-center gap-2.5 px-2 pb-4 mb-2 border-b border-outline-variant/60">
+<div class="w-8 h-8 rounded-lg bg-primary-container/20 border border-primary-container/40 flex items-center justify-center text-primary shrink-0">
+<span class="material-symbols-outlined text-[18px]" data-icon="enhanced_encryption" style="font-variation-settings: 'FILL' 1;">enhanced_encryption</span>
+</div>
+<div class="min-w-0">
+<div class="font-headline-sm text-headline-sm text-on-surface truncate">ATProtoDrive</div>
+<div class="font-label-sm text-label-sm text-on-surface-variant truncate">Encrypted Backups</div>
+</div>
+</div>
+<!-- Primary CTA -->
+<div class="px-1 mb-4">
+<button class="w-full flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-full bg-primary-container text-on-primary-container font-label-lg text-label-lg hover:opacity-95 active:scale-[0.98] transition-all duration-150">
+<span class="material-symbols-outlined text-[16px]" data-icon="add">add</span>
+<span>New Backup</span>
+</button>
+</div>
+<!-- Navigation Items -->
+<nav class="space-y-1">
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg bg-surface-container-high text-primary font-medium font-label-lg text-label-lg transition-all duration-150 active:scale-[0.98]" href="#">
+<span class="material-symbols-outlined text-[18px] text-primary" data-icon="laptop_mac" style="font-variation-settings: 'FILL' 1;">laptop_mac</span>
+<span class="truncate">On My Mac Backups</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant font-label-lg text-label-lg hover:bg-surface-container-high hover:text-on-surface transition-all duration-150 active:scale-[0.98]" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="folder_open">folder_open</span>
+<span class="truncate">Local Repositories</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant font-label-lg text-label-lg hover:bg-surface-container-high hover:text-on-surface transition-all duration-150 active:scale-[0.98]" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="enhanced_encryption">enhanced_encryption</span>
+<span class="truncate">Encrypted Archives</span>
+</a>
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant font-label-lg text-label-lg hover:bg-surface-container-high hover:text-on-surface transition-all duration-150 active:scale-[0.98]" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="key">key</span>
+<span class="truncate">Keychain &amp; DIDs</span>
+</a>
+</nav>
+</div>
+<!-- Bottom-Pinned Preferences -->
+<div class="pt-3 border-t border-outline-variant/60">
+<a class="flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-on-surface-variant font-label-lg text-label-lg hover:bg-surface-container-high hover:text-on-surface transition-all duration-150 active:scale-[0.98]" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="tune">tune</span>
+<span>Preferences</span>
+</a>
+</div>
+</aside>
+<!-- Main Content Area (TopNavBar + Center Stage + Right Drawer) -->
+<div class="flex-1 flex flex-col min-w-0 h-full">
+<!-- TopNavBar -->
+<header class="flex justify-between items-center w-full px-6 py-3 border-b border-outline-variant bg-surface shrink-0">
+<div class="flex items-center gap-3">
+<span class="font-headline-sm text-headline-sm text-on-surface">ATProtoDrive</span>
+<span class="text-outline-variant">/</span>
+<span class="font-body-md text-body-md text-on-surface-variant">On My Mac Backups</span>
+</div>
+<div class="flex items-center gap-3">
+<!-- Search Bar on Right -->
+<div class="relative flex items-center">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant absolute left-2.5 pointer-events-none" data-icon="search">search</span>
+<input class="w-56 pl-8 pr-3 py-1 rounded-lg bg-surface-container-high border border-outline-variant text-body-sm font-body-sm text-on-surface placeholder-outline focus:outline-none focus:border-primary-container focus:ring-1 focus:ring-primary-container transition-colors" placeholder="Filter archives or DIDs…" type="text"/>
+</div>
+<!-- Trailing Icon Actions -->
+<div class="flex items-center gap-1 pl-1 border-l border-outline-variant">
+<button class="p-1.5 rounded-lg text-primary bg-surface-container-high hover:text-on-surface transition-all duration-150 active:scale-[0.98]" title="Toggle Inspector">
+<span class="material-symbols-outlined text-[18px]" data-icon="view_sidebar">view_sidebar</span>
+</button>
+<button class="p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all duration-150 active:scale-[0.98]" title="Vault Lock Status">
+<span class="material-symbols-outlined text-[18px]" data-icon="lock">lock</span>
+</button>
+<button class="p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-all duration-150 active:scale-[0.98]" title="Settings">
+<span class="material-symbols-outlined text-[18px]" data-icon="settings">settings</span>
+</button>
+</div>
+</div>
+</header>
+<!-- Workspace Split: Center Stage + Right Drawer -->
+<div class="flex-1 flex min-h-0">
+<!-- Center Stage: Obsidian Workspace -->
+<main class="flex-1 overflow-y-auto px-6 py-6 space-y-6 bg-surface">
+<!-- 1. Calm Header -->
+<section class="flex flex-col gap-4">
+<div class="flex items-start gap-3.5">
+<div class="w-10 h-10 rounded-xl bg-primary-container/15 border border-primary-container/30 flex items-center justify-center text-primary shrink-0 mt-0.5">
+<span class="material-symbols-outlined text-[22px]" data-icon="verified_user" style="font-variation-settings: 'FILL' 1;">verified_user</span>
+</div>
+<div>
+<h1 class="font-headline-md text-headline-md text-on-surface">Encrypted Backups</h1>
+<p class="font-body-md text-body-md text-on-surface-variant mt-0.5">Offline-verifiable .atdlock archives and local AT Protocol repository snapshots.</p>
+</div>
+</div>
+<!-- Three Rounded Pill Action Buttons -->
+<div class="flex flex-wrap items-center gap-2.5">
+<button class="px-4 py-1.5 rounded-full bg-primary-container text-on-primary-container font-label-lg text-label-lg hover:opacity-95 active:scale-[0.98] transition-all duration-150">
+                Back Up Local Files…
+              </button>
+<button class="px-4 py-1.5 rounded-full bg-surface-container-high border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-bright active:scale-[0.98] transition-all duration-150">
+                Back Up from Finder…
+              </button>
+<button class="px-4 py-1.5 rounded-full bg-surface-container-high border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-bright active:scale-[0.98] transition-all duration-150">
+                Verify or Restore…
+              </button>
+</div>
+</section>
+<!-- 2. Tactile Recessed Drop Surface -->
+<section class="rounded-xl bg-surface-container-high border border-dashed border-primary-container/40 px-6 py-5 flex items-center justify-between gap-4 transition-colors hover:border-primary-container/70 cursor-pointer" id="drop-zone">
+<div class="flex items-center gap-3.5">
+<div class="w-9 h-9 rounded-lg bg-surface-container border border-outline-variant flex items-center justify-center text-primary shrink-0">
+<span class="material-symbols-outlined text-[20px]" data-icon="upload_file">upload_file</span>
+</div>
+<div>
+<div class="font-label-lg text-label-lg text-on-surface">Drop any <span class="font-mono-body text-mono-body text-primary">.atdlock</span> archive here to verify integrity offline</div>
+<div class="font-body-sm text-body-sm text-on-surface-variant mt-0.5">Checks Ed25519 manifest signature and SHA-256 block hashes locally without network access.</div>
+</div>
+</div>
+<span class="font-label-sm text-label-sm text-on-surface-variant px-2.5 py-1 rounded-md bg-surface-container border border-outline-variant shrink-0">Offline Ready</span>
+</section>
+<!-- 3. 1px Hairline Rule -->
+<hr class="border-outline-variant"/>
+<!-- 4. List 1 — "Backups on This Mac" -->
+<section class="space-y-2.5">
+<div class="flex items-center justify-between">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Backups on This Mac</h2>
+<span class="font-label-sm text-label-sm text-on-surface-variant">2 archives</span>
+</div>
+<div class="rounded-xl border border-outline-variant bg-surface-container-low divide-y divide-outline-variant overflow-hidden">
+<!-- Row 1 -->
+<div class="px-4 py-3 flex items-center justify-between gap-4 hover:bg-surface-container transition-colors">
+<div class="flex items-center gap-3 min-w-0">
+<span class="material-symbols-outlined text-[20px] text-primary shrink-0" data-icon="description" style="font-variation-settings: 'FILL' 1;">description</span>
+<div class="min-w-0">
+<div class="font-label-lg text-label-lg text-on-surface truncate">Studio-Vault-2025-02.atdlock</div>
+<div class="flex items-center gap-2 mt-0.5">
+<span class="font-mono-caption text-mono-caption text-on-surface-variant">1.42 GB</span>
+<span class="text-outline-variant">·</span>
+<span class="font-body-sm text-body-sm text-tertiary">Verified 2h ago · 48 items</span>
+</div>
+</div>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<button class="p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" title="Reveal in Finder">
+<span class="material-symbols-outlined text-[18px]" data-icon="folder_open">folder_open</span>
+</button>
+<button class="px-3 py-1 rounded-full bg-surface-container-high border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-bright active:scale-[0.98] transition-all duration-150">
+                    Verify or Restore…
+                  </button>
+</div>
+</div>
+<!-- Row 2 -->
+<div class="px-4 py-3 flex items-center justify-between gap-4 hover:bg-surface-container transition-colors">
+<div class="flex items-center gap-3 min-w-0">
+<span class="material-symbols-outlined text-[20px] text-primary shrink-0" data-icon="description" style="font-variation-settings: 'FILL' 1;">description</span>
+<div class="min-w-0">
+<div class="font-label-lg text-label-lg text-on-surface truncate">Keychain-Recovery-Kit.atdlock</div>
+<div class="flex items-center gap-2 mt-0.5">
+<span class="font-mono-caption text-mono-caption text-on-surface-variant">48.6 MB</span>
+<span class="text-outline-variant">·</span>
+<span class="font-body-sm text-body-sm text-tertiary">Verified 3d ago · 12 items</span>
+</div>
+</div>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<button class="p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" title="Reveal in Finder">
+<span class="material-symbols-outlined text-[18px]" data-icon="folder_open">folder_open</span>
+</button>
+<button class="px-3 py-1 rounded-full bg-surface-container-high border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-bright active:scale-[0.98] transition-all duration-150">
+                    Verify or Restore…
+                  </button>
+</div>
+</div>
+</div>
+</section>
+<!-- 5. List 2 — "Local Repository Backups" -->
+<section class="space-y-2.5">
+<div class="flex items-center justify-between">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Local Repository Backups</h2>
+<span class="font-label-sm text-label-sm text-on-surface-variant">2 snapshots</span>
+</div>
+<div class="rounded-xl border border-outline-variant bg-surface-container-low divide-y divide-outline-variant overflow-hidden">
+<!-- Repo Row 1 -->
+<div class="px-4 py-3 flex items-center justify-between gap-4 hover:bg-surface-container transition-colors">
+<div class="min-w-0">
+<div class="font-mono-body text-mono-body text-on-surface truncate">did:plc:7x9k2m...q4z9.atprotodrivebackup</div>
+<div class="font-mono-caption text-mono-caption text-on-surface-variant mt-0.5">rev 3k8f9a2b1c · 312 MB · CAR v1</div>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<button class="px-3 py-1 rounded-full bg-surface-container-high border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-bright active:scale-[0.98] transition-all duration-150">
+                    Inspect Offline
+                  </button>
+<button class="p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" title="More options">
+<span class="material-symbols-outlined text-[18px]" data-icon="more_horiz">more_horiz</span>
+</button>
+</div>
+</div>
+<!-- Repo Row 2 -->
+<div class="px-4 py-3 flex items-center justify-between gap-4 hover:bg-surface-container transition-colors">
+<div class="min-w-0">
+<div class="font-mono-body text-mono-body text-on-surface truncate">did:plc:2m4p8v...w9x1.atprotodrivebackup</div>
+<div class="font-mono-caption text-mono-caption text-on-surface-variant mt-0.5">rev 9a1d4e7c0f · 84.1 MB · CAR v1</div>
+</div>
+<div class="flex items-center gap-1.5 shrink-0">
+<button class="px-3 py-1 rounded-full bg-surface-container-high border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-bright active:scale-[0.98] transition-all duration-150">
+                    Inspect Offline
+                  </button>
+<button class="p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" title="More options">
+<span class="material-symbols-outlined text-[18px]" data-icon="more_horiz">more_horiz</span>
+</button>
+</div>
+</div>
+</div>
+</section>
+</main>
+<!-- Right Drawer: Interactive Archive Inspector (420pt wide) -->
+<aside class="w-[420px] shrink-0 border-l border-outline-variant bg-surface-container-low flex flex-col h-full">
+<!-- Inspector Header -->
+<div class="px-4 py-3.5 border-b border-outline-variant flex items-center justify-between gap-3 shrink-0">
+<div class="min-w-0">
+<div class="font-label-lg text-label-lg text-on-surface truncate">Studio-Vault-2025-02.atdlock</div>
+<div class="flex items-center gap-1.5 mt-0.5">
+<span class="material-symbols-outlined text-[14px] text-tertiary" data-icon="check_circle" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+<span class="font-body-sm text-body-sm text-tertiary">Signature Verified</span>
+<span class="text-outline-variant">·</span>
+<span class="font-mono-caption text-mono-caption text-on-surface-variant">1.42 GB</span>
+</div>
+</div>
+<button class="p-1 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" title="Close Inspector">
+<span class="material-symbols-outlined text-[18px]" data-icon="close">close</span>
+</button>
+</div>
+<!-- Expandable Cyan Folder Tree -->
+<div class="flex-1 overflow-y-auto px-3 py-3 space-y-1 border-b border-outline-variant">
+<div class="px-2 pb-1 font-label-sm text-label-sm text-on-surface-variant uppercase tracking-wider">Archive Contents</div>
+<!-- Files Folder (Expanded) -->
+<div>
+<button class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-surface-container-high text-left transition-colors" data-folder-toggle="files-tree">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant transition-transform" data-icon="expand_more">expand_more</span>
+<span class="material-symbols-outlined text-[18px] text-secondary" data-icon="folder" style="font-variation-settings: 'FILL' 1;">folder</span>
+<span class="font-label-lg text-label-lg text-on-surface flex-1">Files</span>
+<span class="font-mono-caption text-mono-caption text-on-surface-variant">42 items</span>
+</button>
+<div class="pl-6 mt-0.5 space-y-0.5" id="files-tree">
+<!-- Selected File Row with Quick Look -->
+<div class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-surface-container-high text-on-surface cursor-pointer">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant shrink-0" data-icon="draft">draft</span>
+<span class="font-body-md text-body-md truncate">Identity-Keys-2025.json</span>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<span class="font-mono-caption text-mono-caption text-on-surface-variant">14.2 KB</span>
+<button class="p-0.5 rounded text-primary hover:bg-surface-bright transition-colors" title="Quick Look">
+<span class="material-symbols-outlined text-[16px]" data-icon="visibility">visibility</span>
+</button>
+</div>
+</div>
+<!-- File Row with Amber Collision Marker -->
+<div class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-surface-container-high/60 text-on-surface cursor-pointer">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant shrink-0" data-icon="draft">draft</span>
+<span class="font-body-md text-body-md truncate">Studio-Notes.md</span>
+</div>
+<div class="flex items-center gap-2 shrink-0">
+<span class="px-1.5 py-0.5 rounded text-[10px] font-medium" style="color: #ffd60a; background-color: rgba(255, 214, 10, 0.15);">Newer on Mac</span>
+<span class="font-mono-caption text-mono-caption text-on-surface-variant">86 KB</span>
+</div>
+</div>
+<!-- File Row 3 -->
+<div class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-surface-container-high/60 text-on-surface cursor-pointer">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant shrink-0" data-icon="draft">draft</span>
+<span class="font-body-md text-body-md truncate">PDS-Export-Snapshot.car</span>
+</div>
+<span class="font-mono-caption text-mono-caption text-on-surface-variant shrink-0">1.38 GB</span>
+</div>
+</div>
+</div>
+<!-- Trash Folder (Collapsed) -->
+<div>
+<button class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg hover:bg-surface-container-high text-left transition-colors" data-folder-toggle="trash-tree">
+<span class="material-symbols-outlined text-[16px] text-on-surface-variant transition-transform" data-icon="chevron_right">chevron_right</span>
+<span class="material-symbols-outlined text-[18px] text-secondary" data-icon="folder" style="font-variation-settings: 'FILL' 1;">folder</span>
+<span class="font-label-lg text-label-lg text-on-surface flex-1">Trash</span>
+<span class="font-mono-caption text-mono-caption text-on-surface-variant">6 items</span>
+</button>
+<div class="hidden pl-6 mt-0.5 space-y-0.5" id="trash-tree">
+<div class="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg hover:bg-surface-container-high/60 text-on-surface-variant cursor-pointer">
+<div class="flex items-center gap-2 min-w-0">
+<span class="material-symbols-outlined text-[16px] shrink-0" data-icon="draft">draft</span>
+<span class="font-body-md text-body-md truncate">Old-Session-Cache.bin</span>
+</div>
+<span class="font-mono-caption text-mono-caption shrink-0">4.1 MB</span>
+</div>
+</div>
+</div>
+</div>
+<!-- Bottom Section: Segmented Toggle (Manifest / JSON Tree) -->
+<div class="h-[290px] shrink-0 flex flex-col bg-surface-container-lowest/60">
+<div class="px-4 py-2.5 border-b border-outline-variant flex items-center justify-between">
+<div class="inline-flex p-0.5 rounded-lg bg-surface-container-high border border-outline-variant">
+<button class="px-3 py-1 rounded-md bg-surface-bright text-on-surface font-label-sm text-label-sm transition-colors" id="tab-manifest">Manifest</button>
+<button class="px-3 py-1 rounded-md text-on-surface-variant hover:text-on-surface font-label-sm text-label-sm transition-colors" id="tab-json">JSON Tree</button>
+</div>
+<span class="font-mono-caption text-mono-caption text-on-surface-variant">Ed25519</span>
+</div>
+<!-- Manifest View -->
+<div class="flex-1 overflow-y-auto px-4 py-3 font-mono-body text-mono-body space-y-1.5" id="panel-manifest">
+<div class="flex justify-between gap-2">
+<span class="text-secondary">format:</span>
+<span class="text-on-surface">"atdlock.v2"</span>
+</div>
+<div class="flex justify-between gap-2">
+<span class="text-secondary">cipher:</span>
+<span class="text-on-surface">"XChaCha20-Poly1305"</span>
+</div>
+<div class="flex justify-between gap-2">
+<span class="text-secondary">did:</span>
+<span class="text-on-surface truncate">"did:plc:7x9k2m...q4z9"</span>
+</div>
+<div class="flex justify-between gap-2">
+<span class="text-secondary">rev:</span>
+<span class="text-on-surface">"3k8f9a2b1c"</span>
+</div>
+<div class="flex justify-between gap-2">
+<span class="text-secondary">createdAt:</span>
+<span class="text-on-surface">"2025-02-24T18:42:10Z"</span>
+</div>
+<div class="flex justify-between gap-2">
+<span class="text-secondary">merkleRoot:</span>
+<span class="text-on-surface truncate">"bafyrei...9x4m"</span>
+</div>
+</div>
+<!-- JSON Tree View -->
+<div class="hidden flex-1 overflow-y-auto px-4 py-3 font-mono-body text-mono-body space-y-1" id="panel-json">
+<div class="text-on-surface-variant">{</div>
+<div class="pl-4"><span class="text-secondary">"snapshot"</span><span class="text-on-surface-variant">: {</span></div>
+<div class="pl-8"><span class="text-secondary">"did"</span><span class="text-on-surface-variant">: </span><span class="text-on-surface">"did:plc:7x9k2m...q4z9"</span><span class="text-on-surface-variant">,</span></div>
+<div class="pl-8"><span class="text-secondary">"commitRev"</span><span class="text-on-surface-variant">: </span><span class="text-on-surface">"3k8f9a2b1c"</span><span class="text-on-surface-variant">,</span></div>
+<div class="pl-8"><span class="text-secondary">"itemCount"</span><span class="text-on-surface-variant">: </span><span class="text-tertiary">48</span></div>
+<div class="pl-4 text-on-surface-variant">},</div>
+<div class="pl-4"><span class="text-secondary">"verified"</span><span class="text-on-surface-variant">: </span><span class="text-tertiary">true</span></div>
+<div class="text-on-surface-variant">}</div>
+</div>
+</div>
+</aside>
+</div>
+</div>
+</div>
+<script>
+    // Segmented Toggle: Manifest / JSON Tree
+    const tabManifest = document.getElementById('tab-manifest');
+    const tabJson = document.getElementById('tab-json');
+    const panelManifest = document.getElementById('panel-manifest');
+    const panelJson = document.getElementById('panel-json');
+
+    tabManifest.addEventListener('click', () => {
+      tabManifest.classList.add('bg-surface-bright', 'text-on-surface');
+      tabManifest.classList.remove('text-on-surface-variant');
+      tabJson.classList.remove('bg-surface-bright', 'text-on-surface');
+      tabJson.classList.add('text-on-surface-variant');
+      panelManifest.classList.remove('hidden');
+      panelJson.classList.add('hidden');
+    });
+
+    tabJson.addEventListener('click', () => {
+      tabJson.classList.add('bg-surface-bright', 'text-on-surface');
+      tabJson.classList.remove('text-on-surface-variant');
+      tabManifest.classList.remove('bg-surface-bright', 'text-on-surface');
+      tabManifest.classList.add('text-on-surface-variant');
+      panelJson.classList.remove('hidden');
+      panelManifest.classList.add('hidden');
+    });
+
+    // Folder Tree Expand / Collapse
+    document.querySelectorAll('[data-folder-toggle]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const targetId = btn.getAttribute('data-folder-toggle');
+        const target = document.getElementById(targetId);
+        const chevron = btn.querySelector('.material-symbols-outlined');
+        if (target.classList.contains('hidden')) {
+          target.classList.remove('hidden');
+          chevron.textContent = 'expand_more';
+        } else {
+          target.classList.add('hidden');
+          chevron.textContent = 'chevron_right';
+        }
+      });
+    });
+  </script>
+</body></html>

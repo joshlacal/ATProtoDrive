@@ -1168,4 +1168,38 @@ struct BackupServiceTests {
             _ = try createService.loadManifest(at: package.packageURL)
         }
     }
+
+    @Test("JSONTreeNode parses nested objects, arrays, and primitives with stable expandable IDs")
+    func jsonTreeNodeParsesNestedStructures() throws {
+        let json = """
+        {
+          "$type": "app.bsky.feed.post",
+          "text": "Hello offline vault",
+          "count": 42,
+          "pinned": true,
+          "reply": null,
+          "facets": [
+            { "index": { "byteStart": 0, "byteEnd": 5 } }
+          ]
+        }
+        """
+        let roots = JSONTreeNode.parse(jsonString: json)
+        #expect(roots.map(\.key) == ["$type", "count", "facets", "pinned", "reply", "text"])
+
+        let byKey = Dictionary(uniqueKeysWithValues: roots.compactMap { node in
+            node.key.map { ($0, node) }
+        })
+        #expect(byKey["$type"]?.kind == .string("app.bsky.feed.post"))
+        #expect(byKey["$type"]?.copyValue == "app.bsky.feed.post")
+        #expect(byKey["count"]?.kind == .number("42"))
+        #expect(byKey["pinned"]?.kind == .bool(true))
+        #expect(byKey["reply"]?.kind == .null)
+        #expect(byKey["facets"]?.kind == .array(count: 1))
+
+        let expandable = JSONTreeNode.allExpandableIDs(in: roots)
+        #expect(expandable.contains("$.facets"))
+        #expect(expandable.contains("$.facets[0]"))
+        #expect(expandable.contains("$.facets[0].index"))
+        #expect(!expandable.contains("$.text"))
+    }
 }
