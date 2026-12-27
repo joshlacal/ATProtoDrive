@@ -38,6 +38,21 @@ struct DriveExperienceTests {
         #expect(root.check("Cafe\u{301}.txt") == .occupied("Café (2).txt"))
     }
 
+    @Test func renameSuggestionsSkipTheCurrentNumberedCopy() throws {
+        var catalog = DriveCatalog()
+        let file = DriveItem(name: "Project brief (2).txt", kind: .file)
+        try catalog.insert(file)
+        try catalog.insert(DriveItem(name: "Project brief.txt", kind: .file))
+        let review = DriveNameReview(catalog: catalog, folder: nil, item: file)
+        #expect(review.check(file.name) == .unchanged)
+        #expect(review.check("PROJECT BRIEF (2).txt") == .available)
+        #expect(review.check("Project brief.txt") == .occupied("Project brief (3).txt"))
+        #expect(review.check("Project brief (3).txt") == .available)
+        try catalog.rename(file.id, to: "Project brief (3).txt")
+        #expect(catalog.items.count == 2)
+        #expect(catalog.items[file.id]?.name == "Project brief (3).txt")
+    }
+
     @Test func nameFeedbackUsesUtf8AndRejectsInvalidInputBeforeSubmitting() throws {
         var catalog = DriveCatalog()
         let limit = String(repeating: "樹", count: 85)
