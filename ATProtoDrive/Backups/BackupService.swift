@@ -666,8 +666,13 @@ public struct BackupService: Sendable {
         rootDirectory: URL
     ) throws -> BackupPackageSummary {
         let fm = FileManager.default
+        let isPrivate = accessClassification.requiresPrivateStorage
         do {
-            try fm.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+            if isPrivate {
+                try PrivateFileStorage.createPrivateDirectory(at: rootDirectory, withIntermediateDirectories: true)
+            } else {
+                try fm.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+            }
         } catch {
             throw BackupError.stagingFailed("Unable to create backups directory: \(error.localizedDescription)")
         }
@@ -680,7 +685,11 @@ public struct BackupService: Sendable {
         )
 
         do {
-            try fm.createDirectory(at: stagingURL, withIntermediateDirectories: false)
+            if isPrivate {
+                try PrivateFileStorage.createPrivateDirectory(at: stagingURL, withIntermediateDirectories: false)
+            } else {
+                try fm.createDirectory(at: stagingURL, withIntermediateDirectories: false)
+            }
         } catch {
             throw BackupError.stagingFailed("Unable to create staging directory: \(error.localizedDescription)")
         }
@@ -688,7 +697,11 @@ public struct BackupService: Sendable {
         do {
             let carFilename = BackupManifest.defaultCARFilename
             let carURL = stagingURL.appendingPathComponent(carFilename, isDirectory: false)
-            try carData.write(to: carURL, options: .atomic)
+            if isPrivate {
+                try PrivateFileStorage.writePrivateFile(carData, to: carURL, hardenDirectory: false)
+            } else {
+                try carData.write(to: carURL, options: .atomic)
+            }
 
             let carSHA256 = BackupCoding.sha256Hex(of: carData)
             let encoder = BackupCoding.makeEncoder()
@@ -698,7 +711,11 @@ public struct BackupService: Sendable {
                 BackupManifest.recordsIndexFilename,
                 isDirectory: false
             )
-            try recordsIndexData.write(to: recordsIndexURL, options: .atomic)
+            if isPrivate {
+                try PrivateFileStorage.writePrivateFile(recordsIndexData, to: recordsIndexURL, hardenDirectory: false)
+            } else {
+                try recordsIndexData.write(to: recordsIndexURL, options: .atomic)
+            }
 
             let collectionCounts = Dictionary(grouping: snapshot.records, by: \.collection)
                 .mapValues(\.count)
@@ -731,7 +748,11 @@ public struct BackupService: Sendable {
                 BackupManifest.manifestFilename,
                 isDirectory: false
             )
-            try manifestData.write(to: manifestURL, options: .atomic)
+            if isPrivate {
+                try PrivateFileStorage.writePrivateFile(manifestData, to: manifestURL, hardenDirectory: false)
+            } else {
+                try manifestData.write(to: manifestURL, options: .atomic)
+            }
 
             let timestamp = Self.formatPackageTimestamp(createdAt)
             var candidateName = "\(sanitizedBaseName)-\(timestamp).\(BackupManifest.packageExtension)"
