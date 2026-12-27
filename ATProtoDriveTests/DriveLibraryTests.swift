@@ -189,6 +189,82 @@ struct DriveLibraryTests {
         #expect(!DriveThumbnails.supports(inert))
     }
 
+    @MainActor @Test func duplicateInRecentAndStarredSavesOneRevisionPerSelection() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        var catalog = try await library.disk.load()
+        let names: Set<String> = ["August checklist.txt", "Site outline.md"]
+        let files = catalog.items.values.filter { names.contains($0.name) }
+        let ids = Set(files.map(\.id))
+        let parents = Set(files.map(\.parent))
+        #expect(parents.count == 2)
+        try catalog.star(ids, value: true)
+        _ = try await library.disk.save(catalog)
+        let model = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await model.load()
+        for section in [DriveSection.recent, .starred] {
+            model.navigate(to: nil, section: section)
+            model.selection = ids
+            let revision = model.catalog.revision
+            model.duplicate()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while model.busy != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            let saved = try await library.disk.load()
+            #expect(model.problem == nil)
+            #expect(saved.revision == revision + 1)
+            #expect(model.selection.isDisjoint(with: ids))
+            #expect(model.selection.count == 2)
+            #expect(Set(model.selection.compactMap { saved.items[$0] }.map(\.parent)) == parents)
+        }
+    }
+
+    @Test func duplicateResolvesNamesPerParentWithoutFlatteningResults() throws {
+        var catalog = DriveCatalog()
+        let a = try catalog.createFolder(named: "A", parent: nil)
+        let b = try catalog.createFolder(named: "B", parent: nil)
+        let originals = [nil, a, b].map { parent in
+            DriveItem(parent: parent, name: "Report.txt", kind: .file,
+                      versions: [DriveVersion(size: 0, blocks: []), DriveVersion(size: 0, blocks: [])])
+        }
+        for item in originals { try catalog.insert(item) }
+        _ = try catalog.createFolder(named: "REPORT (2).txt", parent: a)
+        try catalog.star([originals[1].id], value: true)
+        let before = catalog
+        let copies = try catalog.duplicateBesideOriginals(Set(originals.map(\.id)))
+        #expect(copies.count == 3)
+        #expect(catalog.items.count == before.items.count + 3)
+        for original in originals {
+            let source = try #require(before.items[original.id])
+            let copy = try #require(copies.compactMap { catalog.items[$0] }.first { $0.parent == source.parent })
+            #expect(copy.name == (source.parent == a ? "Report (3).txt" : "Report (2).txt"))
+            #expect(copy.id != source.id)
+            #expect(copy.starred == source.starred)
+            #expect(copy.versions == source.versions)
+            #expect(catalog.items[source.id] == source)
+        }
+    }
+
+    @Test func duplicateCopiesOverlappingSubtreesOnceAndSkipsTrash() throws {
+        var catalog = DriveCatalog()
+        let parent = try catalog.createFolder(named: "Projects", parent: nil)
+        let work = try catalog.createFolder(named: "Work", parent: parent)
+        let child = try catalog.createFolder(named: "Drafts", parent: work)
+        let old = try catalog.createFolder(named: "Old", parent: work)
+        _ = try catalog.createFolder(named: "Hidden", parent: old)
+        try catalog.trash([old])
+        let before = catalog
+        #expect(throws: DriveError.missing) { try catalog.duplicateBesideOriginals([child, old]) }
+        #expect(catalog == before)
+        let copies = try catalog.duplicateBesideOriginals([work, child])
+        #expect(copies.count == 1)
+        #expect(catalog.items.count == before.items.count + 2)
+        let copy = try #require(copies.first.flatMap { catalog.items[$0] })
+        #expect(copy.name == "Work (2)" && copy.parent == parent)
+        #expect(catalog.items.values.contains { $0.parent == copy.id && $0.name == "Drafts" && $0.id != child })
+    }
+
     @Test func projectionResolvesCollidingNamesWithoutSharingOtherFolders() throws {
         var catalog = DriveCatalog()
         let first = try catalog.createFolder(named: "A", parent: nil)
