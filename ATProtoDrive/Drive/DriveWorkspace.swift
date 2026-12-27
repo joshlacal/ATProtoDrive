@@ -155,11 +155,18 @@ struct DriveWorkspace: View {
                     guard let accountID else { return }
                     Task { await finderController?.handleVaultUnlocked(did: accountID) }
                 }
+                model.onVaultLocked = { [weak finderController] accountID in
+                    guard let accountID else { return }
+                    await finderController?.handleVaultLocked(did: accountID)
+                }
                 model.onTeamLocalChange = { [weak finderController] spaceURI in
                     finderController?.notifyLocalChange(teamSpaceURI: spaceURI)
                 }
                 model.onTeamVaultUnlocked = { [weak finderController] spaceURI in
                     Task { await finderController?.handleVaultUnlocked(teamSpaceURI: spaceURI) }
+                }
+                model.onTeamVaultLocked = { [weak finderController] spaceURI in
+                    await finderController?.handleVaultLocked(teamSpaceURI: spaceURI)
                 }
             }
             await model.load()
