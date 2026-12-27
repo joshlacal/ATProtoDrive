@@ -1,7 +1,7 @@
 //! Read-only recovery for v1 Drive archives. The Mac app owns the writer.
 //! Authenticate every frame and the end marker before creating any plaintext.
 use crate::{HEADER_LEN, MAGIC, MAX_FRAME, OVERHEAD, transform};
-use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with};
+use rustix::fs::{CWD, Mode, OFlags, RenameFlags, open, renameat_with, statvfs};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,6 +18,10 @@ use zeroize::Zeroizing;
 const INDEX_LIMIT: usize = 32 * 1024 * 1024;
 const BLOCK: usize = 384 * 1024;
 const MAX_REFS: usize = 400_000;
+const MAX_EXPANDED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const EXPANSION_BASELINE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_EXPANSION_FACTOR: u64 = 16;
+const FREE_SPACE_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
 const MAC_REFERENCE_DATE: f64 = 978_307_200.0;
 
 fn invalid() -> io::Error {
@@ -25,6 +29,91 @@ fn invalid() -> io::Error {
         io::ErrorKind::InvalidData,
         "Invalid backup or recovery code",
     )
+}
+
+fn expansion_limit_error(expanded_bytes: u64, limit_bytes: u64) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "Backup exceeds the maximum expanded output limit ({expanded_bytes} bytes > {limit_bytes} bytes)"
+        ),
+    )
+}
+
+fn amplification_limit_error(
+    expanded_bytes: u64,
+    unique_bytes: u64,
+    limit_bytes: u64,
+) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "Backup exceeds the deduplication expansion limit ({expanded_bytes} expanded bytes from {unique_bytes} unique bytes; maximum {limit_bytes} bytes)"
+        ),
+    )
+}
+
+fn insufficient_space_error(
+    required_bytes: u64,
+    available_bytes: u64,
+    headroom_bytes: u64,
+) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::StorageFull,
+        format!(
+            "Not enough free space at the destination ({required_bytes} bytes needed including {headroom_bytes} bytes headroom, {available_bytes} bytes available)"
+        ),
+    )
+}
+
+fn validate_expansion(
+    expanded_bytes: u64,
+    unique_bytes: u64,
+    max_expanded_bytes: u64,
+    baseline_bytes: u64,
+    max_factor: u64,
+) -> io::Result<()> {
+    if expanded_bytes > max_expanded_bytes {
+        return Err(expansion_limit_error(expanded_bytes, max_expanded_bytes));
+    }
+    let ratio_limit = unique_bytes.saturating_mul(max_factor).max(baseline_bytes);
+    if expanded_bytes > ratio_limit {
+        return Err(amplification_limit_error(
+            expanded_bytes,
+            unique_bytes,
+            ratio_limit,
+        ));
+    }
+    Ok(())
+}
+
+fn available_disk_space(path: &Path) -> io::Result<u64> {
+    let stats = statvfs(path)?;
+    let unit = if stats.f_frsize > 0 {
+        stats.f_frsize
+    } else {
+        stats.f_bsize
+    };
+    Ok(stats.f_bavail.saturating_mul(unit))
+}
+
+fn check_free_space(
+    available_bytes: u64,
+    expanded_bytes: u64,
+    headroom_bytes: u64,
+    max_expanded_bytes: u64,
+) -> io::Result<()> {
+    let required = expanded_bytes
+        .checked_add(headroom_bytes)
+        .ok_or_else(|| expansion_limit_error(expanded_bytes, max_expanded_bytes))?;
+    if available_bytes < required {
+        return Err(insufficient_space_error(
+            required,
+            available_bytes,
+            headroom_bytes,
+        ));
+    }
+    Ok(())
 }
 
 fn require(ok: bool) -> io::Result<()> {
@@ -94,6 +183,7 @@ struct Plan {
     parts: BTreeMap<String, Part>,
     // Only active items are extracted. Sort by depth so parents always exist.
     active: Vec<(usize, usize)>,
+    unique_bytes: u64,
     summary: Summary,
 }
 
@@ -111,7 +201,7 @@ impl Plan {
         };
         let mut by_id = HashMap::new();
         let mut names = HashSet::new();
-        let mut refs = 0;
+        let mut refs: usize = 0;
         let mut parts = BTreeMap::new();
         for (index, item) in entries.iter().enumerate() {
             require(by_id.insert(item.id, index).is_none())?;
@@ -134,7 +224,7 @@ impl Plan {
                     ids.insert(version.id)
                         && version.size.div_ceil(BLOCK as u64) == version.blocks.len() as u64,
                 )?;
-                refs += version.blocks.len();
+                refs = refs.checked_add(version.blocks.len()).ok_or_else(invalid)?;
                 require(refs <= MAX_REFS)?;
                 for (i, key) in version.blocks.iter().enumerate() {
                     require(
@@ -143,7 +233,9 @@ impl Plan {
                                 .bytes()
                                 .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
                     )?;
-                    let size = (version.size as usize - i * BLOCK).min(BLOCK);
+                    let offset = (i as u64).checked_mul(BLOCK as u64).ok_or_else(invalid)?;
+                    let remaining = version.size.checked_sub(offset).ok_or_else(invalid)?;
+                    let size = remaining.min(BLOCK as u64) as usize;
                     let entry = parts.entry(key.clone()).or_insert(Part {
                         size,
                         offset: 0,
@@ -154,6 +246,8 @@ impl Plan {
             }
         }
         let mut active = Vec::new();
+        let mut active_parts = HashSet::new();
+        let mut unique_bytes: u64 = 0;
         for (index, item) in entries.iter().enumerate() {
             let mut next = item.parent;
             let mut depth = 1;
@@ -169,18 +263,38 @@ impl Plan {
                 active.push((depth, index));
                 if let Some(version) = item.versions.last() {
                     summary.files += 1;
-                    summary.bytes += version.size;
+                    summary.bytes = summary
+                        .bytes
+                        .checked_add(version.size)
+                        .ok_or_else(|| expansion_limit_error(u64::MAX, MAX_EXPANDED_BYTES))?;
+                    for key in &version.blocks {
+                        if active_parts.insert(key.as_str()) {
+                            let part = parts.get(key).ok_or_else(invalid)?;
+                            unique_bytes =
+                                unique_bytes.checked_add(part.size as u64).ok_or_else(|| {
+                                    expansion_limit_error(u64::MAX, MAX_EXPANDED_BYTES)
+                                })?;
+                        }
+                    }
                 } else {
                     summary.folders += 1;
                 }
             }
         }
+        validate_expansion(
+            summary.bytes,
+            unique_bytes,
+            MAX_EXPANDED_BYTES,
+            EXPANSION_BASELINE_BYTES,
+            MAX_EXPANSION_FACTOR,
+        )?;
         active.sort_unstable();
         Ok(Self {
             entries,
             by_id,
             parts,
             active,
+            unique_bytes,
             summary,
         })
     }
@@ -264,12 +378,41 @@ impl Reader<'_> {
     }
 
     fn extract(&mut self, plan: &Plan, output: &Path) -> io::Result<()> {
+        self.extract_with_limits(
+            plan,
+            output,
+            MAX_EXPANDED_BYTES,
+            EXPANSION_BASELINE_BYTES,
+            MAX_EXPANSION_FACTOR,
+            FREE_SPACE_HEADROOM_BYTES,
+            available_disk_space,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn extract_with_limits(
+        &mut self,
+        plan: &Plan,
+        output: &Path,
+        max_expanded_bytes: u64,
+        baseline_bytes: u64,
+        max_factor: u64,
+        headroom_bytes: u64,
+        available_space: impl Fn(&Path) -> io::Result<u64>,
+    ) -> io::Result<()> {
         if plan.active.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "No current files or folders to extract",
             ));
         }
+        validate_expansion(
+            plan.summary.bytes,
+            plan.unique_bytes,
+            max_expanded_bytes,
+            baseline_bytes,
+            max_factor,
+        )?;
         let parent = output
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -281,10 +424,17 @@ impl Reader<'_> {
                 "Choose a new output directory",
             ));
         }
+        check_free_space(
+            available_space(parent)?,
+            plan.summary.bytes,
+            headroom_bytes,
+            max_expanded_bytes,
+        )?;
         let mut stage = tempfile::Builder::new()
             .prefix(".atd-recover-")
             .permissions(Permissions::from_mode(0o700))
             .tempdir_in(parent)?;
+        let mut written: u64 = 0;
         for &(_, index) in &plan.active {
             let item = &plan.entries[index];
             let path = plan.path(stage.path(), item);
@@ -298,7 +448,15 @@ impl Reader<'_> {
                     let part = plan.parts.get(key).ok_or_else(invalid)?;
                     self.file.seek(SeekFrom::Start(part.offset))?;
                     self.ordinal = part.ordinal;
-                    file.write_all(&self.content(key, part.size)?)?;
+                    let block = self.content(key, part.size)?;
+                    let next_written = written
+                        .checked_add(block.len() as u64)
+                        .ok_or_else(|| expansion_limit_error(u64::MAX, max_expanded_bytes))?;
+                    if next_written > plan.summary.bytes || next_written > max_expanded_bytes {
+                        return Err(expansion_limit_error(next_written, max_expanded_bytes));
+                    }
+                    file.write_all(&block)?;
+                    written = next_written;
                 }
                 file.set_modified(timestamp(version.date)?)?;
                 file.sync_all()?;

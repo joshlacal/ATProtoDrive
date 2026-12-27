@@ -1,4 +1,6 @@
+import CoreServices
 import CryptoKit
+import Darwin
 import Foundation
 import UniformTypeIdentifiers
 
@@ -11,6 +13,7 @@ public enum BlobPayloadError: Error, LocalizedError, Equatable, Sendable {
     case blobNotFound(cid: String)
     case httpError(statusCode: Int)
     case activeFormatDownloadOnly(mimeType: String)
+    case quarantineFailed(path: String, reason: String)
     case transportError(String)
 
     public var errorDescription: String? {
@@ -30,7 +33,9 @@ public enum BlobPayloadError: Error, LocalizedError, Equatable, Sendable {
         case .httpError(let statusCode):
             return "Blob fetch failed with HTTP status \(statusCode)."
         case .activeFormatDownloadOnly(let mimeType):
-            return "Active web format (\(mimeType)) cannot be previewed directly. Use Download… to save it safely."
+            return "Format (\(mimeType)) is download-only and cannot be previewed directly. Use Download… to save it safely."
+        case .quarantineFailed(let path, let reason):
+            return "Could not apply macOS quarantine attribute to preview file (\(path)): \(reason)."
         case .transportError(let summary):
             return "Blob transport error: \(summary)"
         }
@@ -140,8 +145,13 @@ public actor BlobPayloadService {
             .appendingPathComponent("PublicBlobPreviews", isDirectory: true)
     }
 
+    public static let quarantineAttributeName = "com.apple.quarantine"
+
+    typealias QuarantineApplier = @Sendable (URL) throws -> Void
+
     private let transport: BlobPayloadTransport
     private let previewRootDirectory: URL
+    private let applyQuarantine: QuarantineApplier
 
     public init(
         previewRootDirectory: URL = BlobPayloadService.defaultPreviewRootDirectory,
@@ -149,6 +159,17 @@ public actor BlobPayloadService {
     ) {
         self.previewRootDirectory = previewRootDirectory
         self.transport = transport
+        self.applyQuarantine = BlobPayloadService.applyQuarantineAttribute(to:)
+    }
+
+    init(
+        previewRootDirectory: URL = BlobPayloadService.defaultPreviewRootDirectory,
+        applyQuarantine: @escaping QuarantineApplier,
+        transport: @escaping BlobPayloadTransport = BlobPayloadService.liveAnonymousTransport
+    ) {
+        self.previewRootDirectory = previewRootDirectory
+        self.transport = transport
+        self.applyQuarantine = applyQuarantine
     }
 
     /// Unauthenticated ephemeral `URLSession` transport that sends zero OAuth tokens,
@@ -261,7 +282,7 @@ public actor BlobPayloadService {
     }
 
     /// Computes the qualified temp preview file path:
-    /// `<previewRootDirectory>/<sanitizedDID>/<cid>.<ext>` (or `<cid>` when extension is unknown).
+    /// `<previewRootDirectory>/<sanitizedDID>/<cid>.<ext>` (or `<cid>` when extension is not allowlisted).
     public func previewFileURL(
         for locator: BlobLocator,
         mimeType: String?
@@ -272,7 +293,7 @@ public actor BlobPayloadService {
         let sanitizedDID = Self.sanitizedPathComponent(did)
         let sanitizedCID = Self.sanitizedPathComponent(locator.cid)
         let filename: String
-        if let ext = Self.fileExtension(forMIMEType: mimeType), !ext.isEmpty {
+        if let ext = Self.safePreviewFileExtension(forMIMEType: mimeType), !ext.isEmpty {
             filename = "\(sanitizedCID).\(ext)"
         } else {
             filename = sanitizedCID
@@ -282,10 +303,12 @@ public actor BlobPayloadService {
             .appendingPathComponent(filename, isDirectory: false)
     }
 
-    /// Fetches, CID-verifies, and atomically writes a public blob into the qualified preview directory.
+    /// Fetches, CID-verifies, quarantines, and atomically writes a public blob into the qualified preview directory.
     ///
-    /// Active web formats (`text/html`, `application/xhtml+xml`, `image/svg+xml`) are rejected
-    /// by default so previews never render untrusted active content.
+    /// Only allowlisted passive formats (`isSafePreviewFormat(mimeType:)`) are previewable by default;
+    /// both untrusted record metadata (when present) and the verified HTTP `Content-Type` header must
+    /// match the allowlist and agree on canonical type. Every materialized preview file receives
+    /// `com.apple.quarantine` before returning, failing closed if quarantine cannot be applied.
     public func materializePreview(
         for locator: BlobLocator,
         mimeType: String? = nil,
@@ -299,17 +322,25 @@ public actor BlobPayloadService {
         let requestedMIME = Self.normalizedMIMEType(mimeType)
         if !allowActiveFormats,
            let requestedMIME,
-           Self.isActiveDownloadOnlyFormat(mimeType: requestedMIME) {
+           !Self.isSafePreviewFormat(mimeType: requestedMIME) {
             throw BlobPayloadError.activeFormatDownloadOnly(mimeType: requestedMIME)
         }
 
         let verified = try await fetchVerifiedBlob(locator, onProgress: onProgress)
-        let effectiveMIME = requestedMIME ?? verified.contentType
+        let verifiedMIME = verified.contentType
 
-        if !allowActiveFormats,
-           let effectiveMIME,
-           Self.isActiveDownloadOnlyFormat(mimeType: effectiveMIME) {
-            throw BlobPayloadError.activeFormatDownloadOnly(mimeType: effectiveMIME)
+        let effectiveMIME: String?
+        if allowActiveFormats {
+            effectiveMIME = verifiedMIME ?? requestedMIME
+        } else {
+            guard let verifiedMIME, Self.isSafePreviewFormat(mimeType: verifiedMIME) else {
+                throw BlobPayloadError.activeFormatDownloadOnly(mimeType: verifiedMIME ?? "unknown")
+            }
+            if let requestedMIME,
+               Self.canonicalPreviewMIMEType(requestedMIME) != Self.canonicalPreviewMIMEType(verifiedMIME) {
+                throw BlobPayloadError.activeFormatDownloadOnly(mimeType: verifiedMIME)
+            }
+            effectiveMIME = verifiedMIME
         }
 
         let targetURL = try previewFileURL(for: locator, mimeType: effectiveMIME)
@@ -323,6 +354,12 @@ public actor BlobPayloadService {
         }
         try verified.data.write(to: targetURL, options: [.atomic])
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
+        do {
+            try applyQuarantine(targetURL)
+        } catch {
+            try? FileManager.default.removeItem(at: targetURL)
+            throw error
+        }
 
         return BlobPreviewResult(
             locator: locator,
@@ -330,6 +367,41 @@ public actor BlobPayloadService {
             contentType: effectiveMIME,
             verification: verified.verification
         )
+    }
+
+    /// Applies the standard macOS `com.apple.quarantine` extended attribute to a materialized preview file
+    /// using LaunchServices `quarantineProperties` (sandbox-compatible) and verifies persistence.
+    public static func applyQuarantineAttribute(to fileURL: URL) throws {
+        var targetURL = fileURL
+        var resourceValues = URLResourceValues()
+        resourceValues.quarantineProperties = [
+            kLSQuarantineAgentNameKey as String: "ATProtoDrive",
+            kLSQuarantineAgentBundleIdentifierKey as String: Bundle.main.bundleIdentifier ?? "blue.catbird.atprotodrive",
+            kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String
+        ]
+        do {
+            try targetURL.setResourceValues(resourceValues)
+        } catch {
+            throw BlobPayloadError.quarantineFailed(
+                path: fileURL.path,
+                reason: error.localizedDescription
+            )
+        }
+
+        let xattrSize = fileURL.withUnsafeFileSystemRepresentation { path -> Int in
+            guard let path else { return -1 }
+            return getxattr(path, quarantineAttributeName, nil, 0, 0, 0)
+        }
+        guard xattrSize > 0 else {
+            let code = errno
+            let reason = code != 0
+                ? "\(String(cString: strerror(code))) (errno \(code))"
+                : "quarantine attribute not persisted"
+            throw BlobPayloadError.quarantineFailed(
+                path: fileURL.path,
+                reason: reason
+            )
+        }
     }
 
     /// Fetches, CID-verifies, and atomically writes a public blob to a user-selected `destinationURL`
@@ -474,32 +546,70 @@ public actor BlobPayloadService {
         return Data(bytes[offset ..< (offset + 32)])
     }
 
-    public static func isActiveDownloadOnlyFormat(mimeType: String?) -> Bool {
+    private static let safeInlineImageMIMETypes: Set<String> = [
+        "image/png",
+        "image/jpeg",
+        "image/jpg",
+        "image/gif",
+        "image/webp",
+        "image/tiff",
+        "image/bmp",
+        "image/heic",
+        "image/avif"
+    ]
+
+    private static let safePreviewExtensions: [String: String] = [
+        "image/png": "png",
+        "image/jpeg": "jpg",
+        "image/jpg": "jpg",
+        "image/gif": "gif",
+        "image/webp": "webp",
+        "image/tiff": "tiff",
+        "image/bmp": "bmp",
+        "image/heic": "heic",
+        "image/avif": "avif",
+        "application/pdf": "pdf",
+        "text/plain": "txt",
+        "audio/mpeg": "mp3",
+        "audio/wav": "wav",
+        "audio/ogg": "ogg",
+        "audio/mp4": "m4a",
+        "video/mp4": "mp4",
+        "video/quicktime": "mov",
+        "video/webm": "webm"
+    ]
+
+    public static func isSafePreviewFormat(mimeType: String?) -> Bool {
         guard let normalized = normalizedMIMEType(mimeType) else { return false }
-        return normalized == "text/html"
-            || normalized == "application/xhtml+xml"
-            || normalized == "image/svg+xml"
+        return safePreviewExtensions[normalized] != nil
+    }
+
+    public static func isActiveDownloadOnlyFormat(mimeType: String?) -> Bool {
+        !isSafePreviewFormat(mimeType: mimeType)
+    }
+
+    /// Returns `true` when `mimeType` is known (non-empty) and outside the safe-preview allowlist.
+    ///
+    /// Used by UI pre-checks so blobs without scanned record metadata (`mimeType == nil`) can still
+    /// request a preview, while `materializePreview` fails closed unless the verified HTTP
+    /// `Content-Type` header is allowlisted.
+    public static func isKnownDownloadOnlyFormat(mimeType: String?) -> Bool {
+        guard let normalized = normalizedMIMEType(mimeType) else { return false }
+        return !isSafePreviewFormat(mimeType: normalized)
+    }
+
+    public static func safePreviewFileExtension(forMIMEType mimeType: String?) -> String? {
+        guard let normalized = normalizedMIMEType(mimeType) else { return nil }
+        return safePreviewExtensions[normalized]
     }
 
     public static func isInlinePreviewableImage(mimeType: String?) -> Bool {
-        guard let normalized = normalizedMIMEType(mimeType),
-              !isActiveDownloadOnlyFormat(mimeType: normalized) else {
-            return false
-        }
-        if let utType = UTType(mimeType: normalized) {
-            return utType.conforms(to: .image) && !utType.conforms(to: .svg)
-        }
-        return [
-            "image/png",
-            "image/jpeg",
-            "image/jpg",
-            "image/gif",
-            "image/webp",
-            "image/tiff",
-            "image/bmp",
-            "image/heic",
-            "image/avif"
-        ].contains(normalized)
+        guard let normalized = normalizedMIMEType(mimeType) else { return false }
+        return safeInlineImageMIMETypes.contains(normalized)
+    }
+
+    private static func canonicalPreviewMIMEType(_ normalized: String) -> String {
+        normalized == "image/jpg" ? "image/jpeg" : normalized
     }
 
     public static func normalizedMIMEType(_ raw: String?) -> String? {

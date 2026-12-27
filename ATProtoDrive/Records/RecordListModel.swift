@@ -71,7 +71,57 @@ public struct RecordRow: Identifiable, Hashable, Sendable {
     }
 }
 
+public enum BlobFileHelperError: Error, LocalizedError, Equatable, Sendable {
+    case invalidFilenameComponent(String)
+    case destinationOutsideDirectory(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidFilenameComponent(let value):
+            return "Invalid blob filename component: '\(value)'."
+        case .destinationOutsideDirectory(let path):
+            return "Refusing to write temporary blob outside target directory: '\(path)'."
+        }
+    }
+}
+
 public enum BlobFileHelper {
+    private static func isSafeSingleComponent(_ value: String) -> Bool {
+        guard !value.isEmpty, value != ".", value != ".." else {
+            return false
+        }
+        guard !value.contains("/"),
+              !value.contains("\\"),
+              !value.contains("\0"),
+              !value.contains(".."),
+              !value.contains(":") else {
+            return false
+        }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "a" && scalar <= "z")
+                || (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "0" && scalar <= "9")
+                || scalar == "-"
+                || scalar == "_"
+        }
+    }
+
+    private static func isSafeExtension(_ value: String) -> Bool {
+        guard !value.isEmpty else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "a" && scalar <= "z")
+                || (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "0" && scalar <= "9")
+        }
+    }
+
+    private static func normalizedDirectoryPath(_ url: URL) -> String {
+        let path = url.path
+        if path.hasSuffix("/") && path != "/" {
+            return String(path.dropLast())
+        }
+        return path
+    }
     public static func fileExtension(forMimeType mimeType: String?) -> String? {
         guard let mimeType = mimeType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !mimeType.isEmpty else {
@@ -107,10 +157,11 @@ public enum BlobFileHelper {
     }
 
     public static func suggestedFilename(cid: String, mimeType: String?) -> String {
-        if let ext = fileExtension(forMimeType: mimeType), !ext.isEmpty {
-            return "\(cid).\(ext)"
+        let safeBase = isSafeSingleComponent(cid) ? cid : "blob"
+        if let ext = fileExtension(forMimeType: mimeType), isSafeExtension(ext) {
+            return "\(safeBase).\(ext)"
         }
-        return cid
+        return safeBase
     }
 
     public static func writeTempFile(
@@ -119,12 +170,38 @@ public enum BlobFileHelper {
         data: Data,
         directory: URL = FileManager.default.temporaryDirectory
     ) throws -> URL {
+        guard isSafeSingleComponent(cid) else {
+            throw BlobFileHelperError.invalidFilenameComponent(cid)
+        }
         let filename = suggestedFilename(cid: cid, mimeType: mimeType)
-        let fileURL = directory.appendingPathComponent(filename)
-        let standardizedPath = directory.standardizedFileURL.path
+        guard !filename.isEmpty,
+              filename != ".",
+              filename != "..",
+              !filename.contains("/"),
+              !filename.contains("\\"),
+              !filename.contains("\0"),
+              !filename.contains("..") else {
+            throw BlobFileHelperError.invalidFilenameComponent(filename)
+        }
+
+        let canonicalDirectory = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let candidateURL = canonicalDirectory.appendingPathComponent(filename, isDirectory: false)
+        if (try? FileManager.default.destinationOfSymbolicLink(atPath: candidateURL.path)) != nil {
+            throw BlobFileHelperError.destinationOutsideDirectory(candidateURL.path)
+        }
+
+        let canonicalFileURL = candidateURL.standardizedFileURL.resolvingSymlinksInPath()
+        let canonicalParent = canonicalFileURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+
+        guard canonicalFileURL.lastPathComponent == filename,
+              normalizedDirectoryPath(canonicalParent) == normalizedDirectoryPath(canonicalDirectory) else {
+            throw BlobFileHelperError.destinationOutsideDirectory(canonicalFileURL.path)
+        }
+
+        let standardizedPath = canonicalDirectory.path
         let isSharedSystemTemp = standardizedPath == "/tmp" || standardizedPath == "/private/tmp"
-        try PrivateFileStorage.writePrivateFile(data, to: fileURL, hardenDirectory: !isSharedSystemTemp)
-        return fileURL
+        try PrivateFileStorage.writePrivateFile(data, to: canonicalFileURL, hardenDirectory: !isSharedSystemTemp)
+        return canonicalFileURL
     }
 
     /// Atomically writes blob data to a user-selected target URL while properly managing security-scoped resource access.
@@ -896,7 +973,7 @@ public final class RecordListModel {
                             size = s
                         }
                     }
-                    if let cid = cidStr {
+                    if let cid = validatedCIDString(cidStr) {
                         entries.append(BlobRefEntry(cid: cid, mimeType: mime, size: size))
                     }
                 }
@@ -948,7 +1025,7 @@ public final class RecordListModel {
                 }
                 let mime = dict["mimeType"] as? String
                 let size = dict["size"] as? Int
-                if let cid = cidStr {
+                if let cid = validatedCIDString(cidStr) {
                     results.append(BlobRefEntry(cid: cid, mimeType: mime, size: size))
                 }
             }
@@ -961,6 +1038,13 @@ public final class RecordListModel {
             }
         }
         return results
+    }
+
+    nonisolated private static func validatedCIDString(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty, let parsed = try? CID.parse(raw) else {
+            return nil
+        }
+        return parsed.string
     }
 
     /// Extracts blob references (CIDs / links) from a JSON string or value container where `$type` or type indicates blob.
@@ -1093,8 +1177,10 @@ public final class RecordListModel {
     }
 
     /// Pure pipeline helper that decides and executes the own-vs-foreign repo path for blob retrieval:
+    /// - Validates `cid` as a canonical raw CIDv1 SHA-256 before performing any network fetch
     /// - Own repo: uses `clientGetBlob`
-    /// - Foreign repo: uses `resolveDIDToPDS` + MAC-verified `credentialGet`, then full STAR verification
+    /// - Foreign repo: uses `resolveDIDToPDS` + MAC-verified `credentialGet`
+    /// - Verifies returned bytes against `cid` via `BlobPayloadService.verify`
     nonisolated public static func getBlobPipeline(
         space: SpaceItem,
         repo: RepoEntry,
@@ -1104,6 +1190,8 @@ public final class RecordListModel {
         resolveDIDToPDS: @Sendable (_ did: String) async throws -> URL,
         credentialGet: @Sendable (_ url: URL, _ space: SpaceRef) async throws -> (responseCode: Int, data: Data)
     ) async throws -> Data {
+        _ = try BlobPayloadService.extractRawSHA256Digest(from: cid)
+
         let isOwnRepo = (repo.did == accountDID)
 
         if isOwnRepo {
@@ -1125,6 +1213,7 @@ public final class RecordListModel {
                     statusCode: responseCode
                 )
             }
+            _ = try BlobPayloadService.verify(data: data, expectedCID: cid)
             return data
         } else {
             let pdsURL = try await resolveDIDToPDS(repo.did)
@@ -1147,6 +1236,7 @@ public final class RecordListModel {
                     statusCode: responseCode
                 )
             }
+            _ = try BlobPayloadService.verify(data: data, expectedCID: cid)
             return data
         }
     }

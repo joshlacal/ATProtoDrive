@@ -321,8 +321,8 @@ struct RecordListModelPipelineTests {
             accountDID: "did:plc:alice123"
         )
         let ownRepo = RepoEntry(did: "did:plc:alice123", rev: "rev1", hash: "hash1")
-        let targetCID = "bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a"
         let expectedData = Data("hello blob data".utf8)
+        let targetCID = CID.fromBlob(expectedData).string
 
         let clientGetBlobCalled = TestCallTracker()
         let didResolverCalled = TestCallTracker()
@@ -365,8 +365,8 @@ struct RecordListModelPipelineTests {
             accountDID: "did:plc:alice123"
         )
         let foreignRepo = RepoEntry(did: "did:plc:bob456", rev: "rev1", hash: "hash1")
-        let targetCID = "bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a"
         let expectedData = Data("foreign blob content".utf8)
+        let targetCID = CID.fromBlob(expectedData).string
 
         let clientGetBlobCalled = TestCallTracker()
         let didResolverCalled = TestCallTracker()
@@ -461,6 +461,189 @@ struct RecordListModelPipelineTests {
         #expect(tempURL.lastPathComponent == "bafytesttemp123.txt")
         let readBack = try Data(contentsOf: tempURL)
         #expect(readBack == testData)
+    }
+
+    @Test("getBlobPipeline rejects invalid and unsupported CIDs before any network call")
+    func testGetBlobPipelineRejectsInvalidAndUnsupportedCIDs() async throws {
+        let spaceItem = try SpaceItem(
+            uriString: "at:space/did:plc:space1/com.atproto.feed/main",
+            accountDID: "did:plc:alice123"
+        )
+        let ownRepo = RepoEntry(did: "did:plc:alice123", rev: "rev1", hash: "hash1")
+        let foreignRepo = RepoEntry(did: "did:plc:bob456", rev: "rev1", hash: "hash1")
+        let dagCBORCID = CID.fromDAGCBOR(Data("dag-cbor".utf8)).string
+
+        let clientGetBlobCalled = TestCallTracker()
+        let didResolverCalled = TestCallTracker()
+        let credentialGetCalled = TestCallTracker()
+
+        for repo in [ownRepo, foreignRepo] {
+            for badCID in ["../accounts.json", "foo/bar", "not-a-cid", ""] {
+                do {
+                    _ = try await RecordListModel.getBlobPipeline(
+                        space: spaceItem,
+                        repo: repo,
+                        cid: badCID,
+                        accountDID: "did:plc:alice123",
+                        clientGetBlob: { _ in
+                            await clientGetBlobCalled.record(cursor: nil)
+                            return (200, Data("unexpected".utf8))
+                        },
+                        resolveDIDToPDS: { _ in
+                            await didResolverCalled.record(cursor: nil)
+                            return URL(string: "https://bob.pds.place")!
+                        },
+                        credentialGet: { _, _ in
+                            await credentialGetCalled.record(cursor: nil)
+                            return (200, Data("unexpected".utf8))
+                        }
+                    )
+                    Issue.record("Expected invalidCID error for '\(badCID)'")
+                } catch let error as BlobPayloadError {
+                    guard case .invalidCID = error else {
+                        Issue.record("Expected invalidCID for '\(badCID)', got \(error)")
+                        continue
+                    }
+                }
+            }
+
+            do {
+                _ = try await RecordListModel.getBlobPipeline(
+                    space: spaceItem,
+                    repo: repo,
+                    cid: dagCBORCID,
+                    accountDID: "did:plc:alice123",
+                    clientGetBlob: { _ in
+                        await clientGetBlobCalled.record(cursor: nil)
+                        return (200, Data("unexpected".utf8))
+                    },
+                    resolveDIDToPDS: { _ in
+                        await didResolverCalled.record(cursor: nil)
+                        return URL(string: "https://bob.pds.place")!
+                    },
+                    credentialGet: { _, _ in
+                        await credentialGetCalled.record(cursor: nil)
+                        return (200, Data("unexpected".utf8))
+                    }
+                )
+                Issue.record("Expected unsupportedCID error for DAG-CBOR CID")
+            } catch let error as BlobPayloadError {
+                guard case .unsupportedCID = error else {
+                    Issue.record("Expected unsupportedCID for DAG-CBOR CID, got \(error)")
+                    continue
+                }
+            }
+        }
+
+        #expect(await clientGetBlobCalled.count == 0)
+        #expect(await didResolverCalled.count == 0)
+        #expect(await credentialGetCalled.count == 0)
+    }
+
+    @Test("getBlobPipeline rejects SHA-256 digest mismatches for own and foreign repos")
+    func testGetBlobPipelineRejectsDigestMismatch() async throws {
+        let spaceItem = try SpaceItem(
+            uriString: "at:space/did:plc:space1/com.atproto.feed/main",
+            accountDID: "did:plc:alice123"
+        )
+        let ownRepo = RepoEntry(did: "did:plc:alice123", rev: "rev1", hash: "hash1")
+        let foreignRepo = RepoEntry(did: "did:plc:bob456", rev: "rev1", hash: "hash1")
+
+        let authenticData = Data("authentic blob bytes".utf8)
+        let tamperedData = Data("tampered blob bytes!".utf8)
+        let expectedCID = CID.fromBlob(authenticData).string
+
+        for repo in [ownRepo, foreignRepo] {
+            do {
+                _ = try await RecordListModel.getBlobPipeline(
+                    space: spaceItem,
+                    repo: repo,
+                    cid: expectedCID,
+                    accountDID: "did:plc:alice123",
+                    clientGetBlob: { _ in (200, tamperedData) },
+                    resolveDIDToPDS: { _ in URL(string: "https://bob.pds.place")! },
+                    credentialGet: { _, _ in (200, tamperedData) }
+                )
+                Issue.record("Expected cidDigestMismatch for repo \(repo.did)")
+            } catch let error as BlobPayloadError {
+                guard case .cidDigestMismatch(let cid, _, _) = error else {
+                    Issue.record("Expected cidDigestMismatch for repo \(repo.did), got \(error)")
+                    continue
+                }
+                #expect(cid == expectedCID)
+            }
+        }
+    }
+
+    @Test("BlobFileHelper.suggestedFilename sanitizes path traversal, separators, and NUL bytes")
+    func testBlobFileHelperSuggestedFilenameSanitizesTraversal() {
+        #expect(BlobFileHelper.suggestedFilename(cid: "../accounts.json", mimeType: "application/json") == "blob.json")
+        #expect(BlobFileHelper.suggestedFilename(cid: "foo/bar", mimeType: nil) == "blob")
+        #expect(BlobFileHelper.suggestedFilename(cid: "foo\\bar", mimeType: "image/png") == "blob.png")
+        #expect(BlobFileHelper.suggestedFilename(cid: "bafy\0evil", mimeType: "text/plain") == "blob.txt")
+        #expect(BlobFileHelper.suggestedFilename(cid: "..", mimeType: nil) == "blob")
+        #expect(BlobFileHelper.suggestedFilename(cid: ".", mimeType: nil) == "blob")
+        #expect(BlobFileHelper.suggestedFilename(cid: "", mimeType: "image/png") == "blob.png")
+    }
+
+    @Test("BlobFileHelper.writeTempFile rejects traversal inputs and symlink escapes without writing outside target directory")
+    func testBlobFileHelperWriteTempRejectsTraversalAndSymlinkEscape() throws {
+        let parentDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("atproto_blob_confinement_\(UUID().uuidString)", isDirectory: true)
+        let targetDir = parentDir.appendingPathComponent("target", isDirectory: true)
+        try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: parentDir)
+        }
+
+        let payload = Data("malicious payload".utf8)
+        let traversalCIDs = [
+            "../escape",
+            "../../accounts.json",
+            "foo/bar",
+            "foo\\bar",
+            "..",
+            ".",
+            "",
+            "bafy\0evil"
+        ]
+
+        for badCID in traversalCIDs {
+            #expect(throws: BlobFileHelperError.invalidFilenameComponent(badCID)) {
+                _ = try BlobFileHelper.writeTempFile(
+                    cid: badCID,
+                    mimeType: "text/plain",
+                    data: payload,
+                    directory: targetDir
+                )
+            }
+        }
+
+        #expect(!FileManager.default.fileExists(atPath: parentDir.appendingPathComponent("escape.txt").path))
+        #expect(!FileManager.default.fileExists(atPath: parentDir.appendingPathComponent("accounts.json.txt").path))
+        let targetContents = try FileManager.default.contentsOfDirectory(atPath: targetDir.path)
+        #expect(targetContents.isEmpty)
+
+        // Pre-planted symlink inside targetDir pointing outside targetDir must be rejected
+        let outsideFile = parentDir.appendingPathComponent("outside.txt")
+        let symlinkInTarget = targetDir.appendingPathComponent("symlinkcid.txt")
+        try FileManager.default.createSymbolicLink(at: symlinkInTarget, withDestinationURL: outsideFile)
+
+        do {
+            _ = try BlobFileHelper.writeTempFile(
+                cid: "symlinkcid",
+                mimeType: "text/plain",
+                data: payload,
+                directory: targetDir
+            )
+            Issue.record("Expected destinationOutsideDirectory for symlink escape")
+        } catch let error as BlobFileHelperError {
+            guard case .destinationOutsideDirectory = error else {
+                Issue.record("Expected destinationOutsideDirectory, got \(error)")
+                return
+            }
+        }
+        #expect(!FileManager.default.fileExists(atPath: outsideFile.path))
     }
     @Test("BlobFileHelper saves blob data atomically and handles security-scoped access")
     func testBlobFileHelperSaveBlobData() throws {
@@ -741,6 +924,98 @@ struct RecordListModelPipelineTests {
         #expect(entries[0].cid == "bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a")
         #expect(entries[0].mimeType == "image/png")
         #expect(entries[0].size == 12345)
+    }
+
+    @Test("extractBlobEntries drops traversal and malformed CIDs while keeping valid CIDs")
+    func testExtractBlobEntriesDropsTraversalAndMalformedCIDs() throws {
+        let validCID = CID.fromBlob(Data("valid-blob".utf8)).string
+        let traversalLinkJSON = """
+        {
+          "$type": "app.bsky.feed.post",
+          "items": [
+            {
+              "$type": "blob",
+              "ref": { "$link": "../../accounts.json" },
+              "mimeType": "application/json",
+              "size": 20
+            }
+          ]
+        }
+        """
+        let traversalLinkData = try #require(traversalLinkJSON.data(using: .utf8))
+        #expect(throws: Error.self) {
+            _ = try JSONDecoder().decode(ATProtocolUnknown.self, from: traversalLinkData)
+        }
+
+        let mixedJSON = """
+        {
+          "$type": "app.bsky.feed.post",
+          "items": [
+            {
+              "$type": "blob",
+              "ref": { "$link": "\(validCID)" },
+              "mimeType": "image/png",
+              "size": 10
+            },
+            {
+              "$type": "blob",
+              "ref": "../../accounts.json",
+              "mimeType": "application/json",
+              "size": 20
+            },
+            {
+              "$type": "blob",
+              "ref": "foo/bar",
+              "mimeType": "text/plain",
+              "size": 30
+            },
+            {
+              "$type": "blob",
+              "cid": "not-a-valid-cid!!!",
+              "mimeType": "text/plain",
+              "size": 40
+            }
+          ]
+        }
+        """
+        let mixedData = try #require(mixedJSON.data(using: .utf8))
+        let mixedContainer = try JSONDecoder().decode(ATProtocolUnknown.self, from: mixedData)
+
+        let mixedEntries = RecordListModel.extractBlobEntries(from: mixedContainer)
+        #expect(mixedEntries.count == 1)
+        #expect(mixedEntries[0].cid == validCID)
+
+        // When all entries are invalid, the JSON fallback path must also drop them.
+        let onlyInvalidJSON = """
+        {
+          "$type": "app.bsky.feed.post",
+          "items": [
+            {
+              "$type": "blob",
+              "ref": "../finder-config.json",
+              "mimeType": "application/json",
+              "size": 12
+            },
+            {
+              "$type": "blob",
+              "ref": "foo/bar",
+              "mimeType": "text/plain",
+              "size": 13
+            },
+            {
+              "$type": "blob",
+              "cid": "",
+              "mimeType": "text/plain",
+              "size": 0
+            }
+          ]
+        }
+        """
+        let invalidData = try #require(onlyInvalidJSON.data(using: .utf8))
+        let invalidContainer = try JSONDecoder().decode(ATProtocolUnknown.self, from: invalidData)
+
+        let invalidEntries = RecordListModel.extractBlobEntries(from: invalidContainer)
+        #expect(invalidEntries.isEmpty)
     }
 }
 
@@ -1092,17 +1367,18 @@ struct ForeignRepoArchiveLimitTests {
         )
         let account = await Self.makeLoopbackAccount(host: host)
         defer { ForeignArchiveMockURLProtocol.setHandler(nil) }
-        let cid = try CID.fromDAGCBOR(DAGCBOR.encodeValue(["blob": "AD-1"])).string
         let small = Data(repeating: 0x5a, count: 9 * 1_048_576)
         let large = Data(repeating: 0x5a, count: 11 * 1_048_576)
+        let smallCID = CID.fromBlob(small).string
+        let largeCID = CID.fromBlob(large).string
         let model = RecordListModel()
 
         // Own repo: the generated OAuth getBlob, run under a raised response limit.
         let ownRepo = RepoEntry(did: Self.accountDID, rev: Self.rev, hash: "unused")
         ForeignArchiveMockURLProtocol.setHandler(Self.makeLargeReadHandler(space: spaceItem.ref, archive: Data(), blob: small))
-        #expect(try await model.getBlob(space: spaceItem, repo: ownRepo, cid: cid, account: account) == small)
+        #expect(try await model.getBlob(space: spaceItem, repo: ownRepo, cid: smallCID, account: account) == small)
         ForeignArchiveMockURLProtocol.setHandler(Self.makeLargeReadHandler(space: spaceItem.ref, archive: Data(), blob: large))
-        #expect(try await model.getBlob(space: spaceItem, repo: ownRepo, cid: cid, account: account) == large)
+        #expect(try await model.getBlob(space: spaceItem, repo: ownRepo, cid: largeCID, account: account) == large)
 
         // The raised limit covers only getBlob's own call: the same generated
         // request outside it still stops at the client's 10 MiB default.
@@ -1110,7 +1386,7 @@ struct ForeignRepoArchiveLimitTests {
             _ = try await account.client.com.atproto.space.getBlob(input: ComAtprotoSpaceGetBlob.Parameters(
                 space: spaceItem.ref,
                 repo: DID(didString: Self.accountDID),
-                cid: CIDString(cidString: cid)
+                cid: CIDString(cidString: largeCID)
             ))
             Issue.record("Expected the client's default limit to refuse the blob outside getBlob")
         } catch {
@@ -1120,9 +1396,9 @@ struct ForeignRepoArchiveLimitTests {
         // Foreign repo: SpaceCredentialManager.get with maximumBlobBytes.
         let memberRepo = RepoEntry(did: Self.memberDID, rev: Self.rev, hash: "unused")
         ForeignArchiveMockURLProtocol.setHandler(Self.makeLargeReadHandler(space: spaceItem.ref, archive: Data(), blob: small))
-        #expect(try await model.getBlob(space: spaceItem, repo: memberRepo, cid: cid, account: account) == small)
+        #expect(try await model.getBlob(space: spaceItem, repo: memberRepo, cid: smallCID, account: account) == small)
         ForeignArchiveMockURLProtocol.setHandler(Self.makeLargeReadHandler(space: spaceItem.ref, archive: Data(), blob: large))
-        #expect(try await model.getBlob(space: spaceItem, repo: memberRepo, cid: cid, account: account) == large)
+        #expect(try await model.getBlob(space: spaceItem, repo: memberRepo, cid: largeCID, account: account) == large)
     }
 
     @Test("SecurePasteboard marks recovery code copies concealed+transient and auto-clears only when changeCount matches")
