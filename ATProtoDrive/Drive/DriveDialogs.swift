@@ -111,8 +111,6 @@ struct DriveDialogView: View {
                 }
             case .offline:
                 DriveOfflineSheet(model: model)
-            case .finderSync:
-                DriveFinderSyncSheet(model: model)
             case .encryption:
                 DriveEncryptionSheet(model: model)
             case .finderUpdate(let plan):
@@ -277,8 +275,8 @@ struct DriveDialogView: View {
 /// must never re-seed the editor with the original file contents.
 @MainActor @Observable
 final class DriveTextDraft {
-    let item: DriveItem?
-    private let original: String
+    private(set) var item: DriveItem?
+    private(set) var original: String
     var name: String
     var text: String {
         didSet {
@@ -342,6 +340,17 @@ final class DriveTextDraft {
     }
 
     var canSave: Bool { validation == nil && (item == nil || changed) }
+
+    func markSaved(item: DriveItem?, value: String) {
+        self.item = item
+        self.original = value
+        if let item { self.name = item.name }
+    }
+
+    func revert() {
+        text = original
+        if let item { name = item.name }
+    }
 
     func requestFind(_ action: FindAction = .show) {
         pendingFindActions.append(action)
@@ -453,7 +462,7 @@ final class DriveTextDraft {
 /// TextSelection highlights a match without scrolling the macOS TextEditor
 /// while Find has keyboard focus. Locate just the editor above this background
 /// so that opening several document windows never scrolls an unrelated one.
-private struct DriveFindViewport: NSViewRepresentable {
+struct DriveFindViewport: NSViewRepresentable {
     @MainActor
     final class Target {
         weak var background: NSView?

@@ -33,9 +33,16 @@ struct DriveUsageTests {
         #expect(result.previousCount == 1)
         #expect(result.trashCount == 3)
         #expect(result.largest.map(\.id) == [a.id, b.id])
+        #expect(result.currentItems.map(\.id) == [a.id, b.id])
+        #expect(result.previousItems.map(\.id) == [a.id])
+        #expect(result.previousItems.first?.bytes == 3)
+        #expect(result.previousItems.first?.detailCount == 1)
+        #expect(result.trashItems.count == 3)
+        #expect(result.trashItems.first?.id == c.id)
+        #expect(result.trashItems.first?.bytes == 10)
     }
 
-    @Test func largestFilesAreBoundedAndSortedByCurrentSize() async throws {
+    @Test func rankedCategoriesAreUncappedAndSortedDescendingBySize() async throws {
         var catalog = DriveCatalog()
         for number in 1...20 {
             let history = version(String(repeating: "x", count: 21 - number))
@@ -43,38 +50,121 @@ struct DriveUsageTests {
             try catalog.insert(DriveItem(name: String(number), kind: .file, versions: [history, current]))
         }
         let result = try await DriveUsage.measure(catalog)
-        #expect(result.largest.map(\.name) == ["20", "19", "18", "17", "16", "15"])
+        #expect(result.largest.count == 20)
+        #expect(result.largest.prefix(6).map(\.name) == ["20", "19", "18", "17", "16", "15"])
+        #expect(result.largest.last?.name == "1")
+        #expect(result.previousItems.count == 20)
+        #expect(result.previousItems.first?.item.name == "1")
+        #expect(result.previousItems.first?.bytes == 20)
+        #expect(result.previousItems.last?.item.name == "20")
+        #expect(result.previousItems.last?.bytes == 1)
         #expect(result.sharedBytes == 0)
         #expect(result.total == 420)
         let empty = try await DriveUsage.measure(DriveCatalog())
         #expect(empty.total == 0)
         #expect(empty.largest.isEmpty)
+        #expect(empty.previousItems.isEmpty)
+        #expect(empty.trashItems.isEmpty)
     }
 
-    @MainActor @Test func reportIsReadyWhenPresentedAndPinsTheOpenSnapshot() async throws {
+    @Test func catalogReclamationPrunesPreviousVersionsAndEmptiesTrash() async throws {
+        var catalog = DriveCatalog()
+        let folder = try catalog.createFolder(named: "Old", parent: nil)
+        let active = DriveItem(name: "Report.txt", kind: .file, versions: [version("v1"), version("v2-longer"), version("v3")])
+        let trashed = DriveItem(parent: folder, name: "Scratch.txt", kind: .file, versions: [version("draft"), version("final")])
+        try catalog.insert(active)
+        try catalog.insert(trashed)
+        try catalog.trash([folder])
+        try catalog.validate()
+
+        let pruned = try catalog.prunePreviousVersions()
+        #expect(pruned == 2)
+        let afterPrune = try await DriveUsage.measure(catalog)
+        #expect(afterPrune.previousCount == 0)
+        #expect(afterPrune.previousBytes == 0)
+        #expect(afterPrune.currentBytes == 2)
+        #expect(afterPrune.trashCount == 2)
+
+        let emptied = try catalog.emptyTrash()
+        #expect(emptied == 2)
+        let afterEmpty = try await DriveUsage.measure(catalog)
+        #expect(afterEmpty.trashCount == 0)
+        #expect(afterEmpty.trashBytes == 0)
+        #expect(afterEmpty.trashItems.isEmpty)
+        #expect(afterEmpty.currentBytes == 2)
+    }
+
+    @MainActor @Test func storageLensOpensInPaneAndRecomputesLiveAfterCleanup() async throws {
         let folder = try DriveTestDirectory()
         defer { folder.cleanUp() }
         let library = DriveLibrary(root: folder.root)
         let disk = library.disk
-        let original = try await DriveFiles.text("First", named: "Notes", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let first = try await DriveFiles.text("First", named: "Notes.txt", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let itemID = try #require(first.selection.first)
+        let updated = try await DriveFiles.text("First updated", named: "Notes.txt", parent: nil, catalog: first.catalog, storage: disk, replacing: itemID)
+        let trashItem = try await DriveFiles.text("Disposable", named: "Old.txt", parent: nil, catalog: updated.catalog, storage: disk)
+        var trashedCatalog = trashItem.catalog
+        try trashedCatalog.trash(trashItem.selection)
+        _ = try await disk.save(trashedCatalog)
+
         let model = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        await model.load()
+        model.showUsage()
+        #expect(model.isShowingStorageLens)
+        #expect(model.dialog == nil)
+
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(5))
+        while (model.isMeasuringUsage || model.usage == nil) && clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let initial = try #require(model.usage)
+        #expect(initial.currentBytes == 13)
+        #expect(initial.previousBytes == 5)
+        #expect(initial.trashBytes == 10)
+
+        model.prunePreviousVersions()
+        while (model.busy != nil || model.isMeasuringUsage) && clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(model.usage?.previousBytes == 0)
+        #expect(model.usage?.previousCount == 0)
+
+        model.emptyTrash()
+        while (model.busy != nil || model.isMeasuringUsage) && clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(model.usage?.trashBytes == 0)
+        #expect(model.usage?.trashCount == 0)
+        #expect(model.usage?.currentBytes == 13)
+
+        model.closeStorageLens()
+        #expect(!model.isShowingStorageLens)
+    }
+
+    @MainActor @Test func readOnlyStorageLensBlocksMutationsWhileKeepingUsageVisible() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+        let first = try await DriveFiles.text("First", named: "Notes.txt", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let itemID = try #require(first.selection.first)
+        _ = try await DriveFiles.text("Second", named: "Notes.txt", parent: nil, catalog: first.catalog, storage: disk, replacing: itemID)
+
+        let model = DriveBrowser(storage: disk, library: library, queue: .inMemory(), readOnly: true)
         await model.load()
         model.showUsage()
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: .seconds(5))
-        while model.busy != nil && clock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
-        guard case .usage(let report) = model.dialog else {
-            Issue.record("Expected a ready storage report")
-            return
+        while (model.isMeasuringUsage || model.usage == nil) && clock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
         }
-        #expect(report.currentBytes == 5)
-        let updated = try await DriveFiles.text("Second", named: "Another", parent: nil, catalog: original.catalog, storage: disk)
-        library.changed()
-        await model.refreshIfNeeded()
-        #expect(model.catalog == original.catalog)
-        model.dialog = nil
-        await model.refreshIfNeeded()
-        #expect(model.catalog == updated.catalog)
+        let before = try #require(model.usage)
+        #expect(before.previousCount == 1)
+
+        model.prunePreviousVersions()
+        model.emptyTrash()
+        #expect(model.usage == before)
     }
 
     @MainActor @Test func revealSelectsOnlyAVisibleItemBeforeOrAfterLoading() async throws {

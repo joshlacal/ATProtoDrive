@@ -30,9 +30,22 @@ struct DriveWorkspace: View {
     @State var lastSelection: UUID?
     @State var selectionAnchor: UUID?
     @State private var encryptOnSetup = true
-    @State private var setupRecoveryCode: String?
-    @State private var setupConfirmedSaved = false
-    @State private var unlockCode = ""
+    @State private var setupRecoveryCode: LabyrinthRecoveryCode?
+    @State private var setupChallenge: LabyrinthRecoveryVerificationChallenge?
+    @State private var setupFirstAnswer = ""
+    @State private var setupSecondAnswer = ""
+    @State private var setupHasRecordedCard = false
+    @State private var unlockCode = LabyrinthRecoveryCode()
+    @State private var unlockValidationMessage: String?
+    @State private var stageRailWidth: CGFloat = 256
+    @State private var stageExpanded = false
+    @State private var pendingStageAction: PendingStageAction?
+
+    private enum PendingStageAction {
+        case close
+        case select(DriveItem)
+        case open(DriveItem)
+    }
 
     @discardableResult
     nonisolated static func copyRecoveryCode(
@@ -76,44 +89,102 @@ struct DriveWorkspace: View {
         return rootSection
     }
 
+    private var discardStageAlertPresented: Binding<Bool> {
+        Binding(
+            get: { pendingStageAction != nil },
+            set: { if !$0 { pendingStageAction = nil } }
+        )
+    }
+
     var body: some View {
         @Bindable var model = model
+        workspaceWithStageHandlers
+            .task(id: refreshToken) {
+                await runInitialLoadTask()
+            }
+            .onChange(of: model.loaded ? model.catalog : nil, initial: true) { _, catalog in
+                if let catalog { session.reconcileDriveFolders(in: catalog) }
+            }
+            .onChange(of: session.path, initial: true) { previous, path in
+                handleSessionPathChange(previous: previous, path: path)
+            }
+            .onChange(of: model.library.token(model.account?.id)) {
+                Task { await model.refreshIfNeeded() }
+            }
+            .onChange(of: model.dialog?.id) { _, dialog in
+                if dialog == nil { Task { await model.refreshIfNeeded() } }
+            }
+            .onChange(of: model.loaded) { _, loaded in
+                if loaded {
+                    clearTransientVaultBuffers()
+                }
+            }
+            .onDisappear {
+                clearTransientVaultBuffers()
+                model.clearPreview()
+                if model.busy == "Preparing preview" { model.cancel() }
+            }
+            .sheet(item: $model.dialog) { dialog in
+                if case .goToFolder = dialog {
+                    DriveFolderPrompt(model: model, location: location) { folder in
+                        model.dialog = nil
+                        navigate(folder)
+                    }
+                } else {
+                    DriveDialogView(dialog: dialog, model: model)
+                }
+            }
+    }
+
+    @ViewBuilder
+    private var workspaceWithStageHandlers: some View {
+        @Bindable var model = model
+        splitContent
+            .navigationTitle(location)
+            .navigationSubtitle(model.account?.handle ?? (model.library.isSample ? "Temporary library" : "Local files"))
+            .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
+            .focusedSceneValue(\.folderBrowser, model.loaded && model.busy == nil && model.dialog == nil && model.preview == nil ? model : nil)
+            .onChange(of: session.driveFindToken) { searching = true }
+            .focusedSceneValue(\.enclosingFolderSession, canGoUp ? session : nil)
+            .onChange(of: session.enclosingFolderToken) {
+                guard canGoUp, let child = model.enclosingFolderChild else { return }
+                navigate(child.parent, selecting: child.id)
+            }
+            .quickLookPreview($model.popOutPreview)
+            .onChange(of: model.selection) { _, _ in
+                guard case .quickPreview(let current) = model.stage,
+                      let selected = model.selected,
+                      selected.id != current.id else { return }
+                model.openInlinePreview(for: selected)
+            }
+            .onChange(of: model.hasActiveEditorStage) { _, active in
+                if !active { Task { await model.refreshIfNeeded() } }
+            }
+            .alert("Discard unsaved changes?", isPresented: discardStageAlertPresented) {
+                Button("Keep Editing", role: .cancel) { pendingStageAction = nil }
+                    .keyboardShortcut(.defaultAction)
+                Button("Discard Changes", role: .destructive) {
+                    let action = pendingStageAction
+                    pendingStageAction = nil
+                    performStageAction(action)
+                }
+            } message: {
+                Text(model.stage?.draft?.item == nil
+                     ? "This new document hasn’t been saved."
+                     : "The last saved version will stay unchanged.")
+            }
+    }
+
+    @ViewBuilder
+    private var splitContent: some View {
         GeometryReader { proxy in
             let layout = DriveInspectorLayout(available: proxy.size)
             // Keep the same table, focus and inspector state as the split changes direction.
             let split = layout.stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
             split {
-                VStack(spacing: 0) {
-                    if model.loaded {
-                        fileToolbar
-                        Divider()
-                        if let problem = model.problem { banner(problem, failed: true) }
-                        if let result = model.hiddenResult {
-                            banner(result.title(in: model.catalog, root: location), failed: false, result: result.target)
-                        } else if let notice = model.notice {
-                            banner(notice, failed: false)
-                        }
-                        itemsArea
-                        Divider()
-                        statusBar
-                    } else if model.vaultLocked {
-                        unlockView
-                    } else if model.setupRequired {
-                        setup
-                    } else if let error = model.problem {
-                        ContentUnavailableView {
-                            Label("Drive unavailable", systemImage: "icloud.slash")
-                        } description: {
-                            Text(error)
-                        } actions: {
-                            Button("Try Again") { Task { await model.load() } }
-                        }
-                    } else {
-                        ProgressView("Opening \(location)…").frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-                }
-                .frame(minWidth: DriveInspectorLayout.fileMinimum, maxWidth: .infinity, maxHeight: .infinity)
-                .onGeometryChange(for: Bool.self) { $0.size.width < 640 } action: { compactControls = $0 }
+                primaryPane
+                    .frame(minWidth: DriveInspectorLayout.fileMinimum, maxWidth: .infinity, maxHeight: .infinity)
+                    .onGeometryChange(for: Bool.self) { $0.size.width < 640 } action: { compactControls = $0 }
                 if session.isInspectorPresented, model.loaded {
                     Rectangle()
                         .fill(.separator)
@@ -126,201 +197,362 @@ struct DriveWorkspace: View {
                 }
             }
         }
-        .navigationTitle(location)
-        .navigationSubtitle(model.account?.handle ?? (model.library.isSample ? "Temporary library" : "Local files"))
-        .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
-        .focusedSceneValue(\.folderBrowser, model.loaded && model.busy == nil && model.dialog == nil && model.preview == nil ? model : nil)
-        .onChange(of: session.driveFindToken) { searching = true }
-        .focusedSceneValue(\.enclosingFolderSession, canGoUp ? session : nil)
-        .onChange(of: session.enclosingFolderToken) {
-            guard canGoUp, let child = model.enclosingFolderChild else { return }
-            navigate(child.parent, selecting: child.id)
-        }
-        .quickLookPreview($model.preview)
-        .onChange(of: model.preview) { old, new in
-            if old != nil && new == nil { model.clearPreview() }
-        }
-        .task(id: refreshToken) {
-            if let finderController {
-                model.onLocalChange = { [weak finderController] accountID in
-                    finderController?.notifyLocalChange(accountID: accountID)
+    }
+
+    @ViewBuilder
+    private var primaryPane: some View {
+        VStack(spacing: 0) {
+            if model.loaded {
+                if model.isShowingStorageLens {
+                    if let problem = model.problem { banner(problem, failed: true) }
+                    if let notice = model.notice { banner(notice, failed: false) }
+                    DriveStorageLensView(
+                        model: model,
+                        location: model.readOnly ? "Shared copy" : location,
+                        close: { model.closeStorageLens() },
+                        reveal: { item in
+                            model.closeStorageLens()
+                            navigate(item.parent, selecting: item.id)
+                        }
+                    )
+                    Divider()
+                    statusBar
+                } else {
+                    fileToolbar
+                    Divider()
+                    if let problem = model.problem { banner(problem, failed: true) }
+                    if let result = model.hiddenResult {
+                        banner(result.title(in: model.catalog, root: location), failed: false, result: result.target)
+                    } else if let notice = model.notice {
+                        banner(notice, failed: false)
+                    }
+                    workspaceContent
+                    Divider()
+                    statusBar
                 }
-                model.onVaultUnlocked = { [weak finderController] accountID in
-                    guard let accountID else { return }
-                    Task { await finderController?.handleVaultUnlocked(did: accountID) }
-                }
-                model.onVaultLocked = { [weak finderController] accountID in
-                    guard let accountID else { return }
-                    await finderController?.handleVaultLocked(did: accountID)
-                }
-            }
-            await model.load()
-            #if DEBUG
-            if !Task.isCancelled, model.loaded, model.library.isSample, model.account == nil,
-               let destination = model.library.sampleDocument,
-               let brief = model.visible.first(where: { $0.name == "Project brief.txt" }) {
-                model.library.sampleDocument = nil
-                model.selection = [brief.id]
-                switch destination {
-                case .editor:
-                    model.edit(brief)
-                case .move:
-                    model.dialog = .move
-                case .inspector, .comparison:
-                    session.isInspectorPresented = true
-                    if destination == .comparison { model.dialog = .compare(brief) }
-                }
-            }
-            #endif
-        }
-        .onChange(of: model.loaded ? model.catalog : nil, initial: true) { _, catalog in
-            if let catalog { session.reconcileDriveFolders(in: catalog) }
-        }
-        .onChange(of: session.path, initial: true) { previous, path in
-            guard let path, path.source.isDrive, path.source == session.selectedSource else { return }
-            // A catalog repair already updated the query. Navigating again would
-            // discard the search, filters and sort that led to the deletion.
-            if model.loaded, let previous, let folder = previous.driveFolder,
-               previous.driveRootAfterRemoval == path, (try? model.catalog.folder(folder)) == nil,
-               model.query.folder == nil { return }
-            model.navigate(to: path.driveFolder, section: currentSection, selecting: path.driveSelection)
-            if model.loaded, path.driveFolder != model.query.folder {
-                session.reconcileDriveFolders(in: model.catalog)
-            }
-        }
-        .onChange(of: model.library.token(model.account?.id)) {
-            Task { await model.refreshIfNeeded() }
-        }
-        .onChange(of: model.dialog?.id) { _, dialog in
-            if dialog == nil { Task { await model.refreshIfNeeded() } }
-        }
-        .onDisappear {
-            model.clearPreview()
-            if model.busy == "Preparing preview" { model.cancel() }
-        }
-        .sheet(item: $model.dialog) { dialog in
-            if case .goToFolder = dialog {
-                DriveFolderPrompt(model: model, location: location) { folder in
-                    model.dialog = nil
-                    navigate(folder)
-                }
-            } else if case .usage(let usage) = dialog {
-                DriveUsageSheet(catalog: model.catalog, location: model.readOnly ? "Shared copy" : location, usage: usage) { item in
-                    navigate(item.parent, selecting: item.id)
+            } else if model.vaultLocked {
+                unlockView
+            } else if model.setupRequired {
+                setup
+            } else if let error = model.problem {
+                ContentUnavailableView {
+                    Label("Drive unavailable", systemImage: "icloud.slash")
+                } description: {
+                    Text(error)
+                } actions: {
+                    Button("Try Again") { Task { await model.load() } }
                 }
             } else {
-                DriveDialogView(dialog: dialog, model: model)
+                ProgressView("Opening \(location)…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+
+    private func runInitialLoadTask() async {
+        if let finderController {
+            model.onLocalChange = { [weak finderController] accountID in
+                finderController?.notifyLocalChange(accountID: accountID)
+            }
+            model.onVaultUnlocked = { [weak finderController] accountID in
+                guard let accountID else { return }
+                Task { await finderController?.handleVaultUnlocked(did: accountID) }
+            }
+            model.onVaultLocked = { [weak finderController] accountID in
+                guard let accountID else { return }
+                await finderController?.handleVaultLocked(did: accountID)
+            }
+        }
+        await model.load()
+        #if DEBUG
+        if !Task.isCancelled, model.loaded, model.library.isSample, model.account == nil,
+           let destination = model.library.sampleDocument,
+           let brief = model.visible.first(where: { $0.name == "Project brief.txt" }) {
+            model.library.sampleDocument = nil
+            model.selection = [brief.id]
+            switch destination {
+            case .editor:
+                model.edit(brief)
+            case .move:
+                model.movePopoverPresented = true
+            case .inspector, .comparison:
+                session.isInspectorPresented = true
+                if destination == .comparison { model.dialog = .compare(brief) }
+            }
+        }
+        #endif
+    }
+
+    private func handleSessionPathChange(previous: BrowserPath?, path: BrowserPath?) {
+        guard let path, path.source.isDrive, path.source == session.selectedSource else { return }
+        if previous != nil && previous != path && model.isShowingStorageLens {
+            model.closeStorageLens()
+        }
+        // A catalog repair already updated the query. Navigating again would
+        // discard the search, filters and sort that led to the deletion.
+        if model.loaded, let previous, let folder = previous.driveFolder,
+           previous.driveRootAfterRemoval == path, (try? model.catalog.folder(folder)) == nil,
+           model.query.folder == nil { return }
+        model.navigate(to: path.driveFolder, section: currentSection, selecting: path.driveSelection)
+        if model.loaded, path.driveFolder != model.query.folder {
+            session.reconcileDriveFolders(in: model.catalog)
+        }
+    }
+
+    private func clearTransientVaultBuffers() {
+        unlockCode.clear()
+        unlockValidationMessage = nil
+        setupRecoveryCode = nil
+        setupChallenge = nil
+        setupFirstAnswer = ""
+        setupSecondAnswer = ""
+        setupHasRecordedCard = false
+    }
+
+    private func prepareSetupRecoveryCode() {
+        guard encryptOnSetup, setupRecoveryCode == nil else { return }
+        do {
+            let raw = try DriveSpaceCipher.generateRecoveryCode()
+            guard let parsed = LabyrinthRecoveryCode.parse(raw),
+                  let challenge = LabyrinthRecoveryVerificationChallenge(code: parsed)
+            else {
+                model.problem = DriveBrowser.describe(DriveError.invalidCode)
+                return
+            }
+            setupRecoveryCode = parsed
+            setupChallenge = challenge
+            setupFirstAnswer = ""
+            setupSecondAnswer = ""
+            setupHasRecordedCard = false
+        } catch {
+            model.problem = DriveBrowser.describe(error)
+        }
+    }
+
+    private var canCreateEncryptedSetup: Bool {
+        guard let challenge = setupChallenge, setupRecoveryCode != nil else { return false }
+        return setupHasRecordedCard && challenge.isSatisfied(first: setupFirstAnswer, second: setupSecondAnswer)
+    }
+
+    private func submitUnlock() {
+        guard unlockCode.isValid, model.busy == nil else { return }
+        unlockValidationMessage = nil
+        let canonical = unlockCode.canonicalV2Code
+        model.unlockVault(recoveryCode: canonical)
+    }
+
+    private func importRecoveryFileForUnlock() {
+        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCode() else { return }
+        switch result {
+        case .success(let parsed):
+            unlockCode = parsed
+            unlockValidationMessage = nil
+            model.problem = nil
+        case .failure(let error):
+            unlockValidationMessage = error.message
+        }
+    }
+
+    private func submitEncryptedSetup() {
+        guard let code = setupRecoveryCode, canCreateEncryptedSetup, model.busy == nil else { return }
+        let canonical = code.canonicalV2Code
+        model.createPersonal(encrypted: true, recoveryCode: canonical)
     }
 
     private var unlockView: some View {
-        ContentUnavailableView {
-            Label("Unlock My Drive", systemImage: "lock.shield")
-        } description: {
-            VStack(spacing: 12) {
-                Text("This personal Space is end-to-end encrypted with Labyrinth. Enter your 40-character recovery code to unlock it on this Mac.")
-                TextField("XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX", text: $unlockCode)
-                    .textFieldStyle(.roundedBorder)
-                    .font(.body.monospaced())
-                    .frame(maxWidth: 420)
-                    .onSubmit {
-                        let code = unlockCode
-                        model.unlockVault(recoveryCode: code)
+        GeometryReader { viewport in
+            ScrollView {
+                VStack(spacing: 24) {
+                    VStack(spacing: 14) {
+                        LabyrinthVaultEmblem()
+                        VStack(spacing: 6) {
+                            Text("Unlock My Drive")
+                                .font(.title2.bold())
+                            Text("This personal Space is end-to-end encrypted on this Mac with Labyrinth.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 380)
+                        }
                     }
-                if let error = model.problem {
-                    Text(error).foregroundStyle(.red).textSelection(.enabled)
+
+                    LabyrinthRecoveryCodeField(
+                        code: $unlockCode,
+                        validationMessage: $unlockValidationMessage,
+                        disabled: model.busy != nil,
+                        onSubmitComplete: submitUnlock
+                    )
+
+                    if let error = model.problem {
+                        Text(error)
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    VStack(spacing: 14) {
+                        if let label = model.busy {
+                            ProgressView(label).controlSize(.small)
+                        } else {
+                            HStack(spacing: 12) {
+                                Button("Import Recovery File") {
+                                    importRecoveryFileForUnlock()
+                                }
+                                Spacer(minLength: 0)
+                                Button("Unlock My Drive") {
+                                    submitUnlock()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(!unlockCode.isValid)
+                            }
+                            Button("Refresh") {
+                                Task { await model.load() }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
                 }
-            }
-            .frame(maxWidth: 460)
-        } actions: {
-            if let label = model.busy {
-                ProgressView(label).controlSize(.small)
-            } else {
-                Button("Unlock My Drive") {
-                    let code = unlockCode
-                    model.unlockVault(recoveryCode: code)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(unlockCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                Button("Refresh") { Task { await model.load() } }
+                .frame(maxWidth: 460)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 36)
+                .frame(maxWidth: .infinity, minHeight: viewport.size.height)
             }
         }
-        .onDisappear { unlockCode = "" }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onDisappear { clearTransientVaultBuffers() }
     }
 
     private var setup: some View {
-        ContentUnavailableView {
-            Label("Set up My Drive", systemImage: encryptOnSetup ? "lock.icloud" : "icloud")
-        } description: {
-            VStack(spacing: 12) {
-                Text("Create a personal Space for \(model.account?.handle ?? "your account"). Only this account can open it through Drive.")
-                Toggle(isOn: $encryptOnSetup) {
-                    Text("End-to-end encrypt with Labyrinth")
-                        .fontWeight(.medium)
-                }
-                .onChange(of: encryptOnSetup) { _, on in
-                    if !on {
-                        setupRecoveryCode = nil
-                        setupConfirmedSaved = false
+        GeometryReader { viewport in
+            ScrollView {
+                VStack(spacing: 20) {
+                    VStack(spacing: 14) {
+                        LabyrinthVaultEmblem(
+                            systemImage: encryptOnSetup ? "lock.shield.fill" : "icloud.fill",
+                            accent: encryptOnSetup ? .indigo : .accentColor
+                        )
+                        VStack(spacing: 6) {
+                            Text("Set up My Drive")
+                                .font(.title2.bold())
+                            Text("Create a personal Space for \(model.account?.handle ?? "your account"). Only this account can open it through Drive.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 400)
+                        }
                     }
-                }
-                Text(encryptOnSetup
-                     ? "Every file, folder name, version, and index revision is encrypted before upload. Save the generated recovery code separately — losing it can make your drive unrecoverable."
-                     : "Ordinary Space files are readable by your hosting server.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                if let setupRecoveryCode, encryptOnSetup {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(setupRecoveryCode)
-                            .font(.body.monospaced())
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-                            .textSelection(.enabled)
-                        HStack {
-                            Button("Copy Code", systemImage: "doc.on.doc") {
-                                _ = Self.copyRecoveryCode(setupRecoveryCode)
+                    VStack(spacing: 10) {
+                        Picker("Storage protection", selection: $encryptOnSetup) {
+                            Text("End-to-end encrypted with Labyrinth").tag(true)
+                            Text("Standard Space storage").tag(false)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .disabled(model.busy != nil)
+                        .onChange(of: encryptOnSetup) { _, encrypted in
+                            model.problem = nil
+                            if encrypted {
+                                prepareSetupRecoveryCode()
+                            } else {
+                                setupRecoveryCode = nil
+                                setupChallenge = nil
+                                setupFirstAnswer = ""
+                                setupSecondAnswer = ""
+                                setupHasRecordedCard = false
                             }
-                            Spacer()
                         }
-                        Toggle("I saved this 40-character recovery code", isOn: $setupConfirmedSaved)
+
+                        Text(
+                            encryptOnSetup
+                                ? "Every file, folder name, version, and index revision is encrypted before upload. Save the generated recovery card separately — losing it can make your drive unrecoverable."
+                                : "Standard Space files are readable by your hosting server."
+                        )
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .fixedSize(horizontal: false, vertical: true)
                     }
-                    .frame(maxWidth: 440)
-                }
-                Text("Local files stay on this Mac until you choose to copy them.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                if let error = model.problem { Text(error).foregroundStyle(.red) }
-            }.frame(maxWidth: 460)
-        } actions: {
-            if let label = model.busy {
-                ProgressView(label).controlSize(.small)
-            } else if encryptOnSetup {
-                if let setupRecoveryCode {
-                    Button("Create Encrypted My Drive") {
-                        model.createPersonal(encrypted: true, recoveryCode: setupRecoveryCode)
+
+                    if encryptOnSetup, let code = setupRecoveryCode, let challenge = setupChallenge {
+                        LabyrinthRecoveryCardView(
+                            code: code,
+                            challenge: challenge,
+                            accountHandle: model.account?.handle,
+                            spaceURI: nil,
+                            firstAnswer: $setupFirstAnswer,
+                            secondAnswer: $setupSecondAnswer,
+                            hasRecordedCard: $setupHasRecordedCard,
+                            disabled: model.busy != nil
+                        )
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!setupConfirmedSaved)
-                } else {
-                    Button("Create Encrypted My Drive…") {
-                        do {
-                            setupRecoveryCode = try DriveSpaceCipher.generateRecoveryCode()
-                            setupConfirmedSaved = false
-                        } catch {
-                            model.problem = DriveBrowser.describe(error)
+
+                    Text("Local files stay on this Mac until you choose to copy them.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if let error = model.problem {
+                        Text(error)
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    VStack(spacing: 12) {
+                        if let label = model.busy {
+                            ProgressView(label).controlSize(.small)
+                        } else if encryptOnSetup {
+                            if setupRecoveryCode != nil {
+                                Button("Create Encrypted My Drive") {
+                                    submitEncryptedSetup()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(!canCreateEncryptedSetup)
+                            } else {
+                                Button("Generate Recovery Code") {
+                                    prepareSetupRecoveryCode()
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                            Button("Refresh") {
+                                Task { await model.load() }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        } else {
+                            Button("Create Personal Space") {
+                                model.createPersonal(encrypted: false)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            Button("Refresh") {
+                                Task { await model.load() }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
                         }
                     }
-                    .buttonStyle(.borderedProminent)
                 }
-                Button("Refresh") { Task { await model.load() } }
-            } else {
-                Button("Create Personal Space") { model.createPersonal(encrypted: false) }.buttonStyle(.borderedProminent)
-                Button("Refresh") { Task { await model.load() } }
+                .frame(maxWidth: 460)
+                .padding(.horizontal, 24)
+                .padding(.vertical, 32)
+                .frame(maxWidth: .infinity, minHeight: viewport.size.height)
             }
         }
-        .onDisappear { setupRecoveryCode = nil }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear {
+            if encryptOnSetup {
+                prepareSetupRecoveryCode()
+            }
+        }
+        .onDisappear { clearTransientVaultBuffers() }
     }
 
     private func banner(_ message: String, failed: Bool, result: DriveItem? = nil) -> some View {
@@ -456,6 +688,11 @@ struct DriveWorkspace: View {
                 Spacer(minLength: 4)
                 if !model.selection.isEmpty {
                     if !compactControls && model.query.section != .trash {
+                        if !model.readOnly {
+                            Button("Move to…", systemImage: "folder") { model.movePopoverPresented = true }
+                                .labelStyle(.iconOnly)
+                                .help("Move selected items to another folder")
+                        }
                         Button("Save to Finder", systemImage: "square.and.arrow.down") { saveToFinder() }
                             .labelStyle(.iconOnly)
                             .help("Save selected items to Finder")
@@ -463,6 +700,11 @@ struct DriveWorkspace: View {
                     Menu { actions(model.selection) } label: { Image(systemName: "ellipsis.circle") }
                         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                         .accessibilityLabel("Selection actions")
+                        .popover(isPresented: $model.movePopoverPresented, arrowEdge: .bottom) {
+                            DriveMoveTreePopover(model: model, selection: model.selection) {
+                                model.movePopoverPresented = false
+                            }
+                        }
                 }
                 Menu {
                     Picker("Type", selection: $model.query.filter) {
@@ -571,6 +813,143 @@ struct DriveWorkspace: View {
                 Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                 Text(folder.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var workspaceContent: some View {
+        if let stage = model.stage {
+            GeometryReader { geo in
+                let minRail: CGFloat = 240
+                let minStage: CGFloat = 420
+                let canSplit = geo.size.width >= minRail + 1 + minStage
+                let showRail = canSplit && !stageExpanded
+                let maxRail = max(minRail, geo.size.width - 1 - minStage)
+                let clampedRail = min(max(stageRailWidth, minRail), maxRail)
+
+                HStack(spacing: 0) {
+                    if showRail {
+                        DriveCompactFileRail(
+                            model: model,
+                            items: model.visible,
+                            onSelect: handleRailSelect,
+                            onOpen: handleRailOpen,
+                            onSpace: handleRailSpace,
+                            contextActions: actions
+                        )
+                        .frame(width: clampedRail)
+                        .frame(maxHeight: .infinity)
+
+                        DriveSplitDivider(
+                            railWidth: $stageRailWidth,
+                            minRailWidth: minRail,
+                            maxRailWidth: maxRail
+                        )
+                    }
+
+                    stageView(stage)
+                        .frame(minWidth: showRail ? minStage : 0, maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            itemsArea
+        }
+    }
+
+    @ViewBuilder
+    private func stageView(_ stage: DriveWorkspaceStage) -> some View {
+        switch stage {
+        case .document(let draft):
+            DriveDocumentStudio(
+                model: model,
+                draft: draft,
+                isExpanded: $stageExpanded,
+                onClose: requestCloseStage
+            )
+            .id(ObjectIdentifier(draft))
+        case .quickPreview(let item):
+            DriveQuickPreviewStage(
+                model: model,
+                item: item,
+                isExpanded: $stageExpanded,
+                onOpenFolder: { folder in
+                    model.closeStage()
+                    navigate(folder.id)
+                },
+                onClose: {
+                    model.closeStage()
+                }
+            )
+        }
+    }
+
+    private func requestCloseStage() {
+        if model.stage?.isDirty == true {
+            pendingStageAction = .close
+        } else {
+            model.closeStage()
+        }
+    }
+
+    private func handleRailSelect(_ item: DriveItem) {
+        if model.stage?.isDirty == true && model.stage?.itemID != item.id {
+            pendingStageAction = .select(item)
+            return
+        }
+        applyRailSelect(item)
+    }
+
+    private func handleRailOpen(_ item: DriveItem) {
+        if model.stage?.isDirty == true && model.stage?.itemID != item.id {
+            pendingStageAction = .open(item)
+            return
+        }
+        applyRailOpen(item)
+    }
+
+    private func handleRailSpace(_ item: DriveItem) {
+        if model.stage?.isDirty == true && model.stage?.itemID != item.id {
+            pendingStageAction = .select(item)
+            return
+        }
+        model.selection = [item.id]
+        model.quickLook(item)
+    }
+
+    private func performStageAction(_ action: PendingStageAction?) {
+        guard let action else { return }
+        switch action {
+        case .close:
+            model.closeStage()
+        case .select(let item):
+            applyRailSelect(item)
+        case .open(let item):
+            applyRailOpen(item)
+        }
+    }
+
+    private func applyRailSelect(_ item: DriveItem) {
+        model.selection = [item.id]
+        if case .quickPreview = model.stage {
+            model.openInlinePreview(for: item)
+        } else if case .document = model.stage {
+            guard !item.isFolder else { return }
+            if item.fileExtension == DriveArchive.fileExtension { return }
+            if item.canEditText {
+                model.edit(item)
+            } else {
+                model.openInlinePreview(for: item)
+            }
+        }
+    }
+
+    private func applyRailOpen(_ item: DriveItem) {
+        if item.isFolder {
+            model.closeStage()
+            navigate(item.id)
+        } else {
+            open(item)
         }
     }
 

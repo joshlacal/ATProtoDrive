@@ -57,8 +57,8 @@ extension DriveWorkspace {
         model.selection = [item.id]
         if item.isFolder { navigate(item.id) }
         else if item.fileExtension == DriveArchive.fileExtension { model.dialog = .openBackup(item) }
-        else if item.canEditText && !model.readOnly { model.edit(item) }
-        else { model.quickLook(item) }
+        else if item.canEditText { model.edit(item) }
+        else { model.openInlinePreview(for: item) }
     }
 
     @ViewBuilder var addActions: some View {
@@ -135,7 +135,7 @@ extension DriveWorkspace {
                 if model.canAdd {
                     Button("New Folder with Selection…", systemImage: "folder.badge.plus") { model.prepareGroup(ids) }
                 }
-                Button("Move to…", systemImage: "folder") { model.selection = ids; model.dialog = .move }
+                Button("Move to…", systemImage: "folder") { model.selection = ids; model.movePopoverPresented = true }
                 Button("Duplicate", systemImage: "plus.square.on.square") { model.selection = ids; model.duplicate() }
                 Divider()
                 Button("Move to Trash", systemImage: "trash", role: .destructive) {
