@@ -121,7 +121,6 @@ struct DriveWorkspace: View {
         .focusedSceneValue(\.enclosingFolderSession, canGoUp ? session : nil)
         .onChange(of: session.enclosingFolderToken) {
             guard canGoUp, let child = model.enclosingFolderChild else { return }
-            if !grid && model.query.showsLocation { filesFocused = false }
             navigate(child.parent, selecting: child.id)
         }
         .quickLookPreview($model.preview)
@@ -530,6 +529,9 @@ struct DriveWorkspace: View {
 
     func navigate(_ folder: UUID?, section: DriveSection = .files, selecting id: UUID? = nil) {
         guard var source = session.selectedSource else { return }
+        // Both Enclosing Folder and Show in Folder replace the search table.
+        // Release focus so the new row can receive subsequent arrow keys.
+        if id != nil && section == .files && !grid && model.query.showsLocation { filesFocused = false }
         if model.account == nil { source = section.localSource }
         var path = BrowserPath(source: source)
         if model.readOnly { path.driveShareURI = session.path?.driveShareURI }
