@@ -255,6 +255,7 @@ struct TransferQueueTests {
             "discovering",
             "waitingForPermission",
             "running",
+            "paused",
             "verifying",
             "completed",
             "interrupted",
@@ -303,7 +304,7 @@ struct TransferQueueTests {
 
         let byTitle = Dictionary(uniqueKeysWithValues: reloaded.map { ($0.title, $0) })
 
-        for normalizedState in [TransferState.queued, .discovering, .running, .verifying] {
+        for normalizedState in [TransferState.queued, .discovering, .running, .paused, .verifying] {
             let record = try #require(byTitle["job-\(normalizedState.rawValue)"])
             #expect(record.state == .interrupted)
             #expect(record.errorMessage == TransferStore.relaunchInterruptionMessage)
@@ -727,5 +728,74 @@ struct TransferQueueTests {
         let job = try #require(relaunchedQueue.job(id: runningRecord.id))
         #expect(job.state == .interrupted)
         #expect(job.errorMessage == TransferStore.relaunchInterruptionMessage)
+    }
+
+    @Test("pause and resume preserve job record, fence stale callbacks, and complete on resume")
+    func pauseAndResumeTransferJob() async throws {
+        let queue = TransferQueue.inMemory()
+        let firstStarted = AsyncSignal()
+        let firstRelease = AsyncSignal()
+        let counter = AttemptCounter()
+
+        let jobID = queue.enqueueAndRun(kind: .backupExport, title: "Large Backup") { report in
+            let attempt = await counter.increment()
+            if attempt == 1 {
+                report(.running, 50, 100)
+                await firstStarted.signal()
+                await firstRelease.wait()
+                return nil
+            }
+            report(.running, 100, 100)
+            return nil
+        }
+
+        await firstStarted.wait()
+        #expect(queue.canPause(jobID: jobID))
+
+        queue.pause(jobID: jobID)
+        #expect(queue.job(id: jobID)?.state == .paused)
+        #expect(queue.canResume(jobID: jobID))
+        #expect(queue.activeCount == 1)
+
+        await firstRelease.signal()
+        await queue.waitForJob(id: jobID)
+        #expect(queue.job(id: jobID)?.state == .paused)
+
+        queue.resume(jobID: jobID)
+        await queue.waitForJob(id: jobID)
+        #expect(queue.job(id: jobID)?.state == .completed)
+    }
+
+    @Test("reordering jobs updates manual priority order and persists across store reload")
+    func reorderJobsPersistsPriorityOrder() throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-reorder")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = TransferStore(fileURL: fileURL)
+        let first = TransferJobRecord(kind: .blobDownload, title: "First", state: .completed)
+        let second = TransferJobRecord(kind: .blobDownload, title: "Second", state: .completed)
+        let third = TransferJobRecord(kind: .blobDownload, title: "Third", state: .completed)
+        try store.save([first, second, third])
+
+        let queue = TransferQueue(store: store)
+        let originalOrder = queue.jobs.map(\.id)
+        #expect(originalOrder.count == 3)
+
+        queue.reorder(visibleJobIDs: originalOrder, fromOffsets: IndexSet(integer: 2), toOffset: 0)
+        #expect(queue.jobs.first?.id == originalOrder[2])
+        #expect(queue.jobs.map(\.priorityOrder) == [0, 1, 2])
+
+        let reloaded = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        #expect(reloaded.map(\.id) == queue.jobs.map(\.id))
+    }
+
+    @Test("TransferTelemetry formats throughput and ETA cleanly")
+    func transferTelemetryFormatting() {
+        let telemetry = TransferTelemetry(bytesPerSecond: 18_400_000, estimatedSecondsRemaining: 14)
+        #expect(telemetry.formattedThroughput?.hasSuffix("/s") == true)
+        #expect(telemetry.formattedETA == "00:14")
+
+        let longETA = TransferTelemetry(bytesPerSecond: 1_000_000, estimatedSecondsRemaining: 3_665)
+        #expect(longETA.formattedETA == "1:01:05")
     }
 }

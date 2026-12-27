@@ -91,10 +91,19 @@ public struct TransferStore: Sendable {
 
     private static func sortedRecords(_ records: [TransferJobRecord]) -> [TransferJobRecord] {
         records.sorted { lhs, rhs in
-            if lhs.createdAt != rhs.createdAt {
-                return lhs.createdAt > rhs.createdAt
+            switch (lhs.priorityOrder, rhs.priorityOrder) {
+            case let (left?, right?) where left != right:
+                return left < right
+            case (_?, nil):
+                return true
+            case (nil, _?):
+                return false
+            default:
+                if lhs.createdAt != rhs.createdAt {
+                    return lhs.createdAt > rhs.createdAt
+                }
+                return lhs.id.uuidString < rhs.id.uuidString
             }
-            return lhs.id.uuidString < rhs.id.uuidString
         }
     }
 }

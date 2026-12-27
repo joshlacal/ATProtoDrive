@@ -6,6 +6,7 @@ public enum TransferState: String, Codable, Hashable, Sendable, CaseIterable {
     case discovering
     case waitingForPermission
     case running
+    case paused
     case verifying
     case completed
     case interrupted
@@ -15,7 +16,7 @@ public enum TransferState: String, Codable, Hashable, Sendable, CaseIterable {
     /// Whether the job is currently non-terminal and awaiting or executing work.
     public var isActive: Bool {
         switch self {
-        case .queued, .discovering, .waitingForPermission, .running, .verifying:
+        case .queued, .discovering, .waitingForPermission, .running, .paused, .verifying:
             true
         case .completed, .interrupted, .cancelled, .failed:
             false
@@ -26,7 +27,7 @@ public enum TransferState: String, Codable, Hashable, Sendable, CaseIterable {
     /// normalize to `.interrupted` on relaunch.
     public var requiresRelaunchNormalization: Bool {
         switch self {
-        case .queued, .discovering, .running, .verifying:
+        case .queued, .discovering, .running, .paused, .verifying:
             true
         case .waitingForPermission, .completed, .interrupted, .cancelled, .failed:
             false
@@ -43,7 +44,7 @@ public enum TransferState: String, Codable, Hashable, Sendable, CaseIterable {
         switch self {
         case .interrupted, .failed, .cancelled:
             true
-        case .queued, .discovering, .waitingForPermission, .running, .verifying, .completed:
+        case .queued, .discovering, .waitingForPermission, .running, .paused, .verifying, .completed:
             false
         }
     }
@@ -58,6 +59,8 @@ public enum TransferState: String, Codable, Hashable, Sendable, CaseIterable {
             "Waiting for Permission"
         case .running:
             "Running"
+        case .paused:
+            "Paused"
         case .verifying:
             "Verifying"
         case .completed:
@@ -81,6 +84,8 @@ public enum TransferState: String, Codable, Hashable, Sendable, CaseIterable {
             "hand.raised"
         case .running:
             "arrow.down.circle"
+        case .paused:
+            "pause.circle"
         case .verifying:
             "checkmark.shield"
         case .completed:
@@ -152,6 +157,7 @@ public struct TransferJobRecord: Identifiable, Hashable, Codable, Sendable {
     public var errorMessage: String?
     public let createdAt: Date
     public var updatedAt: Date
+    public var priorityOrder: Int?
 
     public init(
         id: UUID = UUID(),
@@ -165,7 +171,8 @@ public struct TransferJobRecord: Identifiable, Hashable, Codable, Sendable {
         destinationPath: String? = nil,
         errorMessage: String? = nil,
         createdAt: Date = Date(),
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(),
+        priorityOrder: Int? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -179,6 +186,7 @@ public struct TransferJobRecord: Identifiable, Hashable, Codable, Sendable {
         self.errorMessage = errorMessage
         self.createdAt = createdAt
         self.updatedAt = updatedAt
+        self.priorityOrder = priorityOrder
     }
 
     public var fractionCompleted: Double? {
@@ -188,6 +196,43 @@ public struct TransferJobRecord: Identifiable, Hashable, Codable, Sendable {
 
     public var destinationURL: URL? {
         destinationPath.map { URL(fileURLWithPath: $0) }
+    }
+}
+
+/// Live, non-persisted transfer telemetry for an in-flight job.
+public struct TransferTelemetry: Hashable, Sendable {
+    public let bytesPerSecond: Double?
+    public let estimatedSecondsRemaining: TimeInterval?
+
+    public init(
+        bytesPerSecond: Double? = nil,
+        estimatedSecondsRemaining: TimeInterval? = nil
+    ) {
+        self.bytesPerSecond = bytesPerSecond
+        self.estimatedSecondsRemaining = estimatedSecondsRemaining
+    }
+
+    public var formattedThroughput: String? {
+        guard let bytesPerSecond, bytesPerSecond.isFinite, bytesPerSecond > 0 else { return nil }
+        let formatted = ByteCountFormatter.string(
+            fromByteCount: Int64(bytesPerSecond.rounded()),
+            countStyle: .file
+        )
+        return "\(formatted)/s"
+    }
+
+    public var formattedETA: String? {
+        guard let estimatedSecondsRemaining,
+              estimatedSecondsRemaining.isFinite,
+              estimatedSecondsRemaining >= 0 else { return nil }
+        let totalSeconds = Int(estimatedSecondsRemaining.rounded())
+        let hours = totalSeconds / 3_600
+        let minutes = (totalSeconds % 3_600) / 60
+        let seconds = totalSeconds % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%02d:%02d", minutes, seconds)
     }
 }
 

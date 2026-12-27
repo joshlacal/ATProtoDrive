@@ -43,6 +43,88 @@ public enum PrivateAppStateResult: Equatable, Sendable {
     case failed(String)
 }
 
+public struct FilteredJSONLine: Identifiable, Hashable, Sendable {
+    public let lineNumber: Int
+    public let text: String
+    public let matchCount: Int
+
+    public var id: Int { lineNumber }
+
+    public init(lineNumber: Int, text: String, matchCount: Int) {
+        self.lineNumber = lineNumber
+        self.text = text
+        self.matchCount = matchCount
+    }
+}
+
+public enum PrivateAppStateFilter {
+    public static func normalizedQuery(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func filterItems(
+        _ items: [PreferenceSummaryItem],
+        query rawQuery: String
+    ) -> [PreferenceSummaryItem] {
+        let query = normalizedQuery(rawQuery)
+        guard !query.isEmpty else { return items }
+        return items.filter { item in
+            item.title.localizedStandardContains(query)
+                || item.typeIdentifier.localizedStandardContains(query)
+                || item.subtitle.localizedStandardContains(query)
+                || item.details.contains(where: { $0.localizedStandardContains(query) })
+                || item.rawItemJSON.localizedStandardContains(query)
+        }
+    }
+
+    public static func filterJSONLines(
+        _ rawJSON: String,
+        query rawQuery: String
+    ) -> (lines: [FilteredJSONLine], totalMatches: Int) {
+        let query = normalizedQuery(rawQuery)
+        let allLines = rawJSON.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+
+        if query.isEmpty {
+            let lines = allLines.enumerated().map { index, line in
+                FilteredJSONLine(lineNumber: index + 1, text: String(line), matchCount: 0)
+            }
+            return (lines, 0)
+        }
+
+        var matchingLines: [FilteredJSONLine] = []
+        var totalMatches = 0
+
+        for (index, rawLine) in allLines.enumerated() {
+            let line = String(rawLine)
+            let count = countOccurrences(of: query, in: line)
+            if count > 0 {
+                totalMatches += count
+                matchingLines.append(
+                    FilteredJSONLine(lineNumber: index + 1, text: line, matchCount: count)
+                )
+            }
+        }
+
+        return (matchingLines, totalMatches)
+    }
+
+    public static func countOccurrences(of query: String, in text: String) -> Int {
+        guard !query.isEmpty else { return 0 }
+        var count = 0
+        var searchStart = text.startIndex
+        while searchStart < text.endIndex,
+              let range = text.range(
+                of: query,
+                options: [.caseInsensitive, .diacriticInsensitive],
+                range: searchStart ..< text.endIndex
+              ) {
+            count += 1
+            searchStart = range.upperBound
+        }
+        return count
+    }
+}
+
 // MARK: - Read-Only Private App State Service
 
 public typealias PreferencesFetchTransport = @Sendable (AccountStore.Account) async throws -> (

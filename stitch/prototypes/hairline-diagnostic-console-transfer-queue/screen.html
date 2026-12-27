@@ -1,0 +1,494 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>ATProtoDrive — Diagnostics &amp; Transfers</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "inverse-surface": "#e4e2e4",
+            "secondary-container": "#09bf49",
+            "surface-tint": "#aac7ff",
+            "surface-variant": "#353437",
+            "on-tertiary-container": "#3f2300",
+            "on-background": "#e4e2e4",
+            "on-secondary": "#003910",
+            "inverse-primary": "#005db8",
+            "error-container": "#93000a",
+            "secondary": "#47e266",
+            "on-primary-fixed": "#001b3e",
+            "surface-container-low": "#1b1b1d",
+            "background": "#131315",
+            "secondary-fixed": "#6cff82",
+            "on-secondary-container": "#004615",
+            "on-secondary-fixed": "#002106",
+            "surface-container": "#1f1f21",
+            "surface-dim": "#131315",
+            "error": "#ffb4ab",
+            "on-surface": "#e4e2e4",
+            "primary-fixed-dim": "#aac7ff",
+            "inverse-on-surface": "#303032",
+            "tertiary-fixed": "#ffddbb",
+            "surface-container-highest": "#353437",
+            "outline-variant": "#414754",
+            "primary-container": "#3e90ff",
+            "on-tertiary-fixed-variant": "#673d00",
+            "tertiary": "#ffb868",
+            "surface-container-high": "#2a2a2c",
+            "on-tertiary": "#482900",
+            "on-secondary-fixed-variant": "#00531a",
+            "outline": "#8b91a0",
+            "primary-fixed": "#d6e3ff",
+            "on-tertiary-fixed": "#2b1700",
+            "secondary-fixed-dim": "#47e266",
+            "surface-container-lowest": "#0e0e10",
+            "on-surface-variant": "#c0c6d6",
+            "on-primary-container": "#002957",
+            "on-primary": "#003064",
+            "tertiary-fixed-dim": "#ffb868",
+            "tertiary-container": "#ce7f00",
+            "surface-bright": "#39393b",
+            "on-error-container": "#ffdad6",
+            "surface": "#131315",
+            "on-error": "#690005",
+            "on-primary-fixed-variant": "#00468d",
+            "primary": "#aac7ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xl": "1.5rem",
+            "space-sm": "0.5rem",
+            "gutter": "0rem",
+            "margin": "1rem",
+            "space-md": "0.75rem",
+            "space-xs": "0.25rem",
+            "space-lg": "1rem"
+          },
+          "fontFamily": {
+            "label-lg": [
+              "SF Pro"
+            ],
+            "label-md": [
+              "SF Pro"
+            ],
+            "body-sm": [
+              "SF Pro"
+            ],
+            "body-lg": [
+              "SF Pro"
+            ],
+            "body-md": [
+              "SF Pro"
+            ],
+            "telemetry-md": [
+              "SF Mono"
+            ],
+            "telemetry-sm": [
+              "SF Mono"
+            ],
+            "headline-lg": [
+              "SF Pro"
+            ],
+            "headline-sm": [
+              "SF Pro"
+            ],
+            "headline-md": [
+              "SF Pro"
+            ]
+          },
+          "fontSize": {
+            "label-lg": [
+              "13px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "500"
+              }
+            ],
+            "label-md": [
+              "11px",
+              {
+                "lineHeight": "14px",
+                "letterSpacing": "0.02em",
+                "fontWeight": "600"
+              }
+            ],
+            "body-sm": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "400"
+              }
+            ],
+            "body-lg": [
+              "14px",
+              {
+                "lineHeight": "20px",
+                "fontWeight": "400"
+              }
+            ],
+            "body-md": [
+              "13px",
+              {
+                "lineHeight": "18px",
+                "fontWeight": "400"
+              }
+            ],
+            "telemetry-md": [
+              "12px",
+              {
+                "lineHeight": "16px",
+                "fontWeight": "400"
+              }
+            ],
+            "telemetry-sm": [
+              "11px",
+              {
+                "lineHeight": "14px",
+                "fontWeight": "400"
+              }
+            ],
+            "headline-lg": [
+              "24px",
+              {
+                "lineHeight": "30px",
+                "letterSpacing": "-0.02em",
+                "fontWeight": "600"
+              }
+            ],
+            "headline-sm": [
+              "15px",
+              {
+                "lineHeight": "20px",
+                "letterSpacing": "-0.01em",
+                "fontWeight": "600"
+              }
+            ],
+            "headline-md": [
+              "18px",
+              {
+                "lineHeight": "24px",
+                "letterSpacing": "-0.015em",
+                "fontWeight": "600"
+              }
+            ]
+          }
+        },
+      },
+    }
+  </script>
+<style>
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro", sans-serif;
+    }
+    .font-telemetry-md, .font-telemetry-sm {
+      font-family: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface antialiased selection:bg-primary-container selection:text-on-surface overflow-hidden">
+<div class="w-screen h-screen flex overflow-hidden bg-surface">
+<aside class="w-60 shrink-0 h-full bg-surface-container-low dark:bg-surface-container-low border-r border-outline-variant dark:border-outline-variant flex flex-col justify-between p-space-md select-none">
+<div>
+<div class="flex items-center gap-2 px-space-sm pt-space-xs pb-space-lg">
+<span class="w-3 h-3 rounded-full bg-error inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-tertiary inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-secondary inline-block"></span>
+</div>
+<nav aria-label="Sidebar Navigation" class="flex flex-col gap-space-xs">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg font-label-lg text-label-lg text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-[0.98] transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="folder">folder</span>
+<span>Files</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg font-label-lg text-label-lg text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-[0.98] transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="sync">sync</span>
+<span>Sync Queue</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg font-label-lg text-label-lg bg-surface-container-high text-primary dark:text-primary font-semibold hover:bg-surface-container-high dark:hover:bg-surface-container-high active:scale-[0.98] transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="terminal">terminal</span>
+<span>Diagnostics</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg font-label-lg text-label-lg text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-[0.98] transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[18px]" data-icon="settings">settings</span>
+<span>Settings</span>
+</a>
+</nav>
+</div>
+<div class="pt-space-md border-t border-outline-variant flex items-center gap-space-sm px-space-xs">
+<div class="w-7 h-7 rounded-lg bg-surface-container-high border border-outline-variant flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[16px] text-primary" data-icon="account_circle">account_circle</span>
+</div>
+<div class="min-w-0 flex-1">
+<div class="font-label-lg text-label-lg text-on-surface truncate">ATProtoDrive</div>
+<div class="font-telemetry-sm text-telemetry-sm text-on-surface-variant truncate">did:plc:atproto</div>
+</div>
+</div>
+</aside>
+<div class="flex-1 flex flex-col min-w-0 h-full bg-surface">
+<header class="h-11 shrink-0 w-full bg-surface-container-low dark:bg-surface-container-low border-b border-outline-variant dark:border-outline-variant flex items-center justify-between px-space-lg select-none">
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-space-xs">
+<button aria-label="Back" class="p-1 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-[0.98] transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[18px] block" data-icon="arrow_back">arrow_back</span>
+</button>
+<button aria-label="Forward" class="p-1 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-[0.98] transition-all duration-150" type="button">
+<span class="material-symbols-outlined text-[18px] block" data-icon="arrow_forward">arrow_forward</span>
+</button>
+</div>
+<h1 class="font-headline-sm text-headline-sm text-on-surface">Diagnostics &amp; Transfers</h1>
+</div>
+<button aria-label="Refresh" class="p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-[0.98] transition-all duration-150" id="refresh-btn" type="button">
+<span class="material-symbols-outlined text-[18px] block" data-icon="refresh">refresh</span>
+</button>
+</header>
+<main class="flex-1 overflow-y-auto flex flex-col">
+<section class="px-space-xl pt-space-lg pb-space-md">
+<div class="flex items-center justify-between pb-space-sm border-b border-outline-variant">
+<span class="font-label-md text-label-md text-on-surface-variant uppercase">Account Diagnostics</span>
+<span class="font-telemetry-sm text-telemetry-sm text-on-surface-variant">3 Endpoints</span>
+</div>
+<div class="divide-y divide-outline-variant border-b border-outline-variant">
+<div class="flex items-center justify-between py-2.5 gap-space-lg">
+<div class="flex items-center gap-space-lg min-w-0">
+<span class="font-telemetry-md text-telemetry-md text-on-surface w-44 shrink-0">#atproto_pds</span>
+<div class="flex items-center gap-space-sm">
+<span class="w-2 h-2 rounded-full bg-secondary shrink-0"></span>
+<span class="font-body-md text-body-md text-secondary">Verified · Session Active</span>
+</div>
+</div>
+<div class="flex items-center gap-space-lg shrink-0">
+<span class="probe-latency font-telemetry-md text-telemetry-md text-on-surface-variant tabular-nums w-14 text-right">24 ms</span>
+<button class="probe-btn px-2 py-1 rounded-lg font-label-md text-label-md text-primary hover:bg-surface-container-high active:scale-[0.98] transition-all duration-150" type="button">Probe</button>
+</div>
+</div>
+<div class="flex items-center justify-between py-2.5 gap-space-lg">
+<div class="flex items-center gap-space-lg min-w-0">
+<span class="font-telemetry-md text-telemetry-md text-on-surface w-44 shrink-0">#atproto_kem</span>
+<div class="flex items-center gap-space-sm">
+<span class="w-2 h-2 rounded-full bg-secondary shrink-0"></span>
+<span class="font-body-md text-body-md text-secondary">Verified · Keypair Valid</span>
+</div>
+</div>
+<div class="flex items-center gap-space-lg shrink-0">
+<span class="probe-latency font-telemetry-md text-telemetry-md text-on-surface-variant tabular-nums w-14 text-right">18 ms</span>
+<button class="probe-btn px-2 py-1 rounded-lg font-label-md text-label-md text-primary hover:bg-surface-container-high active:scale-[0.98] transition-all duration-150" type="button">Probe</button>
+</div>
+</div>
+<div class="flex items-center justify-between py-2.5 gap-space-lg">
+<div class="flex items-center gap-space-lg min-w-0">
+<span class="font-telemetry-md text-telemetry-md text-on-surface w-44 shrink-0">#atproto_space_host</span>
+<div class="flex items-center gap-space-sm">
+<span class="w-2 h-2 rounded-full bg-tertiary shrink-0"></span>
+<span class="font-body-md text-body-md text-tertiary">Degraded · Scope Mismatch</span>
+</div>
+</div>
+<div class="flex items-center gap-space-lg shrink-0">
+<span class="probe-latency font-telemetry-md text-telemetry-md text-tertiary tabular-nums w-14 text-right">142 ms</span>
+<button class="probe-btn px-2 py-1 rounded-lg font-label-md text-label-md text-primary hover:bg-surface-container-high active:scale-[0.98] transition-all duration-150" type="button">Probe</button>
+</div>
+</div>
+</div>
+</section>
+<section class="px-space-xl py-space-md">
+<div class="flex items-center justify-between pb-space-sm">
+<span class="font-label-md text-label-md text-on-surface-variant uppercase">OAuth Scope Diff</span>
+</div>
+<div class="w-full border-t border-b border-outline-variant">
+<table class="w-full text-left border-collapse">
+<thead>
+<tr class="border-b border-outline-variant">
+<th class="py-2 pr-space-lg font-label-md text-label-md text-on-surface-variant">Scope</th>
+<th class="py-2 px-space-lg font-label-md text-label-md text-on-surface-variant">Requested</th>
+<th class="py-2 px-space-lg font-label-md text-label-md text-on-surface-variant">Granted</th>
+<th class="py-2 pl-space-lg font-label-md text-label-md text-on-surface-variant text-right">Action</th>
+</tr>
+</thead>
+<tbody class="divide-y divide-outline-variant">
+<tr>
+<td class="py-2 pr-space-lg font-telemetry-md text-telemetry-md text-on-surface">atproto:drive.read</td>
+<td class="py-2 px-space-lg font-telemetry-sm text-telemetry-sm text-on-surface-variant">read</td>
+<td class="py-2 px-space-lg font-telemetry-sm text-telemetry-sm text-secondary">read</td>
+<td class="py-2 pl-space-lg font-telemetry-sm text-telemetry-sm text-on-surface-variant text-right">—</td>
+</tr>
+<tr>
+<td class="py-2 pr-space-lg font-telemetry-md text-telemetry-md text-on-surface">atproto:drive.write</td>
+<td class="py-2 px-space-lg font-telemetry-sm text-telemetry-sm text-on-surface-variant">write</td>
+<td class="py-2 px-space-lg font-telemetry-sm text-telemetry-sm text-secondary">write</td>
+<td class="py-2 pl-space-lg font-telemetry-sm text-telemetry-sm text-on-surface-variant text-right">—</td>
+</tr>
+<tr>
+<td class="py-2 pr-space-lg font-telemetry-md text-telemetry-md text-on-surface">atproto:blob.upload</td>
+<td class="py-2 px-space-lg font-telemetry-sm text-telemetry-sm text-on-surface-variant">upload</td>
+<td class="py-2 px-space-lg font-telemetry-sm text-telemetry-sm text-secondary">upload</td>
+<td class="py-2 pl-space-lg font-telemetry-sm text-telemetry-sm text-on-surface-variant text-right">—</td>
+</tr>
+<tr>
+<td class="py-2 pr-space-lg font-telemetry-md text-telemetry-md text-on-surface">atproto:space.sync</td>
+<td class="py-2 px-space-lg font-telemetry-sm text-telemetry-sm text-on-surface-variant">read:write</td>
+<td class="py-2 px-space-lg font-telemetry-sm text-telemetry-sm text-tertiary">read</td>
+<td class="py-2 pl-space-lg text-right">
+<button class="px-2.5 py-1 rounded-lg bg-primary-container text-on-primary-fixed font-label-md text-label-md hover:opacity-90 active:scale-[0.98] transition-all duration-150" type="button">Re-Consent</button>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<section class="flex-1 flex flex-col border-t border-outline-variant mt-space-sm">
+<div class="px-space-xl py-space-sm border-b border-outline-variant flex items-center justify-between bg-surface-container-low">
+<div aria-label="Transfer filter" class="inline-flex items-center bg-surface-container-high p-0.5 rounded-lg border border-outline-variant" role="tablist">
+<button class="filter-tab px-3 py-1 rounded-lg font-label-md text-label-md bg-surface-bright text-on-surface transition-all duration-150" data-filter="all" type="button">All</button>
+<button class="filter-tab px-3 py-1 rounded-lg font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-all duration-150" data-filter="active" type="button">Active</button>
+<button class="filter-tab px-3 py-1 rounded-lg font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-all duration-150" data-filter="completed" type="button">Completed</button>
+<button class="filter-tab px-3 py-1 rounded-lg font-label-md text-label-md text-on-surface-variant hover:text-on-surface transition-all duration-150" data-filter="attention" type="button">Attention</button>
+</div>
+<button class="px-2.5 py-1 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-[0.98] transition-all duration-150" id="clear-finished-btn" type="button">Clear Finished</button>
+</div>
+<div class="divide-y divide-outline-variant" id="transfer-list">
+<div class="transfer-row h-[38px] px-space-xl flex items-center gap-space-md hover:bg-surface-container-low transition-colors" data-status="active">
+<span class="material-symbols-outlined text-[16px] text-outline cursor-grab shrink-0" data-icon="drag_indicator">drag_indicator</span>
+<span class="material-symbols-outlined text-[18px] text-primary shrink-0" data-icon="description">description</span>
+<span class="font-body-sm text-body-sm text-on-surface truncate w-56 shrink-0">archive-2025-q1-backup.tar.zst</span>
+<div class="flex-1 min-w-[100px] h-1.5 bg-surface-container-high rounded-full overflow-hidden">
+<div class="h-full bg-primary-container rounded-full" style="width: 14%;"></div>
+</div>
+<span class="font-telemetry-sm text-telemetry-sm text-on-surface-variant tabular-nums w-20 text-right shrink-0">18.4 MB/s</span>
+<span class="font-telemetry-sm text-telemetry-sm text-on-surface-variant tabular-nums w-12 text-right shrink-0">00:14</span>
+<span class="font-telemetry-sm text-telemetry-sm text-on-surface-variant tabular-nums w-32 text-right shrink-0">42.8 MB / 298 MB</span>
+<div class="flex items-center gap-space-xs w-28 justify-end shrink-0">
+<button class="toggle-transfer-btn px-2 py-0.5 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">Pause</button>
+<button class="px-2 py-0.5 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">Reveal</button>
+</div>
+</div>
+<div class="transfer-row h-[38px] px-space-xl flex items-center gap-space-md hover:bg-surface-container-low transition-colors" data-status="active">
+<span class="material-symbols-outlined text-[16px] text-outline cursor-grab shrink-0" data-icon="drag_indicator">drag_indicator</span>
+<span class="material-symbols-outlined text-[18px] text-primary shrink-0" data-icon="movie">movie</span>
+<span class="font-body-sm text-body-sm text-on-surface truncate w-56 shrink-0">studio-master-v4.mov</span>
+<div class="flex-1 min-w-[100px] h-1.5 bg-surface-container-high rounded-full overflow-hidden">
+<div class="h-full bg-primary-container rounded-full" style="width: 68%;"></div>
+</div>
+<span class="font-telemetry-sm text-telemetry-sm text-on-surface-variant tabular-nums w-20 text-right shrink-0">42.1 MB/s</span>
+<span class="font-telemetry-sm text-telemetry-sm text-on-surface-variant tabular-nums w-12 text-right shrink-0">00:09</span>
+<span class="font-telemetry-sm text-telemetry-sm text-on-surface-variant tabular-nums w-32 text-right shrink-0">816 MB / 1.2 GB</span>
+<div class="flex items-center gap-space-xs w-28 justify-end shrink-0">
+<button class="toggle-transfer-btn px-2 py-0.5 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">Pause</button>
+<button class="px-2 py-0.5 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">Reveal</button>
+</div>
+</div>
+<div class="transfer-row h-[38px] px-space-xl flex items-center gap-space-md hover:bg-surface-container-low transition-colors" data-status="completed">
+<span class="material-symbols-outlined text-[16px] text-outline cursor-grab shrink-0" data-icon="drag_indicator">drag_indicator</span>
+<span class="material-symbols-outlined text-[18px] text-secondary shrink-0" data-icon="data_object">data_object</span>
+<span class="font-body-sm text-body-sm text-on-surface truncate w-56 shrink-0">design-tokens-export.json</span>
+<div class="flex-1 min-w-[100px] h-1.5 bg-surface-container-high rounded-full overflow-hidden">
+<div class="h-full bg-secondary rounded-full" style="width: 100%;"></div>
+</div>
+<span class="font-telemetry-sm text-telemetry-sm text-secondary tabular-nums w-20 text-right shrink-0">Done</span>
+<span class="font-telemetry-sm text-telemetry-sm text-on-surface-variant tabular-nums w-12 text-right shrink-0">00:00</span>
+<span class="font-telemetry-sm text-telemetry-sm text-on-surface-variant tabular-nums w-32 text-right shrink-0">1.4 MB / 1.4 MB</span>
+<div class="flex items-center gap-space-xs w-28 justify-end shrink-0">
+<button class="px-2 py-0.5 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">Reveal</button>
+</div>
+</div>
+<div class="transfer-row h-[38px] px-space-xl flex items-center gap-space-md hover:bg-surface-container-low transition-colors" data-status="attention">
+<span class="material-symbols-outlined text-[16px] text-outline cursor-grab shrink-0" data-icon="drag_indicator">drag_indicator</span>
+<span class="material-symbols-outlined text-[18px] text-tertiary shrink-0" data-icon="broken_image">broken_image</span>
+<span class="font-body-sm text-body-sm text-on-surface truncate w-56 shrink-0">corrupted-chunk-09.bin</span>
+<div class="flex-1 min-w-[100px] h-1.5 bg-surface-container-high rounded-full overflow-hidden">
+<div class="h-full bg-tertiary rounded-full" style="width: 47%;"></div>
+</div>
+<span class="font-telemetry-sm text-telemetry-sm text-tertiary tabular-nums w-20 text-right shrink-0">Stalled</span>
+<span class="font-telemetry-sm text-telemetry-sm text-on-surface-variant tabular-nums w-12 text-right shrink-0">--:--</span>
+<span class="font-telemetry-sm text-telemetry-sm text-on-surface-variant tabular-nums w-32 text-right shrink-0">11.2 MB / 24.0 MB</span>
+<div class="flex items-center gap-space-xs w-28 justify-end shrink-0">
+<button class="toggle-transfer-btn px-2 py-0.5 rounded-lg font-label-md text-label-md text-primary hover:bg-surface-container-high" type="button">Resume</button>
+<button class="px-2 py-0.5 rounded-lg font-label-md text-label-md text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface" type="button">Reveal</button>
+</div>
+</div>
+</div>
+</section>
+</main>
+</div>
+</div>
+<script>
+    document.querySelectorAll('.probe-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const row = btn.closest('div');
+        const latencyEl = row.querySelector('.probe-latency');
+        const originalText = latencyEl.textContent;
+        btn.textContent = 'Probing…';
+        btn.disabled = true;
+        setTimeout(() => {
+          const base = parseInt(originalText, 10) || 24;
+          const jitter = Math.max(8, base + Math.floor(Math.random() * 7) - 3);
+          latencyEl.textContent = `${jitter} ms`;
+          btn.textContent = 'Probe';
+          btn.disabled = false;
+        }, 350);
+      });
+    });
+
+    const filterTabs = document.querySelectorAll('.filter-tab');
+    const transferRows = document.querySelectorAll('.transfer-row');
+
+    filterTabs.forEach((tab) => {
+      tab.addEventListener('click', () => {
+        const filter = tab.dataset.filter;
+        filterTabs.forEach((t) => {
+          t.classList.remove('bg-surface-bright', 'text-on-surface');
+          t.classList.add('text-on-surface-variant');
+        });
+        tab.classList.add('bg-surface-bright', 'text-on-surface');
+        tab.classList.remove('text-on-surface-variant');
+
+        transferRows.forEach((row) => {
+          if (filter === 'all' || row.dataset.status === filter) {
+            row.classList.remove('hidden');
+          } else {
+            row.classList.add('hidden');
+          }
+        });
+      });
+    });
+
+    document.querySelectorAll('.toggle-transfer-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (btn.textContent.trim() === 'Pause') {
+          btn.textContent = 'Resume';
+          btn.classList.add('text-primary');
+          btn.classList.remove('text-on-surface-variant');
+        } else {
+          btn.textContent = 'Pause';
+          btn.classList.remove('text-primary');
+          btn.classList.add('text-on-surface-variant');
+        }
+      });
+    });
+
+    document.getElementById('clear-finished-btn').addEventListener('click', () => {
+      document.querySelectorAll('.transfer-row[data-status="completed"]').forEach((row) => {
+        row.remove();
+      });
+    });
+
+    document.getElementById('refresh-btn').addEventListener('click', (e) => {
+      const icon = e.currentTarget.querySelector('.material-symbols-outlined');
+      icon.classList.add('animate-spin');
+      setTimeout(() => icon.classList.remove('animate-spin'), 450);
+    });
+  </script>
+</body></html>
