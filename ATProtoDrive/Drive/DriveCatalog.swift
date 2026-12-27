@@ -328,12 +328,15 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         }.sorted { $0.id.uuidString < $1.id.uuidString }
     }
 
-    func uniqueName(_ original: String, in parent: UUID?, ignoring: UUID? = nil) throws -> String {
-        try DriveFormat.validate(name: original)
-        let names = Set(items.values.filter {
+    func occupiedNames(in parent: UUID?, ignoring: UUID? = nil) -> Set<String> {
+        Set(items.values.lazy.filter {
             $0.parent == parent && $0.trashedAt == nil && $0.id != ignoring
         }.map { DriveFormat.nameKey($0.name) })
-        return try Self.uniqueName(original, excluding: names)
+    }
+
+    func uniqueName(_ original: String, in parent: UUID?, ignoring: UUID? = nil) throws -> String {
+        try DriveFormat.validate(name: original)
+        return try Self.uniqueName(original, excluding: occupiedNames(in: parent, ignoring: ignoring))
     }
 
     static func uniqueName(_ original: String, excluding names: Set<String>) throws -> String {

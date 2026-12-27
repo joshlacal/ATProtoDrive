@@ -1,11 +1,52 @@
 import AppKit
 import SwiftUI
 
+/// Build once from the snapshot held by the sheet, including siblings hidden
+/// by the current filter. The catalog still validates the actual save.
+struct DriveNameReview: Sendable {
+    enum Result: Equatable {
+        case empty, unchanged, available, invalid(String), occupied(String)
+    }
+
+    private let taken: Set<String>
+    private let original: String?
+
+    init(catalog: DriveCatalog, folder: UUID?, item: DriveItem? = nil) {
+        // A search result can be at the root even when search began in a subfolder.
+        let parent = if let item { item.parent } else { folder }
+        taken = catalog.occupiedNames(in: parent, ignoring: item?.id)
+        original = item?.name
+    }
+
+    static func prepare(catalog: DriveCatalog, folder: UUID?, item: DriveItem? = nil) async -> Self {
+        await Task.detached(priority: .userInitiated) {
+            Self(catalog: catalog, folder: folder, item: item)
+        }.value
+    }
+
+    func check(_ name: String) -> Result {
+        guard !name.isEmpty else { return .empty }
+        if let original, original.utf8.elementsEqual(name.utf8) { return .unchanged }
+        do {
+            let unique = try DriveCatalog.uniqueName(name, excluding: taken)
+            return unique == name ? .available : .occupied(unique)
+        } catch {
+            if name == "." || name == ".." { return .invalid("Choose a name other than . or ..") }
+            if name.utf8.count > 255 { return .invalid("Shorten the name to 255 bytes or less.") }
+            if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .invalid("Enter a name that includes more than spaces.")
+            }
+            return .invalid("Remove slashes, colons and control characters from the name.")
+        }
+    }
+}
+
 struct DriveDialogView: View {
     let dialog: DriveDialog
     @Bindable var model: DriveBrowser
     @Environment(BackupStore.self) private var backups
     @State private var name = ""
+    @State private var names: DriveNameReview?
     @State private var destination: UUID?
     @State private var folderFilter = ""
     @FocusState private var nameFocused: Bool
@@ -73,13 +114,45 @@ struct DriveDialogView: View {
         Button("Cancel") { model.dialog = nil }.keyboardShortcut(.cancelAction)
     }
 
+    private func nameField(in folder: UUID?, item: DriveItem? = nil) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField(item == nil ? "Folder name" : "Name", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .focused($nameFocused)
+                .onAppear {
+                    name = item?.name ?? ""
+                    nameFocused = true
+                }
+                .task {
+                    names = await DriveNameReview.prepare(catalog: model.catalog, folder: folder, item: item)
+                }
+                .onChange(of: name) { model.problem = nil }
+            switch names?.check(name) {
+            case .invalid(let message):
+                Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
+            case .occupied(let suggestion):
+                Label("That name is already in use here.", systemImage: "exclamationmark.circle")
+                HStack(spacing: 12) {
+                    Text(verbatim: suggestion)
+                        .lineLimit(1).truncationMode(.middle).help(suggestion)
+                    Spacer(minLength: 0)
+                    Button("Use Suggestion") {
+                        name = suggestion
+                        nameFocused = true
+                    }
+                    .fixedSize()
+                    .accessibilityHint("Use \(suggestion) without saving yet")
+                }
+            default: EmptyView()
+            }
+        }
+    }
+
     private func groupEditor(_ ids: Set<UUID>, in parent: UUID?) -> some View {
         let items = model.visible.filter { ids.contains($0.id) }
         return VStack(alignment: .leading, spacing: 14) {
             Label("New Folder with Selection", systemImage: "folder.badge.plus").font(.title2.weight(.semibold))
-            TextField("Folder name", text: $name)
-                .textFieldStyle(.roundedBorder).focused($nameFocused)
-                .onAppear { name = ""; nameFocused = true }
+            nameField(in: parent)
             Text(ids.count == 1 ? "Move this item into the new folder" : "Move \(ids.count) items into the new folder")
                 .foregroundStyle(.secondary)
             ScrollView {
@@ -102,7 +175,7 @@ struct DriveDialogView: View {
                 cancel
                 Button("Create and Move") { model.group(ids, in: parent, named: name) }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(items.count != ids.count || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(items.count != ids.count || names?.check(name) != .available)
             }
         }
         .frame(width: 384)
@@ -111,10 +184,7 @@ struct DriveDialogView: View {
     private func nameEditor(_ item: DriveItem?) -> some View {
         Group {
             Text(item == nil ? "New Folder" : "Rename").font(.title2.weight(.semibold))
-            TextField("Name", text: $name)
-                .textFieldStyle(.roundedBorder)
-                .focused($nameFocused)
-                .onAppear { name = item?.name ?? ""; nameFocused = true }
+            nameField(in: model.query.folder, item: item)
             HStack {
                 Spacer()
                 cancel
@@ -129,7 +199,7 @@ struct DriveDialogView: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(names?.check(name) != .available)
             }
         }.frame(width: 344, alignment: .leading)
     }
@@ -397,6 +467,7 @@ struct DriveDocumentEditor: View {
     @State private var selection: TextSelection?
     @State private var viewport = DriveFindViewport.Target()
     @State private var navigation: Task<Void, Never>?
+    @State private var names: DriveNameReview?
     @FocusState private var focus: Field?
     private enum Field { case name, body, find }
 
@@ -415,6 +486,7 @@ struct DriveDocumentEditor: View {
                     TextField("Document name", text: $draft.name)
                         .textFieldStyle(.roundedBorder).focused($focus, equals: .name)
                         .accessibilityLabel("Document name")
+                        .task { names = await DriveNameReview.prepare(catalog: model.catalog, folder: model.query.folder) }
                         .onSubmit { focus = .body }
                 }
                 Spacer(minLength: 0)
@@ -438,6 +510,11 @@ struct DriveDocumentEditor: View {
                 }
                 .buttonStyle(.borderedProminent).keyboardShortcut("s", modifiers: .command)
                 .disabled(!draft.canSave)
+            }
+            if draft.item == nil, draft.validation == nil, case .occupied(let suggestion) = names?.check(draft.filename) {
+                Label("That name is already in use. Drive will save this as “\(suggestion)”.", systemImage: "doc.on.doc")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .lineLimit(2).truncationMode(.middle).help(suggestion)
             }
             if finding {
                 HStack(spacing: 8) {
