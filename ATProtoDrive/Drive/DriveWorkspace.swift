@@ -138,6 +138,23 @@ struct DriveWorkspace: View {
                 }
             }
             await model.load()
+            #if DEBUG
+            if !Task.isCancelled, model.loaded, model.library.isSample, model.account == nil,
+               let destination = model.library.sampleDocument,
+               let brief = model.visible.first(where: { $0.name == "Project brief.txt" }) {
+                model.library.sampleDocument = nil
+                model.selection = [brief.id]
+                switch destination {
+                case .editor:
+                    model.edit(brief)
+                case .move:
+                    model.dialog = .move
+                case .inspector, .comparison:
+                    session.isInspectorPresented = true
+                    if destination == .comparison { model.dialog = .compare(brief) }
+                }
+            }
+            #endif
         }
         .onChange(of: model.loaded ? model.catalog : nil, initial: true) { _, catalog in
             if let catalog { session.reconcileDriveFolders(in: catalog) }

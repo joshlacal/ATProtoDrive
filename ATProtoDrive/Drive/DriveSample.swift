@@ -17,7 +17,7 @@
             let entries: [(String, String, UUID?)] = [
                 ("Reading list.md", "# Reading list\n\n- The Living Mountain\n- The Peregrine\n- Wintering\n", nil),
                 ("Trip budget.csv", "Item,Estimate,Actual\nTrain,84,76\nCampsite,40,40\nCoffee,12,9\n", nil),
-                ("Project brief.txt", "North Atlantic field guide\n\nFirst review on Thursday\n\n1. Sandpipers\n2. Gulls\n3. Puffins\n", nil),
+                ("Project brief.txt", "North Atlantic field guide\n\nFirst review on Thursday\nShare a copy with the field team.\n\n1. Sandpipers\n2. Gulls\n3. Puffins\n", nil),
                 ("Site outline.md", "# Field guide\n\n## Places\n\n## Species\n\n## Sources", project),
                 ("August checklist.txt", "Pack spare batteries, a windscreen and a notebook.\n", travel),
                 ("Color reference.txt", "Midnight blue, cedar green, sunrise yellow", project)
@@ -30,7 +30,7 @@
                 var versions = [current]
                 if index == 2 {
                     let drafts = [
-                        "North Atlantic field guide\n\nFirst review on Friday\n\n1. Sandpipers\n2. Gulls\n",
+                        "North Atlantic field guide\n\nFirst review on Friday\nShare a copy with the field team.\n\n1. Sandpipers\n2. Gulls",
                         "Field notes\n\nFirst review on Monday\n"
                     ]
                     for (days, draft) in drafts.enumerated() {
