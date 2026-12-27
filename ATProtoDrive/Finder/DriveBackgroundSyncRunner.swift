@@ -10,6 +10,7 @@ actor DriveBackgroundSyncRunner {
     let configStore: DriveSharedConfigStore
     let offlineRoot: URL
     let locksRoot: URL
+    let vaultStore: any DriveVaultKeyStore
     let storageFactory: @Sendable (String) async throws -> any DriveStorage
     let signalDomain: @Sendable (NSFileProviderDomain) async -> Void
 
@@ -23,6 +24,7 @@ actor DriveBackgroundSyncRunner {
         configStore: DriveSharedConfigStore = DriveSharedConfigStore(),
         offlineRoot: URL = DriveSharedContainer.offlineRootURL(),
         locksRoot: URL = DriveSharedContainer.locksRootURL(),
+        vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
         storageFactory: @escaping @Sendable (String) async throws -> any DriveStorage = { did in
             try await DriveSharedAuthClient.makePersonalStorage(for: did, acquireAuthLock: false)
         },
@@ -36,6 +38,7 @@ actor DriveBackgroundSyncRunner {
         self.configStore = configStore
         self.offlineRoot = offlineRoot
         self.locksRoot = locksRoot
+        self.vaultStore = vaultStore
         self.storageFactory = storageFactory
         self.signalDomain = signalDomain
     }
@@ -56,6 +59,32 @@ actor DriveBackgroundSyncRunner {
             let replica = DriveReplica(root: offlineRoot, account: did)
             let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
 
+            let priorStatus = configStore.loadStatus(for: domainID)
+            if let spaceURI = try? SpaceDriveStorage.personalSpaceURI(forAccountDID: did) {
+                do {
+                    try vaultStore.requireNotLocked(for: spaceURI)
+                } catch {
+                    let status = DriveDomainSyncStatus(
+                        domainID: domainID,
+                        accountDID: did,
+                        displayName: domain.displayName,
+                        state: .vaultLocked,
+                        lastCheckedAt: Date(),
+                        lastSyncedAt: priorStatus?.lastSyncedAt,
+                        pendingChangesCount: 0,
+                        remoteRevision: priorStatus?.remoteRevision,
+                        localGeneration: nil,
+                        lastError: error.localizedDescription
+                    )
+                    try? configStore.saveStatus(status)
+                    results.append(status)
+                    if priorStatus?.state != .vaultLocked {
+                        await signalDomain(domain)
+                    }
+                    continue
+                }
+            }
+
             if config.syncPaused && !force {
                 let pending = (try? await replica.pendingItemIDs().count) ?? 0
                 let status = DriveDomainSyncStatus(
@@ -64,7 +93,7 @@ actor DriveBackgroundSyncRunner {
                     displayName: domain.displayName,
                     state: .paused,
                     lastCheckedAt: Date(),
-                    lastSyncedAt: configStore.loadStatus(for: domainID)?.lastSyncedAt,
+                    lastSyncedAt: priorStatus?.lastSyncedAt,
                     pendingChangesCount: pending,
                     remoteRevision: try? await replica.baseRevision(),
                     localGeneration: try? await replica.snapshot()?.catalog.revision
@@ -74,7 +103,6 @@ actor DriveBackgroundSyncRunner {
                 continue
             }
 
-            let priorStatus = configStore.loadStatus(for: domainID)
             let engine = DriveFileProviderEngine(
                 domainID: domainID,
                 displayName: domain.displayName,
@@ -86,6 +114,7 @@ actor DriveBackgroundSyncRunner {
                 ),
                 stateStore: stateStore,
                 configStore: configStore,
+                vaultStore: vaultStore,
                 onNotifyChange: { _, _ in }
             )
 
@@ -103,6 +132,13 @@ actor DriveBackgroundSyncRunner {
                     results.append(updatedStatus)
                 }
                 if priorStatus?.state != .conflict {
+                    await signalDomain(domain)
+                }
+            } catch DriveError.vaultLocked {
+                if let updatedStatus = configStore.loadStatus(for: domainID) {
+                    results.append(updatedStatus)
+                }
+                if priorStatus?.state != .vaultLocked {
                     await signalDomain(domain)
                 }
             } catch {
