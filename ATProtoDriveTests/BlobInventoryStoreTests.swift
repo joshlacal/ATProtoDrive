@@ -109,7 +109,7 @@ struct BlobInventoryStoreTests {
         session.navigate(to: .init(source: source, components: [.repository(repo.scope)], repositoryDestination: .files))
         await store.reload()
         let item = try #require(store.blob(for: locator))
-        let preview = PublicFileQuickLook()
+        let preview = session.publicFilePreview
         let unverified = try #require(preview.begin(item, in: session))
         #expect(!preview.finish(unverified, file: folder.root, in: session, store: store))
         #expect(preview.url == nil)
@@ -145,6 +145,71 @@ struct BlobInventoryStoreTests {
         #expect(preview.url == nil)
     }
 
+    @Test("Space and the inspector share one presentation even if the same row remains selected")
+    func inspectorAndTableQuickLook() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let repo = ResolvedRepository.fixture
+        let bytes = Data("A verified document".utf8)
+        let file = BlobLocator(scope: repo.scope, cid: CID.fromBlob(bytes).string)
+        let store = BlobInventoryStore(
+            repository: repo, blobService: InventoryBlobService([nil: .init(cids: [file.cid])]),
+            recordService: StoreRecordService(blobCID: file.cid)
+        )
+        let session = BrowserSession(isInspectorPresented: true)
+        session.navigate(to: .init(
+            source: .openedPublicRepository(did: repo.did),
+            components: [.repository(repo.scope)], repositoryDestination: .files
+        ))
+        await store.reload()
+        let item = try #require(store.blob(for: file))
+        let preview = session.publicFilePreview
+        #expect(preview.beginInspector(item, in: session) == nil)
+        session.replaceSelection(with: [.blob(file)])
+
+        // Hold the inspector's result until after the second Space. The
+        // download is still verified, but it must not reopen the panel.
+        let slow = try #require(preview.beginInspector(item, in: session))
+        #expect(preview.pendingInspector == slow)
+        #expect(!preview.dismissIfRequested(for: file))
+        let space = try #require(preview.begin(item, in: session))
+        #expect(preview.pendingInspector == nil)
+        #expect(preview.dismissIfRequested(for: file))
+        let actions = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
+            BlobPayloadResponse(data: bytes, contentType: "text/plain")
+        }, inventory: store)
+        let result = try await actions.materializePreview(for: file, mimeType: "text/plain")
+        #expect(!preview.finish(slow, file: result.fileURL, in: session, store: store))
+        #expect(!preview.finish(space, file: nil, in: session, store: store))
+        #expect(preview.url == nil)
+
+        // Returning to the original search before completion does not re-arm a request.
+        let search = try #require(preview.beginInspector(item, in: session))
+        session.searchPublicFiles("verification:verified")
+        session.searchPublicFiles("")
+        #expect(session.inspectedFile == file)
+        #expect(!preview.finish(search, file: result.fileURL, in: session, store: store))
+        let closed = try #require(preview.beginInspector(item, in: session))
+        session.isInspectorPresented = false
+        session.isInspectorPresented = true
+        #expect(!preview.finish(closed, file: nil, in: session, store: store))
+
+        let table = try #require(preview.begin(item, in: session))
+        let replacing = try #require(preview.beginInspector(item, in: session))
+        #expect(preview.finish(replacing, file: result.fileURL, in: session, store: store))
+        #expect(!preview.finish(table, file: nil, in: session, store: store))
+        #expect(preview.url == result.fileURL)
+        #expect(preview.dismissIfRequested(for: file))
+        let inline = try #require(preview.beginInspector(item, in: session))
+        #expect(preview.finish(inline, file: result.fileURL, in: session, store: store, inline: true))
+        #expect(preview.pendingInspector == nil)
+        #expect(preview.url == nil)
+        let keep = try #require(preview.begin(item, in: session))
+        session.isInspectorPresented = false
+        #expect(preview.finish(keep, file: result.fileURL, in: session, store: store))
+        #expect(preview.url == result.fileURL)
+    }
+
     @Test("A verification filter can hide its own Quick Look row, but search and navigation supersede the preview")
     func quickLookFilteredFile() async throws {
         let folder = try DriveTestDirectory()
@@ -163,7 +228,7 @@ struct BlobInventoryStoreTests {
         session.navigate(to: .init(source: source, components: root.components, repositoryDestination: .files))
         await store.reload()
         session.searchPublicFiles("verification:not-verified")
-        let preview = PublicFileQuickLook()
+        let preview = session.publicFilePreview
         let item = try #require(store.blob(for: locator))
         let token = try #require(preview.begin(item, in: session))
         let actions = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
@@ -196,7 +261,7 @@ struct BlobInventoryStoreTests {
             locator: BlobLocator(scope: scope, cid: "download"), mimeType: type, referenceCount: 1,
             referenceIndexComplete: true, availability: .unknown, verification: .notVerified
         )
-        let preview = PublicFileQuickLook()
+        let preview = session.publicFilePreview
         #expect(preview.begin(blob, in: session) == nil)
         #expect(session.primarySelection == nil)
         #expect(preview.pending == nil)

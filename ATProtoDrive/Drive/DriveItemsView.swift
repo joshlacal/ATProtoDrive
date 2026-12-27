@@ -74,6 +74,39 @@ enum DriveGridRange {
     }
 }
 
+extension DriveBrowser {
+    private var acceptsFileCommands: Bool {
+        loaded && busy == nil && dialog == nil && preview == nil
+    }
+
+    fileprivate var itemToOpen: DriveItem? {
+        guard acceptsFileCommands, query.section != .trash, let selected,
+              visible.contains(where: { $0.id == selected.id }) else { return nil }
+        return selected
+    }
+
+    func selectFirstSearchResult() -> UUID? {
+        guard acceptsFileCommands, !query.term.isEmpty, let item = visible.first else { return nil }
+        selection = [item.id]
+        return item.id
+    }
+}
+
+/// Recheck the window and selection when the menu action actually runs.
+@MainActor
+struct DriveOpenAction {
+    let perform: @MainActor () -> Void
+
+    init?(model: DriveBrowser, session: BrowserSession, open: @escaping @MainActor (DriveItem) -> Void) {
+        guard !session.isLocationPickerPresented, let item = model.itemToOpen else { return nil }
+        let path = session.path
+        perform = {
+            guard !session.isLocationPickerPresented, session.path == path, model.itemToOpen == item else { return }
+            open(item)
+        }
+    }
+}
+
 private struct DriveTableLayout: Hashable {
     let section: DriveSection
     let showsLocation: Bool
@@ -95,14 +128,17 @@ extension DriveWorkspace {
 
     var itemsArea: some View {
         let items = model.visible
+        let openSelection = searching ? nil : DriveOpenAction(model: model, session: session, open: open)
         return Group {
             if items.isEmpty { emptyView }
             else if grid { tiles(items) }
             else {
                 ScrollViewReader { scroll in
-                    table(items).onChange(of: revealID, initial: true) { _, id in
-                        if let id { scroll.scrollTo(id) }
-                    }
+                    table(items)
+                        .onChange(of: revealID, initial: true) { _, id in
+                            if let id { scroll.scrollTo(id) }
+                        }
+                        .onChange(of: filesFocused) { scrollToSearchResult(scroll) }
                 }
             }
         }
@@ -121,19 +157,25 @@ extension DriveWorkspace {
             model.importFiles(urls)
             return true
         } isTargeted: { dropTarget = $0 }
+        .focusedValue(\.driveOpen, openSelection)
         .onDeleteCommand {
             guard !searching, !model.readOnly, !model.selection.isEmpty, model.query.section != .trash else { return }
             model.trashOrRestore()
         }
         .onKeyPress(.space) {
             guard !searching, let item = model.selected, !item.isFolder, model.query.section != .trash else { return .ignored }
-            if model.preview != nil { model.clearPreview() } else { model.quickLook(item) }
-            return .handled
+            return model.quickLook(item) ? .handled : .ignored
         }
         .onKeyPress(.return) {
-            guard !searching, let item = model.selected, model.query.section != .trash else { return .ignored }
-            open(item)
+            guard let openSelection else { return .ignored }
+            openSelection.perform()
             return .handled
+        }
+    }
+
+    private func scrollToSearchResult(_ scroll: ScrollViewProxy) {
+        if filesFocused, !model.query.term.isEmpty, let item = model.selected {
+            scroll.scrollTo(item.id)
         }
     }
 
@@ -264,11 +306,12 @@ extension DriveWorkspace {
                         if revealWindow != nil { filesFocused = true }
                     }
                 }
+                .onChange(of: filesFocused) { scrollToSearchResult(scroll) }
                 .focusable()
                 .focused($filesFocused)
                 .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { press in
-                    guard !searching, !items.isEmpty else { return .ignored }
-                    if press.key == .upArrow, press.modifiers.contains(.command) { return .ignored }
+                    guard !searching, !items.isEmpty,
+                          press.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }
                     let delta = switch press.key {
                     case .leftArrow: -1
                     case .rightArrow: 1

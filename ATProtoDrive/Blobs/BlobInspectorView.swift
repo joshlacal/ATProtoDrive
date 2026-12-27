@@ -133,13 +133,17 @@ public struct BlobInspectorView: View {
     @Environment(BlobInventoryStore.self) private var inventory: BlobInventoryStore?
     @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
 
-    @State private var isLoadingPreview = false
+    @State private var previewID: UUID?
+    private var isLoadingPreview: Bool {
+        guard let previewID else { return false }
+        return session == nil || session?.publicFilePreview.pendingInspector == previewID
+    }
     @State private var isDownloading = false
     @State private var downloadFeedback: BlobDownloadFeedback?
     // A task captures a value copy of the old view. A second look at A after
     // switching to B must not inherit A's outstanding panel or error.
     @State private var inspectionID = UUID()
-    @State private var quickLookURL: URL?
+    @State private var standalonePreviewURL: URL?
     @State private var previewResult: BlobPreviewResult?
     @State private var previewImage: NSImage?
     @State private var verifiedState: BlobVerificationState?
@@ -266,7 +270,10 @@ public struct BlobInspectorView: View {
             .padding(16)
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .quickLookPreview($quickLookURL)
+        .background {
+            // In a Files window the table presents Quick Look for both views.
+            if session == nil { Color.clear.quickLookPreview($standalonePreviewURL) }
+        }
         .onDisappear { resetTransientState() }
         .onChange(of: blob.id) { _, _ in
             resetTransientState()
@@ -275,7 +282,7 @@ public struct BlobInspectorView: View {
         .onChange(of: references) { referenceStart = 0 }
         .onChange(of: effectiveVerification) { _, state in
             if case .failed = state {
-                quickLookURL = nil
+                standalonePreviewURL = nil
                 previewImage = nil
                 previewResult = nil
                 verifiedByteCount = nil
@@ -425,22 +432,30 @@ public struct BlobInspectorView: View {
     }
 
     private func previewBlob() {
-        guard isPublicBlob, !isLoadingPreview else { return }
+        guard isPublicBlob, !isActiveDownloadOnly, !isLoadingPreview else { return }
+        let id: UUID
+        if let session {
+            guard inventory != nil,
+                  let next = session.publicFilePreview.beginInspector(blob, in: session) else { return }
+            id = next
+        } else {
+            id = UUID()
+        }
         let locator = blob.locator
         let mimeType = blob.mimeType
         let service = BlobFileActions(service: payloadService, inventory: inventory)
         let request = inspectionID
 
         let check = session?.beginInspectorCheck(for: locator)
-        isLoadingPreview = true
+        previewID = id
         errorMessage = nil
         statusMessage = nil
 
         Task {
             defer {
                 session?.finishInspectorCheck(check, in: inventory)
-                if inspectionID == request {
-                    isLoadingPreview = false
+                if inspectionID == request, previewID == id {
+                    previewID = nil
                 }
             }
             do {
@@ -448,23 +463,29 @@ public struct BlobInspectorView: View {
                     for: locator,
                     mimeType: mimeType
                 )
-                guard inspectionID == request else { return }
-                if let session, !session.isInspectorPresented || session.inspectedFile != locator { return }
+                guard inspectionID == request, previewID == id, isLoadingPreview else { return }
+                let effectiveMIME = result.contentType ?? mimeType
+                let loadedImage = BlobPayloadService.isInlinePreviewableImage(mimeType: effectiveMIME)
+                    ? NSImage(contentsOf: result.fileURL) : nil
+                if let session, let inventory {
+                    guard session.publicFilePreview.finish(
+                        id, file: result.fileURL, in: session, store: inventory, inline: loadedImage != nil
+                    ) else { return }
+                } else if loadedImage == nil {
+                    standalonePreviewURL = result.fileURL
+                }
                 previewResult = result
                 verifiedState = result.verification.state
                 verifiedByteCount = result.verification.byteCount
-
-                let effectiveMIME = result.contentType ?? mimeType
-                if BlobPayloadService.isInlinePreviewableImage(mimeType: effectiveMIME),
-                   let loadedImage = NSImage(contentsOf: result.fileURL) {
-                    previewImage = loadedImage
+                previewImage = loadedImage
+                if loadedImage != nil {
                     statusMessage = "Loaded verified inline preview."
-                } else {
-                    previewImage = nil
-                    quickLookURL = result.fileURL
                 }
             } catch {
-                guard inspectionID == request else { return }
+                guard inspectionID == request, previewID == id else { return }
+                if let session, let inventory {
+                    guard session.publicFilePreview.finish(id, file: nil, in: session, store: inventory) else { return }
+                }
                 let message = error.localizedDescription
                 errorMessage = message
                 if case BlobPayloadError.cidDigestMismatch = error {
@@ -558,8 +579,11 @@ public struct BlobInspectorView: View {
 
     private func resetTransientState() {
         inspectionID = UUID()
-        quickLookURL = nil
-        isLoadingPreview = false
+        if let previewID, session?.publicFilePreview.pendingInspector == previewID {
+            session?.publicFilePreview.dismissInspector()
+        }
+        standalonePreviewURL = nil
+        previewID = nil
         isDownloading = false
         downloadFeedback = nil
         previewResult = nil

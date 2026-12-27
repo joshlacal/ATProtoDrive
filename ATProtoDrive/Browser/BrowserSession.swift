@@ -14,7 +14,12 @@ public final class BrowserSession {
     public var openedPublicRepositories: [OpenedRepositorySummary]
     var isLocationPickerPresented = false
     public var isInspectorPresented: Bool {
-        didSet { if !isInspectorPresented { clearInspectorChecks() } }
+        didSet {
+            if !isInspectorPresented {
+                publicFilePreview.dismissInspector()
+                clearInspectorChecks()
+            }
+        }
     }
     public var columnVisibility: NavigationSplitViewVisibility
     public var sort: BrowserSort
@@ -30,6 +35,8 @@ public final class BrowserSession {
 
     @ObservationIgnored private var fileVisits: [Int: FileVisit] = [:]
     private(set) var publicFileSearch = ""
+    // The table and inspector share a single Quick Look panel in this window.
+    let publicFilePreview = PublicFileQuickLook()
 
     // An inline preview can finish before or after the table observes its new
     // hash status. Keep the result in the inspector, never in the row selection.
@@ -196,7 +203,12 @@ public final class BrowserSession {
                 }
             }
         }
-        if references != Set(selectedReferences.values) { clearInspectorChecks() }
+        if references != Set(selectedReferences.values) {
+            // An automatic verification filter may clear the selection while
+            // the just-verified result stays visible. A different row cannot.
+            if !references.isEmpty { publicFilePreview.dismiss() }
+            clearInspectorChecks()
+        }
         selectedItemIDs = Set(references.map(\.stableID))
         selectedReferences = Dictionary(uniqueKeysWithValues: references.map { ($0.stableID, $0) })
         return true
@@ -209,6 +221,7 @@ public final class BrowserSession {
 
     public func selectSource(_ source: BrowserSource?) {
         guard selectedSource != source else { return }
+        publicFilePreview.dismiss()
         clearInspectorChecks()
         guard let source else {
             selectedSource = nil
@@ -281,6 +294,7 @@ public final class BrowserSession {
     }
 
     private func applyNavigation(_ newPath: BrowserPath) {
+        publicFilePreview.dismiss()
         clearInspectorChecks()
         path = newPath
         if selectedSource != newPath.source { selectedSource = newPath.source }
@@ -304,7 +318,10 @@ public final class BrowserSession {
 
     func searchPublicFiles(_ text: String) {
         guard path?.repositoryDestination == .files else { return }
-        if text != publicFileSearch { clearInspectorChecks() }
+        if text != publicFileSearch {
+            publicFilePreview.dismiss()
+            clearInspectorChecks()
+        }
         publicFileSearch = text
         searchQuery = SearchQueryParser.parse(text)
     }

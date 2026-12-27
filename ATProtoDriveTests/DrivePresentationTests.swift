@@ -14,10 +14,23 @@
             let narrow = DriveInspectorLayout(available: CGSize(width: 510, height: 600))
             XCTAssertTrue(narrow.stacked)
             XCTAssertEqual(narrow.height, 270)
+            XCTAssertEqual(narrow.excerptLineLimit, 3)
             XCTAssertTrue(DriveInspectorLayout(available: CGSize(width: 644, height: 800)).stacked)
             let wide = DriveInspectorLayout(available: CGSize(width: 645, height: 600))
             XCTAssertFalse(wide.stacked)
             XCTAssertNil(wide.height)
+            XCTAssertEqual(wide.excerptLineLimit, 6)
+        }
+
+        func testCurrentFileActionsMoveAboveOnlyTheStackedTextPreview() {
+            let narrow = DriveInspectorLayout(available: CGSize(width: 510, height: 620))
+            let wide = DriveInspectorLayout(available: CGSize(width: 940, height: 620))
+            XCTAssertEqual(narrow.currentActions(hasTextPreview: true, showingPrevious: false), .beforePreview)
+            XCTAssertEqual(wide.currentActions(hasTextPreview: true, showingPrevious: false), .belowPreview)
+            for layout in [narrow, wide] {
+                XCTAssertEqual(layout.currentActions(hasTextPreview: false, showingPrevious: false), .belowPreview)
+                XCTAssertEqual(layout.currentActions(hasTextPreview: true, showingPrevious: true), .hidden)
+            }
         }
 
         @MainActor
@@ -449,6 +462,7 @@
             try await capture(view, name: "Folder inspector")
 
             let previous = DriveItemDetails(model: model, item: brief, title: "On My Mac · Sample",
+                                            layout: DriveInspectorLayout(available: window.contentLayoutRect.size),
                                             openFolder: { _ in }, reveal: { _ in }, showingPrevious: true)
             let comparison = NSHostingView(rootView: VStack(alignment: .leading, spacing: 14) {
                 previous
@@ -531,6 +545,53 @@
             try await capture(view, name: "Compare current")
             window.appearance = NSAppearance(named: .darkAqua)
             try await capture(view, name: "Compare dark")
+        }
+
+        @MainActor
+        func testRestoreReceipt() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let library = DriveLibrary(root: folder.root.appendingPathComponent("Drive"), isSample: true)
+            try await DriveSample.seed(library.disk)
+            var catalog = try await library.disk.load()
+            let old = try XCTUnwrap(catalog.items.values.first { $0.name == "Old drafts" })
+            _ = try catalog.createFolder(named: old.name, parent: nil)
+            _ = try await library.disk.save(catalog)
+            let session = BrowserSession(selectedSource: .global(.localTrash))
+            let model = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+            let suite = "ATProtoDrive.Restore." + UUID().uuidString
+            let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+            defer { preferences.removePersistentDomain(forName: suite) }
+            let root = DriveWorkspace(session: session, refreshToken: 0, model: model)
+                .environment(AccountStore(userDefaults: preferences)).defaultAppStorage(preferences)
+            let view = NSHostingView(rootView: root)
+            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 402, height: 520),
+                                  styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.contentView = view
+            window.center()
+            window.orderBack(nil)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !model.loaded && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(model.visible.map(\.id), [old.id])
+            model.selection = [old.id]
+            model.trashOrRestore()
+            while model.busy != nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+            let receipt = try XCTUnwrap(model.hiddenResult)
+            XCTAssertEqual(receipt.target.name, "Old drafts (2)")
+            XCTAssertEqual(receipt.target.id, old.id)
+            XCTAssertEqual(receipt.title(in: model.catalog, root: "On My Mac"), "Restored to On My Mac")
+            try await capture(view, name: "Restored from Trash")
+            window.setContentSize(NSSize(width: 800, height: 540))
+            var path = BrowserPath(source: .global(.localDrive))
+            path.driveFolder = receipt.target.parent
+            path.driveSelection = receipt.target.id
+            session.navigate(to: path)
+            try await capture(view, name: "Restored item selected")
+            XCTAssertEqual(model.selection, [old.id])
+            XCTAssertNil(model.hiddenResult)
         }
 
         @MainActor
