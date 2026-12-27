@@ -1,3 +1,4 @@
+import CoreServices
 import CryptoKit
 import Darwin
 import Foundation
@@ -368,33 +369,37 @@ public actor BlobPayloadService {
         )
     }
 
-    /// Applies the standard macOS `com.apple.quarantine` extended attribute to a materialized preview file.
+    /// Applies the standard macOS `com.apple.quarantine` extended attribute to a materialized preview file
+    /// using LaunchServices `quarantineProperties` (sandbox-compatible) and verifies persistence.
     public static func applyQuarantineAttribute(to fileURL: URL) throws {
-        let timestamp = UInt64(max(0, Date().timeIntervalSince1970))
-        let value = String(format: "0081;%08llx;ATProtoDrive;", timestamp)
-        let bytes = Array(value.utf8)
-        let result = fileURL.withUnsafeFileSystemRepresentation { path -> Int32 in
-            guard let path else {
-                errno = EINVAL
-                return -1
-            }
-            return bytes.withUnsafeBytes { buffer in
-                setxattr(
-                    path,
-                    quarantineAttributeName,
-                    buffer.baseAddress,
-                    buffer.count,
-                    0,
-                    0
-                )
-            }
-        }
-        if result != 0 {
-            let code = errno
-            let reason = String(cString: strerror(code))
+        var targetURL = fileURL
+        var resourceValues = URLResourceValues()
+        resourceValues.quarantineProperties = [
+            kLSQuarantineAgentNameKey as String: "ATProtoDrive",
+            kLSQuarantineAgentBundleIdentifierKey as String: Bundle.main.bundleIdentifier ?? "blue.catbird.atprotodrive",
+            kLSQuarantineTypeKey as String: kLSQuarantineTypeOtherDownload as String
+        ]
+        do {
+            try targetURL.setResourceValues(resourceValues)
+        } catch {
             throw BlobPayloadError.quarantineFailed(
                 path: fileURL.path,
-                reason: "\(reason) (errno \(code))"
+                reason: error.localizedDescription
+            )
+        }
+
+        let xattrSize = fileURL.withUnsafeFileSystemRepresentation { path -> Int in
+            guard let path else { return -1 }
+            return getxattr(path, quarantineAttributeName, nil, 0, 0, 0)
+        }
+        guard xattrSize > 0 else {
+            let code = errno
+            let reason = code != 0
+                ? "\(String(cString: strerror(code))) (errno \(code))"
+                : "quarantine attribute not persisted"
+            throw BlobPayloadError.quarantineFailed(
+                path: fileURL.path,
+                reason: reason
             )
         }
     }

@@ -1,3 +1,4 @@
+import CoreServices
 import CryptoKit
 import Darwin
 import Foundation
@@ -439,8 +440,13 @@ struct BlobPayloadServiceTests {
         }
         #expect(bytesRead == xattrSize)
         let quarantineValue = String(decoding: buffer.prefix(bytesRead), as: UTF8.self)
-        #expect(quarantineValue.hasPrefix("0081;"))
-        #expect(quarantineValue.contains(";ATProtoDrive;"))
+        let components = quarantineValue.split(separator: ";", omittingEmptySubsequences: false)
+        #expect(components.count >= 3)
+        let flags = UInt32(components.first ?? "", radix: 16) ?? 0
+        #expect((flags & 0x0081) == 0x0081)
+        let resourceValues = try preview.fileURL.resourceValues(forKeys: [.quarantinePropertiesKey])
+        let quarantineProps = try #require(resourceValues.quarantineProperties)
+        #expect(quarantineProps[kLSQuarantineAgentNameKey as String] as? String == "ATProtoDrive")
 
         // Fail closed: if quarantine application fails, delete the newly written preview file and throw.
         let failRoot = try FixtureRoot.make(prefix: "blob-payload-quarantine-fail")
