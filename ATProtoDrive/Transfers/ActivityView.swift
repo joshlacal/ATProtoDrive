@@ -72,6 +72,13 @@ extension TransferJobRecord {
         return !requiredAccountDIDs.isSubset(of: connected)
     }
 
+    /// Bytes received can round to 100% before verification or publication.
+    func activityProgress(isPublishing: Bool) -> Double? {
+        guard let fraction = fractionCompleted else { return nil }
+        if kind == .blobDownload, isPublishing || (fraction * 100).rounded() == 100 { return nil }
+        return fraction
+    }
+
     /// Older downloads recorded the proposed Save panel path before verification.
     /// Even if a file exists there, it may belong to an earlier operation.
     var activityDestinationPath: String? {
@@ -187,6 +194,7 @@ public struct ActivityView: View {
                         let canRetry = job.state.isRetryable && !missing && queue.canRetry(jobID: job.id)
                         ActivityJobRow(
                             job: job,
+                            isPublishing: queue.isPublishing(jobID: job.id),
                             canRetry: canRetry,
                             recoveryHint: job.recoveryHint(canRetry: canRetry, accountMissing: missing),
                             onCancel: { queue.cancel(jobID: job.id) },
@@ -294,6 +302,7 @@ public struct ActivityView: View {
 
 private struct ActivityJobRow: View {
     let job: TransferJobRecord
+    let isPublishing: Bool
     let canRetry: Bool
     let recoveryHint: String?
     let onCancel: () -> Void
@@ -327,7 +336,7 @@ private struct ActivityJobRow: View {
                 }
 
                 if job.state.isActive {
-                    ProgressView(value: job.fractionCompleted)
+                    ProgressView(value: progressFraction)
                         .progressViewStyle(.linear)
                         .accessibilityLabel("Progress for \(job.title)")
                 }
@@ -359,6 +368,10 @@ private struct ActivityJobRow: View {
         .accessibilityElement(children: .contain)
     }
 
+    private var progressFraction: Double? {
+        job.activityProgress(isPublishing: isPublishing)
+    }
+
     private var details: some View {
         HStack(spacing: 8) {
             Text(job.kind.displayLabel)
@@ -366,7 +379,7 @@ private struct ActivityJobRow: View {
             if let byteSummary = byteProgressLabel {
                 Text(byteSummary).monospacedDigit()
             }
-            if job.state.isActive, let fraction = job.fractionCompleted {
+            if job.state.isActive, let fraction = progressFraction {
                 Text(fraction, format: .percent.precision(.fractionLength(0))).monospacedDigit()
             }
         }
@@ -376,7 +389,7 @@ private struct ActivityJobRow: View {
 
     private var stateBadge: some View {
         Label {
-            Text(job.state.displayLabel)
+            Text(isPublishing ? "Finishing" : job.state.displayLabel)
         } icon: {
             Image(systemName: job.state.symbolName).foregroundStyle(stateTint)
         }
@@ -389,7 +402,7 @@ private struct ActivityJobRow: View {
     @ViewBuilder
     private var actionButtons: some View {
         HStack(spacing: 6) {
-            if job.state.isActive {
+            if job.state.isActive && !isPublishing {
                 Button("Cancel") {
                     onCancel()
                 }

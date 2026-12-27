@@ -356,6 +356,139 @@ struct TransferQueueTests {
         #expect(persisted.first?.destinationPath == destination.path)
     }
 
+    @Test("Activity does not announce 100% before a public file finishes saving")
+    func publicFileActivityProgress() {
+        var job = TransferJobRecord(kind: .blobDownload, title: "File", state: .running,
+                                    bytesCompleted: 500, totalBytes: 1_000)
+        #expect(job.activityProgress(isPublishing: false) == 0.5)
+        #expect(job.activityProgress(isPublishing: true) == nil)
+        job.bytesCompleted = 999
+        #expect(job.activityProgress(isPublishing: false) == nil)
+        job.bytesCompleted = 1_000
+        job.state = .verifying
+        #expect(job.activityProgress(isPublishing: false) == nil)
+        let preview = TransferJobRecord(kind: .blobPreview, title: "Preview", state: .verifying,
+                                        bytesCompleted: 1_000, totalBytes: 1_000)
+        #expect(preview.activityProgress(isPublishing: false) == 1)
+    }
+
+    @Test("Late cancellation preserves an already published file or folder", arguments: [false, true])
+    func latePublicFileCancellation(batch: Bool) async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let root = folder.root
+        let store = TransferStore(fileURL: root.appendingPathComponent("history.json"))
+        let queue = TransferQueue(store: store)
+        let first = Data("first".utf8), second = Data("second".utf8)
+        let scope = ResolvedRepository.fixture.scope
+        let a = CID.fromBlob(first).string, b = CID.fromBlob(second).string
+        let actions = BlobFileActions(service: BlobPayloadService { url, _ in
+            BlobPayloadResponse(data: url.query?.contains(a) == true ? first : second)
+        }, inventory: nil)
+        let published = AsyncSignal(), release = AsyncSignal()
+        let destination = root.appendingPathComponent(batch ? "Public Files" : "report")
+        let id: UUID
+        if batch {
+            let rows = [a, b].map { cid in
+                BlobTableItem(blob: BlobDescriptor(
+                    locator: BlobLocator(scope: scope, cid: cid), referenceCount: 0, referenceIndexComplete: false,
+                    availability: .unknown, verification: .notVerified
+                ))
+            }
+            let selection = try #require(PublicFileBatch(ids: Set(rows.map(\.id)), rows: rows, scope: scope))
+            id = queue.enqueuePublicFile(title: "Two files", subtitle: "Folder") { publication, report in
+                let url = try await selection.save(to: root, using: actions, publication: publication, report: report)
+                await published.signal()
+                await release.wait()
+                return url
+            }
+        } else {
+            let locator = BlobLocator(scope: scope, cid: a)
+            id = actions.enqueueDownload(locator, title: "report", to: destination, in: queue) { _ in
+                await published.signal()
+                await release.wait()
+            }
+        }
+        // Also unblock on unexpected I/O failure so a regression fails rather than hanging.
+        let finished = Task {
+            await queue.waitForJob(id: id)
+            await published.signal()
+        }
+        await published.wait()
+        #expect(queue.isPublishing(jobID: id))
+        #expect(FileManager.default.fileExists(atPath: destination.path))
+        queue.cancel(jobID: id)
+        queue.clearFinished()
+        #expect(queue.job(id: id)?.state.isActive == true)
+        await release.signal()
+        await finished.value
+        let job = try #require(queue.job(id: id))
+        #expect(job.state == .completed)
+        #expect(job.activityDestinationPath == destination.path)
+        let restored = try #require(try store.load(normalizeInFlight: false).first)
+        #expect(restored.id == id && restored.state == .completed)
+        #expect(restored.activityDestinationPath == destination.path)
+        #expect(!queue.isPublishing(jobID: id))
+        #expect(!queue.canRetry(jobID: id))
+        let file = batch ? destination.appendingPathComponent(a) : destination
+        #expect(try Data(contentsOf: file) == first)
+        if batch { #expect(try Data(contentsOf: destination.appendingPathComponent(b)) == second) }
+        queue.clearFinished()
+        #expect(queue.job(id: id) == nil)
+    }
+
+    @Test("Cancelling before publication fences a late save even after clearing history")
+    func earlyPublicFileCancellation() async {
+        let queue = TransferQueue.inMemory()
+        let ready = AsyncSignal(), release = AsyncSignal(), entered = BoolBox()
+        let id = queue.enqueuePublicFile(title: "report", subtitle: "File") { publication, _ in
+            await ready.signal()
+            await release.wait()
+            try await publication.begin()
+            await entered.set(true)
+            throw TransferTestError.transientFailure
+        }
+        await ready.wait()
+        #expect(!queue.isPublishing(jobID: id))
+        queue.cancel(jobID: id)
+        #expect(queue.job(id: id)?.state == .cancelled)
+        queue.clearFinished()
+        await release.signal()
+        await queue.waitForJob(id: id)
+        #expect(await entered.get() == false)
+        #expect(queue.job(id: id) == nil)
+    }
+
+    @Test("A publication error survives late cancellation and a simultaneous preview stays cancellable")
+    func publicFilePublicationFailure() async {
+        let queue = TransferQueue.inMemory()
+        let ready = AsyncSignal(), release = AsyncSignal(), previewStarted = AsyncSignal()
+        let id = queue.enqueuePublicFile(title: "report", subtitle: "File") { publication, _ in
+            try await publication.begin()
+            await ready.signal()
+            await release.wait()
+            throw DriveError.cannotWrite
+        }
+        let preview = queue.enqueueAndRun(kind: .blobPreview, title: "preview") { _ in
+            await previewStarted.signal()
+            await release.wait()
+            return nil
+        }
+        await ready.wait()
+        await previewStarted.wait()
+        queue.cancel(jobID: id)
+        queue.cancel(jobID: preview)
+        #expect(queue.job(id: preview)?.state == .cancelled)
+        queue.clearFinished()
+        await release.signal()
+        await queue.waitForJob(id: id)
+        await queue.waitForJob(id: preview)
+        #expect(queue.job(id: preview) == nil)
+        #expect(queue.job(id: id)?.state == .failed)
+        #expect(queue.job(id: id)?.activityDestinationPath == nil)
+        #expect(!queue.canRetry(jobID: id))
+    }
+
     @Test("cancel stops an in-flight job and fences late progress or completion updates")
     func cancelFencesLateCallbacks() async throws {
         let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-cancel")
