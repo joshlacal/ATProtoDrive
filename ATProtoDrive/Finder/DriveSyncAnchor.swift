@@ -44,11 +44,18 @@ struct DriveItemStamp: Codable, Equatable, Sendable {
 
 struct DriveCatalogGenerationSnapshot: Codable, Equatable, Sendable {
     let generation: Int
+    let stateVersion: Int?
     let items: [UUID: DriveItemStamp]
+
+    init(generation: Int, stateVersion: Int? = nil, items: [UUID: DriveItemStamp]) {
+        self.generation = generation
+        self.stateVersion = stateVersion
+        self.items = items
+    }
 }
 
 /// Persists per-domain Finder sync state: generation snapshots for incremental
-/// change enumeration, non-destructive `finderHiddenTrash` records, conflict flags,
+/// change enumeration, non-destructive `finderHiddenTrash` records, per-item conflict IDs,
 /// and crash-replay `clientIDMap` entries for idempotent `createItem`.
 actor DriveDomainStateStore {
     struct PersistedState: Codable {
@@ -57,8 +64,25 @@ actor DriveDomainStateStore {
         var finderHiddenTrash: [UUID: Date] = [:]
         var hiddenTrashVersion: Int = 0
         var stateVersion: Int = 1
-        var hasConflict: Bool = false
+        var conflictItemIDs: Set<UUID> = []
         var clientIDEntries: [ClientIDEntry] = []
+
+        init() {}
+
+        private enum CodingKeys: String, CodingKey {
+            case schema, snapshots, finderHiddenTrash, hiddenTrashVersion, stateVersion, conflictItemIDs, clientIDEntries
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.schema = try container.decodeIfPresent(Int.self, forKey: .schema) ?? 1
+            self.snapshots = try container.decodeIfPresent([DriveCatalogGenerationSnapshot].self, forKey: .snapshots) ?? []
+            self.finderHiddenTrash = try container.decodeIfPresent([UUID: Date].self, forKey: .finderHiddenTrash) ?? [:]
+            self.hiddenTrashVersion = try container.decodeIfPresent(Int.self, forKey: .hiddenTrashVersion) ?? 0
+            self.stateVersion = try container.decodeIfPresent(Int.self, forKey: .stateVersion) ?? 1
+            self.conflictItemIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .conflictItemIDs) ?? []
+            self.clientIDEntries = try container.decodeIfPresent([ClientIDEntry].self, forKey: .clientIDEntries) ?? []
+        }
     }
 
     struct ClientIDEntry: Codable, Equatable, Sendable {
@@ -114,35 +138,46 @@ actor DriveDomainStateStore {
             generation: generation,
             stateVersion: state.stateVersion,
             hiddenTrashVersion: state.hiddenTrashVersion,
-            conflictFlag: state.hasConflict
+            conflictFlag: !state.conflictItemIDs.isEmpty
         )
     }
 
-    func hasConflict() -> Bool {
-        reloadFromDisk().hasConflict
+    func conflictItemIDs() -> Set<UUID> {
+        reloadFromDisk().conflictItemIDs
     }
 
-    func setConflict(_ flag: Bool) throws -> Bool {
+    func hasConflict() -> Bool {
+        !reloadFromDisk().conflictItemIDs.isEmpty
+    }
+
+    @discardableResult
+    func setConflictItemIDs(_ ids: Set<UUID>) throws -> Bool {
         var state = reloadFromDisk()
-        guard state.hasConflict != flag else { return false }
-        state.hasConflict = flag
+        guard state.conflictItemIDs != ids else { return false }
+        state.conflictItemIDs = ids
         state.stateVersion += 1
         try saveState(state)
         return true
     }
 
-    func recordSnapshot(generation: Int, items: [UUID: DriveItemStamp]) throws {
+    func recordSnapshot(generation: Int, stateVersion: Int? = nil, items: [UUID: DriveItemStamp]) throws {
         var state = reloadFromDisk()
-        state.snapshots.removeAll { $0.generation == generation }
-        state.snapshots.append(DriveCatalogGenerationSnapshot(generation: generation, items: items))
+        let effectiveStateVersion = stateVersion ?? state.stateVersion
+        state.snapshots.removeAll { $0.generation == generation && ($0.stateVersion == effectiveStateVersion || $0.stateVersion == nil) }
+        state.snapshots.append(DriveCatalogGenerationSnapshot(generation: generation, stateVersion: effectiveStateVersion, items: items))
         if state.snapshots.count > maxSnapshots {
             state.snapshots.removeFirst(state.snapshots.count - maxSnapshots)
         }
         try saveState(state)
     }
 
-    func snapshot(forGeneration generation: Int) -> [UUID: DriveItemStamp]? {
-        reloadFromDisk().snapshots.first(where: { $0.generation == generation })?.items
+    func snapshot(forGeneration generation: Int, stateVersion: Int? = nil) -> [UUID: DriveItemStamp]? {
+        let snapshots = reloadFromDisk().snapshots
+        if let stateVersion,
+           let exact = snapshots.first(where: { $0.generation == generation && $0.stateVersion == stateVersion }) {
+            return exact.items
+        }
+        return snapshots.first(where: { $0.generation == generation })?.items
     }
 
     func hideInFinderTrash(id: UUID, trashedAt: Date) throws {
@@ -209,5 +244,14 @@ actor DriveDomainStateStore {
         var state = reloadFromDisk()
         state.stateVersion += 1
         try saveState(state)
+    }
+
+    /// Permanently removes persisted Finder domain state (including cached item-name
+    /// generation snapshots) from disk and clears the in-memory cache.
+    func clear() throws {
+        cached = nil
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
     }
 }
