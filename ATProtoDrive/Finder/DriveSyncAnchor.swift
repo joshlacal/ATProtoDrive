@@ -245,4 +245,13 @@ actor DriveDomainStateStore {
         state.stateVersion += 1
         try saveState(state)
     }
+
+    /// Permanently removes persisted Finder domain state (including cached item-name
+    /// generation snapshots) from disk and clears the in-memory cache.
+    func clear() throws {
+        cached = nil
+        if FileManager.default.fileExists(atPath: url.path) {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
 }

@@ -191,9 +191,12 @@ final class DriveBrowser {
     let account: AccountStore.Account?
     let queue: TransferQueue
     let readOnly: Bool
+    private let locksRoot: URL
+    private let syncStateRoot: URL
     var spaceStorage: SpaceDriveStorage? { source as? SpaceDriveStorage }
     var onLocalChange: (@MainActor (_ accountID: String?) -> Void)?
     var onVaultUnlocked: (@MainActor (_ accountID: String?) -> Void)?
+    var onVaultLocked: (@MainActor (_ accountID: String?) async -> Void)?
     private(set) var visible: [DriveItem] = []
     private(set) var catalog = DriveCatalog() {
         didSet {
@@ -306,13 +309,17 @@ final class DriveBrowser {
     var selectedAreStarred: Bool { selection.allSatisfy { catalog.items[$0]?.starred == true } }
 
     init(storage: any DriveStorage, library: DriveLibrary, account: AccountStore.Account? = nil,
-         queue: TransferQueue, readOnly: Bool = false) {
+         queue: TransferQueue, readOnly: Bool = false,
+         locksRoot: URL = DriveSharedContainer.locksRootURL(),
+         syncStateRoot: URL = DriveSharedContainer.syncStateRootURL()) {
         self.source = storage
         self.replica = readOnly ? nil : account.map { library.replica(for: $0.id) }
         self.library = library
         self.account = account
         self.queue = queue
         self.readOnly = readOnly
+        self.locksRoot = locksRoot
+        self.syncStateRoot = syncStateRoot
     }
 
     /// In a folder, go up from the folder itself. In a flat list, reveal
@@ -362,6 +369,12 @@ final class DriveBrowser {
         loadingID = token
         problem = nil
         do {
+            if let space = spaceStorage, !readOnly {
+                try space.requireLocallyUnlocked()
+            } else if let account, !readOnly {
+                let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: account.id)
+                try KeychainDriveVaultKeyStore().requireNotLocked(for: spaceURI)
+            }
             let snapshot = try await replica?.snapshot()
             let latest: DriveCatalog
             if let snapshot {
@@ -396,6 +409,9 @@ final class DriveBrowser {
                 vaultLocked = true
                 isEncrypted = true
                 setupRequired = false
+                offlineStatus = nil
+                offlineConflicts = []
+                catalogLevelOfflineConflict = false
                 problem = nil
             } else if error as? DriveError == .notConfigured, account != nil, !readOnly {
                 setupRequired = true
@@ -448,18 +464,77 @@ final class DriveBrowser {
         }
     }
 
-    func lockVaultLocally() {
-        guard let space = spaceStorage, !readOnly else { return }
+    func hasPendingOfflineEdits() async -> Bool {
+        if offlineStatus?.pending == true { return true }
+        guard let replica else { return false }
+        if let pending = try? await replica.pendingItemIDs(), !pending.isEmpty {
+            return true
+        }
+        return (try? await replica.snapshot()?.status.pending) == true
+    }
+
+    @discardableResult
+    func lockVaultLocally(discardingPendingEdits: Bool = false) async -> Bool {
+        guard let space = spaceStorage, !readOnly, busy == nil else { return false }
+        if !discardingPendingEdits, await hasPendingOfflineEdits() {
+            problem = DriveError.pendingChanges.localizedDescription
+            return false
+        }
+
+        loadingID = UUID()
+        busy = "Locking My Drive"
+        problem = nil
+        notice = nil
+        defer { busy = nil }
+
+        invalidateQuickLook()
+
+        let owner = account?.id
+        let replica = self.replica
+        let locksRoot = self.locksRoot
+        let syncStateRoot = self.syncStateRoot
+
         do {
-            try space.lockLocally()
+            if let owner {
+                let remoteLockURL = DriveCrossProcessLock.remoteLockURL(forAccountDID: owner, locksRoot: locksRoot)
+                try await DriveCrossProcessLock.withLock(at: remoteLockURL, timeout: .seconds(15)) {
+                    if let replica {
+                        try await replica.purgePermanently(
+                            discardingPendingEdits: discardingPendingEdits,
+                            waitForLock: .seconds(10),
+                            beforeRemove: { try space.lockLocally() }
+                        )
+                    } else {
+                        try space.lockLocally()
+                    }
+                    let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+                    let stateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
+                    try? await stateStore.clear()
+                }
+            } else {
+                try space.lockLocally()
+            }
+
+            await thumbnails.clear()
+            offlineStatus = nil
+            offlineConflicts = []
+            catalogLevelOfflineConflict = false
+            syncAfterWrite = false
+            pendingReload = false
+            hiddenResult = nil
             dialog = nil
             loaded = false
             vaultLocked = true
+            isEncrypted = true
             catalog = DriveCatalog()
             selection = []
             notice = nil
+            library.changed(owner)
+            await onVaultLocked?(owner)
+            return true
         } catch {
             problem = Self.describe(error)
+            return false
         }
     }
 
@@ -483,7 +558,7 @@ final class DriveBrowser {
             job = nil
             task = nil
             busy = nil
-            if !loaded && !setupRequired && problem == nil { await load() }
+            if !loaded && !setupRequired && !vaultLocked && problem == nil { await load() }
             else if syncAfterWrite {
                 syncAfterWrite = false
                 if !catalogLevelOfflineConflict && !Task.isCancelled { sync() }
@@ -657,27 +732,18 @@ final class DriveBrowser {
 
     func prepareConflictPreview(for item: DriveItem, isLocal: Bool) async throws -> (file: URL, directory: URL) {
         guard !item.isFolder, let version = item.current else { throw DriveError.missing }
-        if version.size > DriveFormat.maximumQuickLookBytes {
-            throw DriveError.previewTooLarge
-        }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-conflict-preview-\(UUID().uuidString)")
         do {
+            try DiskDriveStorage.makePrivateDirectory(directory)
             var single = DriveCatalog()
             try single.insert(DriveItem(parent: nil, name: item.name, kind: .file, date: version.date, versions: [version]))
-            _ = try single.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
-            try DiskDriveStorage.makePrivateDirectory(directory)
             let readable: any DriveReadable
             if isLocal, let replica {
                 readable = await replica.hybridReadable(remote: source)
             } else {
                 readable = source
             }
-            let file = try await DriveFiles.export(
-                single,
-                from: readable,
-                to: directory,
-                maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
-            )
+            let file = try await DriveFiles.export(single, from: readable, to: directory)
             return (file, directory)
         } catch {
             try? FileManager.default.removeItem(at: directory)

@@ -38,7 +38,7 @@ actor DriveReplica: DriveStorage {
         let status: Status
     }
 
-    private struct State: Codable {
+    private struct State: Codable, Sendable {
         let schema: Int
         let owner: String
         let generation: Int
@@ -46,10 +46,12 @@ actor DriveReplica: DriveStorage {
         let base: DriveCatalog
         let edits: DriveCatalog?
         let mode: SyncMode?
+        let remoteCheckpoint: DriveRemoteCommitCheckpoint?
         let conflicts: [DriveConflictItem]?
 
         init(schema: Int, owner: String, generation: Int, lastSync: Date,
              base: DriveCatalog, edits: DriveCatalog?, mode: SyncMode?,
+             remoteCheckpoint: DriveRemoteCommitCheckpoint? = nil,
              conflicts: [DriveConflictItem]? = nil) {
             self.schema = schema
             self.owner = owner
@@ -58,6 +60,7 @@ actor DriveReplica: DriveStorage {
             self.base = base
             self.edits = edits
             self.mode = mode
+            self.remoteCheckpoint = remoteCheckpoint
             self.conflicts = conflicts
         }
 
@@ -75,6 +78,7 @@ actor DriveReplica: DriveStorage {
     private let account: String
     private let root: URL
     private let lockURL: URL
+    private let syncLockURL: URL
     private let disk: DiskDriveStorage
     private var metadata: URL { root.appendingPathComponent("state.json") }
     private static let maxBytes = 3 * DriveFormat.maximumIndexBytes + 65536
@@ -85,15 +89,17 @@ actor DriveReplica: DriveStorage {
         let directory = root.appending(path: key, directoryHint: .isDirectory)
         self.root = directory
         self.lockURL = root.appendingPathComponent("\(key).lock")
+        self.syncLockURL = root.appendingPathComponent("\(key).sync.lock")
         self.disk = DiskDriveStorage(root: directory)
     }
 
     /// A second app instance or window can still read the old snapshot while
     /// a sync is running. Contending writers fail quickly unless `wait` is set.
-    private func lock(wait timeout: Duration? = nil) async throws -> Int32 {
+    private func lock(at url: URL? = nil, wait timeout: Duration? = nil) async throws -> Int32 {
+        let targetURL = url ?? lockURL
         try Task.checkCancellation()
-        try DiskDriveStorage.makePrivateDirectory(lockURL.deletingLastPathComponent())
-        let fd = open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
+        try DiskDriveStorage.makePrivateDirectory(targetURL.deletingLastPathComponent())
+        let fd = open(targetURL.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw DriveError.cannotWrite }
         if let timeout {
             let deadline = ContinuousClock.now.advanced(by: timeout)
@@ -114,6 +120,12 @@ actor DriveReplica: DriveStorage {
             throw DriveError.syncInProgress
         }
         return fd
+    }
+
+    private func readStateLocked() async throws -> State? {
+        let fd = try await lock(wait: .seconds(5))
+        defer { close(fd) }
+        return try state()
     }
 
     private func state() throws -> State? {
@@ -139,6 +151,27 @@ actor DriveReplica: DriveStorage {
     func syncMode() throws -> SyncMode? { try state()?.effectiveMode }
 
     func baseRevision() throws -> Int? { try state()?.base.revision }
+
+    func remoteCheckpoint() throws -> DriveRemoteCommitCheckpoint? { try state()?.remoteCheckpoint }
+
+    func recordRemoteCheckpoint(_ checkpoint: DriveRemoteCommitCheckpoint, waitForLock: Duration? = nil) async throws {
+        let fd = try await lock(wait: waitForLock)
+        defer { close(fd) }
+        guard let current = try state(),
+              current.base.revision == checkpoint.revision,
+              current.remoteCheckpoint != checkpoint else { return }
+        try write(State(
+            schema: 1,
+            owner: account,
+            generation: current.generation,
+            lastSync: current.lastSync,
+            base: current.base,
+            edits: current.edits,
+            mode: current.effectiveMode,
+            remoteCheckpoint: checkpoint,
+            conflicts: current.conflicts
+        ))
+    }
 
     func pendingItemIDs() throws -> Set<UUID> {
         guard let current = try state(), let edits = current.edits else { return [] }
@@ -180,7 +213,7 @@ actor DriveReplica: DriveStorage {
     }
 
     func commit(_ catalog: DriveCatalog, replacing revision: Int, waitForLock: Duration?) async throws {
-        let fd = try await lock(wait: waitForLock)
+        let fd = try await lock(wait: waitForLock ?? .seconds(5))
         defer { close(fd) }
         guard let before = try state(), before.generation == revision, catalog.revision == revision + 1 else {
             throw DriveError.conflict
@@ -188,7 +221,8 @@ actor DriveReplica: DriveStorage {
         _ = try catalog.encoded()
         let pending = before.base.items == catalog.items ? nil : catalog
         try write(State(schema: 1, owner: account, generation: catalog.revision, lastSync: before.lastSync,
-                        base: before.base, edits: pending, mode: before.effectiveMode, conflicts: before.conflicts))
+                        base: before.base, edits: pending, mode: before.effectiveMode,
+                        remoteCheckpoint: before.remoteCheckpoint, conflicts: before.conflicts))
     }
 
     private static func combineConflicts(
@@ -230,10 +264,23 @@ actor DriveReplica: DriveStorage {
               downloadAllBlocks: Bool = true, waitForLock: Duration? = nil,
               progress: DriveProgress = { _, _ in }) async throws -> Snapshot {
         guard owner == account else { throw DriveError.accountChanged }
-        let fd = try await lock(wait: waitForLock)
-        defer { close(fd) }
-        let previous = try state()
+        let syncFD = try await lock(at: syncLockURL, wait: waitForLock)
+        defer { close(syncFD) }
+        let previous = try await readStateLocked()
         guard previous != nil || enable else { throw DriveError.offline }
+        let validCheckpoint = previous?.remoteCheckpoint.flatMap { checkpoint in
+            checkpoint.revision == previous?.base.revision ? checkpoint : nil
+        }
+        if let space = remote as? SpaceDriveStorage, !space.hasActiveSyncPass {
+            return try await space.withSyncPass(checkpoint: validCheckpoint) {
+                try await syncLocked(previous: previous, remote: remote, downloadAllBlocks: downloadAllBlocks, progress: progress)
+            }.value
+        }
+        return try await syncLocked(previous: previous, remote: remote, downloadAllBlocks: downloadAllBlocks, progress: progress)
+    }
+
+    private func syncLocked(previous: State?, remote: any DriveStorage, downloadAllBlocks: Bool,
+                            progress: DriveProgress) async throws -> Snapshot {
         let latest = try await remote.load()
         let targetMode: SyncMode
         if let previous {
@@ -279,9 +326,9 @@ actor DriveReplica: DriveStorage {
                           waitForLock: Duration? = nil,
                           progress: DriveProgress = { _, _ in }) async throws -> Snapshot {
         guard owner == account else { throw DriveError.accountChanged }
-        let fd = try await lock(wait: waitForLock)
-        defer { close(fd) }
-        guard let previous = try state() else { throw DriveError.offline }
+        let syncFD = try await lock(at: syncLockURL, wait: waitForLock)
+        defer { close(syncFD) }
+        guard let previous = try await readStateLocked() else { throw DriveError.offline }
         let latest = try await remote.load()
 
         var workingCatalog: DriveCatalog
@@ -413,21 +460,40 @@ actor DriveReplica: DriveStorage {
         let upload = sizes.keys.filter { !remoteKeys.contains($0) }
         let total = (download + upload).reduce(Int64(0)) { $0 + Int64(sizes[$1] ?? 0) }
         var done: Int64 = 0
+        let downloadItems: [DriveBlockEntry] = try download.map { key in
+            guard let size = sizes[key] else { throw DriveError.invalidBlock }
+            return DriveBlockEntry(key: key, size: size)
+        }
+        let uploadItems: [DriveBlockEntry] = try upload.map { key in
+            guard let size = sizes[key] else { throw DriveError.invalidBlock }
+            return DriveBlockEntry(key: key, size: size)
+        }
+        let disk = self.disk
         progress(0, total)
-        for key in download {
-            guard let size = sizes[key] else { throw DriveError.invalidBlock }
-            let bytes = try await remote.verified(key, size: size)
-            try await disk.put(bytes, key: key)
-            done += Int64(size)
-            progress(done, total)
-        }
-        for key in upload {
-            guard let size = sizes[key] else { throw DriveError.invalidBlock }
-            let bytes = try await disk.verified(key, size: size)
-            try await remote.put(bytes, key: key)
-            done += Int64(size)
-            progress(done, total)
-        }
+        try await DriveBlockRunner.run(
+            downloadItems,
+            operation: { item in
+                let bytes = try await remote.verified(item.key, size: item.size)
+                try await disk.put(bytes, key: item.key)
+                return Int64(item.size)
+            },
+            onComplete: { size in
+                done += size
+                progress(done, total)
+            }
+        )
+        try await DriveBlockRunner.run(
+            uploadItems,
+            operation: { item in
+                let bytes = try await disk.verified(item.key, size: item.size)
+                try await remote.put(bytes, key: item.key)
+                return Int64(item.size)
+            },
+            onComplete: { size in
+                done += size
+                progress(done, total)
+            }
+        )
         try Task.checkCancellation()
         let published = merged.items == latest.items ? latest : try await remote.save(merged)
         let generation: Int
@@ -439,9 +505,58 @@ actor DriveReplica: DriveStorage {
             generation = Int.random(in: 1...900_000_000_000)
         }
         guard generation <= 999_999_999_999 else { throw DriveError.tooLarge }
-        let updated = State(schema: 1, owner: account, generation: generation, lastSync: Date(),
+        let checkpoint: DriveRemoteCommitCheckpoint?
+        if let space = remote as? SpaceDriveStorage,
+           let candidate = await space.activeSyncPassCheckpoint(),
+           candidate.revision == published.revision {
+            checkpoint = candidate
+        } else if let prior = before?.remoteCheckpoint, prior.revision == published.revision {
+            checkpoint = prior
+        } else {
+            checkpoint = nil
+        }
+        let stateFD = try await lock(wait: .seconds(5))
+        defer { close(stateFD) }
+        let current = try state()
+        if before != nil, current == nil {
+            throw DriveError.offline
+        }
+        let updated: State
+        if let before, let current, current.generation != before.generation {
+            let baseDelta = before.snapshot.catalog.atRevision(0)
+            let localDelta = current.snapshot.catalog.atRevision(0)
+            let remoteDelta = published.atRevision(1)
+            let nextGeneration = current.generation + 1
+            guard nextGeneration <= 999_999_999_999 else { throw DriveError.tooLarge }
+            if let deltaMerge = try? DriveCatalog.mergeWithConflicts(
+                base: baseDelta,
+                local: localDelta,
+                remote: remoteDelta
+            ) {
+                let mergedEdits = deltaMerge.catalog.items == published.items
+                    ? nil
+                    : deltaMerge.catalog.atRevision(nextGeneration)
+                let mergedConflicts = Self.combineConflicts(
+                    existing: conflicts,
+                    new: deltaMerge.conflicts,
+                    latest: published
+                )
+                updated = State(schema: 1, owner: account, generation: nextGeneration, lastSync: Date(),
+                                base: published, edits: mergedEdits, mode: mode,
+                                remoteCheckpoint: checkpoint,
+                                conflicts: mergedConflicts.isEmpty ? nil : mergedConflicts)
+            } else {
+                updated = State(schema: 1, owner: account, generation: nextGeneration, lastSync: Date(),
+                                base: published, edits: current.snapshot.catalog.atRevision(nextGeneration),
+                                mode: mode, remoteCheckpoint: checkpoint,
+                                conflicts: conflicts.isEmpty ? nil : conflicts)
+            }
+        } else {
+            updated = State(schema: 1, owner: account, generation: generation, lastSync: Date(),
                             base: published, edits: nil, mode: mode,
+                            remoteCheckpoint: checkpoint,
                             conflicts: conflicts.isEmpty ? nil : conflicts)
+        }
         try write(updated)
         return updated.snapshot
     }
@@ -453,9 +568,9 @@ actor DriveReplica: DriveStorage {
                             waitForLock: Duration? = nil,
                             progress: DriveProgress = { _, _ in }) async throws -> Int {
         guard account == owner else { throw DriveError.accountChanged }
-        let fd = try await lock(wait: waitForLock)
-        defer { close(fd) }
-        guard let current = try state() else { throw DriveError.offline }
+        let syncFD = try await lock(at: syncLockURL, wait: waitForLock)
+        defer { close(syncFD) }
+        guard let current = try await readStateLocked() else { throw DriveError.offline }
         let sizes = try current.snapshot.catalog.blockSizes()
         let total = sizes.values.reduce(Int64(0)) { $0 + Int64($1) }
         var available: [String: Int]?
@@ -489,9 +604,19 @@ actor DriveReplica: DriveStorage {
                             waitForLock: Duration? = nil,
                             progress: DriveProgress = { _, _ in }) async throws -> Snapshot {
         guard account == owner else { throw DriveError.accountChanged }
-        let fd = try await lock(wait: waitForLock)
-        defer { close(fd) }
-        guard let previous = try state() else { throw DriveError.offline }
+        let syncFD = try await lock(at: syncLockURL, wait: waitForLock)
+        defer { close(syncFD) }
+        guard let previous = try await readStateLocked() else { throw DriveError.offline }
+        if let space = remote as? SpaceDriveStorage, !space.hasActiveSyncPass {
+            return try await space.withSyncPass(checkpoint: nil) {
+                try await preserveAndRefreshLocked(previous: previous, remote: remote, library: library, progress: progress)
+            }.value
+        }
+        return try await preserveAndRefreshLocked(previous: previous, remote: remote, library: library, progress: progress)
+    }
+
+    private func preserveAndRefreshLocked(previous: State, remote: any DriveStorage, library: DiskDriveStorage,
+                                          progress: DriveProgress) async throws -> Snapshot {
         let latest = try await remote.load()
         var contents = previous.snapshot.catalog
         for conflict in previous.activeConflicts {
@@ -526,15 +651,22 @@ actor DriveReplica: DriveStorage {
         let selection = try result.append(subset, into: parent)
         _ = try result.encoded()
         let sizes = try subset.blockSizes()
+        let entries = sizes.map { DriveBlockEntry(key: $0.key, size: $0.value) }
         let total = Int64(sizes.values.reduce(0, +))
         var done: Int64 = 0
-        for (key, size) in sizes {
-            let data = try await source.verified(key, size: size)
-            try Task.checkCancellation()
-            try await target.put(data, key: key)
-            done += Int64(size)
-            progress(done, total)
-        }
+        try await DriveBlockRunner.run(
+            entries,
+            operation: { entry in
+                let data = try await source.verified(entry.key, size: entry.size)
+                try Task.checkCancellation()
+                try await target.put(data, key: entry.key)
+                return Int64(entry.size)
+            },
+            onComplete: { size in
+                done += size
+                progress(done, total)
+            }
+        )
         return DriveChange(try await target.save(result), selection)
     }
 
@@ -544,5 +676,24 @@ actor DriveReplica: DriveStorage {
         guard let current = try state() else { throw DriveError.offline }
         guard current.edits == nil && current.activeConflicts.isEmpty else { throw DriveError.pendingChanges }
         try FileManager.default.trashItem(at: root, resultingItemURL: nil)
+    }
+
+    /// Permanently deletes the local plaintext replica directory (`state.json` and `Objects/`)
+    /// directly from disk while holding the replica file lock. Never moves files to Finder Trash.
+    /// Succeeds as a no-op if no replica directory exists on disk.
+    func purgePermanently(
+        discardingPendingEdits: Bool = false,
+        waitForLock: Duration? = nil,
+        beforeRemove: (@Sendable () throws -> Void)? = nil
+    ) async throws {
+        let fd = try await lock(wait: waitForLock)
+        defer { close(fd) }
+        if !discardingPendingEdits, let current = try state(), current.edits != nil {
+            throw DriveError.pendingChanges
+        }
+        try beforeRemove?()
+        if FileManager.default.fileExists(atPath: root.path) {
+            try FileManager.default.removeItem(at: root)
+        }
     }
 }
