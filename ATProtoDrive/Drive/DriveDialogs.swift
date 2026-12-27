@@ -118,7 +118,7 @@ struct DriveDialogView: View {
                 cancel
                 Button(item == nil ? "Create" : "Rename") {
                     let folder = model.query.folder, newName = name
-                    model.update(item == nil ? "Creating folder" : "Renaming") { catalog in
+                    model.update(item == nil ? "Creating folder" : "Renaming", adding: item == nil) { catalog in
                         if let item {
                             try catalog.rename(item.id, to: newName)
                             return [item.id]
