@@ -46,17 +46,10 @@ public struct MainWindowView: View {
                case .blob(let locator) = session.primarySelection,
                let store = publicRepositoryStore.blobStore(for: locator.scope),
                let blob = store.blob(for: locator) {
-                BlobInspectorView(blob: blob, references: store.references(to: locator)) { record in
-                    Task {
-                        guard session.currentRepositoryScope == record.scope else { return }
-                        let opened = await PublicRepositoryOpenCoordinator.openCollection(
-                            record.collection, store: publicRepositoryStore, session: session
-                        )
-                        if opened, publicRepositoryStore.record(for: .record(record)) != nil {
-                            session.replaceSelection(with: [.record(record)])
-                        }
-                    }
-                }
+                FileReferenceInspector(
+                    blob: blob, references: store.references(to: locator),
+                    session: session, store: publicRepositoryStore
+                )
                 .id(blob.locator)
             } else {
                 BrowserInspectorView(
@@ -66,6 +59,108 @@ public struct MainWindowView: View {
                         publicRepositoryStore.blobStore(for: $0)
                     }?.snapshot.referenceScanComplete ?? false
                 )
+            }
+        }
+    }
+}
+
+private struct FileReferenceInspector: View {
+    let blob: BlobDescriptor
+    let references: [BlobReferenceOccurrence]
+    let session: BrowserSession
+    let store: PublicRepositoryStore
+
+    private struct Target: Identifiable {
+        let id: RecordLocator
+    }
+
+    @State private var target: Target?
+
+    var body: some View {
+        BlobInspectorView(blob: blob, references: references) { record in
+            guard session.currentRepositoryScope == record.scope else { return }
+            target = Target(id: record)
+        }
+        .sheet(item: $target) { link in
+            ReferencedRecordSheet(locator: link.id, store: store) {
+                target = nil
+                Task {
+                    guard session.currentRepositoryScope == link.id.scope,
+                          session.primarySelection == .blob(blob.locator) else { return }
+                    let opened = await PublicRepositoryOpenCoordinator.openCollection(
+                        link.id.collection, store: store, session: session
+                    )
+                    if opened, store.record(for: .record(link.id)) != nil {
+                        session.replaceSelection(with: [.record(link.id)])
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct ReferencedRecordSheet: View {
+    let locator: RecordLocator
+    let store: PublicRepositoryStore
+    let openCollection: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var row: RecordRow?
+    @State private var failure: BrowserFailure?
+    @State private var attempt = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Label("Referenced Record", systemImage: "doc.text")
+                    .font(.headline)
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding()
+            Divider()
+            Group {
+                if let row {
+                    BrowserInspectorView(
+                        reference: .record(locator), record: row,
+                        referenceScanComplete: store.blobStore(for: locator.scope)?.snapshot.referenceScanComplete ?? false
+                    )
+                } else if let failure {
+                    ContentUnavailableView {
+                        Label("Couldn’t open this record", systemImage: "doc.badge.ellipsis")
+                    } description: {
+                        Text(failure.localizedDescription)
+                    } actions: {
+                        Button("Try Again") {
+                            self.failure = nil
+                            attempt += 1
+                        }
+                    }
+                } else {
+                    ProgressView("Loading record…")
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Divider()
+            HStack {
+                Text(locator.collection)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer()
+                Button("Open Collection", action: openCollection)
+                    .disabled(store.state.snapshot?.collections.contains(locator.collection) != true)
+            }
+            .padding()
+        }
+        .frame(width: 520, height: 510)
+        .task(id: attempt) {
+            do {
+                row = try await store.referencedRecord(locator)
+            } catch is CancellationError {
+                if !Task.isCancelled { dismiss() }
+            } catch {
+                failure = BrowserFailure.normalize(error)
             }
         }
     }

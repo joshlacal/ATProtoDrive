@@ -180,7 +180,7 @@ public struct BlobBrowserView: View {
         }
         .id(isCompact)
         .contextMenu(forSelectionType: BlobTableItem.ID.self) { selection in
-            if let id = selection.first, let item = rows.first(where: { $0.id == id }) {
+            if selection.count == 1, let id = selection.first, let item = rows.first(where: { $0.id == id }) {
                 let isPublic = isPublicBlob(item.blob)
                 let isDownloadOnly = BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: item.blob.mimeType)
 
@@ -197,17 +197,21 @@ public struct BlobBrowserView: View {
                 Divider()
 
                 Button("Copy CID") { copyCID(item.cid) }
-                Button("Inspect") {
-                    session.replaceSelection(with: [item.reference])
-                    session.isInspectorPresented = true
-                }
+                Button("Inspect") { inspect(selection, in: rows) }
+            } else if selection.count > 1 {
+                Button("Inspect \(selection.count) Files") { inspect(selection, in: rows) }
             }
         } primaryAction: { selection in
-            if let id = selection.first, let item = rows.first(where: { $0.id == id }) {
-                session.replaceSelection(with: [item.reference])
-                session.isInspectorPresented = true
-            }
+            inspect(selection, in: rows)
         }
+    }
+
+    private func inspect(_ ids: Set<BlobTableItem.ID>, in rows: [BlobTableItem]) {
+        let references = BlobBrowserPresentation.inspectionSelection(
+            ids: ids, rows: rows, scope: store.repository.scope
+        )
+        guard !references.isEmpty, session.replaceSelection(with: references) else { return }
+        session.isInspectorPresented = true
     }
 
     @ViewBuilder

@@ -139,6 +139,19 @@ public enum BlobBrowserPresentation {
         return matches.isEmpty ? .noMatches : .rows(matches)
     }
 
+    /// An action must cover the entire selection or do nothing if the list changed.
+    static func inspectionSelection(
+        ids: Set<BlobTableItem.ID>,
+        rows: [BlobTableItem],
+        scope: RepositoryScope
+    ) -> Set<ResourceReference> {
+        let references = updatedSelection(
+            currentSelectedReferences: [:], repositoryScope: scope,
+            visibleItems: rows, newSelectedIDs: ids
+        )
+        return references.count == ids.count ? references : []
+    }
+
     public static func updatedSelection(
         currentSelectedReferences: [String: ResourceReference],
         repositoryScope: RepositoryScope,
