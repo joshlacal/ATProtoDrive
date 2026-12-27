@@ -10,9 +10,14 @@ private actor MockEncryptedSpaceServer {
     var rawCreatedKeys: [(collection: String, key: String)] = []
     private var hidesVault = false
     private var refusedCollection: String?
+    private var blockDelay: Duration?
+    private var activeBlockOps = 0
+    private var peakBlockOps = 0
 
     func hideVault() { hidesVault = true }
     func refuseCreates(in collection: String?) { refusedCollection = collection }
+    func setBlockDelay(_ delay: Duration?) { blockDelay = delay }
+    func peakBlockConcurrency() -> Int { peakBlockOps }
 
     private func storageKey(_ collection: String, _ key: String) -> String {
         "\(collection)/\(key)"
@@ -31,12 +36,24 @@ private actor MockEncryptedSpaceServer {
         return SpaceDriveStorage.Record(key: rkey, value: value)
     }
 
-    func read(_ collection: String, _ key: String) throws -> ATProtocolUnknown {
+    func read(_ collection: String, _ key: String) async throws -> ATProtocolUnknown {
+        if let blockDelay, collection == SpaceDriveStorage.blockCollection {
+            activeBlockOps += 1
+            peakBlockOps = max(peakBlockOps, activeBlockOps)
+            defer { activeBlockOps -= 1 }
+            try await Task.sleep(for: blockDelay)
+        }
         guard let value = records[storageKey(collection, key)] else { throw DriveError.missing }
         return value
     }
 
-    func create(_ collection: String, _ key: String, _ record: ATProtocolUnknown) throws {
+    func create(_ collection: String, _ key: String, _ record: ATProtocolUnknown) async throws {
+        if let blockDelay, collection == SpaceDriveStorage.blockCollection {
+            activeBlockOps += 1
+            peakBlockOps = max(peakBlockOps, activeBlockOps)
+            defer { activeBlockOps -= 1 }
+            try await Task.sleep(for: blockDelay)
+        }
         if collection == refusedCollection { throw URLError(.networkConnectionLost) }
         let sk = storageKey(collection, key)
         if records[sk] != nil { throw DriveError.conflict }
@@ -419,5 +436,129 @@ struct DriveEncryptedSpaceTests {
         )
         let content = try Data(contentsOf: fetched.url)
         #expect(content == Data("Encrypted cloud Finder note".utf8))
+    }
+
+    @Test func encryptedSessionCachesRecoveryCodeOnceAndLockLocallyFailsImmediately() async throws {
+        final class CountingVaultKeyStore: DriveVaultKeyStore, @unchecked Sendable {
+            private let inner = InMemoryDriveVaultKeyStore()
+            private let lock = NSLock()
+            private var lookups = 0
+
+            var recoveryCodeLookups: Int { lock.withLock { lookups } }
+
+            func vaultState(for spaceURI: String) throws -> DriveVaultState? {
+                try inner.vaultState(for: spaceURI)
+            }
+
+            func setVaultState(_ state: DriveVaultState?, for spaceURI: String) throws {
+                try inner.setVaultState(state, for: spaceURI)
+            }
+
+            func recoveryCode(for spaceURI: String) -> String? {
+                lock.withLock { lookups += 1 }
+                return inner.recoveryCode(for: spaceURI)
+            }
+
+            func setRecoveryCode(_ code: String, for spaceURI: String) throws {
+                try inner.setRecoveryCode(code, for: spaceURI)
+            }
+
+            func removeRecoveryCode(for spaceURI: String) throws {
+                try inner.removeRecoveryCode(for: spaceURI)
+            }
+        }
+
+        let server = MockEncryptedSpaceServer()
+        let setupStore = InMemoryDriveVaultKeyStore()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await server.makeStorage(vaultStore: setupStore).initializeEncryption(recoveryCode: code)
+
+        // Fresh storage instance backed by a store that already holds the recovery code.
+        let countingStore = CountingVaultKeyStore()
+        try countingStore.setVaultState(.encrypted, for: Self.spaceURI)
+        try countingStore.setRecoveryCode(code, for: Self.spaceURI)
+        let storage = server.makeStorage(vaultStore: countingStore)
+
+        var blocks: [(key: String, data: Data)] = []
+        for index in 0..<8 {
+            let data = Data(repeating: UInt8(index + 1), count: 1024)
+            let key = DriveFormat.digest(data)
+            blocks.append((key: key, data: data))
+            try await storage.put(data, key: key)
+        }
+        for block in blocks {
+            let loaded = try await storage.get(block.key)
+            #expect(loaded == block.data)
+        }
+        #expect(countingStore.recoveryCodeLookups == 1)
+
+        // Locking locally clears the in-memory unlock cache immediately.
+        try storage.lockLocally()
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.get(blocks[0].key)
+        }
+        let extra = Data("blocked-write".utf8)
+        await #expect(throws: DriveError.vaultLocked) {
+            try await storage.put(extra, key: DriveFormat.digest(extra))
+        }
+
+        // Unlocking restores access and forgetEncryption clears cached state.
+        try await storage.unlock(with: code)
+        #expect(try await storage.get(blocks[0].key) == blocks[0].data)
+        try storage.forgetEncryption()
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.get(blocks[0].key)
+        }
+    }
+
+    @Test func upgradeToEncryptedBoundsConcurrencyAndReassemblesByteIdentically() async throws {
+        final class ProgressRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Int64] = []
+            func record(_ completed: Int64) { lock.withLock { values.append(completed) } }
+            var recorded: [Int64] { lock.withLock { values } }
+        }
+
+        let server = MockEncryptedSpaceServer()
+        let store = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(vaultStore: store)
+
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-UpgradeConc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        var payload = Data(capacity: 10 * DriveFormat.blockSize + 77)
+        for index in 0..<10 {
+            var block = Data(repeating: UInt8(index + 1), count: DriveFormat.blockSize)
+            block[0] = UInt8(index)
+            payload.append(block)
+        }
+        payload.append(Data(repeating: 0xCC, count: 77))
+        let fileURL = temp.appendingPathComponent("UpgradeTarget.bin")
+        try payload.write(to: fileURL)
+
+        let imported = try await DriveFiles.importItems([fileURL], into: nil, catalog: storage.load(), storage: storage)
+        let itemID = try #require(imported.selection.first)
+
+        await server.setBlockDelay(.milliseconds(25))
+        let progress = ProgressRecorder()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let upgraded = try await storage.upgradeToEncrypted(recoveryCode: code) { done, _ in
+            progress.record(done)
+        }
+
+        let peak = await server.peakBlockConcurrency()
+        #expect(peak <= DriveBlockRunner.defaultMaxConcurrency)
+        #expect(peak > 1)
+        #expect(progress.recorded.last == Int64(payload.count))
+        #expect(zip(progress.recorded, progress.recorded.dropFirst()).allSatisfy { $0 <= $1 })
+
+        await server.setBlockDelay(nil)
+        let reader = server.makeStorage(vaultStore: InMemoryDriveVaultKeyStore())
+        try await reader.unlock(with: code)
+        let loaded = try await reader.load()
+        #expect(loaded == upgraded)
+        let version = try #require(loaded.items[itemID]?.current)
+        #expect(try await DriveFiles.read(version, from: reader, maximum: payload.count) == payload)
     }
 }
