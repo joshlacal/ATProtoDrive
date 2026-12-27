@@ -12,7 +12,7 @@ struct AddAccountView: View {
     @State private var handle: String = ""
     @State private var isLoading: Bool = false
     @State private var errorMessage: String?
-    @State private var authURLOpened: Bool = false
+    @State private var loginTask: Task<Void, Never>?
 
     var body: some View {
         VStack(spacing: 20) {
@@ -39,10 +39,10 @@ struct AddAccountView: View {
                     .multilineTextAlignment(.center)
             }
 
-            if authURLOpened {
+            if isLoading {
                 VStack(spacing: 8) {
                     ProgressView()
-                    Text("Waiting for authentication in browser...")
+                    Text("Waiting for authentication…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -51,6 +51,8 @@ struct AddAccountView: View {
 
             HStack {
                 Button("Cancel") {
+                    loginTask?.cancel()
+                    loginTask = nil
                     dismiss()
                 }
                 .keyboardShortcut(.cancelAction)
@@ -64,30 +66,33 @@ struct AddAccountView: View {
         }
         .padding(24)
         .frame(width: 380)
-        .onChange(of: accountStore.accounts.count) { _, _ in
-            // When an account is successfully added, dismiss the sheet
-            dismiss()
+        .onDisappear {
+            loginTask?.cancel()
+            loginTask = nil
         }
     }
 
     private func startLogin() {
         let trimmed = handle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty, !isLoading else { return }
 
         isLoading = true
         errorMessage = nil
 
-        Task {
+        loginTask = Task {
+            defer {
+                isLoading = false
+                loginTask = nil
+            }
             do {
-                let url = try await accountStore.beginLogin(handle: trimmed)
-                #if os(macOS)
-                NSWorkspace.shared.open(url)
-                #endif
-                authURLOpened = true
-                isLoading = false
+                try await accountStore.signIn(handle: trimmed)
+                dismiss()
+            } catch DriveOAuthError.userCancelled {
+                errorMessage = DriveOAuthError.userCancelled.errorDescription
+            } catch is CancellationError {
+                errorMessage = DriveOAuthError.userCancelled.errorDescription
             } catch {
-                errorMessage = "Failed to start login: \(error.localizedDescription)"
-                isLoading = false
+                errorMessage = "Sign-in failed: \(error.localizedDescription)"
             }
         }
     }

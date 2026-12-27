@@ -305,9 +305,11 @@ struct AccountStatusDiagnosticsTests {
     @Test("parses and summarizes OAuth scopes cleanly")
     func scopeParsingAndSummarization() {
         let parsed = AccountStatusModel.parseScopes(from: AccountStore.scope)
+        #expect(parsed == DriveOAuthConfiguration.requestedScopes)
         #expect(parsed == [
             "atproto",
-            "space:*?authority=*&collection=*&manage=create&manage=update&manage=delete"
+            "space:blue.catbird.drive.library?authority=*&collection=blue.catbird.drive.vault&collection=blue.catbird.drive.revision&collection=blue.catbird.drive.block&manage=create&manage=update&manage=delete",
+            "space:blue.catbird.drive.share?authority=*&collection=blue.catbird.drive.vault&collection=blue.catbird.drive.revision&collection=blue.catbird.drive.block&manage=create&manage=update&manage=delete"
         ])
 
         let deduped = AccountStatusModel.parseScopes(from: "  atproto   repo:app.bsky.feed.post?action=create\n atproto  blob:image/png ")

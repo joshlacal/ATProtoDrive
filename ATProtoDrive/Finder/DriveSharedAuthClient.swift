@@ -18,14 +18,14 @@ enum DriveSyncAuthError: LocalizedError, Equatable, Sendable {
 /// Constructs pinned `ATProtoClient` instances inside the File Provider extension
 /// and background sync agent using the shared Keychain access group.
 enum DriveSharedAuthClient {
-    static let cabClientId = "https://atprotodrive.catbird.blue/oauth-client-metadata.json"
-    static let publicClientId = "https://atprotodrive.catbird.blue/public-client-metadata.json"
-    static let cabBackendURL = URL(string: "https://atprotodrive.catbird.blue")!
-    static let redirectUri = "blue.catbird.atprotodrive:/callback"
-    static let scope = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete"
+    static let cabClientId = DriveOAuthConfiguration.cabClientId
+    static let publicClientId = DriveOAuthConfiguration.publicClientId
+    static let cabBackendURL = DriveOAuthConfiguration.cabBackendURL
+    static let redirectUri = DriveOAuthConfiguration.redirectUri
+    static let scope = DriveOAuthConfiguration.scope
 
     static func namespace(for did: String) -> String {
-        "atprotodrive.\(did)"
+        DriveOAuthConfiguration.namespace(for: did)
     }
 
     static func makePersonalStorage(

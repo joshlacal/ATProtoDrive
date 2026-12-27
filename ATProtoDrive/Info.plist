@@ -63,18 +63,5 @@
 			<array><string>public.data</string></array>
 		</dict>
 	</array>
-	<key>CFBundleURLTypes</key>
-	<array>
-		<dict>
-			<key>CFBundleTypeRole</key>
-			<string>Editor</string>
-			<key>CFBundleURLName</key>
-			<string>blue.catbird.atprotodrive</string>
-			<key>CFBundleURLSchemes</key>
-			<array>
-				<string>blue.catbird.atprotodrive</string>
-			</array>
-		</dict>
-	</array>
 </dict>
 </plist>

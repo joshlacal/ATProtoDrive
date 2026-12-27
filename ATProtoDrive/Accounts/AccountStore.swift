@@ -69,22 +69,35 @@ public final class AccountStore {
         let authMode: AuthModeType
     }
 
+    public struct OAuthLoginChallenge: Equatable, Sendable {
+        public let authorizationURL: URL
+        public let state: String
+
+        public init(authorizationURL: URL, state: String) {
+            self.authorizationURL = authorizationURL
+            self.state = state
+        }
+    }
+
     private struct PendingLogin: Sendable {
         let client: ATProtoClient
         let did: String
         let requestedHandle: String
         let authMode: AuthModeType
         let stateToken: String
+        let createdAt: Date
     }
 
-    nonisolated public static let cabClientId = "https://atprotodrive.catbird.blue/oauth-client-metadata.json"
-    nonisolated public static let publicClientId = "https://atprotodrive.catbird.blue/public-client-metadata.json"
-    nonisolated public static let cabBackendURL = URL(string: "https://atprotodrive.catbird.blue")!
-    nonisolated public static let redirectUri = "blue.catbird.atprotodrive:/callback"
-    nonisolated public static let scope = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete"
+    nonisolated public static let cabClientId = DriveOAuthConfiguration.cabClientId
+    nonisolated public static let publicClientId = DriveOAuthConfiguration.publicClientId
+    nonisolated public static let cabBackendURL = DriveOAuthConfiguration.cabBackendURL
+    nonisolated public static let redirectUri = DriveOAuthConfiguration.redirectUri
+    nonisolated public static let scope = DriveOAuthConfiguration.scope
+    nonisolated public static let pendingLoginTTL: TimeInterval = DriveOAuthConfiguration.pendingLoginTTL
 
     private static let userDefaultsKey = "blue.catbird.atprotodrive.accounts"
     private let userDefaults: UserDefaults
+    private let now: @Sendable () -> Date
 
     public private(set) var accounts: [Account] = []
     public private(set) var spaceModels: [String: SpaceListModel] = [:]
@@ -121,12 +134,16 @@ public final class AccountStore {
     private var pendingLogins: [String: PendingLogin] = [:]
 
 
-    public init(userDefaults: UserDefaults = .standard) {
+    public init(
+        userDefaults: UserDefaults = .standard,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
         self.userDefaults = userDefaults
+        self.now = now
     }
 
     nonisolated public static func namespace(for did: String) -> String {
-        "atprotodrive.\(did)"
+        DriveOAuthConfiguration.namespace(for: did)
     }
 
     private static func resolveDID(for handle: String) async throws -> String {
@@ -146,8 +163,13 @@ public final class AccountStore {
     }
 
 
-    /// Begin OAuth for a handle; returns the authorization URL to open.
+    /// Begin OAuth for a handle; returns the validated HTTPS authorization URL to open.
     public func beginLogin(handle: String) async throws -> URL {
+        try await beginLoginChallenge(handle: handle).authorizationURL
+    }
+
+    /// Begin OAuth for a handle; returns both the validated HTTPS authorization URL and state token.
+    public func beginLoginChallenge(handle: String) async throws -> OAuthLoginChallenge {
         let trimmedHandle = handle.trimmingCharacters(in: .whitespacesAndNewlines)
         let did = try await Self.resolveDID(for: trimmedHandle)
         return try await beginLogin(
@@ -160,6 +182,12 @@ public final class AccountStore {
     /// Begin OAuth re-authentication for an existing connected account's exact DID
     /// without disturbing any other connected accounts.
     public func reconnectAccount(did: String) async throws -> URL {
+        try await reconnectAccountChallenge(did: did).authorizationURL
+    }
+
+    /// Begin OAuth re-authentication for an existing connected account's exact DID;
+    /// returns both the validated HTTPS authorization URL and state token.
+    public func reconnectAccountChallenge(did: String) async throws -> OAuthLoginChallenge {
         guard let account = account(for: did) else {
             throw AuthError.noActiveAccount
         }
@@ -168,6 +196,80 @@ public final class AccountStore {
             expectedDID: account.id,
             requestedHandle: account.handle
         )
+    }
+
+    /// Runs the complete interactive OAuth sign-in flow using `ASWebAuthenticationSession`.
+    public func signIn(
+        handle: String,
+        using presenter: any OAuthSessionPresenting = ASWebAuthenticationSessionCoordinator.shared
+    ) async throws {
+        let challenge = try await beginLoginChallenge(handle: handle)
+        try await completeInteractiveLogin(challenge: challenge, using: presenter)
+    }
+
+    /// Runs the complete interactive OAuth reconnection flow for an existing DID using `ASWebAuthenticationSession`.
+    public func reconnect(
+        did: String,
+        using presenter: any OAuthSessionPresenting = ASWebAuthenticationSessionCoordinator.shared
+    ) async throws {
+        let challenge = try await reconnectAccountChallenge(did: did)
+        try await completeInteractiveLogin(challenge: challenge, using: presenter)
+    }
+
+    /// Presents an already-started OAuth challenge via `presenter` and completes token exchange.
+    /// Removes the corresponding `PendingLogin` entry immediately if validation, presentation,
+    /// cancellation, or callback handling fails.
+    public func completeInteractiveLogin(
+        challenge: OAuthLoginChallenge,
+        using presenter: any OAuthSessionPresenting = ASWebAuthenticationSessionCoordinator.shared
+    ) async throws {
+        let validURL: URL
+        do {
+            validURL = try DriveOAuthConfiguration.validateAuthorizationURL(challenge.authorizationURL)
+        } catch {
+            cancelPendingLogin(state: challenge.state)
+            throw error
+        }
+
+        let callbackURL: URL
+        do {
+            callbackURL = try await presenter.authenticate(
+                url: validURL,
+                callbackScheme: DriveOAuthConfiguration.callbackScheme
+            )
+        } catch {
+            cancelPendingLogin(state: challenge.state)
+            throw error
+        }
+
+        do {
+            try await handleCallback(callbackURL)
+        } catch {
+            cancelPendingLogin(state: challenge.state)
+            throw error
+        }
+    }
+
+    /// Removes a pending login entry immediately (for example, when the user cancels sign-in).
+    public func cancelPendingLogin(state: String) {
+        pendingLogins.removeValue(forKey: state)
+    }
+
+    /// Removes all pending login entries whose age meets or exceeds `pendingLoginTTL`.
+    @discardableResult
+    public func pruneExpiredPendingLogins() -> Int {
+        pruneExpiredPendingLogins(referenceDate: now())
+    }
+
+    @discardableResult
+    private func pruneExpiredPendingLogins(referenceDate: Date) -> Int {
+        let before = pendingLogins.count
+        pendingLogins = pendingLogins.filter { !isExpired($0.value, referenceDate: referenceDate) }
+        return before - pendingLogins.count
+    }
+
+    private func isExpired(_ pending: PendingLogin, referenceDate: Date) -> Bool {
+        referenceDate.timeIntervalSince(pending.createdAt) >= Self.pendingLoginTTL
     }
 
     private var sharedAccessGroup: String? {
@@ -181,7 +283,9 @@ public final class AccountStore {
         identifier: String,
         expectedDID did: String,
         requestedHandle: String
-    ) async throws -> URL {
+    ) async throws -> OAuthLoginChallenge {
+        pruneExpiredPendingLogins()
+
         let ns = Self.namespace(for: did)
         let accessGroup = sharedAccessGroup
 
@@ -199,14 +303,16 @@ public final class AccountStore {
             )
 
             let (authURL, state) = try await cabClient.startOAuthFlowWithState(identifier: identifier)
+            let validatedURL = try DriveOAuthConfiguration.validateAuthorizationURL(authURL)
             pendingLogins[state] = PendingLogin(
                 client: cabClient,
                 did: did,
                 requestedHandle: requestedHandle,
                 authMode: .cab,
-                stateToken: state
+                stateToken: state,
+                createdAt: now()
             )
-            return authURL
+            return OAuthLoginChallenge(authorizationURL: validatedURL, state: state)
         } catch AuthError.nativeClientNoneAuthRequired {
             // Attempt 2: Public OAuth fallback (triggered ONLY on native/none client-metadata rejection)
             let publicClient = try await ATProtoClient(
@@ -221,23 +327,34 @@ public final class AccountStore {
             )
 
             let (authURL, state) = try await publicClient.startOAuthFlowWithState(identifier: identifier)
+            let validatedURL = try DriveOAuthConfiguration.validateAuthorizationURL(authURL)
             pendingLogins[state] = PendingLogin(
                 client: publicClient,
                 did: did,
                 requestedHandle: requestedHandle,
                 authMode: .publicOAuth,
-                stateToken: state
+                stateToken: state,
+                createdAt: now()
             )
-            return authURL
+            return OAuthLoginChallenge(authorizationURL: validatedURL, state: state)
         }
     }
 
 
-    /// Complete OAuth from the onOpenURL callback.
+    /// Complete OAuth from an `ASWebAuthenticationSession` callback URL.
     public func handleCallback(_ url: URL) async throws {
-        guard let state = extractState(from: url),
-              let pending = pendingLogins.removeValue(forKey: state) else {
-            throw AuthError.invalidCallbackURL
+        let referenceDate = now()
+        let state = try DriveOAuthConfiguration.validateCallbackURL(url)
+
+        if let existing = pendingLogins[state], isExpired(existing, referenceDate: referenceDate) {
+            pruneExpiredPendingLogins(referenceDate: referenceDate)
+            throw DriveOAuthError.expiredPendingLogin
+        }
+
+        pruneExpiredPendingLogins(referenceDate: referenceDate)
+
+        guard let pending = pendingLogins.removeValue(forKey: state) else {
+            throw DriveOAuthError.unknownPendingLogin
         }
 
         try await completeLogin(pending: pending, url: url)
@@ -393,13 +510,6 @@ public final class AccountStore {
         }
     }
 
-    private func extractState(from url: URL) -> String? {
-        URLComponents(url: url, resolvingAgainstBaseURL: false)?
-            .queryItems?
-            .first(where: { $0.name == "state" })?
-            .value
-    }
-
 #if DEBUG
     var pendingLoginCount: Int {
         pendingLogins.count
@@ -418,14 +528,16 @@ public final class AccountStore {
         client: ATProtoClient,
         did: String,
         handle: String,
-        authMode: AuthModeType
+        authMode: AuthModeType,
+        createdAt: Date? = nil
     ) {
         pendingLogins[state] = PendingLogin(
             client: client,
             did: did,
             requestedHandle: handle,
             authMode: authMode,
-            stateToken: state
+            stateToken: state,
+            createdAt: createdAt ?? now()
         )
     }
 

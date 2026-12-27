@@ -424,11 +424,17 @@ public struct ServerAndAccountView: View {
             defer { isReconnecting = false }
             do {
                 try await onReconnect(account.id)
-                actionFeedbackMessage = "Re-authentication started for \(formattedHandle(account.handle.isEmpty ? account.id : account.handle)). Complete sign-in in your browser."
-                await statusModel.load(account: account)
+                let updatedAccount = accountStore.account(for: account.id) ?? account
+                actionFeedbackMessage = "Reconnected \(formattedHandle(updatedAccount.handle.isEmpty ? updatedAccount.id : updatedAccount.handle))."
+                await statusModel.load(account: updatedAccount)
+            } catch DriveOAuthError.userCancelled {
+                actionErrorMessage = "Reconnect was canceled."
+                let currentAccount = accountStore.account(for: account.id) ?? account
+                await statusModel.load(account: currentAccount)
             } catch {
                 actionErrorMessage = "Reconnect failed: \(error.localizedDescription)"
-                await statusModel.load(account: account)
+                let currentAccount = accountStore.account(for: account.id) ?? account
+                await statusModel.load(account: currentAccount)
             }
         }
     }
