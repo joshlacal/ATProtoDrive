@@ -220,7 +220,7 @@ public struct LocalBackupBrowserView: View {
             }
 
             Button {
-                Task { await runVerification() }
+                Task { await runVerification(policy: .onlineCryptographic) }
             } label: {
                 if isVerifying {
                     ProgressView()
@@ -232,6 +232,17 @@ public struct LocalBackupBrowserView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(isVerifying)
+
+            if !package.manifest.isSpaceBackup {
+                Button {
+                    Task { await runVerification(policy: .offlineStructuralOnly) }
+                } label: {
+                    Label("Verify Offline", systemImage: "shield")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isVerifying)
+            }
 
             Button {
                 if let backupStore {
@@ -252,14 +263,32 @@ public struct LocalBackupBrowserView: View {
 
     @ViewBuilder
     private func verificationBanner(report: BackupVerificationReport) -> some View {
+        let bannerColor: Color = switch report.tier {
+        case .cryptographicallyVerified where report.isValid:
+            .green
+        case .structurallyVerifiedOffline where report.isValid:
+            .orange
+        default:
+            .red
+        }
+
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                Image(systemName: report.isValid ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
-                    .foregroundStyle(report.isValid ? .green : .red)
-                if report.isValid {
-                    Text("Integrity verified: SHA-256 matches, manifest valid, \(report.recordCount) records intact.")
+                switch report.tier {
+                case .cryptographicallyVerified where report.isValid:
+                    Image(systemName: "checkmark.seal.fill")
+                        .foregroundStyle(.green)
+                    Text("Cryptographically verified: signature, SHA-256, manifest, and \(report.recordCount) records intact.")
                         .font(.caption.weight(.medium))
-                } else {
+                case .structurallyVerifiedOffline where report.isValid:
+                    Image(systemName: "checkmark.shield")
+                        .foregroundStyle(.orange)
+                    Text("Structurally intact (offline — commit signature not verified online): SHA-256, CARv1/MST, and \(report.recordCount) records intact.")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.orange)
+                default:
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
                     Text("Integrity check failed (\(report.issues.count) \(report.issues.count == 1 ? "issue" : "issues"))")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.red)
@@ -268,6 +297,14 @@ public struct LocalBackupBrowserView: View {
                 Text("SHA-256: \(package.manifest.carSHA256.prefix(16))…")
                     .font(.system(.caption2, design: .monospaced))
                     .foregroundStyle(.secondary)
+            }
+
+            if !report.notices.isEmpty {
+                ForEach(report.notices, id: \.self) { notice in
+                    Text("• \(notice)")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                }
             }
 
             if !report.issues.isEmpty {
@@ -280,7 +317,7 @@ public struct LocalBackupBrowserView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .background((report.isValid ? Color.green : Color.red).opacity(0.08))
+        .background(bannerColor.opacity(0.08))
     }
 
     private var searchBar: some View {
@@ -489,6 +526,10 @@ public struct LocalBackupBrowserView: View {
                             manifestRow("Archive File", value: package.manifest.carFilename, monospaced: true)
                             manifestRow("Archive Size", value: ByteCountFormatter.string(fromByteCount: package.manifest.carByteCount, countStyle: .file))
                             manifestRow("SHA-256", value: package.manifest.carSHA256, monospaced: true)
+                            manifestRow("Verification Tier", value: manifestVerificationTierLabel)
+                            if let keyMultibase = package.manifest.verifiedSigningKeyMultibase, !keyMultibase.isEmpty {
+                                manifestRow("Verified #atproto Key", value: keyMultibase, monospaced: true)
+                            }
                             manifestRow("Verification", value: package.manifest.verificationSummary)
                         }
                         .padding(6)
@@ -536,16 +577,31 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
-    private func runVerification() async {
+    private var manifestVerificationTierLabel: String {
+        switch package.manifest.effectiveVerificationTier {
+        case .cryptographicallyVerified:
+            return "Cryptographically Verified"
+        case .structurallyVerifiedOffline:
+            return "Structurally Intact (Offline)"
+        case .failed:
+            return "Failed"
+        case nil:
+            return "Unverified (Legacy Manifest)"
+        }
+    }
+
+    private func runVerification(
+        policy: BackupVerificationPolicy = .onlineCryptographic
+    ) async {
         isVerifying = true
         verificationError = nil
         defer { isVerifying = false }
 
         do {
             if let backupStore {
-                verificationReport = try await backupStore.verify(package: package)
+                verificationReport = try await backupStore.verify(package: package, policy: policy)
             } else {
-                verificationReport = try await service.verifyPackage(at: package.packageURL)
+                verificationReport = try await service.verifyPackage(at: package.packageURL, policy: policy)
             }
         } catch {
             verificationError = error.localizedDescription

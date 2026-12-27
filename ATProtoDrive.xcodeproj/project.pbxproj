@@ -74,6 +74,7 @@
 		B1000000000000000000002E /* LoadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001E /* LoadState.swift */; };
 		B1000000000000000000002F /* BrowserFailure.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001F /* BrowserFailure.swift */; };
 		B10000000000000000000041 /* DIDDocumentPDSResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000031 /* DIDDocumentPDSResolver.swift */; };
+		B10000000000000000000049 /* AnonymousHTTPTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000039 /* AnonymousHTTPTransport.swift */; };
 		B10000000000000000000042 /* PublicRepositoryTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000032 /* PublicRepositoryTypes.swift */; };
 		B10000000000000000000043 /* PublicRepositoryService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000033 /* PublicRepositoryService.swift */; };
 		B10000000000000000000044 /* PublicRepositoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000034 /* PublicRepositoryStore.swift */; };
@@ -366,6 +367,7 @@
 		B1000000000000000000001E /* LoadState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoadState.swift; sourceTree = "<group>"; };
 		B1000000000000000000001F /* BrowserFailure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserFailure.swift; sourceTree = "<group>"; };
 		B10000000000000000000031 /* DIDDocumentPDSResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DIDDocumentPDSResolver.swift; sourceTree = "<group>"; };
+		B10000000000000000000039 /* AnonymousHTTPTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnonymousHTTPTransport.swift; sourceTree = "<group>"; };
 		B10000000000000000000032 /* PublicRepositoryTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRepositoryTypes.swift; sourceTree = "<group>"; };
 		B10000000000000000000033 /* PublicRepositoryService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRepositoryService.swift; sourceTree = "<group>"; };
 		B10000000000000000000034 /* PublicRepositoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRepositoryStore.swift; sourceTree = "<group>"; };
@@ -746,6 +748,7 @@
 			isa = PBXGroup;
 			children = (
 				B10000000000000000000031 /* DIDDocumentPDSResolver.swift */,
+				B10000000000000000000039 /* AnonymousHTTPTransport.swift */,
 			);
 			path = Resolution;
 			sourceTree = "<group>";
@@ -1247,6 +1250,7 @@
 				B1000000000000000000002E /* LoadState.swift in Sources */,
 				B1000000000000000000002F /* BrowserFailure.swift in Sources */,
 				B10000000000000000000041 /* DIDDocumentPDSResolver.swift in Sources */,
+				B10000000000000000000049 /* AnonymousHTTPTransport.swift in Sources */,
 				B10000000000000000000042 /* PublicRepositoryTypes.swift in Sources */,
 				B10000000000000000000043 /* PublicRepositoryService.swift in Sources */,
 				B10000000000000000000044 /* PublicRepositoryStore.swift in Sources */,

@@ -71,7 +71,57 @@ public struct RecordRow: Identifiable, Hashable, Sendable {
     }
 }
 
+public enum BlobFileHelperError: Error, LocalizedError, Equatable, Sendable {
+    case invalidFilenameComponent(String)
+    case destinationOutsideDirectory(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidFilenameComponent(let value):
+            return "Invalid blob filename component: '\(value)'."
+        case .destinationOutsideDirectory(let path):
+            return "Refusing to write temporary blob outside target directory: '\(path)'."
+        }
+    }
+}
+
 public enum BlobFileHelper {
+    private static func isSafeSingleComponent(_ value: String) -> Bool {
+        guard !value.isEmpty, value != ".", value != ".." else {
+            return false
+        }
+        guard !value.contains("/"),
+              !value.contains("\\"),
+              !value.contains("\0"),
+              !value.contains(".."),
+              !value.contains(":") else {
+            return false
+        }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "a" && scalar <= "z")
+                || (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "0" && scalar <= "9")
+                || scalar == "-"
+                || scalar == "_"
+        }
+    }
+
+    private static func isSafeExtension(_ value: String) -> Bool {
+        guard !value.isEmpty else { return false }
+        return value.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "a" && scalar <= "z")
+                || (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "0" && scalar <= "9")
+        }
+    }
+
+    private static func normalizedDirectoryPath(_ url: URL) -> String {
+        let path = url.path
+        if path.hasSuffix("/") && path != "/" {
+            return String(path.dropLast())
+        }
+        return path
+    }
     public static func fileExtension(forMimeType mimeType: String?) -> String? {
         guard let mimeType = mimeType?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
               !mimeType.isEmpty else {
@@ -107,10 +157,11 @@ public enum BlobFileHelper {
     }
 
     public static func suggestedFilename(cid: String, mimeType: String?) -> String {
-        if let ext = fileExtension(forMimeType: mimeType), !ext.isEmpty {
-            return "\(cid).\(ext)"
+        let safeBase = isSafeSingleComponent(cid) ? cid : "blob"
+        if let ext = fileExtension(forMimeType: mimeType), isSafeExtension(ext) {
+            return "\(safeBase).\(ext)"
         }
-        return cid
+        return safeBase
     }
 
     public static func writeTempFile(
@@ -119,10 +170,43 @@ public enum BlobFileHelper {
         data: Data,
         directory: URL = FileManager.default.temporaryDirectory
     ) throws -> URL {
+        guard isSafeSingleComponent(cid) else {
+            throw BlobFileHelperError.invalidFilenameComponent(cid)
+        }
         let filename = suggestedFilename(cid: cid, mimeType: mimeType)
-        let fileURL = directory.appendingPathComponent(filename)
-        try data.write(to: fileURL, options: .atomic)
-        return fileURL
+        guard !filename.isEmpty,
+              filename != ".",
+              filename != "..",
+              !filename.contains("/"),
+              !filename.contains("\\"),
+              !filename.contains("\0"),
+              !filename.contains("..") else {
+            throw BlobFileHelperError.invalidFilenameComponent(filename)
+        }
+
+        let canonicalDirectory = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let candidateURL = canonicalDirectory.appendingPathComponent(filename, isDirectory: false)
+        if (try? FileManager.default.destinationOfSymbolicLink(atPath: candidateURL.path)) != nil {
+            throw BlobFileHelperError.destinationOutsideDirectory(candidateURL.path)
+        }
+
+        let canonicalFileURL = candidateURL.standardizedFileURL.resolvingSymlinksInPath()
+        let canonicalParent = canonicalFileURL.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+
+        guard canonicalFileURL.lastPathComponent == filename,
+              normalizedDirectoryPath(canonicalParent) == normalizedDirectoryPath(canonicalDirectory) else {
+            throw BlobFileHelperError.destinationOutsideDirectory(canonicalFileURL.path)
+        }
+
+        let standardizedPath = normalizedDirectoryPath(canonicalDirectory)
+        let defaultTempPath = normalizedDirectoryPath(
+            FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        )
+        let isSharedTemp = standardizedPath == "/tmp"
+            || standardizedPath == "/private/tmp"
+            || standardizedPath == defaultTempPath
+        try PrivateFileStorage.writePrivateFile(data, to: canonicalFileURL, hardenDirectory: !isSharedTemp)
+        return canonicalFileURL
     }
 
     /// Atomically writes blob data to a user-selected target URL while properly managing security-scoped resource access.
@@ -138,9 +222,14 @@ public enum BlobFileHelper {
 }
 
 public protocol PasteboardWriting: Sendable {
+    var changeCount: Int { get }
     @discardableResult
     func copyString(_ string: String) -> Bool
     func readString() -> String?
+    @discardableResult
+    func copySecretString(_ string: String, markerTypes: [NSPasteboard.PasteboardType]) -> Int?
+    @discardableResult
+    func clearIfUnchanged(expectedChangeCount: Int) -> Bool
 }
 
 public final class AppKitPasteboard: PasteboardWriting, @unchecked Sendable {
@@ -148,6 +237,10 @@ public final class AppKitPasteboard: PasteboardWriting, @unchecked Sendable {
 
     public init(pasteboard: NSPasteboard = .general) {
         self.pasteboard = pasteboard
+    }
+
+    public var changeCount: Int {
+        pasteboard.changeCount
     }
 
     @discardableResult
@@ -159,21 +252,78 @@ public final class AppKitPasteboard: PasteboardWriting, @unchecked Sendable {
     public func readString() -> String? {
         pasteboard.string(forType: .string)
     }
+
+    @discardableResult
+    public func copySecretString(_ string: String, markerTypes: [NSPasteboard.PasteboardType]) -> Int? {
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        item.setString(string, forType: .string)
+        for markerType in markerTypes {
+            item.setString("", forType: markerType)
+        }
+        guard pasteboard.writeObjects([item]) else {
+            return nil
+        }
+        return pasteboard.changeCount
+    }
+
+    @discardableResult
+    public func clearIfUnchanged(expectedChangeCount: Int) -> Bool {
+        guard pasteboard.changeCount == expectedChangeCount else {
+            return false
+        }
+        pasteboard.clearContents()
+        return true
+    }
 }
 
 public final class InMemoryPasteboard: PasteboardWriting, @unchecked Sendable {
     private var contents: String?
+    private var _changeCount: Int = 0
+    private var _markerTypes: Set<NSPasteboard.PasteboardType> = []
+    private var _failNextWrite: Bool = false
     private let lock = NSLock()
 
     public init(initialContent: String? = nil) {
         self.contents = initialContent
     }
 
+    public var changeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _changeCount
+    }
+
+    public var markerTypes: Set<NSPasteboard.PasteboardType> {
+        lock.lock()
+        defer { lock.unlock() }
+        return _markerTypes
+    }
+
+    public var failNextWrite: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _failNextWrite
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            _failNextWrite = newValue
+        }
+    }
+
     @discardableResult
     public func copyString(_ string: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        if _failNextWrite {
+            _failNextWrite = false
+            return false
+        }
+        _changeCount += 1
         self.contents = string
+        self._markerTypes = []
         return true
     }
 
@@ -181,6 +331,69 @@ public final class InMemoryPasteboard: PasteboardWriting, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return contents
+    }
+
+    @discardableResult
+    public func copySecretString(_ string: String, markerTypes: [NSPasteboard.PasteboardType]) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        if _failNextWrite {
+            _failNextWrite = false
+            return nil
+        }
+        _changeCount += 1
+        self.contents = string
+        self._markerTypes = Set(markerTypes)
+        return _changeCount
+    }
+
+    @discardableResult
+    public func clearIfUnchanged(expectedChangeCount: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard _changeCount == expectedChangeCount else {
+            return false
+        }
+        _changeCount += 1
+        self.contents = nil
+        self._markerTypes = []
+        return true
+    }
+}
+
+public enum SecurePasteboard {
+    public static let defaultClearDelay: TimeInterval = 60
+    public static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+    public static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    public static let secretMarkerTypes: [NSPasteboard.PasteboardType] = [concealedType, transientType]
+
+    public typealias Scheduler = @Sendable (_ delay: TimeInterval, _ action: @escaping @Sendable () -> Void) -> Void
+
+    public static let defaultScheduler: Scheduler = { delay, action in
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay)) {
+            action()
+        }
+    }
+
+    /// Copies a secret string with concealed and transient markers and schedules a
+    /// `changeCount`-guarded auto-clear after `clearAfter` seconds.
+    /// Returns the pasteboard `changeCount` captured immediately after writing, or `nil` if the write failed.
+    @discardableResult
+    public static func copySecret(
+        _ string: String,
+        clearAfter: TimeInterval = defaultClearDelay,
+        pasteboard: any PasteboardWriting = AppKitPasteboard(),
+        schedule: Scheduler = defaultScheduler
+    ) -> Int? {
+        guard let generation = pasteboard.copySecretString(string, markerTypes: secretMarkerTypes) else {
+            return nil
+        }
+        if clearAfter > 0 {
+            schedule(clearAfter) {
+                _ = pasteboard.clearIfUnchanged(expectedChangeCount: generation)
+            }
+        }
+        return generation
     }
 }
 
@@ -192,6 +405,16 @@ public enum PasteboardHelper {
 
     public static func readString(pasteboard: any PasteboardWriting = AppKitPasteboard()) -> String? {
         pasteboard.readString()
+    }
+
+    @discardableResult
+    public static func copySecret(
+        _ string: String,
+        clearAfter: TimeInterval = SecurePasteboard.defaultClearDelay,
+        pasteboard: any PasteboardWriting = AppKitPasteboard(),
+        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
+    ) -> Int? {
+        SecurePasteboard.copySecret(string, clearAfter: clearAfter, pasteboard: pasteboard, schedule: schedule)
     }
 }
 
@@ -755,7 +978,7 @@ public final class RecordListModel {
                             size = s
                         }
                     }
-                    if let cid = cidStr {
+                    if let cid = validatedCIDString(cidStr) {
                         entries.append(BlobRefEntry(cid: cid, mimeType: mime, size: size))
                     }
                 }
@@ -807,7 +1030,7 @@ public final class RecordListModel {
                 }
                 let mime = dict["mimeType"] as? String
                 let size = dict["size"] as? Int
-                if let cid = cidStr {
+                if let cid = validatedCIDString(cidStr) {
                     results.append(BlobRefEntry(cid: cid, mimeType: mime, size: size))
                 }
             }
@@ -820,6 +1043,13 @@ public final class RecordListModel {
             }
         }
         return results
+    }
+
+    nonisolated private static func validatedCIDString(_ raw: String?) -> String? {
+        guard let raw, !raw.isEmpty, let parsed = try? CID.parse(raw) else {
+            return nil
+        }
+        return parsed.string
     }
 
     /// Extracts blob references (CIDs / links) from a JSON string or value container where `$type` or type indicates blob.
@@ -952,8 +1182,10 @@ public final class RecordListModel {
     }
 
     /// Pure pipeline helper that decides and executes the own-vs-foreign repo path for blob retrieval:
+    /// - Validates `cid` as a canonical raw CIDv1 SHA-256 before performing any network fetch
     /// - Own repo: uses `clientGetBlob`
-    /// - Foreign repo: uses `resolveDIDToPDS` + MAC-verified `credentialGet`, then full STAR verification
+    /// - Foreign repo: uses `resolveDIDToPDS` + MAC-verified `credentialGet`
+    /// - Verifies returned bytes against `cid` via `BlobPayloadService.verify`
     nonisolated public static func getBlobPipeline(
         space: SpaceItem,
         repo: RepoEntry,
@@ -963,6 +1195,8 @@ public final class RecordListModel {
         resolveDIDToPDS: @Sendable (_ did: String) async throws -> URL,
         credentialGet: @Sendable (_ url: URL, _ space: SpaceRef) async throws -> (responseCode: Int, data: Data)
     ) async throws -> Data {
+        _ = try BlobPayloadService.extractRawSHA256Digest(from: cid)
+
         let isOwnRepo = (repo.did == accountDID)
 
         if isOwnRepo {
@@ -984,6 +1218,7 @@ public final class RecordListModel {
                     statusCode: responseCode
                 )
             }
+            _ = try BlobPayloadService.verify(data: data, expectedCID: cid)
             return data
         } else {
             let pdsURL = try await resolveDIDToPDS(repo.did)
@@ -1006,6 +1241,7 @@ public final class RecordListModel {
                     statusCode: responseCode
                 )
             }
+            _ = try BlobPayloadService.verify(data: data, expectedCID: cid)
             return data
         }
     }

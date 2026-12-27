@@ -51,7 +51,7 @@ final class PublicFileQuickLook {
               session.path?.repositoryDestination == .files,
               session.currentRepositoryScope == blob.locator.scope,
               session.searchQuery.matches(blob: blob),
-              !BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: blob.mimeType),
+              !BlobPayloadService.isKnownDownloadOnlyFormat(mimeType: blob.mimeType),
               pending != blob.locator,
               session.replaceSelection(with: [.blob(blob.locator)]) else { return nil }
         return start(blob.locator, in: session, fromInspector: false)
@@ -64,7 +64,7 @@ final class PublicFileQuickLook {
               case .publicRepository = blob.locator.scope,
               session.path?.repositoryDestination == .files,
               session.currentRepositoryScope == blob.locator.scope,
-              !BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: blob.mimeType) else { return nil }
+              !BlobPayloadService.isKnownDownloadOnlyFormat(mimeType: blob.mimeType) else { return nil }
         return start(blob.locator, in: session, fromInspector: true)
     }
 
@@ -400,14 +400,14 @@ public struct BlobBrowserView: View {
         .onKeyPress(keys: [.space], phases: .down) { key in
             guard key.modifiers.isEmpty, !isSearchFocused, isCurrentFilesView,
                   let blob = selectedSingleBlob, isPublicBlob(blob),
-                  !BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: blob.mimeType) else { return .ignored }
+                  !BlobPayloadService.isKnownDownloadOnlyFormat(mimeType: blob.mimeType) else { return .ignored }
             if !preview.dismissIfRequested(for: blob.locator) { previewBlob(blob) }
             return .handled
         }
         .contextMenu(forSelectionType: BlobTableItem.ID.self) { selection in
             if selection.count == 1, let id = selection.first, let item = rows.first(where: { $0.id == id }) {
                 let isPublic = isPublicBlob(item.blob)
-                let isDownloadOnly = BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: item.blob.mimeType)
+                let isDownloadOnly = BlobPayloadService.isKnownDownloadOnlyFormat(mimeType: item.blob.mimeType)
 
                 Button("Quick Look") {
                     previewBlob(item.blob)
@@ -520,7 +520,7 @@ public struct BlobBrowserView: View {
         let isPreviewing = preview.pending == blob.locator
         let isDownloading = activeActionCID == blob.locator.cid
         let isBusy = isPreviewing || isDownloading
-        let isDownloadOnly = BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: blob.mimeType)
+        let isDownloadOnly = BlobPayloadService.isKnownDownloadOnlyFormat(mimeType: blob.mimeType)
 
         HStack(spacing: 6) {
             Button {

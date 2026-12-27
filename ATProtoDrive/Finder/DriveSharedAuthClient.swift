@@ -15,14 +15,199 @@ enum DriveSyncAuthError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Constructs pinned `ATProtoClient` instances inside the File Provider extension
-/// and background sync agent using the shared Keychain access group.
+/// Per-account cache for authenticated clients and remote storage instances.
+/// Coalesces concurrent builds for the same DID and coordinates construction
+/// and auth-error rebuilds under `DriveCrossProcessLock.withAuthLock`.
+actor DriveAuthClientCache<Value: Sendable> {
+    private struct Entry {
+        let value: Value
+        let generation: UInt64
+    }
+
+    private var entries: [String: Entry] = [:]
+    private var inFlight: [String: Task<Value, Error>] = [:]
+    private var generations: [String: UInt64] = [:]
+    private let onEvict: (@Sendable (Value) -> Void)?
+
+    init(onEvict: (@Sendable (Value) -> Void)? = nil) {
+        self.onEvict = onEvict
+    }
+
+    func getOrCreate(
+        for did: String,
+        lockURL: URL? = nil,
+        lockTimeout: Duration = .seconds(15),
+        factory: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        let (value, _) = try await getOrCreateWithGeneration(
+            for: did,
+            lockURL: lockURL,
+            lockTimeout: lockTimeout,
+            factory: factory
+        )
+        return value
+    }
+
+    func getOrCreateWithGeneration(
+        for did: String,
+        lockURL: URL? = nil,
+        lockTimeout: Duration = .seconds(15),
+        factory: @escaping @Sendable () async throws -> Value
+    ) async throws -> (value: Value, generation: UInt64) {
+        if let existing = entries[did] {
+            return (existing.value, existing.generation)
+        }
+        if let task = inFlight[did] {
+            let value = try await task.value
+            return (value, generations[did, default: 0])
+        }
+        let startGeneration = generations[did, default: 0]
+        let task = Task<Value, Error> {
+            if let lockURL {
+                return try await DriveCrossProcessLock.withAuthLock(at: lockURL, timeout: lockTimeout) {
+                    try await factory()
+                }
+            } else {
+                return try await factory()
+            }
+        }
+        inFlight[did] = task
+        do {
+            let value = try await task.value
+            if inFlight[did] == task {
+                inFlight[did] = nil
+            }
+            if generations[did, default: 0] == startGeneration {
+                entries[did] = Entry(value: value, generation: startGeneration)
+            } else {
+                onEvict?(value)
+            }
+            return (value, generations[did, default: startGeneration])
+        } catch {
+            if inFlight[did] == task {
+                inFlight[did] = nil
+            }
+            throw error
+        }
+    }
+
+    func rebuildAfterAuthError(
+        for did: String,
+        failedGeneration: UInt64,
+        lockURL: URL? = nil,
+        lockTimeout: Duration = .seconds(15),
+        factory: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        if generations[did, default: 0] != failedGeneration, let existing = entries[did] {
+            return existing.value
+        }
+        if let lockURL {
+            return try await DriveCrossProcessLock.withAuthLock(at: lockURL, timeout: lockTimeout) {
+                try await self.performRebuild(for: did, failedGeneration: failedGeneration, factory: factory)
+            }
+        } else {
+            return try await performRebuild(for: did, failedGeneration: failedGeneration, factory: factory)
+        }
+    }
+
+    private func performRebuild(
+        for did: String,
+        failedGeneration: UInt64,
+        factory: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        if generations[did, default: 0] != failedGeneration, let existing = entries[did] {
+            return existing.value
+        }
+        invalidate(for: did)
+        let nextGeneration = generations[did, default: 0]
+        let value = try await factory()
+        if generations[did, default: 0] == nextGeneration {
+            entries[did] = Entry(value: value, generation: nextGeneration)
+        } else {
+            onEvict?(value)
+        }
+        return value
+    }
+
+    func invalidate(for did: String) {
+        generations[did, default: 0] &+= 1
+        if let removed = entries.removeValue(forKey: did) {
+            onEvict?(removed.value)
+        }
+        inFlight.removeValue(forKey: did)
+    }
+
+    func invalidateAll() {
+        for did in Set(entries.keys).union(inFlight.keys).union(generations.keys) {
+            generations[did, default: 0] &+= 1
+        }
+        let evicted = Array(entries.values)
+        entries.removeAll()
+        inFlight.removeAll()
+        for entry in evicted {
+            onEvict?(entry.value)
+        }
+    }
+
+    @discardableResult
+    func invalidateIfAuthError(_ error: Error, for did: String) -> Bool {
+        guard DriveSharedAuthClient.isAuthError(error) else { return false }
+        invalidate(for: did)
+        return true
+    }
+
+    /// Runs `operation` off-actor with a cached value for `did`. If `operation` fails
+    /// with an auth or account-change error, coordinates a single rebuild under the
+    /// cross-process auth lock and retries `operation` once.
+    nonisolated func withValue<T: Sendable>(
+        for did: String,
+        lockURL: URL? = nil,
+        lockTimeout: Duration = .seconds(15),
+        factory: @escaping @Sendable () async throws -> Value,
+        operation: @Sendable (Value) async throws -> T
+    ) async throws -> T {
+        let (value, generation) = try await getOrCreateWithGeneration(
+            for: did,
+            lockURL: lockURL,
+            lockTimeout: lockTimeout,
+            factory: factory
+        )
+        do {
+            return try await operation(value)
+        } catch {
+            guard DriveSharedAuthClient.isAuthError(error) else {
+                throw error
+            }
+            let rebuilt = try await rebuildAfterAuthError(
+                for: did,
+                failedGeneration: generation,
+                lockURL: lockURL,
+                lockTimeout: lockTimeout,
+                factory: factory
+            )
+            return try await operation(rebuilt)
+        }
+    }
+}
+
+/// Constructs and caches pinned `ATProtoClient` + `SpaceDriveStorage` instances inside
+/// the File Provider extension and background sync agent using the shared Keychain access group.
 enum DriveSharedAuthClient {
+    struct CachedPersonalStorage: Sendable {
+        let client: ATProtoClient
+        let storage: SpaceDriveStorage
+        let authMode: String
+    }
+
     static let cabClientId = DriveOAuthConfiguration.cabClientId
     static let publicClientId = DriveOAuthConfiguration.publicClientId
     static let cabBackendURL = DriveOAuthConfiguration.cabBackendURL
     static let redirectUri = DriveOAuthConfiguration.redirectUri
     static let scope = DriveOAuthConfiguration.scope
+
+    private static let storageCache = DriveAuthClientCache<CachedPersonalStorage>(onEvict: { cached in
+        cached.storage.invalidateUnlockedCache()
+    })
 
     static func namespace(for did: String) -> String {
         DriveOAuthConfiguration.namespace(for: did)
@@ -30,8 +215,34 @@ enum DriveSharedAuthClient {
 
     static func makePersonalStorage(
         for did: String,
-        configStore: DriveSharedConfigStore = DriveSharedConfigStore()
+        configStore: DriveSharedConfigStore = DriveSharedConfigStore(),
+        locksRoot: URL = DriveSharedContainer.locksRootURL(),
+        acquireAuthLock: Bool = true
     ) async throws -> SpaceDriveStorage {
+        let lockURL = acquireAuthLock ? DriveCrossProcessLock.authLockURL(forAccountDID: did, locksRoot: locksRoot) : nil
+        let cached = try await storageCache.getOrCreate(for: did, lockURL: lockURL) {
+            try await buildPersonalStorage(for: did, configStore: configStore)
+        }
+        return cached.storage
+    }
+
+    static func invalidateCachedStorage(for did: String) async {
+        await storageCache.invalidate(for: did)
+    }
+
+    static func invalidateAllCachedStorage() async {
+        await storageCache.invalidateAll()
+    }
+
+    @discardableResult
+    static func invalidateCachedStorageIfAuthError(_ error: Error, for did: String) async -> Bool {
+        await storageCache.invalidateIfAuthError(error, for: did)
+    }
+
+    private static func buildPersonalStorage(
+        for did: String,
+        configStore: DriveSharedConfigStore
+    ) async throws -> CachedPersonalStorage {
         guard let record = configStore.loadAccounts().first(where: { $0.id == did }) else {
             throw DriveSyncAuthError.accountNotFound
         }
@@ -51,7 +262,8 @@ enum DriveSharedAuthClient {
         guard storedDID == did else {
             throw DriveSyncAuthError.authenticationRequired
         }
-        return try SpaceDriveStorage.personal(client: client, did: did)
+        let storage = try SpaceDriveStorage.personal(client: client, did: did)
+        return CachedPersonalStorage(client: client, storage: storage, authMode: record.authMode)
     }
 
     static func isAuthError(_ error: Error) -> Bool {

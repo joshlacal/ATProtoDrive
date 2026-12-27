@@ -7,6 +7,22 @@ struct DriveEncryptionSheet: View {
     @State private var pendingCode: String?
     @State private var confirmedSaved = false
     @State private var confirmingLock = false
+    @State private var hasPendingEdits = false
+
+    @discardableResult
+    nonisolated static func copyRecoveryCode(
+        _ code: String,
+        clearAfter: TimeInterval = SecurePasteboard.defaultClearDelay,
+        pasteboard: any PasteboardWriting = AppKitPasteboard(),
+        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
+    ) -> Int? {
+        SecurePasteboard.copySecret(
+            code,
+            clearAfter: clearAfter,
+            pasteboard: pasteboard,
+            schedule: schedule
+        )
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -51,13 +67,35 @@ struct DriveEncryptionSheet: View {
             revealedCode = nil
             pendingCode = nil
         }
-        .alert("Lock My Drive on this Mac?", isPresented: $confirmingLock) {
-            Button("Lock on This Mac", role: .destructive) {
-                model.lockVaultLocally()
+        .alert(
+            hasPendingEdits ? "Unsynced changes on this Mac" : "Lock My Drive on this Mac?",
+            isPresented: $confirmingLock
+        ) {
+            if hasPendingEdits {
+                Button("Sync Now") {
+                    if model.offlineStatus != nil {
+                        model.sync()
+                    } else {
+                        model.dialog = nil
+                        Task { await model.load(synchronize: true) }
+                    }
+                }
+                Button("Discard Edits & Lock", role: .destructive) {
+                    Task { _ = await model.lockVaultLocally(discardingPendingEdits: true) }
+                }
+                Button("Cancel", role: .cancel) {}
+            } else {
+                Button("Lock on This Mac", role: .destructive) {
+                    Task { _ = await model.lockVaultLocally() }
+                }
+                Button("Cancel", role: .cancel) {}
             }
-            Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This removes the recovery code from this Mac’s Keychain. Background Finder sync pauses until you enter your 40-character Labyrinth recovery code again. Your encrypted files stay on the server.")
+            if hasPendingEdits {
+                Text("You have local edits that haven’t synced to your personal Space yet. Locking permanently removes the local offline copy, cached previews, Finder cache, and recovery code from this Mac, discarding unsynced edits. Sync first to keep your changes, or discard them to lock now. Your encrypted files on the server stay intact.")
+            } else {
+                Text("This removes the recovery code from this Mac’s Keychain and permanently deletes the local offline copy, cached previews, and Finder cache from this Mac. Background Finder sync pauses until you enter your 40-character Labyrinth recovery code again. Your encrypted files stay on the server.")
+            }
         }
     }
 
@@ -108,7 +146,7 @@ struct DriveEncryptionSheet: View {
                     .textSelection(.enabled)
                 HStack {
                     Button("Copy Code", systemImage: "doc.on.doc") {
-                        _ = PasteboardHelper.copyString(revealedCode)
+                        _ = Self.copyRecoveryCode(revealedCode)
                     }
                     Button("Hide Code") {
                         self.revealedCode = nil
@@ -122,7 +160,10 @@ struct DriveEncryptionSheet: View {
                 }
                 Spacer()
                 Button("Lock on This Mac…", systemImage: "lock", role: .destructive) {
-                    confirmingLock = true
+                    Task {
+                        hasPendingEdits = await model.hasPendingOfflineEdits()
+                        confirmingLock = true
+                    }
                 }
                 .disabled(model.busy != nil)
             }
@@ -149,7 +190,7 @@ struct DriveEncryptionSheet: View {
                     .textSelection(.enabled)
                 HStack {
                     Button("Copy Code", systemImage: "doc.on.doc") {
-                        _ = PasteboardHelper.copyString(pendingCode)
+                        _ = Self.copyRecoveryCode(pendingCode)
                     }
                     Spacer()
                 }
