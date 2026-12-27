@@ -133,9 +133,20 @@ struct DriveWorkspace: View {
             }
             await model.load()
         }
-        .onChange(of: session.path, initial: true) { _, path in
+        .onChange(of: model.loaded ? model.catalog : nil, initial: true) { _, catalog in
+            if let catalog { session.reconcileDriveFolders(in: catalog) }
+        }
+        .onChange(of: session.path, initial: true) { previous, path in
             guard let path, path.source.isDrive, path.source == session.selectedSource else { return }
+            // A catalog repair already updated the query. Navigating again would
+            // discard the search, filters and sort that led to the deletion.
+            if model.loaded, let previous, let folder = previous.driveFolder,
+               previous.driveRootAfterRemoval == path, (try? model.catalog.folder(folder)) == nil,
+               model.query.folder == nil { return }
             model.navigate(to: path.driveFolder, section: currentSection, selecting: path.driveSelection)
+            if model.loaded, path.driveFolder != model.query.folder {
+                session.reconcileDriveFolders(in: model.catalog)
+            }
         }
         .onChange(of: model.library.token(model.account?.id)) {
             Task { await model.refreshIfNeeded() }
