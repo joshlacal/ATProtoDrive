@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PetrelCore
 import Synchronization
 import Testing
 @testable import ATProtoDrive
@@ -160,6 +161,63 @@ struct TransferQueueTests {
         #expect(job.recoveryHint(canRetry: false)?.contains("Backups") == true)
         job.state = .completed
         #expect(job.recoveryHint(canRetry: false) == nil)
+    }
+
+    @Test("Cancelling and clearing a save while its transport drains never leaves a queued message")
+    func clearedDownloadFeedback() async {
+        let queue = TransferQueue.inMemory()
+        let started = AsyncSignal(), release = AsyncSignal()
+        let id = queue.enqueueAndRun(kind: .blobDownload, title: "Notes", allowRetry: false) { _ in
+            await started.signal()
+            await release.wait()
+            return nil
+        }
+        await started.wait()
+        let tracking = BlobDownloadFeedback.tracking(id)
+        #expect(tracking.resolved(in: queue) == tracking)
+        queue.cancel(jobID: id)
+        #expect(tracking.resolved(in: queue) == .cancelled)
+        queue.clearFinished()
+        #expect(tracking.resolved(in: queue) == .cleared)
+        await release.signal()
+        await queue.waitForJob(id: id)
+        #expect(tracking.resolved(in: queue) == .cleared)
+    }
+
+    @Test("An overlapping preview can verify the file without losing the download failure")
+    func previewAfterFailedDownload() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let bytes = Data("preview".utf8)
+        let repo = ResolvedRepository.fixture
+        let locator = BlobLocator(scope: repo.scope, cid: CID.fromBlob(bytes).string)
+        let inventory = BlobInventoryStore(
+            repository: repo, blobService: InventoryBlobService([nil: .init(cids: [locator.cid])]),
+            recordService: ScriptedPublicRepositoryService(pages: [:])
+        )
+        await inventory.reload()
+        let started = AsyncSignal(), release = AsyncSignal()
+        let preview = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
+            await started.signal()
+            await release.wait()
+            return BlobPayloadResponse(data: bytes)
+        }, inventory: inventory)
+        let pending = Task { try await preview.materializePreview(for: locator, mimeType: "text/plain") }
+        await started.wait()
+        let queue = TransferQueue.inMemory()
+        let save = BlobFileActions(service: BlobPayloadService { _, _ in
+            throw TransferTestError.transientFailure
+        }, inventory: inventory)
+        let id = save.enqueueDownload(locator, title: "Notes", to: folder.root.appendingPathComponent("Notes"), in: queue)
+        await queue.waitForJob(id: id)
+        let feedback = BlobDownloadFeedback.tracking(id).resolved(in: queue)
+        #expect(feedback == .failed(TransferTestError.transientFailure.localizedDescription))
+        await release.signal()
+        _ = try await pending.value
+        #expect(inventory.verifiedSize(for: locator) == Int64(bytes.count))
+        queue.clearFinished()
+        #expect(feedback.resolved(in: queue) == feedback)
+        #expect(feedback.message.contains("Download failed"))
     }
 
     @Test("Legacy proposed paths never reveal an unrelated file or offer a download retry after relaunch")
