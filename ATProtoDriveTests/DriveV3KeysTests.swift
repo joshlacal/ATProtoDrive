@@ -48,4 +48,20 @@ struct DriveV3KeysTests {
         #expect(try DriveV3Part.open(sealed, key: key) == plain)
         #expect(throws: DriveError.invalidData) { try DriveV3Part.open(sealed, key: Data(repeating: 2, count: 32)) }
     }
+
+    @Test func journalKeysBindToSpaceAndVersion() throws {
+        let drive = Data(repeating: 7, count: 32)
+        let keysA = try DriveV3Keys(drive: drive, space: spaceA)
+        let keysB = try DriveV3Keys(drive: drive, space: spaceB)
+        let otherDrive = try DriveV3Keys(drive: Data(repeating: 8, count: 32), space: spaceA)
+        let versionA = UUID(), versionB = UUID()
+        let partKey = Data((0..<32).map { UInt8($0 + 1) })
+
+        let sealed = try keysA.sealJournal(partKey, version: versionA)
+        #expect(sealed != partKey)
+        #expect(try keysA.openJournal(sealed, version: versionA) == partKey)
+        #expect(throws: DriveError.invalidData) { try keysA.openJournal(sealed, version: versionB) }
+        #expect(throws: DriveError.invalidData) { try keysB.openJournal(sealed, version: versionA) }
+        #expect(throws: DriveError.invalidData) { try otherDrive.openJournal(sealed, version: versionA) }
+    }
 }

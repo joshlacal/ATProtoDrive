@@ -167,6 +167,299 @@ struct DriveSpaceTests {
         await #expect(throws: DriveError.wrongPolicy) { try await changed.revoke("did:plc:bcdefghijklmnopqrstuvwxy") }
     }
 
+    @Test func multiBlockUploadCachesPolicyPerWindowAndRevalidatesOnCommit() async throws {
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() { lock.withLock { value += 1 } }
+            var count: Int { lock.withLock { value } }
+        }
+
+        let local = try DriveTestDirectory()
+        defer { local.cleanUp() }
+        let server = DriveTestSpace()
+        let policyCalls = Counter()
+        let baseDrive = server.drive()
+        let countedDrive = SpaceDriveStorage(
+            access: .personal,
+            wire: .init(
+                policy: {
+                    policyCalls.increment()
+                    return try await baseDrive.wire.policy()
+                },
+                latest: baseDrive.wire.latest,
+                read: baseDrive.wire.read,
+                create: baseDrive.wire.create
+            ),
+            policyCacheTTL: .seconds(30)
+        )
+
+        var payload = Data(capacity: 6 * DriveFormat.blockSize + 17)
+        for index in 0..<6 {
+            payload.append(Data(repeating: UInt8(index + 1), count: DriveFormat.blockSize))
+        }
+        payload.append(Data(repeating: 0xAA, count: 17))
+        let fileURL = try local.file("Large.bin", bytes: payload)
+
+        let imported = try await DriveFiles.importItems([fileURL], into: nil, catalog: DriveCatalog(), storage: countedDrive)
+        #expect(imported.catalog.items.count == 1)
+        // One policy check for the multi-block upload window plus one re-validation on commit.
+        #expect(policyCalls.count == 2)
+
+        // Short expiration window re-checks policy after expiry and does not share across instances.
+        let expiringCalls = Counter()
+        let expiringDrive = SpaceDriveStorage(
+            access: .personal,
+            wire: .init(
+                policy: {
+                    expiringCalls.increment()
+                    return try await baseDrive.wire.policy()
+                },
+                latest: baseDrive.wire.latest,
+                read: baseDrive.wire.read,
+                create: baseDrive.wire.create
+            ),
+            policyCacheTTL: .milliseconds(30)
+        )
+        _ = try await expiringDrive.store(Data([10, 11, 12]))
+        _ = try await expiringDrive.store(Data([13, 14, 15]))
+        #expect(expiringCalls.count == 1)
+        try await Task.sleep(for: .milliseconds(50))
+        _ = try await expiringDrive.store(Data([16, 17, 18]))
+        #expect(expiringCalls.count == 2)
+
+        let separateDrive = SpaceDriveStorage(
+            access: .personal,
+            wire: .init(
+                policy: {
+                    expiringCalls.increment()
+                    return try await baseDrive.wire.policy()
+                },
+                latest: baseDrive.wire.latest,
+                read: baseDrive.wire.read,
+                create: baseDrive.wire.create
+            ),
+            policyCacheTTL: .seconds(30)
+        )
+        _ = try await separateDrive.store(Data([19, 20, 21]))
+        #expect(expiringCalls.count == 3)
+    }
+
+    @Test func boundedConcurrencyAndByteExactReassemblyForReadExportAndReplicaExchange() async throws {
+        final class ProgressRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Int64] = []
+            func record(_ completed: Int64) { lock.withLock { values.append(completed) } }
+            var recorded: [Int64] { lock.withLock { values } }
+            func reset() { lock.withLock { values.removeAll() } }
+        }
+
+        actor TrackedStorage: DriveStorage {
+            private let inner: SpaceDriveStorage
+            private var delayByKey: [String: Duration] = [:]
+            private var defaultDelay: Duration = .milliseconds(25)
+            private var activeGets = 0
+            private var peakGets = 0
+            private var activePuts = 0
+            private var peakPuts = 0
+
+            init(inner: SpaceDriveStorage) { self.inner = inner }
+
+            func setDelays(_ delays: [String: Duration]) { delayByKey = delays }
+            func resetStats() { peakGets = 0; peakPuts = 0 }
+            func stats() -> (peakGets: Int, peakPuts: Int) { (peakGets, peakPuts) }
+
+            func load() async throws -> DriveCatalog { try await inner.load() }
+            func commit(_ catalog: DriveCatalog, replacing revision: Int) async throws {
+                try await inner.commit(catalog, replacing: revision)
+            }
+
+            func put(_ data: Data, key: String) async throws {
+                activePuts += 1
+                peakPuts = max(peakPuts, activePuts)
+                defer { activePuts -= 1 }
+                try await Task.sleep(for: delayByKey[key] ?? defaultDelay)
+                try await inner.put(data, key: key)
+            }
+
+            func get(_ key: String) async throws -> Data {
+                activeGets += 1
+                peakGets = max(peakGets, activeGets)
+                defer { activeGets -= 1 }
+                try await Task.sleep(for: delayByKey[key] ?? defaultDelay)
+                return try await inner.get(key)
+            }
+        }
+
+        let local = try DriveTestDirectory()
+        defer { local.cleanUp() }
+        let server = DriveTestSpace()
+        let tracked = TrackedStorage(inner: server.drive())
+        let progress = ProgressRecorder()
+
+        var payload = Data(capacity: 10 * DriveFormat.blockSize + 123)
+        var blockDelays: [String: Duration] = [:]
+        for index in 0..<10 {
+            var block = Data(repeating: UInt8(index + 1), count: DriveFormat.blockSize)
+            block[0] = UInt8(index)
+            block[block.count - 1] = UInt8(255 - index)
+            payload.append(block)
+            // Earlier blocks take longer so concurrent downloads complete out of order.
+            blockDelays[DriveFormat.digest(block)] = .milliseconds(10 + (3 - (index % 4)) * 12)
+        }
+        let tail = Data((0..<123).map { UInt8($0) })
+        payload.append(tail)
+        blockDelays[DriveFormat.digest(tail)] = .milliseconds(10)
+        await tracked.setDelays(blockDelays)
+
+        let sourceURL = try local.file("MultiBlock.bin", bytes: payload)
+        let imported = try await DriveFiles.importItems(
+            [sourceURL],
+            into: nil,
+            catalog: DriveCatalog(),
+            storage: tracked,
+            progress: { done, _ in progress.record(done) }
+        )
+        let importStats = await tracked.stats()
+        #expect(importStats.peakPuts <= DriveBlockRunner.defaultMaxConcurrency)
+        #expect(importStats.peakPuts > 1)
+        #expect(progress.recorded.last == Int64(payload.count))
+        #expect(zip(progress.recorded, progress.recorded.dropFirst()).allSatisfy { $0 <= $1 })
+
+        let itemID = try #require(imported.selection.first)
+        let version = try #require(imported.catalog.items[itemID]?.current)
+
+        await tracked.resetStats()
+        let readBytes = try await DriveFiles.read(version, from: tracked, maximum: payload.count)
+        let readStats = await tracked.stats()
+        #expect(readBytes == payload)
+        #expect(readStats.peakGets <= DriveBlockRunner.defaultMaxConcurrency)
+        #expect(readStats.peakGets > 1)
+
+        await tracked.resetStats()
+        progress.reset()
+        let exportDir = local.root.appendingPathComponent("Export", isDirectory: true)
+        try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        let exportedURL = try await DriveFiles.export(
+            try imported.catalog.projection(of: [itemID]),
+            from: tracked,
+            to: exportDir,
+            progress: { done, _ in progress.record(done) }
+        )
+        let exportStats = await tracked.stats()
+        #expect(try Data(contentsOf: exportedURL) == payload)
+        #expect(exportStats.peakGets <= DriveBlockRunner.defaultMaxConcurrency)
+        #expect(exportStats.peakGets > 1)
+        #expect(progress.recorded.last == Int64(payload.count))
+        #expect(zip(progress.recorded, progress.recorded.dropFirst()).allSatisfy { $0 <= $1 })
+
+        // Verify DriveReplica.exchange bounds concurrency on both download and upload phases.
+        await tracked.resetStats()
+        progress.reset()
+        let owner = "did:plc:abcdefghijklmnopqrstuvwx"
+        let replicaRoot = local.root.appendingPathComponent("Replica", isDirectory: true)
+        let replica = DriveReplica(root: replicaRoot, account: owner)
+        let synced = try await replica.sync(
+            with: tracked,
+            owner: owner,
+            enable: true,
+            progress: { done, _ in progress.record(done) }
+        )
+        let downloadStats = await tracked.stats()
+        #expect(downloadStats.peakGets <= DriveBlockRunner.defaultMaxConcurrency)
+        #expect(downloadStats.peakGets > 1)
+        #expect(zip(progress.recorded, progress.recorded.dropFirst()).allSatisfy { $0 <= $1 })
+        let syncedVersion = try #require(synced.catalog.items[itemID]?.current)
+        #expect(try await DriveFiles.read(syncedVersion, from: replica, maximum: payload.count) == payload)
+
+        // Add a second multi-block file offline and sync it up to remote.
+        var secondPayload = Data(capacity: 8 * DriveFormat.blockSize + 55)
+        for index in 0..<8 {
+            secondPayload.append(Data(repeating: UInt8(index + 40), count: DriveFormat.blockSize))
+        }
+        secondPayload.append(Data(repeating: 0x5E, count: 55))
+        let secondURL = try local.file("OfflineUpload.bin", bytes: secondPayload)
+        _ = try await DriveFiles.importItems([secondURL], into: nil, catalog: synced.catalog, storage: replica)
+
+        await tracked.resetStats()
+        progress.reset()
+        let pushed = try await replica.sync(
+            with: tracked,
+            owner: owner,
+            progress: { done, _ in progress.record(done) }
+        )
+        let uploadStats = await tracked.stats()
+        #expect(uploadStats.peakPuts <= DriveBlockRunner.defaultMaxConcurrency)
+        #expect(uploadStats.peakPuts > 1)
+        #expect(zip(progress.recorded, progress.recorded.dropFirst()).allSatisfy { $0 <= $1 })
+        let pushedItem = try #require(pushed.catalog.items.values.first { $0.name == "OfflineUpload.bin" }?.current)
+        #expect(try await DriveFiles.read(pushedItem, from: server.drive(), maximum: secondPayload.count) == secondPayload)
+    }
+
+    @Test func cancellingActiveMultiBlockTransferStopsQueuedBlocksAndPropagatesCancellation() async throws {
+        actor GatedStorage: DriveStorage {
+            private let inner: SpaceDriveStorage
+            private var started = 0
+            private var waitContinuation: CheckedContinuation<Void, Never>?
+
+            init(inner: SpaceDriveStorage) { self.inner = inner }
+
+            func waitForStarted(_ target: Int) async {
+                if started >= target { return }
+                await withCheckedContinuation { continuation in
+                    if started >= target {
+                        continuation.resume()
+                    } else {
+                        waitContinuation = continuation
+                    }
+                }
+            }
+
+            func startedCount() -> Int { started }
+
+            func load() async throws -> DriveCatalog { try await inner.load() }
+            func commit(_ catalog: DriveCatalog, replacing revision: Int) async throws {
+                try await inner.commit(catalog, replacing: revision)
+            }
+            func get(_ key: String) async throws -> Data { try await inner.get(key) }
+
+            func put(_ data: Data, key: String) async throws {
+                started += 1
+                if started >= 2, let continuation = waitContinuation {
+                    waitContinuation = nil
+                    continuation.resume()
+                }
+                try await Task.sleep(for: .seconds(5))
+                try await inner.put(data, key: key)
+            }
+        }
+
+        let local = try DriveTestDirectory()
+        defer { local.cleanUp() }
+        let server = DriveTestSpace()
+        let gated = GatedStorage(inner: server.drive())
+
+        var payload = Data(capacity: 12 * DriveFormat.blockSize)
+        for index in 0..<12 {
+            payload.append(Data(repeating: UInt8(index + 1), count: DriveFormat.blockSize))
+        }
+        let fileURL = try local.file("Cancelled.bin", bytes: payload)
+
+        let uploadTask = Task {
+            try await DriveFiles.importItems([fileURL], into: nil, catalog: DriveCatalog(), storage: gated)
+        }
+        await gated.waitForStarted(2)
+        uploadTask.cancel()
+
+        do {
+            _ = try await uploadTask.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected cancellation propagation.
+        }
+        #expect(await gated.startedCount() <= DriveBlockRunner.defaultMaxConcurrency)
+    }
+
     @Test func commitRevUnchangedShortCircuitsLatestRevisionWithoutListScans() async throws {
         actor CallCounter {
             var listCalls = 0

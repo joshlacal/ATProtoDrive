@@ -12,6 +12,7 @@ actor DriveBackgroundSyncRunner {
     let configStore: DriveSharedConfigStore
     let offlineRoot: URL
     let locksRoot: URL
+    let vaultStore: any DriveVaultKeyStore
     let maxConcurrentAccounts: Int
     let storageFactory: @Sendable (String) async throws -> any DriveStorage
     let signalDomain: @Sendable (NSFileProviderDomain) async -> Void
@@ -32,9 +33,10 @@ actor DriveBackgroundSyncRunner {
         configStore: DriveSharedConfigStore = DriveSharedConfigStore(),
         offlineRoot: URL = DriveSharedContainer.offlineRootURL(),
         locksRoot: URL = DriveSharedContainer.locksRootURL(),
+        vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
         maxConcurrentAccounts: Int = DriveBackgroundSyncRunner.defaultMaxConcurrentAccounts,
         storageFactory: @escaping @Sendable (String) async throws -> any DriveStorage = { did in
-            try await DriveSharedAuthClient.makePersonalStorage(for: did)
+            try await DriveSharedAuthClient.makePersonalStorage(for: did, acquireAuthLock: false)
         },
         signalDomain: @escaping @Sendable (NSFileProviderDomain) async -> Void = { domain in
             if let manager = NSFileProviderManager(for: domain) {
@@ -46,6 +48,7 @@ actor DriveBackgroundSyncRunner {
         self.configStore = configStore
         self.offlineRoot = offlineRoot
         self.locksRoot = locksRoot
+        self.vaultStore = vaultStore
         self.maxConcurrentAccounts = max(1, maxConcurrentAccounts)
         self.storageFactory = storageFactory
         self.signalDomain = signalDomain
@@ -71,6 +74,7 @@ actor DriveBackgroundSyncRunner {
         let configStore = self.configStore
         let offlineRoot = self.offlineRoot
         let locksRoot = self.locksRoot
+        let vaultStore = self.vaultStore
         let storageFactory = self.storageFactory
         let signalDomain = self.signalDomain
         let syncPaused = config.syncPaused
@@ -95,6 +99,7 @@ actor DriveBackgroundSyncRunner {
                         configStore: configStore,
                         offlineRoot: offlineRoot,
                         locksRoot: locksRoot,
+                        vaultStore: vaultStore,
                         storageFactory: storageFactory,
                         signalDomain: signalDomain
                     )
@@ -128,6 +133,7 @@ actor DriveBackgroundSyncRunner {
         configStore: DriveSharedConfigStore,
         offlineRoot: URL,
         locksRoot: URL,
+        vaultStore: any DriveVaultKeyStore,
         storageFactory: @escaping @Sendable (String) async throws -> any DriveStorage,
         signalDomain: @escaping @Sendable (NSFileProviderDomain) async -> Void
     ) async -> AccountSyncOutcome {
@@ -139,6 +145,31 @@ actor DriveBackgroundSyncRunner {
         let replica = DriveReplica(root: offlineRoot, account: did)
         let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
 
+        let priorStatus = configStore.loadStatus(for: domainID)
+        if let spaceURI = try? SpaceDriveStorage.personalSpaceURI(forAccountDID: did) {
+            do {
+                try vaultStore.requireNotLocked(for: spaceURI)
+            } catch {
+                let status = DriveDomainSyncStatus(
+                    domainID: domainID,
+                    accountDID: did,
+                    displayName: domain.displayName,
+                    state: .vaultLocked,
+                    lastCheckedAt: Date(),
+                    lastSyncedAt: priorStatus?.lastSyncedAt,
+                    pendingChangesCount: 0,
+                    remoteRevision: priorStatus?.remoteRevision,
+                    localGeneration: nil,
+                    lastError: error.localizedDescription
+                )
+                try? configStore.saveStatus(status)
+                if priorStatus?.state != .vaultLocked {
+                    await signalDomain(domain)
+                }
+                return AccountSyncOutcome(index: index, status: status, sawTransientFailure: false)
+            }
+        }
+
         if syncPaused && !force {
             let pending = (try? await replica.pendingItemIDs().count) ?? 0
             let status = DriveDomainSyncStatus(
@@ -147,7 +178,7 @@ actor DriveBackgroundSyncRunner {
                 displayName: domain.displayName,
                 state: .paused,
                 lastCheckedAt: Date(),
-                lastSyncedAt: configStore.loadStatus(for: domainID)?.lastSyncedAt,
+                lastSyncedAt: priorStatus?.lastSyncedAt,
                 pendingChangesCount: pending,
                 remoteRevision: try? await replica.baseRevision(),
                 localGeneration: try? await replica.snapshot()?.catalog.revision
@@ -156,7 +187,6 @@ actor DriveBackgroundSyncRunner {
             return AccountSyncOutcome(index: index, status: status, sawTransientFailure: false)
         }
 
-        let priorStatus = configStore.loadStatus(for: domainID)
         let engine = DriveFileProviderEngine(
             domainID: domainID,
             displayName: domain.displayName,
@@ -168,6 +198,7 @@ actor DriveBackgroundSyncRunner {
             ),
             stateStore: stateStore,
             configStore: configStore,
+            vaultStore: vaultStore,
             onNotifyChange: { _, _ in }
         )
 
@@ -181,6 +212,12 @@ actor DriveBackgroundSyncRunner {
         } catch DriveError.offlineConflict {
             let updatedStatus = configStore.loadStatus(for: domainID)
             if priorStatus?.state != .conflict {
+                await signalDomain(domain)
+            }
+            return AccountSyncOutcome(index: index, status: updatedStatus, sawTransientFailure: false)
+        } catch DriveError.vaultLocked {
+            let updatedStatus = configStore.loadStatus(for: domainID)
+            if priorStatus?.state != .vaultLocked {
                 await signalDomain(domain)
             }
             return AccountSyncOutcome(index: index, status: updatedStatus, sawTransientFailure: false)
@@ -262,7 +299,12 @@ actor DriveBackgroundSyncRunner {
         for name in [DriveDistributedSignals.syncRequested, DriveDistributedSignals.configDidChange, DriveDistributedSignals.authResolved] {
             let token = DriveDistributedSignals.observe(name) { [weak self] _ in
                 guard let self else { return }
-                Task { await self.triggerWakeup() }
+                Task {
+                    if name == DriveDistributedSignals.authResolved {
+                        await DriveSharedAuthClient.invalidateAllCachedStorage()
+                    }
+                    await self.triggerWakeup()
+                }
             }
             notificationTokens.append(token)
         }

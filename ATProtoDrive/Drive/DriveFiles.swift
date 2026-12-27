@@ -67,18 +67,87 @@ enum DriveFiles {
         }
     }
 
+    private struct UploadChunk: Sendable {
+        let key: String
+        let data: Data
+    }
+
     static func importItems(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, storage: any DriveStorage,
-                            replacing fileID: UUID? = nil, verifyWrites: Bool = false, progress: DriveProgress = { _, _ in }) async throws -> DriveChange {
+                            replacing fileID: UUID? = nil, verifyWrites: Bool = false,
+                            maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
+                            progress: DriveProgress = { _, _ in }) async throws -> DriveChange {
         let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
         defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
-        let result = try await scan(urls, into: parent, catalog: catalog, replacing: fileID, progress: progress) { _, _, key, data in
-            try await storage.put(data, key: key)
-            if verifyWrites {
-                let storedBytes = try await storage.verified(key, size: data.count)
-                guard storedBytes == data else { throw DriveError.invalidBlock }
+        let prepared = try prepareInputs(urls, into: parent, catalog: catalog, replacing: fileID)
+        let inputs = prepared.inputs
+        let total = prepared.total
+
+        var done: Int64 = 0
+        var result = catalog
+        var selection = Set<UUID>()
+        var stored = Set<String>()
+        var names: [UUID?: Set<String>] = [:]
+        names[parent] = Set(catalog.items.values.filter { $0.parent == parent && $0.trashedAt == nil }.map { DriveFormat.nameKey($0.name) })
+        progress(0, total)
+        for input in inputs {
+            try Task.checkCancellation()
+            let name = try DriveCatalog.uniqueName(input.url.lastPathComponent, excluding: names[input.parent, default: []])
+            names[input.parent, default: []].insert(DriveFormat.nameKey(name))
+            var item = DriveItem(id: input.id, parent: input.parent, name: name, kind: input.folder ? .folder : .file, date: input.modified)
+            if !input.folder {
+                let file = try DiskDriveStorage.openRegularFile(input.url)
+                defer { try? file.close() }
+                try FileIdentity.check(file, against: input.identity)
+                var blocks: [String] = []
+                var read: Int64 = 0
+                try await DriveBlockRunner.runStreaming(
+                    maxConcurrency: maxConcurrency,
+                    nextItem: { () -> UploadChunk? in
+                        while read < input.size {
+                            try Task.checkCancellation()
+                            let expected = min(Int(input.size - read), DriveFormat.blockSize)
+                            guard let data = try file.read(upToCount: expected), data.count == expected else {
+                                throw DriveError.fileChanged
+                            }
+                            let key = DriveFormat.digest(data)
+                            blocks.append(key)
+                            read += Int64(data.count)
+                            if stored.insert(key).inserted {
+                                return UploadChunk(key: key, data: data)
+                            }
+                            done += Int64(data.count)
+                            progress(done, total)
+                        }
+                        return nil
+                    },
+                    operation: { chunk in
+                        try await storage.put(chunk.data, key: chunk.key)
+                        if verifyWrites {
+                            let storedBytes = try await storage.verified(chunk.key, size: chunk.data.count)
+                            guard storedBytes == chunk.data else { throw DriveError.invalidBlock }
+                        }
+                        return Int64(chunk.data.count)
+                    },
+                    onComplete: { completedBytes in
+                        done += completedBytes
+                        progress(done, total)
+                    }
+                )
+                guard try file.read(upToCount: 1)?.isEmpty != false else { throw DriveError.fileChanged }
+                try FileIdentity.check(file, against: input.identity)
+                let version = DriveVersion(date: fileID == nil ? input.modified : Date(), size: read, blocks: blocks)
+                if let fileID {
+                    try result.addVersion(version, to: fileID)
+                    selection.insert(fileID)
+                    continue
+                }
+                item.versions = [version]
             }
+            try result.insert(item)
+            if item.parent == parent { selection.insert(item.id) }
         }
-        return DriveChange(try await storage.save(result.catalog), result.selection)
+        try recheck(inputs)
+        return DriveChange(try await storage.save(result), selection)
     }
 
     private struct Reference: Sendable {
@@ -130,10 +199,8 @@ enum DriveFiles {
         return Comparison(catalog: scan.catalog, content: blocks, recheck: { try recheck(inputs) })
     }
 
-    private static func scan(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, replacing fileID: UUID?,
-                             requireUniqueNames: Bool = false, progress: DriveProgress,
-                             visit: (Input, Int64, String, Data) async throws -> Void) async throws
-        -> (catalog: DriveCatalog, selection: Set<UUID>, inputs: [Input]) {
+    private static func prepareInputs(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog,
+                                      replacing fileID: UUID?) throws -> (inputs: [Input], total: Int64) {
         guard !urls.isEmpty else { throw DriveError.noSelection }
         _ = try catalog.folder(parent)
         var inputs: [Input] = []
@@ -153,6 +220,16 @@ enum DriveFiles {
             blockCount += (Int(file.size) + DriveFormat.blockSize - 1) / DriveFormat.blockSize
             guard blockCount <= DriveFormat.maximumBlocks else { throw DriveError.tooLarge }
         }
+        return (inputs, total)
+    }
+
+    private static func scan(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, replacing fileID: UUID?,
+                             requireUniqueNames: Bool = false, progress: DriveProgress,
+                             visit: (Input, Int64, String, Data) async throws -> Void) async throws
+        -> (catalog: DriveCatalog, selection: Set<UUID>, inputs: [Input]) {
+        let prepared = try prepareInputs(urls, into: parent, catalog: catalog, replacing: fileID)
+        let inputs = prepared.inputs
+        let total = prepared.total
 
         var done: Int64 = 0
         var result = catalog
@@ -231,24 +308,66 @@ enum DriveFiles {
         return DriveChange(try await storage.save(result), [item.id])
     }
 
-    static func read(_ version: DriveVersion, from storage: any DriveStorage, maximum: Int) async throws -> Data {
+    static func read(_ version: DriveVersion, from storage: any DriveStorage, maximum: Int,
+                     maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency) async throws -> Data {
         try version.validate()
         guard version.size <= maximum else { throw DriveError.tooLarge }
         var result = Data(capacity: Int(version.size))
-        for (i, key) in version.blocks.enumerated() {
-            result.append(try await storage.verified(key, size: version.sizeOfBlock(at: i)))
-        }
+        try await DriveBlockRunner.forEachOrdered(
+            version.blocks,
+            maxConcurrency: maxConcurrency,
+            operation: { index, key in
+                try await storage.verified(key, size: version.sizeOfBlock(at: index))
+            },
+            consume: { _, data in
+                result.append(data)
+            }
+        )
         return result
+    }
+
+    static func availableVolumeCapacity(at directory: URL) throws -> Int64 {
+        let values = try directory.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ])
+        if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        if let available = values.volumeAvailableCapacity {
+            return Int64(available)
+        }
+        if let important = values.volumeAvailableCapacityForImportantUsage {
+            return important
+        }
+        throw DriveError.cannotWrite
     }
 
     /// All writes are beneath a new private directory. Nothing is published before
     /// every requested block is present, verified and closed. An existing file wins.
     static func export(_ subset: DriveCatalog, from storage: any DriveReadable, to directory: URL,
+                       maximumExpandedBytes: Int64 = DriveFormat.maximumExpandedBytes,
+                       expansionBaselineBytes: Int64 = DriveFormat.expansionBaselineBytes,
+                       maximumExpansionFactor: Int64 = DriveFormat.maximumExpansionFactor,
+                       freeSpaceHeadroomBytes: Int64 = DriveFormat.exportFreeSpaceHeadroomBytes,
+                       availableSpace: @Sendable (URL) throws -> Int64 = availableVolumeCapacity(at:),
+                       maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
                        progress: DriveProgress = { _, _ in }) async throws -> URL {
         let access = directory.startAccessingSecurityScopedResource()
         defer { if access { directory.stopAccessingSecurityScopedResource() } }
         try subset.validate()
         guard !subset.items.isEmpty else { throw DriveError.noSelection }
+        let budget = try subset.validateExpansion(
+            maximumExpandedBytes: maximumExpandedBytes,
+            expansionBaselineBytes: expansionBaselineBytes,
+            maximumExpansionFactor: maximumExpansionFactor
+        )
+        let (requiredSpace, spaceOverflow) = budget.expandedBytes.addingReportingOverflow(freeSpaceHeadroomBytes)
+        guard !spaceOverflow else { throw DriveError.expansionLimitExceeded }
+        let available = try availableSpace(directory)
+        guard available >= requiredSpace else {
+            throw DriveError.insufficientDiskSpace(required: requiredSpace, available: available)
+        }
         let manager = FileManager.default
         let stage = directory.appendingPathComponent(".ATProtoDrive-\(UUID().uuidString)", isDirectory: true)
         try manager.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -258,7 +377,7 @@ enum DriveFiles {
         let existing = Set(try manager.contentsOfDirectory(atPath: directory.path).map(DriveFormat.nameKey))
         let output = directory.appendingPathComponent(try DriveCatalog.uniqueName(name, excluding: existing))
         var paths: [UUID: URL] = [:]
-        let total = subset.byteCount
+        let total = budget.expandedBytes
         var done: Int64 = 0
         let ordered = subset.items.values.map { ($0, subset.ancestors(of: $0).count) }.sorted { $0.1 < $1.1 }
         for (item, _) in ordered {
@@ -273,12 +392,22 @@ enum DriveFiles {
                 guard fd >= 0 else { throw DriveError.cannotWrite }
                 let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                 defer { try? file.close() }
-                for (i, key) in version.blocks.enumerated() {
-                    let data = try await storage.verified(key, size: version.sizeOfBlock(at: i))
-                    try file.write(contentsOf: data)
-                    done += Int64(data.count)
-                    progress(done, total)
-                }
+                try await DriveBlockRunner.forEachOrdered(
+                    version.blocks,
+                    maxConcurrency: maxConcurrency,
+                    operation: { index, key in
+                        try await storage.verified(key, size: version.sizeOfBlock(at: index))
+                    },
+                    consume: { _, data in
+                        let (nextDone, overflow) = done.addingReportingOverflow(Int64(data.count))
+                        guard !overflow, nextDone <= budget.expandedBytes, nextDone <= maximumExpandedBytes else {
+                            throw DriveError.expansionLimitExceeded
+                        }
+                        try file.write(contentsOf: data)
+                        done = nextDone
+                        progress(done, total)
+                    }
+                )
                 try file.close()
             }
         }

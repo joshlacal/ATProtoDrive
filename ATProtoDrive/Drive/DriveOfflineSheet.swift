@@ -47,7 +47,7 @@ struct DriveOfflineSheet: View {
                 Text("Keep all \(model.catalog.items.count) items, previous versions and Trash in this app so you can open and edit them offline.")
                 Text("Drive syncs this account’s changes when you edit, open or refresh My Drive. On My Mac stays separate.")
                 Text(model.isEncrypted
-                     ? "Everything synced to your personal Space stays end-to-end encrypted with Labyrinth. The local offline cache on this Mac is protected by FileVault/sandbox permissions and stays on disk after sign-out."
+                     ? "Everything synced to your personal Space stays end-to-end encrypted with Labyrinth. Locking My Drive on this Mac permanently removes the local offline copy and cached previews from this Mac while keeping your encrypted files on the server."
                      : "The local copy is unencrypted and stays on this Mac after sign-out. Remove it here before signing out if you don’t want to keep it.")
                     .foregroundStyle(.secondary)
                 HStack {
