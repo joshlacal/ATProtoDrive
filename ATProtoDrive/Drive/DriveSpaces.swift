@@ -128,7 +128,17 @@ struct DriveSpaces: Sendable {
             let (status, output) = try await account.client.com.atproto.space.createRecord(input: input)
             guard (200...299).contains(status), let output else { throw DriveError.invalidData }
             return output
-        })
+        }, getLatestCommit: owned ? { input in
+            try await checkAccount()
+            let (status, output) = try await account.client.com.atproto.space.getLatestCommit(input: input)
+            guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
+            return output
+        } : nil, listRepoOps: owned ? { input in
+            try await checkAccount()
+            let (status, output) = try await account.client.com.atproto.space.listRepoOps(input: input)
+            guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
+            return output
+        } : nil)
     }
 
     /// Petrel signs Space requests and checks the response MAC on getRecord.

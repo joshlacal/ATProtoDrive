@@ -1,10 +1,89 @@
 import Foundation
 import Petrel
 
+struct DriveRemoteCommitCheckpoint: Codable, Equatable, Sendable {
+    let commitRev: String
+    let revision: Int
+}
+
+fileprivate protocol SpaceRPCError: Error {
+    var errorNameString: String { get }
+    var statusCode: Int { get }
+}
+
+private extension SpaceRPCError {
+    var isRefusal: Bool {
+        (400..<500).contains(statusCode) && ![401, 403, 408, 429].contains(statusCode)
+    }
+}
+
+extension ATProtoXRPCError: SpaceRPCError {
+    fileprivate var errorNameString: String { error }
+}
+
+extension ATProtoError: SpaceRPCError {
+    fileprivate var errorNameString: String { error.errorName }
+}
+
 private actor SpaceVaultCache {
     private var cached: DriveSpaceVaultDescriptor?
     func get() -> DriveSpaceVaultDescriptor? { cached }
     func set(_ descriptor: DriveSpaceVaultDescriptor) { cached = descriptor }
+}
+
+private actor SpaceSyncPass {
+    struct VerifiedHead: Sendable {
+        let revision: Int
+        let blocks: [String]?
+        let format: Int?
+        let commitRev: String?
+    }
+
+    let ownerID: ObjectIdentifier
+    private var checkpoint: DriveRemoteCommitCheckpoint?
+    private var head: VerifiedHead?
+
+    init(ownerID: ObjectIdentifier, checkpoint: DriveRemoteCommitCheckpoint?) {
+        self.ownerID = ownerID
+        self.checkpoint = checkpoint
+    }
+
+    func currentCheckpoint() -> DriveRemoteCommitCheckpoint? { checkpoint }
+    func currentHead() -> VerifiedHead? { head }
+
+    func recordHead(revision: Int, blocks: [String]? = nil, format: Int? = nil, commitRev: String? = nil) {
+        let sameRevision = head?.revision == revision
+        let resolvedBlocks = blocks ?? (sameRevision ? head?.blocks : nil)
+        let resolvedFormat = format ?? (sameRevision ? head?.format : nil)
+        let resolvedCommitRev = commitRev ?? (sameRevision ? head?.commitRev : nil)
+        head = VerifiedHead(
+            revision: revision,
+            blocks: resolvedBlocks,
+            format: resolvedFormat,
+            commitRev: resolvedCommitRev
+        )
+        if let rev = resolvedCommitRev {
+            checkpoint = DriveRemoteCommitCheckpoint(commitRev: rev, revision: revision)
+        }
+    }
+
+    func recordCommit(revision: Int, blocks: [String], format: Int) {
+        let priorCommitRev = head?.commitRev ?? checkpoint?.commitRev
+        head = VerifiedHead(revision: revision, blocks: blocks, format: format, commitRev: nil)
+        if let priorCommitRev {
+            checkpoint = DriveRemoteCommitCheckpoint(commitRev: priorCommitRev, revision: revision)
+        } else {
+            checkpoint = nil
+        }
+    }
+
+    func clearHead() {
+        head = nil
+    }
+}
+
+private enum ActiveSpaceSyncPass {
+    @TaskLocal static var current: SpaceSyncPass?
 }
 
 /// One Drive per writer. Only the owner's account can create records. Shared copies
@@ -15,6 +94,7 @@ struct SpaceDriveStorage: DriveStorage {
     static let vaultCollection = DriveSpaceVaultDescriptor.collection
     static let revisionCollection = "blue.catbird.drive.revision"
     static let blockCollection = "blue.catbird.drive.block"
+    static let revisionPageSize = 1000
 
     struct Record: Sendable {
         let key: String
@@ -28,6 +108,8 @@ struct SpaceDriveStorage: DriveStorage {
         let create: @Sendable (_ collection: String, _ key: String, _ record: ATProtocolUnknown) async throws -> Void
         let latestRevisionNumber: (@Sendable () async throws -> Int)?
         let vault: (@Sendable () async throws -> ATProtocolUnknown?)?
+        let latestCommitRev: (@Sendable () async throws -> String?)?
+        let listRepoOps: (@Sendable (_ sinceRev: String) async throws -> Set<String>?)?
 
         init(
             policy: @escaping @Sendable () async throws -> SpacePolicySummary,
@@ -35,7 +117,9 @@ struct SpaceDriveStorage: DriveStorage {
             read: @escaping @Sendable (_ collection: String, _ key: String) async throws -> ATProtocolUnknown,
             create: @escaping @Sendable (_ collection: String, _ key: String, _ record: ATProtocolUnknown) async throws -> Void,
             latestRevisionNumber: (@Sendable () async throws -> Int)? = nil,
-            vault: (@Sendable () async throws -> ATProtocolUnknown?)? = nil
+            vault: (@Sendable () async throws -> ATProtocolUnknown?)? = nil,
+            latestCommitRev: (@Sendable () async throws -> String?)? = nil,
+            listRepoOps: (@Sendable (_ sinceRev: String) async throws -> Set<String>?)? = nil
         ) {
             self.policy = policy
             self.latest = latest
@@ -43,6 +127,8 @@ struct SpaceDriveStorage: DriveStorage {
             self.create = create
             self.latestRevisionNumber = latestRevisionNumber
             self.vault = vault
+            self.latestCommitRev = latestCommitRev
+            self.listRepoOps = listRepoOps
         }
     }
 
@@ -67,6 +153,45 @@ struct SpaceDriveStorage: DriveStorage {
 
     static func revisionKey(_ revision: Int) -> String {
         String(format: "%012lld", Int64(revision))
+    }
+
+    private var syncPassOwnerID: ObjectIdentifier {
+        ObjectIdentifier(vaultCache)
+    }
+
+    private func activeSyncPass() -> SpaceSyncPass? {
+        guard let pass = ActiveSpaceSyncPass.current, pass.ownerID == syncPassOwnerID else { return nil }
+        return pass
+    }
+
+    var hasActiveSyncPass: Bool {
+        activeSyncPass() != nil
+    }
+
+    func activeSyncPassCheckpoint() async -> DriveRemoteCommitCheckpoint? {
+        await activeSyncPass()?.currentCheckpoint()
+    }
+
+    /// Scopes head discovery and commit-rev caching to a single sync pass so `latestRevision()`,
+    /// `load()`, and `commit()` reuse the verified remote head without repeating full scans.
+    func withSyncPass<T>(
+        isolation: isolated (any Actor)? = #isolation,
+        checkpoint: DriveRemoteCommitCheckpoint? = nil,
+        operation: () async throws -> T
+    ) async throws -> (value: T, checkpoint: DriveRemoteCommitCheckpoint?) {
+        let pass = SpaceSyncPass(ownerID: syncPassOwnerID, checkpoint: checkpoint)
+        let value = try await ActiveSpaceSyncPass.$current.withValue(pass) {
+            try await operation()
+        }
+        return (value, await pass.currentCheckpoint())
+    }
+
+    private static func isRepoNotFound(_ error: Error) -> Bool {
+        (error as? any SpaceRPCError)?.errorNameString == "RepoNotFound"
+    }
+
+    private static func isRepoOpsRefusal(_ error: Error) -> Bool {
+        (error as? any SpaceRPCError)?.isRefusal == true
     }
 
     func checkPolicy() async throws {
@@ -237,9 +362,7 @@ struct SpaceDriveStorage: DriveStorage {
         }
     }
 
-    private func head(descriptor: DriveSpaceVaultDescriptor?) async throws -> (revision: Int, blocks: [String])? {
-        guard let record = try await wire.latest() else { return nil }
-        let expectedFormat = descriptor == nil ? 1 : DriveSpaceVaultDescriptor.formatVersion
+    private func parseRevisionRecord(_ record: Record, expectedFormat: Int) throws -> (revision: Int, blocks: [String]) {
         guard case .object(let fields) = try record.value.toData(),
               fields["$type"]?.stringValue == Self.revisionCollection,
               fields["format"]?.intValue == expectedFormat,
@@ -255,14 +378,138 @@ struct SpaceDriveStorage: DriveStorage {
         return (revision, blocks)
     }
 
-    /// Cheap head check that inspects only revision keys without downloading catalog blocks.
-    func latestRevision() async throws -> Int {
-        try await checkPolicy()
+    private func latestRevisionFromRepoOps(sinceRev: String, baselineRevision: Int) async throws -> Int? {
+        guard let listRepoOps = wire.listRepoOps else { return nil }
+        let keys: Set<String>?
+        do {
+            keys = try await listRepoOps(sinceRev)
+        } catch let error where Self.isRepoOpsRefusal(error) {
+            return nil
+        }
+        guard let keys else { return nil }
+        var latest = baselineRevision
+        for key in keys {
+            guard key.utf8.count == 12,
+                  let number = Int(key), number > 0, key == Self.revisionKey(number) else {
+                throw DriveError.invalidData
+            }
+            if number > latest { latest = number }
+        }
+        return latest
+    }
+
+    private func scanLatestRevisionNumber() async throws -> Int {
         if let latestRevisionNumber = wire.latestRevisionNumber {
             return try await latestRevisionNumber()
         }
         let descriptor = try await encryptionDescriptor()
-        return try await head(descriptor: descriptor)?.revision ?? 0
+        guard let record = try await wire.latest() else { return 0 }
+        let expectedFormat = descriptor == nil ? 1 : DriveSpaceVaultDescriptor.formatVersion
+        return try parseRevisionRecord(record, expectedFormat: expectedFormat).revision
+    }
+
+    private func head(descriptor: DriveSpaceVaultDescriptor?) async throws -> (revision: Int, blocks: [String])? {
+        let expectedFormat = descriptor == nil ? 1 : DriveSpaceVaultDescriptor.formatVersion
+        guard let pass = activeSyncPass() else {
+            guard let record = try await wire.latest() else { return nil }
+            return try parseRevisionRecord(record, expectedFormat: expectedFormat)
+        }
+
+        if let cached = await pass.currentHead() {
+            if cached.revision == 0 {
+                return nil
+            }
+            if let blocks = cached.blocks, cached.format == expectedFormat {
+                return (cached.revision, blocks)
+            }
+            let key = Self.revisionKey(cached.revision)
+            let value = try await wire.read(Self.revisionCollection, key)
+            let parsed = try parseRevisionRecord(Record(key: key, value: value), expectedFormat: expectedFormat)
+            await pass.recordHead(revision: parsed.revision, blocks: parsed.blocks, format: expectedFormat, commitRev: cached.commitRev)
+            return parsed
+        }
+
+        if let latestCommitRev = wire.latestCommitRev {
+            let currentRev = try await latestCommitRev()
+            guard let currentRev else {
+                await pass.recordHead(revision: 0, commitRev: nil)
+                return nil
+            }
+            if let saved = await pass.currentCheckpoint() {
+                let discoveredRevision: Int?
+                if saved.commitRev == currentRev {
+                    discoveredRevision = saved.revision
+                } else {
+                    discoveredRevision = try await latestRevisionFromRepoOps(
+                        sinceRev: saved.commitRev,
+                        baselineRevision: saved.revision
+                    )
+                }
+                if let discoveredRevision {
+                    if discoveredRevision == 0 {
+                        await pass.recordHead(revision: 0, commitRev: currentRev)
+                        return nil
+                    }
+                    let key = Self.revisionKey(discoveredRevision)
+                    let value = try await wire.read(Self.revisionCollection, key)
+                    let parsed = try parseRevisionRecord(Record(key: key, value: value), expectedFormat: expectedFormat)
+                    await pass.recordHead(revision: parsed.revision, blocks: parsed.blocks, format: expectedFormat, commitRev: currentRev)
+                    return parsed
+                }
+            }
+            guard let record = try await wire.latest() else {
+                await pass.recordHead(revision: 0, commitRev: currentRev)
+                return nil
+            }
+            let parsed = try parseRevisionRecord(record, expectedFormat: expectedFormat)
+            await pass.recordHead(revision: parsed.revision, blocks: parsed.blocks, format: expectedFormat, commitRev: currentRev)
+            return parsed
+        }
+
+        guard let record = try await wire.latest() else {
+            await pass.recordHead(revision: 0, commitRev: nil)
+            return nil
+        }
+        let parsed = try parseRevisionRecord(record, expectedFormat: expectedFormat)
+        await pass.recordHead(revision: parsed.revision, blocks: parsed.blocks, format: expectedFormat, commitRev: nil)
+        return parsed
+    }
+
+    /// Cheap head check that inspects commit rev / revision keys without downloading catalog blocks.
+    func latestRevision() async throws -> Int {
+        try await checkPolicy()
+        guard let pass = activeSyncPass() else {
+            return try await scanLatestRevisionNumber()
+        }
+        if let cached = await pass.currentHead() {
+            return cached.revision
+        }
+        if let latestCommitRev = wire.latestCommitRev {
+            let currentRev = try await latestCommitRev()
+            guard let currentRev else {
+                await pass.recordHead(revision: 0, commitRev: nil)
+                return 0
+            }
+            if let saved = await pass.currentCheckpoint() {
+                if saved.commitRev == currentRev {
+                    await pass.recordHead(revision: saved.revision, commitRev: currentRev)
+                    return saved.revision
+                }
+                if let incremental = try await latestRevisionFromRepoOps(
+                    sinceRev: saved.commitRev,
+                    baselineRevision: saved.revision
+                ) {
+                    await pass.recordHead(revision: incremental, commitRev: currentRev)
+                    return incremental
+                }
+            }
+            let revision = try await scanLatestRevisionNumber()
+            await pass.recordHead(revision: revision, commitRev: currentRev)
+            return revision
+        }
+        let revision = try await scanLatestRevisionNumber()
+        await pass.recordHead(revision: revision, commitRev: nil)
+        return revision
     }
 
     func load() async throws -> DriveCatalog {
@@ -347,8 +594,22 @@ struct SpaceDriveStorage: DriveStorage {
             try await wire.create(Self.revisionCollection, key, record)
         } catch {
             try Task.checkCancellation()
-            guard let stored = try? await wire.read(Self.revisionCollection, key) else { throw error }
-            guard try stored.toData() == record.toData() else { throw DriveError.conflict }
+            guard let stored = try? await wire.read(Self.revisionCollection, key) else {
+                if let pass = activeSyncPass() {
+                    await pass.clearHead()
+                }
+                throw error
+            }
+            guard try stored.toData() == record.toData() else {
+                if let pass = activeSyncPass() {
+                    await pass.clearHead()
+                }
+                throw DriveError.conflict
+            }
+        }
+        if let pass = activeSyncPass() {
+            let blockKeys = keys.compactMap(\.stringValue)
+            await pass.recordCommit(revision: catalog.revision, blocks: blockKeys, format: format)
         }
     }
 
@@ -566,7 +827,9 @@ extension SpaceDriveStorage {
         policy: @escaping @Sendable () async throws -> SpacePolicySummary,
         list: @escaping @Sendable (ComAtprotoSpaceListRecords.Parameters) async throws -> ComAtprotoSpaceListRecords.Output,
         get: @escaping @Sendable (ComAtprotoSpaceGetRecord.Parameters) async throws -> ComAtprotoSpaceGetRecord.Output,
-        create: @escaping @Sendable (ComAtprotoSpaceCreateRecord.Input) async throws -> ComAtprotoSpaceCreateRecord.Output
+        create: @escaping @Sendable (ComAtprotoSpaceCreateRecord.Input) async throws -> ComAtprotoSpaceCreateRecord.Output,
+        getLatestCommit: (@Sendable (ComAtprotoSpaceGetLatestCommit.Parameters) async throws -> ComAtprotoSpaceGetLatestCommit.Output)? = nil,
+        listRepoOps: (@Sendable (ComAtprotoSpaceListRepoOps.Parameters) async throws -> ComAtprotoSpaceListRepoOps.Output)? = nil
     ) throws -> Self {
         let did = try DID(didString: ref.spaceDID)
         let read: @Sendable (String, String) async throws -> ATProtocolUnknown = { collection, key in
@@ -598,7 +861,7 @@ extension SpaceDriveStorage {
             let collection = Self.revisionCollection
             let key = try await latestKey { cursor in
                 let input = try ComAtprotoSpaceListRecords.Parameters(space: ref, repo: did, collection: NSID(nsidString: collection),
-                                                                      limit: 100, cursor: cursor, excludeValues: true)
+                                                                      limit: Self.revisionPageSize, cursor: cursor, excludeValues: true)
                 return try await list(input)
             }
             guard let key else { return nil }
@@ -617,15 +880,66 @@ extension SpaceDriveStorage {
             let collection = Self.revisionCollection
             guard let key = try await latestKey(fetch: { cursor in
                 let input = try ComAtprotoSpaceListRecords.Parameters(space: ref, repo: did, collection: NSID(nsidString: collection),
-                                                                      limit: 100, cursor: cursor, excludeValues: true)
+                                                                      limit: Self.revisionPageSize, cursor: cursor, excludeValues: true)
                 return try await list(input)
             }) else { return 0 }
             guard let number = Int(key), number > 0 else { throw DriveError.invalidData }
             return number
         }
+        let latestCommitRev: (@Sendable () async throws -> String?)? = getLatestCommit.map { fetchCommit in
+            {
+                try Task.checkCancellation()
+                do {
+                    return try await fetchCommit(.init(space: ref, repo: did)).commit.rev.description
+                } catch let error where Self.isRepoNotFound(error) {
+                    return nil
+                }
+            }
+        }
+        let repoOps: (@Sendable (String) async throws -> Set<String>?)? = listRepoOps.map { fetchOps in
+            { sinceRev in
+                guard let since = try? TID(tidString: sinceRev) else { return nil }
+                var keys = Set<String>()
+                var seen = Set<String>()
+                var cursor: String?
+                repeat {
+                    try Task.checkCancellation()
+                    do {
+                        let page = try await fetchOps(.init(
+                            space: ref,
+                            repo: did,
+                            since: since,
+                            limit: Self.revisionPageSize,
+                            cursor: cursor,
+                            excludeValues: true
+                        ))
+                        for entry in page.ops where entry.collection.description == Self.revisionCollection {
+                            keys.insert(entry.rkey.description)
+                        }
+                        cursor = page.cursor
+                    } catch let error where Self.isRepoOpsRefusal(error) {
+                        return nil
+                    }
+                    if let cursor {
+                        guard !cursor.isEmpty else { break }
+                        guard seen.count < 10_000, seen.insert(cursor).inserted else { return nil }
+                    }
+                } while cursor != nil
+                return keys
+            }
+        }
         return Self(
             access: access,
-            wire: .init(policy: policy, latest: latest, read: read, create: write, latestRevisionNumber: latestRev, vault: vault),
+            wire: .init(
+                policy: policy,
+                latest: latest,
+                read: read,
+                create: write,
+                latestRevisionNumber: latestRev,
+                vault: vault,
+                latestCommitRev: latestCommitRev,
+                listRepoOps: repoOps
+            ),
             spaceURI: ref.uriString(),
             vaultStore: vaultStore
         )
@@ -682,6 +996,18 @@ extension SpaceDriveStorage {
                 try await checkAccount()
                 let (status, output) = try await client.com.atproto.space.createRecord(input: input)
                 guard (200...299).contains(status), let output else { throw DriveError.invalidData }
+                return output
+            },
+            getLatestCommit: { input in
+                try await checkAccount()
+                let (status, output) = try await client.com.atproto.space.getLatestCommit(input: input)
+                guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
+                return output
+            },
+            listRepoOps: { input in
+                try await checkAccount()
+                let (status, output) = try await client.com.atproto.space.listRepoOps(input: input)
+                guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
                 return output
             }
         )

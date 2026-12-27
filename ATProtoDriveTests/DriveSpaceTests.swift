@@ -166,4 +166,177 @@ struct DriveSpaceTests {
         }, remove: { _ in Issue.record("No removal expected") })
         await #expect(throws: DriveError.wrongPolicy) { try await changed.revoke("did:plc:bcdefghijklmnopqrstuvwxy") }
     }
+
+    @Test func commitRevUnchangedShortCircuitsLatestRevisionWithoutListScans() async throws {
+        actor CallCounter {
+            var listCalls = 0
+            var commitCalls = 0
+            var repoOpsCalls = 0
+            func recordList() { listCalls += 1 }
+            func recordCommit() { commitCalls += 1 }
+            func recordRepoOps() { repoOpsCalls += 1 }
+        }
+        let counter = CallCounter()
+        let owner = "did:plc:abcdefghijklmnopqrstuvwx"
+        let ref = try SpaceRef(spaceDID: owner, spaceType: SpaceDriveStorage.personalType, skey: "self")
+        let rev = "3l3vbfz2zsk22"
+        let storage = try SpaceDriveStorage.make(
+            ref: ref,
+            access: .personal,
+            policy: { .personal },
+            list: { _ in
+                await counter.recordList()
+                return .init(records: [])
+            },
+            get: { _ in throw DriveError.missing },
+            create: { _ in throw DriveError.readOnly },
+            getLatestCommit: { _ in
+                await counter.recordCommit()
+                return ComAtprotoSpaceGetLatestCommit.Output(
+                    commit: ComAtprotoSpaceDefs.Commit(
+                        ver: 1,
+                        repo: try DID(didString: owner),
+                        space: ref,
+                        rev: try TID(tidString: rev),
+                        data: Bytes(data: Data([1]))
+                    )
+                )
+            },
+            listRepoOps: { _ in
+                await counter.recordRepoOps()
+                throw DriveError.unsupportedServer
+            }
+        )
+
+        let checkpoint = DriveRemoteCommitCheckpoint(commitRev: rev, revision: 42)
+        let result = try await storage.withSyncPass(checkpoint: checkpoint) {
+            try await storage.latestRevision()
+        }
+        #expect(result.value == 42)
+        #expect(result.checkpoint == checkpoint)
+        #expect(await counter.commitCalls == 1)
+        #expect(await counter.listCalls == 0)
+        #expect(await counter.repoOpsCalls == 0)
+    }
+
+    @Test func commitRevAdvanceUsesListRepoOpsWithoutScanningOlderPages() async throws {
+        actor Probe {
+            var commitRev = "3kq2w7hxyzs2a"
+            var opsSince: [String: Set<String>] = [:]
+            var latestCalls = 0
+            var latestRevCalls = 0
+            var repoOpsCalls = 0
+            func setCommitRev(_ rev: String) { commitRev = rev }
+            func setOps(since rev: String, keys: Set<String>) { opsSince[rev] = keys }
+            func recordLatest() { latestCalls += 1 }
+            func recordLatestRev() { latestRevCalls += 1 }
+            func recordRepoOps() { repoOpsCalls += 1 }
+        }
+        let probe = Probe()
+        let backing = DriveTestSpace()
+        let writer = backing.drive()
+        let rev1 = try await DriveFiles.text("one", named: "a.txt", parent: nil, catalog: DriveCatalog(), storage: writer)
+        let rev2 = try await DriveFiles.text("two", named: "b.txt", parent: nil, catalog: rev1.catalog, storage: writer)
+        await probe.setCommitRev("3kq2w7hxyzs2b")
+        await probe.setOps(since: "3kq2w7hxyzs2a", keys: [SpaceDriveStorage.revisionKey(2)])
+
+        let storage = SpaceDriveStorage(
+            access: .personal,
+            wire: .init(
+                policy: { .personal },
+                latest: {
+                    await probe.recordLatest()
+                    return try await writer.wire.latest()
+                },
+                read: { collection, key in
+                    try await writer.wire.read(collection, key)
+                },
+                create: { collection, key, record in
+                    try await writer.wire.create(collection, key, record)
+                },
+                latestRevisionNumber: {
+                    await probe.recordLatestRev()
+                    return try await writer.latestRevision()
+                },
+                latestCommitRev: {
+                    await probe.commitRev
+                },
+                listRepoOps: { since in
+                    await probe.recordRepoOps()
+                    return await probe.opsSince[since]
+                }
+            )
+        )
+
+        let prior = DriveRemoteCommitCheckpoint(commitRev: "3kq2w7hxyzs2a", revision: 1)
+        let pass = try await storage.withSyncPass(checkpoint: prior) {
+            let discoveredRev = try await storage.latestRevision()
+            let loaded = try await storage.load()
+            return (discoveredRev, loaded)
+        }
+        #expect(pass.value.0 == 2)
+        #expect(pass.value.1 == rev2.catalog)
+        #expect(pass.checkpoint == DriveRemoteCommitCheckpoint(commitRev: "3kq2w7hxyzs2b", revision: 2))
+        #expect(await probe.repoOpsCalls == 1)
+        #expect(await probe.latestCalls == 0)
+        #expect(await probe.latestRevCalls == 0)
+    }
+
+    @Test func listRepoOpsServerRefusalFallsBackToListRecordsWithLimit1000() async throws {
+        actor Probe {
+            var limits: [Int?] = []
+            var repoOpsError: Error = ATProtoXRPCError(error: "full_repo_recovery_required", statusCode: 409)
+            func recordLimit(_ limit: Int?) { limits.append(limit) }
+            func setError(_ error: Error) { repoOpsError = error }
+        }
+        let probe = Probe()
+        let owner = "did:plc:abcdefghijklmnopqrstuvwx"
+        let ref = try SpaceRef(spaceDID: owner, spaceType: SpaceDriveStorage.personalType, skey: "self")
+        let storage = try SpaceDriveStorage.make(
+            ref: ref,
+            access: .personal,
+            policy: { .personal },
+            list: { input in
+                await probe.recordLimit(input.limit)
+                let record = try ComAtprotoSpaceListRecords.Record(
+                    collection: NSID(nsidString: SpaceDriveStorage.revisionCollection),
+                    rkey: RecordKey(keyString: SpaceDriveStorage.revisionKey(2)),
+                    cid: CIDString(cidString: CID.fromBlob(Data([1])).string),
+                    value: nil
+                )
+                return .init(cursor: nil, records: [record])
+            },
+            get: { _ in throw DriveError.missing },
+            create: { _ in throw DriveError.readOnly },
+            getLatestCommit: { _ in
+                ComAtprotoSpaceGetLatestCommit.Output(
+                    commit: ComAtprotoSpaceDefs.Commit(
+                        ver: 1,
+                        repo: try DID(didString: owner),
+                        space: ref,
+                        rev: try TID(tidString: "3l3vbfz2zsk23"),
+                        data: Bytes(data: Data([1]))
+                    )
+                )
+            },
+            listRepoOps: { _ in
+                throw await probe.repoOpsError
+            }
+        )
+
+        let prior = DriveRemoteCommitCheckpoint(commitRev: "3l3vbfz2zsk22", revision: 1)
+        let fallback = try await storage.withSyncPass(checkpoint: prior) {
+            try await storage.latestRevision()
+        }
+        #expect(fallback.value == 2)
+        #expect(fallback.checkpoint == DriveRemoteCommitCheckpoint(commitRev: "3l3vbfz2zsk23", revision: 2))
+        #expect(await probe.limits == [SpaceDriveStorage.revisionPageSize])
+
+        await probe.setError(ATProtoXRPCError(error: "Unauthorized", statusCode: 401))
+        await #expect(throws: ATProtoXRPCError.self) {
+            _ = try await storage.withSyncPass(checkpoint: prior) {
+                try await storage.latestRevision()
+            }
+        }
+    }
 }
