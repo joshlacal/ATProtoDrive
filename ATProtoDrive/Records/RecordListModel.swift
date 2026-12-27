@@ -198,9 +198,14 @@ public enum BlobFileHelper {
             throw BlobFileHelperError.destinationOutsideDirectory(canonicalFileURL.path)
         }
 
-        let standardizedPath = canonicalDirectory.path
-        let isSharedSystemTemp = standardizedPath == "/tmp" || standardizedPath == "/private/tmp"
-        try PrivateFileStorage.writePrivateFile(data, to: canonicalFileURL, hardenDirectory: !isSharedSystemTemp)
+        let standardizedPath = normalizedDirectoryPath(canonicalDirectory)
+        let defaultTempPath = normalizedDirectoryPath(
+            FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        )
+        let isSharedTemp = standardizedPath == "/tmp"
+            || standardizedPath == "/private/tmp"
+            || standardizedPath == defaultTempPath
+        try PrivateFileStorage.writePrivateFile(data, to: canonicalFileURL, hardenDirectory: !isSharedTemp)
         return canonicalFileURL
     }
 

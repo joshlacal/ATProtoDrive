@@ -239,6 +239,38 @@ struct DriveV3ContentsTests {
         #expect(try await DriveV3Journal(file: journalFile).uploads(for: version, keys: keys).isEmpty)
     }
 
+    @Test func conflictPreservesJournalEntriesForRetry() async throws {
+        let store = mac.store(host)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let state = try await store.create(recoveryCode: code)
+        let keys = try await store.keys()
+
+        let version = UUID()
+        let data = Self.bytes(12_000_000)
+        let journal = try DriveV3Journal(file: journalFile)
+
+        // Simulate another device committing after parts upload, before this apply lands.
+        let host = self.host
+        await host.beforeNextApply {
+            try await DriveV3Author(host, code: code).put([DriveV3Author.folder("Concurrent")])
+        }
+
+        await #expect(throws: DriveError.conflict) {
+            try await save(data, version: version, journal: journal, store, on: state)
+        }
+        let persistedCount = try await DriveV3Journal(file: journalFile).uploads(for: version, keys: keys).count
+        #expect(persistedCount > 0)
+
+        // Syncing and retrying reuses the journaled parts without re-uploading them.
+        let latestState = try await store.sync(from: nil)
+        await host.clearRequests()
+        let (_, committed) = try await save(data, version: version, journal: journal, store, on: latestState)
+        #expect(committed.id == version)
+        #expect(await uploads() == 0)
+        #expect(try await read(committed, store) == data)
+        #expect(await journal.uploads(for: version, keys: keys).isEmpty)
+    }
+
     @Test func aChangedFileIsRefused() async throws {
         let size = 1_000_000
         let (store, state) = try await created(), reads = DriveV3Counter()

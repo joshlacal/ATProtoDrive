@@ -190,8 +190,20 @@ extension DriveV3Store {
             }
             return serverError.isRefusal
         }
-        if error is DriveError {
-            return true
+        if let driveError = error as? DriveError {
+            switch driveError {
+            case .fileChanged, .tooLarge, .invalidData, .invalidBlock, .invalidName,
+                 .invalidLocation, .readOnly, .wrongPolicy, .unsupportedServer,
+                 .notConfigured, .rolledBack, .accountChanged, .expansionLimitExceeded,
+                 .unsupportedFile, .duplicateName, .missing, .previewTooLarge:
+                return true
+            case .conflict, .disconnected, .offline, .storageFull, .vaultLocked,
+                 .syncInProgress, .pendingChanges, .offlineConflict, .cannotWrite,
+                 .noSelection, .invalidReaders, .unconfirmedShare, .invalidCode,
+                 .invalidArchive, .unsupportedArchive, .vaultMissing,
+                 .insufficientDiskSpace:
+                return false
+            }
         }
         return false
     }
