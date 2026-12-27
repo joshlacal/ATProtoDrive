@@ -73,10 +73,8 @@ struct DriveWorkspace: View {
                         fileToolbar
                         Divider()
                         if let problem = model.problem { banner(problem, failed: true) }
-                        if let addition = model.hiddenAddition {
-                            let count = addition.ids.count
-                            let title = count == 1 ? "Added outside this view" : "\(count) added outside this view"
-                            banner(title, failed: false, addition: addition.target)
+                        if let result = model.hiddenResult {
+                            banner(result.title, failed: false, result: result.target)
                         } else if let notice = model.notice {
                             banner(notice, failed: false)
                         }
@@ -289,31 +287,31 @@ struct DriveWorkspace: View {
         .onDisappear { setupRecoveryCode = nil }
     }
 
-    private func banner(_ message: String, failed: Bool, addition: DriveItem? = nil) -> some View {
+    private func banner(_ message: String, failed: Bool, result: DriveItem? = nil) -> some View {
         HStack {
             Image(systemName: failed ? "exclamationmark.circle" : "checkmark.circle.fill")
                 .foregroundStyle(failed ? Color.orange : Color.green)
-            if let addition {
+            if let result {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(message).font(.caption).foregroundStyle(.secondary)
-                    Text(addition.name).lineLimit(1).truncationMode(.middle)
+                    Text(result.name).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer(minLength: 0)
                 Button("Show in Folder") {
-                    guard let item = model.hiddenAddition?.target, item.id == addition.id else { return }
+                    guard let item = model.hiddenResult?.target, item.id == result.id else { return }
                     searching = false
-                    model.dismissAddition()
+                    model.dismissResult()
                     navigate(item.parent, selecting: item.id)
                 }
                 .fixedSize()
-                .help("Show \(addition.name) in its folder")
+                .help("Show \(result.name) in its folder")
             } else {
                 Text(message).textSelection(.enabled).lineLimit(3)
                 Spacer()
             }
             Button("Dismiss", systemImage: "xmark") {
                 if failed { model.problem = nil }
-                else if addition != nil { model.dismissAddition() }
+                else if result != nil { model.dismissResult() }
                 else { model.notice = nil }
             }
             .labelStyle(.iconOnly).buttonStyle(.plain)

@@ -221,13 +221,13 @@ struct DriveDialogView: View {
                 Spacer()
                 cancel
                 Button(item == nil ? "Create" : "Rename") {
-                    let folder = model.query.folder, newName = name
-                    model.update(item == nil ? "Creating folder" : "Renaming", adding: item == nil) { catalog in
-                        if let item {
-                            try catalog.rename(item.id, to: newName)
-                            return [item.id]
+                    if let item {
+                        model.rename(item.id, to: name)
+                    } else {
+                        let folder = model.query.folder, newName = name
+                        model.update("Creating folder", reveal: .added) { catalog in
+                            try [catalog.createFolder(named: newName, parent: folder)]
                         }
-                        return try [catalog.createFolder(named: newName, parent: folder)]
                     }
                 }
                 .keyboardShortcut(.defaultAction)
