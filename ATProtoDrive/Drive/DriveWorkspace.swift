@@ -115,6 +115,7 @@ struct DriveWorkspace: View {
         .focusedSceneValue(\.enclosingFolderSession, canGoUp ? session : nil)
         .onChange(of: session.enclosingFolderToken) {
             guard canGoUp, let child = model.enclosingFolderChild else { return }
+            if !grid && model.query.showsLocation { filesFocused = false }
             navigate(child.parent, selecting: child.id)
         }
         .quickLookPreview($model.preview)
