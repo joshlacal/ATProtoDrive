@@ -204,6 +204,21 @@ struct DriveExperienceTests {
         }
     }
 
+    @Test func narrowSizeFallbackUsesLocalizedByteUnitsAndKeepsLargerUnits() {
+        func file(_ size: Int64) -> DriveItem {
+            DriveItem(name: "Brief.txt", kind: .file, versions: [DriveVersion(size: size, blocks: [])])
+        }
+        for size: Int64 in [0, 1, 122, 999] {
+            let item = file(size)
+            #expect(item.compactSizeLabel(locale: Locale(identifier: "en_US")) == "\(size)B")
+            #expect(item.compactSizeLabel(locale: Locale(identifier: "fr_FR")) == "\(size)o")
+            #expect(item.displaySize == ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+        }
+        for item in [file(1_000), file(1_222), file(9_999), file(8_000_000), DriveItem(name: "Folder", kind: .folder)] {
+            #expect(item.compactSizeLabel() == item.displaySize)
+        }
+    }
+
     @Test func detailFiltersCombineWithTypeAndResetWithoutChangingOrderOrScope() throws {
         var catalog = DriveCatalog()
         let parent = try catalog.createFolder(named: "Reports", parent: nil)
