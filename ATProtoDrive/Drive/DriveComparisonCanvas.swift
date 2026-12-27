@@ -68,8 +68,8 @@ struct DriveComparisonCanvas: View {
                 versionHistoryBody(item)
             case .finderUpdate(let plan):
                 finderUpdateBody(plan)
-            case .offlineConflicts(let manifest):
-                offlineConflictsBody(manifest)
+            case .offlineConflicts(let conflicts):
+                offlineConflictsBody(conflicts)
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -88,13 +88,13 @@ struct DriveComparisonCanvas: View {
             finderSelected = plan.additions
             finderFilter = ""
             activeFinderRowID = plan.rows.first(where: { $0.action == .version })?.id ?? plan.rows.first?.id
-        case .offlineConflicts(let manifest):
+        case .offlineConflicts(let conflicts):
             var defaults = [UUID: DriveConflictResolution]()
-            for record in manifest.records {
+            for record in conflicts {
                 defaults[record.id] = .keepBoth
             }
             resolutions = defaults
-            activeConflictID = manifest.records.first?.id
+            activeConflictID = conflicts.first?.id
         }
     }
 
@@ -160,10 +160,10 @@ struct DriveComparisonCanvas: View {
                 parts.append("Update from Finder")
             }
             return parts
-        case .offlineConflicts(let manifest):
+        case .offlineConflicts(let conflicts):
             var parts = [location, "Offline Conflicts"]
-            if let record = activeConflictRecord(in: manifest) {
-                parts.append(record.path)
+            if let record = activeConflictRecord(in: conflicts) {
+                parts.append(record.relativePath.isEmpty ? record.displayName : record.relativePath)
             }
             return parts
         }
@@ -606,16 +606,16 @@ struct DriveComparisonCanvas: View {
 
     // MARK: - Mode 3: Offline Conflict Resolution
 
-    private func activeConflictRecord(in manifest: DriveConflictManifest) -> DriveConflictRecord? {
-        if let activeConflictID, let found = manifest.records.first(where: { $0.id == activeConflictID }) {
+    private func activeConflictRecord(in conflicts: [DriveConflictItem]) -> DriveConflictItem? {
+        if let activeConflictID, let found = conflicts.first(where: { $0.id == activeConflictID }) {
             return found
         }
-        return manifest.records.first
+        return conflicts.first
     }
 
     @ViewBuilder
-    private func offlineConflictsBody(_ manifest: DriveConflictManifest) -> some View {
-        if manifest.isEmpty {
+    private func offlineConflictsBody(_ conflicts: [DriveConflictItem]) -> some View {
+        if conflicts.isEmpty {
             ContentUnavailableView("No offline conflicts", systemImage: "checkmark.icloud",
                                    description: Text("This Mac and the server are ready to sync cleanly."))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -628,7 +628,7 @@ struct DriveComparisonCanvas: View {
                             .font(.headline)
                             .foregroundStyle(.orange)
                         Spacer()
-                        Text("\(manifest.records.count) \(manifest.records.count == 1 ? "item" : "items")")
+                        Text("\(conflicts.count) \(conflicts.count == 1 ? "item" : "items")")
                             .font(.caption)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -640,8 +640,8 @@ struct DriveComparisonCanvas: View {
 
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(manifest.records) { record in
-                                conflictManifestRow(record, in: manifest)
+                            ForEach(conflicts) { record in
+                                conflictManifestRow(record, in: conflicts)
                                 hairlineHorizontal
                             }
                         }
@@ -652,7 +652,7 @@ struct DriveComparisonCanvas: View {
 
                 hairlineVertical
 
-                if let record = activeConflictRecord(in: manifest) {
+                if let record = activeConflictRecord(in: conflicts) {
                     let display = record.displayItem
                     let localSize = record.localVersion?.size ?? 0
                     let remoteSize = record.remoteVersion?.size ?? 0
@@ -664,7 +664,7 @@ struct DriveComparisonCanvas: View {
                         model: model,
                         target: ComparisonTarget(
                             id: "conflict-\(record.id.uuidString)-\(record.localVersion?.id.uuidString ?? "none")-\(record.remoteVersion?.id.uuidString ?? "none")",
-                            fileName: display?.name ?? record.path,
+                            fileName: display?.name ?? record.displayName,
                             fileExtension: display?.fileExtension ?? "",
                             contentType: display?.contentType ?? .data,
                             isFolder: record.isFolder,
@@ -686,8 +686,9 @@ struct DriveComparisonCanvas: View {
         }
     }
 
-    private func conflictManifestRow(_ record: DriveConflictRecord, in manifest: DriveConflictManifest) -> some View {
-        let isFocused = activeConflictRecord(in: manifest)?.id == record.id
+    private func conflictManifestRow(_ record: DriveConflictItem, in conflicts: [DriveConflictItem]) -> some View {
+        let isFocused = activeConflictRecord(in: conflicts)?.id == record.id
+        let displayPath = record.relativePath.isEmpty ? record.displayName : record.relativePath
         let choiceBinding = Binding<DriveConflictResolution>(
             get: { resolutions[record.id] ?? .keepBoth },
             set: { resolutions[record.id] = $0 }
@@ -708,11 +709,11 @@ struct DriveComparisonCanvas: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(record.path)
+                    Text(displayPath)
                         .font(.body.weight(isFocused ? .semibold : .regular))
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help(record.path)
+                        .help(displayPath)
                     HStack(spacing: 6) {
                         Text(record.reason.label)
                             .font(.caption)
@@ -728,9 +729,9 @@ struct DriveComparisonCanvas: View {
                 Spacer(minLength: 0)
             }
 
-            Picker("Resolution for \(record.path)", selection: choiceBinding) {
+            Picker("Resolution for \(displayPath)", selection: choiceBinding) {
                 ForEach(DriveConflictResolution.allCases) { option in
-                    Text(option.rawValue).tag(option)
+                    Text(option.label).tag(option)
                 }
             }
             .pickerStyle(.segmented)

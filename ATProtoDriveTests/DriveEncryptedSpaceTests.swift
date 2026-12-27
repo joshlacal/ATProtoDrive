@@ -10,9 +10,14 @@ private actor MockEncryptedSpaceServer {
     var rawCreatedKeys: [(collection: String, key: String)] = []
     private var hidesVault = false
     private var refusedCollection: String?
+    private var blockDelay: Duration?
+    private var activeBlockOps = 0
+    private var peakBlockOps = 0
 
     func hideVault() { hidesVault = true }
     func refuseCreates(in collection: String?) { refusedCollection = collection }
+    func setBlockDelay(_ delay: Duration?) { blockDelay = delay }
+    func peakBlockConcurrency() -> Int { peakBlockOps }
 
     private func storageKey(_ collection: String, _ key: String) -> String {
         "\(collection)/\(key)"
@@ -31,12 +36,24 @@ private actor MockEncryptedSpaceServer {
         return SpaceDriveStorage.Record(key: rkey, value: value)
     }
 
-    func read(_ collection: String, _ key: String) throws -> ATProtocolUnknown {
+    func read(_ collection: String, _ key: String) async throws -> ATProtocolUnknown {
+        if let blockDelay, collection == SpaceDriveStorage.blockCollection {
+            activeBlockOps += 1
+            peakBlockOps = max(peakBlockOps, activeBlockOps)
+            defer { activeBlockOps -= 1 }
+            try await Task.sleep(for: blockDelay)
+        }
         guard let value = records[storageKey(collection, key)] else { throw DriveError.missing }
         return value
     }
 
-    func create(_ collection: String, _ key: String, _ record: ATProtocolUnknown) throws {
+    func create(_ collection: String, _ key: String, _ record: ATProtocolUnknown) async throws {
+        if let blockDelay, collection == SpaceDriveStorage.blockCollection {
+            activeBlockOps += 1
+            peakBlockOps = max(peakBlockOps, activeBlockOps)
+            defer { activeBlockOps -= 1 }
+            try await Task.sleep(for: blockDelay)
+        }
         if collection == refusedCollection { throw URLError(.networkConnectionLost) }
         let sk = storageKey(collection, key)
         if records[sk] != nil { throw DriveError.conflict }
@@ -419,5 +436,529 @@ struct DriveEncryptedSpaceTests {
         )
         let content = try Data(contentsOf: fetched.url)
         #expect(content == Data("Encrypted cloud Finder note".utf8))
+    }
+
+    @Test func finderEngineAndBackgroundRunnerFailClosedWhenLockedEvenWithStaleReplica() async throws {
+        let server = MockEncryptedSpaceServer()
+        let accountDID = "did:plc:alice"
+        let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
+        let sharedStore = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: sharedStore)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: code)
+
+        let base = try await storage.load()
+        let added = try await DriveFiles.text("Cached plaintext block", named: "Confidential.txt", parent: nil, catalog: base, storage: storage)
+        let itemID = try #require(added.selection.first)
+
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-LockFailClosed-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let offlineRoot = temp.appendingPathComponent("Offline")
+        let locksRoot = temp.appendingPathComponent("Locks")
+        let configStore = DriveSharedConfigStore(root: temp.appendingPathComponent("SyncState"))
+        try await configStore.saveAccounts([DrivePersistedAccountRecord(id: accountDID, handle: "alice.test", authMode: "publicOAuth")])
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [accountDID],
+            accountHandles: [accountDID: "alice.test"],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: false,
+            syncPaused: false,
+            pollIntervalSeconds: 60
+        ))
+
+        let replica = DriveReplica(root: offlineRoot, account: accountDID)
+        _ = try await replica.sync(with: storage, owner: accountDID, enable: true, downloadAllBlocks: true)
+        #expect(try await replica.snapshot() != nil)
+
+        // Remove recovery code from vaultStore while leaving the stale plaintext replica on disk.
+        try storage.lockLocally()
+        #expect(try sharedStore.vaultState(for: spaceURI) == .encrypted)
+        #expect(sharedStore.recoveryCode(for: spaceURI) == nil)
+
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: accountDID)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - alice.test",
+            backend: .cloud(
+                accountDID: accountDID,
+                replica: replica,
+                remoteProvider: { storage },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: accountDID, locksRoot: locksRoot)
+            ),
+            stateStore: stateStore,
+            configStore: configStore,
+            vaultStore: sharedStore,
+            onNotifyChange: { _, _ in }
+        )
+
+        let fpItemID = NSFileProviderItemIdentifier(itemID.uuidString.lowercased())
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await engine.loadLocalSnapshot()
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await engine.item(for: fpItemID)
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await engine.enumerateItems(container: .workingSet)
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await engine.fetchContents(for: fpItemID, destinationDirectory: temp.appendingPathComponent("Fetch"))
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await engine.fetchThumbnail(for: fpItemID, requestedSize: CGSize(width: 128, height: 128))
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await engine.syncWithRemote(force: false)
+        }
+        let mapped = await engine.mapToFileProviderError(DriveError.vaultLocked) as? NSFileProviderError
+        #expect(mapped?.code == .notAuthenticated)
+
+        let runner = DriveBackgroundSyncRunner(
+            configStore: configStore,
+            offlineRoot: offlineRoot,
+            locksRoot: locksRoot,
+            vaultStore: sharedStore,
+            storageFactory: { _ in storage },
+            signalDomain: { _ in }
+        )
+        let unpausedStatuses = await runner.syncAll(force: false)
+        #expect(unpausedStatuses.first?.state == .vaultLocked)
+
+        // Even when sync is paused, runner must fail closed and never read the stale replica.
+        _ = try await configStore.updateConfig { $0.syncPaused = true }
+        let pausedStatuses = await runner.syncAll(force: false)
+        #expect(pausedStatuses.first?.state == .vaultLocked)
+    }
+
+    @MainActor @Test func lockVaultLocallyPurgesReplicaPreviewsThumbnailsDomainStateAndBlocksReload() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-LockPurge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let accountDID = "did:plc:alice"
+        let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
+        let server = MockEncryptedSpaceServer()
+        let vaultStore = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: vaultStore)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: code)
+
+        // Minimal valid 1x1 PNG for thumbnail cache verification.
+        let oneByOnePNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=")!
+        let pngURL = temp.appendingPathComponent("secret.png")
+        try oneByOnePNG.write(to: pngURL)
+
+        let base = try await storage.load()
+        let added = try await DriveFiles.importItems([pngURL], into: nil, catalog: base, storage: storage)
+        let itemID = try #require(added.selection.first)
+
+        let library = DriveLibrary(root: temp.appendingPathComponent("Library"), isSample: true)
+        let replica = library.replica(for: accountDID)
+        _ = try await replica.sync(with: storage, owner: accountDID, enable: true, downloadAllBlocks: true)
+
+        let locksRoot = temp.appendingPathComponent("Locks")
+        let syncStateRoot = temp.appendingPathComponent("SyncState")
+        let configStore = DriveSharedConfigStore(root: syncStateRoot)
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: accountDID)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
+        let stamp = DriveItemStamp(
+            parentRawID: NSFileProviderItemIdentifier.rootContainer.rawValue,
+            name: "secret.png",
+            contentVersion: Data("v1".utf8),
+            metadataVersion: Data("m1".utf8),
+            isTrashed: false,
+            isFolder: false,
+            isHidden: false
+        )
+        try await stateStore.recordSnapshot(generation: 1, items: [itemID: stamp])
+        #expect(await stateStore.snapshot(forGeneration: 1) != nil)
+
+        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(
+            id: accountDID,
+            handle: "alice.test",
+            client: client,
+            credentials: credentials,
+            authMode: .publicOAuth
+        )
+
+        let finderController = DriveFinderController(library: library, configStore: configStore, isDisabled: true)
+        let browser = DriveBrowser(
+            storage: storage,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: locksRoot,
+            syncStateRoot: syncStateRoot
+        )
+        browser.onVaultLocked = { did in
+            guard let did else { return }
+            await finderController.handleVaultLocked(did: did)
+        }
+        defer { browser.clearPreview() }
+
+        await browser.load(synchronize: false)
+        #expect(browser.loaded)
+        #expect(!browser.vaultLocked)
+        #expect(browser.offlineStatus != nil)
+
+        let item = try #require(browser.catalog.items[itemID])
+        browser.selection = [itemID]
+        #expect(browser.quickLook(item))
+        let previewDeadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < previewDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let previewDir = try #require(browser.previewDirectory)
+        #expect(FileManager.default.fileExists(atPath: previewDir.path))
+
+        let thumb = try await browser.thumbnails.image(item, from: browser.storage)
+        #expect(thumb != nil)
+        #expect(await browser.thumbnails.hasCachedImage(for: item))
+
+        let replicaDir = temp.appendingPathComponent("Library/Offline").appendingPathComponent(DriveFormat.digest(Data(accountDID.utf8)))
+        #expect(FileManager.default.fileExists(atPath: replicaDir.appendingPathComponent("state.json").path))
+
+        // Lock locally and verify every plaintext artifact is permanently purged.
+        let locked = await browser.lockVaultLocally()
+        #expect(locked)
+        #expect(browser.vaultLocked)
+        #expect(!browser.loaded)
+        #expect(browser.catalog.items.isEmpty)
+        #expect(browser.offlineStatus == nil)
+        #expect(!browser.offlineConflict)
+        #expect(browser.preview == nil)
+        #expect(browser.previewDirectory == nil)
+        #expect(vaultStore.recoveryCode(for: spaceURI) == nil)
+        #expect(try vaultStore.vaultState(for: spaceURI) == .encrypted)
+        #expect(!FileManager.default.fileExists(atPath: replicaDir.path))
+        #expect(!FileManager.default.fileExists(atPath: previewDir.path))
+        #expect(!(await browser.thumbnails.hasCachedImage(for: item)))
+        #expect(await stateStore.snapshot(forGeneration: 1) == nil)
+        #expect(finderController.status(for: accountDID)?.state == .vaultLocked)
+
+        // Even if a stale plaintext replica is artificially placed back on disk, load() must fail closed.
+        let separateStore = InMemoryDriveVaultKeyStore()
+        let separateStorage = server.makeStorage(spaceURI: spaceURI, vaultStore: separateStore)
+        try await separateStorage.unlock(with: code)
+        _ = try await replica.sync(with: separateStorage, owner: accountDID, enable: true, downloadAllBlocks: true)
+        #expect(try await replica.snapshot() != nil)
+
+        await browser.load(synchronize: false)
+        #expect(browser.vaultLocked)
+        #expect(!browser.loaded)
+        #expect(browser.catalog.items.isEmpty)
+        #expect(browser.offlineStatus == nil)
+
+        let relaunched = DriveBrowser(
+            storage: storage,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: locksRoot,
+            syncStateRoot: syncStateRoot
+        )
+        await relaunched.load(synchronize: false)
+        #expect(relaunched.vaultLocked)
+        #expect(!relaunched.loaded)
+        #expect(relaunched.catalog.items.isEmpty)
+
+        // Unlocking with the valid recovery code restores access.
+        try await storage.unlock(with: code)
+        await browser.load(synchronize: false)
+        #expect(!browser.vaultLocked)
+        #expect(browser.loaded)
+        #expect(browser.catalog.items[itemID]?.name == "secret.png")
+    }
+
+    @MainActor @Test func lockVaultLocallyProtectsPendingOfflineEditsUntilExplicitlyDiscarded() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-LockPending-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let accountDID = "did:plc:alice"
+        let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
+        let server = MockEncryptedSpaceServer()
+        let vaultStore = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: vaultStore)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: code)
+
+        let initial = try await DriveFiles.text("base", named: "Draft.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let itemID = try #require(initial.selection.first)
+
+        let library = DriveLibrary(root: temp.appendingPathComponent("Library"), isSample: true)
+        let replica = library.replica(for: accountDID)
+        let synced = try await replica.sync(with: storage, owner: accountDID, enable: true, downloadAllBlocks: true)
+        _ = try await DriveFiles.text("unsynced edit", named: "Draft.txt", parent: nil, catalog: synced.catalog, storage: replica, replacing: itemID)
+        #expect(!(try await replica.pendingItemIDs().isEmpty))
+
+        await #expect(throws: DriveError.pendingChanges) {
+            try await replica.purgePermanently(discardingPendingEdits: false)
+        }
+
+        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(
+            id: accountDID,
+            handle: "alice.test",
+            client: client,
+            credentials: credentials,
+            authMode: .publicOAuth
+        )
+        let browser = DriveBrowser(
+            storage: storage,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: temp.appendingPathComponent("Locks"),
+            syncStateRoot: temp.appendingPathComponent("SyncState")
+        )
+        await browser.load(synchronize: false)
+        #expect(browser.loaded)
+        #expect(await browser.hasPendingOfflineEdits())
+
+        // Without explicit discard confirmation, locking must refuse and preserve edits + Keychain code.
+        let blocked = await browser.lockVaultLocally()
+        #expect(!blocked)
+        #expect(!browser.vaultLocked)
+        #expect(browser.loaded)
+        #expect(browser.problem != nil)
+        #expect(vaultStore.recoveryCode(for: spaceURI) != nil)
+        #expect(try await replica.snapshot()?.status.pending == true)
+
+        // With explicit discard confirmation, locking purges the replica and removes the Keychain code.
+        let forced = await browser.lockVaultLocally(discardingPendingEdits: true)
+        #expect(forced)
+        #expect(browser.vaultLocked)
+        #expect(!browser.loaded)
+        #expect(vaultStore.recoveryCode(for: spaceURI) == nil)
+        #expect(try await replica.snapshot() == nil)
+    }
+
+    @Test func encryptedSessionCachesRecoveryCodeOnceAndLockLocallyFailsImmediately() async throws {
+        final class CountingVaultKeyStore: DriveVaultKeyStore, @unchecked Sendable {
+            private let inner = InMemoryDriveVaultKeyStore()
+            private let lock = NSLock()
+            private var lookups = 0
+
+            var recoveryCodeLookups: Int { lock.withLock { lookups } }
+
+            func vaultState(for spaceURI: String) throws -> DriveVaultState? {
+                try inner.vaultState(for: spaceURI)
+            }
+
+            func setVaultState(_ state: DriveVaultState?, for spaceURI: String) throws {
+                try inner.setVaultState(state, for: spaceURI)
+            }
+
+            func recoveryCode(for spaceURI: String) -> String? {
+                lock.withLock { lookups += 1 }
+                return inner.recoveryCode(for: spaceURI)
+            }
+
+            func setRecoveryCode(_ code: String, for spaceURI: String) throws {
+                try inner.setRecoveryCode(code, for: spaceURI)
+            }
+
+            func removeRecoveryCode(for spaceURI: String) throws {
+                try inner.removeRecoveryCode(for: spaceURI)
+            }
+        }
+
+        let server = MockEncryptedSpaceServer()
+        let setupStore = InMemoryDriveVaultKeyStore()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await server.makeStorage(vaultStore: setupStore).initializeEncryption(recoveryCode: code)
+
+        // Fresh storage instance backed by a store that already holds the recovery code.
+        let countingStore = CountingVaultKeyStore()
+        try countingStore.setVaultState(.encrypted, for: Self.spaceURI)
+        try countingStore.setRecoveryCode(code, for: Self.spaceURI)
+        let storage = server.makeStorage(vaultStore: countingStore)
+
+        var blocks: [(key: String, data: Data)] = []
+        for index in 0..<8 {
+            let data = Data(repeating: UInt8(index + 1), count: 1024)
+            let key = DriveFormat.digest(data)
+            blocks.append((key: key, data: data))
+            try await storage.put(data, key: key)
+        }
+        for block in blocks {
+            let loaded = try await storage.get(block.key)
+            #expect(loaded == block.data)
+        }
+        #expect(countingStore.recoveryCodeLookups == 1)
+
+        // Locking locally clears the in-memory unlock cache immediately.
+        try storage.lockLocally()
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.get(blocks[0].key)
+        }
+        let extra = Data("blocked-write".utf8)
+        await #expect(throws: DriveError.vaultLocked) {
+            try await storage.put(extra, key: DriveFormat.digest(extra))
+        }
+
+        // Unlocking restores access and forgetEncryption clears cached state.
+        try await storage.unlock(with: code)
+        #expect(try await storage.get(blocks[0].key) == blocks[0].data)
+        try storage.forgetEncryption()
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.get(blocks[0].key)
+        }
+    }
+
+    @Test func upgradeToEncryptedBoundsConcurrencyAndReassemblesByteIdentically() async throws {
+        final class ProgressRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Int64] = []
+            func record(_ completed: Int64) { lock.withLock { values.append(completed) } }
+            var recorded: [Int64] { lock.withLock { values } }
+        }
+
+        let server = MockEncryptedSpaceServer()
+        let store = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(vaultStore: store)
+
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-UpgradeConc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        var payload = Data(capacity: 10 * DriveFormat.blockSize + 77)
+        for index in 0..<10 {
+            var block = Data(repeating: UInt8(index + 1), count: DriveFormat.blockSize)
+            block[0] = UInt8(index)
+            payload.append(block)
+        }
+        payload.append(Data(repeating: 0xCC, count: 77))
+        let fileURL = temp.appendingPathComponent("UpgradeTarget.bin")
+        try payload.write(to: fileURL)
+
+        let imported = try await DriveFiles.importItems([fileURL], into: nil, catalog: storage.load(), storage: storage)
+        let itemID = try #require(imported.selection.first)
+
+        await server.setBlockDelay(.milliseconds(25))
+        let progress = ProgressRecorder()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let upgraded = try await storage.upgradeToEncrypted(recoveryCode: code) { done, _ in
+            progress.record(done)
+        }
+
+        let peak = await server.peakBlockConcurrency()
+        #expect(peak <= DriveBlockRunner.defaultMaxConcurrency)
+        #expect(peak > 1)
+        #expect(progress.recorded.last == Int64(payload.count))
+        #expect(zip(progress.recorded, progress.recorded.dropFirst()).allSatisfy { $0 <= $1 })
+
+        await server.setBlockDelay(nil)
+        let reader = server.makeStorage(vaultStore: InMemoryDriveVaultKeyStore())
+        try await reader.unlock(with: code)
+        let loaded = try await reader.load()
+        #expect(loaded == upgraded)
+        let version = try #require(loaded.items[itemID]?.current)
+        #expect(try await DriveFiles.read(version, from: reader, maximum: payload.count) == payload)
+    }
+
+    @Test func invalidateUnlockedCacheEvictsCachedRecoveryCodeAfterExternalLock() async throws {
+        let server = MockEncryptedSpaceServer()
+        let store = InMemoryDriveVaultKeyStore()
+        let spaceURI = "at://did:plc:alice/blue.catbird.space.definition/personal"
+        let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: store)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: code)
+        let saved = try await DriveFiles.text("secret", named: "Note.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let blockKey = try #require(saved.catalog.items.values.first?.current?.blocks.first)
+
+        // Warm the unlocked vault cache.
+        _ = try await storage.get(blockKey)
+
+        // Simulate another process removing the Keychain recovery code and evicting the cached storage.
+        try store.removeRecoveryCode(for: spaceURI)
+        storage.invalidateUnlockedCache()
+
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.get(blockKey)
+        }
+    }
+
+    @MainActor @Test func lockVaultLocallyProtectsUnresolvedConflictsUntilExplicitlyDiscarded() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-LockConflict-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let accountDID = "did:plc:alice"
+        let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
+        let server = MockEncryptedSpaceServer()
+        let vaultStore = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: vaultStore)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: code)
+
+        let initial = try await DriveFiles.text("base", named: "Conflict.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let itemID = try #require(initial.selection.first)
+
+        let library = DriveLibrary(root: temp.appendingPathComponent("Library"), isSample: true)
+        let replica = library.replica(for: accountDID)
+        let synced = try await replica.sync(with: storage, owner: accountDID, enable: true, downloadAllBlocks: true)
+
+        // Edit both local replica and remote server to create a per-item conflict (edits becomes nil while conflicts holds the local copy).
+        _ = try await DriveFiles.text("local version", named: "Conflict.txt", parent: nil, catalog: synced.catalog, storage: replica, replacing: itemID)
+        _ = try await DriveFiles.text("remote version", named: "Conflict.txt", parent: nil, catalog: initial.catalog, storage: storage, replacing: itemID)
+
+        let conflicted = try await replica.sync(with: storage, owner: accountDID)
+        #expect(!conflicted.status.pending)
+        #expect(conflicted.status.hasConflicts)
+
+        await #expect(throws: DriveError.pendingChanges) {
+            try await replica.purgePermanently(discardingPendingEdits: false)
+        }
+
+        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(
+            id: accountDID,
+            handle: "alice.test",
+            client: client,
+            credentials: credentials,
+            authMode: .publicOAuth
+        )
+        let browser = DriveBrowser(
+            storage: storage,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: temp.appendingPathComponent("Locks"),
+            syncStateRoot: temp.appendingPathComponent("SyncState")
+        )
+        await browser.load(synchronize: false)
+        #expect(browser.loaded)
+        #expect(!browser.offlineConflicts.isEmpty)
+        #expect(await browser.hasPendingOfflineEdits())
+
+        // Without explicit discard confirmation, locking must refuse and keep conflict copies + Keychain code intact.
+        let blocked = await browser.lockVaultLocally(discardingPendingEdits: false)
+        #expect(!blocked)
+        #expect(!browser.vaultLocked)
+        #expect(browser.loaded)
+        #expect(browser.problem != nil)
+        #expect(vaultStore.recoveryCode(for: spaceURI) != nil)
+        #expect(try await replica.snapshot()?.status.hasConflicts == true)
+
+        // With explicit discard confirmation, locking purges the replica and removes the Keychain code.
+        let forced = await browser.lockVaultLocally(discardingPendingEdits: true)
+        #expect(forced)
+        #expect(browser.vaultLocked)
+        #expect(!browser.loaded)
+        #expect(vaultStore.recoveryCode(for: spaceURI) == nil)
+        #expect(try await replica.snapshot() == nil)
     }
 }

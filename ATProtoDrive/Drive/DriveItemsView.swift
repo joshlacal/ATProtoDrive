@@ -464,11 +464,11 @@ extension DriveWorkspace {
                     .buttonStyle(.link)
                     .help(model.isEncrypted ? "Labyrinth end-to-end encryption is active for My Drive" : "Encrypt My Drive end-to-end with Labyrinth")
                     Divider().frame(height: 14)
-                    if model.hasOfflineConflicts {
+                    if model.offlineConflict {
                         Button {
                             model.openOfflineConflicts()
                         } label: {
-                            let count = model.offlineConflictManifest?.records.count ?? 0
+                            let count = model.offlineConflicts.count
                             Label(count > 0 ? "Resolve \(count) \(count == 1 ? "Conflict" : "Conflicts")…" : "Resolve Changes…",
                                   systemImage: "exclamationmark.icloud")
                                 .foregroundStyle(.orange)

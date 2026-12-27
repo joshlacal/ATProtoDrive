@@ -60,13 +60,29 @@ final class DriveFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderI
     let decorations: [NSFileProviderItemDecorationIdentifier]?
     let userInfo: [AnyHashable: Any]?
 
+    static func conflictBadgedIDs(in catalog: DriveCatalog, conflictItemIDs: Set<UUID>) -> Set<UUID> {
+        guard !conflictItemIDs.isEmpty else { return [] }
+        var badged = conflictItemIDs
+        for conflictID in conflictItemIDs {
+            if let conflictItem = catalog.items[conflictID] {
+                for ancestor in catalog.ancestors(of: conflictItem) {
+                    badged.insert(ancestor.id)
+                }
+            }
+        }
+        return badged
+    }
+
     init(
         item: DriveItem,
         catalog: DriveCatalog,
         isPendingUpload: Bool,
-        hasConflict: Bool,
+        conflictItemIDs: Set<UUID> = [],
+        badgedConflictIDs: Set<UUID>? = nil,
         hiddenIDs: Set<UUID> = []
     ) {
+        let resolvedBadgedIDs = badgedConflictIDs ?? Self.conflictBadgedIDs(in: catalog, conflictItemIDs: conflictItemIDs)
+        let hasConflict = resolvedBadgedIDs.contains(item.id)
         self.driveItemID = item.id
         self.itemIdentifier = NSFileProviderItemIdentifier(item.id.uuidString.lowercased())
 

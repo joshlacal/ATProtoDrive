@@ -9,6 +9,8 @@ enum DriveError: LocalizedError, Equatable {
     case unsupportedArchive, noSelection, unsupportedServer, disconnected
     case offlineConflict, syncInProgress, pendingChanges, invalidReaders, unconfirmedShare
     case vaultLocked, vaultMissing, rolledBack, storageFull
+    case expansionLimitExceeded, previewTooLarge
+    case insufficientDiskSpace(required: Int64, available: Int64)
 
     var errorDescription: String? {
         switch self {
@@ -43,6 +45,10 @@ enum DriveError: LocalizedError, Equatable {
         case .vaultMissing: "This drive is end-to-end encrypted, but your server no longer reports its encryption record. Drive stopped so nothing is uploaded unencrypted."
         case .storageFull: "Your account server's storage is full. Free some space there, then try again."
         case .rolledBack: "Your server returned an older copy of this drive than this Mac has already seen. Nothing was changed."
+        case .expansionLimitExceeded: "This export exceeds Drive’s expanded size or deduplication safety limits. Nothing was written."
+        case .previewTooLarge: "This file is too large for Quick Look preview. Save it to Finder to open it."
+        case .insufficientDiskSpace(let required, let available):
+            "Not enough free space at the destination. At least \(ByteCountFormatter.string(fromByteCount: required, countStyle: .file)) is required, but only \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file)) is available."
         }
     }
 }
@@ -53,6 +59,11 @@ enum DriveFormat {
     static let maximumItems = 100_000
     static let maximumDepth = 128
     static let maximumBlocks = 400_000
+    static let maximumExpandedBytes: Int64 = 16 * 1024 * 1024 * 1024
+    static let expansionBaselineBytes: Int64 = 64 * 1024 * 1024
+    static let maximumExpansionFactor: Int64 = 16
+    static let exportFreeSpaceHeadroomBytes: Int64 = 256 * 1024 * 1024
+    static let maximumQuickLookBytes: Int64 = 256 * 1024 * 1024
 
     static func digest(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -88,10 +99,12 @@ struct DriveVersion: Codable, Hashable, Identifiable, Sendable {
     }
 
     func validate() throws {
-        let capacity = Int64(blocks.count) * Int64(DriveFormat.blockSize)
-        guard size >= 0, size <= capacity, size > capacity - Int64(DriveFormat.blockSize),
-              blocks.count <= DriveFormat.maximumBlocks,
+        guard blocks.count <= DriveFormat.maximumBlocks,
               blocks.allSatisfy(DriveFormat.isDigest) else { throw DriveError.invalidData }
+        let (capacity, overflow) = Int64(blocks.count).multipliedReportingOverflow(by: Int64(DriveFormat.blockSize))
+        guard !overflow, size >= 0, size <= capacity, size > capacity - Int64(DriveFormat.blockSize) else {
+            throw DriveError.invalidData
+        }
     }
 
     func sizeOfBlock(at index: Int) -> Int {
@@ -138,64 +151,98 @@ struct DriveItem: Codable, Hashable, Identifiable, Sendable {
     }
 }
 
-enum DriveConflictReason: String, Codable, Equatable, Hashable, Sendable {
-    case divergentEdit
-    case duplicateName
+enum DriveConflictReason: String, Codable, Hashable, Sendable {
+    case concurrentEdit
+    case nameCollision
     case invalidLocation
-    case trashMismatch
-    case deletedOnRemote
-    case deletedLocally
-    case revisionRollback
+    case trashVersusEdit
 
     var label: String {
         switch self {
-        case .divergentEdit: "Edited on both"
-        case .duplicateName: "Name collision"
-        case .invalidLocation: "Folder conflict"
-        case .trashMismatch: "Trash conflict"
-        case .deletedOnRemote: "Removed on server"
-        case .deletedLocally: "Removed on this Mac"
-        case .revisionRollback: "Server history mismatch"
+        case .concurrentEdit: "Edited on both this Mac and the server"
+        case .nameCollision: "Same name used on this Mac and the server"
+        case .invalidLocation: "Folder location changed incompatibly"
+        case .trashVersusEdit: "Moved to Trash on one side and edited on the other"
         }
     }
 }
 
-enum DriveConflictResolution: String, CaseIterable, Identifiable, Codable, Equatable, Hashable, Sendable {
-    case keepLocal = "Keep Local"
-    case keepRemote = "Keep Remote"
-    case keepBoth = "Keep Both"
+enum DriveConflictResolution: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
+    case keepLocal
+    case keepRemote
+    case keepBoth
 
     var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .keepLocal: "Keep Local"
+        case .keepRemote: "Keep Remote"
+        case .keepBoth: "Keep Both"
+        }
+    }
 }
 
-struct DriveConflictRecord: Identifiable, Equatable, Hashable, Sendable {
+struct DriveConflictItem: Codable, Hashable, Identifiable, Sendable {
     let id: UUID
-    let path: String
+    let relativePath: String
+    let reason: DriveConflictReason
     let localItem: DriveItem?
     let remoteItem: DriveItem?
-    let baseItem: DriveItem?
-    let localVersion: DriveVersion?
-    let remoteVersion: DriveVersion?
-    let reason: DriveConflictReason
 
-    var displayItem: DriveItem? { localItem ?? remoteItem ?? baseItem }
-    var isFolder: Bool { displayItem?.isFolder ?? false }
-}
+    var displayItem: DriveItem? { localItem ?? remoteItem }
+    var localVersion: DriveVersion? { localItem?.current }
+    var remoteVersion: DriveVersion? { remoteItem?.current }
 
-struct DriveConflictManifest: Equatable, Sendable {
-    let base: DriveCatalog
-    let local: DriveCatalog
-    let remote: DriveCatalog
-    let records: [DriveConflictRecord]
+    var displayName: String {
+        localItem?.name ?? remoteItem?.name ?? id.uuidString
+    }
 
-    var isEmpty: Bool { records.isEmpty }
+    var localModified: Date? {
+        localItem?.current?.date ?? localItem?.modified
+    }
+
+    var remoteModified: Date? {
+        remoteItem?.current?.date ?? remoteItem?.modified
+    }
+
+    var localSize: Int64? {
+        localItem?.isFolder == true ? nil : localItem?.current?.size
+    }
+
+    var remoteSize: Int64? {
+        remoteItem?.isFolder == true ? nil : remoteItem?.current?.size
+    }
+
+    var isFolder: Bool {
+        localItem?.isFolder ?? remoteItem?.isFolder ?? false
+    }
+
+    /// Returns item IDs present in `catalog` that represent this conflict for Finder badging:
+    /// the item itself when present, or the colliding remote sibling / parent folder when
+    /// a newly created local item could not be placed into `catalog`.
+    func catalogConflictIDs(in catalog: DriveCatalog) -> Set<UUID> {
+        var ids = Set<UUID>()
+        if catalog.items[id] != nil {
+            ids.insert(id)
+        } else {
+            if let remoteID = remoteItem?.id, catalog.items[remoteID] != nil {
+                ids.insert(remoteID)
+            }
+            if let parentID = localItem?.parent, catalog.items[parentID] != nil {
+                ids.insert(parentID)
+            }
+        }
+        return ids
+    }
 }
 
 struct DriveMergeResult: Equatable, Sendable {
     let catalog: DriveCatalog
-    let conflicts: [DriveConflictRecord]
+    let conflicts: [DriveConflictItem]
 
     var hasConflicts: Bool { !conflicts.isEmpty }
+    var conflictItemIDs: Set<UUID> { Set(conflicts.map(\.id)) }
 }
 
 /// A validated, immutable-on-disk snapshot. UUIDs are identities, never path components supplied by a server.
@@ -235,6 +282,7 @@ struct DriveCatalog: Codable, Equatable, Sendable {
     static func decode(_ bytes: Data) throws -> Self {
         guard bytes.count <= DriveFormat.maximumIndexBytes else { throw DriveError.tooLarge }
         do { return try JSONDecoder().decode(Self.self, from: bytes) }
+        catch DriveError.expansionLimitExceeded { throw DriveError.expansionLimitExceeded }
         catch { throw DriveError.invalidData }
     }
 
@@ -262,229 +310,191 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         return copy
     }
 
-    func path(of item: DriveItem) -> String {
-        (ancestors(of: item).map(\.name) + [item.name]).joined(separator: " / ")
+    /// Resolve independent edits by stable item ID. Ambiguous changes need a
+    /// user decision, including a rename collision or moving a folder to Trash
+    /// while another device edits one of its children.
+    static func merge(base: Self, local: Self, remote: Self) throws -> Self {
+        let result = try mergeWithConflicts(base: base, local: local, remote: remote)
+        guard !result.hasConflicts else { throw DriveError.offlineConflict }
+        return result.catalog
     }
 
-    /// Resolve independent edits by stable item ID. Ambiguous changes are
-    /// collected as structured per-item conflict records so users can inspect
-    /// and resolve each colliding file individually.
-    static func merge(base: Self, local: Self, remote: Self) throws -> DriveMergeResult {
-        var conflicts = [UUID: DriveConflictRecord]()
-
-        func itemPath(id: UUID, localItem: DriveItem?, remoteItem: DriveItem?, baseItem: DriveItem?) -> String {
-            if let localItem { return local.path(of: localItem) }
-            if let remoteItem { return remote.path(of: remoteItem) }
-            if let baseItem { return base.path(of: baseItem) }
-            return id.uuidString
+    /// Merge all non-conflicting local edits onto `remote` while isolating
+    /// colliding items into typed `DriveConflictItem` records. Throws
+    /// `DriveError.offlineConflict` only on catalog-level integrity violations
+    /// (such as server rollback or missing base items).
+    static func mergeWithConflicts(base: Self, local: Self, remote: Self) throws -> DriveMergeResult {
+        guard remote.revision >= base.revision,
+              remote.revision != base.revision || remote.items == base.items,
+              base.items.keys.allSatisfy({ local.items[$0] != nil && remote.items[$0] != nil }) else {
+            throw DriveError.offlineConflict
         }
 
-        func record(id: UUID, localItem: DriveItem? = nil, remoteItem: DriveItem? = nil,
-                    baseItem: DriveItem? = nil, reason: DriveConflictReason) {
-            guard conflicts[id] == nil else { return }
-            let resolvedLocal = localItem ?? local.items[id]
-            let resolvedRemote = remoteItem ?? remote.items[id]
-            let resolvedBase = baseItem ?? base.items[id]
-            let path = itemPath(id: id, localItem: resolvedLocal, remoteItem: resolvedRemote, baseItem: resolvedBase)
-            conflicts[id] = DriveConflictRecord(
-                id: id,
-                path: path,
-                localItem: resolvedLocal,
-                remoteItem: resolvedRemote,
-                baseItem: resolvedBase,
-                localVersion: resolvedLocal?.current,
-                remoteVersion: resolvedRemote?.current,
-                reason: reason
-            )
+        var result = remote
+        var appliedLocalIDs = Set<UUID>()
+        var conflictsByID: [UUID: DriveConflictItem] = [:]
+
+        func pathFor(localItem: DriveItem?, remoteItem: DriveItem?) -> String {
+            if let localItem { return local.relativePath(of: localItem) }
+            if let remoteItem { return remote.relativePath(of: remoteItem) }
+            return ""
         }
 
-        func sortedConflicts() -> [DriveConflictRecord] {
-            conflicts.values.sorted { lhs, rhs in
-                let order = lhs.path.localizedStandardCompare(rhs.path)
-                return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
-            }
-        }
-
-        if remote.revision < base.revision || (remote.revision == base.revision && remote.items != base.items) {
-            let allIDs = Set(local.items.keys).union(remote.items.keys).union(base.items.keys)
-            for id in allIDs where local.items[id] != remote.items[id] {
-                record(id: id, reason: .revisionRollback)
-            }
-            if conflicts.isEmpty {
-                let fallbackID = base.items.keys.first ?? local.items.keys.first ?? UUID()
-                conflicts[fallbackID] = DriveConflictRecord(
-                    id: fallbackID,
-                    path: "/",
-                    localItem: local.items[fallbackID],
-                    remoteItem: remote.items[fallbackID],
-                    baseItem: base.items[fallbackID],
-                    localVersion: local.items[fallbackID]?.current,
-                    remoteVersion: remote.items[fallbackID]?.current,
-                    reason: .revisionRollback
+        func recordConflict(
+            id: UUID,
+            reason: DriveConflictReason,
+            localItem: DriveItem?,
+            remoteItem: DriveItem?
+        ) {
+            if conflictsByID[id] == nil {
+                conflictsByID[id] = DriveConflictItem(
+                    id: id,
+                    relativePath: pathFor(localItem: localItem, remoteItem: remoteItem),
+                    reason: reason,
+                    localItem: localItem,
+                    remoteItem: remoteItem
                 )
             }
-            return DriveMergeResult(catalog: remote, conflicts: sortedConflicts())
         }
 
-        for id in base.items.keys {
-            if remote.items[id] == nil {
-                record(id: id, reason: .deletedOnRemote)
-            } else if local.items[id] == nil {
-                record(id: id, reason: .deletedLocally)
+        // Phase 1: Apply locally modified/created items whose UUID was not changed differently on remote.
+        let localChangedIDs = local.items.keys
+            .filter { base.items[$0] != local.items[$0] }
+            .sorted { $0.uuidString < $1.uuidString }
+
+        for id in localChangedIDs {
+            guard let localItem = local.items[id] else { continue }
+            let baseItem = base.items[id]
+            let remoteItem = remote.items[id]
+
+            if remoteItem == localItem {
+                continue
             }
-        }
-
-        var result = remote
-        var edits = Set<UUID>()
-        for (id, item) in local.items where base.items[id] != item {
-            if conflicts[id] != nil { continue }
-            if remote.items[id] == base.items[id] || remote.items[id] == item {
-                result.items[id] = item
-                edits.insert(id)
-            } else {
-                record(id: id, localItem: item, remoteItem: remote.items[id], baseItem: base.items[id], reason: .divergentEdit)
+            if remoteItem != baseItem {
+                let reason: DriveConflictReason = ((localItem.trashedAt != nil) != (remoteItem?.trashedAt != nil))
+                    ? .trashVersusEdit
+                    : .concurrentEdit
+                recordConflict(id: id, reason: reason, localItem: localItem, remoteItem: remoteItem)
+                continue
             }
+            result.items[id] = localItem
+            appliedLocalIDs.insert(id)
         }
 
-        // Detect sibling name collisions introduced by merging local edits into remote.
-        struct SiblingKey: Hashable {
-            let parent: UUID?
-            let nameKey: String
-        }
-        var siblings = [SiblingKey: [DriveItem]]()
-        for item in result.items.values where item.trashedAt == nil {
-            let key = SiblingKey(parent: item.parent, nameKey: DriveFormat.nameKey(item.name))
-            siblings[key, default: []].append(item)
-        }
-        for group in siblings.values where group.count > 1 {
-            let remoteSibling = group.first { !edits.contains($0.id) }
-            let localColliders = group.filter { edits.contains($0.id) }
-            let targets = localColliders.isEmpty ? group : localColliders
-            for collider in targets {
-                record(id: collider.id, localItem: local.items[collider.id] ?? collider,
-                       remoteItem: remoteSibling, baseItem: base.items[collider.id], reason: .duplicateName)
-            }
-        }
+        // Phase 2: Iteratively isolate any applied local items that introduce invalid locations,
+        // trash-versus-edit mismatches, or active sibling name collisions.
+        var changed = true
+        while changed {
+            changed = false
 
-        // Detect invalid folder hierarchy (cycles or missing/non-folder ancestors).
-        for item in result.items.values {
-            var parent = item.parent
-            var seen = Set([item.id])
-            while let parentID = parent {
-                guard let ancestor = result.items[parentID], ancestor.isFolder, seen.insert(parentID).inserted else {
-                    record(id: item.id, reason: .invalidLocation)
-                    break
+            // 2a. Invalid locations: missing parent, non-folder parent, cycles, or excessive depth.
+            for id in appliedLocalIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
+                guard let item = result.items[id] else {
+                    appliedLocalIDs.remove(id)
+                    continue
                 }
-                guard seen.count <= DriveFormat.maximumDepth else {
-                    throw DriveError.tooLarge
-                }
-                parent = ancestor.parent
-            }
-        }
-
-        // Detect trash-state mismatches (e.g. folder trashed on one side while child edited on the other).
-        for (id, item) in result.items where edits.contains(id) || remote.items[id] != base.items[id] {
-            let branch = edits.contains(id) ? local : remote
-            if result.isTrashed(item) != branch.isTrashed(item) {
-                record(id: id, reason: .trashMismatch)
-            }
-        }
-
-        let resolvedConflicts = sortedConflicts()
-        if resolvedConflicts.isEmpty {
-            try result.validate()
-        }
-        return DriveMergeResult(catalog: result, conflicts: resolvedConflicts)
-    }
-
-    /// Apply per-file user conflict resolutions on top of a clean three-way merge
-    /// without duplicating untouched files or discarding version history.
-    static func resolveMerge(base: Self, local: Self, remote: Self,
-                             resolutions: [UUID: DriveConflictResolution]) throws -> Self {
-        let merged = try Self.merge(base: base, local: local, remote: remote)
-        if !merged.hasConflicts { return merged.catalog }
-
-        var result = remote
-        let conflictIDs = Set(merged.conflicts.map(\.id))
-
-        // First apply all non-conflicting local edits.
-        for (id, item) in local.items where base.items[id] != item && !conflictIDs.contains(id) {
-            if remote.items[id] == base.items[id] || remote.items[id] == item {
-                result.items[id] = item
-            }
-        }
-
-        func validParent(_ candidate: UUID?, in catalog: DriveCatalog) -> UUID? {
-            guard let candidate, let folder = catalog.items[candidate], folder.isFolder, !catalog.isTrashed(folder) else {
-                return nil
-            }
-            return candidate
-        }
-
-        for conflict in merged.conflicts {
-            let decision = resolutions[conflict.id] ?? .keepBoth
-            switch decision {
-            case .keepRemote:
-                if let remoteItem = remote.items[conflict.id] {
-                    result.items[conflict.id] = remoteItem
-                } else {
-                    result.items.removeValue(forKey: conflict.id)
-                }
-
-            case .keepLocal:
-                if var localItem = local.items[conflict.id] {
-                    localItem.parent = validParent(localItem.parent, in: result)
-                    if !localItem.isFolder, let remoteItem = remote.items[conflict.id], !remoteItem.isFolder {
-                        let remoteIDs = Set(remoteItem.versions.map(\.id))
-                        let localOnly = localItem.versions.filter { !remoteIDs.contains($0.id) }
-                        if !remoteItem.versions.isEmpty && !localOnly.isEmpty {
-                            localItem.versions = remoteItem.versions + localOnly
-                        }
+                var parent = item.parent
+                var seen = Set([id])
+                var invalid = false
+                while let parentID = parent {
+                    guard let ancestor = result.items[parentID],
+                          ancestor.isFolder,
+                          seen.insert(parentID).inserted,
+                          seen.count <= DriveFormat.maximumDepth else {
+                        invalid = true
+                        break
                     }
-                    if localItem.trashedAt == nil {
-                        let key = DriveFormat.nameKey(localItem.name)
-                        if let collider = result.items.values.first(where: {
-                            $0.id != localItem.id && $0.parent == localItem.parent && $0.trashedAt == nil &&
-                                DriveFormat.nameKey($0.name) == key
-                        }) {
-                            var renamed = collider
-                            renamed.name = try result.uniqueName(collider.name, in: collider.parent, ignoring: collider.id)
-                            result.items[renamed.id] = renamed
-                        }
-                    }
-                    result.items[localItem.id] = localItem
-                } else {
-                    result.items.removeValue(forKey: conflict.id)
+                    parent = ancestor.parent
                 }
-
-            case .keepBoth:
-                if let remoteItem = remote.items[conflict.id] {
-                    result.items[conflict.id] = remoteItem
-                }
-                if let localItem = local.items[conflict.id] {
-                    let targetParent = validParent(localItem.parent, in: result)
-                    let unique = try result.uniqueName(localItem.name, in: targetParent)
-                    var copy = DriveItem(parent: targetParent, name: unique, kind: localItem.kind,
-                                         date: localItem.created, versions: localItem.versions)
-                    copy.starred = localItem.starred
-                    copy.modified = localItem.modified
-                    try result.insert(copy)
+                if invalid {
+                    result.items[id] = remote.items[id]
+                    appliedLocalIDs.remove(id)
+                    recordConflict(
+                        id: id,
+                        reason: .invalidLocation,
+                        localItem: local.items[id],
+                        remoteItem: remote.items[id]
+                    )
+                    changed = true
                 }
             }
-        }
+            if changed { continue }
 
-        // Repair any active item whose parent became missing or trashed after resolution.
-        for id in Array(result.items.keys) {
-            guard var item = result.items[id], item.trashedAt == nil else { continue }
-            if let parent = item.parent, validParent(parent, in: result) == nil {
-                item.parent = nil
-                item.name = try result.uniqueName(item.name, in: nil, ignoring: item.id)
-                result.items[id] = item
+            // 2b. Trash-versus-edit: an item edited on one side must not change trashed state via the other side.
+            let touchedIDs = result.items.keys
+                .filter { appliedLocalIDs.contains($0) || remote.items[$0] != base.items[$0] }
+                .sorted { $0.uuidString < $1.uuidString }
+
+            for id in touchedIDs {
+                guard let item = result.items[id] else { continue }
+                let isLocalEdit = appliedLocalIDs.contains(id)
+                let branch = isLocalEdit ? local : remote
+                guard result.isTrashed(item) != branch.isTrashed(item) else { continue }
+
+                if isLocalEdit {
+                    result.items[id] = remote.items[id]
+                    appliedLocalIDs.remove(id)
+                    recordConflict(
+                        id: id,
+                        reason: .trashVersusEdit,
+                        localItem: local.items[id],
+                        remoteItem: remote.items[id]
+                    )
+                    changed = true
+                } else {
+                    // Remote edited/created `item` inside a folder that local trashed.
+                    let trashedAncestors = result.ancestors(of: item)
+                        .filter { appliedLocalIDs.contains($0.id) && $0.trashedAt != nil }
+                    for ancestor in trashedAncestors {
+                        result.items[ancestor.id] = remote.items[ancestor.id]
+                        appliedLocalIDs.remove(ancestor.id)
+                        recordConflict(
+                            id: ancestor.id,
+                            reason: .trashVersusEdit,
+                            localItem: local.items[ancestor.id],
+                            remoteItem: remote.items[ancestor.id]
+                        )
+                        changed = true
+                    }
+                }
+            }
+            if changed { continue }
+
+            // 2c. Name collisions: duplicate active sibling names (case/Unicode folded).
+            var buckets: [UUID?: [String: [DriveItem]]] = [:]
+            for item in result.items.values where item.trashedAt == nil {
+                buckets[item.parent, default: [:]][DriveFormat.nameKey(item.name), default: []].append(item)
+            }
+            for (_, byName) in buckets {
+                for (_, siblings) in byName where siblings.count > 1 {
+                    let remoteSibling = siblings
+                        .filter { !appliedLocalIDs.contains($0.id) }
+                        .min { $0.id.uuidString < $1.id.uuidString }
+                    let localSiblings = siblings
+                        .filter { appliedLocalIDs.contains($0.id) }
+                        .sorted { $0.id.uuidString < $1.id.uuidString }
+                    for colliding in localSiblings {
+                        result.items[colliding.id] = remote.items[colliding.id]
+                        appliedLocalIDs.remove(colliding.id)
+                        recordConflict(
+                            id: colliding.id,
+                            reason: .nameCollision,
+                            localItem: local.items[colliding.id],
+                            remoteItem: remote.items[colliding.id] ?? remoteSibling
+                        )
+                        changed = true
+                    }
+                }
             }
         }
 
         try result.validate()
-        return result
+
+        let sortedConflicts = conflictsByID.values.sorted { lhs, rhs in
+            let order = lhs.relativePath.localizedStandardCompare(rhs.relativePath)
+            return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
+        }
+        return DriveMergeResult(catalog: result, conflicts: sortedConflicts)
     }
 
     var byteCount: Int64 { items.values.reduce(0) { $0 + ($1.current?.size ?? 0) } }
@@ -500,6 +510,38 @@ struct DriveCatalog: Codable, Equatable, Sendable {
             }
         }
         return sizes
+    }
+
+    struct ExpansionBudget: Equatable, Sendable {
+        let uniqueBytes: Int64
+        let expandedBytes: Int64
+    }
+
+    func validateExpansion(
+        maximumExpandedBytes: Int64 = DriveFormat.maximumExpandedBytes,
+        expansionBaselineBytes: Int64 = DriveFormat.expansionBaselineBytes,
+        maximumExpansionFactor: Int64 = DriveFormat.maximumExpansionFactor
+    ) throws -> ExpansionBudget {
+        var expandedBytes: Int64 = 0
+        var uniqueBytes: Int64 = 0
+        var seenBlocks = Set<String>()
+        for item in items.values where !isTrashed(item) {
+            guard let version = item.current else { continue }
+            let (nextExpanded, expandedOverflow) = expandedBytes.addingReportingOverflow(version.size)
+            guard !expandedOverflow else { throw DriveError.expansionLimitExceeded }
+            expandedBytes = nextExpanded
+            for (index, key) in version.blocks.enumerated() where seenBlocks.insert(key).inserted {
+                let blockLength = Int64(version.sizeOfBlock(at: index))
+                let (nextUnique, uniqueOverflow) = uniqueBytes.addingReportingOverflow(blockLength)
+                guard !uniqueOverflow else { throw DriveError.expansionLimitExceeded }
+                uniqueBytes = nextUnique
+            }
+        }
+        guard expandedBytes <= maximumExpandedBytes else { throw DriveError.expansionLimitExceeded }
+        let (scaledUnique, scaleOverflow) = uniqueBytes.multipliedReportingOverflow(by: maximumExpansionFactor)
+        let allowedByRatio = scaleOverflow ? Int64.max : max(expansionBaselineBytes, scaledUnique)
+        guard expandedBytes <= allowedByRatio else { throw DriveError.expansionLimitExceeded }
+        return ExpansionBudget(uniqueBytes: uniqueBytes, expandedBytes: expandedBytes)
     }
 
     func validate() throws {
@@ -530,6 +572,7 @@ struct DriveCatalog: Codable, Equatable, Sendable {
             }
         }
         _ = try blockSizes()
+        _ = try validateExpansion()
     }
 
     func ancestors(of item: DriveItem) -> [DriveItem] {
@@ -540,6 +583,10 @@ struct DriveCatalog: Codable, Equatable, Sendable {
             next = ancestor.parent
         }
         return chain.reversed()
+    }
+
+    func relativePath(of item: DriveItem) -> String {
+        (ancestors(of: item).map(\.name) + [item.name]).joined(separator: "/")
     }
 
     func isTrashed(_ item: DriveItem) -> Bool {
@@ -598,6 +645,20 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         return try Self.uniqueName(original, excluding: occupiedNames(in: parent, ignoring: ignoring))
     }
 
+    func conflictedCopyName(for original: String, in parent: UUID?) throws -> String {
+        try DriveFormat.validate(name: original)
+        let ext = (original as NSString).pathExtension
+        let suffix = ext.isEmpty ? "" : "." + ext
+        let stem = (original as NSString).deletingPathExtension
+        let tag = " (Conflicted Copy)"
+        let preserveExtension = stem.prefix(1).utf8.count + tag.utf8.count + suffix.utf8.count <= 255
+        let ending = tag + (preserveExtension ? suffix : "")
+        var base = preserveExtension ? stem : original
+        while !base.isEmpty && base.utf8.count + ending.utf8.count > 255 { base.removeLast() }
+        let candidate = (base.isEmpty ? "Conflicted Copy" : base) + ending
+        return try uniqueName(candidate, in: parent)
+    }
+
     static func uniqueName(_ original: String, excluding names: Set<String>) throws -> String {
         try DriveFormat.validate(name: original)
         if !names.contains(DriveFormat.nameKey(original)) { return original }
@@ -622,6 +683,14 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         try DriveFormat.validate(name: item.name)
         guard items[item.id] == nil else { throw DriveError.invalidData }
         guard items.count < DriveFormat.maximumItems else { throw DriveError.tooLarge }
+        items[item.id] = item
+    }
+
+    mutating func upsert(_ item: DriveItem) throws {
+        try DriveFormat.validate(name: item.name)
+        if items[item.id] == nil {
+            guard items.count < DriveFormat.maximumItems else { throw DriveError.tooLarge }
+        }
         items[item.id] = item
     }
 
