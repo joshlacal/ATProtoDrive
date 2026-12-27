@@ -34,6 +34,10 @@ final class DriveLibrary {
         return replica
     }
 
+    func replica(forTeamSpaceURI spaceURI: String) -> DriveReplica {
+        replica(for: TeamDriveMetadata.replicaKey(for: spaceURI))
+    }
+
     func changed(_ accountID: String? = nil) {
         changes[accountID ?? "local", default: 0] += 1
     }

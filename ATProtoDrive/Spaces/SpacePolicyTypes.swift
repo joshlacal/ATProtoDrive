@@ -14,7 +14,7 @@ public struct SpaceMemberEntry: Identifiable, Hashable, Sendable {
     }
 }
 
-public struct SpaceGroupRoleGrant: Equatable, Hashable, Sendable {
+public struct SpaceGroupRoleGrant: Equatable, Hashable, Codable, Sendable {
     public let role: String
     public let read: Bool
     public let write: Bool

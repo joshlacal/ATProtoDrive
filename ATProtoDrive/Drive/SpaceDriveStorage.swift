@@ -9,12 +9,14 @@ private actor SpaceVaultCache {
 
 /// One Drive per writer. Only the owner's account can create records. Shared copies
 /// use a separate memberspace and give the recipient read access only.
-struct SpaceDriveStorage: DriveStorage {
+struct SpaceDriveStorage: DriveEncryptedSpaceStorage {
     static let personalType = "blue.catbird.drive.library"
     static let shareType = "blue.catbird.drive.share"
     static let vaultCollection = DriveSpaceVaultDescriptor.collection
     static let revisionCollection = "blue.catbird.drive.revision"
     static let blockCollection = "blue.catbird.drive.block"
+
+    var isAlwaysEncrypted: Bool { false }
 
     struct Record: Sendable {
         let key: String

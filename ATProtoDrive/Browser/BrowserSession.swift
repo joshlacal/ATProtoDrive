@@ -260,7 +260,9 @@ public final class BrowserSession {
     func reconcileDriveFolders(in catalog: DriveCatalog) {
         guard let current = path, current.source.isDrive, current.source == selectedSource else { return }
         func invalid(_ entry: BrowserPath) -> Bool {
-            guard entry.source == current.source, entry.driveShareURI == current.driveShareURI,
+            guard entry.source == current.source,
+                  entry.driveShareURI == current.driveShareURI,
+                  entry.driveTeamSpaceURI == current.driveTeamSpaceURI,
                   let folder = entry.driveFolder else { return false }
             return (try? catalog.folder(folder)) == nil
         }

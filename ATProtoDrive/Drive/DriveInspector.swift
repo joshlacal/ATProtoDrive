@@ -127,6 +127,12 @@ struct DriveInspector: View {
                         }
                     }
                 }
+                if let team = model.teamDrive {
+                    Divider()
+                    TeamDriveInspectorSection(team: team, isEncrypted: model.isEncrypted) {
+                        model.dialog = .encryption
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .disabled(model.busy != nil)
@@ -311,6 +317,95 @@ private struct DriveExcerpt: View {
             guard !Task.isCancelled else { return }
             preview = result
             loading = false
+        }
+    }
+}
+
+private struct TeamDriveInspectorSection: View {
+    let team: TeamDriveMetadata
+    let isEncrypted: Bool
+    let openEncryption: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "person.3.fill")
+                    .foregroundStyle(.secondary)
+                Text("Team Shared Drive")
+                    .font(.headline)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Group Authority DID")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(team.groupDID)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+            }
+
+            if let handle = team.groupHandle, !handle.isEmpty {
+                DriveInfoRow("Group", "@\(handle)")
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Space URI")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text(team.spaceURI)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .lineLimit(2)
+                    .truncationMode(.middle)
+            }
+
+            DriveInfoRow("Visibility", team.publicRead ? "Public Read" : "Private (org.atgrp.policy)")
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Role Grants (org.atgrp.policy)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if team.roleGrants.isEmpty {
+                    Text("No active role grants")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                } else {
+                    ForEach(team.roleGrants, id: \.role) { grant in
+                        HStack(spacing: 6) {
+                            Text(grant.role)
+                                .font(.callout.weight(.medium))
+                            Spacer(minLength: 0)
+                            Text(roleAccessLabel(grant))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                Label(
+                    isEncrypted ? "Labyrinth E2EE Active" : "Labyrinth Vault Required",
+                    systemImage: isEncrypted ? "lock.shield.fill" : "lock.slash"
+                )
+                .font(.callout)
+                .foregroundStyle(isEncrypted ? Color.green : Color.orange)
+                Spacer(minLength: 0)
+                Button("Details…", action: openEncryption)
+                    .buttonStyle(.link)
+            }
+        }
+    }
+
+    private func roleAccessLabel(_ grant: SpaceGroupRoleGrant) -> String {
+        switch (grant.read, grant.write) {
+        case (true, true): return "Read & Write"
+        case (true, false): return "Read Only"
+        case (false, true): return "Write Only"
+        case (false, false):
+            return grant.permissions.isEmpty ? "No access" : grant.permissions.joined(separator: ", ")
         }
     }
 }

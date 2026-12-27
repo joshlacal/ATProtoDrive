@@ -54,6 +54,39 @@ enum DriveSharedAuthClient {
         return try SpaceDriveStorage.personal(client: client, did: did)
     }
 
+    static func makeTeamDriveStorage(
+        spaceURI: String,
+        groupDID: String,
+        accountDID: String,
+        configStore: DriveSharedConfigStore = DriveSharedConfigStore()
+    ) async throws -> TeamDriveStorage {
+        guard let record = configStore.loadAccounts().first(where: { $0.id == accountDID }) else {
+            throw DriveSyncAuthError.accountNotFound
+        }
+        let ref = try SpaceRef(uriString: spaceURI)
+        guard ref.spaceType == DriveV3GroupHost.teamDriveSpaceType, ref.spaceDID == groupDID else {
+            throw DriveError.wrongPolicy
+        }
+        let isCAB = record.authMode == "cab"
+        let client = try await ATProtoClient(
+            oauthConfig: OAuthConfig(
+                clientId: isCAB ? cabClientId : publicClientId,
+                redirectUri: redirectUri,
+                scope: scope
+            ),
+            namespace: namespace(for: accountDID),
+            authMode: isCAB ? .cab(backendURL: cabBackendURL) : .publicOAuth,
+            accessGroup: DriveSharedContainer.keychainAccessGroup,
+            accountSelectionMode: .pinned(did: accountDID)
+        )
+        let (storedDID, _, _) = await client.getActiveAccountInfo()
+        guard storedDID == accountDID else {
+            throw DriveSyncAuthError.authenticationRequired
+        }
+        let calls = DriveV3ClientCalls(client: client, expectedDID: accountDID)
+        return try TeamDriveStorage(space: ref, groupDID: groupDID, calls: calls)
+    }
+
     static func isAuthError(_ error: Error) -> Bool {
         if let auth = error as? DriveSyncAuthError, auth == .authenticationRequired || auth == .accountNotFound {
             return true

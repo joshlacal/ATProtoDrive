@@ -154,6 +154,45 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
                 configStore: configStore,
                 onNotifyChange: notify
             )
+        } else if (domain.userInfo?[DriveDomainDescriptor.userInfoKindKey] as? String) == "team"
+                    || domainID.hasPrefix("team-") {
+            let persisted = configStore.loadConfig().enabledTeamDrives.first {
+                DriveDomainDescriptor.domainRawID(forTeamSpaceURI: $0.spaceURI) == domainID
+            }
+            let resolvedSpaceURI = (domain.userInfo?[DriveDomainDescriptor.userInfoSpaceURIKey] as? String)
+                ?? persisted?.spaceURI
+                ?? ""
+            let resolvedGroupDID = (domain.userInfo?[DriveDomainDescriptor.userInfoGroupDIDKey] as? String)
+                ?? persisted?.groupDID
+                ?? ""
+            let resolvedAccountDID = (domain.userInfo?[DriveDomainDescriptor.userInfoAccountDIDKey] as? String)
+                ?? persisted?.accountDID
+                ?? ""
+            let replicaKey = TeamDriveMetadata.replicaKey(for: resolvedSpaceURI)
+            let replica = DriveReplica(root: DriveSharedContainer.offlineRootURL(), account: replicaKey)
+            self.engine = DriveFileProviderEngine(
+                domainID: domainID,
+                displayName: domain.displayName,
+                backend: .cloud(
+                    accountDID: resolvedAccountDID,
+                    replica: replica,
+                    remoteProvider: {
+                        guard !resolvedSpaceURI.isEmpty, !resolvedGroupDID.isEmpty, !resolvedAccountDID.isEmpty else {
+                            throw DriveSyncAuthError.accountNotFound
+                        }
+                        return try await DriveSharedAuthClient.makeTeamDriveStorage(
+                            spaceURI: resolvedSpaceURI,
+                            groupDID: resolvedGroupDID,
+                            accountDID: resolvedAccountDID,
+                            configStore: configStore
+                        )
+                    },
+                    remoteLockURL: DriveCrossProcessLock.remoteLockURL(forTeamSpaceURI: resolvedSpaceURI)
+                ),
+                stateStore: stateStore,
+                configStore: configStore,
+                onNotifyChange: notify
+            )
         } else {
             let resolvedDID: String = {
                 if let explicit = domain.userInfo?[DriveDomainDescriptor.userInfoAccountDIDKey] as? String,

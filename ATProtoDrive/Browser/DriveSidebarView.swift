@@ -157,6 +157,8 @@ public enum DriveSidebarProjection {
             ("My Drive", "icloud")
         case .sharedDrive:
             ("Shared with Me", "person.2")
+        case .teamDrives:
+            ("Team Drives", "person.3")
         case .overview:
             ("Overview", "house")
         case .publicRecords:

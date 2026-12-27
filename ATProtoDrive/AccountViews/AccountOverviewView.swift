@@ -224,6 +224,13 @@ public struct AccountOverviewView: View {
                 .indigo
             ),
             (
+                .teamDrives,
+                "Team Drives",
+                "Create and browse Labyrinth-encrypted Atmosphere Group shared drives.",
+                "person.3",
+                .teal
+            ),
+            (
                 .publicRecords,
                 "Public Records",
                 "Browse world-readable collections and records stored on your PDS.",

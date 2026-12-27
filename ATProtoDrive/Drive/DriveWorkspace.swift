@@ -35,9 +35,10 @@ struct DriveWorkspace: View {
     @State private var unlockCode = ""
 
     init(session: BrowserSession, refreshToken: Int, storage: any DriveStorage,
-         library: DriveLibrary, queue: TransferQueue, account: AccountStore.Account? = nil, readOnly: Bool = false) {
+         library: DriveLibrary, queue: TransferQueue, account: AccountStore.Account? = nil,
+         readOnly: Bool = false, teamDrive: TeamDriveMetadata? = nil) {
         self.init(session: session, refreshToken: refreshToken,
-                  model: DriveBrowser(storage: storage, library: library, account: account, queue: queue, readOnly: readOnly))
+                  model: DriveBrowser(storage: storage, library: library, account: account, queue: queue, readOnly: readOnly, teamDrive: teamDrive))
     }
 
     init(session: BrowserSession, refreshToken: Int, model: DriveBrowser) {
@@ -47,6 +48,7 @@ struct DriveWorkspace: View {
     }
 
     private var location: String {
+        if let team = model.teamDrive { return team.displayTitle }
         if model.readOnly { return "Shared with Me" }
         if model.account != nil { return "My Drive" }
         return model.library.isSample ? "On My Mac · Sample" : "On My Mac"
@@ -112,7 +114,11 @@ struct DriveWorkspace: View {
             }
         }
         .navigationTitle(location)
-        .navigationSubtitle(model.account?.handle ?? (model.library.isSample ? "Temporary library" : "Local files"))
+        .navigationSubtitle(
+            model.teamDrive.map { $0.groupHandle ?? $0.groupDID }
+                ?? model.account?.handle
+                ?? (model.library.isSample ? "Temporary library" : "Local files")
+        )
         .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
         .focusedSceneValue(\.folderBrowser, model.loaded && model.busy == nil && model.dialog == nil && model.preview == nil ? model : nil)
         .onChange(of: session.driveFindToken) { searching = true }
@@ -133,6 +139,12 @@ struct DriveWorkspace: View {
                 model.onVaultUnlocked = { [weak finderController] accountID in
                     guard let accountID else { return }
                     Task { await finderController?.handleVaultUnlocked(did: accountID) }
+                }
+                model.onTeamLocalChange = { [weak finderController] spaceURI in
+                    finderController?.notifyLocalChange(teamSpaceURI: spaceURI)
+                }
+                model.onTeamVaultUnlocked = { [weak finderController] spaceURI in
+                    Task { await finderController?.handleVaultUnlocked(teamSpaceURI: spaceURI) }
                 }
             }
             await model.load()
@@ -169,7 +181,7 @@ struct DriveWorkspace: View {
                 session.reconcileDriveFolders(in: model.catalog)
             }
         }
-        .onChange(of: model.library.token(model.account?.id)) {
+        .onChange(of: model.library.token(model.libraryKey)) {
             Task { await model.refreshIfNeeded() }
         }
         .onChange(of: model.dialog?.id) { _, dialog in
@@ -196,11 +208,14 @@ struct DriveWorkspace: View {
     }
 
     private var unlockView: some View {
-        ContentUnavailableView {
-            Label("Unlock My Drive", systemImage: "lock.shield")
+        let isTeam = model.teamDrive != nil
+        return ContentUnavailableView {
+            Label(isTeam ? "Unlock \(location)" : "Unlock My Drive", systemImage: "lock.shield")
         } description: {
             VStack(spacing: 12) {
-                Text("This personal Space is end-to-end encrypted with Labyrinth. Enter your 40-character recovery code to unlock it on this Mac.")
+                Text(isTeam
+                     ? "This Team Shared Drive is end-to-end encrypted with Labyrinth. Enter the 40-character recovery code to unlock it on this Mac."
+                     : "This personal Space is end-to-end encrypted with Labyrinth. Enter your 40-character recovery code to unlock it on this Mac.")
                 TextField("XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX", text: $unlockCode)
                     .textFieldStyle(.roundedBorder)
                     .font(.body.monospaced())
@@ -218,7 +233,7 @@ struct DriveWorkspace: View {
             if let label = model.busy {
                 ProgressView(label).controlSize(.small)
             } else {
-                Button("Unlock My Drive") {
+                Button(isTeam ? "Unlock Team Drive" : "Unlock My Drive") {
                     let code = unlockCode
                     model.unlockVault(recoveryCode: code)
                 }
@@ -230,62 +245,50 @@ struct DriveWorkspace: View {
         .onDisappear { unlockCode = "" }
     }
 
+    @ViewBuilder
     private var setup: some View {
-        ContentUnavailableView {
-            Label("Set up My Drive", systemImage: encryptOnSetup ? "lock.icloud" : "icloud")
-        } description: {
-            VStack(spacing: 12) {
-                Text("Create a personal Space for \(model.account?.handle ?? "your account"). Only this account can open it through Drive.")
-                Toggle(isOn: $encryptOnSetup) {
-                    Text("End-to-end encrypt with Labyrinth")
-                        .fontWeight(.medium)
-                }
-                .onChange(of: encryptOnSetup) { _, on in
-                    if !on {
-                        setupRecoveryCode = nil
-                        setupConfirmedSaved = false
-                    }
-                }
-                Text(encryptOnSetup
-                     ? "Every file, folder name, version, and index revision is encrypted before upload. Save the generated recovery code separately — losing it can make your drive unrecoverable."
-                     : "Ordinary Space files are readable by your hosting server.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                if let setupRecoveryCode, encryptOnSetup {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(setupRecoveryCode)
-                            .font(.body.monospaced())
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-                            .textSelection(.enabled)
-                        HStack {
-                            Button("Copy Code", systemImage: "doc.on.doc") {
-                                _ = PasteboardHelper.copyString(setupRecoveryCode)
+        if let team = model.teamDrive {
+            ContentUnavailableView {
+                Label("Initialize Labyrinth Vault", systemImage: "lock.shield")
+            } description: {
+                VStack(spacing: 12) {
+                    Text("“\(team.displayTitle)” is governed by Atmosphere Group \(team.groupDisplayName) (\(team.groupDID)). Initialize its Labyrinth encryption vault to start storing files.")
+                    Text("Every file, folder name, version, and index revision is encrypted on this Mac before upload. Share the 40-character recovery code with authorized team members via a separate secure channel.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    if let setupRecoveryCode {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(setupRecoveryCode)
+                                .font(.body.monospaced())
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                                .textSelection(.enabled)
+                            HStack {
+                                Button("Copy Code", systemImage: "doc.on.doc") {
+                                    _ = PasteboardHelper.copyString(setupRecoveryCode)
+                                }
+                                Spacer()
                             }
-                            Spacer()
+                            Toggle("I saved this 40-character recovery code", isOn: $setupConfirmedSaved)
                         }
-                        Toggle("I saved this 40-character recovery code", isOn: $setupConfirmedSaved)
+                        .frame(maxWidth: 440)
                     }
-                    .frame(maxWidth: 440)
+                    if let error = model.problem { Text(error).foregroundStyle(.red) }
                 }
-                Text("Local files stay on this Mac until you choose to copy them.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                if let error = model.problem { Text(error).foregroundStyle(.red) }
-            }.frame(maxWidth: 460)
-        } actions: {
-            if let label = model.busy {
-                ProgressView(label).controlSize(.small)
-            } else if encryptOnSetup {
-                if let setupRecoveryCode {
-                    Button("Create Encrypted My Drive") {
-                        model.createPersonal(encrypted: true, recoveryCode: setupRecoveryCode)
+                .frame(maxWidth: 460)
+            } actions: {
+                if let label = model.busy {
+                    ProgressView(label).controlSize(.small)
+                } else if let setupRecoveryCode {
+                    Button("Initialize Encrypted Vault") {
+                        model.initializeTeamVault(recoveryCode: setupRecoveryCode)
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!setupConfirmedSaved)
+                    Button("Refresh") { Task { await model.load() } }
                 } else {
-                    Button("Create Encrypted My Drive…") {
+                    Button("Generate Recovery Code…") {
                         do {
                             setupRecoveryCode = try DriveSpaceCipher.generateRecoveryCode()
                             setupConfirmedSaved = false
@@ -294,14 +297,83 @@ struct DriveWorkspace: View {
                         }
                     }
                     .buttonStyle(.borderedProminent)
+                    Button("Refresh") { Task { await model.load() } }
                 }
-                Button("Refresh") { Task { await model.load() } }
-            } else {
-                Button("Create Personal Space") { model.createPersonal(encrypted: false) }.buttonStyle(.borderedProminent)
-                Button("Refresh") { Task { await model.load() } }
             }
+            .onDisappear { setupRecoveryCode = nil }
+        } else {
+            ContentUnavailableView {
+                Label("Set up My Drive", systemImage: encryptOnSetup ? "lock.icloud" : "icloud")
+            } description: {
+                VStack(spacing: 12) {
+                    Text("Create a personal Space for \(model.account?.handle ?? "your account"). Only this account can open it through Drive.")
+                    Toggle(isOn: $encryptOnSetup) {
+                        Text("End-to-end encrypt with Labyrinth")
+                            .fontWeight(.medium)
+                    }
+                    .onChange(of: encryptOnSetup) { _, on in
+                        if !on {
+                            setupRecoveryCode = nil
+                            setupConfirmedSaved = false
+                        }
+                    }
+                    Text(encryptOnSetup
+                         ? "Every file, folder name, version, and index revision is encrypted before upload. Save the generated recovery code separately — losing it can make your drive unrecoverable."
+                         : "Ordinary Space files are readable by your hosting server.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    if let setupRecoveryCode, encryptOnSetup {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(setupRecoveryCode)
+                                .font(.body.monospaced())
+                                .padding(10)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                                .textSelection(.enabled)
+                            HStack {
+                                Button("Copy Code", systemImage: "doc.on.doc") {
+                                    _ = PasteboardHelper.copyString(setupRecoveryCode)
+                                }
+                                Spacer()
+                            }
+                            Toggle("I saved this 40-character recovery code", isOn: $setupConfirmedSaved)
+                        }
+                        .frame(maxWidth: 440)
+                    }
+                    Text("Local files stay on this Mac until you choose to copy them.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    if let error = model.problem { Text(error).foregroundStyle(.red) }
+                }.frame(maxWidth: 460)
+            } actions: {
+                if let label = model.busy {
+                    ProgressView(label).controlSize(.small)
+                } else if encryptOnSetup {
+                    if let setupRecoveryCode {
+                        Button("Create Encrypted My Drive") {
+                            model.createPersonal(encrypted: true, recoveryCode: setupRecoveryCode)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!setupConfirmedSaved)
+                    } else {
+                        Button("Create Encrypted My Drive…") {
+                            do {
+                                setupRecoveryCode = try DriveSpaceCipher.generateRecoveryCode()
+                                setupConfirmedSaved = false
+                            } catch {
+                                model.problem = DriveBrowser.describe(error)
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    Button("Refresh") { Task { await model.load() } }
+                } else {
+                    Button("Create Personal Space") { model.createPersonal(encrypted: false) }.buttonStyle(.borderedProminent)
+                    Button("Refresh") { Task { await model.load() } }
+                }
+            }
+            .onDisappear { setupRecoveryCode = nil }
         }
-        .onDisappear { setupRecoveryCode = nil }
     }
 
     private func banner(_ message: String, failed: Bool, result: DriveItem? = nil) -> some View {
@@ -563,6 +635,7 @@ struct DriveWorkspace: View {
         if model.account == nil { source = section.localSource }
         var path = BrowserPath(source: source)
         if model.readOnly { path.driveShareURI = session.path?.driveShareURI }
+        if let team = model.teamDrive { path.driveTeamSpaceURI = team.spaceURI }
         path.driveFolder = folder
         path.driveSelection = id
         path.driveSection = section.rawValue

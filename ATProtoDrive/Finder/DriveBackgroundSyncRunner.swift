@@ -11,6 +11,7 @@ actor DriveBackgroundSyncRunner {
     let offlineRoot: URL
     let locksRoot: URL
     let storageFactory: @Sendable (String) async throws -> any DriveStorage
+    let teamStorageFactory: @Sendable (DrivePersistedTeamDriveRecord) async throws -> any DriveStorage
     let signalDomain: @Sendable (NSFileProviderDomain) async -> Void
 
     private var consecutiveFailures = 0
@@ -26,6 +27,13 @@ actor DriveBackgroundSyncRunner {
         storageFactory: @escaping @Sendable (String) async throws -> any DriveStorage = { did in
             try await DriveSharedAuthClient.makePersonalStorage(for: did)
         },
+        teamStorageFactory: @escaping @Sendable (DrivePersistedTeamDriveRecord) async throws -> any DriveStorage = { record in
+            try await DriveSharedAuthClient.makeTeamDriveStorage(
+                spaceURI: record.spaceURI,
+                groupDID: record.groupDID,
+                accountDID: record.accountDID
+            )
+        },
         signalDomain: @escaping @Sendable (NSFileProviderDomain) async -> Void = { domain in
             if let manager = NSFileProviderManager(for: domain) {
                 try? await manager.signalEnumerator(for: .workingSet)
@@ -37,6 +45,7 @@ actor DriveBackgroundSyncRunner {
         self.offlineRoot = offlineRoot
         self.locksRoot = locksRoot
         self.storageFactory = storageFactory
+        self.teamStorageFactory = teamStorageFactory
         self.signalDomain = signalDomain
     }
 
@@ -83,6 +92,82 @@ actor DriveBackgroundSyncRunner {
                     replica: replica,
                     remoteProvider: { [storageFactory] in try await storageFactory(did) },
                     remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: did, locksRoot: locksRoot)
+                ),
+                stateStore: stateStore,
+                configStore: configStore,
+                onNotifyChange: { _, _ in }
+            )
+
+            do {
+                let changed = try await engine.syncWithRemote(force: force)
+                let updatedStatus = configStore.loadStatus(for: domainID)
+                if let updatedStatus {
+                    results.append(updatedStatus)
+                }
+                if changed || priorStatus?.state != updatedStatus?.state {
+                    await signalDomain(domain)
+                }
+            } catch DriveError.offlineConflict {
+                if let updatedStatus = configStore.loadStatus(for: domainID) {
+                    results.append(updatedStatus)
+                }
+                if priorStatus?.state != .conflict {
+                    await signalDomain(domain)
+                }
+            } catch {
+                sawTransientFailure = true
+                let updatedStatus = configStore.loadStatus(for: domainID)
+                if let updatedStatus {
+                    results.append(updatedStatus)
+                }
+                if priorStatus?.state != updatedStatus?.state {
+                    await signalDomain(domain)
+                }
+            }
+        }
+
+        for teamRecord in config.enabledTeamDrives.sorted(by: { $0.spaceURI < $1.spaceURI }) {
+            guard !Task.isCancelled else { break }
+            let domain = DriveDomainDescriptor.makeTeamDomain(
+                spaceURI: teamRecord.spaceURI,
+                groupDID: teamRecord.groupDID,
+                accountDID: teamRecord.accountDID,
+                displayName: teamRecord.displayName
+            )
+            let domainID = domain.identifier.rawValue
+            let replica = DriveReplica(
+                root: offlineRoot,
+                account: TeamDriveMetadata.replicaKey(for: teamRecord.spaceURI)
+            )
+            let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
+
+            if config.syncPaused && !force {
+                let pending = (try? await replica.pendingItemIDs().count) ?? 0
+                let status = DriveDomainSyncStatus(
+                    domainID: domainID,
+                    accountDID: teamRecord.accountDID,
+                    displayName: domain.displayName,
+                    state: .paused,
+                    lastCheckedAt: Date(),
+                    lastSyncedAt: configStore.loadStatus(for: domainID)?.lastSyncedAt,
+                    pendingChangesCount: pending,
+                    remoteRevision: try? await replica.baseRevision(),
+                    localGeneration: try? await replica.snapshot()?.catalog.revision
+                )
+                try? configStore.saveStatus(status)
+                results.append(status)
+                continue
+            }
+
+            let priorStatus = configStore.loadStatus(for: domainID)
+            let engine = DriveFileProviderEngine(
+                domainID: domainID,
+                displayName: domain.displayName,
+                backend: .cloud(
+                    accountDID: teamRecord.accountDID,
+                    replica: replica,
+                    remoteProvider: { [teamStorageFactory] in try await teamStorageFactory(teamRecord) },
+                    remoteLockURL: DriveCrossProcessLock.remoteLockURL(forTeamSpaceURI: teamRecord.spaceURI, locksRoot: locksRoot)
                 ),
                 stateStore: stateStore,
                 configStore: configStore,

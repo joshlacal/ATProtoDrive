@@ -126,7 +126,7 @@ actor DriveFileProviderEngine {
             let remote = try await remoteProvider()
             _ = try await replica.sync(
                 with: remote,
-                owner: did,
+                owner: replica.ownerKey,
                 enable: true,
                 downloadAllBlocks: false,
                 waitForLock: .seconds(10)
@@ -1036,7 +1036,7 @@ actor DriveFileProviderEngine {
             do {
                 let result = try await replica.sync(
                     with: remote,
-                    owner: did,
+                    owner: replica.ownerKey,
                     enable: beforeSnap == nil,
                     downloadAllBlocks: existingMode == .fullOffline,
                     waitForLock: .seconds(10)

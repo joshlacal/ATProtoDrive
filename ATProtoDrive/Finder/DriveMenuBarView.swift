@@ -25,7 +25,8 @@ struct DriveMenuBarView: View {
         }
 
         let enabledDIDs = finderController.config.enabledAccountDIDs.sorted()
-        if !enabledDIDs.isEmpty {
+        let enabledTeams = finderController.config.enabledTeamDrives.sorted { $0.displayName < $1.displayName }
+        if !enabledDIDs.isEmpty || !enabledTeams.isEmpty {
             ForEach(enabledDIDs, id: \.self) { did in
                 let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: did)
                 let handle = accountStore.account(for: did)?.handle
@@ -34,6 +35,14 @@ struct DriveMenuBarView: View {
                 let state = finderController.statuses[domainID]?.state ?? .upToDate
 
                 Button("Open \(handle) in Finder (\(state.displayLabel))", systemImage: state.systemImage) {
+                    Task { await finderController.openInFinder(domainID: domainID) }
+                }
+            }
+            ForEach(enabledTeams) { team in
+                let domainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
+                let state = finderController.statuses[domainID]?.state ?? .upToDate
+
+                Button("Open \(team.displayName) in Finder (\(state.displayLabel))", systemImage: state.systemImage) {
                     Task { await finderController.openInFinder(domainID: domainID) }
                 }
             }
@@ -47,7 +56,7 @@ struct DriveMenuBarView: View {
         Button("Sync All Now", systemImage: "arrow.triangle.2.circlepath") {
             Task { await finderController.syncAllNow(accounts: accountStore.accounts) }
         }
-        .disabled(enabledDIDs.isEmpty)
+        .disabled(enabledDIDs.isEmpty && enabledTeams.isEmpty)
 
         Button(finderController.config.syncPaused ? "Resume Background Sync" : "Pause Background Sync",
                systemImage: finderController.config.syncPaused ? "play.fill" : "pause.fill") {

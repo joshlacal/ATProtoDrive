@@ -161,7 +161,7 @@ public struct ContentBrowserView: View {
         if session.selectedSource == .global(.recovery) { return BrowserRefreshAction { activeBackupStore.reload() } }
         if case .account(let did, let destination) = session.selectedSource {
             switch destination {
-            case .drive, .sharedDrive:
+            case .drive, .sharedDrive, .teamDrives:
                 return session.driveRefreshAction
             case .overview:
                 if accountStore.account(for: did) != nil {
@@ -218,6 +218,15 @@ public struct ContentBrowserView: View {
                         if let account = accountStore.account(for: did) {
                             DriveAccountView(account: account, shared: destination == .sharedDrive, session: session,
                                              refreshToken: session.driveRefreshToken, library: driveLibrary, queue: activeTransferQueue)
+                                .id(ObjectIdentifier(account.client))
+                                .id(selectedSource)
+                        } else {
+                            ContentUnavailableView("Account Disconnected", systemImage: "person.crop.circle.badge.exclamationmark")
+                        }
+                    case .teamDrives:
+                        if let account = accountStore.account(for: did) {
+                            TeamDrivesAccountView(account: account, session: session,
+                                                  refreshToken: session.driveRefreshToken, library: driveLibrary, queue: activeTransferQueue)
                                 .id(ObjectIdentifier(account.client))
                                 .id(selectedSource)
                         } else {

@@ -7,29 +7,42 @@ struct DriveFinderSyncSheet: View {
     @State private var working = false
 
     private var domainID: String {
-        finderController.domainID(for: model.account?.id)
+        if let team = model.teamDrive {
+            return finderController.domainID(forTeamSpaceURI: team.spaceURI)
+        }
+        return finderController.domainID(for: model.account?.id)
     }
 
     private var isMounted: Bool {
-        finderController.isMounted(for: model.account?.id)
+        if let team = model.teamDrive {
+            return finderController.isMounted(forTeamSpaceURI: team.spaceURI)
+        }
+        return finderController.isMounted(for: model.account?.id)
     }
 
     private var needsSystemEnablement: Bool {
-        isMounted && finderController.registeredDomainIDs.contains(domainID) && !finderController.isUserEnabled(for: model.account?.id)
+        let userEnabled = model.teamDrive.map { finderController.isUserEnabled(forTeamSpaceURI: $0.spaceURI) }
+            ?? finderController.isUserEnabled(for: model.account?.id)
+        return isMounted && finderController.registeredDomainIDs.contains(domainID) && !userEnabled
     }
 
     private var status: DriveDomainSyncStatus? {
-        finderController.status(for: model.account?.id)
+        if let team = model.teamDrive {
+            return finderController.status(forTeamSpaceURI: team.spaceURI)
+        }
+        return finderController.status(for: model.account?.id)
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label(model.account == nil ? "On My Mac in Finder" : "Finder & Background Sync",
+            Label(model.teamDrive != nil ? "Team Drive in Finder" : (model.account == nil ? "On My Mac in Finder" : "Finder & Background Sync"),
                   systemImage: "folder.badge.gearshape")
                 .font(.title2.bold())
 
-            Text(model.account?.handle ?? "Local ATProtoDrive library")
+            Text(model.teamDrive.map { "\($0.displayTitle) · \($0.groupDID)" } ?? model.account?.handle ?? "Local ATProtoDrive library")
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
 
             if finderController.isDisabled {
                 Text("Finder integration is unavailable in sample and test sessions.")
@@ -78,7 +91,12 @@ struct DriveFinderSyncSheet: View {
                         Button("Open in Finder", systemImage: "folder") {
                             Task { await finderController.openInFinder(domainID: domainID) }
                         }
-                        if model.account != nil {
+                        if let team = model.teamDrive, let account = model.account {
+                            Button("Sync Now", systemImage: "arrow.triangle.2.circlepath") {
+                                Task { await finderController.syncNow(teamDrive: team, account: account) }
+                            }
+                            .disabled(finderController.busyDomainIDs.contains(domainID))
+                        } else if model.account != nil {
                             Button("Sync Now", systemImage: "arrow.triangle.2.circlepath") {
                                 Task { await finderController.syncNow(account: model.account) }
                             }
@@ -174,7 +192,9 @@ struct DriveFinderSyncSheet: View {
                                 .buttonStyle(.borderedProminent)
                             }
                             if status.state == .vaultLocked {
-                                Text("Open My Drive in ATProtoDrive and enter your 40-character Labyrinth recovery code to resume Finder sync.")
+                                Text(model.teamDrive != nil
+                                     ? "Open this Team Drive in ATProtoDrive and enter its 40-character Labyrinth recovery code to resume Finder sync."
+                                     : "Open My Drive in ATProtoDrive and enter your 40-character Labyrinth recovery code to resume Finder sync.")
                                     .font(.callout)
                                     .foregroundStyle(.orange)
                             }
@@ -233,7 +253,9 @@ struct DriveFinderSyncSheet: View {
         working = true
         Task {
             defer { working = false }
-            if let account = model.account {
+            if let team = model.teamDrive, let account = model.account {
+                await finderController.setTeamDriveFinderEnabled(enabled, drive: team, account: account)
+            } else if let account = model.account {
                 await finderController.setAccountFinderEnabled(enabled, account: account)
             } else {
                 await finderController.setLocalDriveEnabled(enabled)

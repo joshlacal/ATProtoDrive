@@ -101,6 +101,16 @@ actor DriveV3Store {
         try remember(keys, code: recoveryCode)
     }
 
+    func lock() throws {
+        unlocked = nil
+        openedParts.removeAll()
+        try vaultStore.removeRecoveryCode(for: space)
+    }
+
+    func storedRecoveryCode() -> String? {
+        vaultStore.recoveryCode(for: space)
+    }
+
     private func remember(_ keys: DriveV3Keys, code: String) throws {
         try vaultStore.setRecoveryCode(code, for: space)
         try vaultStore.setVaultState(.encrypted, for: space)

@@ -384,7 +384,8 @@ extension DriveWorkspace {
 
     private func path(for item: DriveItem) -> String {
         let parent = model.catalog.ancestors(of: item).map(\.name).joined(separator: "  ›  ")
-        return parent.isEmpty ? (model.readOnly ? "Shared copy" : model.account == nil ? "On My Mac" : "My Drive") : parent
+        let root = model.teamDrive?.displayTitle ?? (model.readOnly ? "Shared copy" : model.account == nil ? "On My Mac" : "My Drive")
+        return parent.isEmpty ? root : parent
     }
 
     private var emptyView: some View {
@@ -399,6 +400,8 @@ extension DriveWorkspace {
         }
         let hint: String = switch section {
         case .files where model.readOnly: "Shared copies include only the files selected by the sender."
+        case .files where model.teamDrive != nil:
+            "Drop files and folders here to upload them to this Labyrinth-encrypted Team Shared Drive."
         case .files: model.account == nil
             ? "Drop files and folders here, or choose them in Finder. They stay on this Mac."
             : "Drop files and folders here to upload them to your personal Space."
@@ -523,10 +526,16 @@ private struct DriveFinderStatusButton: View {
 
     var body: some View {
         if let finderController, !finderController.isDisabled {
-            let mounted = finderController.isMounted(for: model.account?.id)
-            let domainID = finderController.domainID(for: model.account?.id)
-            let needsEnable = mounted && finderController.registeredDomainIDs.contains(domainID) && !finderController.isUserEnabled(for: model.account?.id)
-            let syncState = finderController.status(for: model.account?.id)?.state
+            let teamURI = model.teamDrive?.spaceURI
+            let mounted = teamURI.map { finderController.isMounted(forTeamSpaceURI: $0) }
+                ?? finderController.isMounted(for: model.account?.id)
+            let domainID = teamURI.map { finderController.domainID(forTeamSpaceURI: $0) }
+                ?? finderController.domainID(for: model.account?.id)
+            let userEnabled = teamURI.map { finderController.isUserEnabled(forTeamSpaceURI: $0) }
+                ?? finderController.isUserEnabled(for: model.account?.id)
+            let needsEnable = mounted && finderController.registeredDomainIDs.contains(domainID) && !userEnabled
+            let syncState = (teamURI.flatMap { finderController.status(forTeamSpaceURI: $0) }
+                ?? finderController.status(for: model.account?.id))?.state
             if needsEnable {
                 Button {
                     model.dialog = .finderSync

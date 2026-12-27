@@ -51,7 +51,7 @@ struct DriveEncryptionSheet: View {
             revealedCode = nil
             pendingCode = nil
         }
-        .alert("Lock My Drive on this Mac?", isPresented: $confirmingLock) {
+        .alert(model.teamDrive != nil ? "Lock Team Drive on this Mac?" : "Lock My Drive on this Mac?", isPresented: $confirmingLock) {
             Button("Lock on This Mac", role: .destructive) {
                 model.lockVaultLocally()
             }
@@ -63,14 +63,25 @@ struct DriveEncryptionSheet: View {
 
     @ViewBuilder
     private var activeView: some View {
-        Text("Every file, folder name, version history entry, and catalog revision stored in your personal Space is encrypted on this Mac before upload using Labyrinth v1.1 (AES-256-DNDK-GCM) with keyed record identifiers.")
+        Text(model.teamDrive != nil
+             ? "Every file, folder name, version history entry, and catalog revision stored in this Team Shared Drive is encrypted on this Mac before upload using Labyrinth Storage v3. Access policy is governed by the Atmosphere Group (`org.atgrp.policy`) while ciphertext keys stay local."
+             : "Every file, folder name, version history entry, and catalog revision stored in your personal Space is encrypted on this Mac before upload using Labyrinth v1.1 (AES-256-DNDK-GCM) with keyed record identifiers.")
             .foregroundStyle(.secondary)
 
-        if let space = model.spaceStorage {
+        if let encrypted = model.encryptedStorage {
             VStack(alignment: .leading, spacing: 6) {
-                LabeledContent("Suite", value: DriveSpaceVaultDescriptor.suiteName)
+                LabeledContent("Suite", value: model.teamDrive != nil ? "Labyrinth Storage v3" : DriveSpaceVaultDescriptor.suiteName)
+                if let team = model.teamDrive {
+                    LabeledContent("Group Authority") {
+                        Text(team.groupDID)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                }
                 LabeledContent("Space") {
-                    Text(space.spaceURI)
+                    Text(encrypted.spaceURI)
                         .font(.caption.monospaced())
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -90,9 +101,11 @@ struct DriveEncryptionSheet: View {
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
         }
 
-        Text("Shared copies created with Share a Copy are separate restricted Spaces and remain readable by their hosting server.")
-            .font(.callout)
-            .foregroundStyle(.secondary)
+        if model.teamDrive == nil {
+            Text("Shared copies created with Share a Copy are separate restricted Spaces and remain readable by their hosting server.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
 
         Divider()
 
@@ -118,7 +131,9 @@ struct DriveEncryptionSheet: View {
         } else {
             HStack {
                 Button("Reveal Recovery Code", systemImage: "key") {
-                    revealedCode = model.storedRecoveryCode()
+                    Task {
+                        revealedCode = await model.storedRecoveryCode()
+                    }
                 }
                 Spacer()
                 Button("Lock on This Mac…", systemImage: "lock", role: .destructive) {

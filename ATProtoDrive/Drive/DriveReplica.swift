@@ -36,6 +36,7 @@ actor DriveReplica: DriveStorage {
         }
     }
 
+    nonisolated let ownerKey: String
     private let account: String
     private let root: URL
     private let lockURL: URL
@@ -44,6 +45,7 @@ actor DriveReplica: DriveStorage {
     private static let maxBytes = 2 * DriveFormat.maximumIndexBytes + 4096
 
     init(root: URL, account: String) {
+        self.ownerKey = account
         self.account = account
         let key = DriveFormat.digest(Data(account.utf8))
         let directory = root.appending(path: key, directoryHint: .isDirectory)
