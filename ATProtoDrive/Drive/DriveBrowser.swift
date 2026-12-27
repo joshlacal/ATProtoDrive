@@ -217,6 +217,15 @@ final class DriveBrowser {
     @ObservationIgnored private var pendingReload = false
     @ObservationIgnored private var pendingSelection: UUID?
 
+    // Only successful reads and writes describe valid destinations. A temporary
+    // empty catalog during a vault lock or failed load must not reset navigation.
+    private func install(_ latest: DriveCatalog) {
+        catalog = latest
+        if let folder = query.folder, (try? latest.folder(folder)) == nil {
+            query.folder = nil
+        }
+    }
+
     private func refreshVisible() {
         visible = query.results(in: catalog)
         if !selection.isEmpty { selection.formIntersection(Set(visible.map(\.id))) }
@@ -309,8 +318,7 @@ final class DriveBrowser {
             lastToken = generation
             offlineStatus = snapshot?.status
             if offlineStatus?.pending != true { offlineConflict = false }
-            catalog = latest
-            if let id = query.folder, (try? catalog.folder(id)) == nil { query.folder = nil }
+            install(latest)
             loaded = true
             vaultLocked = false
             selectDestination()
@@ -366,7 +374,7 @@ final class DriveBrowser {
             }
             self.isEncrypted = true
             self.vaultLocked = false
-            self.catalog = updated
+            self.install(updated)
             self.library.changed(owner)
             self.lastToken = self.library.token(owner)
             self.onVaultUnlocked?(owner)
@@ -432,7 +440,7 @@ final class DriveBrowser {
     }
 
     func apply(_ change: DriveChange) {
-        catalog = change.catalog
+        install(change.catalog)
         selection = change.selection.intersection(Set(visible.map(\.id)))
         library.changed(account?.id)
         lastToken = library.token(account?.id)
@@ -486,10 +494,9 @@ final class DriveBrowser {
                     return try await replica.sync(with: remote, owner: owner, enable: enable, progress: report)
                 }
                 let changed = self.catalog.revision != result.catalog.revision || self.offlineStatus != result.status
-                self.catalog = result.catalog
+                self.install(result.catalog)
                 self.offlineStatus = result.status
                 self.offlineConflict = false
-                if let id = self.query.folder, (try? self.catalog.folder(id)) == nil { self.query.folder = nil }
                 if changed {
                     self.library.changed(owner)
                     self.lastToken = self.library.token(owner)
@@ -584,10 +591,9 @@ final class DriveBrowser {
     }
 
     func duplicate() {
-        let ids = selection, parent = query.folder
+        let ids = selection
         update("Duplicating") { catalog in
-            let subset = try catalog.projection(of: ids, currentOnly: false)
-            return try catalog.append(subset, into: parent)
+            try catalog.duplicateBesideOriginals(ids)
         }
     }
 

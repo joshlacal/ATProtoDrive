@@ -1,13 +1,79 @@
 import AppKit
 import SwiftUI
 
+/// Build once from the snapshot held by the sheet, including siblings hidden
+/// by the current filter. The catalog still validates the actual save.
+struct DriveNameReview: Sendable {
+    enum Result: Equatable {
+        case empty, unchanged, available, invalid(String), occupied(String)
+    }
+
+    private let taken: Set<String>
+    private let original: String?
+
+    init(catalog: DriveCatalog, folder: UUID?, item: DriveItem? = nil) {
+        // A search result can be at the root even when search began in a subfolder.
+        let parent = if let item { item.parent } else { folder }
+        taken = catalog.occupiedNames(in: parent, ignoring: item?.id)
+        original = item?.name
+    }
+
+    func check(_ name: String) -> Result {
+        guard !name.isEmpty else { return .empty }
+        if let original, original.utf8.elementsEqual(name.utf8) { return .unchanged }
+        do {
+            let unique = try DriveCatalog.uniqueName(name, excluding: taken)
+            return unique == name ? .available : .occupied(unique)
+        } catch {
+            if name == "." || name == ".." { return .invalid("Choose a name other than . or ..") }
+            if name.utf8.count > 255 { return .invalid("Shorten the name to 255 bytes or less.") }
+            if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return .invalid("Enter a name that includes more than spaces.")
+            }
+            return .invalid("Remove slashes, colons and control characters from the name.")
+        }
+    }
+}
+
+/// One directory snapshot per presentation. Even a run of thousands of
+/// numbered copies must not block typing in the name field or document.
+@MainActor @Observable
+final class DriveNameLookup {
+    struct Input: Equatable, Sendable {
+        let name: String
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.name.utf8.elementsEqual(rhs.name.utf8)
+        }
+    }
+
+    @ObservationIgnored private var directory: Task<DriveNameReview, Never>?
+    private var current: (Input, DriveNameReview.Result)?
+
+    func result(for name: String) -> DriveNameReview.Result? {
+        guard let current, current.0 == Input(name: name) else { return nil }
+        return current.1
+    }
+
+    func update(_ input: Input, catalog: DriveCatalog, folder: UUID?, item: DriveItem? = nil) async {
+        let job = directory ?? Task.detached(priority: .userInitiated) {
+            DriveNameReview(catalog: catalog, folder: folder, item: item)
+        }
+        directory = job
+        let names = await job.value
+        guard !Task.isCancelled else { return }
+        let result = await Task.detached(priority: .userInitiated) { names.check(input.name) }.value
+        guard !Task.isCancelled else { return }
+        current = (input, result)
+    }
+}
+
 struct DriveDialogView: View {
     let dialog: DriveDialog
     @Bindable var model: DriveBrowser
     @Environment(BackupStore.self) private var backups
     @State private var name = ""
-    @State private var destination: UUID?
-    @State private var folderFilter = ""
+    @State private var names = DriveNameLookup()
+    @State private var groupItems: [DriveItem] = []
     @FocusState private var nameFocused: Bool
 
     var body: some View {
@@ -55,7 +121,7 @@ struct DriveDialogView: View {
                     case .newFolder: nameEditor(nil)
                     case .group(let ids, let parent): groupEditor(ids, in: parent)
                     case .rename(let item): nameEditor(item)
-                    case .move: move
+                    case .move: DriveMovePicker(model: model)
                     case .versions(let item): versions(item)
                     default: EmptyView()
                     }
@@ -73,18 +139,50 @@ struct DriveDialogView: View {
         Button("Cancel") { model.dialog = nil }.keyboardShortcut(.cancelAction)
     }
 
+    private func nameField(in folder: UUID?, item: DriveItem? = nil) -> some View {
+        let input = DriveNameLookup.Input(name: name)
+        return VStack(alignment: .leading, spacing: 8) {
+            TextField(item == nil ? "Folder name" : "Name", text: $name)
+                .textFieldStyle(.roundedBorder)
+                .focused($nameFocused)
+                .onAppear {
+                    name = item?.name ?? ""
+                    nameFocused = true
+                }
+                .task(id: input) {
+                    await names.update(input, catalog: model.catalog, folder: folder, item: item)
+                }
+                .onChange(of: name) { model.problem = nil }
+            switch names.result(for: name) {
+            case .invalid(let message):
+                Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
+            case .occupied(let suggestion):
+                Label("That name is already in use here.", systemImage: "exclamationmark.circle")
+                HStack(spacing: 12) {
+                    Text(verbatim: suggestion)
+                        .lineLimit(1).truncationMode(.middle).help(suggestion)
+                    Spacer(minLength: 0)
+                    Button("Use Suggestion") {
+                        name = suggestion
+                        nameFocused = true
+                    }
+                    .fixedSize()
+                    .accessibilityHint("Use \(suggestion) without saving yet")
+                }
+            default: EmptyView()
+            }
+        }
+    }
+
     private func groupEditor(_ ids: Set<UUID>, in parent: UUID?) -> some View {
-        let items = model.visible.filter { ids.contains($0.id) }
-        return VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 14) {
             Label("New Folder with Selection", systemImage: "folder.badge.plus").font(.title2.weight(.semibold))
-            TextField("Folder name", text: $name)
-                .textFieldStyle(.roundedBorder).focused($nameFocused)
-                .onAppear { name = ""; nameFocused = true }
+            nameField(in: parent)
             Text(ids.count == 1 ? "Move this item into the new folder" : "Move \(ids.count) items into the new folder")
                 .foregroundStyle(.secondary)
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
-                    ForEach(items) { item in
+                    ForEach(groupItems) { item in
                         HStack(spacing: 8) {
                             DriveIcon(item: item, size: 20)
                             Text(item.name).lineLimit(1).truncationMode(.middle)
@@ -95,14 +193,15 @@ struct DriveDialogView: View {
                 }
                 .padding(10)
             }
-            .frame(height: min(180, CGFloat(items.count) * 28 + 16))
+            .frame(height: min(180, CGFloat(ids.count) * 28 + 16))
+            .onAppear { groupItems = model.visible.filter { ids.contains($0.id) } }
             .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
             HStack {
                 Spacer()
                 cancel
                 Button("Create and Move") { model.group(ids, in: parent, named: name) }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(items.count != ids.count || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(groupItems.count != ids.count || names.result(for: name) != .available)
             }
         }
         .frame(width: 384)
@@ -111,10 +210,7 @@ struct DriveDialogView: View {
     private func nameEditor(_ item: DriveItem?) -> some View {
         Group {
             Text(item == nil ? "New Folder" : "Rename").font(.title2.weight(.semibold))
-            TextField("Name", text: $name)
-                .textFieldStyle(.roundedBorder)
-                .focused($nameFocused)
-                .onAppear { name = item?.name ?? ""; nameFocused = true }
+            nameField(in: model.query.folder, item: item)
             HStack {
                 Spacer()
                 cancel
@@ -129,56 +225,9 @@ struct DriveDialogView: View {
                     }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(names.result(for: name) != .available)
             }
         }.frame(width: 344, alignment: .leading)
-    }
-
-    private var folders: [(item: DriveItem, path: String)] {
-        let catalog = model.catalog
-        return catalog.items.values.compactMap { item -> (DriveItem, String)? in
-            guard item.isFolder, !catalog.isTrashed(item), !model.selection.contains(item.id) else { return nil }
-            let ancestors = catalog.ancestors(of: item)
-            guard !ancestors.contains(where: { model.selection.contains($0.id) }) else { return nil }
-            let path = (ancestors.map(\.name) + [item.name]).joined(separator: "  ›  ")
-            guard folderFilter.isEmpty || path.localizedStandardContains(folderFilter) else { return nil }
-            return (item, path)
-        }.sorted { $0.1.localizedStandardCompare($1.1) == .orderedAscending }
-    }
-
-    private var move: some View {
-        Group {
-            Text("Move to Folder").font(.title2.weight(.semibold))
-            TextField("Find a folder", text: $folderFilter).textFieldStyle(.roundedBorder)
-            List {
-                destinationRow(nil, label: model.account == nil ? "On My Mac" : "My Drive")
-                ForEach(folders, id: \.item.id) { entry in
-                    destinationRow(entry.item.id, label: entry.path)
-                }
-            }.frame(height: 252)
-            HStack {
-                Spacer()
-                cancel
-                Button("Move") {
-                    let selection = model.selection, target = destination
-                    model.update("Moving") { catalog in
-                        try catalog.move(selection, into: target)
-                        return selection
-                    }
-                }.keyboardShortcut(.defaultAction)
-            }
-        }.frame(width: 416, alignment: .leading)
-    }
-
-    private func destinationRow(_ id: UUID?, label: String) -> some View {
-        Button { destination = id } label: {
-            HStack {
-                Image(systemName: id == nil ? "internaldrive" : "folder.fill").foregroundStyle(.tint)
-                Text(label).lineLimit(2)
-                Spacer()
-                if destination == id { Image(systemName: "checkmark").foregroundStyle(.tint) }
-            }.padding(.vertical, 5).contentShape(.rect)
-        }.buttonStyle(.plain)
     }
 
     private func versions(_ item: DriveItem) -> some View {
@@ -227,7 +276,7 @@ final class DriveTextDraft {
     var name: String
     var text: String {
         didSet {
-            if match != nil || noMatch, !oldValue.utf8.elementsEqual(text.utf8) { resetFind() }
+            if !query.isEmpty, !oldValue.utf8.elementsEqual(text.utf8) { resetFind() }
         }
     }
     // The field writes the current value again on Return. Only a new
@@ -238,8 +287,24 @@ final class DriveTextDraft {
     enum FindAction { case show, next, previous }
     private(set) var findRequest = 0
     private(set) var findAction: FindAction = .show
-    private(set) var noMatch = false
+    private(set) var searchRevision = 0
+    private(set) var matchCount: Int?
+    private(set) var matchNumber: Int?
+    @ObservationIgnored private var scan: Task<[Range<String.Index>], Never>?
+    @ObservationIgnored private var navigation: Task<Void, Never>?
+    @ObservationIgnored private var matches = [Range<String.Index>]()
     @ObservationIgnored private var match: Range<String.Index>?
+    private nonisolated static let countLimit = 1_000
+
+    var noMatch: Bool { matchCount == 0 }
+
+    var findStatus: String? {
+        guard let count = matchCount else { return nil }
+        if count == 0 { return "No matches" }
+        if count > Self.countLimit { return "\(Self.countLimit.formatted())+ matches" }
+        if let matchNumber { return "\(matchNumber.formatted()) of \(count.formatted())" }
+        return count == 1 ? "1 match" : "\(count.formatted()) matches"
+    }
 
     init(item: DriveItem?, value: String) {
         self.item = item
@@ -277,22 +342,122 @@ final class DriveTextDraft {
         findRequest &+= 1
     }
 
-    private func resetFind() {
-        match = nil
-        noMatch = false
+    /// Cancel the entire sequence, including earlier key presses still
+    /// waiting for a scan. Closing Find preserves the last completed match.
+    func endFind() {
+        searchRevision &+= 1
+        navigation?.cancel()
+        navigation = nil
+        scan?.cancel()
+        scan = nil
     }
 
-    func find(backwards: Bool = false) -> Range<String.Index>? {
-        guard !query.isEmpty else { return nil }
-        let options: String.CompareOptions = backwards ? [.caseInsensitive, .backwards] : .caseInsensitive
-        let range = backwards
-            ? text.startIndex..<(match?.lowerBound ?? text.endIndex)
-            : (match?.upperBound ?? text.startIndex)..<text.endIndex
-        match = text.range(of: query, options: options, range: range)
-            ?? (match == nil ? nil : text.range(of: query, options: options))
-        noMatch = match == nil
-        return match
+    private func resetFind() {
+        endFind()
+        matches.removeAll(keepingCapacity: true)
+        matchNumber = nil
+        matchCount = nil
+        match = nil
     }
+
+    /// Use the same character boundaries for counting and navigating. A
+    /// UTF-16 substring can be just half of a flag, joined emoji or CRLF.
+    private nonisolated static func ranges(in text: String, query: String) -> [Range<String.Index>] {
+        var result = [Range<String.Index>]()
+        var start = text.startIndex
+        while start < text.endIndex && result.count <= countLimit && !Task.isCancelled {
+            guard let range = text.range(of: query, options: .caseInsensitive, range: start..<text.endIndex),
+                  !range.isEmpty else { break }
+            result.append(range)
+            start = range.upperBound
+        }
+        return result
+    }
+
+    /// The typing preview can race a newer query, an edit, or an immediate Return.
+    func countMatches() async {
+        guard !query.isEmpty, matchCount == nil else { return }
+        let revision = searchRevision
+        let job = scan ?? Task.detached(priority: .userInitiated) { [text, query] in
+            Self.ranges(in: text, query: query)
+        }
+        scan = job
+        let result = await job.value
+        guard !Task.isCancelled, revision == searchRevision, matchCount == nil else { return }
+        scan = nil
+        matches = result
+        matchCount = result.count
+    }
+
+    func find(backwards: Bool = false) async -> Range<String.Index>? {
+        let revision = searchRevision
+        await countMatches()
+        guard !Task.isCancelled, revision == searchRevision, let count = matchCount, count > 0 else { return nil }
+        if count <= Self.countLimit {
+            let index = backwards ? ((matchNumber ?? 1) + count - 2) % count : (matchNumber ?? 0) % count
+            matchNumber = index + 1
+            match = matches[index]
+            return match
+        }
+
+        // A dense document has a bounded count, but every match is reachable.
+        let next = await Task.detached(priority: .userInitiated) { [text, query, match] in
+            let options: String.CompareOptions = backwards ? [.caseInsensitive, .backwards] : .caseInsensitive
+            let range = backwards
+                ? text.startIndex..<(match?.lowerBound ?? text.endIndex)
+                : (match?.upperBound ?? text.startIndex)..<text.endIndex
+            return text.range(of: query, options: options, range: range)
+                ?? (match == nil ? nil : text.range(of: query, options: options))
+        }.value
+        guard !Task.isCancelled, revision == searchRevision else { return nil }
+        match = next
+        return next
+    }
+
+    /// Serialize Return and ⇧⌘G while the initial count is still in flight.
+    @discardableResult
+    func navigateFind(backwards: Bool = false, reveal: @escaping @MainActor (Range<String.Index>) -> Void) -> Task<Void, Never> {
+        let previous = navigation
+        let revision = searchRevision
+        let job = Task {
+            await previous?.value
+            guard !Task.isCancelled, revision == searchRevision,
+                  let range = await find(backwards: backwards),
+                  !Task.isCancelled, revision == searchRevision else { return }
+            reveal(range)
+        }
+        navigation = job
+        return job
+    }
+}
+
+/// TextSelection highlights a match without scrolling the macOS TextEditor
+/// while Find has keyboard focus. Locate just the editor above this background
+/// so that opening several document windows never scrolls an unrelated one.
+private struct DriveFindViewport: NSViewRepresentable {
+    @MainActor
+    final class Target {
+        weak var background: NSView?
+
+        func reveal(_ range: NSRange) {
+            guard let background, let content = background.window?.contentView else { return }
+            let center = NSPoint(x: background.bounds.midX, y: background.bounds.midY)
+            let point = background.convert(center, to: content.superview)
+            guard let editor = content.hitTest(point) as? NSTextView, !editor.isFieldEditor,
+                  let storage = editor.textStorage, NSMaxRange(range) <= storage.length else { return }
+            editor.scrollRangeToVisible(range)
+        }
+    }
+
+    let target: Target
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        target.background = view
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 struct DriveDocumentEditor: View {
@@ -302,6 +467,8 @@ struct DriveDocumentEditor: View {
     @State private var resumeFocus: Field?
     @State private var finding = false
     @State private var selection: TextSelection?
+    @State private var viewport = DriveFindViewport.Target()
+    @State private var names = DriveNameLookup()
     @FocusState private var focus: Field?
     private enum Field { case name, body, find }
 
@@ -312,6 +479,8 @@ struct DriveDocumentEditor: View {
 
     var body: some View {
         @Bindable var draft = draft
+        let input = DriveNameLookup.Input(name: draft.filename)
+        let checked = names.result(for: input.name)
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 if let item = draft.item {
@@ -320,6 +489,9 @@ struct DriveDocumentEditor: View {
                     TextField("Document name", text: $draft.name)
                         .textFieldStyle(.roundedBorder).focused($focus, equals: .name)
                         .accessibilityLabel("Document name")
+                        .task(id: input) {
+                            await names.update(input, catalog: model.catalog, folder: model.query.folder)
+                        }
                         .onSubmit { focus = .body }
                 }
                 Spacer(minLength: 0)
@@ -342,7 +514,12 @@ struct DriveDocumentEditor: View {
                     model.saveText(draft.text, name: draft.filename, id: draft.item?.id)
                 }
                 .buttonStyle(.borderedProminent).keyboardShortcut("s", modifiers: .command)
-                .disabled(!draft.canSave)
+                .disabled(!draft.canSave || (draft.item == nil && checked == nil))
+            }
+            if draft.item == nil, draft.validation == nil, case .occupied(let suggestion) = checked {
+                Label("That name is already in use. Drive will save this as “\(suggestion)”.", systemImage: "doc.on.doc")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .lineLimit(2).truncationMode(.middle).help(suggestion)
             }
             if finding {
                 HStack(spacing: 8) {
@@ -350,22 +527,34 @@ struct DriveDocumentEditor: View {
                         .textFieldStyle(.roundedBorder).focused($focus, equals: .find)
                         .accessibilityLabel("Find in document")
                         .onSubmit { find() }
-                    if draft.noMatch { Text("No matches").foregroundStyle(.secondary) }
+                        .task(id: draft.searchRevision) {
+                            guard !draft.query.isEmpty else { return }
+                            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                            await draft.countMatches()
+                        }
+                    if let status = draft.findStatus {
+                        Text(status)
+                            .monospacedDigit().foregroundStyle(.secondary)
+                            .fixedSize()
+                            .accessibilityLabel(draft.matchNumber == nil ? status : "Match \(status)")
+                    }
                     Group {
                         Button("Previous Match", systemImage: "chevron.up") { find(backwards: true) }
                             .help("Previous Match (⇧⌘G)")
                         Button("Next Match", systemImage: "chevron.down") { find() }
                             .help("Next Match (⌘G or Return)")
                     }
-                    .labelStyle(.iconOnly).disabled(draft.query.isEmpty)
-                    Button("Done") { finding = false; focus = .body }
+                    .labelStyle(.iconOnly).disabled(draft.query.isEmpty || draft.noMatch)
+                    Button("Done") { draft.endFind(); finding = false; focus = .body }
                         .keyboardShortcut(.cancelAction)
                 }
+                .onDisappear { if finding { draft.endFind() } }
             }
             TextEditor(text: $draft.text, selection: $selection)
                 .font(.body.monospaced())
                 .focused($focus, equals: .body)
                 .accessibilityLabel("Document text")
+                .background(DriveFindViewport(target: viewport).allowsHitTesting(false))
                 .scrollContentBackground(.hidden)
                 .padding(10)
                 .background(.background, in: .rect(cornerRadius: 10))
@@ -413,8 +602,9 @@ struct DriveDocumentEditor: View {
     }
 
     private func find(backwards: Bool = false) {
-        if let range = draft.find(backwards: backwards) {
+        draft.navigateFind(backwards: backwards) { range in
             selection = TextSelection(range: range)
+            viewport.reveal(NSRange(range, in: draft.text))
         }
     }
 }
@@ -536,6 +726,152 @@ struct DriveReaderList: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+        }
+    }
+}
+
+/// A selected drive root (folder == nil) is distinct from having made no choice.
+struct DriveMoveTarget: Identifiable, Sendable, Hashable {
+    let folder: UUID?
+    let path: String
+    var id: Self { self }
+
+    static func choices(in catalog: DriveCatalog, selection: Set<UUID>, root: String) -> [Self] {
+        guard let sources = try? catalog.roots(of: selection), !sources.contains(where: catalog.isTrashed) else { return [] }
+        let parents = Set(sources.map(\.parent))
+        let singleLocation = parents.count == 1
+        var targets = catalog.items.values.compactMap { item -> Self? in
+            guard item.isFolder, item.trashedAt == nil, !selection.contains(item.id),
+                  !(singleLocation && parents.contains(item.id)) else { return nil }
+            let ancestors = catalog.ancestors(of: item)
+            guard !ancestors.contains(where: { $0.trashedAt != nil || selection.contains($0.id) }) else { return nil }
+            return Self(folder: item.id, path: (ancestors.map(\.name) + [item.name]).joined(separator: "/"))
+        }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        if !singleLocation || !parents.contains(nil) { targets.insert(Self(folder: nil, path: root), at: 0) }
+        return targets
+    }
+
+    static func filtered(_ targets: [Self], by query: String) -> [Self] {
+        var text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return targets }
+        while text.last == "/" && text != "/" { text.removeLast() }
+        if text.hasPrefix("/") {
+            if text == "/" { return targets.filter { $0.folder == nil } }
+            return targets.filter {
+                $0.folder != nil && ("/" + $0.path).range(of: text, options: [.anchored, .caseInsensitive, .diacriticInsensitive]) != nil
+            }
+        }
+        return targets.filter { $0.path.localizedStandardContains(text) }
+    }
+}
+
+private struct DriveMovePicker: View {
+    @Bindable var model: DriveBrowser
+    @State private var filter = ""
+    @State private var targets: [DriveMoveTarget]?
+    @State private var matches: [DriveMoveTarget] = []
+    @State private var matchedFilter: String?
+    @State private var destination: DriveMoveTarget?
+    @FocusState private var searching: Bool
+
+    private struct Source: Equatable {
+        let revision: Int
+        let selection: Set<UUID>
+    }
+
+    var body: some View {
+        let selection = model.selection
+        let ready = targets != nil && matchedFilter == filter
+        let visible = ready ? matches : []
+        let choice = destination.flatMap { visible.contains($0) ? $0 : nil }
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Move to Folder").font(.title2.weight(.semibold))
+            if selection.count == 1, let id = selection.first, let item = model.catalog.items[id] {
+                Text(item.name).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+            } else {
+                Text("\(selection.count) items selected").foregroundStyle(.secondary)
+            }
+            ScrollViewReader { proxy in
+                VStack(spacing: 8) {
+                    TextField("Find a folder by name or path", text: $filter)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($searching)
+                        .onKeyPress(.return) {
+                            guard let choice else { return .ignored }
+                            move(selection, to: choice)
+                            return .handled
+                        }
+                        .onChange(of: filter) { destination = nil }
+                        .onKeyPress(keys: [.upArrow, .downArrow]) { key in
+                            guard key.modifiers.intersection([.shift, .control, .option, .command]).isEmpty, !visible.isEmpty else { return .ignored }
+                            let down = key.key == .downArrow
+                            let current = choice.flatMap { visible.firstIndex(of: $0) }
+                            let next = current.map { max(0, min(visible.count - 1, $0 + (down ? 1 : -1))) }
+                            let target = visible[next ?? (down ? 0 : visible.count - 1)]
+                            destination = target
+                            proxy.scrollTo(target)
+                            return .handled
+                        }
+                    List(visible, selection: $destination) { target in
+                        Label(target.path, systemImage: target.folder == nil ? "internaldrive" : "folder.fill")
+                            .lineLimit(2).truncationMode(.middle).help(target.path)
+                            .padding(.vertical, 3)
+                    }
+                    .frame(height: 244)
+                    .overlay {
+                        if !ready {
+                            ProgressView()
+                        } else if targets?.isEmpty == true {
+                            ContentUnavailableView("No other folders", systemImage: "folder",
+                                                   description: Text("Create another folder before moving these items."))
+                        } else if visible.isEmpty {
+                            ContentUnavailableView("No matching folders", systemImage: "magnifyingglass",
+                                                   description: Text("Try a different folder name or path."))
+                        }
+                    }
+                }
+            }
+            HStack {
+                Text(choice.map { "To: " + $0.path } ?? "Choose a folder with ↑ or ↓")
+                    .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Button("Cancel") { model.dialog = nil }.keyboardShortcut(.cancelAction)
+                Button("Move") { move(selection, to: choice) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(choice == nil)
+            }
+        }
+        .frame(width: 440)
+        .onAppear { searching = true }
+        .task(id: Source(revision: model.catalog.revision, selection: selection)) {
+            destination = nil
+            matchedFilter = nil
+            targets = nil
+            let catalog = model.catalog
+            let root = model.account == nil ? "On My Mac" : "My Drive"
+            let result = await Task.detached(priority: .userInitiated) {
+                DriveMoveTarget.choices(in: catalog, selection: selection, root: root)
+            }.value
+            guard !Task.isCancelled else { return }
+            targets = result
+        }
+        .task(id: targets == nil ? nil : filter) {
+            guard let targets else { return }
+            let query = filter
+            let result = await Task.detached(priority: .userInitiated) {
+                DriveMoveTarget.filtered(targets, by: query)
+            }.value
+            guard !Task.isCancelled else { return }
+            matches = result
+            matchedFilter = query
+        }
+    }
+
+    private func move(_ selection: Set<UUID>, to choice: DriveMoveTarget?) {
+        guard let choice else { return }
+        model.update("Moving") { catalog in
+            try catalog.move(selection, into: choice.folder)
+            return selection
         }
     }
 }

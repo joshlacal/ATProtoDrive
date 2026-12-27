@@ -193,6 +193,70 @@
         }
 
         @MainActor
+        func testFindScrollsWithoutMovingFocusFromSearch() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let library = DriveLibrary(root: folder.root.appendingPathComponent("Drive"), isSample: true)
+            let model = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+            let text = (1...176).map { line in
+                [79, 154].contains(line) ? "Chapter \(line) — field notes" : "Chapter \(line) — Observations about birds."
+            }.joined(separator: "\n") + "\n"
+            let content = Data(text.utf8)
+            let key = try await library.disk.store(content)
+            let version = DriveVersion(date: Date(), size: Int64(content.count), blocks: [key])
+            let item = DriveItem(name: "Bird guide.txt", kind: .file, versions: [version])
+            let draft = DriveTextDraft(item: item, value: text)
+            let view = NSHostingView(rootView: DriveDocumentEditor(model: model, draft: draft))
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.title = "Edit Text"
+            window.contentView = view
+            window.center()
+            window.orderBack(nil)
+            try await Task.sleep(for: .milliseconds(300))
+            draft.requestFind()
+            draft.query = "field"
+
+            @MainActor func first<T: NSView>(_ type: T.Type, in root: NSView, matching: (T) -> Bool) -> T? {
+                if let field = root as? T, matching(field) { return field }
+                for child in root.subviews {
+                    if let found = first(type, in: child, matching: matching) { return found }
+                }
+                return nil
+            }
+            let deadline = ContinuousClock.now + .seconds(4)
+            while draft.matchCount == nil && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            window.setContentSize(view.fittingSize)
+            XCTAssertEqual(draft.matchCount, 2)
+            let search = try XCTUnwrap(first(NSTextField.self, in: view) { $0.isEditable })
+            let editor = try XCTUnwrap(first(NSTextView.self, in: view) { !$0.isFieldEditor && $0.isEditable })
+            search.selectText(nil)
+            let field = try XCTUnwrap(search.currentEditor())
+            let firstMatch = (text as NSString).range(of: "field")
+            let lastMatch = (text as NSString).range(of: "field", options: .backwards)
+            for (offset, target) in [firstMatch, lastMatch, firstMatch, lastMatch].enumerated() {
+                draft.requestFind(offset == 3 ? .previous : .next)
+                let limit = ContinuousClock.now + .seconds(4)
+                while editor.selectedRange() != target && ContinuousClock.now < limit {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                XCTAssertEqual(editor.selectedRange(), target)
+                // A selected range can be far outside the visible document.
+                let visible = window.convertToScreen(editor.convert(editor.visibleRect, to: nil))
+                let match = editor.firstRect(forCharacterRange: target, actualRange: nil)
+                XCTAssertTrue(visible.intersects(match), "Find selected an offscreen match at step \(offset)")
+                XCTAssertTrue(window.firstResponder === field)
+                XCTAssertTrue(draft.text.utf8.elementsEqual(text.utf8))
+            }
+            try await capture(view, name: "Find in long document")
+        }
+
+        @MainActor
         func testScopedDriveSearch() async throws {
             try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
             let folder = try DriveTestDirectory()
@@ -222,6 +286,26 @@
             window.orderBack(nil)
             try await Task.sleep(for: .milliseconds(450))
             XCTAssertTrue(model.loaded)
+            // A drive-wide search started in Design includes files in other folders.
+            let field = try XCTUnwrap(catalog.items.values.first { $0.name == "Field recordings" })
+            model.query.search = "August"
+            let source = try XCTUnwrap(model.visible.first)
+            XCTAssertEqual(source.parent, field.id)
+            model.selection = [source.id]
+            model.duplicate()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while model.busy != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertNil(model.problem)
+            let copy = try XCTUnwrap(model.selected)
+            XCTAssertNotEqual(copy.id, source.id)
+            XCTAssertEqual(copy.name, "August checklist (2).txt")
+            let saved = try await library.disk.load()
+            XCTAssertEqual(saved.items[copy.id]?.parent, field.id)
+            XCTAssertEqual(saved.revision, catalog.revision + 1)
+            XCTAssertEqual(model.query.folder, design.id)
+            try await capture(view, name: "Duplicate beside original")
+            model.query.search = ""
+
             let sketches = try XCTUnwrap(model.visible.first { $0.name == "Sketches" })
             var nested = path
             nested.driveFolder = sketches.id
@@ -324,7 +408,20 @@
             draft.query = "field"
             window.appearance = NSAppearance(named: .darkAqua)
             window.setContentSize(editor.fittingSize)
+            let countDeadline = ContinuousClock.now + .seconds(4)
+            while draft.matchCount == nil && ContinuousClock.now < countDeadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
             try await capture(editor, name: "Document find")
+            XCTAssertEqual(draft.matchCount, 2)
+            XCTAssertNil(draft.matchNumber)
+            draft.requestFind(.previous)
+            let selectionDeadline = ContinuousClock.now + .seconds(4)
+            while draft.matchNumber == nil && ContinuousClock.now < selectionDeadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try await capture(editor, name: "Document match")
+            XCTAssertEqual(draft.matchNumber, 2)
         }
 
         @MainActor
@@ -358,6 +455,71 @@
             try await capture(view, name: "Compare current")
             window.appearance = NSAppearance(named: .darkAqua)
             try await capture(view, name: "Compare dark")
+        }
+
+        @MainActor
+        func testMoveByKeyboard() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let library = DriveLibrary(root: folder.root.appendingPathComponent("Drive"), isSample: true)
+            try await DriveSample.seed(library.disk)
+            let model = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+            await model.load(synchronize: false)
+            let file = try XCTUnwrap(model.catalog.items.values.first { $0.name == "Site outline.md" })
+            let target = try XCTUnwrap(model.catalog.items.values.first { $0.name == "Sketches" })
+            model.query = DriveQuery(folder: file.parent)
+            model.selection = [file.id]
+            model.dialog = .move
+            let form = DriveDialogView(dialog: .move, model: model)
+                .environment(BackupStore(rootDirectory: folder.root.appendingPathComponent("Backups")))
+            let view = NSHostingView(rootView: form)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.title = "On My Mac · Sample"
+            window.contentView = view
+            window.center()
+            window.orderBack(nil)
+            try await capture(view, name: "Move choices")
+            // A background test host does not always grant the field initial focus.
+            // Target its own editor without bringing the app to the foreground.
+            @MainActor func field(in view: NSView) -> NSTextField? {
+                if let field = view as? NSTextField, field.isEditable { return field }
+                return view.subviews.lazy.compactMap { field(in: $0) }.first
+            }
+            let search = try XCTUnwrap(field(in: view))
+            search.selectText(nil)
+            let editor = try XCTUnwrap(search.currentEditor())
+            XCTAssertTrue(window.firstResponder === editor)
+            func press(_ code: UInt16, _ text: String) throws {
+                let event = try XCTUnwrap(NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: code == 125 ? [.function, .numericPad] : [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code))
+                window.sendEvent(event)
+            }
+            try press(36, "\r")
+            try press(125, "\u{F701}")
+            try await Task.sleep(for: .milliseconds(150))
+            try press(7, "x")
+            try await capture(view, name: "No matching folders")
+            XCTAssertEqual(editor.string, "x")
+            try press(36, "\r")
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertEqual(model.catalog.items[file.id]?.parent, file.parent)
+            try press(51, "\u{7F}")
+            try press(1, "s")
+            try press(40, "k")
+            try await Task.sleep(for: .milliseconds(150))
+            try press(125, "\u{F701}")
+            try await capture(view, name: "Move to Sketches")
+            XCTAssertEqual(editor.string, "sk")
+            try press(36, "\r")
+            try await Task.sleep(for: .milliseconds(450))
+            let saved = try await library.disk.load()
+            XCTAssertEqual(saved.items[file.id]?.parent, target.id)
         }
 
         @MainActor
