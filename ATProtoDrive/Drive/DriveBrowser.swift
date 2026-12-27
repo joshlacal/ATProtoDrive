@@ -256,11 +256,15 @@ final class DriveBrowser {
     private(set) var usage: DriveUsage?
     private(set) var isMeasuringUsage = false
     @ObservationIgnored private var usageTask: Task<Void, Never>?
+    var stage: DriveWorkspaceStage?
+    var popOutPreview: URL?
+    var movePopoverPresented = false
     var preview: URL?
     private(set) var previewDirectory: URL?
     @ObservationIgnored private var preparingPreview = false
     @ObservationIgnored private var pendingPreview: (item: DriveItem, request: UUID)?
     @ObservationIgnored private var previewRead: Task<URL, Error>?
+    var hasActiveEditorStage: Bool { stage?.draft != nil }
     var job: UUID?
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var loadingID = UUID()
@@ -370,7 +374,7 @@ final class DriveBrowser {
     }
 
     func load(synchronize: Bool = true) async {
-        guard busy == nil, dialog == nil else { pendingReload = true; return }
+        guard busy == nil, dialog == nil, !hasActiveEditorStage else { pendingReload = true; return }
         pendingReload = false
         let generation = library.token(account?.id)
         let token = UUID()
@@ -397,7 +401,7 @@ final class DriveBrowser {
                 }
             }
             guard loadingID == token, !Task.isCancelled else { return }
-            guard dialog == nil else { pendingReload = true; return }
+            guard dialog == nil, !hasActiveEditorStage else { pendingReload = true; return }
             lastToken = generation
             offlineStatus = snapshot?.status
             offlineConflicts = snapshot?.status.conflicts ?? []
@@ -412,7 +416,7 @@ final class DriveBrowser {
             }
         } catch {
             guard loadingID == token, !Task.isCancelled else { return }
-            guard dialog == nil else { pendingReload = true; return }
+            guard dialog == nil, !hasActiveEditorStage else { pendingReload = true; return }
             if error as? DriveError == .vaultLocked, account != nil, !readOnly {
                 vaultLocked = true
                 isEncrypted = true
@@ -534,7 +538,9 @@ final class DriveBrowser {
             pendingReload = false
             hiddenResult = nil
             dialog = nil
+            movePopoverPresented = false
             closeStorageLens()
+            closeStage()
             loaded = false
             vaultLocked = true
             isEncrypted = true
@@ -574,7 +580,7 @@ final class DriveBrowser {
             else if syncAfterWrite {
                 syncAfterWrite = false
                 if !catalogLevelOfflineConflict && !Task.isCancelled { sync() }
-            } else if pendingReload && dialog == nil { await load(synchronize: false) }
+            } else if pendingReload && dialog == nil && !hasActiveEditorStage { await load(synchronize: false) }
         }
     }
 
@@ -965,9 +971,10 @@ final class DriveBrowser {
     }
 
     func newTextDocument() {
-        guard canAdd, dialog == nil else { return }
+        guard canAdd, dialog == nil, !hasActiveEditorStage else { return }
         problem = nil
-        dialog = .document(nil, "")
+        invalidateQuickLook()
+        stage = .document(DriveTextDraft(item: nil, value: ""))
     }
 
     func saveTextCopy(_ text: String, name: String) {
@@ -980,6 +987,11 @@ final class DriveBrowser {
             let change = try await DriveFiles.text(text, named: name, parent: parent, catalog: latest, storage: target)
             self.apply(change, reveal: pending)
             if self.hiddenResult == nil { self.notice = "Saved as a separate document" }
+            if case .document(let draft) = self.stage,
+               let savedID = change.selection.first,
+               let savedItem = change.catalog.items[savedID] {
+                draft.markSaved(item: savedItem, value: text)
+            }
             self.dialog = nil
         }
     }
@@ -991,16 +1003,28 @@ final class DriveBrowser {
         run("Saving document") {
             let change = try await DriveFiles.text(text, named: name, parent: folder, catalog: snapshot, storage: target, replacing: id)
             self.apply(change, reveal: pending)
+            if case .document(let draft) = self.stage, draft.item?.id == id {
+                let savedID = id ?? change.selection.first
+                let savedItem = savedID.flatMap { change.catalog.items[$0] }
+                draft.markSaved(item: savedItem, value: text)
+                self.notice = id == nil ? "Document created" : "Version saved"
+            }
             self.dialog = nil
         }
     }
 
     func edit(_ item: DriveItem) {
         guard let version = item.current else { return }
+        invalidateQuickLook()
         run("Reading document") {
             let data = try await DriveFiles.read(version, from: self.storage, maximum: 4 * 1024 * 1024)
-            guard let content = String(data: data, encoding: .utf8) else { throw DriveError.unsupportedFile }
-            self.dialog = .document(item, content)
+            guard let content = String(data: data, encoding: .utf8) else {
+                Task { @MainActor in
+                    self.openInlinePreview(for: item)
+                }
+                return
+            }
+            self.stage = .document(DriveTextDraft(item: item, value: content))
         }
     }
 
@@ -1056,14 +1080,33 @@ final class DriveBrowser {
               busy == nil || preparingPreview else { return false }
         if preview != nil || pendingPreview != nil {
             invalidateQuickLook()
+            if stage?.isQuickPreview == true { stage = nil }
             return true
         }
-        // Quick Look can close via its binding before the dismissal callback runs.
-        if previewDirectory != nil { clearPreview() }
+        return startInlinePreview(for: item)
+    }
+
+    /// Opens or updates the inline Quick-Preview Stage for the given item without toggling it off.
+    func openInlinePreview(for item: DriveItem) {
+        let allowed = isShowingStorageLens ? !catalog.isTrashed(item) : query.section != .trash
+        guard allowed, dialog == nil else { return }
+        if item.isFolder {
+            invalidateQuickLook()
+            stage = .quickPreview(item)
+            return
+        }
+        guard busy == nil || preparingPreview else { return }
+        _ = startInlinePreview(for: item)
+    }
+
+    @discardableResult
+    private func startInlinePreview(for item: DriveItem) -> Bool {
         if let version = item.current, version.size > DriveFormat.maximumQuickLookBytes {
             problem = DriveError.previewTooLarge.localizedDescription
             return false
         }
+        stage = .quickPreview(item)
+        if previewDirectory != nil { clearPreview() }
         pendingPreview = (item, UUID())
         guard !preparingPreview else { return true }
         preparingPreview = true
@@ -1111,6 +1154,12 @@ final class DriveBrowser {
         return true
     }
 
+    func closeStage() {
+        stage = nil
+        popOutPreview = nil
+        invalidateQuickLook()
+    }
+
     private func invalidateQuickLook() {
         pendingPreview = nil
         previewRead?.cancel()
@@ -1119,6 +1168,7 @@ final class DriveBrowser {
 
     func clearPreview() {
         preview = nil
+        popOutPreview = nil
         if let previewDirectory { try? FileManager.default.removeItem(at: previewDirectory) }
         previewDirectory = nil
     }
