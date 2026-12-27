@@ -348,6 +348,35 @@ final class DriveTextDraft {
     }
 }
 
+/// TextSelection highlights a match without scrolling the macOS TextEditor
+/// while Find has keyboard focus. Locate just the editor above this background
+/// so that opening several document windows never scrolls an unrelated one.
+private struct DriveFindViewport: NSViewRepresentable {
+    @MainActor
+    final class Target {
+        weak var background: NSView?
+
+        func reveal(_ range: NSRange) {
+            guard let background, let content = background.window?.contentView else { return }
+            let center = NSPoint(x: background.bounds.midX, y: background.bounds.midY)
+            let point = background.convert(center, to: content.superview)
+            guard let editor = content.hitTest(point) as? NSTextView, !editor.isFieldEditor,
+                  let storage = editor.textStorage, NSMaxRange(range) <= storage.length else { return }
+            editor.scrollRangeToVisible(range)
+        }
+    }
+
+    let target: Target
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        target.background = view
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
 struct DriveDocumentEditor: View {
     let model: DriveBrowser
     @State private var draft: DriveTextDraft
@@ -355,6 +384,7 @@ struct DriveDocumentEditor: View {
     @State private var resumeFocus: Field?
     @State private var finding = false
     @State private var selection: TextSelection?
+    @State private var viewport = DriveFindViewport.Target()
     @State private var navigation: Task<Void, Never>?
     @FocusState private var focus: Field?
     private enum Field { case name, body, find }
@@ -431,6 +461,7 @@ struct DriveDocumentEditor: View {
                 .font(.body.monospaced())
                 .focused($focus, equals: .body)
                 .accessibilityLabel("Document text")
+                .background(DriveFindViewport(target: viewport).allowsHitTesting(false))
                 .scrollContentBackground(.hidden)
                 .padding(10)
                 .background(.background, in: .rect(cornerRadius: 10))
@@ -486,6 +517,7 @@ struct DriveDocumentEditor: View {
             guard !Task.isCancelled, finding, revision == draft.searchRevision else { return }
             if let range = await draft.find(backwards: backwards) {
                 selection = TextSelection(range: range)
+                viewport.reveal(NSRange(range, in: draft.text))
             }
         }
     }
