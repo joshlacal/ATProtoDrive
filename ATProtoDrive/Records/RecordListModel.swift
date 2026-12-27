@@ -121,7 +121,9 @@ public enum BlobFileHelper {
     ) throws -> URL {
         let filename = suggestedFilename(cid: cid, mimeType: mimeType)
         let fileURL = directory.appendingPathComponent(filename)
-        try data.write(to: fileURL, options: .atomic)
+        let standardizedPath = directory.standardizedFileURL.path
+        let isSharedSystemTemp = standardizedPath == "/tmp" || standardizedPath == "/private/tmp"
+        try PrivateFileStorage.writePrivateFile(data, to: fileURL, hardenDirectory: !isSharedSystemTemp)
         return fileURL
     }
 
@@ -138,9 +140,14 @@ public enum BlobFileHelper {
 }
 
 public protocol PasteboardWriting: Sendable {
+    var changeCount: Int { get }
     @discardableResult
     func copyString(_ string: String) -> Bool
     func readString() -> String?
+    @discardableResult
+    func copySecretString(_ string: String, markerTypes: [NSPasteboard.PasteboardType]) -> Int?
+    @discardableResult
+    func clearIfUnchanged(expectedChangeCount: Int) -> Bool
 }
 
 public final class AppKitPasteboard: PasteboardWriting, @unchecked Sendable {
@@ -148,6 +155,10 @@ public final class AppKitPasteboard: PasteboardWriting, @unchecked Sendable {
 
     public init(pasteboard: NSPasteboard = .general) {
         self.pasteboard = pasteboard
+    }
+
+    public var changeCount: Int {
+        pasteboard.changeCount
     }
 
     @discardableResult
@@ -159,21 +170,78 @@ public final class AppKitPasteboard: PasteboardWriting, @unchecked Sendable {
     public func readString() -> String? {
         pasteboard.string(forType: .string)
     }
+
+    @discardableResult
+    public func copySecretString(_ string: String, markerTypes: [NSPasteboard.PasteboardType]) -> Int? {
+        pasteboard.clearContents()
+        let item = NSPasteboardItem()
+        item.setString(string, forType: .string)
+        for markerType in markerTypes {
+            item.setString("", forType: markerType)
+        }
+        guard pasteboard.writeObjects([item]) else {
+            return nil
+        }
+        return pasteboard.changeCount
+    }
+
+    @discardableResult
+    public func clearIfUnchanged(expectedChangeCount: Int) -> Bool {
+        guard pasteboard.changeCount == expectedChangeCount else {
+            return false
+        }
+        pasteboard.clearContents()
+        return true
+    }
 }
 
 public final class InMemoryPasteboard: PasteboardWriting, @unchecked Sendable {
     private var contents: String?
+    private var _changeCount: Int = 0
+    private var _markerTypes: Set<NSPasteboard.PasteboardType> = []
+    private var _failNextWrite: Bool = false
     private let lock = NSLock()
 
     public init(initialContent: String? = nil) {
         self.contents = initialContent
     }
 
+    public var changeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _changeCount
+    }
+
+    public var markerTypes: Set<NSPasteboard.PasteboardType> {
+        lock.lock()
+        defer { lock.unlock() }
+        return _markerTypes
+    }
+
+    public var failNextWrite: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _failNextWrite
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            _failNextWrite = newValue
+        }
+    }
+
     @discardableResult
     public func copyString(_ string: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
+        if _failNextWrite {
+            _failNextWrite = false
+            return false
+        }
+        _changeCount += 1
         self.contents = string
+        self._markerTypes = []
         return true
     }
 
@@ -181,6 +249,69 @@ public final class InMemoryPasteboard: PasteboardWriting, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return contents
+    }
+
+    @discardableResult
+    public func copySecretString(_ string: String, markerTypes: [NSPasteboard.PasteboardType]) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        if _failNextWrite {
+            _failNextWrite = false
+            return nil
+        }
+        _changeCount += 1
+        self.contents = string
+        self._markerTypes = Set(markerTypes)
+        return _changeCount
+    }
+
+    @discardableResult
+    public func clearIfUnchanged(expectedChangeCount: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard _changeCount == expectedChangeCount else {
+            return false
+        }
+        _changeCount += 1
+        self.contents = nil
+        self._markerTypes = []
+        return true
+    }
+}
+
+public enum SecurePasteboard {
+    public static let defaultClearDelay: TimeInterval = 60
+    public static let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+    public static let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+    public static let secretMarkerTypes: [NSPasteboard.PasteboardType] = [concealedType, transientType]
+
+    public typealias Scheduler = @Sendable (_ delay: TimeInterval, _ action: @escaping @Sendable () -> Void) -> Void
+
+    public static let defaultScheduler: Scheduler = { delay, action in
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, delay)) {
+            action()
+        }
+    }
+
+    /// Copies a secret string with concealed and transient markers and schedules a
+    /// `changeCount`-guarded auto-clear after `clearAfter` seconds.
+    /// Returns the pasteboard `changeCount` captured immediately after writing, or `nil` if the write failed.
+    @discardableResult
+    public static func copySecret(
+        _ string: String,
+        clearAfter: TimeInterval = defaultClearDelay,
+        pasteboard: any PasteboardWriting = AppKitPasteboard(),
+        schedule: Scheduler = defaultScheduler
+    ) -> Int? {
+        guard let generation = pasteboard.copySecretString(string, markerTypes: secretMarkerTypes) else {
+            return nil
+        }
+        if clearAfter > 0 {
+            schedule(clearAfter) {
+                _ = pasteboard.clearIfUnchanged(expectedChangeCount: generation)
+            }
+        }
+        return generation
     }
 }
 
@@ -192,6 +323,16 @@ public enum PasteboardHelper {
 
     public static func readString(pasteboard: any PasteboardWriting = AppKitPasteboard()) -> String? {
         pasteboard.readString()
+    }
+
+    @discardableResult
+    public static func copySecret(
+        _ string: String,
+        clearAfter: TimeInterval = SecurePasteboard.defaultClearDelay,
+        pasteboard: any PasteboardWriting = AppKitPasteboard(),
+        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
+    ) -> Int? {
+        SecurePasteboard.copySecret(string, clearAfter: clearAfter, pasteboard: pasteboard, schedule: schedule)
     }
 }
 

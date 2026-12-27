@@ -636,4 +636,49 @@ struct BackupServiceTests {
         reloadedStore.reload()
         #expect(reloadedStore.packages.isEmpty)
     }
+
+    @Test("Private Space backups enforce 0o700 directories, 0o600 files, and isExcludedFromBackup")
+    func testPrivateSpaceBackupEnforcesPrivateStorage() throws {
+        let parentDir = try makeIsolatedTempDirectory(prefix: "ATProtoDrivePrivateBackupTests")
+        defer { try? FileManager.default.removeItem(at: parentDir) }
+        let rootDir = parentDir.appendingPathComponent("PrivateBackups", isDirectory: true)
+
+        let fixture = BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let snapshot = try BackupService.Operations().verifyPublicCAR(fixture.carData, Self.aliceDID)
+        let service = BackupService()
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let spaceURI = "at:space/\(Self.aliceDID)/blue.catbird.drive.library/main"
+
+        let summary = try service.writePackageAtomically(
+            carData: fixture.carData,
+            snapshot: snapshot,
+            accessClassification: .permissionedSpace(spaceURI: spaceURI, writerDID: Self.aliceDID),
+            did: Self.aliceDID,
+            handle: nil,
+            pdsURL: pdsURL,
+            spaceURI: spaceURI,
+            sanitizedBaseName: "space-main",
+            rootDirectory: rootDir
+        )
+
+        let fm = FileManager.default
+        let packageDir = summary.packageURL
+        let carURL = packageDir.appendingPathComponent(BackupManifest.defaultCARFilename)
+        let recordsURL = packageDir.appendingPathComponent(BackupManifest.recordsIndexFilename)
+        let manifestURL = packageDir.appendingPathComponent(BackupManifest.manifestFilename)
+
+        for directory in [rootDir, packageDir] {
+            let mode = try fm.attributesOfItem(atPath: directory.path)[.posixPermissions] as? Int
+            let excluded = try directory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+            #expect(mode == 0o700)
+            #expect(excluded == true)
+        }
+
+        for file in [carURL, recordsURL, manifestURL] {
+            let mode = try fm.attributesOfItem(atPath: file.path)[.posixPermissions] as? Int
+            let excluded = try file.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+            #expect(mode == 0o600)
+            #expect(excluded == true)
+        }
+    }
 }

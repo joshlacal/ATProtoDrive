@@ -1124,4 +1124,95 @@ struct ForeignRepoArchiveLimitTests {
         ForeignArchiveMockURLProtocol.setHandler(Self.makeLargeReadHandler(space: spaceItem.ref, archive: Data(), blob: large))
         #expect(try await model.getBlob(space: spaceItem, repo: memberRepo, cid: cid, account: account) == large)
     }
+
+    @Test("SecurePasteboard marks recovery code copies concealed+transient and auto-clears only when changeCount matches")
+    func testSecurePasteboardRecoveryCodeCopyFlows() {
+        final class CapturedScheduler: @unchecked Sendable {
+            private let lock = NSLock()
+            private var scheduled: [(delay: TimeInterval, action: @Sendable () -> Void)] = []
+
+            var entries: [(delay: TimeInterval, action: @Sendable () -> Void)] {
+                lock.withLock { scheduled }
+            }
+
+            func schedule(_ delay: TimeInterval, _ action: @escaping @Sendable () -> Void) {
+                lock.withLock { scheduled.append((delay, action)) }
+            }
+
+            func runLast() {
+                let action = lock.withLock { scheduled.last?.action }
+                action?()
+            }
+        }
+
+        let recoveryCode = "ABCD-EFGH-IJKL-MNOP-QRST-UVWX-YZ12-3456-7890-ABCD"
+        let copyFlows: [(String, (String, any PasteboardWriting, SecurePasteboard.Scheduler) -> Int?)] = [
+            ("DriveEncryptionSheet", { code, pb, sched in
+                DriveEncryptionSheet.copyRecoveryCode(code, pasteboard: pb, schedule: sched)
+            }),
+            ("DriveWorkspace", { code, pb, sched in
+                DriveWorkspace.copyRecoveryCode(code, pasteboard: pb, schedule: sched)
+            }),
+            ("DriveArchiveSheet", { code, pb, sched in
+                DriveArchiveSheet.copyRecoveryCode(code, pasteboard: pb, schedule: sched)
+            }),
+        ]
+
+        for (_, copyAction) in copyFlows {
+            let pasteboard = InMemoryPasteboard()
+            let scheduler = CapturedScheduler()
+
+            // 1. Copy marks concealed + transient, schedules 60s clear, and clears when unchanged.
+            let generation = copyAction(recoveryCode, pasteboard, { delay, action in
+                scheduler.schedule(delay, action)
+            })
+            #expect(generation != nil)
+            #expect(pasteboard.readString() == recoveryCode)
+            #expect(pasteboard.markerTypes.contains(SecurePasteboard.concealedType))
+            #expect(pasteboard.markerTypes.contains(SecurePasteboard.transientType))
+            #expect(scheduler.entries.count == 1)
+            #expect(scheduler.entries.first?.delay == 60)
+
+            scheduler.runLast()
+            #expect(pasteboard.readString() == nil)
+            #expect(pasteboard.markerTypes.isEmpty)
+
+            // 2. If another copy overwrites the clipboard before expiry, scheduled clear is skipped.
+            let secondGen = copyAction(recoveryCode, pasteboard, { delay, action in
+                scheduler.schedule(delay, action)
+            })
+            #expect(secondGen != nil)
+            #expect(PasteboardHelper.copyString("at://did:plc:alice/app.bsky.feed.post/1", pasteboard: pasteboard))
+            #expect(pasteboard.markerTypes.isEmpty)
+
+            scheduler.runLast()
+            #expect(pasteboard.readString() == "at://did:plc:alice/app.bsky.feed.post/1")
+        }
+    }
+
+    @Test("BlobFileHelper.writeTempFile enforces 0o700 directory, 0o600 file, and isExcludedFromBackup")
+    func testBlobFileHelperWriteTempFilePrivateStorage() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ATProtoDriveBlobTempPrivate-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let payload = Data("private blob preview payload".utf8)
+        let fileURL = try BlobFileHelper.writeTempFile(
+            cid: "bafyprivatetemp123",
+            mimeType: "text/plain",
+            data: payload,
+            directory: dir
+        )
+
+        let dirMode = try FileManager.default.attributesOfItem(atPath: dir.path)[.posixPermissions] as? Int
+        let fileMode = try FileManager.default.attributesOfItem(atPath: fileURL.path)[.posixPermissions] as? Int
+        let dirExcluded = try dir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        let fileExcluded = try fileURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+
+        #expect(dirMode == 0o700)
+        #expect(fileMode == 0o600)
+        #expect(dirExcluded == true)
+        #expect(fileExcluded == true)
+        #expect(try Data(contentsOf: fileURL) == payload)
+    }
 }
