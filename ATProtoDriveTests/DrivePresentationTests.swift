@@ -307,6 +307,19 @@
             XCTAssertEqual(model.query.folder, design.id)
             try await capture(view, name: "Duplicate beside original")
             model.query.search = ""
+            model.query.filter = .documents
+            let priorFile = try XCTUnwrap(model.visible.first)
+            model.selection = [priorFile.id]
+            model.update("Creating folder", adding: true) { try [$0.createFolder(named: "Design notes", parent: design.id)] }
+            let addedDeadline = ContinuousClock.now + .seconds(5)
+            while model.busy != nil, ContinuousClock.now < addedDeadline { try await Task.sleep(for: .milliseconds(10)) }
+            XCTAssertEqual(model.hiddenAddition?.target.name, "Design notes")
+            XCTAssertEqual(model.selection, [priorFile.id])
+            window.setContentSize(NSSize(width: 402, height: 520))
+            try await capture(view, name: "Added outside this view")
+            model.query.clearFilters()
+            XCTAssertNil(model.hiddenAddition)
+            window.setContentSize(NSSize(width: 940, height: 540))
 
             let sketches = try XCTUnwrap(model.visible.first { $0.name == "Sketches" })
             var nested = path
