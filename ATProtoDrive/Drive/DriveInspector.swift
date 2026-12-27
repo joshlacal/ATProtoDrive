@@ -271,9 +271,9 @@ struct DriveItemDetails: View {
                     currentActions
                 }
                 if !model.readOnly {
-                    Button("Version History…", systemImage: "clock.arrow.circlepath") { model.dialog = .versions(item) }
+                    Button("Version History…", systemImage: "clock.arrow.circlepath") { model.openVersionHistory(item) }
                         .buttonStyle(.link)
-                        .help("Save an earlier version to Finder or restore it as a new version")
+                        .help("Compare revisions, save an earlier version to Finder, or restore it as a new version")
                 }
             }
         }

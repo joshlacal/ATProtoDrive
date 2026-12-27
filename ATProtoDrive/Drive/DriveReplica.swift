@@ -40,6 +40,7 @@ actor DriveReplica: DriveStorage {
     private let root: URL
     private let lockURL: URL
     private let disk: DiskDriveStorage
+    private var lastConflictManifest: DriveConflictManifest?
     private var metadata: URL { root.appendingPathComponent("state.json") }
     private static let maxBytes = 2 * DriveFormat.maximumIndexBytes + 4096
 
@@ -100,6 +101,8 @@ actor DriveReplica: DriveStorage {
     }
 
     func snapshot() throws -> Snapshot? { try state()?.snapshot }
+
+    func conflictManifest() -> DriveConflictManifest? { lastConflictManifest }
 
     func syncMode() throws -> SyncMode? { try state()?.effectiveMode }
 
@@ -177,17 +180,55 @@ actor DriveReplica: DriveStorage {
         }
         let shouldDownloadAll = targetMode == .fullOffline
         if let previous, let edits = previous.edits {
-            let merged = try DriveCatalog.merge(base: previous.base, local: edits, remote: latest)
-            return try await exchange(before: previous, latest: latest, merged: merged, remote: remote,
+            let merge = try DriveCatalog.merge(base: previous.base, local: edits, remote: latest)
+            if merge.hasConflicts {
+                lastConflictManifest = DriveConflictManifest(
+                    base: previous.base,
+                    local: edits,
+                    remote: latest,
+                    records: merge.conflicts
+                )
+                throw DriveError.offlineConflict
+            }
+            lastConflictManifest = nil
+            return try await exchange(before: previous, latest: latest, merged: merge.catalog, remote: remote,
                                       mode: targetMode, downloadAllBlocks: shouldDownloadAll, progress: progress)
         }
         if let previous {
-            guard latest.revision >= previous.base.revision,
-                  latest.revision != previous.base.revision || latest == previous.base,
-                  previous.base.items.keys.allSatisfy({ latest.items[$0] != nil }) else { throw DriveError.offlineConflict }
+            let merge = try DriveCatalog.merge(base: previous.base, local: previous.base, remote: latest)
+            if merge.hasConflicts {
+                lastConflictManifest = DriveConflictManifest(
+                    base: previous.base,
+                    local: previous.base,
+                    remote: latest,
+                    records: merge.conflicts
+                )
+                throw DriveError.offlineConflict
+            }
+            lastConflictManifest = nil
         }
         return try await exchange(before: previous, latest: latest, merged: latest, remote: remote,
                                   mode: targetMode, downloadAllBlocks: shouldDownloadAll, progress: progress)
+    }
+
+    /// Resolve per-file offline conflicts without duplicating untouched files.
+    func resolveConflicts(with remote: any DriveStorage, owner: String,
+                          resolutions: [UUID: DriveConflictResolution],
+                          waitForLock: Duration? = nil,
+                          progress: DriveProgress = { _, _ in }) async throws -> Snapshot {
+        guard account == owner else { throw DriveError.accountChanged }
+        let fd = try await lock(wait: waitForLock)
+        defer { close(fd) }
+        guard let previous = try state() else { throw DriveError.offline }
+        let latest = try await remote.load()
+        let localCatalog = previous.edits ?? previous.base
+        let resolved = try DriveCatalog.resolveMerge(base: previous.base, local: localCatalog,
+                                                     remote: latest, resolutions: resolutions)
+        let mode = previous.effectiveMode
+        let snapshot = try await exchange(before: previous, latest: latest, merged: resolved, remote: remote,
+                                          mode: mode, downloadAllBlocks: mode == .fullOffline, progress: progress)
+        lastConflictManifest = nil
+        return snapshot
     }
 
     private func exchange(before: State?, latest: DriveCatalog, merged: DriveCatalog,
@@ -287,8 +328,10 @@ actor DriveReplica: DriveStorage {
         let source = DriveHybridReadable(local: disk, remote: remote)
         _ = try await Self.transferHybrid(contents, from: source, to: library, catalog: local, parent: parent, progress: progress)
         let mode = previous.effectiveMode
-        return try await exchange(before: previous, latest: latest, merged: latest, remote: remote,
-                                  mode: mode, downloadAllBlocks: mode == .fullOffline, progress: progress)
+        let snapshot = try await exchange(before: previous, latest: latest, merged: latest, remote: remote,
+                                          mode: mode, downloadAllBlocks: mode == .fullOffline, progress: progress)
+        lastConflictManifest = nil
+        return snapshot
     }
 
     private static func transferHybrid(_ subset: DriveCatalog, from source: any DriveReadable,
@@ -316,5 +359,6 @@ actor DriveReplica: DriveStorage {
         guard let current = try state() else { throw DriveError.offline }
         guard current.edits == nil else { throw DriveError.pendingChanges }
         try FileManager.default.trashItem(at: root, resultingItemURL: nil)
+        lastConflictManifest = nil
     }
 }

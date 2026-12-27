@@ -34,6 +34,29 @@ struct DriveFinderUpdate: Sendable {
         (incoming.catalog.ancestors(of: row.item).map(\.name) + [row.item.name]).joined(separator: " / ")
     }
 
+    func existingItem(for row: Row) -> DriveItem? {
+        matched[row.id].flatMap { original.items[$0] }
+    }
+
+    private struct ScopedIncomingReadable: DriveReadable {
+        let urls: [URL]
+        let content: any DriveReadable
+
+        func get(_ key: String) async throws -> Data {
+            let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
+            defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
+            return try await content.get(key)
+        }
+    }
+
+    var incomingReadable: any DriveReadable {
+        ScopedIncomingReadable(urls: urls, content: incoming.content)
+    }
+
+    func readIncoming(_ version: DriveVersion, maximum: Int) async throws -> Data {
+        try await DriveFiles.read(version, from: incomingReadable, maximum: maximum)
+    }
+
     static func compare(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog,
                         progress: DriveProgress = { _, _ in }) async throws -> DriveFinderUpdate {
         _ = try catalog.folder(parent)

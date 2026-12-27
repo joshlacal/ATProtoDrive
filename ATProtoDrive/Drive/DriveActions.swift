@@ -94,7 +94,7 @@ extension DriveWorkspace {
                         Button("Add Version…", systemImage: "arrow.up.doc") { model.selection = ids; chooseFiles(replacing: single.id) }
                         Button("Version History…", systemImage: "clock.arrow.circlepath") {
                             model.selection = ids
-                            model.dialog = .versions(single)
+                            model.openVersionHistory(single)
                         }
                     }
                 }

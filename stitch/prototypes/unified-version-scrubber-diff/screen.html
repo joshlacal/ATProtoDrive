@@ -1,0 +1,477 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>ATProtoDrive — Revision Comparison</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "surface-container-highest": "#353437",
+            "on-tertiary-fixed": "#002106",
+            "on-error": "#690005",
+            "on-secondary-fixed-variant": "#004d65",
+            "on-primary-container": "#002957",
+            "on-primary-fixed-variant": "#00468d",
+            "secondary-fixed-dim": "#69d3ff",
+            "on-primary": "#003064",
+            "primary-fixed": "#d6e3ff",
+            "tertiary": "#47e266",
+            "tertiary-container": "#00a73e",
+            "tertiary-fixed": "#6cff82",
+            "on-secondary": "#003546",
+            "on-tertiary": "#003910",
+            "surface-bright": "#39393b",
+            "on-background": "#e4e2e4",
+            "on-tertiary-container": "#00320d",
+            "error": "#ffb4ab",
+            "on-surface-variant": "#c0c6d6",
+            "on-surface": "#e4e2e4",
+            "outline-variant": "#414754",
+            "background": "#131315",
+            "surface-container-high": "#2a2a2c",
+            "error-container": "#93000a",
+            "primary-fixed-dim": "#aac7ff",
+            "tertiary-fixed-dim": "#47e266",
+            "surface-container": "#1f1f21",
+            "inverse-surface": "#e4e2e4",
+            "on-primary-fixed": "#001b3e",
+            "surface": "#131315",
+            "on-secondary-container": "#003040",
+            "secondary": "#69d3ff",
+            "secondary-fixed": "#bee9ff",
+            "secondary-container": "#009fcc",
+            "surface-tint": "#aac7ff",
+            "inverse-on-surface": "#303032",
+            "primary-container": "#3e90ff",
+            "surface-dim": "#131315",
+            "on-error-container": "#ffdad6",
+            "surface-variant": "#353437",
+            "inverse-primary": "#005db8",
+            "surface-container-low": "#1b1b1d",
+            "on-secondary-fixed": "#001f2a",
+            "outline": "#8b91a0",
+            "on-tertiary-fixed-variant": "#00531a",
+            "surface-container-lowest": "#0e0e10",
+            "primary": "#aac7ff"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-lg": "1rem",
+            "gutter": "1rem",
+            "margin": "1.25rem",
+            "space-xl": "1.5rem",
+            "space-md": "0.75rem",
+            "space-sm": "0.5rem",
+            "space-xs": "0.25rem"
+          },
+          "fontFamily": {
+            "body-sm": ["Inter"],
+            "headline-lg": ["Inter"],
+            "code-sm": ["JetBrains Mono"],
+            "body-lg": ["Inter"],
+            "headline-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "code-md": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "label-lg": ["Inter"],
+            "body-md": ["Inter"],
+            "label-md": ["Inter"]
+          },
+          "fontSize": {
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-lg": ["24px", { "lineHeight": "32px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "code-sm": ["11px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "headline-sm": ["15px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-md": ["18px", { "lineHeight": "24px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "code-md": ["12px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "label-sm": ["11px", { "lineHeight": "14px", "letterSpacing": "0.01em", "fontWeight": "500" }],
+            "label-lg": ["13px", { "lineHeight": "18px", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "label-md": ["12px", { "lineHeight": "16px", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 16px;
+      line-height: 1;
+      vertical-align: middle;
+    }
+    .tabular-nums {
+      font-variant-numeric: tabular-nums;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface antialiased selection:bg-primary-container selection:text-on-surface overflow-hidden">
+<div class="flex h-screen w-full min-w-[1024px]">
+<!-- Left Sidebar (240px / w-60, #252527-style surface-container, 1px right hairline) -->
+<aside class="w-60 shrink-0 bg-surface-container border-r border-outline-variant flex flex-col justify-between h-full px-space-md py-space-lg select-none">
+<div class="flex flex-col gap-space-lg">
+<!-- Brand Header -->
+<div class="px-space-sm flex items-center gap-space-sm">
+<div class="w-7 h-7 rounded-lg bg-surface-container-high border border-outline-variant flex items-center justify-center text-secondary">
+<span class="material-symbols-outlined" style="font-variation-settings: 'FILL' 1;">cloud_sync</span>
+</div>
+<div class="min-w-0">
+<div class="font-headline-sm text-headline-sm text-on-surface truncate">ATProtoDrive</div>
+<div class="font-code-sm text-code-sm text-on-surface-variant truncate">did:plc:atprotodrive</div>
+</div>
+</div>
+<!-- On My Mac Section -->
+<div class="flex flex-col gap-space-xs">
+<div class="px-space-sm font-label-sm text-label-sm text-on-surface-variant">On My Mac</div>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant font-label-md text-label-md hover:bg-surface-container-high hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-secondary">desktop_mac</span>
+<span>Desktop</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant font-label-md text-label-md hover:bg-surface-container-high hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-secondary" style="font-variation-settings: 'FILL' 1;">folder</span>
+<span>Documents</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant font-label-md text-label-md hover:bg-surface-container-high hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-secondary" style="font-variation-settings: 'FILL' 1;">folder</span>
+<span>Downloads</span>
+</a>
+</div>
+<!-- My Drive Section -->
+<div class="flex flex-col gap-space-xs">
+<div class="px-space-sm font-label-sm text-label-sm text-on-surface-variant">My Drive</div>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-primary-container/20 text-primary font-label-md text-label-md transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-secondary" style="font-variation-settings: 'FILL' 1;">folder</span>
+<span>Architecture</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant font-label-md text-label-md hover:bg-surface-container-high hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-secondary">folder_shared</span>
+<span>Shared Repositories</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant font-label-md text-label-md hover:bg-surface-container-high hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-secondary">cloud</span>
+<span>Synced Snapshots</span>
+</a>
+</div>
+</div>
+<!-- Sidebar Footer -->
+<div class="flex flex-col gap-space-xs pt-space-md border-t border-outline-variant">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant font-label-md text-label-md hover:bg-surface-container-high hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined">sync</span>
+<span>Sync Status</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant font-label-md text-label-md hover:bg-surface-container-high hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined">settings</span>
+<span>Preferences</span>
+</a>
+</div>
+</aside>
+<!-- Main Workspace Pane -->
+<main class="flex-1 flex flex-col min-w-0 h-full bg-surface-container-low">
+<!-- Top Header Bar -->
+<header class="flex justify-between items-center w-full px-space-lg h-12 bg-surface-container border-b border-outline-variant shrink-0">
+<!-- Left: Compact Breadcrumb -->
+<nav aria-label="Breadcrumb" class="flex items-center gap-1.5 font-label-md text-label-md text-on-surface-variant min-w-0">
+<span class="hover:text-on-surface cursor-pointer truncate">My Drive</span>
+<span class="material-symbols-outlined text-outline text-[14px]">chevron_right</span>
+<span class="hover:text-on-surface cursor-pointer truncate">Architecture</span>
+<span class="material-symbols-outlined text-outline text-[14px]">chevron_right</span>
+<span class="text-on-surface font-code-md text-code-md truncate">sync-notes.md</span>
+</nav>
+<!-- Center: Mode Switcher Segmented Control -->
+<div class="flex items-center bg-surface-container-high p-0.5 rounded-lg border border-outline-variant" role="tablist">
+<button class="mode-btn px-space-md py-1 rounded-[3px] bg-surface-bright text-on-surface font-label-md text-label-md transition-all duration-150" data-mode="version" type="button">Version History</button>
+<button class="mode-btn px-space-md py-1 rounded-[3px] text-on-surface-variant hover:text-on-surface font-label-md text-label-md transition-all duration-150" data-mode="finder" type="button">Finder Update</button>
+<button class="mode-btn px-space-md py-1 rounded-[3px] text-on-surface-variant hover:text-on-surface font-label-md text-label-md transition-all duration-150" data-mode="conflicts" type="button">Offline Conflicts</button>
+</div>
+<!-- Right: Restore commit CTA -->
+<div class="flex items-center gap-space-sm">
+<button class="h-7 px-space-md rounded-lg bg-primary-container text-on-surface font-label-md text-label-md hover:brightness-110 active:scale-[0.98] transition-all duration-150 flex items-center gap-1.5" type="button">
+<span class="material-symbols-outlined text-[15px]">history</span>
+<span>Restore commit</span>
+</button>
+</div>
+</header>
+<!-- Tactile Horizontal Revision Scrubber -->
+<section class="bg-surface-container border-b border-outline-variant px-space-xl py-space-md shrink-0 select-none">
+<div class="relative flex flex-col">
+<!-- Signed Size-Delta Markers -->
+<div class="grid grid-cols-6 text-center mb-1.5">
+<div class="font-code-sm text-code-sm text-tertiary tabular-nums">+2.4 KB</div>
+<div class="font-code-sm text-code-sm text-error tabular-nums">-410 B</div>
+<div class="font-code-sm text-code-sm text-tertiary tabular-nums">+88 B</div>
+<div class="font-code-sm text-code-sm text-tertiary tabular-nums">+1.1 KB</div>
+<div class="font-code-sm text-code-sm text-error tabular-nums">-120 B</div>
+<div class="font-code-sm text-code-sm text-tertiary tabular-nums">+42 B</div>
+</div>
+<!-- Film-strip Track -->
+<div class="relative h-6 bg-surface-container-high rounded-lg border border-outline-variant flex items-center px-4">
+<div class="w-full grid grid-cols-6 items-center relative">
+<!-- Track hairline -->
+<div class="absolute inset-x-0 top-1/2 -translate-y-1/2 h-px bg-outline-variant"></div>
+<!-- Ticks -->
+<button class="scrubber-tick relative z-10 flex justify-center items-center h-5 group" data-tick="0" type="button">
+<span class="w-0.5 h-2.5 bg-outline group-hover:bg-on-surface transition-colors"></span>
+</button>
+<button class="scrubber-tick relative z-10 flex justify-center items-center h-5 group" data-tick="1" type="button">
+<span class="w-0.5 h-2.5 bg-outline group-hover:bg-on-surface transition-colors"></span>
+</button>
+<button class="scrubber-tick relative z-10 flex justify-center items-center h-5 group" data-tick="2" type="button">
+<span class="w-0.5 h-2.5 bg-outline group-hover:bg-on-surface transition-colors"></span>
+</button>
+<button class="scrubber-tick relative z-10 flex justify-center items-center h-5 group" data-tick="3" type="button">
+<span class="w-2.5 h-5 rounded-[2px] bg-primary-container shadow-sm ring-2 ring-primary/40"></span>
+</button>
+<button class="scrubber-tick relative z-10 flex justify-center items-center h-5 group" data-tick="4" type="button">
+<span class="w-0.5 h-2.5 bg-outline group-hover:bg-on-surface transition-colors"></span>
+</button>
+<button class="scrubber-tick relative z-10 flex justify-center items-center h-5 group" data-tick="5" type="button">
+<span class="w-0.5 h-2.5 bg-outline group-hover:bg-on-surface transition-colors"></span>
+</button>
+</div>
+</div>
+<!-- Timestamp Ticks -->
+<div class="grid grid-cols-6 text-center mt-1.5">
+<span class="font-code-sm text-code-sm text-on-surface-variant tabular-nums">10:14 AM</span>
+<span class="font-code-sm text-code-sm text-on-surface-variant tabular-nums">10:42 AM</span>
+<span class="font-code-sm text-code-sm text-on-surface-variant tabular-nums">11:05 AM</span>
+<span class="font-code-sm text-code-sm text-primary font-medium tabular-nums">11:28 AM</span>
+<span class="font-code-sm text-code-sm text-on-surface-variant tabular-nums">11:50 AM</span>
+<span class="font-code-sm text-code-sm text-on-surface-variant tabular-nums">12:15 PM</span>
+</div>
+</div>
+</section>
+<!-- Center Workspace Body -->
+<div class="flex-1 flex min-h-0 overflow-hidden">
+<!-- Left Edge: Slim Non-Alternating Manifest Rail -->
+<aside class="w-72 shrink-0 bg-surface-container-low border-r border-outline-variant flex flex-col overflow-y-auto">
+<div class="px-space-md py-space-sm border-b border-outline-variant flex items-center justify-between">
+<span class="font-label-sm text-label-sm text-on-surface-variant">Manifest</span>
+<span class="font-code-sm text-code-sm text-on-surface-variant tabular-nums">5 items</span>
+</div>
+<div class="flex flex-col divide-y divide-outline-variant/50">
+<!-- Selected Synced File -->
+<div class="px-space-md py-space-sm bg-primary-container/15 flex items-center justify-between cursor-pointer">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="material-symbols-outlined text-secondary">description</span>
+<span class="font-code-md text-code-md text-on-surface truncate">sync-notes.md</span>
+</div>
+<span class="font-code-sm text-code-sm text-tertiary tabular-nums">+1.1 KB</span>
+</div>
+<!-- Conflicting File 1 -->
+<div class="px-space-md py-space-sm hover:bg-surface-container-high/50 flex flex-col gap-space-xs">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="material-symbols-outlined text-error">warning</span>
+<span class="font-code-md text-code-md text-on-surface truncate">did-resolver.ts</span>
+</div>
+<span class="font-code-sm text-code-sm text-error">Conflict</span>
+</div>
+<div class="grid grid-cols-3 bg-surface-container-high p-0.5 rounded-lg border border-outline-variant">
+<button class="conflict-btn py-0.5 rounded-[2px] bg-surface-bright text-on-surface font-label-sm text-label-sm" type="button">Keep Local</button>
+<button class="conflict-btn py-0.5 rounded-[2px] text-on-surface-variant hover:text-on-surface font-label-sm text-label-sm" type="button">Keep Remote</button>
+<button class="conflict-btn py-0.5 rounded-[2px] text-on-surface-variant hover:text-on-surface font-label-sm text-label-sm" type="button">Keep Both</button>
+</div>
+</div>
+<!-- Synced File -->
+<div class="px-space-md py-space-sm hover:bg-surface-container-high/50 flex items-center justify-between cursor-pointer">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="material-symbols-outlined text-secondary" style="font-variation-settings: 'FILL' 1;">folder</span>
+<span class="font-code-md text-code-md text-on-surface-variant truncate">merkle-tree/</span>
+</div>
+<span class="font-code-sm text-code-sm text-on-surface-variant tabular-nums">14 files</span>
+</div>
+<!-- Conflicting File 2 -->
+<div class="px-space-md py-space-sm hover:bg-surface-container-high/50 flex flex-col gap-space-xs">
+<div class="flex items-center justify-between">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="material-symbols-outlined text-error">warning</span>
+<span class="font-code-md text-code-md text-on-surface truncate">car-stream.go</span>
+</div>
+<span class="font-code-sm text-code-sm text-error">Conflict</span>
+</div>
+<div class="grid grid-cols-3 bg-surface-container-high p-0.5 rounded-lg border border-outline-variant">
+<button class="conflict-btn py-0.5 rounded-[2px] text-on-surface-variant hover:text-on-surface font-label-sm text-label-sm" type="button">Keep Local</button>
+<button class="conflict-btn py-0.5 rounded-[2px] bg-surface-bright text-on-surface font-label-sm text-label-sm" type="button">Keep Remote</button>
+<button class="conflict-btn py-0.5 rounded-[2px] text-on-surface-variant hover:text-on-surface font-label-sm text-label-sm" type="button">Keep Both</button>
+</div>
+</div>
+<!-- Synced File -->
+<div class="px-space-md py-space-sm hover:bg-surface-container-high/50 flex items-center justify-between cursor-pointer">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="material-symbols-outlined text-secondary">description</span>
+<span class="font-code-md text-code-md text-on-surface-variant truncate">plc-directory.json</span>
+</div>
+<span class="font-code-sm text-code-sm text-on-surface-variant tabular-nums">0 B</span>
+</div>
+</div>
+</aside>
+<!-- Right of Manifest Rail: Side-by-Side Comparison Frames -->
+<section class="flex-1 grid grid-cols-2 min-w-0 bg-surface overflow-hidden">
+<!-- Left Frame: Previous -->
+<div class="border-r border-outline-variant flex flex-col min-w-0 overflow-hidden">
+<div class="px-space-lg py-space-sm border-b border-outline-variant bg-surface-container-low flex items-center justify-between shrink-0">
+<span class="font-label-md text-label-md text-on-surface-variant">Previous</span>
+<span class="font-code-sm text-code-sm text-on-surface-variant tabular-nums">11:05 AM • bafyreih7...2k9a</span>
+</div>
+<div class="flex-1 overflow-y-auto py-space-sm font-code-md text-code-md select-text">
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">1</span>
+<span class="text-on-surface"># ATProtoDrive Sync Architecture</span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">2</span>
+<span class="text-on-surface-variant"></span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">3</span>
+<span class="text-on-surface">## 1. Repository Commit Graph</span>
+</div>
+<div class="flex px-space-md py-0.5 bg-error-container/25">
+<span class="w-8 shrink-0 text-right pr-space-md text-error tabular-nums select-none">4</span>
+<span class="text-error">- Snapshots are serialized as flat JSON manifests.</span>
+</div>
+<div class="flex px-space-md py-0.5 bg-error-container/25">
+<span class="w-8 shrink-0 text-right pr-space-md text-error tabular-nums select-none">5</span>
+<span class="text-error">- Polling interval defaults to 30s on battery power.</span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">6</span>
+<span class="text-on-surface-variant"></span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">7</span>
+<span class="text-on-surface">## 2. Conflict Resolution</span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">8</span>
+<span class="text-on-surface-variant">When two PDS nodes diverge on the same CID:</span>
+</div>
+<div class="flex px-space-md py-0.5 bg-error-container/25">
+<span class="w-8 shrink-0 text-right pr-space-md text-error tabular-nums select-none">9</span>
+<span class="text-error">- Prompt user immediately via modal dialog.</span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">10</span>
+<span class="text-on-surface-variant"></span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">11</span>
+<span class="text-on-surface">## 3. Local Cache</span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">12</span>
+<span class="text-on-surface-variant">CAR blocks are indexed in SQLite WAL mode.</span>
+</div>
+</div>
+</div>
+<!-- Right Frame: Current -->
+<div class="flex flex-col min-w-0 overflow-hidden">
+<div class="px-space-lg py-space-sm border-b border-outline-variant bg-surface-container-low flex items-center justify-between shrink-0">
+<span class="font-label-md text-label-md text-on-surface">Current</span>
+<span class="font-code-sm text-code-sm text-primary tabular-nums">11:28 AM • bafyreid4...9m3x</span>
+</div>
+<div class="flex-1 overflow-y-auto py-space-sm font-code-md text-code-md select-text">
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">1</span>
+<span class="text-on-surface"># ATProtoDrive Sync Architecture</span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">2</span>
+<span class="text-on-surface-variant"></span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">3</span>
+<span class="text-on-surface">## 1. Repository Commit Graph</span>
+</div>
+<div class="flex px-space-md py-0.5 bg-tertiary-container/15">
+<span class="w-8 shrink-0 text-right pr-space-md text-tertiary tabular-nums select-none">4</span>
+<span class="text-tertiary">+ Snapshots are stored as Merkle Search Tree (MST) roots.</span>
+</div>
+<div class="flex px-space-md py-0.5 bg-tertiary-container/15">
+<span class="w-8 shrink-0 text-right pr-space-md text-tertiary tabular-nums select-none">5</span>
+<span class="text-tertiary">+ Firehose WebSocket stream triggers sub-second deltas.</span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">6</span>
+<span class="text-on-surface-variant"></span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">7</span>
+<span class="text-on-surface">## 2. Conflict Resolution</span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">8</span>
+<span class="text-on-surface-variant">When two PDS nodes diverge on the same CID:</span>
+</div>
+<div class="flex px-space-md py-0.5 bg-tertiary-container/15">
+<span class="w-8 shrink-0 text-right pr-space-md text-tertiary tabular-nums select-none">9</span>
+<span class="text-tertiary">+ Surface inline Keep Local / Keep Remote / Keep Both controls.</span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">10</span>
+<span class="text-on-surface-variant"></span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">11</span>
+<span class="text-on-surface">## 3. Local Cache</span>
+</div>
+<div class="flex px-space-md py-0.5">
+<span class="w-8 shrink-0 text-right pr-space-md text-outline tabular-nums select-none">12</span>
+<span class="text-on-surface-variant">CAR blocks are indexed in SQLite WAL mode.</span>
+</div>
+</div>
+</div>
+</section>
+</div>
+</main>
+</div>
+<script>
+    document.querySelectorAll('.mode-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.mode-btn').forEach(b => {
+          b.classList.remove('bg-surface-bright', 'text-on-surface');
+          b.classList.add('text-on-surface-variant');
+        });
+        btn.classList.add('bg-surface-bright', 'text-on-surface');
+        btn.classList.remove('text-on-surface-variant');
+      });
+    });
+
+    document.querySelectorAll('.conflict-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const group = btn.parentElement;
+        group.querySelectorAll('.conflict-btn').forEach(b => {
+          b.classList.remove('bg-surface-bright', 'text-on-surface');
+          b.classList.add('text-on-surface-variant');
+        });
+        btn.classList.add('bg-surface-bright', 'text-on-surface');
+        btn.classList.remove('text-on-surface-variant');
+      });
+    });
+
+    document.querySelectorAll('.scrubber-tick').forEach(tick => {
+      tick.addEventListener('click', () => {
+        document.querySelectorAll('.scrubber-tick').forEach(t => {
+          t.innerHTML = '<span class="w-0.5 h-2.5 bg-outline group-hover:bg-on-surface transition-colors"></span>';
+        });
+        tick.innerHTML = '<span class="w-2.5 h-5 rounded-[2px] bg-primary-container shadow-sm ring-2 ring-primary/40"></span>';
+      });
+    });
+  </script>
+</body></html>

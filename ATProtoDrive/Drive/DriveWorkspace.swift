@@ -69,7 +69,11 @@ struct DriveWorkspace: View {
             let split = layout.stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
             split {
                 VStack(spacing: 0) {
-                    if model.loaded {
+                    if model.loaded, let comparison = model.comparison {
+                        DriveComparisonCanvas(mode: comparison, location: location, model: model) {
+                            model.closeComparison()
+                        }
+                    } else if model.loaded {
                         fileToolbar
                         Divider()
                         if let problem = model.problem { banner(problem, failed: true) }
@@ -99,7 +103,7 @@ struct DriveWorkspace: View {
                 }
                 .frame(minWidth: DriveInspectorLayout.fileMinimum, maxWidth: .infinity, maxHeight: .infinity)
                 .onGeometryChange(for: Bool.self) { $0.size.width < 640 } action: { compactControls = $0 }
-                if session.isInspectorPresented, model.loaded {
+                if session.isInspectorPresented, model.loaded, model.comparison == nil {
                     Rectangle()
                         .fill(.separator)
                         .frame(width: layout.stacked ? nil : 1, height: layout.stacked ? 1 : nil)
@@ -114,7 +118,7 @@ struct DriveWorkspace: View {
         .navigationTitle(location)
         .navigationSubtitle(model.account?.handle ?? (model.library.isSample ? "Temporary library" : "Local files"))
         .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
-        .focusedSceneValue(\.folderBrowser, model.loaded && model.busy == nil && model.dialog == nil && model.preview == nil ? model : nil)
+        .focusedSceneValue(\.folderBrowser, model.loaded && model.busy == nil && model.dialog == nil && model.comparison == nil && model.preview == nil ? model : nil)
         .onChange(of: session.driveFindToken) { searching = true }
         .focusedSceneValue(\.enclosingFolderSession, canGoUp ? session : nil)
         .onChange(of: session.enclosingFolderToken) {
@@ -174,6 +178,9 @@ struct DriveWorkspace: View {
         }
         .onChange(of: model.dialog?.id) { _, dialog in
             if dialog == nil { Task { await model.refreshIfNeeded() } }
+        }
+        .onChange(of: model.comparison?.id) { _, comparison in
+            if comparison == nil { Task { await model.refreshIfNeeded() } }
         }
         .onDisappear {
             model.clearPreview()

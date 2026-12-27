@@ -76,7 +76,7 @@ enum DriveGridRange {
 
 extension DriveBrowser {
     private var acceptsFileCommands: Bool {
-        loaded && busy == nil && dialog == nil && preview == nil
+        loaded && busy == nil && dialog == nil && comparison == nil && preview == nil
     }
 
     fileprivate var itemToOpen: DriveItem? {
@@ -464,9 +464,16 @@ extension DriveWorkspace {
                     .buttonStyle(.link)
                     .help(model.isEncrypted ? "Labyrinth end-to-end encryption is active for My Drive" : "Encrypt My Drive end-to-end with Labyrinth")
                     Divider().frame(height: 14)
-                    if model.offlineConflict {
-                        Button("Resolve Changes…", systemImage: "exclamationmark.icloud") { model.dialog = .offline }
-                            .buttonStyle(.link)
+                    if model.hasOfflineConflicts {
+                        Button {
+                            model.openOfflineConflicts()
+                        } label: {
+                            let count = model.offlineConflictManifest?.records.count ?? 0
+                            Label(count > 0 ? "Resolve \(count) \(count == 1 ? "Conflict" : "Conflicts")…" : "Resolve Changes…",
+                                  systemImage: "exclamationmark.icloud")
+                                .foregroundStyle(.orange)
+                        }
+                        .buttonStyle(.link)
                     } else if let status = model.offlineStatus {
                         Button(status.pending ? "Changes pending" : "Available offline", systemImage: status.pending ? "icloud.and.arrow.up" : "checkmark.icloud") {
                             model.dialog = .offline

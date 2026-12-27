@@ -17,12 +17,21 @@ actor DriveThumbnails {
     }
 
     static func supports(_ item: DriveItem) -> Bool {
-        guard let version = item.current, (1...Int64(maximumBytes)).contains(version.size) else { return false }
-        return formats.contains(item.fileExtension)
+        guard let version = item.current else { return false }
+        return supports(version: version, fileExtension: item.fileExtension)
+    }
+
+    static func supports(version: DriveVersion, fileExtension: String) -> Bool {
+        (1...Int64(maximumBytes)).contains(version.size) && formats.contains(fileExtension.lowercased())
     }
 
     func image(_ item: DriveItem, from storage: any DriveStorage) async throws -> CGImage? {
-        guard Self.supports(item), let version = item.current else { return nil }
+        guard let version = item.current else { return nil }
+        return try await image(version: version, fileExtension: item.fileExtension, from: storage)
+    }
+
+    func image(version: DriveVersion, fileExtension: String, from storage: any DriveReadable) async throws -> CGImage? {
+        guard Self.supports(version: version, fileExtension: fileExtension) else { return nil }
         try Task.checkCancellation()
         let key = version.blocks.joined() as NSString
         if let hit = cache.object(forKey: key) { return hit }
