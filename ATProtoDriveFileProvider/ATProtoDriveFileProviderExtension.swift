@@ -176,9 +176,13 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
                     replica: replica,
                     remoteProvider: {
                         guard !resolvedDID.isEmpty else { throw DriveSyncAuthError.accountNotFound }
-                        return try await DriveSharedAuthClient.makePersonalStorage(for: resolvedDID, configStore: configStore)
+                        return try await DriveSharedAuthClient.makePersonalStorage(
+                            for: resolvedDID,
+                            configStore: configStore,
+                            acquireAuthLock: false
+                        )
                     },
-                    remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: resolvedDID)
+                    remoteLockURL: DriveCrossProcessLock.authLockURL(forAccountDID: resolvedDID)
                 ),
                 stateStore: stateStore,
                 configStore: configStore,
@@ -207,11 +211,22 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
                 guard let self else { return }
                 if targetDomainID == nil || targetDomainID == domainID {
                     Task {
-                        _ = try? await self.engine.syncWithRemote(force: true)
+                        await self.engine.scheduleBackgroundSync(force: true)
                     }
                 }
             }
             notificationTokens.append(syncToken)
+
+            let authToken = DriveDistributedSignals.observe(DriveDistributedSignals.authResolved) { [weak self] targetDomainID in
+                guard let self else { return }
+                if targetDomainID == nil || targetDomainID == domainID {
+                    Task {
+                        await self.engine.invalidateRemoteStorage()
+                        await self.engine.scheduleBackgroundSync(force: false)
+                    }
+                }
+            }
+            notificationTokens.append(authToken)
 
             let monitor = NWPathMonitor()
             monitor.pathUpdateHandler = { [weak self] path in
@@ -248,6 +263,8 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
             DriveDistributedSignals.removeObserver(token)
         }
         notificationTokens.removeAll()
+        let engine = self.engine
+        Task { await engine.cancelBackgroundSync() }
     }
 
     func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest, completionHandler: @escaping (NSFileProviderItem?, (any Error)?) -> Void) -> Progress {
@@ -411,21 +428,25 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
         completionHandler: @escaping ((any Error)?) -> Void
     ) -> Progress {
         let progress = Progress(totalUnitCount: Int64(max(itemIdentifiers.count, 1)))
+        let progressBox = UncheckedBox(value: progress)
         let perThumbBox = UncheckedBox(value: perThumbnailCompletionHandler)
         let doneBox = UncheckedBox(value: completionHandler)
         let engine = self.engine
         let task = Task {
-            for id in itemIdentifiers {
-                if Task.isCancelled { break }
-                do {
-                    let data = try await engine.fetchThumbnail(for: id, requestedSize: size)
-                    perThumbBox.value(id, data, nil)
-                } catch {
-                    perThumbBox.value(id, nil, error)
-                }
-                progress.completedUnitCount += 1
+            if Task.isCancelled || progressBox.value.isCancelled {
+                doneBox.value(CocoaError(.userCancelled))
+                return
             }
-            doneBox.value(Task.isCancelled ? CocoaError(.userCancelled) : nil)
+            await engine.fetchThumbnails(
+                for: itemIdentifiers,
+                requestedSize: size,
+                maxConcurrency: DriveFileProviderEngine.maxConcurrentThumbnails
+            ) { id, data, error in
+                perThumbBox.value(id, data, error)
+                progressBox.value.completedUnitCount += 1
+            }
+            let cancelled = Task.isCancelled || progressBox.value.isCancelled
+            doneBox.value(cancelled ? CocoaError(.userCancelled) : nil)
         }
         progress.cancellationHandler = { task.cancel() }
         return progress

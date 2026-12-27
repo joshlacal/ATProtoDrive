@@ -137,25 +137,13 @@ struct LabyrinthRecoveryCode: Equatable, Sendable {
     }
 
     /// Extracts a 40-character Labyrinth recovery code from a saved recovery card
-    /// or recovery-kit text file.
+    /// or recovery-kit text file. Requires a recognized grouped (`8x5` or `10x4`)
+    /// or contiguous 40-character token so prose headers (whose letters may happen
+    /// to sum to 40 characters) are never mistaken for a recovery code.
     static func extract(fromFileContents contents: String) -> LabyrinthRecoveryCode? {
-        if let direct = parse(contents) {
-            return direct
-        }
-
-        // Check individual lines first (covers recovery cards, labeled lines, and kit files).
         for rawLine in contents.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty { continue }
-            if let exact = parse(line) {
-                return exact
-            }
-            if let colonIndex = line.firstIndex(of: ":") {
-                let trailing = String(line[line.index(after: colonIndex)...])
-                if let afterLabel = parse(trailing) {
-                    return afterLabel
-                }
-            }
             if let matched = matchGroupedCode(in: line) {
                 return matched
             }

@@ -153,6 +153,10 @@ struct DriveWorkspace: View {
                     guard let accountID else { return }
                     Task { await finderController?.handleVaultUnlocked(did: accountID) }
                 }
+                model.onVaultLocked = { [weak finderController] accountID in
+                    guard let accountID else { return }
+                    await finderController?.handleVaultLocked(did: accountID)
+                }
             }
             await model.load()
             #if DEBUG
