@@ -88,7 +88,11 @@ public enum PublicBrowserFixture {
 }
 
 public actor FixturePublicRepositoryService: PublicRepositoryServing {
-    public init() {}
+    private let fullFirstPage: Bool
+
+    public init(fullFirstPage: Bool = false) {
+        self.fullFirstPage = fullFirstPage
+    }
 
     public func resolve(target: RepositoryTarget) async throws -> ResolvedRepository {
         .init(
@@ -118,6 +122,16 @@ public actor FixturePublicRepositoryService: PublicRepositoryServing {
         }
         switch cursor {
         case nil:
+            // Keep the last row offscreen so a search can start before auto-pagination.
+            if fullFirstPage {
+                let records = (0..<limit).map { index in
+                    RecordRow.fixtureValue(
+                        repository: repository, collection: collection,
+                        rkey: "sample-\(index)", type: collection
+                    )
+                }
+                return .init(records: records, cursor: "fixture-page-2+/=")
+            }
             return .init(records: [
                 .fixtureValue(repository: repository, collection: collection, rkey: "first", type: collection),
                 .fixtureValue(repository: repository, collection: collection, rkey: "second", type: collection)

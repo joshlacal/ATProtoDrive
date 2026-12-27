@@ -128,7 +128,7 @@ private struct ComparisonRows: View {
 
     init(changes: DriveTextChanges) {
         self.changes = changes
-        _showWhitespace = State(initialValue: changes.whitespaceOnly)
+        _showWhitespace = State(initialValue: changes.whitespaceOnly || changes.hasSpacingEdits)
     }
 
     var body: some View {
@@ -142,7 +142,7 @@ private struct ComparisonRows: View {
                     Spacer()
                     Toggle("Changes only", isOn: $changesOnly)
                     Toggle("Show spaces", isOn: $showWhitespace)
-                        .help("Show spaces, tabs and line endings")
+                        .help("Show spaces (·), tabs (→), nonbreaking spaces (⍽) and line endings")
                     if !changes.changedBlocks.isEmpty {
                         if let active {
                             Text("\(active + 1) of \(changes.changedBlocks.count)")
@@ -214,6 +214,15 @@ private struct ComparisonLine: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            if let annotation = row.annotation {
+                Text(verbatim: annotation)
+                    .font(.caption.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 5))
+                    .help("This line looks the same, but its stored characters changed.")
+            }
         }
         .font(.system(.body, design: .monospaced))
         .foregroundStyle(.secondary)
@@ -226,16 +235,8 @@ private struct ComparisonLine: View {
 
     private var accessibleText: String {
         var content = row.text.isEmpty ? "Blank line" : row.text
-        if showWhitespace {
-            switch row.ending {
-            case "\r\n": content += ". Carriage return and line feed"
-            case "\n": content += ". Line feed"
-            case "\r": content += ". Carriage return"
-            case "\u{2028}": content += ". Line separator"
-            case "\u{2029}": content += ". Paragraph separator"
-            default: content += ". No line ending"
-            }
-        }
+        if showWhitespace || row.endingChanged { content += ". \(row.endingName)" }
+        if let scalar = row.alternateSpelling { content += ". Unicode \(scalar)" }
         if let line = row.currentLine {
             return row.added ? "Added line \(line). \(content)" : "Line \(line). \(content)"
         }

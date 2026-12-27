@@ -111,9 +111,12 @@ struct DriveWorkspace: View {
                let brief = model.visible.first(where: { $0.name == "Project brief.txt" }) {
                 model.library.sampleDocument = nil
                 model.selection = [brief.id]
-                if destination == .editor {
+                switch destination {
+                case .editor:
                     model.edit(brief)
-                } else {
+                case .move:
+                    model.dialog = .move
+                case .inspector, .comparison:
                     session.isInspectorPresented = true
                     if destination == .comparison { model.dialog = .compare(brief) }
                 }

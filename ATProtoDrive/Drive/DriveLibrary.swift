@@ -16,7 +16,7 @@ final class DriveLibrary {
     #if DEBUG
     // Consumed once per temporary library. Opening a new window or refreshing
     // a sample must not bring back a sheet the reviewer dismissed.
-    enum SampleDocument: String { case editor, inspector, comparison }
+    enum SampleDocument: String { case editor, inspector, comparison, move }
     @ObservationIgnored var sampleDocument: SampleDocument?
     #endif
 

@@ -50,6 +50,60 @@ struct DriveTextChangesTests {
         }
     }
 
+    @Test func finalNewlineBesideAnAddedLineExplainsBothRows() throws {
+        let before = "Friday\nSandpipers\nGulls"
+        let after = "Thursday\nSandpipers\nGulls\nPuffins"
+        let result = try DriveTextChanges(previous: before, current: after)
+        #expect(!result.whitespaceOnly)
+        #expect(!result.hasSpacingEdits)
+        #expect(result.rows.filter { $0.text == "Gulls" }.map(\.annotation) == ["No line ending", "Line feed"])
+        #expect(result.rows.filter { $0.text != "Gulls" }.allSatisfy { $0.annotation == nil })
+    }
+
+    @Test func windowsLineEndingsAndEquivalentTextHaveDistinctHints() throws {
+        let result = try DriveTextChanges(previous: "Café\r\n", current: "Cafe\u{301}\n")
+        #expect(result.rows.map(\.annotation) == ["Carriage return and line feed · U+00E9", "Line feed · U+0065"])
+        #expect(!result.hasSpacingEdits)
+    }
+
+    @Test func mixedSpacingAndContentEditsDefaultToShowingSpaces() throws {
+        let result = try DriveTextChanges(previous: "First\n\tline \n", current: "Second\n  line\n")
+        #expect(!result.whitespaceOnly)
+        #expect(result.hasSpacingEdits)
+        #expect(result.rows.allSatisfy { $0.annotation == nil })
+    }
+
+    @Test func spacingDoesNotConcealAlternateUnicodeSpellings() throws {
+        let result = try DriveTextChanges(previous: "Café \n", current: "\tCafe\u{301}\n")
+        #expect(result.hasSpacingEdits)
+        #expect(result.rows.map(\.annotation) == ["U+00E9", "U+0065"])
+    }
+
+    @Test func spacingIsVisibleInsideWordsAndAroundNonbreakingSpaces() throws {
+        let result = try DriveTextChanges(previous: "Blue\u{A0}jay\nA\u{2009}B\nOther",
+                                          current: "Blue jay\nAB\nNew")
+        #expect(!result.whitespaceOnly)
+        #expect(result.hasSpacingEdits)
+        #expect(result.rows.filter(\.removed).map { $0.display(showWhitespace: true) } ==
+            ["Blue⍽jay↵", "A⟨U+2009⟩B↵", "Other"])
+        #expect(result.rows.filter(\.added).map { $0.display(showWhitespace: true) } ==
+            ["Blue·jay↵", "AB↵", "New"])
+        #expect(result.rows.allSatisfy { $0.annotation == nil })
+    }
+
+    @Test func uncommonEndingsAreDifferentFromNoEnding() throws {
+        let result = try DriveTextChanges(previous: "a\u{0B}b\u{0C}c\u{85}", current: "a\nb\nc")
+        #expect(result.rows.filter(\.removed).map(\.annotation) == ["Vertical tab", "Form feed", "Next line"])
+        #expect(result.rows.filter(\.removed).map { $0.display(showWhitespace: true) } == ["a␋", "b␌", "c⟨NEL⟩"])
+        #expect(result.rows.last?.annotation == "No line ending")
+    }
+
+    @Test func repeatedWordsFromDifferentEditsAreNeverPaired() throws {
+        let result = try DriveTextChanges(previous: "Gulls\nOne\nTwo\n", current: "One\nTwo\nGulls")
+        #expect(result.changedBlocks.count == 2)
+        #expect(result.rows.allSatisfy { $0.annotation == nil })
+    }
+
     @Test func whitespaceAndLineEndingsAreVisible() throws {
         let result = try DriveTextChanges(previous: "text \t\r\n", current: "text\n")
         #expect(result.whitespaceOnly)

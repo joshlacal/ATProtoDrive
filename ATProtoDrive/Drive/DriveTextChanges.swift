@@ -16,17 +16,55 @@ struct DriveTextChanges: Sendable {
         let text: String
         let ending: String
 
+        fileprivate(set) var endingChanged = false
+        fileprivate(set) var alternateSpelling: String?
+
+        var endingName: String {
+            switch ending {
+            case "\r\n": return "Carriage return and line feed"
+            case "\n": return "Line feed"
+            case "\r": return "Carriage return"
+            case "\u{000B}": return "Vertical tab"
+            case "\u{000C}": return "Form feed"
+            case "\u{0085}": return "Next line"
+            case "\u{2028}": return "Line separator"
+            case "\u{2029}": return "Paragraph separator"
+            default: return "No line ending"
+            }
+        }
+
+        var annotation: String? {
+            let parts = [endingChanged ? endingName : nil, alternateSpelling].compactMap { $0 }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }
+
         var added: Bool { previousLine == nil }
         var removed: Bool { currentLine == nil }
         var changed: Bool { added || removed }
 
         func display(showWhitespace: Bool) -> String {
             guard showWhitespace else { return text.isEmpty ? " " : text }
-            let visible = text.replacingOccurrences(of: " ", with: "·").replacingOccurrences(of: "\t", with: "→")
+            var visible = ""
+            for scalar in text.unicodeScalars {
+                switch scalar {
+                case " ": visible += "·"
+                case "\t": visible += "→"
+                case "\u{00A0}": visible += "⍽"
+                default:
+                    if scalar.properties.isWhitespace {
+                        visible += String(format: "⟨U+%04X⟩", scalar.value)
+                    } else {
+                        visible.unicodeScalars.append(scalar)
+                    }
+                }
+            }
             switch ending {
             case "\n": return visible + "↵"
             case "\r\n": return visible + "␍↵"
             case "\r": return visible + "␍"
+            case "\u{000B}": return visible + "␋"
+            case "\u{000C}": return visible + "␌"
+            case "\u{0085}": return visible + "⟨NEL⟩"
             case "\u{2028}": return visible + "␤"
             case "\u{2029}": return visible + "¶"
             default: return visible
@@ -39,6 +77,40 @@ struct DriveTextChanges: Sendable {
     let removals: Int
     let changedBlocks: [Int]
     let whitespaceOnly: Bool
+    let hasSpacingEdits: Bool
+
+    /// Pair lines within a single edit, never across unchanged context. Grouping
+    /// uses Swift's canonical text equality, while the actual diff uses exact bytes.
+    private static func explainHiddenChanges(in rows: inout [Row], blocks: [Int]) -> Bool {
+        var spacing = false
+        for start in blocks {
+            let changed = rows.indices[start...].prefix { rows[$0].changed }
+            let groups = Dictionary(grouping: changed) { index in
+                rows[index].text.filter { !$0.isWhitespace }
+            }
+            for group in groups.values {
+                let removed = group.filter { rows[$0].removed }
+                let added = group.filter { rows[$0].added }
+                for (left, right) in zip(removed, added) {
+                    let old = rows[left]
+                    let new = rows[right]
+                    if old.ending != new.ending {
+                        rows[left].endingChanged = true
+                        rows[right].endingChanged = true
+                    }
+                    if old.text != new.text { spacing = true }
+                    // Spacing and the scalar spelling of a letter may both change.
+                    let oldLetters = old.text.unicodeScalars.lazy.filter { !$0.properties.isWhitespace }
+                    let newLetters = new.text.unicodeScalars.lazy.filter { !$0.properties.isWhitespace }
+                    if let different = zip(oldLetters, newLetters).first(where: { $0 != $1 }) {
+                        rows[left].alternateSpelling = String(format: "U+%04X", different.0.value)
+                        rows[right].alternateSpelling = String(format: "U+%04X", different.1.value)
+                    }
+                }
+            }
+        }
+        return spacing
+    }
 
     /// Limit both the longest line rendered by Text and the worst case for
     /// CollectionDifference. Never compare only a prefix when either bound fails.
@@ -106,6 +178,7 @@ struct DriveTextChanges: Sendable {
                 right += 1
             }
         }
+        hasSpacingEdits = Self.explainHiddenChanges(in: &rows, blocks: blocks)
         self.rows = rows
         insertions = added.count
         removals = removed.count
