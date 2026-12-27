@@ -68,6 +68,35 @@ final class BrowserFixtureScene {
 @Suite("Public browser fixture")
 struct PublicBrowserFixtureTests {
     @MainActor
+    @Test("The Public Files sample can follow a reference and return to its selected JPEG")
+    func publicFilesReturn() async throws {
+        let store = PublicRepositoryStore(
+            service: FixturePublicRepositoryService(), blobService: FixturePublicBlobService()
+        )
+        let session = BrowserSession()
+        try await PublicBrowserFixture.bootstrap(
+            session: session, repositoryStore: store,
+            recentRepositoryStore: RecentRepositoryStore(persistence: MemoryRecentRepositoryPersistence()),
+            showPublicFiles: true
+        )
+        let files = try #require(store.blobStore())
+        let photo = try #require(files.snapshot.blobs.first { $0.mimeType == "image/jpeg" })
+        #expect(files.snapshot.blobs.count == 3)
+        #expect(files.references(to: photo.locator).map { $0.record.rkey }.sorted() == ["first", "third"])
+        #expect(session.isInspectorPresented)
+        #expect(session.primarySelection == .blob(photo.locator))
+        #expect(session.publicFileSearch == "mime:image/jpeg")
+        await PublicRepositoryOpenCoordinator.openCollection("app.bsky.feed.post", store: store, session: session)
+        #expect(session.path?.repositoryDestination == .records)
+        #expect(session.searchQuery == SearchQuery())
+        session.goBack()
+        #expect(session.path?.repositoryDestination == .files)
+        #expect(session.publicFileSearch == "mime:image/jpeg")
+        #expect(session.restorePublicFileSelection(from: files) != nil)
+        #expect(session.primarySelection == .blob(photo.locator))
+    }
+
+    @MainActor
     @Test("one app-scoped fixture service drives isolated, bounded scene state")
     func fixtureTraversal() async throws {
         let service = FixturePublicRepositoryService()

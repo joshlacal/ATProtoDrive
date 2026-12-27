@@ -124,7 +124,8 @@ private struct BrowserSceneRoot: View {
                 try await PublicBrowserFixture.bootstrap(
                     session: session,
                     repositoryStore: publicRepositoryStore,
-                    recentRepositoryStore: recentRepositoryStore
+                    recentRepositoryStore: recentRepositoryStore,
+                    showPublicFiles: ProcessInfo.processInfo.environment["ATPROTODRIVE_INITIAL_DESTINATION"] == "public-files"
                 )
                 fixtureReadiness = .ready
             } catch is CancellationError {

@@ -209,13 +209,23 @@ final class DriveBrowser {
     }
     @ObservationIgnored private var interaction: UInt = 0
 
-    struct HiddenAddition {
+    enum ResultKind { case added, renamed }
+
+    struct HiddenResult {
         let ids: Set<UUID>
         let target: DriveItem
+        let kind: ResultKind
+
+        var title: String {
+            switch kind {
+            case .renamed: "Renamed · No longer matches this view"
+            case .added: ids.count == 1 ? "Added outside this view" : "\(ids.count) added outside this view"
+            }
+        }
     }
 
-    private(set) var hiddenAddition: HiddenAddition?
-    func dismissAddition() { hiddenAddition = nil }
+    private(set) var hiddenResult: HiddenResult?
+    func dismissResult() { hiddenResult = nil }
 
     var loaded = false
     var setupRequired = false
@@ -246,21 +256,21 @@ final class DriveBrowser {
     private func refreshVisible() {
         visible = query.results(in: catalog)
         if !selection.isEmpty { selection.formIntersection(Set(visible.map(\.id))) }
-        if let hiddenAddition { reportHidden(hiddenAddition.ids) }
+        if let hiddenResult { reportHidden(hiddenResult.ids, kind: hiddenResult.kind) }
     }
 
     /// Recheck visibility and parentage on filter changes, reloads and offline sync.
-    private func reportHidden(_ ids: Set<UUID>) {
+    private func reportHidden(_ ids: Set<UUID>, kind: ResultKind) {
         let hidden = ids.subtracting(visible.lazy.map(\.id)).compactMap { catalog.items[$0] }
             .filter { !catalog.isTrashed($0) }
         guard let target = hidden.min(by: { lhs, rhs in
             let order = lhs.name.localizedStandardCompare(rhs.name)
             return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
         }) else {
-            hiddenAddition = nil
+            hiddenResult = nil
             return
         }
-        hiddenAddition = HiddenAddition(ids: Set(hidden.map(\.id)), target: target)
+        hiddenResult = HiddenResult(ids: Set(hidden.map(\.id)), target: target, kind: kind)
     }
 
     /// Keep the revision and selection that a dialog was opened against. A
@@ -306,7 +316,7 @@ final class DriveBrowser {
     }
 
     func navigate(to folder: UUID?, section: DriveSection, selecting id: UUID? = nil) {
-        dismissAddition()
+        dismissResult()
         selection.removeAll()
         var destination = DriveQuery(folder: folder, section: section)
         if section == .recent || section == .trash {
@@ -435,11 +445,11 @@ final class DriveBrowser {
         spaceStorage?.storedRecoveryCode()
     }
 
-    func run(_ label: String, retainingAddition: Bool = false, _ operation: @escaping @MainActor () async throws -> Void) {
+    func run(_ label: String, retainingResult: Bool = false, _ operation: @escaping @MainActor () async throws -> Void) {
         guard busy == nil else { return }
         loadingID = UUID()
         busy = label
-        if !retainingAddition { dismissAddition() }
+        if !retainingResult { dismissResult() }
         problem = nil
         notice = nil
         task = Task {
@@ -473,15 +483,15 @@ final class DriveBrowser {
         return DriveError.unsupportedServer.localizedDescription
     }
 
-    func apply(_ change: DriveChange, additionStartedAt start: UInt? = nil) {
-        let unchanged = start == interaction
+    func apply(_ change: DriveChange, reveal: (kind: ResultKind, start: UInt)? = nil) {
+        let unchanged = reveal?.start == interaction
         install(change.catalog)
         let shown = change.selection.intersection(Set(visible.map(\.id)))
         // Installing the catalog already preserved the still-visible selection.
-        // A completed import must not undo a newer click or search.
-        if start == nil || (unchanged && !shown.isEmpty) { selection = shown }
-        if start != nil && shown.count < change.selection.count {
-            reportHidden(change.selection.subtracting(shown))
+        // A delayed result must not undo a newer click or search.
+        if reveal == nil || (unchanged && !shown.isEmpty) { selection = shown }
+        if let reveal, shown.count < change.selection.count {
+            reportHidden(change.selection.subtracting(shown), kind: reveal.kind)
         }
         library.changed(account?.id)
         lastToken = library.token(account?.id)
@@ -525,7 +535,7 @@ final class DriveBrowser {
         let remote = source, local = library.disk
         let title = enable ? "Downloading My Drive" : preserve ? "Preserving offline edits" : "Syncing My Drive"
         dialog = nil
-        run(title, retainingAddition: !enable && !preserve) {
+        run(title, retainingResult: !enable && !preserve) {
             defer { if preserve { self.library.changed() } }
             do {
                 let result = try await self.queue.driveOperation(title, accounts: [owner], onStart: { self.job = $0 }) { report in
@@ -571,16 +581,23 @@ final class DriveBrowser {
         }
     }
 
-    func update(_ label: String, adding: Bool = false, change: @escaping @Sendable (inout DriveCatalog) throws -> Set<UUID>) {
+    func update(_ label: String, reveal: ResultKind? = nil, change: @escaping @Sendable (inout DriveCatalog) throws -> Set<UUID>) {
         guard !readOnly, loaded else { return }
-        let before = catalog, target = storage, start = adding ? interaction : nil
+        let before = catalog, target = storage, pending = reveal.map { ($0, interaction) }
         run(label) {
             var draft = before
             let selected = try change(&draft)
             let after = try await target.save(draft)
             if case .group = self.dialog { self.query.clearFilters() }
-            self.apply(DriveChange(after, selected), additionStartedAt: start)
+            self.apply(DriveChange(after, selected), reveal: pending)
             self.dialog = nil
+        }
+    }
+
+    func rename(_ id: UUID, to name: String) {
+        update("Renaming", reveal: .renamed) { catalog in
+            try catalog.rename(id, to: name)
+            return [id]
         }
     }
 
@@ -633,7 +650,7 @@ final class DriveBrowser {
 
     func duplicate() {
         let ids = selection
-        update("Duplicating", adding: true) { catalog in
+        update("Duplicating", reveal: .added) { catalog in
             try catalog.duplicateBesideOriginals(ids)
         }
     }
@@ -641,14 +658,14 @@ final class DriveBrowser {
     func importFiles(_ urls: [URL], replacing id: UUID? = nil, into destination: UUID? = nil) {
         guard canAdd || (id != nil && !readOnly && loaded) else { return }
         let folder = destination ?? query.folder, snapshot = catalog, target = storage
-        let start = id == nil ? interaction : nil
+        let pending = id == nil ? (ResultKind.added, interaction) : nil
         let label = id != nil ? "Uploading new version" : (account == nil ? "Importing files" : "Uploading files")
         run(label) {
             let result = try await self.queue.driveOperation(label, accounts: self.accounts, onStart: { self.job = $0 }) { report in
                 try await DriveFiles.importItems(urls, into: folder, catalog: snapshot, storage: target, replacing: id, progress: report)
             }
-            self.apply(result, additionStartedAt: start)
-            guard self.hiddenAddition == nil else { return }
+            self.apply(result, reveal: pending)
+            guard self.hiddenResult == nil else { return }
             self.notice = id == nil ? "Added \(result.selection.count) \(result.selection.count == 1 ? "item" : "items")" : "Version saved"
         }
     }
@@ -694,13 +711,13 @@ final class DriveBrowser {
     func saveTextCopy(_ text: String, name: String) {
         guard !readOnly else { return }
         let folder = query.folder, target = storage
-        let start = interaction
+        let pending = (ResultKind.added, interaction)
         run("Saving a separate copy") {
             let latest = try await target.load()
             let parent = (try? latest.folder(folder))?.id
             let change = try await DriveFiles.text(text, named: name, parent: parent, catalog: latest, storage: target)
-            self.apply(change, additionStartedAt: start)
-            if self.hiddenAddition == nil { self.notice = "Saved as a separate document" }
+            self.apply(change, reveal: pending)
+            if self.hiddenResult == nil { self.notice = "Saved as a separate document" }
             self.dialog = nil
         }
     }
@@ -708,10 +725,10 @@ final class DriveBrowser {
     func saveText(_ text: String, name: String, id: UUID?) {
         guard !readOnly else { return }
         let folder = query.folder, snapshot = catalog, target = storage
-        let start = id == nil ? interaction : nil
+        let pending = id == nil ? (ResultKind.added, interaction) : nil
         run("Saving document") {
             let change = try await DriveFiles.text(text, named: name, parent: folder, catalog: snapshot, storage: target, replacing: id)
-            self.apply(change, additionStartedAt: start)
+            self.apply(change, reveal: pending)
             self.dialog = nil
         }
     }

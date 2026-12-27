@@ -18,6 +18,17 @@ public final class BrowserSession {
     public var sort: BrowserSort
     public var searchQuery: SearchQuery
 
+    // Keep the original spelling of filters, including quoted values, on each
+    // Files visit. A new visit to the same path must still start empty.
+    private struct FileVisit {
+        let path: BrowserPath
+        let search: String
+        let selectedIDs: Set<String>
+    }
+
+    @ObservationIgnored private var fileVisits: [Int: FileVisit] = [:]
+    private(set) var publicFileSearch = ""
+
     // Keep scene commands stable while focus moves between the sidebar
     // and search. A newly captured closure on every redraw can republish
     // focused values repeatedly in the same SwiftUI update.
@@ -145,6 +156,8 @@ public final class BrowserSession {
         }
         let root = Self.driveRoot(source)
         selectedSource = source
+        fileVisits.removeAll()
+        publicFileSearch = ""
         path = root
         history = root.map { [$0] } ?? []
         historyIndex = root == nil ? nil : 0
@@ -155,8 +168,10 @@ public final class BrowserSession {
 
     public func navigate(to newPath: BrowserPath) {
         guard path != newPath else { return }
+        rememberPublicFiles()
         if let index = historyIndex, index < history.count - 1 {
             history = Array(history.prefix(upTo: index + 1))
+            fileVisits = fileVisits.filter { $0.key <= index }
         }
         history.append(newPath)
         historyIndex = history.count - 1
@@ -187,6 +202,7 @@ public final class BrowserSession {
 
     public func goBack() {
         guard canGoBack, let index = historyIndex else { return }
+        rememberPublicFiles()
         let newIndex = index - 1
         historyIndex = newIndex
         applyNavigation(history[newIndex])
@@ -194,6 +210,7 @@ public final class BrowserSession {
 
     public func goForward() {
         guard canGoForward, let index = historyIndex else { return }
+        rememberPublicFiles()
         let newIndex = index + 1
         historyIndex = newIndex
         applyNavigation(history[newIndex])
@@ -204,7 +221,44 @@ public final class BrowserSession {
         if selectedSource != newPath.source { selectedSource = newPath.source }
         selectedItemIDs = []
         selectedReferences = [:]
-        searchQuery = SearchQuery()
+        publicFileSearch = currentFileVisit?.search ?? ""
+        searchQuery = SearchQueryParser.parse(publicFileSearch)
+    }
+
+    private var currentFileVisit: FileVisit? {
+        guard let historyIndex, let visit = fileVisits[historyIndex], visit.path == path else { return nil }
+        return visit
+    }
+
+    private func rememberPublicFiles() {
+        guard let historyIndex, let path, path.repositoryDestination == .files else { return }
+        fileVisits[historyIndex] = FileVisit(
+            path: path, search: publicFileSearch, selectedIDs: selectedItemIDs
+        )
+    }
+
+    func searchPublicFiles(_ text: String) {
+        guard path?.repositoryDestination == .files else { return }
+        publicFileSearch = text
+        searchQuery = SearchQueryParser.parse(text)
+    }
+
+    /// Consume a visit once. A later page or scan must never reselect a file
+    /// after the user changes the selection or dismisses the inspector.
+    func restorePublicFileSelection(from store: BlobInventoryStore) -> String? {
+        guard let historyIndex, let visit = currentFileVisit,
+              currentRepositoryScope == store.repository.scope else { return nil }
+        fileVisits[historyIndex] = nil
+        guard selectedItemIDs.isEmpty, publicFileSearch == visit.search, !visit.selectedIDs.isEmpty,
+              case .rows(let visible) = BlobBrowserPresentation.surface(
+                blobs: store.snapshot.blobs, query: searchQuery
+              ) else { return nil }
+        let references = BlobBrowserPresentation.updatedSelection(
+            currentSelectedReferences: [:], repositoryScope: store.repository.scope,
+            visibleItems: visible, newSelectedIDs: visit.selectedIDs
+        )
+        replaceSelection(with: references)
+        return primarySelectionID
     }
 
     public func rememberOpenedRepository(_ summary: OpenedRepositorySummary) {

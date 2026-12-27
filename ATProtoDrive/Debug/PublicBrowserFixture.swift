@@ -26,6 +26,7 @@ public enum PublicBrowserFixture {
         session: BrowserSession,
         repositoryStore: PublicRepositoryStore,
         recentRepositoryStore: RecentRepositoryStore,
+        showPublicFiles: Bool = false,
         timeout: Duration = .seconds(2)
     ) async throws {
         let workTask = Task { @MainActor in
@@ -36,6 +37,10 @@ public enum PublicBrowserFixture {
                 recents: recentRepositoryStore
             )
             try Task.checkCancellation()
+            if showPublicFiles {
+                try await openPublicFile(session: session, store: repositoryStore)
+                return
+            }
             await PublicRepositoryOpenCoordinator.openCollection(
                 "app.bsky.feed.post",
                 store: repositoryStore,
@@ -84,6 +89,31 @@ public enum PublicBrowserFixture {
             workTask.cancel()
             throw error
         }
+    }
+
+    /// Start on a file with references to two different records, ready to follow one and return.
+    @MainActor
+    private static func openPublicFile(session: BrowserSession, store: PublicRepositoryStore) async throws {
+        guard let source = session.selectedSource, let files = store.blobStore() else {
+            throw BrowserFailure.decodeFailure(endpoint: "fixture.files", statusCode: 200)
+        }
+        await files.reload()
+        try Task.checkCancellation()
+        await files.loadMore()
+        try Task.checkCancellation()
+        await files.scanReferences()
+        try Task.checkCancellation()
+        guard files.snapshot.isComplete,
+              let photo = files.snapshot.blobs.first(where: { $0.mimeType == "image/jpeg" }),
+              !files.references(to: photo.locator).isEmpty else {
+            throw BrowserFailure.decodeFailure(endpoint: "fixture.references", statusCode: 200)
+        }
+        session.navigate(to: .init(
+            source: source, components: [.repository(files.repository.scope)], repositoryDestination: .files
+        ))
+        session.searchPublicFiles("mime:image/jpeg")
+        session.replaceSelection(with: [.blob(photo.locator)])
+        session.isInspectorPresented = true
     }
 }
 
