@@ -343,18 +343,21 @@ struct BlobFileActions: Sendable {
         _ locator: BlobLocator, title: String, to destination: URL, in queue: TransferQueue,
         onVerified: (@Sendable (BlobVerificationResult) async -> Void)? = nil
     ) -> UUID {
-        queue.enqueueAndRun(kind: .blobDownload, title: title, subtitle: locator.cid, allowRetry: false) { report in
-            let result = try await downloadBlob(locator, to: destination, onProgress: report)
+        queue.enqueuePublicFile(title: title, subtitle: locator.cid) { publication, report in
+            let result = try await downloadBlob(locator, to: destination, publication: publication, onProgress: report)
             await onVerified?(result.verification)
             return result.destinationURL
         }
     }
 
     func downloadBlob(
-        _ locator: BlobLocator, to destination: URL, onProgress: TransferProgressHandler? = nil
+        _ locator: BlobLocator, to destination: URL,
+        publication: PublicFilePublication? = nil, onProgress: TransferProgressHandler? = nil
     ) async throws -> BlobDownloadResult {
         try await track(locator) {
-            let result = try await service.downloadBlob(locator, to: destination, onProgress: onProgress)
+            let result = try await service.downloadBlob(
+                locator, to: destination, publication: publication, onProgress: onProgress
+            )
             return (result, result.verification)
         }
     }

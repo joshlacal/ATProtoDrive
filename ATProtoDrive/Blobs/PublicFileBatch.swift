@@ -17,13 +17,17 @@ struct PublicFileBatch: Sendable {
     @MainActor @discardableResult
     func enqueue(in queue: TransferQueue, to directory: URL, using actions: BlobFileActions) -> UUID {
         // Folder access is a one-shot grant. Record only the published destination.
-        queue.enqueueAndRun(kind: .blobDownload, title: "\(files.count) public files",
-                            subtitle: directory.lastPathComponent, allowRetry: false) { report in
-            try await save(to: directory, using: actions, report: report)
+        queue.enqueuePublicFile(
+            title: "\(files.count) public files", subtitle: directory.lastPathComponent
+        ) { publication, report in
+            try await save(to: directory, using: actions, publication: publication, report: report)
         }
     }
 
-    func save(to directory: URL, using actions: BlobFileActions, report: @escaping TransferProgressHandler) async throws -> URL {
+    func save(
+        to directory: URL, using actions: BlobFileActions,
+        publication: PublicFilePublication, report: @escaping TransferProgressHandler
+    ) async throws -> URL {
         try Task.checkCancellation()
         let access = directory.startAccessingSecurityScopedResource()
         defer { if access { directory.stopAccessingSecurityScopedResource() } }
@@ -85,6 +89,7 @@ struct PublicFileBatch: Sendable {
         // An existing entry (even a dangling link) always wins. Check at the
         // rename itself, since another download can finish at the same instant.
         report(.verifying, completed, completed)
+        try await publication.begin()
         var suffix = 1
         while true {
             try Task.checkCancellation()

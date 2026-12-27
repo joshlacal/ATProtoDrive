@@ -14,6 +14,18 @@ public typealias TransferOperation = @Sendable (
     _ report: @escaping TransferProgressHandler
 ) async throws -> URL?
 
+/// Serialize the final cancellation check with cancel(jobID:). Once a public
+/// file or folder can become visible, only the filesystem result can settle it.
+@MainActor @Observable
+final class PublicFilePublication {
+    private(set) var started = false
+
+    func begin() throws {
+        try Task.checkCancellation()
+        started = true
+    }
+}
+
 /// App-scoped durable transfer queue managing execution, cancellation fencing,
 /// retry closures, and atomic metadata persistence.
 @MainActor @Observable
@@ -36,6 +48,7 @@ public final class TransferQueue {
         let generation: UInt64
         let requiredAccountDIDs: Set<String>
         let task: Task<Void, Never>
+        var publication: PublicFilePublication?
     }
 
     @ObservationIgnored private let store: TransferStore
@@ -132,10 +145,28 @@ public final class TransferQueue {
         return record.id
     }
 
+    @discardableResult
+    func enqueuePublicFile(
+        title: String, subtitle: String,
+        operation: @escaping @Sendable (PublicFilePublication, @escaping TransferProgressHandler) async throws -> URL
+    ) -> UUID {
+        let publication = PublicFilePublication()
+        let id = enqueueAndRun(kind: .blobDownload, title: title, subtitle: subtitle, allowRetry: false) { report in
+            try await operation(publication, report)
+        }
+        // begin() must hop to this actor, so registration always happens first.
+        activeTasks[id]?.publication = publication
+        return id
+    }
+
+    func isPublishing(jobID: UUID) -> Bool {
+        activeTasks[jobID]?.publication?.started == true
+    }
+
     /// Cancels an active job and fences any late progress or completion callbacks from its running task.
     public func cancel(jobID: UUID) {
         guard let index = jobs.firstIndex(where: { $0.id == jobID }) else { return }
-        guard jobs[index].state.isActive else { return }
+        guard jobs[index].state.isActive, !isPublishing(jobID: jobID) else { return }
 
         executionGenerations[jobID] = (executionGenerations[jobID] ?? 0) &+ 1
         jobs[index].state = .cancelled
