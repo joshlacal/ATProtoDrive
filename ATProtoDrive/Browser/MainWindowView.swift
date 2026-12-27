@@ -1,4 +1,9 @@
 import SwiftUI
+
+extension EnvironmentValues {
+    @Entry var publicBlobPayloadService = BlobPayloadService()
+}
+
 public struct MainWindowView: View {
     @Bindable var session: BrowserSession
     let publicRepositoryStore: PublicRepositoryStore
@@ -65,6 +70,7 @@ public struct MainWindowView: View {
 }
 
 private struct FileReferenceInspector: View {
+    @Environment(\.publicBlobPayloadService) private var payloadService
     let blob: BlobDescriptor
     let references: [BlobReferenceOccurrence]
     let session: BrowserSession
@@ -77,7 +83,7 @@ private struct FileReferenceInspector: View {
     @State private var target: Target?
 
     var body: some View {
-        BlobInspectorView(blob: blob, references: references) { record in
+        BlobInspectorView(blob: blob, references: references, payloadService: payloadService) { record in
             guard session.currentRepositoryScope == record.scope else { return }
             target = Target(id: record)
         }

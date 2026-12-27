@@ -23,6 +23,8 @@
 /* Begin PBXBuildFile section */
 		F10000000000000000000008 /* Practice.atdlock in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000006 /* Practice.atdlock */; };
 		F10000000000000000000009 /* ATProtoDrive guide.pdf in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000007 /* ATProtoDrive guide.pdf */; };
+		F10000000000000000000012 /* Harbour.jpg in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000010 /* Harbour.jpg */; };
+		F10000000000000000000013 /* Harbour.mp4 in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000011 /* Harbour.mp4 */; };
 		F10000000000000000000005 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = F10000000000000000000004 /* AppIcon.icon */; };
 		A10000000000000000000040 /* ATProtoDriveApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000020 /* ATProtoDriveApp.swift */; };
 		A10000000000000000000041 /* AccountStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000023 /* AccountStore.swift */; };
@@ -309,6 +311,8 @@
 /* Begin PBXFileReference section */
 		F10000000000000000000006 /* Practice.atdlock */ = {isa = PBXFileReference; lastKnownFileType = file; path = Practice.atdlock; sourceTree = "<group>"; };
 		F10000000000000000000007 /* ATProtoDrive guide.pdf */ = {isa = PBXFileReference; lastKnownFileType = image.pdf; path = "ATProtoDrive guide.pdf"; sourceTree = "<group>"; };
+		F10000000000000000000010 /* Harbour.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = Harbour.jpg; sourceTree = "<group>"; };
+		F10000000000000000000011 /* Harbour.mp4 */ = {isa = PBXFileReference; lastKnownFileType = video.mp4; path = Harbour.mp4; sourceTree = "<group>"; };
 		F10000000000000000000004 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder.iconcomposer.icon; path = AppIcon.icon; sourceTree = "<group>"; };
 		A10000000000000000000011 /* ATProtoDrive.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ATProtoDrive.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000012 /* ATProtoDriveTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ATProtoDriveTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -755,6 +759,8 @@
 			isa = PBXGroup;
 			children = (
 				B10000000000000000000038 /* PublicBrowserFixture.swift */,
+				F10000000000000000000010 /* Harbour.jpg */,
+				F10000000000000000000011 /* Harbour.mp4 */,
 			);
 			path = Debug;
 			sourceTree = "<group>";
@@ -1093,6 +1099,8 @@
 				F10000000000000000000005 /* AppIcon.icon in Resources */,
 				F10000000000000000000008 /* Practice.atdlock in Resources */,
 				F10000000000000000000009 /* ATProtoDrive guide.pdf in Resources */,
+				F10000000000000000000012 /* Harbour.jpg in Resources */,
+				F10000000000000000000013 /* Harbour.mp4 in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1537,6 +1545,7 @@
 		A10000000000000000000092 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				EXCLUDED_SOURCE_FILE_NAMES = "$(inherited) Harbour.jpg Harbour.mp4";
 				CODE_SIGN_ENTITLEMENTS = ATProtoDrive/ATProtoDrive.entitlements;
 				CODE_SIGN_IDENTITY = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;

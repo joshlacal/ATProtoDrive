@@ -14,11 +14,42 @@ public enum FixtureReadiness: Equatable, Sendable {
 
 public enum PublicBrowserFixture {
     public static let did = "did:plc:4hqjfn7m6n5hno3doamuhgef"
-    public static let blobCIDs = [
-        "bafkreia5it24rzqq7qa26p3asvp23gvbk5rfvckl65hnj4gj62aa3lomvy",
-        "bafkreibm6jg3ux5qumhcn2n3a5e7xi66rcogxyqa4nnai4odzqgxap6nii",
-        "bafkreidj7vpdsxgxpjtpptvjvyueqwwcsic6pikpnmq3pr3pkbrp3fex5m"
+    static let pdsURL = URL(string: "https://fixture.invalid")!
+
+    // The records declare the expected content IDs independently of the bytes
+    // on disk. A missing or changed resource must fail the ordinary verification.
+    fileprivate struct SampleFile: Sendable {
+        let name: String
+        let fileExtension: String
+        let mimeType: String
+        let size: Int
+        let cid: String
+    }
+
+    fileprivate static let files = [
+        SampleFile(name: "Harbour", fileExtension: "jpg", mimeType: "image/jpeg", size: 246405,
+                   cid: "bafkreicsnkqxg7mgszsr2q5rmauyvvzrxn7rfxrowoqdex4xnkzo6yieai"),
+        SampleFile(name: "Harbour", fileExtension: "mp4", mimeType: "video/mp4", size: 196290,
+                   cid: "bafkreihkwleix7n3rxd652wxvh75zyq4qr4cn3rsibpd5ms7ye76ldong4"),
+        SampleFile(name: "ATProtoDrive guide", fileExtension: "pdf", mimeType: "application/pdf", size: 585403,
+                   cid: "bafkreie5ob3u2hfadzzbk65ap4qw5jad5nnhm3nktppffilxjftdm54iey")
     ]
+    public static let blobCIDs = files.map(\.cid)
+
+    static let payloadService = BlobPayloadService { url, progress in
+        for file in files {
+            let expected = try BlobPayloadService.buildPublicGetBlobURL(did: did, pdsURL: pdsURL, cid: file.cid)
+            guard url == expected else { continue }
+            guard let local = Bundle.main.url(forResource: file.name, withExtension: file.fileExtension) else {
+                throw BlobPayloadError.blobNotFound(cid: file.cid)
+            }
+            let bytes = try Data(contentsOf: local)
+            progress(Int64(bytes.count), Int64(file.size))
+            return BlobPayloadResponse(data: bytes, contentType: file.mimeType)
+        }
+        throw BlobPayloadError.transportError("This file is outside the offline sample.")
+    }
+
     public static let accounts: [SidebarAccountSummary] = []
 
     @MainActor
@@ -128,7 +159,7 @@ public actor FixturePublicRepositoryService: PublicRepositoryServing {
         .init(
             did: PublicBrowserFixture.did,
             handle: "fixture.test",
-            pdsURL: URL(string: "https://fixture.invalid")!,
+            pdsURL: PublicBrowserFixture.pdsURL,
             connectedAccountDID: nil,
             handleIsCorrect: true
         )
@@ -201,9 +232,10 @@ private extension RecordRow {
             "unknown": "bafyreiblkecirw3zwuqmm7hru77pgxzn2wexvi2kkqbpicrqrqhri7ne2u"
         ]
         let blobIndex = ["first": 0, "second": 1, "third": 0, "unknown": 2][rkey] ?? 0
-        let mime = ["image/jpeg", "video/mp4", "application/pdf"][blobIndex]
-        let size = [245760, 5242880, 98304][blobIndex]
-        let blobCID = PublicBrowserFixture.blobCIDs[blobIndex]
+        let file = PublicBrowserFixture.files[blobIndex]
+        let mime = file.mimeType
+        let size = file.size
+        let blobCID = file.cid
         let blobJSON = "{\"$type\":\"blob\",\"ref\":{\"$link\":\"\(blobCID)\"},\"mimeType\":\"\(mime)\",\"size\":\(size)}"
         return .init(
             uri: "at://\(repository.did)/\(collection)/\(rkey)",
@@ -222,7 +254,7 @@ public actor FixturePublicBlobService: PublicBlobServing {
 
     public func listBlobs(in repository: ResolvedRepository, cursor: String?, limit: Int) async throws -> BlobCIDPage {
         guard repository.did == PublicBrowserFixture.did,
-              repository.pdsURL == URL(string: "https://fixture.invalid") else {
+              repository.pdsURL == PublicBrowserFixture.pdsURL else {
             throw BrowserFailure.unsupported("Only the fixture repository is available in demo mode.")
         }
         switch cursor {

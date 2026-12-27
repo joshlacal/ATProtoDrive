@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Testing
 @testable import ATProtoDrive
@@ -67,6 +68,44 @@ final class BrowserFixtureScene {
 
 @Suite("Public browser fixture")
 struct PublicBrowserFixtureTests {
+    @MainActor
+    @Test("Offline sample bytes, media types and hashes agree with the public records")
+    func localPublicFiles() async throws {
+        let store = PublicRepositoryStore(
+            service: FixturePublicRepositoryService(), blobService: FixturePublicBlobService()
+        )
+        try await PublicBrowserFixture.bootstrap(
+            session: BrowserSession(), repositoryStore: store,
+            recentRepositoryStore: RecentRepositoryStore(persistence: MemoryRecentRepositoryPersistence()),
+            showPublicFiles: true
+        )
+        let inventory = try #require(store.blobStore())
+        let service = PublicBrowserFixture.payloadService
+        let blobs = inventory.snapshot.blobs
+        #expect(Set(blobs.compactMap(\.mimeType)) == ["image/jpeg", "application/pdf", "video/mp4"])
+        for blob in blobs {
+            let result = try await service.fetchVerifiedBlob(blob.locator)
+            #expect(result.contentType == blob.mimeType)
+            #expect(result.data.count == blob.declaredSize)
+            #expect(result.verification.state == .hashVerified(sha256: result.verification.sha256Hex))
+            if blob.mimeType == "image/jpeg" {
+                #expect(NSImage(data: result.data)?.isValid == true)
+            }
+        }
+    }
+
+    @Test("A sample content ID on a different repository cannot load local bytes")
+    func sampleIsScopedToFixture() async throws {
+        let url = try #require(URL(string: "https://other.invalid"))
+        let locator = BlobLocator(
+            scope: .publicRepository(did: PublicBrowserFixture.did, pdsURL: url),
+            cid: PublicBrowserFixture.blobCIDs[0]
+        )
+        await #expect(throws: BlobPayloadError.transportError("This file is outside the offline sample.")) {
+            _ = try await PublicBrowserFixture.payloadService.fetchVerifiedBlob(locator)
+        }
+    }
+
     @MainActor
     @Test("The Public Files sample can follow a reference and return to its selected JPEG")
     func publicFilesReturn() async throws {

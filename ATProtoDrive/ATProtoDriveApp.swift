@@ -58,6 +58,7 @@ private struct BrowserSceneRoot: View {
                         recentRepositoryStore: recentRepositoryStore
                     )
                     .defaultAppStorage(Self.fixtureDefaults)
+                    .environment(\.publicBlobPayloadService, PublicBrowserFixture.payloadService)
                     .accessibilityIdentifier("public-browser-ready")
                 case .failed(let failure):
                     VStack(spacing: 12) {

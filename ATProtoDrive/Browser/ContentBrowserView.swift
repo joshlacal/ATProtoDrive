@@ -121,6 +121,7 @@ public struct ContentBrowserView: View {
     let recentRepositoryStore: RecentRepositoryStore
     @Environment(AccountStore.self) private var accountStore
     @Environment(TransferQueue.self) private var environmentTransferQueue: TransferQueue?
+    @Environment(\.publicBlobPayloadService) private var payloadService
     @Environment(BackupStore.self) private var environmentBackupStore: BackupStore?
     @State private var fallbackTransferQueue = TransferQueue.inMemory()
     @State private var fallbackBackupStore = BackupStore(
@@ -441,7 +442,7 @@ public struct ContentBrowserView: View {
         Group {
             if session.path?.repositoryDestination == .files,
                let store = publicRepositoryStore.blobStore() {
-                BlobBrowserView(store: store, session: session)
+                BlobBrowserView(store: store, session: session, payloadService: payloadService)
                     .id(store.repository.scope)
                     .task(id: store.repository.scope) {
                         if case .idle = store.loadState { await store.reload() }
