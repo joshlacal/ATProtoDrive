@@ -74,8 +74,6 @@ struct DriveDialogView: View {
     @State private var name = ""
     @State private var names = DriveNameLookup()
     @State private var groupItems: [DriveItem] = []
-    @State private var destination: UUID?
-    @State private var folderFilter = ""
     @FocusState private var nameFocused: Bool
 
     var body: some View {
@@ -123,7 +121,7 @@ struct DriveDialogView: View {
                     case .newFolder: nameEditor(nil)
                     case .group(let ids, let parent): groupEditor(ids, in: parent)
                     case .rename(let item): nameEditor(item)
-                    case .move: move
+                    case .move: DriveMovePicker(model: model)
                     case .versions(let item): versions(item)
                     default: EmptyView()
                     }
@@ -230,53 +228,6 @@ struct DriveDialogView: View {
                 .disabled(names.result(for: name) != .available)
             }
         }.frame(width: 344, alignment: .leading)
-    }
-
-    private var folders: [(item: DriveItem, path: String)] {
-        let catalog = model.catalog
-        return catalog.items.values.compactMap { item -> (DriveItem, String)? in
-            guard item.isFolder, !catalog.isTrashed(item), !model.selection.contains(item.id) else { return nil }
-            let ancestors = catalog.ancestors(of: item)
-            guard !ancestors.contains(where: { model.selection.contains($0.id) }) else { return nil }
-            let path = (ancestors.map(\.name) + [item.name]).joined(separator: "  ›  ")
-            guard folderFilter.isEmpty || path.localizedStandardContains(folderFilter) else { return nil }
-            return (item, path)
-        }.sorted { $0.1.localizedStandardCompare($1.1) == .orderedAscending }
-    }
-
-    private var move: some View {
-        Group {
-            Text("Move to Folder").font(.title2.weight(.semibold))
-            TextField("Find a folder", text: $folderFilter).textFieldStyle(.roundedBorder)
-            List {
-                destinationRow(nil, label: model.account == nil ? "On My Mac" : "My Drive")
-                ForEach(folders, id: \.item.id) { entry in
-                    destinationRow(entry.item.id, label: entry.path)
-                }
-            }.frame(height: 252)
-            HStack {
-                Spacer()
-                cancel
-                Button("Move") {
-                    let selection = model.selection, target = destination
-                    model.update("Moving") { catalog in
-                        try catalog.move(selection, into: target)
-                        return selection
-                    }
-                }.keyboardShortcut(.defaultAction)
-            }
-        }.frame(width: 416, alignment: .leading)
-    }
-
-    private func destinationRow(_ id: UUID?, label: String) -> some View {
-        Button { destination = id } label: {
-            HStack {
-                Image(systemName: id == nil ? "internaldrive" : "folder.fill").foregroundStyle(.tint)
-                Text(label).lineLimit(2)
-                Spacer()
-                if destination == id { Image(systemName: "checkmark").foregroundStyle(.tint) }
-            }.padding(.vertical, 5).contentShape(.rect)
-        }.buttonStyle(.plain)
     }
 
     private func versions(_ item: DriveItem) -> some View {
@@ -775,6 +726,152 @@ struct DriveReaderList: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+        }
+    }
+}
+
+/// A selected drive root (folder == nil) is distinct from having made no choice.
+struct DriveMoveTarget: Identifiable, Sendable, Hashable {
+    let folder: UUID?
+    let path: String
+    var id: Self { self }
+
+    static func choices(in catalog: DriveCatalog, selection: Set<UUID>, root: String) -> [Self] {
+        guard let sources = try? catalog.roots(of: selection), !sources.contains(where: catalog.isTrashed) else { return [] }
+        let parents = Set(sources.map(\.parent))
+        let singleLocation = parents.count == 1
+        var targets = catalog.items.values.compactMap { item -> Self? in
+            guard item.isFolder, item.trashedAt == nil, !selection.contains(item.id),
+                  !(singleLocation && parents.contains(item.id)) else { return nil }
+            let ancestors = catalog.ancestors(of: item)
+            guard !ancestors.contains(where: { $0.trashedAt != nil || selection.contains($0.id) }) else { return nil }
+            return Self(folder: item.id, path: (ancestors.map(\.name) + [item.name]).joined(separator: "/"))
+        }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+        if !singleLocation || !parents.contains(nil) { targets.insert(Self(folder: nil, path: root), at: 0) }
+        return targets
+    }
+
+    static func filtered(_ targets: [Self], by query: String) -> [Self] {
+        var text = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return targets }
+        while text.last == "/" && text != "/" { text.removeLast() }
+        if text.hasPrefix("/") {
+            if text == "/" { return targets.filter { $0.folder == nil } }
+            return targets.filter {
+                $0.folder != nil && ("/" + $0.path).range(of: text, options: [.anchored, .caseInsensitive, .diacriticInsensitive]) != nil
+            }
+        }
+        return targets.filter { $0.path.localizedStandardContains(text) }
+    }
+}
+
+private struct DriveMovePicker: View {
+    @Bindable var model: DriveBrowser
+    @State private var filter = ""
+    @State private var targets: [DriveMoveTarget]?
+    @State private var matches: [DriveMoveTarget] = []
+    @State private var matchedFilter: String?
+    @State private var destination: DriveMoveTarget?
+    @FocusState private var searching: Bool
+
+    private struct Source: Equatable {
+        let revision: Int
+        let selection: Set<UUID>
+    }
+
+    var body: some View {
+        let selection = model.selection
+        let ready = targets != nil && matchedFilter == filter
+        let visible = ready ? matches : []
+        let choice = destination.flatMap { visible.contains($0) ? $0 : nil }
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Move to Folder").font(.title2.weight(.semibold))
+            if selection.count == 1, let id = selection.first, let item = model.catalog.items[id] {
+                Text(item.name).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
+            } else {
+                Text("\(selection.count) items selected").foregroundStyle(.secondary)
+            }
+            ScrollViewReader { proxy in
+                VStack(spacing: 8) {
+                    TextField("Find a folder by name or path", text: $filter)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($searching)
+                        .onKeyPress(.return) {
+                            guard let choice else { return .ignored }
+                            move(selection, to: choice)
+                            return .handled
+                        }
+                        .onChange(of: filter) { destination = nil }
+                        .onKeyPress(keys: [.upArrow, .downArrow]) { key in
+                            guard key.modifiers.intersection([.shift, .control, .option, .command]).isEmpty, !visible.isEmpty else { return .ignored }
+                            let down = key.key == .downArrow
+                            let current = choice.flatMap { visible.firstIndex(of: $0) }
+                            let next = current.map { max(0, min(visible.count - 1, $0 + (down ? 1 : -1))) }
+                            let target = visible[next ?? (down ? 0 : visible.count - 1)]
+                            destination = target
+                            proxy.scrollTo(target)
+                            return .handled
+                        }
+                    List(visible, selection: $destination) { target in
+                        Label(target.path, systemImage: target.folder == nil ? "internaldrive" : "folder.fill")
+                            .lineLimit(2).truncationMode(.middle).help(target.path)
+                            .padding(.vertical, 3)
+                    }
+                    .frame(height: 244)
+                    .overlay {
+                        if !ready {
+                            ProgressView()
+                        } else if targets?.isEmpty == true {
+                            ContentUnavailableView("No other folders", systemImage: "folder",
+                                                   description: Text("Create another folder before moving these items."))
+                        } else if visible.isEmpty {
+                            ContentUnavailableView("No matching folders", systemImage: "magnifyingglass",
+                                                   description: Text("Try a different folder name or path."))
+                        }
+                    }
+                }
+            }
+            HStack {
+                Text(choice.map { "To: " + $0.path } ?? "Choose a folder with ↑ or ↓")
+                    .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                Spacer()
+                Button("Cancel") { model.dialog = nil }.keyboardShortcut(.cancelAction)
+                Button("Move") { move(selection, to: choice) }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(choice == nil)
+            }
+        }
+        .frame(width: 440)
+        .onAppear { searching = true }
+        .task(id: Source(revision: model.catalog.revision, selection: selection)) {
+            destination = nil
+            matchedFilter = nil
+            targets = nil
+            let catalog = model.catalog
+            let root = model.account == nil ? "On My Mac" : "My Drive"
+            let result = await Task.detached(priority: .userInitiated) {
+                DriveMoveTarget.choices(in: catalog, selection: selection, root: root)
+            }.value
+            guard !Task.isCancelled else { return }
+            targets = result
+        }
+        .task(id: targets == nil ? nil : filter) {
+            guard let targets else { return }
+            let query = filter
+            let result = await Task.detached(priority: .userInitiated) {
+                DriveMoveTarget.filtered(targets, by: query)
+            }.value
+            guard !Task.isCancelled else { return }
+            matches = result
+            matchedFilter = query
+        }
+    }
+
+    private func move(_ selection: Set<UUID>, to choice: DriveMoveTarget?) {
+        guard let choice else { return }
+        model.update("Moving") { catalog in
+            try catalog.move(selection, into: choice.folder)
+            return selection
         }
     }
 }

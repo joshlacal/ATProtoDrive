@@ -89,6 +89,33 @@ struct PublicBrowserFixtureTests {
     }
 
     @MainActor
+    @Test("A record search stays on the same query as more pages arrive")
+    func searchLaterPage() async throws {
+        let service = FixturePublicRepositoryService(fullFirstPage: true)
+        let repository = try await service.resolve(target: .publicIdentifier("fixture.test"))
+        let store = PublicRecordStore(service: service, repository: repository, collection: "app.bsky.feed.post")
+        let query = SearchQuery(text: "third", tokens: [.kind("record")])
+        func results() -> PublicRecordSurfaceState {
+            PublicRecordPresentation.surface(rows: store.rows, repository: repository, query: query)
+        }
+
+        await store.loadFirstPage()
+        #expect(store.rows.count == 100)
+        #expect(results() == .noMatches)
+        #expect(RecordPageStatus(store) == .more)
+        await store.loadNextPage()
+        guard case .rows(let matches) = results() else {
+            Issue.record("Expected a match on the second page")
+            return
+        }
+        #expect(matches.map(\.record.rkey) == ["third"])
+        #expect(RecordPageStatus(store) == .more)
+        await store.loadNextPage()
+        #expect(RecordPageStatus(store) == .end)
+        #expect(results() == .rows(matches))
+    }
+
+    @MainActor
     @Test("fixture bootstrap times out with a visible typed failure")
     func fixtureTimeout() async {
         let service = NeverCompletingPublicRepositoryService()

@@ -24,6 +24,7 @@ struct DriveWorkspace: View {
     @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
     @AppStorage("ATProtoDrive.showGrid") var grid = false
     @FocusState var searching: Bool
+    @FocusState var filesFocused: Bool
     @State var dropTarget = false
     @State var compactControls = false
     @State var lastSelection: UUID?
@@ -111,6 +112,12 @@ struct DriveWorkspace: View {
         .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
         .focusedSceneValue(\.folderBrowser, model.loaded && model.busy == nil && model.dialog == nil && model.preview == nil ? model : nil)
         .onChange(of: session.driveFindToken) { searching = true }
+        .focusedSceneValue(\.enclosingFolderSession, canGoUp ? session : nil)
+        .onChange(of: session.enclosingFolderToken) {
+            guard canGoUp, let child = model.enclosingFolderChild else { return }
+            if !grid && model.query.showsLocation { filesFocused = false }
+            navigate(child.parent, selecting: child.id)
+        }
         .quickLookPreview($model.preview)
         .onChange(of: model.preview) { old, new in
             if old != nil && new == nil { model.clearPreview() }
@@ -449,9 +456,17 @@ struct DriveWorkspace: View {
         .help("Remove \(title) filter")
     }
 
+    private var canGoUp: Bool {
+        !searching && !session.isLocationPickerPresented && model.enclosingFolderChild != nil
+    }
+
+    private func followBreadcrumb(_ folder: UUID?) {
+        navigate(folder, selecting: model.breadcrumbChild(of: folder))
+    }
+
     private var breadcrumbs: some View {
         HStack(spacing: 6) {
-            Button(model.readOnly ? "Shared copy" : location) { navigate(nil) }
+            Button(model.readOnly ? "Shared copy" : location) { followBreadcrumb(nil) }
                 .lineLimit(1).font(.headline)
             if !model.query.term.isEmpty {
                 Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
@@ -463,12 +478,12 @@ struct DriveWorkspace: View {
                 let chain = model.catalog.ancestors(of: folder)
                 if chain.count > 2 {
                     Menu("…") {
-                        ForEach(chain.dropLast(2)) { parent in Button(parent.name) { navigate(parent.id) } }
+                        ForEach(chain.dropLast(2)) { parent in Button(parent.name) { followBreadcrumb(parent.id) } }
                     }.fixedSize()
                 }
                 ForEach(chain.suffix(2)) { parent in
                     Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
-                    Button(parent.name) { navigate(parent.id) }.lineLimit(1)
+                    Button(parent.name) { followBreadcrumb(parent.id) }.lineLimit(1)
                 }
                 Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                 Text(folder.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)

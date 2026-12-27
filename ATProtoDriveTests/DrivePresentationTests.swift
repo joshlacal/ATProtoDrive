@@ -286,6 +286,41 @@
             window.orderBack(nil)
             try await Task.sleep(for: .milliseconds(450))
             XCTAssertTrue(model.loaded)
+            let sketches = try XCTUnwrap(model.visible.first { $0.name == "Sketches" })
+            var nested = path
+            nested.driveFolder = sketches.id
+            session.navigate(to: nested)
+            try await Task.sleep(for: .milliseconds(180))
+            XCTAssertEqual(model.query.folder, sketches.id)
+            session.requestEnclosingFolder()
+            try await capture(view, name: "Enclosing folder list")
+            XCTAssertEqual(model.query.folder, design.id)
+            XCTAssertEqual(model.selection, [sketches.id])
+            session.goBack()
+            try await Task.sleep(for: .milliseconds(180))
+            XCTAssertEqual(model.query.folder, sketches.id)
+            session.goForward()
+            try await Task.sleep(for: .milliseconds(180))
+            XCTAssertEqual(model.selection, [sketches.id])
+            preferences.set(true, forKey: "ATProtoDrive.showGrid")
+            session.requestEnclosingFolder()
+            try await capture(view, name: "Enclosing folder grid")
+            XCTAssertNil(model.query.folder)
+            XCTAssertEqual(model.selection, [design.id])
+            let count = session.history.count
+            session.requestEnclosingFolder()
+            try await Task.sleep(for: .milliseconds(180))
+            XCTAssertEqual(session.history.count, count)
+            preferences.set(false, forKey: "ATProtoDrive.showGrid")
+            model.query.search = "Site outline"
+            let site = try XCTUnwrap(model.visible.first)
+            model.selection = [site.id]
+            session.requestEnclosingFolder()
+            try await capture(view, name: "Enclosing folder from search")
+            XCTAssertEqual(model.query.folder, design.id)
+            XCTAssertEqual(model.selection, [site.id])
+            XCTAssertTrue(model.query.term.isEmpty)
+
             model.query = DriveQuery(folder: design.id, search: ".", filter: .documents, searchInFolder: true)
             XCTAssertEqual(model.visible.count, 2)
             model.selection = Set(model.visible.map(\.id))
@@ -400,6 +435,71 @@
             try await capture(view, name: "Compare current")
             window.appearance = NSAppearance(named: .darkAqua)
             try await capture(view, name: "Compare dark")
+        }
+
+        @MainActor
+        func testMoveByKeyboard() async throws {
+            try XCTSkipUnless(ProcessInfo.processInfo.environment["ATPROTODRIVE_CAPTURE_SAMPLE"] == "1")
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let library = DriveLibrary(root: folder.root.appendingPathComponent("Drive"), isSample: true)
+            try await DriveSample.seed(library.disk)
+            let model = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+            await model.load(synchronize: false)
+            let file = try XCTUnwrap(model.catalog.items.values.first { $0.name == "Site outline.md" })
+            let target = try XCTUnwrap(model.catalog.items.values.first { $0.name == "Sketches" })
+            model.query = DriveQuery(folder: file.parent)
+            model.selection = [file.id]
+            model.dialog = .move
+            let form = DriveDialogView(dialog: .move, model: model)
+                .environment(BackupStore(rootDirectory: folder.root.appendingPathComponent("Backups")))
+            let view = NSHostingView(rootView: form)
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.title = "On My Mac · Sample"
+            window.contentView = view
+            window.center()
+            window.orderBack(nil)
+            try await capture(view, name: "Move choices")
+            // A background test host does not always grant the field initial focus.
+            // Target its own editor without bringing the app to the foreground.
+            @MainActor func field(in view: NSView) -> NSTextField? {
+                if let field = view as? NSTextField, field.isEditable { return field }
+                return view.subviews.lazy.compactMap { field(in: $0) }.first
+            }
+            let search = try XCTUnwrap(field(in: view))
+            search.selectText(nil)
+            let editor = try XCTUnwrap(search.currentEditor())
+            XCTAssertTrue(window.firstResponder === editor)
+            func press(_ code: UInt16, _ text: String) throws {
+                let event = try XCTUnwrap(NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: code == 125 ? [.function, .numericPad] : [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, characters: text, charactersIgnoringModifiers: text, isARepeat: false, keyCode: code))
+                window.sendEvent(event)
+            }
+            try press(36, "\r")
+            try press(125, "\u{F701}")
+            try await Task.sleep(for: .milliseconds(150))
+            try press(7, "x")
+            try await capture(view, name: "No matching folders")
+            XCTAssertEqual(editor.string, "x")
+            try press(36, "\r")
+            try await Task.sleep(for: .milliseconds(150))
+            XCTAssertEqual(model.catalog.items[file.id]?.parent, file.parent)
+            try press(51, "\u{7F}")
+            try press(1, "s")
+            try press(40, "k")
+            try await Task.sleep(for: .milliseconds(150))
+            try press(125, "\u{F701}")
+            try await capture(view, name: "Move to Sketches")
+            XCTAssertEqual(editor.string, "sk")
+            try press(36, "\r")
+            try await Task.sleep(for: .milliseconds(450))
+            let saved = try await library.disk.load()
+            XCTAssertEqual(saved.items[file.id]?.parent, target.id)
         }
 
         @MainActor

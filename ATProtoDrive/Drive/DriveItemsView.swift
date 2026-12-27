@@ -12,6 +12,15 @@ private struct DriveDrag: Codable, Transferable {
 }
 
 extension DriveItem {
+    /// Used only when the full system description cannot fit in the table.
+    var compactKindLabel: String {
+        if isFolder { return typeLabel }
+        let suffix = fileExtension
+        guard (1...8).contains(suffix.utf8.count),
+              suffix.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return "File" }
+        return suffix.uppercased()
+    }
+
     var displaySize: String { current.map { ByteCountFormatter.string(fromByteCount: $0.size, countStyle: .file) } ?? "—" }
 
     var canEditText: Bool {
@@ -137,7 +146,14 @@ extension DriveWorkspace {
                 }
             }.width(min: 145, ideal: 210)
             TableColumn("Kind", sortUsing: DriveOrder(field: .kind)) { item in
-                Text(item.typeLabel).lineLimit(1).foregroundStyle(.secondary)
+                let label = item.typeLabel
+                ViewThatFits(in: .horizontal) {
+                    Text(verbatim: label).fixedSize()
+                    Text(verbatim: item.compactKindLabel)
+                }
+                .foregroundStyle(.secondary).lineLimit(1)
+                .help(label)
+                .accessibilityLabel(Text(verbatim: label))
             }.width(min: 70, ideal: 100, max: 220)
             TableColumn(model.query.section == .trash ? "Date deleted" : "Date modified", sortUsing: DriveOrder(field: .date)) { item in
                 let date = item.trashedAt ?? item.modified
@@ -156,6 +172,15 @@ extension DriveWorkspace {
         }
         // Search adds a second line to file rows. Don't reuse AppKit's measured
         // rows across that transition, or recreate the table for every keystroke.
+        .focused($filesFocused)
+        .task(id: revealID) {
+            // A search result and the one-line row in its folder live in
+            // different tables. Let the old field editor release focus first.
+            guard let id = revealID, !searching else { return }
+            await Task.yield()
+            guard !Task.isCancelled, !searching, revealID == id, model.dialog == nil else { return }
+            filesFocused = true
+        }
         .id(DriveTableLayout(section: model.query.section, showsLocation: model.query.showsLocation))
         .tableStyle(.inset(alternatesRowBackgrounds: false))
         .contextMenu(forSelectionType: UUID.self) { selected in
@@ -209,11 +234,16 @@ extension DriveWorkspace {
                     }.padding(16)
                 }
                 .onChange(of: revealID, initial: true) { _, id in
-                    if let id { scroll.scrollTo(id) }
+                    if let id {
+                        scroll.scrollTo(id)
+                        if !searching { filesFocused = true }
+                    }
                 }
                 .focusable()
+                .focused($filesFocused)
                 .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { press in
                     guard !searching, !items.isEmpty else { return .ignored }
+                    if press.key == .upArrow, press.modifiers.contains(.command) { return .ignored }
                     let delta = switch press.key {
                     case .leftArrow: -1
                     case .rightArrow: 1

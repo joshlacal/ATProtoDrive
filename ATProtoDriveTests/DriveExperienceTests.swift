@@ -111,6 +111,30 @@ struct DriveExperienceTests {
         #expect(try catalog.resolveFolder("/archive", from: nil) == restoredName)
     }
 
+    @Test func movingRequiresAnotherVisibleDestination() throws {
+        var catalog = DriveCatalog()
+        let design = try catalog.createFolder(named: "Design", parent: nil)
+        let nested = try catalog.createFolder(named: "Sketches", parent: design)
+        let child = try catalog.createFolder(named: "Old", parent: nested)
+        let archive = try catalog.createFolder(named: "Archive", parent: nil)
+        let trash = try catalog.createFolder(named: "Trash", parent: nil)
+        _ = try catalog.createFolder(named: "Hidden", parent: trash)
+        try catalog.trash([trash])
+        let targets = DriveMoveTarget.choices(in: catalog, selection: [nested, child], root: "On My Mac")
+        #expect(targets.map(\.folder) == [nil, archive])
+        #expect(DriveMoveTarget.filtered(targets, by: "missing").isEmpty)
+        #expect(DriveMoveTarget.filtered(targets, by: "archive").map(\.folder) == [archive])
+        #expect(DriveMoveTarget.filtered(targets, by: "On My Mac").map(\.folder) == [nil])
+        #expect(DriveMoveTarget.choices(in: catalog, selection: [design, archive], root: "My Drive").isEmpty)
+        #expect(DriveMoveTarget.choices(in: catalog, selection: [UUID()], root: "My Drive").isEmpty)
+        let mixed = DriveMoveTarget.choices(in: catalog, selection: [archive, child], root: "My Drive")
+        #expect(mixed.map(\.folder) == [nil, design, nested])
+        #expect(DriveMoveTarget.filtered(mixed, by: "/").map(\.folder) == [nil])
+        #expect(DriveMoveTarget.filtered(mixed, by: "/Design/").map(\.folder) == [design, nested])
+        #expect(DriveMoveTarget.filtered(mixed, by: "/ske").isEmpty)
+        #expect(DriveMoveTarget.filtered(mixed, by: " /design/ske ").map(\.folder) == [nested])
+    }
+
     @Test func searchSpansFoldersButNeverReturnsTrash() throws {
         var catalog = DriveCatalog()
         let active = try catalog.createFolder(named: "Travel", parent: nil)
@@ -157,6 +181,26 @@ struct DriveExperienceTests {
         query.search = "trip"
         query.section = .starred
         #expect(query.results(in: catalog).map(\.id) == [other.id])
+    }
+
+    @Test func foldersWithExtensionsOnlyAppearInFolderAndAllFilters() {
+        for name in ["Trip.csv", "Notes.MD", "Project.pages", "Photos.atdlock", "Sunset.jpg", "Film.mp4"] {
+            let item = DriveItem(name: name, kind: .folder)
+            let filters = DriveFilter.allCases.filter { $0.matches(item) }
+            #expect(filters == [.all, .folders])
+            #expect(item.compactKindLabel == "Folder")
+        }
+        #expect(DriveFilter.documents.matches(DriveItem(name: "Trip.csv", kind: .file)))
+        #expect(DriveFilter.archives.matches(DriveItem(name: "Copy.ATDLOCK", kind: .file)))
+    }
+
+    @Test func narrowKindFallbackKeepsRecognizableExtensions() {
+        let examples = ["Trip.Csv": "CSV", "Read.me.md": "MD", "Track.mp3": "MP3", "Untitled": "File",
+                        "Mail.longunknownextension": "File", "Draft.???": "File", "Plan.📋": "File"]
+        for (name, short) in examples {
+            let item = DriveItem(name: name, kind: .file)
+            #expect(item.compactKindLabel == short)
+        }
     }
 
     @Test func detailFiltersCombineWithTypeAndResetWithoutChangingOrderOrScope() throws {
@@ -236,6 +280,41 @@ struct DriveExperienceTests {
         browser.query.search = "Project"
         browser.prepareGroup(ids)
         #expect(browser.dialog == nil)
+    }
+
+    @MainActor @Test func enclosingFolderTargetsTheCurrentFolderOrOneVisibleResult() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+        let sketches = try #require(browser.catalog.items.values.first { $0.name == "Sketches" })
+        let site = try #require(browser.catalog.items.values.first { $0.name == "Site outline.md" })
+        browser.selection = [design.id]
+        #expect(browser.enclosingFolderChild == nil)
+        browser.navigate(to: sketches.id, section: .files)
+        #expect(browser.enclosingFolderChild?.id == sketches.id)
+        #expect(browser.breadcrumbChild(of: nil) == design.id)
+        #expect(browser.breadcrumbChild(of: design.id) == sketches.id)
+        #expect(browser.breadcrumbChild(of: sketches.id) == nil)
+        browser.query.search = "."
+        #expect(browser.enclosingFolderChild == nil)
+        browser.selection = [site.id]
+        #expect(browser.enclosingFolderChild?.parent == design.id)
+        #expect(browser.breadcrumbChild(of: nil) == nil)
+        browser.dialog = .goToFolder
+        #expect(browser.enclosingFolderChild == nil)
+        browser.dialog = nil
+        browser.preview = folder.root
+        #expect(browser.enclosingFolderChild == nil)
+        browser.preview = nil
+        browser.selection = Set(browser.visible.map(\.id))
+        #expect(browser.enclosingFolderChild == nil)
+        browser.navigate(to: nil, section: .trash)
+        browser.selection = Set(browser.visible.map(\.id))
+        #expect(browser.enclosingFolderChild == nil)
     }
 
     @MainActor @Test func driveCommandsReachOnlyTheWindowThatProvidesThem() async {
