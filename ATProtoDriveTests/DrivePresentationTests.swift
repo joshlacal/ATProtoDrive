@@ -312,6 +312,19 @@
             window.contentView = prompt
             window.setContentSize(prompt.fittingSize)
             try await capture(prompt, name: "Go to Folder")
+
+            let draft = DriveTextDraft(item: brief, value: "Build a field guide for the birds of the North Atlantic.")
+            draft.text += "\n\nFirst review on Friday.\nAdd a checklist for the field team."
+            let editor = NSHostingView(rootView: DriveDocumentEditor(model: model, draft: draft))
+            window.title = "Edit Text"
+            window.contentView = editor
+            window.setContentSize(editor.fittingSize)
+            try await capture(editor, name: "Document editor")
+            draft.requestFind()
+            draft.query = "field"
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.setContentSize(editor.fittingSize)
+            try await capture(editor, name: "Document find")
         }
 
         @MainActor

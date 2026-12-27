@@ -6,7 +6,6 @@ struct DriveDialogView: View {
     @Bindable var model: DriveBrowser
     @Environment(BackupStore.self) private var backups
     @State private var name = ""
-    @State private var text = ""
     @State private var destination: UUID?
     @State private var folderFilter = ""
     @FocusState private var nameFocused: Bool
@@ -46,6 +45,8 @@ struct DriveDialogView: View {
                 DriveEncryptionSheet(model: model)
             case .finderUpdate(let plan):
                 DriveFinderUpdateSheet(plan: plan, model: model)
+            case .document(let item, let value):
+                DriveDocumentEditor(model: model, draft: DriveTextDraft(item: item, value: value))
             case .share:
                 DriveShareSheet(model: model)
             default:
@@ -55,7 +56,6 @@ struct DriveDialogView: View {
                     case .group(let ids, let parent): groupEditor(ids, in: parent)
                     case .rename(let item): nameEditor(item)
                     case .move: move
-                    case .document(let item, let value): editor(item: item, value: value)
                     case .versions(let item): versions(item)
                     default: EmptyView()
                     }
@@ -132,41 +132,6 @@ struct DriveDialogView: View {
                 .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }.frame(width: 344, alignment: .leading)
-    }
-
-    private func editor(item: DriveItem?, value: String) -> some View {
-        Group {
-            HStack {
-                if let item {
-                    Text(item.name).font(.title3.weight(.semibold)).lineLimit(1)
-                } else {
-                    TextField("Document name", text: $name).textFieldStyle(.roundedBorder).focused($nameFocused)
-                }
-                Spacer()
-                cancel
-                if model.problem != nil && item != nil {
-                    Button("Save as Copy") { model.saveTextCopy(text, name: name) }
-                }
-                Button(item == nil ? "Create" : "Save Version") {
-                    let filename = (name as NSString).pathExtension.isEmpty ? name + ".txt" : name
-                    model.saveText(text, name: filename, id: item?.id)
-                }
-                .buttonStyle(.borderedProminent).keyboardShortcut("s", modifiers: .command)
-                .disabled(name.isEmpty || (item != nil && text == value))
-            }
-            TextEditor(text: $text)
-                .font(.body.monospaced())
-                .padding(10)
-                .background(.background, in: .rect(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary))
-                .frame(height: 376)
-                .onAppear {
-                    text = value
-                    name = item?.name ?? "Untitled.txt"
-                    nameFocused = item == nil
-                }
-            Text("\(text.utf8.count.formatted()) bytes · UTF-8").font(.caption).foregroundStyle(.secondary)
-        }.frame(width: 596, alignment: .leading)
     }
 
     private var folders: [(item: DriveItem, path: String)] {
@@ -250,6 +215,207 @@ struct DriveDialogView: View {
                 Button("Done") { model.dialog = nil }.keyboardShortcut(.defaultAction)
             }
         }.frame(width: 430, alignment: .leading)
+    }
+}
+
+/// Lives for one sheet presentation. Changing focus or presenting an alert
+/// must never re-seed the editor with the original file contents.
+@MainActor @Observable
+final class DriveTextDraft {
+    let item: DriveItem?
+    private let original: String
+    var name: String
+    var text: String {
+        didSet {
+            if match != nil || noMatch, !oldValue.utf8.elementsEqual(text.utf8) { resetFind() }
+        }
+    }
+    // The field writes the current value again on Return. Only a new
+    // search term should reset the cursor to the first match.
+    var query = "" {
+        didSet { if oldValue != query { resetFind() } }
+    }
+    enum FindAction { case show, next, previous }
+    private(set) var findRequest = 0
+    private(set) var findAction: FindAction = .show
+    private(set) var noMatch = false
+    @ObservationIgnored private var match: Range<String.Index>?
+
+    init(item: DriveItem?, value: String) {
+        self.item = item
+        original = value
+        text = value
+        name = item?.name ?? "Untitled.txt"
+    }
+
+    // Swift String equality treats different UTF-8 representations of the
+    // same character as equal. Saving a text file preserves the actual bytes.
+    var changed: Bool {
+        (item == nil && name != "Untitled.txt") || !text.utf8.elementsEqual(original.utf8)
+    }
+
+    var filename: String {
+        item == nil && (name as NSString).pathExtension.isEmpty ? name + ".txt" : name
+    }
+
+    var validation: String? {
+        if item == nil {
+            do {
+                try DriveFormat.validate(name: name)
+                try DriveFormat.validate(name: filename)
+            } catch {
+                return DriveError.invalidName.localizedDescription
+            }
+        }
+        return text.utf8.count > 4 * 1024 * 1024 ? "Text documents can contain up to 4 MiB of UTF-8 text." : nil
+    }
+
+    var canSave: Bool { validation == nil && (item == nil || changed) }
+
+    func requestFind(_ action: FindAction = .show) {
+        findAction = action
+        findRequest &+= 1
+    }
+
+    private func resetFind() {
+        match = nil
+        noMatch = false
+    }
+
+    func find(backwards: Bool = false) -> Range<String.Index>? {
+        guard !query.isEmpty else { return nil }
+        let options: String.CompareOptions = backwards ? [.caseInsensitive, .backwards] : .caseInsensitive
+        let range = backwards
+            ? text.startIndex..<(match?.lowerBound ?? text.endIndex)
+            : (match?.upperBound ?? text.startIndex)..<text.endIndex
+        match = text.range(of: query, options: options, range: range)
+            ?? (match == nil ? nil : text.range(of: query, options: options))
+        noMatch = match == nil
+        return match
+    }
+}
+
+struct DriveDocumentEditor: View {
+    let model: DriveBrowser
+    @State private var draft: DriveTextDraft
+    @State private var confirmingDiscard = false
+    @State private var resumeFocus: Field?
+    @State private var finding = false
+    @State private var selection: TextSelection?
+    @FocusState private var focus: Field?
+    private enum Field { case name, body, find }
+
+    init(model: DriveBrowser, draft: DriveTextDraft) {
+        self.model = model
+        _draft = State(initialValue: draft)
+    }
+
+    var body: some View {
+        @Bindable var draft = draft
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 10) {
+                if let item = draft.item {
+                    Text(item.name).font(.headline).lineLimit(1).truncationMode(.middle).help(item.name)
+                } else {
+                    TextField("Document name", text: $draft.name)
+                        .textFieldStyle(.roundedBorder).focused($focus, equals: .name)
+                        .accessibilityLabel("Document name")
+                        .onSubmit { focus = .body }
+                }
+                Spacer(minLength: 0)
+                Button("Find in Document", systemImage: "magnifyingglass") { showFind() }
+                    .labelStyle(.iconOnly).help("Find in Document (⌘F)")
+                Button("Cancel") {
+                    if draft.changed {
+                        resumeFocus = focus
+                        confirmingDiscard = true
+                    } else {
+                        model.dialog = nil
+                    }
+                }
+                .keyboardShortcut(finding ? nil : .cancelAction)
+                if model.problem != nil, draft.item != nil {
+                    Button("Save as Copy") { model.saveTextCopy(draft.text, name: draft.name) }
+                        .disabled(draft.validation != nil)
+                }
+                Button(draft.item == nil ? "Create" : "Save Version") {
+                    model.saveText(draft.text, name: draft.filename, id: draft.item?.id)
+                }
+                .buttonStyle(.borderedProminent).keyboardShortcut("s", modifiers: .command)
+                .disabled(!draft.canSave)
+            }
+            if finding {
+                HStack(spacing: 8) {
+                    TextField("Find in document", text: $draft.query)
+                        .textFieldStyle(.roundedBorder).focused($focus, equals: .find)
+                        .accessibilityLabel("Find in document")
+                        .onSubmit { find() }
+                    if draft.noMatch { Text("No matches").foregroundStyle(.secondary) }
+                    Group {
+                        Button("Previous Match", systemImage: "chevron.up") { find(backwards: true) }
+                            .help("Previous Match (⇧⌘G)")
+                        Button("Next Match", systemImage: "chevron.down") { find() }
+                            .help("Next Match (⌘G or Return)")
+                    }
+                    .labelStyle(.iconOnly).disabled(draft.query.isEmpty)
+                    Button("Done") { finding = false; focus = .body }
+                        .keyboardShortcut(.cancelAction)
+                }
+            }
+            TextEditor(text: $draft.text, selection: $selection)
+                .font(.body.monospaced())
+                .focused($focus, equals: .body)
+                .accessibilityLabel("Document text")
+                .scrollContentBackground(.hidden)
+                .padding(10)
+                .background(.background, in: .rect(cornerRadius: 10))
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary))
+                .frame(height: 352)
+            HStack(spacing: 12) {
+                if let item = draft.item {
+                    Text("Version \(item.versions.count)")
+                } else {
+                    Text("New document")
+                    if draft.filename != draft.name && draft.validation == nil { Text("Adds .txt") }
+                }
+                if draft.changed { Text("Unsaved changes").foregroundStyle(.primary) }
+                Spacer()
+                Text("\(draft.text.utf8.count.formatted()) bytes · UTF-8").monospacedDigit()
+            }
+            .font(.callout).foregroundStyle(.secondary)
+            if let problem = draft.validation ?? model.problem {
+                Text(problem).foregroundStyle(.red).textSelection(.enabled)
+            }
+            if let busy = model.busy { ProgressView(busy).controlSize(.small) }
+        }
+        .frame(width: 596, alignment: .leading)
+        .padding(20)
+        .disabled(model.busy != nil)
+        .interactiveDismissDisabled(draft.changed || model.busy != nil)
+        .focusedSceneValue(\.driveTextDraft, draft)
+        .onAppear { focus = draft.item == nil ? .name : .body }
+        .onChange(of: draft.findRequest) {
+            showFind()
+            if draft.findAction != .show { find(backwards: draft.findAction == .previous) }
+        }
+        .alert("Discard unsaved changes?", isPresented: $confirmingDiscard) {
+            Button("Keep Editing", role: .cancel) { focus = resumeFocus ?? .body }
+                .keyboardShortcut(.defaultAction)
+            Button("Discard Changes", role: .destructive) { model.dialog = nil }
+        } message: {
+            Text(draft.item == nil ? "This new document hasn’t been saved." : "The last saved version will stay unchanged.")
+        }
+    }
+
+    private func showFind() {
+        finding = true
+        focus = .find
+    }
+
+    private func find(backwards: Bool = false) {
+        if let range = draft.find(backwards: backwards) {
+            selection = TextSelection(range: range)
+        }
     }
 }
 

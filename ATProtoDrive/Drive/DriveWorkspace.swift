@@ -300,7 +300,7 @@ struct DriveWorkspace: View {
                             }
                             .keyboardShortcut("n", modifiers: [.command, .control])
                         }
-                        Button("Text Document…", systemImage: "doc.badge.plus") { model.dialog = .document(nil, "") }
+                        Button("Text Document…", systemImage: "doc.badge.plus") { model.newTextDocument() }
                     } label: {
                         toolbarLabel("New", symbol: "plus")
                     }
