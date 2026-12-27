@@ -77,6 +77,14 @@ extension DriveWorkspace {
         return id
     }
 
+    private var revealWindow: NSWindow? {
+        guard !searching, model.dialog == nil, model.preview == nil, !session.isLocationPickerPresented,
+              NSApp.isActive, !NSWorkspace.shared.isVoiceOverEnabled,
+              let window = NSApp.keyWindow, window.isMainWindow, window.attachedSheet == nil,
+              !(window.firstResponder is NSTextView) else { return nil }
+        return window
+    }
+
     var itemsArea: some View {
         let items = model.visible
         return Group {
@@ -174,11 +182,13 @@ extension DriveWorkspace {
         // rows across that transition, or recreate the table for every keystroke.
         .focused($filesFocused)
         .task(id: revealID) {
-            // A search result and the one-line row in its folder live in
-            // different tables. Let the old field editor release focus first.
-            guard let id = revealID, !searching else { return }
-            await Task.yield()
-            guard !Task.isCancelled, !searching, revealID == id, model.dialog == nil else { return }
+            // Removing the notice and swapping the search table can take
+            // multiple AppKit layout passes. Never reclaim a new responder.
+            guard let id = revealID, let window = revealWindow else { return }
+            let previous = window.firstResponder
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled, revealID == id, revealWindow === window,
+                  window.firstResponder === previous || window.firstResponder === window else { return }
             filesFocused = true
         }
         .id(DriveTableLayout(section: model.query.section, showsLocation: model.query.showsLocation))
@@ -236,7 +246,7 @@ extension DriveWorkspace {
                 .onChange(of: revealID, initial: true) { _, id in
                     if let id {
                         scroll.scrollTo(id)
-                        if !searching { filesFocused = true }
+                        if revealWindow != nil { filesFocused = true }
                     }
                 }
                 .focusable()
