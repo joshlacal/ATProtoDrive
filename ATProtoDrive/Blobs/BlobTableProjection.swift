@@ -66,7 +66,18 @@ public struct BlobTableItem: Identifiable, Hashable, Sendable {
         return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
     }
 
-    var compactDetails: String {
+    /// A public record can omit the size or disagree with the verified bytes.
+    /// Keep the declared-size column and its sort key independent of downloads.
+    func verifiedSizeLabel(_ count: Int64?) -> String? {
+        guard case .hashVerified = blob.verification, let count, count >= 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+    }
+
+    func compactDetails(verifiedSize: Int64? = nil) -> String {
+        if let size = verifiedSizeLabel(verifiedSize) {
+            let type = blob.mimeType ?? "Unknown type"
+            return "\(type) · \(size) · \(verification)"
+        }
         let details = blob.mimeType == nil && blob.declaredSize == nil
             ? "Type and size unknown" : "\(mimeType) · \(declaredSizeLabel)"
         return "\(details) · \(verification)"

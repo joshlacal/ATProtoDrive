@@ -162,6 +162,34 @@ struct TransferQueueTests {
         #expect(job.recoveryHint(canRetry: false) == nil)
     }
 
+    @Test("Legacy proposed paths never reveal an unrelated file or offer a download retry after relaunch")
+    func historicalDownloadActions() throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let existing = try folder.file("original", bytes: Data("original contents".utf8))
+        let store = TransferStore(fileURL: folder.root.appendingPathComponent("history.json"))
+        let downloads = [TransferState.failed, .running, .cancelled, .interrupted, .completed].map {
+            TransferJobRecord(kind: .blobDownload, title: $0.rawValue, state: $0, destinationPath: existing.path)
+        }
+        try store.save(downloads)
+        let queue = TransferQueue(store: store)
+        #expect(queue.jobs.count == downloads.count)
+        for job in queue.jobs {
+            #expect(job.destinationPath == existing.path)
+            #expect(!queue.canRetry(jobID: job.id))
+            if job.state == .completed {
+                #expect(job.activityDestinationPath == existing.path)
+                #expect(job.recoveryHint(canRetry: false) == nil)
+            } else {
+                #expect(job.activityDestinationPath == nil)
+                #expect(job.recoveryHint(canRetry: false)?.contains("choose a destination") == true)
+            }
+        }
+        let other = TransferJobRecord(kind: .custom, title: "Other", state: .cancelled, destinationPath: existing.path)
+        #expect(other.activityDestinationPath == existing.path)
+        #expect(other.recoveryHint(canRetry: false) == nil)
+    }
+
     @Test("canonical TransferState cases encode and decode cleanly")
     func canonicalStatesRoundTrip() throws {
         let expected: [String] = [

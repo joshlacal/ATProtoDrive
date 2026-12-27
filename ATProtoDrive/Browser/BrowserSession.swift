@@ -13,7 +13,9 @@ public final class BrowserSession {
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
     var isLocationPickerPresented = false
-    public var isInspectorPresented: Bool
+    public var isInspectorPresented: Bool {
+        didSet { if !isInspectorPresented { clearInspectorChecks() } }
+    }
     public var columnVisibility: NavigationSplitViewVisibility
     public var sort: BrowserSort
     public var searchQuery: SearchQuery
@@ -28,6 +30,66 @@ public final class BrowserSession {
 
     @ObservationIgnored private var fileVisits: [Int: FileVisit] = [:]
     private(set) var publicFileSearch = ""
+
+    // An inline preview can finish before or after the table observes its new
+    // hash status. Keep the result in the inspector, never in the row selection.
+    @ObservationIgnored private var inspectorChecks = Set<UUID>()
+    private(set) var filteredInspectorFile: BlobLocator?
+
+    var inspectedFile: BlobLocator? {
+        if selectedReferences.count == 1, case .blob(let locator) = primarySelection { return locator }
+        return selectedReferences.isEmpty ? filteredInspectorFile : nil
+    }
+
+    func beginInspectorCheck(for locator: BlobLocator) -> UUID? {
+        guard isInspectorPresented, path?.repositoryDestination == .files,
+              selectedReferences.count == 1, primarySelection == .blob(locator),
+              !searchQuery.verificationValues.isEmpty else { return nil }
+        let id = UUID()
+        inspectorChecks.insert(id)
+        return id
+    }
+
+    func finishInspectorCheck(_ id: UUID?, in store: BlobInventoryStore?) {
+        guard let id, inspectorChecks.contains(id) else { return }
+        if let store { retainFilteredInspectorFile(in: store) }
+        inspectorChecks.remove(id)
+    }
+
+    private func clearInspectorChecks() {
+        inspectorChecks.removeAll()
+        filteredInspectorFile = nil
+    }
+
+    @discardableResult
+    func retainFilteredInspectorFile(in store: BlobInventoryStore) -> Bool {
+        guard !inspectorChecks.isEmpty, case .blob(let locator) = primarySelection,
+              let blob = store.blob(for: locator), !searchQuery.matches(blob: blob),
+              matchesWithoutVerification(blob) else { return false }
+        replaceSelection(with: [])
+        filteredInspectorFile = locator
+        return true
+    }
+
+    func reconcileFilteredInspectorFile(in store: BlobInventoryStore) {
+        guard let locator = filteredInspectorFile else { return }
+        if let blob = store.blob(for: locator), matchesWithoutVerification(blob) { return }
+        clearInspectorChecks()
+    }
+
+    private func matchesWithoutVerification(_ blob: BlobDescriptor) -> Bool {
+        let raw = SearchQueryParser.settingVerification(nil, in: publicFileSearch)
+        return SearchQueryParser.parse(raw).matches(blob: blob)
+    }
+
+    func revealInspectorFile(_ blob: BlobDescriptor) {
+        guard filteredInspectorFile == blob.locator, currentRepositoryScope == blob.locator.scope,
+              matchesWithoutVerification(blob) else { return }
+        if !searchQuery.matches(blob: blob) {
+            searchPublicFiles(SearchQueryParser.settingVerification(nil, in: publicFileSearch))
+        }
+        replaceSelection(with: [.blob(blob.locator)])
+    }
 
     // Keep scene commands stable while focus moves between the sidebar
     // and search. A newly captured closure on every redraw can republish
@@ -134,6 +196,7 @@ public final class BrowserSession {
                 }
             }
         }
+        if references != Set(selectedReferences.values) { clearInspectorChecks() }
         selectedItemIDs = Set(references.map(\.stableID))
         selectedReferences = Dictionary(uniqueKeysWithValues: references.map { ($0.stableID, $0) })
         return true
@@ -146,6 +209,7 @@ public final class BrowserSession {
 
     public func selectSource(_ source: BrowserSource?) {
         guard selectedSource != source else { return }
+        clearInspectorChecks()
         guard let source else {
             selectedSource = nil
             return
@@ -217,6 +281,7 @@ public final class BrowserSession {
     }
 
     private func applyNavigation(_ newPath: BrowserPath) {
+        clearInspectorChecks()
         path = newPath
         if selectedSource != newPath.source { selectedSource = newPath.source }
         selectedItemIDs = []
@@ -239,6 +304,7 @@ public final class BrowserSession {
 
     func searchPublicFiles(_ text: String) {
         guard path?.repositoryDestination == .files else { return }
+        if text != publicFileSearch { clearInspectorChecks() }
         publicFileSearch = text
         searchQuery = SearchQueryParser.parse(text)
     }

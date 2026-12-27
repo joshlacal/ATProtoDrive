@@ -1,5 +1,98 @@
 import AppKit
+import Observation
+import QuickLook
 import SwiftUI
+
+private extension BlobVerificationFilter {
+    var title: String {
+        switch self {
+        case .notVerified: "Not verified"
+        case .verified: "Hash verified"
+        case .failed: "Verification failed"
+        }
+    }
+}
+
+/// A transfer can outlive the window, selection or search that requested it.
+/// Keep the verified download in Activity, but present only the latest request here.
+@MainActor @Observable
+final class PublicFileQuickLook {
+    private struct Request {
+        let id = UUID()
+        let locator: BlobLocator
+        let search: String
+    }
+
+    private var request: Request?
+    private(set) var url: URL?
+    var pending: BlobLocator? { url == nil ? request?.locator : nil }
+
+    func dismiss() {
+        request = nil
+        url = nil
+    }
+
+    /// A second Space press toggles off a pending preview as well as a visible one.
+    /// The Activity entry can finish without taking over the window later.
+    func dismissIfRequested(for locator: BlobLocator) -> Bool {
+        guard request?.locator == locator else { return false }
+        dismiss()
+        return true
+    }
+
+    func begin(_ blob: BlobDescriptor, in session: BrowserSession) -> UUID? {
+        guard case .publicRepository = blob.locator.scope,
+              session.path?.repositoryDestination == .files,
+              session.currentRepositoryScope == blob.locator.scope,
+              session.searchQuery.matches(blob: blob),
+              !BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: blob.mimeType),
+              pending != blob.locator,
+              session.replaceSelection(with: [.blob(blob.locator)]) else { return nil }
+        let next = Request(locator: blob.locator, search: session.publicFileSearch)
+        request = next
+        url = nil
+        return next.id
+    }
+
+    func reconcile(_ session: BrowserSession, store: BlobInventoryStore) {
+        guard let request else { return }
+        guard session.path?.repositoryDestination == .files,
+              session.currentRepositoryScope == request.locator.scope,
+              session.publicFileSearch == request.search,
+              let blob = store.blob(for: request.locator) else { return dismiss() }
+        if url != nil, case .failed = blob.verification { return dismiss() }
+        if session.selectedReferences.count == 1, session.primarySelection == .blob(request.locator) { return }
+        // A successful check can remove its own row from “Not verified”.
+        // This is the only case where a preview may finish without a selection.
+        if session.selectedReferences.isEmpty, !session.searchQuery.verificationValues.isEmpty,
+           !session.searchQuery.matches(blob: blob) {
+            let remaining = SearchQueryParser.settingVerification(nil, in: request.search)
+            if SearchQueryParser.parse(remaining).matches(blob: blob) { return }
+        }
+        dismiss()
+    }
+
+    /// False for stale results, so an old failure cannot replace a newer preview.
+    @discardableResult
+    func finish(
+        _ id: UUID, file: URL?, in session: BrowserSession, store: BlobInventoryStore
+    ) -> Bool {
+        guard request?.id == id else { return false }
+        reconcile(session, store: store)
+        guard let request else { return false }
+        guard let file else {
+            dismiss()
+            return true
+        }
+        guard file.isFileURL, let blob = store.blob(for: request.locator),
+              case .hashVerified = blob.verification else {
+            dismiss()
+            return false
+        }
+        url = file
+        return true
+    }
+}
 
 public struct BlobBrowserView: View {
     @Bindable var store: BlobInventoryStore
@@ -15,6 +108,7 @@ public struct BlobBrowserView: View {
     ]
     @State private var actionError: String?
     @State private var activeActionCID: String?
+    @State private var preview = PublicFileQuickLook()
 
     public init(
         store: BlobInventoryStore,
@@ -39,33 +133,92 @@ public struct BlobBrowserView: View {
             Task { await store.reload() }
         }) { snapshot in
             let surface = BlobBrowserPresentation.surface(blobs: snapshot.blobs, query: session.searchQuery)
-            let coverage = BlobSearchCoverage(snapshot: snapshot, stale: store.loadState.isStale)
+            let coverage = searchCoverage(snapshot)
             let recovery = surface == .noMatches || surface == .emptyInventory ? coverage : nil
             VStack(spacing: 0) {
+                verificationFilter
+                Divider()
                 browserContent(surface, coverage: coverage)
-                footer(visibleCount: surface.visibleCount, recovery: recovery)
+                footer(surface: surface, recovery: recovery)
             }
         }
         .onGeometryChange(for: Bool.self) { $0.size.width < 820 } action: { isCompact = $0 }
         .onAppear { restoredID = session.restorePublicFileSelection(from: store) }
+        .quickLookPreview(Binding(get: { preview.url }, set: { if $0 == nil { preview.dismiss() } }))
+        .onDisappear { preview.dismiss() }
+        .onChange(of: session.path) { preview.dismiss() }
+        .onChange(of: session.publicFileSearch) { preview.reconcile(session, store: store) }
+        .onChange(of: session.selectedItemIDs) { preview.reconcile(session, store: store) }
         .searchable(text: Binding(
             get: { session.publicFileSearch },
-            set: { value in
-                guard isCurrentFilesView else { return }
-                session.searchPublicFiles(value)
-                pruneSelectionToVisibleItems()
-            }
+            set: updateSearch
         ), prompt: Text("File name, CID or type"))
         .searchFocused($isSearchFocused)
         .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
+        .onChange(of: session.filteredInspectorFile) { old, new in
+            if new != nil {
+                restoredID = nil
+            } else if let old, session.primarySelection == .blob(old) {
+                restoredID = old.stableID
+            }
+        }
         .onChange(of: session.driveFindToken) { isSearchFocused = true }
         .onChange(of: store.snapshot.blobs) {
+            if isCurrentFilesView { session.reconcileFilteredInspectorFile(in: store) }
             // A scan can change which files match, even when every identifier stays the same.
             pruneSelectionToVisibleItems()
+            preview.reconcile(session, store: store)
         }
         .onChange(of: sortOrder) { _, order in
             updateSessionSort(order)
         }
+    }
+
+    private func searchCoverage(_ snapshot: BlobInventorySnapshot) -> BlobSearchCoverage {
+        let coverage = BlobSearchCoverage(snapshot: snapshot, stale: store.loadState.isStale)
+        // Metadata scans cannot establish a hash result.
+        if coverage == .needsReferences, !session.searchQuery.tokens.isEmpty,
+           session.searchQuery.text.isEmpty, session.searchQuery.tokens.allSatisfy({
+               if case .verification = $0 { return true }
+               return false
+           }) { return .complete }
+        return coverage
+    }
+
+    private func updateSearch(_ value: String) {
+        guard isCurrentFilesView else { return }
+        session.searchPublicFiles(value)
+        pruneSelectionToVisibleItems()
+    }
+
+    private func filterByVerification(_ filter: BlobVerificationFilter?) {
+        updateSearch(SearchQueryParser.settingVerification(filter, in: session.publicFileSearch))
+    }
+
+    private var verificationFilter: some View {
+        let values = session.searchQuery.verificationValues
+        let current = values.count == 1 ? values.first.flatMap(BlobVerificationFilter.init(rawValue:)) : nil
+        let custom = !values.isEmpty && current == nil
+        let picker = Picker("Verification", selection: Binding(
+            get: { current?.rawValue ?? (custom ? "custom" : "") },
+            set: { filterByVerification(BlobVerificationFilter(rawValue: $0)) }
+        )) {
+            Text("Any").tag("")
+            ForEach(BlobVerificationFilter.allCases, id: \.self) { filter in
+                Text(filter.title).tag(filter.rawValue)
+            }
+            if custom { Text("Custom").tag("custom").disabled(true) }
+        }
+        .pickerStyle(.menu)
+        return ViewThatFits(in: .horizontal) {
+            picker.fixedSize()
+            picker.labelsHidden()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help("Filter by hash checks from previews and downloads. Filtering does not download files.")
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(.bar)
     }
 
     @ViewBuilder
@@ -84,11 +237,19 @@ public struct BlobBrowserView: View {
             ContentUnavailableView {
                 Label(coverage.title, systemImage: "magnifyingglass")
             } description: {
-                Text(coverage.guidance)
+                if !session.searchQuery.verificationValues.isEmpty && (coverage == .complete || coverage == .needsReferences) {
+                    Text("Previewing or downloading a file checks its hash. Try a different verification filter or search.")
+                } else {
+                    Text(coverage.guidance)
+                }
             } actions: {
                 recoveryControl(coverage)
-                Button("Clear Search") { clearSearch() }
-                    .buttonStyle(.bordered)
+                if !session.searchQuery.verificationValues.isEmpty {
+                    Button("Clear Verification Filter") { filterByVerification(nil) }
+                } else {
+                    Button("Clear Search") { clearSearch() }
+                        .buttonStyle(.bordered)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .unsupportedTokens(let tokens):
@@ -142,7 +303,7 @@ public struct BlobBrowserView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         if isCompact {
-                            Text(item.compactDetails)
+                            Text(item.compactDetails(verifiedSize: store.verifiedSize(for: item.blob.locator)))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Text(item.referenceSummary)
@@ -184,21 +345,36 @@ public struct BlobBrowserView: View {
                 }
                 .width(min: 108, ideal: 120)
                 TableColumn("Verification", value: \.verification) { item in
-                    Text(item.verification).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.verification)
+                        if let size = item.verifiedSizeLabel(store.verifiedSize(for: item.blob.locator)) {
+                            Text(size)
+                                .font(.caption)
+                                .accessibilityLabel("Verified size: \(size)")
+                        }
+                    }
+                    .foregroundStyle(.secondary)
                 }
                 .width(min: 110, ideal: 126)
             }
         }
         .id(isCompact)
+        .onKeyPress(keys: [.space], phases: .down) { key in
+            guard key.modifiers.isEmpty, !isSearchFocused, isCurrentFilesView,
+                  let blob = selectedSingleBlob, isPublicBlob(blob),
+                  !BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: blob.mimeType) else { return .ignored }
+            if !preview.dismissIfRequested(for: blob.locator) { previewBlob(blob) }
+            return .handled
+        }
         .contextMenu(forSelectionType: BlobTableItem.ID.self) { selection in
             if selection.count == 1, let id = selection.first, let item = rows.first(where: { $0.id == id }) {
                 let isPublic = isPublicBlob(item.blob)
                 let isDownloadOnly = BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: item.blob.mimeType)
 
-                Button("Preview") {
+                Button("Quick Look") {
                     previewBlob(item.blob)
                 }
-                .disabled(!isPublic || isDownloadOnly)
+                .disabled(!isPublic || isDownloadOnly || preview.pending == item.blob.locator || activeActionCID == item.blob.locator.cid)
 
                 Button("Download…") {
                     downloadBlob(item.blob)
@@ -210,6 +386,11 @@ public struct BlobBrowserView: View {
                 Button("Copy CID") { copyCID(item.cid) }
                 Button("Inspect") { inspect(selection, in: rows) }
             } else if selection.count > 1 {
+                if transferQueue != nil {
+                    Button("Download \(selection.count) Files…", systemImage: "arrow.down.circle") {
+                        downloadSelection(selection)
+                    }
+                }
                 Button("Inspect \(selection.count) Files") { inspect(selection, in: rows) }
             }
         } primaryAction: { selection in
@@ -226,7 +407,9 @@ public struct BlobBrowserView: View {
     }
 
     @ViewBuilder
-    private func footer(visibleCount: Int, recovery: BlobSearchCoverage?) -> some View {
+    private func footer(surface: BlobBrowserSurfaceState, recovery: BlobSearchCoverage?) -> some View {
+        let visibleCount = surface.visibleCount
+        let selectedIDs = session.selectedItemIDs
         VStack(spacing: 0) {
             if let actionError {
                 InlineErrorBanner(message: actionError, actionTitle: "Dismiss") { self.actionError = nil }
@@ -243,7 +426,7 @@ public struct BlobBrowserView: View {
                     let total = store.snapshot.blobs.count
                     Text(visibleCount == total ? (total == 1 ? "1 file listed" : "\(total) files listed") : "\(visibleCount) of \(total) shown")
                         .monospacedDigit()
-                    if !isCompact {
+                    if !isCompact && selectedIDs.count < 2 && store.snapshot.blobs.allSatisfy({ $0.verification == .notVerified }) {
                         Text("Metadata only").foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
@@ -256,6 +439,18 @@ public struct BlobBrowserView: View {
                             selectionActionControls(for: selected).fixedSize()
                             selectionActionControls(for: selected).labelStyle(.iconOnly)
                         }
+                    } else if transferQueue != nil, selectedIDs.count > 1, case .rows(let rows) = surface,
+                              PublicFileBatch(ids: selectedIDs, rows: rows, scope: store.repository.scope) != nil {
+                        let download = Button("Download \(selectedIDs.count) Files…", systemImage: "arrow.down.circle") {
+                            downloadSelection(selectedIDs)
+                        }
+                        ViewThatFits(in: .horizontal) {
+                            download.fixedSize()
+                            download.labelStyle(.iconOnly)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Download \(selectedIDs.count) files to a new folder and track progress in Activity")
                     }
                 }
                 if isCompact {
@@ -284,24 +479,26 @@ public struct BlobBrowserView: View {
     @ViewBuilder
     private func selectionActionControls(for blob: BlobDescriptor) -> some View {
         let isPublic = isPublicBlob(blob)
-        let isBusy = activeActionCID == blob.locator.cid
+        let isPreviewing = preview.pending == blob.locator
+        let isDownloading = activeActionCID == blob.locator.cid
+        let isBusy = isPreviewing || isDownloading
         let isDownloadOnly = BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: blob.mimeType)
 
         HStack(spacing: 6) {
             Button {
                 previewBlob(blob)
             } label: {
-                Label(isBusy ? "Verifying…" : "Preview", systemImage: "eye")
+                Label(isPreviewing ? "Verifying…" : "Quick Look", systemImage: "eye")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
             .disabled(!isPublic || isBusy || isDownloadOnly)
-            .help(isBusy ? "Verifying…" : "Preview")
+            .help(isDownloadOnly ? "Download this file to view it" : "Verify and preview the selected file in Quick Look (Space)")
 
             Button {
                 downloadBlob(blob)
             } label: {
-                Label("Download…", systemImage: "arrow.down.circle")
+                Label(isDownloading ? "Downloading…" : "Download…", systemImage: "arrow.down.circle")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -354,22 +551,17 @@ public struct BlobBrowserView: View {
     }
 
     private func previewBlob(_ blob: BlobDescriptor) {
-        guard isPublicBlob(blob) else { return }
+        guard isCurrentFilesView, activeActionCID != blob.locator.cid,
+              let request = preview.begin(blob, in: session) else { return }
         let locator = blob.locator
         let mimeType = blob.mimeType
         let suggestedFilename = blob.suggestedFilename
-        let service = payloadService
+        let service = BlobFileActions(service: payloadService, inventory: store)
         let queue = transferQueue
 
         actionError = nil
-        activeActionCID = locator.cid
 
         Task {
-            defer {
-                if activeActionCID == locator.cid {
-                    activeActionCID = nil
-                }
-            }
             if let queue {
                 let jobID = queue.enqueueAndRun(
                     kind: .blobPreview,
@@ -386,12 +578,10 @@ public struct BlobBrowserView: View {
                     return result.fileURL
                 }
                 await queue.waitForJob(id: jobID)
-                if let job = queue.job(id: jobID) {
-                    if job.state == .completed, let url = job.destinationURL {
-                        NSWorkspace.shared.open(url)
-                    } else if job.state == .failed {
-                        actionError = job.errorMessage ?? "Preview failed."
-                    }
+                let job = queue.job(id: jobID)
+                let file = job?.state == .completed ? job?.destinationURL : nil
+                if preview.finish(request, file: file, in: session, store: store), job?.state == .failed {
+                    actionError = job?.errorMessage ?? "Preview failed."
                 }
             } else {
                 do {
@@ -399,12 +589,38 @@ public struct BlobBrowserView: View {
                         for: locator,
                         mimeType: mimeType
                     )
-                    NSWorkspace.shared.open(result.fileURL)
+                    preview.finish(request, file: result.fileURL, in: session, store: store)
                 } catch {
-                    actionError = error.localizedDescription
+                    if preview.finish(request, file: nil, in: session, store: store) {
+                        actionError = error.localizedDescription
+                    }
                 }
             }
         }
+    }
+
+    private func downloadSelection(_ ids: Set<String>) {
+        guard isCurrentFilesView, let queue = transferQueue else { return }
+        let selection = session.selectedItemIDs
+        let search = session.publicFileSearch
+        let panel = NSOpenPanel()
+        panel.title = "Download \(ids.count) Files"
+        panel.message = "Drive will create a new “Public Files” folder here after all \(ids.count) files pass verification. Track progress in Activity."
+        panel.prompt = "Download Here"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let directory = panel.url, isCurrentFilesView else { return }
+
+        // A refresh or reference scan may have changed the table during the picker.
+        guard selection == session.selectedItemIDs, search == session.publicFileSearch,
+              case .rows(let rows) = BlobBrowserPresentation.surface(blobs: store.snapshot.blobs, query: session.searchQuery),
+              let batch = PublicFileBatch(ids: ids, rows: rows.sorted(by: session.sort), scope: store.repository.scope) else {
+            actionError = "The file list changed. Select the files again to download them."
+            return
+        }
+        actionError = nil
+        batch.enqueue(in: queue, to: directory, using: BlobFileActions(service: payloadService, inventory: store))
     }
 
     private func downloadBlob(_ blob: BlobDescriptor) {
@@ -412,7 +628,7 @@ public struct BlobBrowserView: View {
         let locator = blob.locator
         let suggestedFilename = blob.suggestedFilename
         let mimeType = blob.mimeType
-        let service = payloadService
+        let service = BlobFileActions(service: payloadService, inventory: store)
         let queue = transferQueue
 
         actionError = nil
@@ -426,18 +642,7 @@ public struct BlobBrowserView: View {
             }
 
             if let queue {
-                queue.enqueueAndRun(
-                    kind: .blobDownload,
-                    title: suggestedFilename,
-                    subtitle: locator.cid,
-                    requiredAccountDIDs: [],
-                    destinationPath: destinationURL.path
-                ) { report in
-                    let result = try await service.downloadBlob(locator, to: destinationURL) { state, done, total in
-                        report(state, done, total)
-                    }
-                    return result.destinationURL
-                }
+                service.enqueueDownload(locator, title: suggestedFilename, to: destinationURL, in: queue)
             } else {
                 activeActionCID = locator.cid
                 defer {
@@ -491,6 +696,7 @@ public struct BlobBrowserView: View {
 
     private func replaceSelectionIfChanged(_ references: Set<ResourceReference>) {
         guard isCurrentFilesView, references != Set(session.selectedReferences.values) else { return }
+        if references.isEmpty, session.retainFilteredInspectorFile(in: store) { return }
         session.replaceSelection(with: references)
     }
 

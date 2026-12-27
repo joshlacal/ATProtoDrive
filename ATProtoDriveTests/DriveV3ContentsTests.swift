@@ -80,6 +80,7 @@ struct DriveV3ContentsTests {
 
     @Test func aHundredMiBUploadUsesTwentySevenBlobs() async throws {
         let (store, state) = try await created(), data = Self.bytes(Self.hundredMiB)
+        await host.requireUploadOverlap(2)
         await host.clearRequests()
         let (_, version) = try await save(data, store, on: state)
         let requests = await host.requests
@@ -186,10 +187,11 @@ struct DriveV3ContentsTests {
         // Swan sets aside 256 MB for each upload and 512 MB for each account, so it accepts two.
         let (store, state) = try await created(), data = Self.bytes(23_592_960)
         await host.setMaximumUploads(2)
-        // Long enough for uploads to overlap on a busy Mac.
-        await host.setUploadTime(.milliseconds(500))
+        // A third request must hit the limit before either accepted upload finishes.
+        await host.requireUploadOverlap(3)
         let (_, version) = try await save(data, store, on: state)
         #expect(await host.blobs.count == 6)
+        #expect(await uploads() > 6)
         #expect(await host.mostUploadsAtOnce == 2)
         #expect(try await read(version, store) == data)
     }

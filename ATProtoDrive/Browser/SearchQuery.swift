@@ -31,6 +31,20 @@ public enum SearchSurface: Hashable, Sendable {
     case publicBlob
 }
 
+enum BlobVerificationFilter: String, CaseIterable, Sendable {
+    case notVerified = "not-verified"
+    case verified
+    case failed
+
+    init(_ state: BlobVerificationState) {
+        switch state {
+        case .notVerified: self = .notVerified
+        case .hashVerified: self = .verified
+        case .failed: self = .failed
+        }
+    }
+}
+
 public struct SearchQuery: Hashable, Sendable {
     public var text: String
     public var tokens: [SearchToken]
@@ -67,7 +81,7 @@ public struct SearchQuery: Hashable, Sendable {
                 case .owner, .mimeType:
                     return false
                 case .verification(let value):
-                    return value.caseInsensitiveCompare("not-verified") != .orderedSame
+                    return BlobVerificationFilter(rawValue: value.lowercased()) == nil
                 case .account, .space, .collection, .transferState:
                     return true
                 }
@@ -125,8 +139,7 @@ public extension SearchQuery {
             case .kind(let value):
                 return value.caseInsensitiveCompare("file") == .orderedSame
             case .verification(let value):
-                return value.caseInsensitiveCompare("not-verified") == .orderedSame
-                    && blob.verification == .notVerified
+                return value.lowercased() == BlobVerificationFilter(blob.verification).rawValue
             case .account, .space, .collection, .transferState:
                 return false
             }
@@ -134,8 +147,50 @@ public extension SearchQuery {
     }
 }
 
+extension SearchQuery {
+    /// Keep unsupported and conflicting typed values distinct from an unfiltered search.
+    var verificationValues: Set<String> {
+        Set(tokens.compactMap {
+            guard case .verification(let value) = $0 else { return nil }
+            return value.lowercased()
+        })
+    }
+}
+
 public enum SearchQueryParser {
     public static func parse(_ raw: String) -> SearchQuery {
+        parse(raw) { _, _ in }
+    }
+
+    /// Edit only parsed token ranges. Rebuilding from SearchQuery would lose the
+    /// user's quoting, escapes, whitespace and the order of the other terms.
+    static func settingVerification(_ filter: BlobVerificationFilter?, in raw: String) -> String {
+        let replacement = filter.map { SearchToken.verification($0.rawValue).id }
+        var result = ""
+        var cursor = raw.startIndex
+        _ = parse(raw) { token, range in
+            guard case .verification = token else { return }
+            result += raw[cursor..<range.lowerBound]
+            let isFirst = cursor == raw.startIndex
+            cursor = range.upperBound
+            if isFirst, let replacement {
+                result += replacement
+                if cursor < raw.endIndex, !raw[cursor].isWhitespace { result += " " }
+            } else if cursor < raw.endIndex, raw[cursor].isWhitespace {
+                cursor = raw.index(after: cursor)
+            } else if result.last?.isWhitespace == true {
+                result.removeLast()
+            }
+        }
+        result += raw[cursor...]
+        if cursor == raw.startIndex, let replacement {
+            if !raw.isEmpty, raw.last?.isWhitespace != true { result += " " }
+            result += replacement
+        }
+        return result
+    }
+
+    private static func parse(_ raw: String, onToken: (SearchToken, Range<String.Index>) -> Void) -> SearchQuery {
         var freeTextParts: [String] = []
         var tokens: [SearchToken] = []
 
@@ -148,6 +203,7 @@ public enum SearchQueryParser {
             }
 
             if let (token, nextIndex) = parseToken(from: raw, startIndex: index) {
+                onToken(token, index..<nextIndex)
                 tokens.append(token)
                 index = nextIndex
             } else {
@@ -255,6 +311,17 @@ public enum SearchQueryParser {
 
     private static func parseFreeText(from raw: String, startIndex: String.Index) -> (String, String.Index) {
         var curr = startIndex
+        // A quoted literal can contain words that look like filters. Preserve
+        // its exact spelling and never expose the interior to token editing.
+        if raw[curr] == "\"" {
+            var end = raw.index(after: curr)
+            while end < raw.endIndex {
+                let character = raw[end]
+                end = raw.index(after: end)
+                if character == "\"" { return (String(raw[curr..<end]), end) }
+                if character == "\\", end < raw.endIndex { end = raw.index(after: end) }
+            }
+        }
         var text = ""
         while curr < raw.endIndex && !raw[curr].isWhitespace {
             text.append(raw[curr])

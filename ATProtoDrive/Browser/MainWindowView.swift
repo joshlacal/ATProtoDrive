@@ -47,14 +47,15 @@ public struct MainWindowView: View {
 
     private var inspectorContent: some View {
         Group {
-            if session.selectedReferences.count == 1,
-               case .blob(let locator) = session.primarySelection,
+            if let locator = session.inspectedFile,
                let store = publicRepositoryStore.blobStore(for: locator.scope),
                let blob = store.blob(for: locator) {
                 FileReferenceInspector(
                     blob: blob, references: store.references(to: locator),
                     session: session, store: publicRepositoryStore
                 )
+                .environment(store)
+                .environment(session)
                 .id(blob.locator)
             } else {
                 BrowserInspectorView(
@@ -92,7 +93,7 @@ private struct FileReferenceInspector: View {
                 target = nil
                 Task {
                     guard session.currentRepositoryScope == link.id.scope,
-                          session.primarySelection == .blob(blob.locator) else { return }
+                          session.inspectedFile == blob.locator else { return }
                     let opened = await PublicRepositoryOpenCoordinator.openCollection(
                         link.id.collection, store: store, session: session
                     )
