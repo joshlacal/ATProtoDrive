@@ -70,17 +70,33 @@ struct DriveWorkspace: View {
             split {
                 VStack(spacing: 0) {
                     if model.loaded {
-                        fileToolbar
-                        Divider()
-                        if let problem = model.problem { banner(problem, failed: true) }
-                        if let result = model.hiddenResult {
-                            banner(result.title(in: model.catalog, root: location), failed: false, result: result.target)
-                        } else if let notice = model.notice {
-                            banner(notice, failed: false)
+                        if model.isShowingStorageLens {
+                            if let problem = model.problem { banner(problem, failed: true) }
+                            if let notice = model.notice { banner(notice, failed: false) }
+                            DriveStorageLensView(
+                                model: model,
+                                location: model.readOnly ? "Shared copy" : location,
+                                close: { model.closeStorageLens() },
+                                reveal: { item in
+                                    model.closeStorageLens()
+                                    navigate(item.parent, selecting: item.id)
+                                }
+                            )
+                            Divider()
+                            statusBar
+                        } else {
+                            fileToolbar
+                            Divider()
+                            if let problem = model.problem { banner(problem, failed: true) }
+                            if let result = model.hiddenResult {
+                                banner(result.title(in: model.catalog, root: location), failed: false, result: result.target)
+                            } else if let notice = model.notice {
+                                banner(notice, failed: false)
+                            }
+                            itemsArea
+                            Divider()
+                            statusBar
                         }
-                        itemsArea
-                        Divider()
-                        statusBar
                     } else if model.vaultLocked {
                         unlockView
                     } else if model.setupRequired {
@@ -159,6 +175,9 @@ struct DriveWorkspace: View {
         }
         .onChange(of: session.path, initial: true) { previous, path in
             guard let path, path.source.isDrive, path.source == session.selectedSource else { return }
+            if previous != nil && previous != path && model.isShowingStorageLens {
+                model.closeStorageLens()
+            }
             // A catalog repair already updated the query. Navigating again would
             // discard the search, filters and sort that led to the deletion.
             if model.loaded, let previous, let folder = previous.driveFolder,
@@ -184,10 +203,6 @@ struct DriveWorkspace: View {
                 DriveFolderPrompt(model: model, location: location) { folder in
                     model.dialog = nil
                     navigate(folder)
-                }
-            } else if case .usage(let usage) = dialog {
-                DriveUsageSheet(catalog: model.catalog, location: model.readOnly ? "Shared copy" : location, usage: usage) { item in
-                    navigate(item.parent, selecting: item.id)
                 }
             } else {
                 DriveDialogView(dialog: dialog, model: model)

@@ -486,12 +486,20 @@ extension DriveWorkspace {
                     Divider().frame(height: 14)
                 }
                 Button {
-                    model.showUsage()
+                    if model.isShowingStorageLens {
+                        model.closeStorageLens()
+                    } else {
+                        model.showUsage()
+                    }
                 } label: {
                     Label("Storage", systemImage: model.account == nil ? "internaldrive" : "icloud")
+                        .foregroundStyle(model.isShowingStorageLens ? Color.accentColor : Color.secondary)
                 }
                 .buttonStyle(.link)
-                .help("Review current files, previous versions, Trash and the largest files")
+                .accessibilityAddTraits(model.isShowingStorageLens ? [.isSelected] : [])
+                .help(model.isShowingStorageLens
+                      ? "Close Storage Lens and return to files"
+                      : "Inspect current files, previous versions, and Trash in the Storage Lens")
             }
         }
         .font(.callout).foregroundStyle(.secondary)
