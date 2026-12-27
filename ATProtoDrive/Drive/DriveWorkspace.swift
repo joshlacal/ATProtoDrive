@@ -33,6 +33,15 @@ struct DriveWorkspace: View {
     @State private var setupRecoveryCode: String?
     @State private var setupConfirmedSaved = false
     @State private var unlockCode = ""
+    @State private var stageRailWidth: CGFloat = 256
+    @State private var stageExpanded = false
+    @State private var pendingStageAction: PendingStageAction?
+
+    private enum PendingStageAction {
+        case close
+        case select(DriveItem)
+        case open(DriveItem)
+    }
 
     init(session: BrowserSession, refreshToken: Int, storage: any DriveStorage,
          library: DriveLibrary, queue: TransferQueue, account: AccountStore.Account? = nil, readOnly: Bool = false) {
@@ -78,7 +87,7 @@ struct DriveWorkspace: View {
                         } else if let notice = model.notice {
                             banner(notice, failed: false)
                         }
-                        itemsArea
+                        workspaceContent
                         Divider()
                         statusBar
                     } else if model.vaultLocked {
@@ -121,9 +130,31 @@ struct DriveWorkspace: View {
             guard canGoUp, let child = model.enclosingFolderChild else { return }
             navigate(child.parent, selecting: child.id)
         }
-        .quickLookPreview($model.preview)
-        .onChange(of: model.preview) { old, new in
-            if old != nil && new == nil { model.clearPreview() }
+        .quickLookPreview($model.popOutPreview)
+        .onChange(of: model.selection) { _, _ in
+            guard case .quickPreview(let current) = model.stage,
+                  let selected = model.selected,
+                  selected.id != current.id else { return }
+            model.openInlinePreview(for: selected)
+        }
+        .onChange(of: model.hasActiveEditorStage) { _, active in
+            if !active { Task { await model.refreshIfNeeded() } }
+        }
+        .alert("Discard unsaved changes?", isPresented: Binding(
+            get: { pendingStageAction != nil },
+            set: { if !$0 { pendingStageAction = nil } }
+        )) {
+            Button("Keep Editing", role: .cancel) { pendingStageAction = nil }
+                .keyboardShortcut(.defaultAction)
+            Button("Discard Changes", role: .destructive) {
+                let action = pendingStageAction
+                pendingStageAction = nil
+                performStageAction(action)
+            }
+        } message: {
+            Text(model.stage?.draft?.item == nil
+                 ? "This new document hasn’t been saved."
+                 : "The last saved version will stay unchanged.")
         }
         .task(id: refreshToken) {
             if let finderController {
@@ -146,7 +177,7 @@ struct DriveWorkspace: View {
                 case .editor:
                     model.edit(brief)
                 case .move:
-                    model.dialog = .move
+                    model.movePopoverPresented = true
                 case .inspector, .comparison:
                     session.isInspectorPresented = true
                     if destination == .comparison { model.dialog = .compare(brief) }
@@ -437,6 +468,11 @@ struct DriveWorkspace: View {
                 Spacer(minLength: 4)
                 if !model.selection.isEmpty {
                     if !compactControls && model.query.section != .trash {
+                        if !model.readOnly {
+                            Button("Move to…", systemImage: "folder") { model.movePopoverPresented = true }
+                                .labelStyle(.iconOnly)
+                                .help("Move selected items to another folder")
+                        }
                         Button("Save to Finder", systemImage: "square.and.arrow.down") { saveToFinder() }
                             .labelStyle(.iconOnly)
                             .help("Save selected items to Finder")
@@ -444,6 +480,11 @@ struct DriveWorkspace: View {
                     Menu { actions(model.selection) } label: { Image(systemName: "ellipsis.circle") }
                         .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                         .accessibilityLabel("Selection actions")
+                        .popover(isPresented: $model.movePopoverPresented, arrowEdge: .bottom) {
+                            DriveMoveTreePopover(model: model, selection: model.selection) {
+                                model.movePopoverPresented = false
+                            }
+                        }
                 }
                 Menu {
                     Picker("Type", selection: $model.query.filter) {
@@ -552,6 +593,143 @@ struct DriveWorkspace: View {
                 Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                 Text(folder.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var workspaceContent: some View {
+        if let stage = model.stage {
+            GeometryReader { geo in
+                let minRail: CGFloat = 240
+                let minStage: CGFloat = 420
+                let canSplit = geo.size.width >= minRail + 1 + minStage
+                let showRail = canSplit && !stageExpanded
+                let maxRail = max(minRail, geo.size.width - 1 - minStage)
+                let clampedRail = min(max(stageRailWidth, minRail), maxRail)
+
+                HStack(spacing: 0) {
+                    if showRail {
+                        DriveCompactFileRail(
+                            model: model,
+                            items: model.visible,
+                            onSelect: handleRailSelect,
+                            onOpen: handleRailOpen,
+                            onSpace: handleRailSpace,
+                            contextActions: actions
+                        )
+                        .frame(width: clampedRail)
+                        .frame(maxHeight: .infinity)
+
+                        DriveSplitDivider(
+                            railWidth: $stageRailWidth,
+                            minRailWidth: minRail,
+                            maxRailWidth: maxRail
+                        )
+                    }
+
+                    stageView(stage)
+                        .frame(minWidth: showRail ? minStage : 0, maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            itemsArea
+        }
+    }
+
+    @ViewBuilder
+    private func stageView(_ stage: DriveWorkspaceStage) -> some View {
+        switch stage {
+        case .document(let draft):
+            DriveDocumentStudio(
+                model: model,
+                draft: draft,
+                isExpanded: $stageExpanded,
+                onClose: requestCloseStage
+            )
+            .id(ObjectIdentifier(draft))
+        case .quickPreview(let item):
+            DriveQuickPreviewStage(
+                model: model,
+                item: item,
+                isExpanded: $stageExpanded,
+                onOpenFolder: { folder in
+                    model.closeStage()
+                    navigate(folder.id)
+                },
+                onClose: {
+                    model.closeStage()
+                }
+            )
+        }
+    }
+
+    private func requestCloseStage() {
+        if model.stage?.isDirty == true {
+            pendingStageAction = .close
+        } else {
+            model.closeStage()
+        }
+    }
+
+    private func handleRailSelect(_ item: DriveItem) {
+        if model.stage?.isDirty == true && model.stage?.itemID != item.id {
+            pendingStageAction = .select(item)
+            return
+        }
+        applyRailSelect(item)
+    }
+
+    private func handleRailOpen(_ item: DriveItem) {
+        if model.stage?.isDirty == true && model.stage?.itemID != item.id {
+            pendingStageAction = .open(item)
+            return
+        }
+        applyRailOpen(item)
+    }
+
+    private func handleRailSpace(_ item: DriveItem) {
+        if model.stage?.isDirty == true && model.stage?.itemID != item.id {
+            pendingStageAction = .select(item)
+            return
+        }
+        model.selection = [item.id]
+        model.quickLook(item)
+    }
+
+    private func performStageAction(_ action: PendingStageAction?) {
+        guard let action else { return }
+        switch action {
+        case .close:
+            model.closeStage()
+        case .select(let item):
+            applyRailSelect(item)
+        case .open(let item):
+            applyRailOpen(item)
+        }
+    }
+
+    private func applyRailSelect(_ item: DriveItem) {
+        model.selection = [item.id]
+        if case .quickPreview = model.stage {
+            model.openInlinePreview(for: item)
+        } else if case .document = model.stage {
+            guard !item.isFolder else { return }
+            if item.fileExtension == DriveArchive.fileExtension { return }
+            if item.canEditText {
+                model.edit(item)
+            } else {
+                model.openInlinePreview(for: item)
+            }
+        }
+    }
+
+    private func applyRailOpen(_ item: DriveItem) {
+        if item.isFolder {
+            model.closeStage()
+            navigate(item.id)
+        } else {
+            open(item)
         }
     }
 

@@ -1005,8 +1005,9 @@ struct DriveExperienceTests {
         browser.problem = "Earlier failure"
         browser.newTextDocument()
         #expect(browser.problem == nil)
-        guard case .document(nil, "") = browser.dialog else {
-            Issue.record("Expected a new blank document")
+        #expect(browser.dialog == nil)
+        guard case .document(let draft) = browser.stage, draft.item == nil, draft.text.isEmpty else {
+            Issue.record("Expected a new blank document in the inline studio stage")
             return
         }
         browser.problem = "Current failure"
