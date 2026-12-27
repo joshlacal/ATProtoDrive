@@ -143,23 +143,24 @@ actor DriveFileProviderEngine {
         }
     }
 
-    private func loadLocalSnapshot() async throws -> (catalog: DriveCatalog, pendingIDs: Set<UUID>, hasConflict: Bool) {
+    private func loadLocalSnapshot() async throws -> (catalog: DriveCatalog, pendingIDs: Set<UUID>, conflictItemIDs: Set<UUID>) {
         switch backend {
         case .local(let disk):
             let catalog = try await disk.load()
-            return (catalog, [], false)
+            let conflicts = await stateStore.conflictItemIDs()
+            return (catalog, [], conflicts)
         case .cloud(_, let replica, _, _):
             if let snapshot = try await replica.snapshot() {
                 let pending = (try? await replica.pendingItemIDs()) ?? []
-                let conflict = await stateStore.hasConflict()
-                return (snapshot.catalog, pending, conflict)
+                let conflicts = await stateStore.conflictItemIDs()
+                return (snapshot.catalog, pending, conflicts)
             }
             try await ensureInitialized()
             let snapshot = try await replica.snapshot()
             guard let snapshot else { throw DriveError.offline }
             let pending = (try? await replica.pendingItemIDs()) ?? []
-            let conflict = await stateStore.hasConflict()
-            return (snapshot.catalog, pending, conflict)
+            let conflicts = await stateStore.conflictItemIDs()
+            return (snapshot.catalog, pending, conflicts)
         }
     }
 
@@ -217,7 +218,7 @@ actor DriveFileProviderEngine {
             item: item,
             catalog: snapshot.catalog,
             isPendingUpload: snapshot.pendingIDs.contains(item.id),
-            hasConflict: snapshot.hasConflict,
+            conflictItemIDs: snapshot.conflictItemIDs,
             hiddenIDs: hiddenIDs
         ))
     }
@@ -227,9 +228,10 @@ actor DriveFileProviderEngine {
     private func buildStamps(
         catalog: DriveCatalog,
         pendingIDs: Set<UUID>,
-        hasConflict: Bool,
+        conflictItemIDs: Set<UUID>,
         hiddenIDs: Set<UUID>
     ) async -> [UUID: DriveItemStamp] {
+        let badgedConflictIDs = DriveFileProviderItem.conflictBadgedIDs(in: catalog, conflictItemIDs: conflictItemIDs)
         var stamps: [UUID: DriveItemStamp] = [:]
         stamps.reserveCapacity(catalog.items.count)
         for item in catalog.items.values {
@@ -239,7 +241,7 @@ actor DriveFileProviderEngine {
                 item: item,
                 catalog: catalog,
                 isPendingUpload: pendingIDs.contains(item.id),
-                hasConflict: hasConflict,
+                badgedConflictIDs: badgedConflictIDs,
                 hiddenIDs: hiddenIDs
             )
             stamps[item.id] = fpItem.stamp
@@ -289,13 +291,15 @@ actor DriveFileProviderEngine {
             }
         }
 
+        let badgedConflictIDs = DriveFileProviderItem.conflictBadgedIDs(in: snapshot.catalog, conflictItemIDs: snapshot.conflictItemIDs)
         let stamps = await buildStamps(
             catalog: snapshot.catalog,
             pendingIDs: snapshot.pendingIDs,
-            hasConflict: snapshot.hasConflict,
+            conflictItemIDs: snapshot.conflictItemIDs,
             hiddenIDs: hiddenIDs
         )
-        try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, items: stamps)
+        let anchor = await stateStore.currentAnchor(generation: snapshot.catalog.revision)
+        try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, stateVersion: anchor.stateVersion, items: stamps)
 
         var entries: [(depth: Int, item: DriveItem)] = []
         for item in snapshot.catalog.items.values {
@@ -320,11 +324,10 @@ actor DriveFileProviderEngine {
                 item: pair.item,
                 catalog: snapshot.catalog,
                 isPendingUpload: snapshot.pendingIDs.contains(pair.item.id),
-                hasConflict: snapshot.hasConflict,
+                badgedConflictIDs: badgedConflictIDs,
                 hiddenIDs: hiddenIDs
             )
         }
-        let anchor = await stateStore.currentAnchor(generation: snapshot.catalog.revision)
         return EnumerationPage(items: items, nextOffset: nextOffset, syncAnchor: anchor)
     }
 
@@ -335,11 +338,12 @@ actor DriveFileProviderEngine {
         let stamps = await buildStamps(
             catalog: snapshot.catalog,
             pendingIDs: snapshot.pendingIDs,
-            hasConflict: snapshot.hasConflict,
+            conflictItemIDs: snapshot.conflictItemIDs,
             hiddenIDs: hiddenIDs
         )
-        try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, items: stamps)
-        return await stateStore.currentAnchor(generation: snapshot.catalog.revision)
+        let anchor = await stateStore.currentAnchor(generation: snapshot.catalog.revision)
+        try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, stateVersion: anchor.stateVersion, items: stamps)
+        return anchor
     }
 
     func enumerateChanges(
@@ -355,17 +359,18 @@ actor DriveFileProviderEngine {
             return ChangeSet(updated: [], deleted: [], nextAnchor: nextAnchor)
         }
 
-        guard let previousStamps = await stateStore.snapshot(forGeneration: anchor.generation) else {
+        guard let previousStamps = await stateStore.snapshot(forGeneration: anchor.generation, stateVersion: anchor.stateVersion) else {
             throw NSFileProviderError(.syncAnchorExpired)
         }
 
+        let badgedConflictIDs = DriveFileProviderItem.conflictBadgedIDs(in: snapshot.catalog, conflictItemIDs: snapshot.conflictItemIDs)
         let currentStamps = await buildStamps(
             catalog: snapshot.catalog,
             pendingIDs: snapshot.pendingIDs,
-            hasConflict: snapshot.hasConflict,
+            conflictItemIDs: snapshot.conflictItemIDs,
             hiddenIDs: hiddenIDs
         )
-        try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, items: currentStamps)
+        try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, stateVersion: nextAnchor.stateVersion, items: currentStamps)
 
         var updatedEntries: [(depth: Int, item: DriveItem)] = []
         for (id, currentStamp) in currentStamps {
@@ -400,7 +405,7 @@ actor DriveFileProviderEngine {
                 item: pair.item,
                 catalog: snapshot.catalog,
                 isPendingUpload: snapshot.pendingIDs.contains(pair.item.id),
-                hasConflict: snapshot.hasConflict,
+                badgedConflictIDs: badgedConflictIDs,
                 hiddenIDs: hiddenIDs
             )
         }
@@ -490,7 +495,7 @@ actor DriveFileProviderEngine {
             item: item,
             catalog: snapshot.catalog,
             isPendingUpload: snapshot.pendingIDs.contains(item.id),
-            hasConflict: snapshot.hasConflict,
+            conflictItemIDs: snapshot.conflictItemIDs,
             hiddenIDs: hiddenIDs
         )
         return FetchedFile(url: tempURL, item: fpItem)
@@ -588,7 +593,7 @@ actor DriveFileProviderEngine {
                     item: existing,
                     catalog: snapshot.catalog,
                     isPendingUpload: snapshot.pendingIDs.contains(existing.id),
-                    hasConflict: snapshot.hasConflict
+                    conflictItemIDs: snapshot.conflictItemIDs
                 )
             }
         }
@@ -621,14 +626,14 @@ actor DriveFileProviderEngine {
                         item: colliding,
                         catalog: draft,
                         isPendingUpload: snapshot.pendingIDs.contains(colliding.id),
-                        hasConflict: snapshot.hasConflict
+                        conflictItemIDs: snapshot.conflictItemIDs
                     )
                 }
                 let collidingItem = DriveFileProviderItem(
                     item: colliding,
                     catalog: draft,
                     isPendingUpload: snapshot.pendingIDs.contains(colliding.id),
-                    hasConflict: snapshot.hasConflict
+                    conflictItemIDs: snapshot.conflictItemIDs
                 )
                 throw NSError(
                     domain: NSFileProviderErrorDomain,
@@ -663,7 +668,7 @@ actor DriveFileProviderEngine {
                     item: newItem,
                     catalog: next,
                     isPendingUpload: postState.pendingIDs.contains(newID),
-                    hasConflict: postState.hasConflict
+                    conflictItemIDs: postState.conflictItemIDs
                 )
             } catch DriveError.conflict where attempt < 4 {
                 try await Task.sleep(for: .milliseconds(30 * (attempt + 1)))
@@ -785,7 +790,7 @@ actor DriveFileProviderEngine {
                     item: updatedItem,
                     catalog: snapshot.catalog,
                     isPendingUpload: snapshot.pendingIDs.contains(uuid),
-                    hasConflict: snapshot.hasConflict
+                    conflictItemIDs: snapshot.conflictItemIDs
                 )
             }
 
@@ -801,7 +806,7 @@ actor DriveFileProviderEngine {
                     item: updatedItem,
                     catalog: next,
                     isPendingUpload: postState.pendingIDs.contains(uuid),
-                    hasConflict: postState.hasConflict
+                    conflictItemIDs: postState.conflictItemIDs
                 )
             } catch DriveError.conflict where attempt < 4 {
                 try await Task.sleep(for: .milliseconds(30 * (attempt + 1)))
@@ -815,7 +820,7 @@ actor DriveFileProviderEngine {
         for name: String,
         in parent: UUID?,
         excluding id: UUID,
-        snapshot: (catalog: DriveCatalog, pendingIDs: Set<UUID>, hasConflict: Bool)
+        snapshot: (catalog: DriveCatalog, pendingIDs: Set<UUID>, conflictItemIDs: Set<UUID>)
     ) -> Error {
         let key = DriveFormat.nameKey(name)
         if let colliding = snapshot.catalog.items.values.first(where: {
@@ -825,7 +830,7 @@ actor DriveFileProviderEngine {
                 item: colliding,
                 catalog: snapshot.catalog,
                 isPendingUpload: snapshot.pendingIDs.contains(colliding.id),
-                hasConflict: snapshot.hasConflict
+                conflictItemIDs: snapshot.conflictItemIDs
             )
             return NSError(
                 domain: NSFileProviderErrorDomain,
@@ -963,9 +968,9 @@ actor DriveFileProviderEngine {
 
     // MARK: - Remote Cloud Synchronization
 
-    private func pushIfCloudAndUnpaused() async -> (pendingIDs: Set<UUID>, hasConflict: Bool) {
+    private func pushIfCloudAndUnpaused() async -> (pendingIDs: Set<UUID>, conflictItemIDs: Set<UUID>) {
         guard case .cloud(_, let replica, _, _) = backend else {
-            return ([], false)
+            return ([], [])
         }
         let config = configStore.loadConfig()
         if !config.syncPaused {
@@ -975,8 +980,8 @@ actor DriveFileProviderEngine {
             try? recordStatus(state: .paused, pendingCount: pending.count, remoteRevision: try? await replica.baseRevision(), localGeneration: try? await replica.snapshot()?.catalog.revision)
         }
         let pending = (try? await replica.pendingItemIDs()) ?? []
-        let conflict = await stateStore.hasConflict()
-        return (pending, conflict)
+        let conflictIDs = await stateStore.conflictItemIDs()
+        return (pending, conflictIDs)
     }
 
     /// Synchronizes a cloud domain with its personal Space.
@@ -1015,10 +1020,29 @@ actor DriveFileProviderEngine {
                     let baseRev = try await replica.baseRevision()
                     lastRemoteCheckAt = Date()
                     if let baseRev, remoteRev == baseRev {
-                        let conflictCleared = (try? await stateStore.setConflict(false)) ?? false
-                        try? recordStatus(state: .upToDate, lastCheckedAt: Date(), pendingCount: 0, remoteRevision: remoteRev, localGeneration: beforeSnap.catalog.revision, lastError: nil)
-                        if conflictCleared { onNotifyChange(domainID, true) }
-                        return conflictCleared
+                        let conflictIDs = beforeSnap.status.catalogConflictIDs(in: beforeSnap.catalog)
+                        let conflictsChanged = (try? await stateStore.setConflictItemIDs(conflictIDs)) ?? false
+                        if beforeSnap.status.hasConflicts {
+                            try? recordStatus(
+                                state: .conflict,
+                                lastCheckedAt: Date(),
+                                pendingCount: beforeSnap.status.conflicts.count,
+                                remoteRevision: remoteRev,
+                                localGeneration: beforeSnap.catalog.revision,
+                                lastError: DriveError.offlineConflict.localizedDescription
+                            )
+                        } else {
+                            try? recordStatus(
+                                state: .upToDate,
+                                lastCheckedAt: Date(),
+                                pendingCount: 0,
+                                remoteRevision: remoteRev,
+                                localGeneration: beforeSnap.catalog.revision,
+                                lastError: nil
+                            )
+                        }
+                        if conflictsChanged { onNotifyChange(domainID, true) }
+                        return conflictsChanged
                     }
                 } catch {
                     lastRemoteCheckAt = Date()
@@ -1042,25 +1066,37 @@ actor DriveFileProviderEngine {
                     waitForLock: .seconds(10)
                 )
                 lastRemoteCheckAt = Date()
-                let conflictFlipped = (try? await stateStore.setConflict(false)) ?? false
+                let conflictIDs = result.status.catalogConflictIDs(in: result.catalog)
+                let conflictsChanged = (try? await stateStore.setConflictItemIDs(conflictIDs)) ?? false
                 let catalogChanged = beforeSnap?.catalog.revision != result.catalog.revision
                     || beforeSnap?.catalog.items != result.catalog.items
-                try? recordStatus(
-                    state: .upToDate,
-                    lastCheckedAt: Date(),
-                    lastSyncedAt: result.status.lastSync,
-                    pendingCount: 0,
-                    remoteRevision: try? await replica.baseRevision(),
-                    localGeneration: result.catalog.revision,
-                    lastError: nil
-                )
-                if catalogChanged || conflictFlipped {
+                if result.status.hasConflicts {
+                    try? recordStatus(
+                        state: .conflict,
+                        lastCheckedAt: Date(),
+                        lastSyncedAt: result.status.lastSync,
+                        pendingCount: result.status.conflicts.count,
+                        remoteRevision: try? await replica.baseRevision(),
+                        localGeneration: result.catalog.revision,
+                        lastError: DriveError.offlineConflict.localizedDescription
+                    )
+                } else {
+                    try? recordStatus(
+                        state: .upToDate,
+                        lastCheckedAt: Date(),
+                        lastSyncedAt: result.status.lastSync,
+                        pendingCount: 0,
+                        remoteRevision: try? await replica.baseRevision(),
+                        localGeneration: result.catalog.revision,
+                        lastError: nil
+                    )
+                }
+                if catalogChanged || conflictsChanged {
                     onNotifyChange(domainID, true)
                 }
-                return catalogChanged || conflictFlipped
+                return catalogChanged || conflictsChanged
             } catch DriveError.offlineConflict {
                 lastRemoteCheckAt = Date()
-                let flipped = (try? await stateStore.setConflict(true)) ?? false
                 try? recordStatus(
                     state: .conflict,
                     lastCheckedAt: Date(),
@@ -1069,9 +1105,6 @@ actor DriveFileProviderEngine {
                     localGeneration: beforeSnap?.catalog.revision,
                     lastError: DriveError.offlineConflict.localizedDescription
                 )
-                if flipped {
-                    onNotifyChange(domainID, true)
-                }
                 throw DriveError.offlineConflict
             } catch {
                 lastRemoteCheckAt = Date()

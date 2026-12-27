@@ -417,4 +417,78 @@ struct DriveFileProviderEngineTests {
         let unstarred = try await engine.item(for: item.itemIdentifier).value as? DriveFileProviderItem
         #expect(unstarred?.decorations?.contains(DriveDecorationID.starred) != true)
     }
+
+    @Test func scopedConflictBadgesOnlyMarkConflictingItemsAndAncestorsAndClearOnResolution() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, stateStore) = makeLocalEngine(dir)
+
+        var catalog = DriveCatalog()
+        let projectsID = try catalog.createFolder(named: "Projects", parent: nil)
+        let subID = try catalog.createFolder(named: "Sub", parent: projectsID)
+        let otherID = try catalog.createFolder(named: "Other", parent: nil)
+        let empty = DriveVersion(size: 0, blocks: [])
+        let conflictID = UUID()
+        let cleanSiblingID = UUID()
+        let unrelatedID = UUID()
+        try catalog.insert(DriveItem(id: conflictID, parent: subID, name: "conflict.txt", kind: .file, versions: [empty]))
+        try catalog.insert(DriveItem(id: cleanSiblingID, parent: subID, name: "clean-sibling.txt", kind: .file, versions: [empty]))
+        try catalog.insert(DriveItem(id: unrelatedID, parent: otherID, name: "unrelated.txt", kind: .file, versions: [empty]))
+        _ = try await dir.disk.save(catalog)
+
+        // Baseline anchor with no conflicts
+        let baseAnchor = try await engine.currentSyncAnchor()
+        #expect(baseAnchor.conflictFlag == false)
+
+        // Persist conflictItemIDs: increments stateVersion only when set changes, keeps anchor < 500 bytes
+        let changed1 = try await stateStore.setConflictItemIDs([conflictID])
+        #expect(changed1 == true)
+        let changedSame = try await stateStore.setConflictItemIDs([conflictID])
+        #expect(changedSame == false)
+        #expect(await stateStore.conflictItemIDs() == [conflictID])
+
+        let conflictAnchor = await stateStore.currentAnchor(generation: catalog.revision)
+        #expect(conflictAnchor.stateVersion == baseAnchor.stateVersion + 1)
+        #expect(conflictAnchor.conflictFlag == true)
+        let anchorBytes = try conflictAnchor.encoded()
+        #expect(anchorBytes.count < 500)
+
+        // Verify Finder badges attach ONLY to conflicting file and its ancestor folders
+        let conflictItem = try await engine.item(for: NSFileProviderItemIdentifier(conflictID.uuidString.lowercased())).value as? DriveFileProviderItem
+        let subFolder = try await engine.item(for: NSFileProviderItemIdentifier(subID.uuidString.lowercased())).value as? DriveFileProviderItem
+        let projectsFolder = try await engine.item(for: NSFileProviderItemIdentifier(projectsID.uuidString.lowercased())).value as? DriveFileProviderItem
+        let cleanSibling = try await engine.item(for: NSFileProviderItemIdentifier(cleanSiblingID.uuidString.lowercased())).value as? DriveFileProviderItem
+        let otherFolder = try await engine.item(for: NSFileProviderItemIdentifier(otherID.uuidString.lowercased())).value as? DriveFileProviderItem
+        let unrelatedFile = try await engine.item(for: NSFileProviderItemIdentifier(unrelatedID.uuidString.lowercased())).value as? DriveFileProviderItem
+
+        #expect(conflictItem?.decorations?.contains(DriveDecorationID.conflict) == true)
+        #expect(subFolder?.decorations?.contains(DriveDecorationID.conflict) == true)
+        #expect(projectsFolder?.decorations?.contains(DriveDecorationID.conflict) == true)
+        #expect(cleanSibling?.decorations?.contains(DriveDecorationID.conflict) != true)
+        #expect(otherFolder?.decorations?.contains(DriveDecorationID.conflict) != true)
+        #expect(unrelatedFile?.decorations?.contains(DriveDecorationID.conflict) != true)
+
+        // Incremental change enumeration re-enumerates ONLY the affected items and ancestors
+        let conflictDiff = try await engine.enumerateChanges(container: .workingSet, from: baseAnchor)
+        let affectedIDs = Set(conflictDiff.updated.compactMap { UUID(uuidString: $0.itemIdentifier.rawValue) })
+        #expect(affectedIDs == [conflictID, subID, projectsID])
+        #expect(conflictDiff.deleted.isEmpty)
+
+        // Clearing conflictItemIDs increments stateVersion and clears badges immediately
+        let cleared = try await stateStore.setConflictItemIDs([])
+        #expect(cleared == true)
+        let resolvedDiff = try await engine.enumerateChanges(container: .workingSet, from: conflictDiff.nextAnchor)
+        let resolvedIDs = Set(resolvedDiff.updated.compactMap { UUID(uuidString: $0.itemIdentifier.rawValue) })
+        #expect(resolvedIDs == [conflictID, subID, projectsID])
+        for updated in resolvedDiff.updated {
+            let fpItem = updated as? DriveFileProviderItem
+            #expect(fpItem?.decorations?.contains(DriveDecorationID.conflict) != true)
+        }
+
+        // Even with many conflicting UUIDs, DriveSyncAnchor stays strictly under 500 bytes
+        let manyIDs = Set((0..<50).map { _ in UUID() })
+        _ = try await stateStore.setConflictItemIDs(manyIDs)
+        let manyAnchor = await stateStore.currentAnchor(generation: catalog.revision)
+        #expect(try manyAnchor.encoded().count < 500)
+    }
 }
