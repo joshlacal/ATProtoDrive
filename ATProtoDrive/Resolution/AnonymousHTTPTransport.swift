@@ -131,12 +131,14 @@ final class AnonymousHTTPRedirectDelegate: NSObject, URLSessionTaskDelegate, @un
         }
         if exceeded {
             completionHandler(nil)
+            task.cancel()
             return
         }
 
         guard let targetURL = newRequest.url else {
             recordFailure(AnonymousHTTPTransportError.redirectRejectedByPolicy("missing redirect URL"))
             completionHandler(nil)
+            task.cancel()
             return
         }
 
@@ -154,6 +156,7 @@ final class AnonymousHTTPRedirectDelegate: NSObject, URLSessionTaskDelegate, @un
                 )
             )
             completionHandler(nil)
+            task.cancel()
             return
         }
 
@@ -163,6 +166,7 @@ final class AnonymousHTTPRedirectDelegate: NSObject, URLSessionTaskDelegate, @un
         ) else {
             recordFailure(AnonymousHTTPTransportError.redirectRejectedByPolicy(targetURL.absoluteString))
             completionHandler(nil)
+            task.cancel()
             return
         }
 
@@ -186,6 +190,7 @@ final class AnonymousHTTPRedirectDelegate: NSObject, URLSessionTaskDelegate, @un
             } catch {
                 self?.recordFailure(error)
                 completionBox.call(nil)
+                task.cancel()
             }
         }
     }
@@ -495,10 +500,19 @@ public enum AnonymousHTTPTransport {
         )
 
         onProgress?(0, nil)
-        let (asyncBytes, response) = try await session.bytes(
-            for: sanitizedRequest,
-            delegate: delegate
-        )
+        let asyncBytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (asyncBytes, response) = try await session.bytes(
+                for: sanitizedRequest,
+                delegate: delegate
+            )
+        } catch {
+            if let redirectError = delegate.redirectFailure {
+                throw redirectError
+            }
+            throw error
+        }
 
         if let redirectError = delegate.redirectFailure {
             throw redirectError
