@@ -929,6 +929,24 @@ struct RecordListModelPipelineTests {
     @Test("extractBlobEntries drops traversal and malformed CIDs while keeping valid CIDs")
     func testExtractBlobEntriesDropsTraversalAndMalformedCIDs() throws {
         let validCID = CID.fromBlob(Data("valid-blob".utf8)).string
+        let traversalLinkJSON = """
+        {
+          "$type": "app.bsky.feed.post",
+          "items": [
+            {
+              "$type": "blob",
+              "ref": { "$link": "../../accounts.json" },
+              "mimeType": "application/json",
+              "size": 20
+            }
+          ]
+        }
+        """
+        let traversalLinkData = try #require(traversalLinkJSON.data(using: .utf8))
+        #expect(throws: Error.self) {
+            _ = try JSONDecoder().decode(ATProtocolUnknown.self, from: traversalLinkData)
+        }
+
         let mixedJSON = """
         {
           "$type": "app.bsky.feed.post",
@@ -941,7 +959,7 @@ struct RecordListModelPipelineTests {
             },
             {
               "$type": "blob",
-              "ref": { "$link": "../../accounts.json" },
+              "ref": "../../accounts.json",
               "mimeType": "application/json",
               "size": 20
             },
@@ -974,7 +992,7 @@ struct RecordListModelPipelineTests {
           "items": [
             {
               "$type": "blob",
-              "ref": { "$link": "../finder-config.json" },
+              "ref": "../finder-config.json",
               "mimeType": "application/json",
               "size": 12
             },
