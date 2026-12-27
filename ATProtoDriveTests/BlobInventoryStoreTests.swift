@@ -91,6 +91,62 @@ private actor LateRecordService: PublicRepositoryServing {
 
 @Suite("Blob inventory store") @MainActor
 struct BlobInventoryStoreTests {
+    #if DEBUG
+    @Test("A PDF search remains partial until the matching page and its references are loaded")
+    func metadataSearch() async throws {
+        let records = FixturePublicRepositoryService()
+        let repository = try await records.resolve(target: .publicIdentifier("fixture.test"))
+        let store = BlobInventoryStore(repository: repository, blobService: FixturePublicBlobService(), recordService: records)
+        let query = SearchQueryParser.parse("pdf")
+        await store.reload()
+        #expect(BlobSearchCoverage(snapshot: store.snapshot, stale: false) == .morePages)
+        #expect(BlobBrowserPresentation.surface(blobs: store.snapshot.blobs, query: query) == .noMatches)
+        await store.loadMore()
+        #expect(BlobSearchCoverage(snapshot: store.snapshot, stale: false) == .needsReferences)
+        #expect(BlobBrowserPresentation.surface(blobs: store.snapshot.blobs, query: query).visibleCount == 0)
+        await store.scanReferences()
+        #expect(BlobSearchCoverage(snapshot: store.snapshot, stale: false) == .complete)
+        let surface = BlobBrowserPresentation.surface(blobs: store.snapshot.blobs, query: query)
+        #expect(surface.visibleCount == 1)
+        guard case .rows(let files) = surface else { return }
+        #expect(files.first?.mimeType == "application/pdf")
+        #expect(files.first?.compactDetails.contains("application/pdf") == true)
+        #expect(files.first?.referenceSummary == "1 reference")
+        #expect(files.first?.blob.verification == .notVerified)
+    }
+    #endif
+
+    @Test("An empty page with a cursor is not an empty repository, and failed paging remains retryable")
+    func emptyFirstPageAndRetry() async {
+        let service = InventoryBlobService([
+            nil: .init(cids: [], cursor: "next"),
+            "next": .init(cids: ["second-page"], cursor: nil)
+        ])
+        let store = BlobInventoryStore(repository: .fixture, blobService: service,
+                                       recordService: ScriptedPublicRepositoryService.successfulFixture())
+        await store.reload()
+        #expect(BlobSearchCoverage(snapshot: store.snapshot, stale: false) == .morePages)
+        await service.setFailure(.offline)
+        await store.loadMore()
+        #expect(store.canRetryPage)
+        #expect(BlobSearchCoverage(snapshot: store.snapshot, stale: false) == .morePages)
+        await service.setFailure(nil)
+        await store.retryPage()
+        #expect(store.snapshot.blobs.map(\.locator.cid) == ["second-page"])
+        #expect(BlobSearchCoverage(snapshot: store.snapshot, stale: false) == .needsReferences)
+        await service.setFailure(.offline)
+        await store.reload()
+        #expect(BlobSearchCoverage(snapshot: store.snapshot, stale: store.loadState.isStale) == .stale)
+        #expect(!store.canRetryPage)
+    }
+
+    @Test("A fully enumerated empty repository does not need a scan")
+    func emptyRepository() {
+        let empty = BlobInventorySnapshot(blobEnumerationComplete: true)
+        #expect(BlobSearchCoverage(snapshot: empty, stale: false) == .complete)
+        #expect(BlobBrowserPresentation.surface(blobs: [], query: .init()) == .emptyInventory)
+    }
+
     @Test("deduplicates pages and keeps enumeration completeness separate")
     func pagination() async {
         let c1 = "bafkreione"
