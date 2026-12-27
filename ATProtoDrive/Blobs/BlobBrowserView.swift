@@ -32,6 +32,14 @@ final class PublicFileQuickLook {
         url = nil
     }
 
+    /// A second Space press toggles off a pending preview as well as a visible one.
+    /// The Activity entry can finish without taking over the window later.
+    func dismissIfRequested(for locator: BlobLocator) -> Bool {
+        guard request?.locator == locator else { return false }
+        dismiss()
+        return true
+    }
+
     func begin(_ blob: BlobDescriptor, in session: BrowserSession) -> UUID? {
         guard case .publicRepository = blob.locator.scope,
               session.path?.repositoryDestination == .files,
@@ -355,7 +363,7 @@ public struct BlobBrowserView: View {
             guard key.modifiers.isEmpty, !isSearchFocused, isCurrentFilesView,
                   let blob = selectedSingleBlob, isPublicBlob(blob),
                   !BlobPayloadService.isActiveDownloadOnlyFormat(mimeType: blob.mimeType) else { return .ignored }
-            if preview.url != nil { preview.dismiss() } else { previewBlob(blob) }
+            if !preview.dismissIfRequested(for: blob.locator) { previewBlob(blob) }
             return .handled
         }
         .contextMenu(forSelectionType: BlobTableItem.ID.self) { selection in
