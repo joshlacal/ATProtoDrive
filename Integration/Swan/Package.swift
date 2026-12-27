@@ -10,9 +10,9 @@ let package = Package(
         .package(path: "../../../Swan"),
         .package(url: "https://github.com/hummingbird-project/hummingbird.git", exact: "2.25.1"),
         .package(url: "https://github.com/apple/swift-http-types.git", exact: "1.6.0"),
-        .package(url: "https://github.com/apple/swift-crypto.git", exact: "3.15.1"),
+        .package(url: "https://github.com/apple/swift-crypto.git", from: "5.1.2"),
         .package(url: "https://github.com/apple/swift-log.git", from: "1.6.0"),
-        .package(url: "https://github.com/apple/swift-nio.git", exact: "2.101.3")
+        .package(url: "https://github.com/apple/swift-nio.git", from: "2.106.0")
     ],
     targets: [
         .testTarget(
