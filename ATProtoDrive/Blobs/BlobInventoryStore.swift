@@ -49,7 +49,7 @@ public final class BlobInventoryStore {
     private var generation = 0
     private var scanGeneration = 0
     @ObservationIgnored private var referenceTask: Task<Void, Never>?
-    private var verified: [BlobLocator: BlobVerificationResult] = [:]
+    private var checks: [BlobLocator: (state: BlobVerificationState, size: Int64?)] = [:]
     private var referenceCache: [BlobLocator: [BlobReferenceOccurrence]] = [:]
 
     public init(
@@ -188,7 +188,7 @@ public final class BlobInventoryStore {
     }
 
     func verifiedSize(for locator: BlobLocator) -> Int64? {
-        verified[locator]?.byteCount
+        checks[locator]?.size
     }
 
     // Only a typed payload result or an explicit digest mismatch changes this
@@ -196,20 +196,24 @@ public final class BlobInventoryStore {
     fileprivate func recordVerification(
         _ outcome: Result<BlobVerificationResult, BlobPayloadError>, for locator: BlobLocator
     ) {
-        guard !Task.isCancelled, locator.scope == repository.scope,
-              let index = snapshot.blobs.firstIndex(where: { $0.locator == locator }) else { return }
+        guard !Task.isCancelled, locator.scope == repository.scope else { return }
+        // During a refresh the file may be on a later page. A retry must
+        // still invalidate an earlier success before that page returns.
+        let index = snapshot.blobs.firstIndex(where: { $0.locator == locator })
+        guard index != nil || checks[locator] != nil else { return }
         let state: BlobVerificationState
         switch outcome {
         case .success(let result) where result.cid == locator.cid:
-            verified[locator] = result
             state = result.state
+            checks[locator] = (state, result.byteCount)
         case .failure(let error):
             guard case .cidDigestMismatch(let cid, _, _) = error, cid == locator.cid else { return }
-            verified[locator] = nil
             state = .failed(reason: error.localizedDescription)
+            checks[locator] = (state, nil)
         default:
             return
         }
+        guard let index else { return }
         let old = snapshot.blobs[index]
         guard old.verification != state else { return }
         var blobs = snapshot.blobs
@@ -246,7 +250,7 @@ public final class BlobInventoryStore {
                 referenceCount: refs.count,
                 referenceIndexComplete: referencesAreCurrent,
                 availability: old?.availability ?? .unknown,
-                verification: old?.verification ?? verified[locator]?.state ?? .notVerified
+                verification: checks[locator]?.state ?? old?.verification ?? .notVerified
             ))
         }
         let cursorCycle = page.cursor.map { $0 == requestedCursor || completedCursors.contains($0) } ?? false

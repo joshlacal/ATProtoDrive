@@ -130,13 +130,13 @@ struct BlobInventoryStoreTests {
         #expect(store.verifiedSize(for: locator) == Int64(bytes.count))
     }
 
-    @Test("Only a verified download updates the row on retry and a later mismatch revokes that result")
+    @Test("An Activity retry revokes a verified download on mismatch even while its page is absent")
     func downloadRetry() async throws {
         actor Response {
             var attempts = 0
             func next(_ bytes: Data) throws -> BlobPayloadResponse {
                 attempts += 1
-                guard attempts > 1 else { throw BlobPayloadError.transportError("offline") }
+                if !attempts.isMultiple(of: 2) { throw BlobPayloadError.transportError("offline") }
                 return BlobPayloadResponse(data: attempts == 2 ? bytes : Data("different".utf8))
             }
         }
@@ -144,16 +144,20 @@ struct BlobInventoryStoreTests {
         defer { folder.cleanUp() }
         let bytes = Data("demo".utf8)
         let locator = BlobLocator(scope: ResolvedRepository.fixture.scope, cid: CID.fromBlob(bytes).string)
-        let listing = InventoryBlobService([nil: .init(cids: [locator.cid])])
+        let listing = InventoryBlobService([
+            nil: .init(cids: ["first"], cursor: "next"), "next": .init(cids: [locator.cid])
+        ])
         let store = BlobInventoryStore(repository: .fixture, blobService: listing, recordService: StoreRecordService(blobCID: locator.cid))
         await store.reload()
+        await store.loadMore()
         let response = Response()
         let actions = BlobFileActions(service: BlobPayloadService { _, _ in try await response.next(bytes) }, inventory: store)
         let destination = folder.root.appendingPathComponent("demo.txt")
         let queue = TransferQueue.inMemory()
-        let id = queue.enqueueAndRun(kind: .blobDownload, title: "demo") { report in
+        let download: TransferOperation = { report in
             try await actions.downloadBlob(locator, to: destination, onProgress: report).destinationURL
         }
+        let id = queue.enqueueAndRun(kind: .blobDownload, title: "demo", operation: download)
         await queue.waitForJob(id: id)
         #expect(queue.job(id: id)?.state == .failed)
         #expect(store.blob(for: locator)?.verification == .notVerified)
@@ -161,9 +165,17 @@ struct BlobInventoryStoreTests {
         await queue.waitForJob(id: id)
         #expect(queue.job(id: id)?.state == .completed)
         #expect(store.blob(for: locator)?.verificationLabel == "Hash Verified")
-        await #expect(throws: BlobPayloadError.self) {
-            _ = try await actions.downloadBlob(locator, to: destination)
-        }
+        let second = queue.enqueueAndRun(kind: .blobDownload, title: "demo", operation: download)
+        await queue.waitForJob(id: second)
+        #expect(queue.job(id: second)?.state == .failed)
+        #expect(store.blob(for: locator)?.verificationLabel == "Hash Verified")
+        await store.reload()
+        #expect(store.blob(for: locator) == nil)
+        queue.retry(jobID: second)
+        await queue.waitForJob(id: second)
+        #expect(queue.job(id: second)?.state == .failed)
+        #expect(store.snapshot.blobs.map(\.locator.cid) == ["first"])
+        await store.loadMore()
         #expect(store.blob(for: locator)?.verificationLabel == "Verification Failed")
         #expect(store.verifiedSize(for: locator) == nil)
         #expect(try Data(contentsOf: destination) == bytes)
