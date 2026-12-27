@@ -5,6 +5,86 @@ import Testing
 
 @Suite("Drive navigation, search and transfers")
 struct DriveExperienceTests {
+    @Test func namingOffersTheSameChoicesAsTheCatalogWithoutMakingAnEdit() throws {
+        var catalog = DriveCatalog()
+        let parent = try catalog.createFolder(named: "Design", parent: nil)
+        _ = try catalog.createFolder(named: "Design (2)", parent: nil)
+        let former = try catalog.createFolder(named: "Design (3)", parent: nil)
+        try catalog.trash([former])
+        let original = catalog
+        let names = DriveNameReview(catalog: catalog, folder: nil)
+        #expect(names.check("design") == .occupied("design (3)"))
+        #expect(names.check("design (3)") == .available)
+        #expect(DriveNameReview(catalog: catalog, folder: parent).check("design") == .available)
+        #expect(catalog == original)
+        let newFolder = try catalog.createFolder(named: "design (3)", parent: nil)
+        #expect(catalog.items[newFolder]?.name == "design (3)")
+    }
+
+    @Test func renamingSearchResultsChecksTheActualParentAndPreservesExtensions() throws {
+        var catalog = DriveCatalog()
+        let nested = try catalog.createFolder(named: "Notes", parent: nil)
+        let file = DriveItem(name: "Café.txt", kind: .file)
+        try catalog.insert(file)
+        try catalog.insert(DriveItem(name: "Archive.tar.gz", kind: .file))
+        _ = try catalog.createFolder(named: "Other", parent: nested)
+        let review = DriveNameReview(catalog: catalog, folder: nested, item: file)
+        #expect(review.check(file.name) == .unchanged)
+        #expect(review.check("CAFÉ.txt") == .available)
+        #expect(review.check("Cafe\u{301}.txt") == .available)
+        #expect(review.check("Other") == .available)
+        #expect(review.check("Archive.tar.gz") == .occupied("Archive.tar (2).gz"))
+        let root = DriveNameReview(catalog: catalog, folder: nil)
+        #expect(root.check("Cafe\u{301}.txt") == .occupied("Café (2).txt"))
+    }
+
+    @Test func nameFeedbackUsesUtf8AndRejectsInvalidInputBeforeSubmitting() throws {
+        var catalog = DriveCatalog()
+        let limit = String(repeating: "樹", count: 85)
+        _ = try catalog.createFolder(named: limit, parent: nil)
+        let review = DriveNameReview(catalog: catalog, folder: nil)
+        #expect(review.check("") == .empty)
+        for invalid in [" ", ".", "..", "one/two", "a:b", "a\nb", limit + "a"] {
+            guard case .invalid(let reason) = review.check(invalid) else {
+                Issue.record("Expected invalid name feedback")
+                continue
+            }
+            #expect(!reason.isEmpty)
+        }
+        guard case .occupied(let candidate) = review.check(limit) else {
+            Issue.record("Expected a shorter numbered name")
+            return
+        }
+        #expect(candidate.utf8.count <= 255)
+        #expect(try catalog.uniqueName(limit, in: nil) == candidate)
+        #expect(review.check(candidate) == .available)
+    }
+
+    @MainActor @Test func documentSuggestionsUseTheFinalNameWithTheAddedExtension() throws {
+        var catalog = DriveCatalog()
+        try catalog.insert(DriveItem(name: "Checklist.txt", kind: .file))
+        let review = DriveNameReview(catalog: catalog, folder: nil)
+        let draft = DriveTextDraft(item: nil, value: "")
+        draft.name = "Checklist"
+        #expect(review.check(draft.filename) == .occupied("Checklist (2).txt"))
+        #expect(draft.canSave)
+        #expect(draft.name == "Checklist")
+    }
+
+    @MainActor @Test func aPendingNameCannotBeSavedUsingAnEarlierSuggestion() async throws {
+        var catalog = DriveCatalog()
+        try catalog.insert(DriveItem(name: "Untitled.txt", kind: .file))
+        let lookup = DriveNameLookup()
+        #expect(lookup.result(for: "Untitled.txt") == nil)
+        await lookup.update(.init(name: "Untitled.txt"), catalog: catalog, folder: nil)
+        #expect(lookup.result(for: "Untitled.txt") == .occupied("Untitled (2).txt"))
+        #expect(lookup.result(for: "Café.txt") == nil)
+        await lookup.update(.init(name: "Café.txt"), catalog: catalog, folder: nil)
+        #expect(lookup.result(for: "Café.txt") == .available)
+        #expect(lookup.result(for: "Cafe\u{301}.txt") == nil)
+        #expect(lookup.result(for: "Untitled.txt") == nil)
+    }
+
     @Test func folderPathsResolveWithinTheCurrentCatalog() throws {
         var catalog = DriveCatalog()
         let travel = try catalog.createFolder(named: "Travel", parent: nil)
