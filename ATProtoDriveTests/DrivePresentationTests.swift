@@ -104,10 +104,17 @@
             try await capture(view, name: "Public files unverified")
             XCTAssertTrue(session.selectedItemIDs.isEmpty)
             XCTAssertEqual(inventory.snapshot.blobs.filter { session.searchQuery.matches(blob: $0) }.count, 1)
-            session.searchPublicFiles("")
+            session.searchPublicFiles(SearchQueryParser.settingVerification(.verified, in: session.publicFileSearch))
+            XCTAssertEqual(inventory.snapshot.blobs.filter { session.searchQuery.matches(blob: $0) }.map(\.locator), [locator])
             session.replaceSelection(with: [.blob(locator)])
             try await capture(view, name: "Public file verified")
             XCTAssertEqual(session.primarySelection, .blob(locator))
+            session.replaceSelection(with: [])
+            session.isInspectorPresented = false
+            window.setContentSize(NSSize(width: 740, height: 680))
+            session.searchPublicFiles(SearchQueryParser.settingVerification(.failed, in: session.publicFileSearch))
+            try await capture(view, name: "Public files failed filter")
+            XCTAssertFalse(inventory.snapshot.blobs.contains { session.searchQuery.matches(blob: $0) })
         }
 
         @MainActor

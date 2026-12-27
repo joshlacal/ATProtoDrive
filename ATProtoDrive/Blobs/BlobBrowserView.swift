@@ -1,6 +1,16 @@
 import AppKit
 import SwiftUI
 
+private extension BlobVerificationFilter {
+    var title: String {
+        switch self {
+        case .notVerified: "Not verified"
+        case .verified: "Hash verified"
+        case .failed: "Verification failed"
+        }
+    }
+}
+
 public struct BlobBrowserView: View {
     @Bindable var store: BlobInventoryStore
     @Bindable var session: BrowserSession
@@ -39,9 +49,11 @@ public struct BlobBrowserView: View {
             Task { await store.reload() }
         }) { snapshot in
             let surface = BlobBrowserPresentation.surface(blobs: snapshot.blobs, query: session.searchQuery)
-            let coverage = BlobSearchCoverage(snapshot: snapshot, stale: store.loadState.isStale)
+            let coverage = searchCoverage(snapshot)
             let recovery = surface == .noMatches || surface == .emptyInventory ? coverage : nil
             VStack(spacing: 0) {
+                verificationFilter
+                Divider()
                 browserContent(surface, coverage: coverage)
                 footer(visibleCount: surface.visibleCount, recovery: recovery)
             }
@@ -50,11 +62,7 @@ public struct BlobBrowserView: View {
         .onAppear { restoredID = session.restorePublicFileSelection(from: store) }
         .searchable(text: Binding(
             get: { session.publicFileSearch },
-            set: { value in
-                guard isCurrentFilesView else { return }
-                session.searchPublicFiles(value)
-                pruneSelectionToVisibleItems()
-            }
+            set: updateSearch
         ), prompt: Text("File name, CID or type"))
         .searchFocused($isSearchFocused)
         .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
@@ -66,6 +74,53 @@ public struct BlobBrowserView: View {
         .onChange(of: sortOrder) { _, order in
             updateSessionSort(order)
         }
+    }
+
+    private func searchCoverage(_ snapshot: BlobInventorySnapshot) -> BlobSearchCoverage {
+        let coverage = BlobSearchCoverage(snapshot: snapshot, stale: store.loadState.isStale)
+        // Metadata scans cannot establish a hash result.
+        if coverage == .needsReferences, !session.searchQuery.tokens.isEmpty,
+           session.searchQuery.text.isEmpty, session.searchQuery.tokens.allSatisfy({
+               if case .verification = $0 { return true }
+               return false
+           }) { return .complete }
+        return coverage
+    }
+
+    private func updateSearch(_ value: String) {
+        guard isCurrentFilesView else { return }
+        session.searchPublicFiles(value)
+        pruneSelectionToVisibleItems()
+    }
+
+    private func filterByVerification(_ filter: BlobVerificationFilter?) {
+        updateSearch(SearchQueryParser.settingVerification(filter, in: session.publicFileSearch))
+    }
+
+    private var verificationFilter: some View {
+        let values = session.searchQuery.verificationValues
+        let current = values.count == 1 ? values.first.flatMap(BlobVerificationFilter.init(rawValue:)) : nil
+        let custom = !values.isEmpty && current == nil
+        let picker = Picker("Verification", selection: Binding(
+            get: { current?.rawValue ?? (custom ? "custom" : "") },
+            set: { filterByVerification(BlobVerificationFilter(rawValue: $0)) }
+        )) {
+            Text("Any").tag("")
+            ForEach(BlobVerificationFilter.allCases, id: \.self) { filter in
+                Text(filter.title).tag(filter.rawValue)
+            }
+            if custom { Text("Custom").tag("custom").disabled(true) }
+        }
+        .pickerStyle(.menu)
+        return ViewThatFits(in: .horizontal) {
+            picker.fixedSize()
+            picker.labelsHidden()
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help("Filter by hash checks from previews and downloads. Filtering does not download files.")
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
+        .background(.bar)
     }
 
     @ViewBuilder
@@ -84,11 +139,19 @@ public struct BlobBrowserView: View {
             ContentUnavailableView {
                 Label(coverage.title, systemImage: "magnifyingglass")
             } description: {
-                Text(coverage.guidance)
+                if !session.searchQuery.verificationValues.isEmpty && (coverage == .complete || coverage == .needsReferences) {
+                    Text("Previewing or downloading a file checks its hash. Try a different verification filter or search.")
+                } else {
+                    Text(coverage.guidance)
+                }
             } actions: {
                 recoveryControl(coverage)
-                Button("Clear Search") { clearSearch() }
-                    .buttonStyle(.bordered)
+                if !session.searchQuery.verificationValues.isEmpty {
+                    Button("Clear Verification Filter") { filterByVerification(nil) }
+                } else {
+                    Button("Clear Search") { clearSearch() }
+                        .buttonStyle(.bordered)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .unsupportedTokens(let tokens):
