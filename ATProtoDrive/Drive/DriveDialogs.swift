@@ -14,7 +14,7 @@ struct DriveNameReview: Sendable {
     init(catalog: DriveCatalog, folder: UUID?, item: DriveItem? = nil) {
         // A search result can be at the root even when search began in a subfolder.
         let parent = if let item { item.parent } else { folder }
-        taken = catalog.occupiedNames(in: parent, ignoring: item?.id)
+        taken = catalog.occupiedNames(in: parent)
         original = item?.name
     }
 
@@ -22,6 +22,12 @@ struct DriveNameReview: Sendable {
         guard !name.isEmpty else { return .empty }
         if let original, original.utf8.elementsEqual(name.utf8) { return .unchanged }
         do {
+            // Allow direct case and normalization edits, but reserve the current
+            // name when numbering a suggestion so it never proposes a no-op.
+            if let original, DriveFormat.nameKey(name) == DriveFormat.nameKey(original) {
+                try DriveFormat.validate(name: name)
+                return .available
+            }
             let unique = try DriveCatalog.uniqueName(name, excluding: taken)
             return unique == name ? .available : .occupied(unique)
         } catch {
