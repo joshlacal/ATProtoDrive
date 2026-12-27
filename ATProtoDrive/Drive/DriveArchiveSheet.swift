@@ -1,6 +1,23 @@
 import AppKit
 import SwiftUI
 
+/// A successful copy lets the user confirm a separate save even after the
+/// clipboard changes. Only the button reflects the current clipboard owner.
+struct DriveCodeCopyFeedback {
+    static let lifetime = 60
+    private(set) var generation: Int?
+    private(set) var hasCopied = false
+
+    mutating func record(_ changeCount: Int?) {
+        generation = changeCount
+        hasCopied = changeCount != nil
+    }
+
+    mutating func refresh(observing expected: Int, current: Int) {
+        if generation == expected, current != expected { generation = nil }
+    }
+}
+
 struct DriveArchiveSheet: View {
     let source: DriveArchive.Source?
     let library: DriveLibrary
@@ -21,7 +38,7 @@ struct DriveArchiveSheet: View {
     @State private var phase: DriveArchive.Phase?
     @State private var savedCode = false
     @State private var showCode = false
-    @State private var copied = false
+    @State private var copyFeedback = DriveCodeCopyFeedback()
     @State private var input: URL?
     @State private var hovering = false
     @State private var summary: DriveArchive.Summary?
@@ -191,18 +208,37 @@ struct DriveArchiveSheet: View {
                 Text("Recovery code").font(.headline)
                 Spacer()
                 Button(showCode ? "Hide" : "Reveal", systemImage: showCode ? "eye.slash" : "eye") { showCode.toggle() }
-                Button(copied ? "Copied" : "Copy", systemImage: "doc.on.doc") { copyCode() }
+                Button(copyFeedback.generation == nil ? "Copy" : "Copied", systemImage: "doc.on.doc") { copyCode() }
+                    .task(id: copyFeedback.generation) {
+                        guard let generation = copyFeedback.generation else { return }
+                        // Observe ownership only while the feedback is visible. Expiry
+                        // below remains independent of the sheet’s lifetime.
+                        while copyFeedback.generation == generation {
+                            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                            copyFeedback.refresh(observing: generation, current: NSPasteboard.general.changeCount)
+                        }
+                    }
             }
-            Text(showCode ? code : String(repeating: "•••• ", count: 10))
-                .font(.body.monospaced()).textSelection(.enabled)
-                .lineSpacing(5).fixedSize(horizontal: false, vertical: true)
-                .privacySensitive()
+            Group {
+                if showCode {
+                    Text(code).textSelection(.enabled)
+                } else {
+                    Text(String(repeating: "•••• ", count: 10))
+                        .textSelection(.disabled)
+                        .accessibilityLabel("Recovery code hidden")
+                }
+            }
+            .font(.body.monospaced())
+            .lineSpacing(5).fixedSize(horizontal: false, vertical: true)
+            .privacySensitive()
+            Text("Drive clears the copied code from the clipboard after \(DriveCodeCopyFeedback.lifetime) seconds.")
+                .font(.caption).foregroundStyle(.secondary)
         }
         .padding(14).background(.quaternary.opacity(0.6), in: .rect(cornerRadius: 10))
         Text("Save the code under this filename in your password manager. Anyone with the file and the code can open it. Drive cannot replace a lost code.")
             .foregroundStyle(.secondary)
         Toggle("I saved the recovery code separately", isOn: $savedCode)
-            .disabled(busy || !(showCode || copied || savedCode))
+            .disabled(busy || !(showCode || copyFeedback.hasCopied || savedCode))
     }
 
     private var recovery: some View {
@@ -327,10 +363,13 @@ struct DriveArchiveSheet: View {
         item.setString(code, forType: .string)
         item.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
         item.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
-        copied = board.writeObjects([item])
-        guard copied else { return }
+        guard board.writeObjects([item]) else {
+            copyFeedback.record(nil)
+            return
+        }
         let generation = board.changeCount
-        DispatchQueue.main.asyncAfter(deadline: .now() + 60) {
+        copyFeedback.record(generation)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(DriveCodeCopyFeedback.lifetime)) {
             let current = NSPasteboard.general
             if current.changeCount == generation { current.clearContents() }
         }

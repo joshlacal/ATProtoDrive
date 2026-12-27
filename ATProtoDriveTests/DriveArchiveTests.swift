@@ -10,6 +10,30 @@ extension DriveArchiveFixture {
 
 @Suite("Portable Labyrinth backups")
 struct DriveArchiveTests {
+    @Test func copyFeedbackTracksOnlyTheLatestSyntheticClipboardGeneration() {
+        var feedback = DriveCodeCopyFeedback()
+        #expect(DriveCodeCopyFeedback.lifetime == 60)
+        feedback.record(nil)
+        #expect(!feedback.hasCopied)
+        #expect(feedback.generation == nil)
+
+        feedback.record(10)
+        feedback.refresh(observing: 10, current: 10)
+        #expect(feedback.generation == 10)
+        feedback.record(12)
+        feedback.refresh(observing: 10, current: 12)
+        #expect(feedback.generation == 12)
+
+        // The clipboard changes on both expiry and replacement by another copy.
+        feedback.refresh(observing: 12, current: 13)
+        #expect(feedback.generation == nil)
+        #expect(feedback.hasCopied)
+        feedback.record(14)
+        feedback.record(nil)
+        #expect(feedback.generation == nil)
+        #expect(!feedback.hasCopied)
+    }
+
     /// Public, synthetic compatibility vector written by a standalone Rust
     /// caller of the bridge. Future writers or Labyrinth upgrades must keep
     /// reading this version, even if both sides of a round trip change together.
