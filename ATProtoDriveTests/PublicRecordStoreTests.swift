@@ -15,6 +15,7 @@ struct PublicRecordStoreTests {
         await store.loadFirstPage()
         #expect(store.rows.isEmpty)
         #expect(store.canLoadMore)
+        #expect(RecordPageStatus(store) == .more)
         await store.loadNextPage()
         #expect(store.rows.map(\.uri) == ["at://\(ResolvedRepository.fixture.did)/app.test.item/1"])
         #expect(!store.canLoadMore)
@@ -33,6 +34,7 @@ struct PublicRecordStoreTests {
         await store.refresh()
         #expect(store.rows.count == 1)
         #expect(store.state.isStale)
+        #expect(RecordPageStatus(store) == .stale)
     }
 
     @MainActor
@@ -54,6 +56,7 @@ struct PublicRecordStoreTests {
         #expect(store.appendFailure == .offline)
         #expect(store.retryCursor == "retry+/=")
         #expect(store.canRetryPage)
+        #expect(RecordPageStatus(store) == .retry)
         await store.retryFailedPage()
         #expect(store.rows.map(\.rkey) == ["recovered"])
         #expect(store.appendFailure == nil)
