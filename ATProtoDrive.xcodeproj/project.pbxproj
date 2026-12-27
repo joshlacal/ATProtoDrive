@@ -1078,8 +1078,8 @@
 			);
 			mainGroup = A10000000000000000000002;
 			packageReferences = (
-				A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */,
-				A10000000000000000000051 /* XCLocalSwiftPackageReference "../swan" */,
+				A10000000000000000000050 /* XCRemoteSwiftPackageReference "Petrel" */,
+				A10000000000000000000051 /* XCRemoteSwiftPackageReference "Swan" */,
 			);
 			productRefGroup = A10000000000000000000005 /* Products */;
 			projectDirPath = "";
@@ -1809,51 +1809,59 @@
 		};
 /* End XCConfigurationList section */
 
-/* Begin XCLocalSwiftPackageReference section */
-		A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */ = {
-			isa = XCLocalSwiftPackageReference;
-			relativePath = ../Petrel;
+/* Begin XCRemoteSwiftPackageReference section */
+		A10000000000000000000050 /* XCRemoteSwiftPackageReference "Petrel" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/joshlacal/Petrel.git";
+			requirement = {
+				kind = revision;
+				revision = dedde3776793ac5ad664b51c071b0cd75d3321d1;
+			};
 		};
-		A10000000000000000000051 /* XCLocalSwiftPackageReference "../swan" */ = {
-			isa = XCLocalSwiftPackageReference;
-			relativePath = ../Swan;
+		A10000000000000000000051 /* XCRemoteSwiftPackageReference "Swan" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/joshlacal/Swan.git";
+			requirement = {
+				kind = revision;
+				revision = 21afb0cbc94dfd8bff0096bb310740f13ba6f4d6;
+			};
 		};
-/* End XCLocalSwiftPackageReference section */
+/* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
 		A10000000000000000000060 /* Petrel */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */;
+			package = A10000000000000000000050 /* XCRemoteSwiftPackageReference "Petrel" */;
 			productName = Petrel;
 		};
 		A10000000000000000000062 /* PetrelGroups */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */;
+			package = A10000000000000000000050 /* XCRemoteSwiftPackageReference "Petrel" */;
 			productName = PetrelGroups;
 		};
 		A10000000000000000000061 /* SwanSpaces */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = A10000000000000000000051 /* XCLocalSwiftPackageReference "../swan" */;
+			package = A10000000000000000000051 /* XCRemoteSwiftPackageReference "Swan" */;
 			productName = SwanSpaces;
 		};
 		E70000000000000000000A01 /* Petrel */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */;
+			package = A10000000000000000000050 /* XCRemoteSwiftPackageReference "Petrel" */;
 			productName = Petrel;
 		};
 		E70000000000000000000A03 /* SwanSpaces */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = A10000000000000000000051 /* XCLocalSwiftPackageReference "../swan" */;
+			package = A10000000000000000000051 /* XCRemoteSwiftPackageReference "Swan" */;
 			productName = SwanSpaces;
 		};
 		E70000000000000000000A11 /* Petrel */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */;
+			package = A10000000000000000000050 /* XCRemoteSwiftPackageReference "Petrel" */;
 			productName = Petrel;
 		};
 		E70000000000000000000A13 /* SwanSpaces */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = A10000000000000000000051 /* XCLocalSwiftPackageReference "../swan" */;
+			package = A10000000000000000000051 /* XCRemoteSwiftPackageReference "Swan" */;
 			productName = SwanSpaces;
 		};
 /* End XCSwiftPackageProductDependency section */

@@ -29,15 +29,22 @@ ATD_TEST_CLIENT="$(swift build --package-path "$client" --show-bin-path)/DriveRo
 export ATD_TEST_CLIENT
 test -x "$ATD_TEST_CLIENT"
 cp Integration/Swan/Package.swift "$server"
-cp Integration/Swan/Channel.swift ../Swan/Tests/SwanHTTPTests/SpaceCredentialSignatureTestSupport.swift "$tests"
-cp ../Swan/Profiles/permissioned-data-0016-2026-11-12.json "$server/Profiles"
+cp Integration/Swan/Channel.swift "$tests"
+SWAN_LOCAL_INTEGRATION=0 swift package --package-path "$server" resolve
+swan_checkout="$server/.build/checkouts/Swan"
+if [[ ! -d "$swan_checkout" && -d "$server/.build/checkouts/swan" ]]; then
+    swan_checkout="$server/.build/checkouts/swan"
+fi
+test -d "$swan_checkout"
+cp "$swan_checkout/Tests/SwanHTTPTests/SpaceCredentialSignatureTestSupport.swift" "$tests"
+cp "$swan_checkout/Profiles/permissioned-data-0016-2026-11-12.json" "$server/Profiles"
 # The extension uses the fixture's private SQLite, OAuth and DPoP helpers.
 {
     awk '/^    func test/ { skip = 1 } /^    private func makeFixture/ { skip = 0 }
          !skip { print } /^private struct SimpleSpaceFixture:/ { exit }' \
-        ../Swan/Tests/SwanHTTPTests/SimpleSpaceLifecycleHTTPTests.swift
+        "$swan_checkout/Tests/SwanHTTPTests/SimpleSpaceLifecycleHTTPTests.swift"
     sed -n '/^private struct November12MACProvider:/,/^}/p; /^private struct StaticSigningKeyResolver:/,/^}/p' \
-        ../Swan/Tests/SwanHTTPTests/SpaceCredentialHTTPTests.swift
+        "$swan_checkout/Tests/SwanHTTPTests/SpaceCredentialHTTPTests.swift"
     cat Integration/Swan/DriveRoundTrip.swift
 } > "$tests/DriveRoundTrip.swift"
 export ATD_TEST_SCOPE="$(sed -n 's/.*static let scope = "\(.*\)"/\1/p' ATProtoDrive/Accounts/AccountStore.swift)"

@@ -1,0 +1,30 @@
+# Opt-in local sibling override configuration for multi-repository development.
+#
+# By default, DriveLabyrinth resolves labyrinth, catbird-atproto, and Petrel
+# from exact commit-pinned GitHub URLs in DriveLabyrinth/Cargo.toml so clean
+# clones build deterministically without sibling directories.
+#
+# To test uncommitted local changes in sibling checkouts beside ATProtoDrive:
+#   1. Copy this file to DriveLabyrinth/.cargo/config.toml (gitignored).
+#   2. Uncomment the [patch] entries for the sibling repositories you are editing.
+#   3. Run cargo without --locked while iterating locally.
+#   4. Before opening a PR, remove DriveLabyrinth/.cargo/config.toml, push your
+#      upstream commits, update the 40-character rev SHAs in
+#      DriveLabyrinth/Cargo.toml, and regenerate DriveLabyrinth/Cargo.lock.
+
+# [patch."https://github.com/joshlacal/labyrinth.git"]
+# labyrinth = { path = "../../labyrinth" }
+# atproto-spaces = { path = "../../catbird-atproto/atproto-spaces" }
+# petrel-spaces = { path = "../../Petrel/rust/petrel-spaces" }
+# petrel-crypto = { path = "../../Petrel/rust/petrel-crypto" }
+#
+# [patch."https://github.com/joshlacal/catbird-atproto.git"]
+# atproto-spaces = { path = "../../catbird-atproto/atproto-spaces" }
+# petrel-core = { path = "../../Petrel/rust/petrel-core" }
+# petrel-api = { path = "../../Petrel/rust/petrel-api" }
+#
+# [patch."https://github.com/joshlacal/Petrel.git"]
+# petrel-core = { path = "../../Petrel/rust/petrel-core" }
+# petrel-api = { path = "../../Petrel/rust/petrel-api" }
+# petrel-crypto = { path = "../../Petrel/rust/petrel-crypto" }
+# petrel-spaces = { path = "../../Petrel/rust/petrel-spaces" }

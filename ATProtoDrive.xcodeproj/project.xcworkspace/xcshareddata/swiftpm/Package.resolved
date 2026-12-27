@@ -1,5 +1,4 @@
 {
-  "originHash" : "b91444e75a476a016f8a3df6a6c2e662514a7a89f13a04f56864dbee7deb4e2c",
   "pins" : [
     {
       "identity" : "async-http-client",
@@ -38,12 +37,28 @@
       }
     },
     {
+      "identity" : "petrel",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/joshlacal/Petrel.git",
+      "state" : {
+        "revision" : "dedde3776793ac5ad664b51c071b0cd75d3321d1"
+      }
+    },
+    {
       "identity" : "sqlite-nio",
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/vapor/sqlite-nio.git",
       "state" : {
         "revision" : "f038d1e8fd858634bab5f1ffed7b6f418de833c8",
         "version" : "1.12.10"
+      }
+    },
+    {
+      "identity" : "swan",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/joshlacal/Swan.git",
+      "state" : {
+        "revision" : "21afb0cbc94dfd8bff0096bb310740f13ba6f4d6"
       }
     },
     {

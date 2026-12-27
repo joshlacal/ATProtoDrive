@@ -30,9 +30,16 @@ See the [v1 plan index](docs/superpowers/plans/2026-08-23-atprotodrive-v1.md) an
 ## Prerequisites
 
 - **macOS 15.0+** (Sequoia)
-- Xcode with a Swift toolchain that supports the `swift-tools-version` in each sibling’s `Package.swift`.
-- Put `Petrel`, `Swan`, `labyrinth` and `catbird-atproto` beside `ATProtoDrive`. Xcode resolves the first two Swift packages locally. The Rust bridge uses `../labyrinth` and its sibling path dependencies in `Petrel/rust` and `catbird-atproto/atproto-spaces`.
-- Rust and Cargo supporting edition 2024 and Rust 1.88 or newer. Install the macOS targets needed by Xcode. For a universal build use `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Xcode runs [the bridge build](script/build_labyrinth.sh) with the checked-in Cargo lockfile.
+- Xcode with a Swift toolchain that supports the `swift-tools-version` of the commit-pinned `Petrel` and `Swan` Swift packages.
+- Clean clones build without sibling repositories: Xcode and SwiftPM fetch the commit-pinned `Petrel` and `Swan` revisions recorded in `ATProtoDrive.xcodeproj/project.pbxproj` and `Package.resolved`, and Cargo fetches the commit-pinned `labyrinth`, `catbird-atproto`, and `Petrel` Rust crates recorded in `DriveLabyrinth/Cargo.toml` and `DriveLabyrinth/Cargo.lock`.
+- Rust and Cargo supporting edition 2024 and Rust 1.89 or newer. Install the macOS targets needed by Xcode. For a universal build use `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Xcode runs [the bridge build](script/build_labyrinth.sh) with `--locked` against the checked-in Cargo lockfile.
+
+### Local Multi-Repository Development Overrides
+
+When iterating on uncommitted changes in local sibling checkouts (`../Petrel`, `../Swan`, `../labyrinth`, `../catbird-atproto`), use opt-in, gitignored overrides instead of editing tracked manifests with relative parent paths:
+
+- **Rust / Cargo (`DriveLabyrinth`):** Copy `DriveLabyrinth/.cargo/config.toml.local.example` to `DriveLabyrinth/.cargo/config.toml` (gitignored) and uncomment the `[patch]` entries pointing to your local checkouts. Omit `--locked` while iterating locally. Before opening a pull request, remove `DriveLabyrinth/.cargo/config.toml`, push your upstream commits, update the 40-character `rev` SHAs in `DriveLabyrinth/Cargo.toml`, and regenerate `DriveLabyrinth/Cargo.lock`.
+- **Swift / Xcode (`Petrel` and `Swan`):** Drag your local `Petrel` or `Swan` checkout into the Xcode project navigator to temporarily override the pinned remote package during local development (or revert local overrides before committing). CI rejects `XCLocalSwiftPackageReference` entries and relative `../` package paths via `python3 script/check_supply_chain.py`.
 
 ---
 
