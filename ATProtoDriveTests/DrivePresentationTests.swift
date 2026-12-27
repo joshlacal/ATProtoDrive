@@ -10,6 +10,110 @@
     /// Optional native render checks. Only the test directory, test queue and
     /// ephemeral sample are used. Recovery codes are never shown in attachments.
     final class DrivePresentationTests: XCTestCase {
+        // Pressing the clear button without first editing the field is what an
+        // accessibility client does; a restored search must still be cleared.
+        @MainActor
+        func testClearButtonResetsARestoredFileSearch() async throws {
+            let (session, store) = try await openFixtureRepository()
+            let files = try XCTUnwrap(store.blobStore())
+            session.navigate(to: .init(source: try XCTUnwrap(session.selectedSource),
+                                       components: [.repository(files.repository.scope)],
+                                       repositoryDestination: .files))
+            await files.reload()
+            session.searchPublicFiles("jpeg")
+
+            try await pressSearchClearButton(showing: "jpeg", in: BlobBrowserView(store: files, session: session))
+
+            XCTAssertEqual(session.publicFileSearch, "")
+            XCTAssertEqual(session.searchQuery.text, "")
+        }
+
+        @MainActor
+        func testClearButtonResetsARestoredRecordSearch() async throws {
+            let (session, store) = try await openFixtureRepository()
+            _ = await store.loadCollection("app.bsky.feed.post")
+            let records = try XCTUnwrap(store.recordStore(for: "app.bsky.feed.post"))
+            session.searchQuery = SearchQueryParser.parse("second")
+
+            try await pressSearchClearButton(showing: "second", in: PublicRecordTable(store: records, session: session))
+
+            XCTAssertEqual(session.searchQuery.text, "")
+        }
+
+        @MainActor
+        func testClearButtonStillWorksWithAMouseClick() async throws {
+            let (session, store) = try await openFixtureRepository()
+            let files = try XCTUnwrap(store.blobStore())
+            session.navigate(to: .init(source: try XCTUnwrap(session.selectedSource),
+                                       components: [.repository(files.repository.scope)],
+                                       repositoryDestination: .files))
+            await files.reload()
+            session.searchPublicFiles("jpeg")
+
+            try await pressSearchClearButton(
+                showing: "jpeg", mouse: true, in: BlobBrowserView(store: files, session: session)
+            )
+
+            XCTAssertEqual(session.publicFileSearch, "")
+        }
+
+        @MainActor
+        private func openFixtureRepository() async throws -> (BrowserSession, PublicRepositoryStore) {
+            let store = PublicRepositoryStore(service: FixturePublicRepositoryService(),
+                                              blobService: FixturePublicBlobService())
+            let session = BrowserSession()
+            await PublicRepositoryOpenCoordinator.open(
+                .publicIdentifier("fixture.test"), store: store, session: session,
+                recents: RecentRepositoryStore(persistence: MemoryRecentRepositoryPersistence())
+            )
+            return (session, store)
+        }
+
+        @MainActor
+        private func pressSearchClearButton(showing text: String, mouse: Bool = false, in view: some View) async throws {
+            let controller = NSHostingController(rootView: NavigationStack { view })
+            controller.sceneBridgingOptions = [.all]
+            let window = NSWindow(contentViewController: controller)
+            window.isReleasedWhenClosed = false
+            defer { window.close() }
+            window.setContentSize(NSSize(width: 1000, height: 640))
+            window.orderBack(nil)
+            var found: NSSearchField?
+            for _ in 0 ..< 100 where found?.stringValue != text {
+                try await Task.sleep(for: .milliseconds(50))
+                found = window.toolbar?.items.compactMap { ($0 as? NSSearchToolbarItem)?.searchField }.first
+            }
+            let field = try XCTUnwrap(found)
+            XCTAssertEqual(field.stringValue, text)
+            // The clear button is wrapped on a later run loop pass. Wait for that
+            // rather than a fixed delay; if it never happens the assertions fail.
+            for _ in 0 ..< 100 where !String(describing: (field.cell as? NSSearchFieldCell)?.cancelButtonCell?.target)
+                .contains("SearchClearAction") {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertNil(field.currentEditor())
+
+            let cell = try XCTUnwrap(field.cell as? NSSearchFieldCell)
+            if mouse {
+                let button = cell.cancelButtonRect(forBounds: field.bounds)
+                let point = field.convert(NSPoint(x: button.midX, y: button.midY), to: nil)
+                let events = try [NSEvent.EventType.leftMouseDown, .leftMouseUp].map { type in
+                    try XCTUnwrap(NSEvent.mouseEvent(
+                        with: type, location: point, modifierFlags: [],
+                        timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                        context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+                    ))
+                }
+                NSApp.postEvent(events[1], atStart: false)
+                window.sendEvent(events[0])
+            } else {
+                try XCTUnwrap(cell.cancelButtonCell).performClick(field)
+            }
+            try await Task.sleep(for: .milliseconds(700))
+
+            XCTAssertEqual(field.stringValue, "")
+        }
+
         func testInspectorFitsTheAvailableDetailPane() {
             let narrow = DriveInspectorLayout(available: CGSize(width: 510, height: 600))
             XCTAssertTrue(narrow.stacked)

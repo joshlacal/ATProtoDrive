@@ -329,11 +329,35 @@ struct BlobFileActions: Sendable {
         }
     }
 
+    func verifiedPayload(_ locator: BlobLocator, onProgress: TransferProgressHandler?) async throws -> VerifiedBlobPayload {
+        try await track(locator) {
+            let payload = try await service.fetchVerifiedBlob(locator, onProgress: onProgress)
+            return (payload, payload.verification)
+        }
+    }
+
+    /// The Save panel approved one write. A later retry needs a new choice, and
+    /// the selected path may refer to an older file until this write succeeds.
+    @MainActor @discardableResult
+    func enqueueDownload(
+        _ locator: BlobLocator, title: String, to destination: URL, in queue: TransferQueue,
+        onVerified: (@Sendable (BlobVerificationResult) async -> Void)? = nil
+    ) -> UUID {
+        queue.enqueuePublicFile(title: title, subtitle: locator.cid) { publication, report in
+            let result = try await downloadBlob(locator, to: destination, publication: publication, onProgress: report)
+            await onVerified?(result.verification)
+            return result.destinationURL
+        }
+    }
+
     func downloadBlob(
-        _ locator: BlobLocator, to destination: URL, onProgress: TransferProgressHandler? = nil
+        _ locator: BlobLocator, to destination: URL,
+        publication: PublicFilePublication? = nil, onProgress: TransferProgressHandler? = nil
     ) async throws -> BlobDownloadResult {
         try await track(locator) {
-            let result = try await service.downloadBlob(locator, to: destination, onProgress: onProgress)
+            let result = try await service.downloadBlob(
+                locator, to: destination, publication: publication, onProgress: onProgress
+            )
             return (result, result.verification)
         }
     }

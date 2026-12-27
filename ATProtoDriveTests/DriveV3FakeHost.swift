@@ -32,7 +32,8 @@ actor DriveV3FakeHost: DriveV3Host {
     private var maximumBlobBytes = 5 << 20
     private var maximumUploads = Int.max
     private var busyUploads = 0
-    private var uploadTime = Duration.milliseconds(2)
+    private var overlapTarget = 0
+    private var overlapWaiters: [AsyncThrowingStream<Void, any Error>.Continuation] = []
 
     // MARK: Switches
 
@@ -45,7 +46,9 @@ actor DriveV3FakeHost: DriveV3Host {
     func setMaximumBlobBytes(_ count: Int) { maximumBlobBytes = count }
     func setMaximumUploads(_ count: Int) { maximumUploads = count }
     func setBusyUploads(_ count: Int) { busyUploads = count }
-    func setUploadTime(_ time: Duration) { uploadTime = time }
+    /// Hold the first uploads until this many requests overlap, including a request
+    /// that will be refused when the host is already at capacity.
+    func requireUploadOverlap(_ count: Int) { overlapTarget = count }
     func setUploadsLeft(_ count: Int) { uploadsLeft = count }
     func forgetBlob(_ cid: String) { blobs[cid] = nil }
     func damageBlob(_ cid: String) { blobs[cid]?[200] ^= 1 }
@@ -119,12 +122,30 @@ actor DriveV3FakeHost: DriveV3Host {
         }
     }
 
+    private func waitForOverlap() async throws {
+        let (stream, signal) = AsyncThrowingStream<Void, any Error>.makeStream()
+        overlapWaiters.append(signal)
+        // A serial uploader must fail the test rather than hang it.
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(15))
+            signal.finish(throwing: URLError(.timedOut))
+        }
+        defer { timeout.cancel() }
+        var iterator = stream.makeAsyncIterator()
+        _ = try await iterator.next()
+    }
+
     func upload(_ bytes: Data) async throws -> Blob {
         requests.append("upload")
         guard bytes.count <= maximumBlobBytes else { throw DriveError.tooLarge }
         if busyUploads > 0 {
             busyUploads -= 1
             throw ATProtoXRPCError(error: "temporarily_unavailable", statusCode: 503)
+        }
+        if uploading + 1 == overlapTarget {
+            overlapTarget = 0
+            for waiter in overlapWaiters { waiter.finish() }
+            overlapWaiters.removeAll()
         }
         guard uploading < maximumUploads else {
             throw ATProtoXRPCError(error: "temporarily_unavailable", statusCode: 503)
@@ -134,7 +155,14 @@ actor DriveV3FakeHost: DriveV3Host {
         uploading += 1
         mostUploadsAtOnce = max(mostUploadsAtOnce, uploading)
         defer { uploading -= 1 }
-        try await Task.sleep(for: uploadTime)
+        if overlapTarget > 0 {
+            try await waitForOverlap()
+        } else {
+            // Keep ordinary uploads reentrant so the high-water mark still
+            // observes overlapping requests after the first group.
+            await Task.yield()
+        }
+        try Task.checkCancellation()
         let cid = CID.fromBlob(bytes)
         blobs[cid.string] = bytes
         return Blob(ref: ATProtoLink(cid: cid), mimeType: "application/octet-stream", size: bytes.count)

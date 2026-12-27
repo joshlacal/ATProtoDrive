@@ -360,6 +360,7 @@ public struct PublicRecordTable: View {
         ) { token in
             tokenView(token)
         }
+        .searchClearButtonUpdatesBinding()
         .searchFocused($isSearchFocused)
         .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
         .onChange(of: session.driveFindToken) { isSearchFocused = true }

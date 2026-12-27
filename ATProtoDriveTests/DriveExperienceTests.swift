@@ -811,6 +811,78 @@ struct DriveExperienceTests {
         #expect(browser.enclosingFolderChild == nil)
     }
 
+    @MainActor @Test func driveKeyboardSearchSelectsTheFirstVisibleMatchWithoutOpeningIt() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        #expect(browser.selectFirstSearchResult() == nil)
+        browser.query.search = ".txt"
+        browser.query.filter = .documents
+        browser.query.ascending = false
+        let query = browser.query
+        let first = try #require(browser.visible.first)
+        #expect(first.name == "Project brief.txt")
+        browser.selection = Set(browser.visible.map(\.id))
+        #expect(browser.selectFirstSearchResult() == first.id)
+        #expect(browser.selection == [first.id])
+        #expect(browser.query == query)
+        #expect(browser.dialog == nil && browser.preview == nil)
+        browser.query.search = "missing sample"
+        #expect(browser.selectFirstSearchResult() == nil)
+        #expect(browser.selection.isEmpty)
+    }
+
+    @MainActor @Test func driveKeyboardOpenUsesOneCurrentVisibleItemAndRejectsStaleCommands() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        let session = BrowserSession(selectedSource: .global(.localDrive))
+        var opened: [String] = []
+        func action() -> DriveOpenAction? {
+            DriveOpenAction(model: browser, session: session) { opened.append($0.name) }
+        }
+        await browser.load()
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+        let file = try #require(browser.visible.first { $0.name == "Reading list.md" })
+        #expect(action() == nil)
+        browser.selection = [design.id]
+        let folderAction = try #require(action())
+        folderAction.perform()
+        browser.selection = [design.id, file.id]
+        #expect(action() == nil)
+        browser.selection = [file.id]
+        folderAction.perform()
+        let fileAction = try #require(action())
+        fileAction.perform()
+        session.isLocationPickerPresented = true
+        fileAction.perform()
+        #expect(action() == nil)
+        session.isLocationPickerPresented = false
+        browser.busy = "Importing"
+        #expect(action() == nil)
+        browser.busy = nil
+        browser.preview = folder.root
+        #expect(action() == nil)
+        browser.preview = nil
+        browser.dialog = .goToFolder
+        #expect(action() == nil)
+        browser.dialog = nil
+        session.selectSource(.global(.localStarred))
+        fileAction.perform()
+        browser.query.search = "Design"
+        browser.selection = [file.id]
+        #expect(action() == nil)
+        browser.navigate(to: nil, section: .trash)
+        browser.selection = [try #require(browser.visible.first).id]
+        #expect(action() == nil)
+        #expect(opened == ["Design", "Reading list.md"])
+    }
+
     @MainActor @Test func driveCommandsReachOnlyTheWindowThatProvidesThem() async {
         let first = BrowserSession(selectedSource: .global(.localDrive))
         let other = BrowserSession(selectedSource: .global(.localDrive))

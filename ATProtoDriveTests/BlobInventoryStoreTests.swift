@@ -92,6 +92,181 @@ private actor LateRecordService: PublicRepositoryServing {
 
 @Suite("Blob inventory store") @MainActor
 struct BlobInventoryStoreTests {
+    @Test("Quick Look needs a verified local file and only the latest request can present it")
+    func quickLookRequests() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let bytes = Data("Preview this file".utf8)
+        let repo = ResolvedRepository.fixture
+        let locator = BlobLocator(scope: repo.scope, cid: CID.fromBlob(bytes).string)
+        let other = BlobLocator(scope: repo.scope, cid: "other")
+        let store = BlobInventoryStore(
+            repository: repo, blobService: InventoryBlobService([nil: .init(cids: [locator.cid, other.cid])]),
+            recordService: StoreRecordService(blobCID: locator.cid)
+        )
+        let session = BrowserSession()
+        let source = BrowserSource.openedPublicRepository(did: repo.did)
+        session.navigate(to: .init(source: source, components: [.repository(repo.scope)], repositoryDestination: .files))
+        await store.reload()
+        let item = try #require(store.blob(for: locator))
+        let preview = session.publicFilePreview
+        let unverified = try #require(preview.begin(item, in: session))
+        #expect(!preview.finish(unverified, file: folder.root, in: session, store: store))
+        #expect(preview.url == nil)
+
+        let first = try #require(preview.begin(item, in: session))
+        #expect(preview.begin(item, in: session) == nil)
+        #expect(!preview.dismissIfRequested(for: other))
+        #expect(preview.pending == locator)
+        session.replaceSelection(with: [.blob(other)])
+        preview.reconcile(session, store: store)
+        let current = try #require(preview.begin(item, in: session))
+        let actions = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
+            BlobPayloadResponse(data: bytes, contentType: "text/plain")
+        }, inventory: store)
+        let local = try await actions.materializePreview(for: locator, mimeType: "text/plain")
+        #expect(!preview.finish(first, file: local.fileURL, in: session, store: store))
+        #expect(!preview.finish(first, file: nil, in: session, store: store))
+        #expect(preview.url == nil)
+        #expect(preview.pending == locator)
+        #expect(preview.finish(current, file: local.fileURL, in: session, store: store))
+        #expect(preview.url == local.fileURL)
+        #expect(preview.pending == nil)
+        #expect(preview.dismissIfRequested(for: locator))
+        #expect(!preview.dismissIfRequested(for: locator))
+        #expect(!preview.finish(current, file: local.fileURL, in: session, store: store))
+        let cancelled = try #require(preview.begin(item, in: session))
+        #expect(preview.dismissIfRequested(for: locator))
+        #expect(preview.pending == nil)
+        #expect(!preview.finish(cancelled, file: local.fileURL, in: session, store: store))
+        #expect(preview.url == nil)
+        let remote = try #require(preview.begin(item, in: session))
+        #expect(!preview.finish(remote, file: repo.pdsURL, in: session, store: store))
+        #expect(preview.url == nil)
+    }
+
+    @Test("Space and the inspector share one presentation even if the same row remains selected")
+    func inspectorAndTableQuickLook() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let repo = ResolvedRepository.fixture
+        let bytes = Data("A verified document".utf8)
+        let file = BlobLocator(scope: repo.scope, cid: CID.fromBlob(bytes).string)
+        let store = BlobInventoryStore(
+            repository: repo, blobService: InventoryBlobService([nil: .init(cids: [file.cid])]),
+            recordService: StoreRecordService(blobCID: file.cid)
+        )
+        let session = BrowserSession(isInspectorPresented: true)
+        session.navigate(to: .init(
+            source: .openedPublicRepository(did: repo.did),
+            components: [.repository(repo.scope)], repositoryDestination: .files
+        ))
+        await store.reload()
+        let item = try #require(store.blob(for: file))
+        let preview = session.publicFilePreview
+        #expect(preview.beginInspector(item, in: session) == nil)
+        session.replaceSelection(with: [.blob(file)])
+
+        // Hold the inspector's result until after the second Space. The
+        // download is still verified, but it must not reopen the panel.
+        let slow = try #require(preview.beginInspector(item, in: session))
+        #expect(preview.pendingInspector == slow)
+        #expect(!preview.dismissIfRequested(for: file))
+        let space = try #require(preview.begin(item, in: session))
+        #expect(preview.pendingInspector == nil)
+        #expect(preview.dismissIfRequested(for: file))
+        let actions = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
+            BlobPayloadResponse(data: bytes, contentType: "text/plain")
+        }, inventory: store)
+        let result = try await actions.materializePreview(for: file, mimeType: "text/plain")
+        #expect(!preview.finish(slow, file: result.fileURL, in: session, store: store))
+        #expect(!preview.finish(space, file: nil, in: session, store: store))
+        #expect(preview.url == nil)
+
+        // Returning to the original search before completion does not re-arm a request.
+        let search = try #require(preview.beginInspector(item, in: session))
+        session.searchPublicFiles("verification:verified")
+        session.searchPublicFiles("")
+        #expect(session.inspectedFile == file)
+        #expect(!preview.finish(search, file: result.fileURL, in: session, store: store))
+        let closed = try #require(preview.beginInspector(item, in: session))
+        session.isInspectorPresented = false
+        session.isInspectorPresented = true
+        #expect(!preview.finish(closed, file: nil, in: session, store: store))
+
+        let table = try #require(preview.begin(item, in: session))
+        let replacing = try #require(preview.beginInspector(item, in: session))
+        #expect(preview.finish(replacing, file: result.fileURL, in: session, store: store))
+        #expect(!preview.finish(table, file: nil, in: session, store: store))
+        #expect(preview.url == result.fileURL)
+        #expect(preview.dismissIfRequested(for: file))
+        let inline = try #require(preview.beginInspector(item, in: session))
+        #expect(preview.finish(inline, file: result.fileURL, in: session, store: store, inline: true))
+        #expect(preview.pendingInspector == nil)
+        #expect(preview.url == nil)
+        let keep = try #require(preview.begin(item, in: session))
+        session.isInspectorPresented = false
+        #expect(preview.finish(keep, file: result.fileURL, in: session, store: store))
+        #expect(preview.url == result.fileURL)
+    }
+
+    @Test("A verification filter can hide its own Quick Look row, but search and navigation supersede the preview")
+    func quickLookFilteredFile() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let bytes = Data("Filtered preview".utf8)
+        let repo = ResolvedRepository.fixture
+        let locator = BlobLocator(scope: repo.scope, cid: CID.fromBlob(bytes).string)
+        let store = BlobInventoryStore(
+            repository: repo, blobService: InventoryBlobService([nil: .init(cids: [locator.cid])]),
+            recordService: StoreRecordService(blobCID: locator.cid)
+        )
+        let session = BrowserSession()
+        let source = BrowserSource.openedPublicRepository(did: repo.did)
+        let root = BrowserPath(source: source, components: [.repository(repo.scope)])
+        session.navigate(to: root)
+        session.navigate(to: .init(source: source, components: root.components, repositoryDestination: .files))
+        await store.reload()
+        session.searchPublicFiles("verification:not-verified")
+        let preview = session.publicFilePreview
+        let item = try #require(store.blob(for: locator))
+        let token = try #require(preview.begin(item, in: session))
+        let actions = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
+            BlobPayloadResponse(data: bytes)
+        }, inventory: store)
+        let local = try await actions.materializePreview(for: locator, mimeType: "text/plain")
+        session.replaceSelection(with: [])
+        #expect(preview.finish(token, file: local.fileURL, in: session, store: store))
+        #expect(preview.url == local.fileURL)
+        #expect(session.primarySelection == nil)
+        #expect(session.publicFileSearch == "verification:not-verified")
+        session.searchPublicFiles("")
+        preview.reconcile(session, store: store)
+        #expect(preview.url == nil)
+        let next = try #require(preview.begin(item, in: session))
+        session.goBack()
+        #expect(!preview.finish(next, file: local.fileURL, in: session, store: store))
+        #expect(preview.url == nil)
+    }
+
+    @Test("Space does not start a preview for download-only content", arguments: ["image/svg+xml", "text/html"])
+    func quickLookSkipsDownloadOnly(type: String) {
+        let scope = ResolvedRepository.fixture.scope
+        let session = BrowserSession()
+        session.navigate(to: BrowserPath(
+            source: .openedPublicRepository(did: ResolvedRepository.fixture.did),
+            components: [.repository(scope)], repositoryDestination: .files
+        ))
+        let blob = BlobDescriptor(
+            locator: BlobLocator(scope: scope, cid: "download"), mimeType: type, referenceCount: 1,
+            referenceIndexComplete: true, availability: .unknown, verification: .notVerified
+        )
+        let preview = session.publicFilePreview
+        #expect(preview.begin(blob, in: session) == nil)
+        #expect(session.primarySelection == nil)
+        #expect(preview.pending == nil)
+    }
+
     @Test("A verified preview updates only the matching inventory and outlives a scan and a stale refresh")
     func verifiedPreview() async throws {
         let folder = try DriveTestDirectory()
@@ -117,6 +292,11 @@ struct BlobInventoryStoreTests {
         #expect(store.snapshot.nextCursor == "next")
         #expect(store.verifiedSize(for: locator) == Int64(bytes.count))
         #expect(store.blob(for: locator)?.verification == preview.verification.state)
+        let unscanned = BlobTableItem(blob: try #require(store.blob(for: locator)))
+        let measured = ByteCountFormatter.string(fromByteCount: Int64(bytes.count), countStyle: .file)
+        #expect(unscanned.compactDetails(verifiedSize: store.verifiedSize(for: locator))
+            == "Unknown type · \(measured) · Hash Verified")
+        #expect(unscanned.declaredSizeLabel == "Unknown")
         let query = SearchQueryParser.parse("verification:not-verified")
         #expect(store.snapshot.blobs.filter { query.matches(blob: $0) }.map(\.locator.cid) == ["other"])
         await listing.setFailure(nil)
@@ -125,7 +305,10 @@ struct BlobInventoryStoreTests {
         let selected = try #require(store.blob(for: locator))
         #expect(selected.referenceCount == 1)
         #expect(selected.verificationLabel == "Hash Verified")
-        #expect(BlobTableItem(blob: selected).compactDetails.contains("Hash Verified"))
+        let row = BlobTableItem(blob: selected)
+        #expect(row.compactDetails(verifiedSize: store.verifiedSize(for: locator)).contains("\(measured) · Hash Verified"))
+        #expect(row.sizeSortValue == 42)
+        #expect(row.declaredSizeLabel != measured)
         #expect(selected.declaredSize == 42)
         #expect(store.verifiedSize(for: locator) == Int64(bytes.count))
     }
@@ -186,6 +369,8 @@ struct BlobInventoryStoreTests {
         #expect(session.selectedReferences.isEmpty)
         #expect(session.filteredInspectorFile == locator)
         #expect(store.blob(for: locator)?.verificationLabel == "Verification Failed")
+        let failed = BlobTableItem(blob: try #require(store.blob(for: locator)))
+        #expect(failed.verifiedSizeLabel(Int64(bytes.count)) == nil)
         session.goBack()
         session.goForward()
         #expect(session.publicFileSearch == "verification:verified")
@@ -286,7 +471,8 @@ struct BlobInventoryStoreTests {
         #expect(surface.visibleCount == 1)
         guard case .rows(let files) = surface else { return }
         #expect(files.first?.mimeType == "application/pdf")
-        #expect(files.first?.compactDetails.contains("application/pdf") == true)
+        #expect(files.first?.compactDetails().contains("application/pdf") == true)
+        #expect(files.first?.verifiedSizeLabel(41) == nil)
         #expect(files.first?.referenceSummary == "1 reference")
         #expect(files.first?.blob.verification == .notVerified)
     }
@@ -513,5 +699,154 @@ struct BlobInventoryStoreTests {
         #expect(store.references(to: .init(scope: ResolvedRepository.fixture.scope, cid: referenced)).count == 1)
         #expect(store.snapshot.referenceScanComplete)
         #expect(store.isScanningReferences == false)
+    }
+
+    @Test("A folder download requires all selected rows in the current public repository")
+    func batchSelection() throws {
+        let scope = ResolvedRepository.fixture.scope
+        let other = RepositoryScope.publicRepository(
+            did: ResolvedRepository.fixture.did, pdsURL: try #require(URL(string: "https://another.invalid"))
+        )
+        let space = RepositoryScope.permissionedSpace(spaceURI: "at:space/test", writerDID: "writer", accountDID: "reader")
+        func row(_ scope: RepositoryScope, _ name: String) -> BlobTableItem {
+            BlobTableItem(blob: BlobDescriptor(
+                locator: BlobLocator(scope: scope, cid: name), referenceCount: 0, referenceIndexComplete: false,
+                availability: .unknown, verification: .notVerified
+            ))
+        }
+        let rows = [row(scope, "a"), row(scope, "b")]
+        let ids = Set(rows.map(\.id))
+        #expect(PublicFileBatch(ids: ids, rows: rows, scope: scope) != nil)
+        #expect(PublicFileBatch(ids: [rows[0].id], rows: rows, scope: scope) == nil)
+        #expect(PublicFileBatch(ids: ids, rows: [rows[0]], scope: scope) == nil)
+        #expect(PublicFileBatch(ids: ids, rows: [rows[0], rows[0]], scope: scope) == nil)
+        let mixed = [rows[0], row(other, "b")]
+        #expect(PublicFileBatch(ids: Set(mixed.map(\.id)), rows: mixed, scope: scope) == nil)
+        let privateRows = [row(space, "a"), row(space, "b")]
+        #expect(PublicFileBatch(ids: Set(privateRows.map(\.id)), rows: privateRows, scope: space) == nil)
+    }
+
+    @Test("A Save panel choice permits one write and only a completed download exposes its destination")
+    func singleDownload() async throws {
+        let bytes = Data("verified payload".utf8), original = Data("already here".utf8)
+        let repository = ResolvedRepository.fixture
+        let locator = BlobLocator(scope: repository.scope, cid: CID.fromBlob(bytes).string)
+        for outcome in [TransferState.failed, .cancelled, .completed] {
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let destination = try folder.file("report", bytes: original)
+            let gate = DeferredBlobService()
+            let actions = BlobFileActions(service: BlobPayloadService { _, _ in
+                _ = try await gate.listBlobs(in: repository, cursor: nil, limit: 1)
+                return BlobPayloadResponse(data: outcome == .failed ? original : bytes)
+            }, inventory: nil)
+            let store = TransferStore(fileURL: folder.root.appendingPathComponent("history.json"))
+            let queue = TransferQueue(store: store)
+            let id = actions.enqueueDownload(locator, title: "report", to: destination, in: queue)
+            await gate.waitUntilStarted()
+            #expect(queue.job(id: id)?.destinationPath == nil)
+            #expect(try store.load(normalizeInFlight: false).first?.destinationPath == nil)
+            if outcome == .cancelled { queue.cancel(jobID: id) }
+            await gate.finish(.success(.init(cids: [])))
+            await queue.waitForJob(id: id)
+            let job = try #require(queue.job(id: id))
+            #expect(job.state == outcome)
+            #expect(job.destinationPath == (outcome == .completed ? destination.path : nil))
+            #expect(job.activityDestinationPath == job.destinationPath)
+            #expect(!queue.canRetry(jobID: id))
+            queue.retry(jobID: id)
+            #expect(queue.job(id: id) == job)
+            #expect(try Data(contentsOf: destination) == (outcome == .completed ? bytes : original))
+        }
+    }
+
+    @Test("Cancelling during verification preserves the previously chosen file")
+    func cancelBeforeSingleWrite() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let original = Data("old".utf8), bytes = Data("new".utf8)
+        let destination = try folder.file("report", bytes: original)
+        let locator = BlobLocator(scope: ResolvedRepository.fixture.scope, cid: CID.fromBlob(bytes).string)
+        let service = BlobPayloadService { _, _ in BlobPayloadResponse(data: bytes) }
+        let download = Task {
+            try await service.downloadBlob(locator, to: destination) { state, _, _ in
+                if state == .verifying { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        await #expect(throws: CancellationError.self) { try await download.value }
+        #expect(try Data(contentsOf: destination) == original)
+    }
+
+    @Test("Folder downloads stage privately, survive a name collision and discard partial results on failure or cancellation")
+    func batchDownload() async throws {
+        enum Outcome: Sendable { case success, mismatch, cancelled, stageMoved }
+        let first = Data("first file".utf8), second = Data("second file".utf8)
+        let a = CID.fromBlob(first).string, b = CID.fromBlob(second).string
+        let repository = ResolvedRepository.fixture
+        let manager = FileManager.default
+        for outcome in [Outcome.success, .mismatch, .cancelled, .stageMoved] {
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let listing = InventoryBlobService([nil: .init(cids: [a, b])])
+            let inventory = BlobInventoryStore(repository: repository, blobService: listing, recordService: StoreRecordService(blobCID: a))
+            await inventory.reload()
+            let rows = inventory.snapshot.blobs.map(BlobTableItem.init)
+            let batch = try #require(PublicFileBatch(ids: Set(rows.map(\.id)), rows: rows, scope: repository.scope))
+            let gate = DeferredBlobService()
+            let actions = BlobFileActions(service: BlobPayloadService { url, _ in
+                if url.query?.contains(a) == true { return BlobPayloadResponse(data: first) }
+                _ = try await gate.listBlobs(in: repository, cursor: nil, limit: 1)
+                return BlobPayloadResponse(data: outcome == .mismatch ? first : second)
+            }, inventory: inventory)
+            let queue = TransferQueue.inMemory()
+            let id = batch.enqueue(in: queue, to: folder.root, using: actions)
+            await gate.waitUntilStarted()
+            let path = folder.root.appendingPathComponent("Public Files")
+            #expect(!manager.fileExists(atPath: path.path))
+            #expect(queue.job(id: id)?.destinationPath == nil)
+            #expect(inventory.verifiedSize(for: rows[0].blob.locator) == Int64(first.count))
+            if outcome == .success {
+                try first.write(to: path)
+                try manager.createSymbolicLink(atPath: path.path + " (2)", withDestinationPath: path.path)
+            } else if outcome == .cancelled {
+                queue.cancel(jobID: id)
+            } else if outcome == .stageMoved {
+                let contents = try manager.contentsOfDirectory(at: folder.root, includingPropertiesForKeys: nil)
+                let stage = try #require(contents.first { $0.lastPathComponent.hasPrefix(".ATProtoDrive-") })
+                try manager.moveItem(at: stage, to: folder.root.appendingPathComponent("Moved"))
+                try manager.createDirectory(at: stage, withIntermediateDirectories: false)
+            }
+            await gate.finish(.success(.init(cids: [])))
+            await queue.waitForJob(id: id)
+            let job = try #require(queue.job(id: id))
+            #expect(queue.jobs.count == 1 && job.kind == .blobDownload)
+            #expect(job.requiredAccountDIDs.isEmpty)
+            #expect(!queue.canRetry(jobID: id))
+            let entries = try manager.contentsOfDirectory(atPath: folder.root.path)
+            let verification = inventory.blob(for: rows[1].blob.locator)?.verificationLabel
+            switch outcome {
+            case .success:
+                let output = try #require(job.destinationURL)
+                #expect(job.state == .completed && output.lastPathComponent == "Public Files (3)")
+                #expect(entries.count == 3)
+                #expect(try Data(contentsOf: path) == first)
+                #expect(try manager.destinationOfSymbolicLink(atPath: path.path + " (2)") == path.path)
+                #expect(try Data(contentsOf: output.appendingPathComponent(a)) == first)
+                #expect(try Data(contentsOf: output.appendingPathComponent(b)) == second)
+                #expect(verification == "Hash Verified")
+            case .mismatch:
+                #expect(job.state == .failed && job.destinationURL == nil)
+                #expect(job.errorMessage?.contains("File 2 of 2") == true)
+                #expect(entries.isEmpty && verification == "Verification Failed")
+            case .stageMoved:
+                #expect(job.state == .failed && job.destinationURL == nil)
+                #expect(entries.count == 2 && entries.contains("Moved"))
+                #expect(entries.contains { $0.hasPrefix(".ATProtoDrive-") })
+                #expect(try manager.contentsOfDirectory(atPath: folder.root.appendingPathComponent("Moved").path).isEmpty)
+            case .cancelled:
+                #expect(job.state == .cancelled && job.destinationURL == nil)
+                #expect(entries.isEmpty && verification == "Not Verified")
+            }
+        }
     }
 }

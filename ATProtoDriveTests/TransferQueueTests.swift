@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import PetrelCore
 import Synchronization
 import Testing
 @testable import ATProtoDrive
@@ -162,6 +163,91 @@ struct TransferQueueTests {
         #expect(job.recoveryHint(canRetry: false) == nil)
     }
 
+    @Test("Cancelling and clearing a save while its transport drains never leaves a queued message")
+    func clearedDownloadFeedback() async {
+        let queue = TransferQueue.inMemory()
+        let started = AsyncSignal(), release = AsyncSignal()
+        let id = queue.enqueueAndRun(kind: .blobDownload, title: "Notes", allowRetry: false) { _ in
+            await started.signal()
+            await release.wait()
+            return nil
+        }
+        await started.wait()
+        let tracking = BlobDownloadFeedback.tracking(id)
+        #expect(tracking.resolved(in: queue) == tracking)
+        queue.cancel(jobID: id)
+        #expect(tracking.resolved(in: queue) == .cancelled)
+        queue.clearFinished()
+        #expect(tracking.resolved(in: queue) == .cleared)
+        await release.signal()
+        await queue.waitForJob(id: id)
+        #expect(tracking.resolved(in: queue) == .cleared)
+    }
+
+    @Test("An overlapping preview can verify the file without losing the download failure")
+    func previewAfterFailedDownload() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let bytes = Data("preview".utf8)
+        let repo = ResolvedRepository.fixture
+        let locator = BlobLocator(scope: repo.scope, cid: CID.fromBlob(bytes).string)
+        let inventory = BlobInventoryStore(
+            repository: repo, blobService: InventoryBlobService([nil: .init(cids: [locator.cid])]),
+            recordService: ScriptedPublicRepositoryService(pages: [:])
+        )
+        await inventory.reload()
+        let started = AsyncSignal(), release = AsyncSignal()
+        let preview = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
+            await started.signal()
+            await release.wait()
+            return BlobPayloadResponse(data: bytes)
+        }, inventory: inventory)
+        let pending = Task { try await preview.materializePreview(for: locator, mimeType: "text/plain") }
+        await started.wait()
+        let queue = TransferQueue.inMemory()
+        let save = BlobFileActions(service: BlobPayloadService { _, _ in
+            throw TransferTestError.transientFailure
+        }, inventory: inventory)
+        let id = save.enqueueDownload(locator, title: "Notes", to: folder.root.appendingPathComponent("Notes"), in: queue)
+        await queue.waitForJob(id: id)
+        let feedback = BlobDownloadFeedback.tracking(id).resolved(in: queue)
+        #expect(feedback == .failed(TransferTestError.transientFailure.localizedDescription))
+        await release.signal()
+        _ = try await pending.value
+        #expect(inventory.verifiedSize(for: locator) == Int64(bytes.count))
+        queue.clearFinished()
+        #expect(feedback.resolved(in: queue) == feedback)
+        #expect(feedback.message.contains("Download failed"))
+    }
+
+    @Test("Legacy proposed paths never reveal an unrelated file or offer a download retry after relaunch")
+    func historicalDownloadActions() throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let existing = try folder.file("original", bytes: Data("original contents".utf8))
+        let store = TransferStore(fileURL: folder.root.appendingPathComponent("history.json"))
+        let downloads = [TransferState.failed, .running, .cancelled, .interrupted, .completed].map {
+            TransferJobRecord(kind: .blobDownload, title: $0.rawValue, state: $0, destinationPath: existing.path)
+        }
+        try store.save(downloads)
+        let queue = TransferQueue(store: store)
+        #expect(queue.jobs.count == downloads.count)
+        for job in queue.jobs {
+            #expect(job.destinationPath == existing.path)
+            #expect(!queue.canRetry(jobID: job.id))
+            if job.state == .completed {
+                #expect(job.activityDestinationPath == existing.path)
+                #expect(job.recoveryHint(canRetry: false) == nil)
+            } else {
+                #expect(job.activityDestinationPath == nil)
+                #expect(job.recoveryHint(canRetry: false)?.contains("choose a destination") == true)
+            }
+        }
+        let other = TransferJobRecord(kind: .custom, title: "Other", state: .cancelled, destinationPath: existing.path)
+        #expect(other.activityDestinationPath == existing.path)
+        #expect(other.recoveryHint(canRetry: false) == nil)
+    }
+
     @Test("canonical TransferState cases encode and decode cleanly")
     func canonicalStatesRoundTrip() throws {
         let expected: [String] = [
@@ -268,6 +354,139 @@ struct TransferQueueTests {
         #expect(persisted.first?.id == jobID)
         #expect(persisted.first?.state == .completed)
         #expect(persisted.first?.destinationPath == destination.path)
+    }
+
+    @Test("Activity does not announce 100% before a public file finishes saving")
+    func publicFileActivityProgress() {
+        var job = TransferJobRecord(kind: .blobDownload, title: "File", state: .running,
+                                    bytesCompleted: 500, totalBytes: 1_000)
+        #expect(job.activityProgress(isPublishing: false) == 0.5)
+        #expect(job.activityProgress(isPublishing: true) == nil)
+        job.bytesCompleted = 999
+        #expect(job.activityProgress(isPublishing: false) == nil)
+        job.bytesCompleted = 1_000
+        job.state = .verifying
+        #expect(job.activityProgress(isPublishing: false) == nil)
+        let preview = TransferJobRecord(kind: .blobPreview, title: "Preview", state: .verifying,
+                                        bytesCompleted: 1_000, totalBytes: 1_000)
+        #expect(preview.activityProgress(isPublishing: false) == 1)
+    }
+
+    @Test("Late cancellation preserves an already published file or folder", arguments: [false, true])
+    func latePublicFileCancellation(batch: Bool) async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let root = folder.root
+        let store = TransferStore(fileURL: root.appendingPathComponent("history.json"))
+        let queue = TransferQueue(store: store)
+        let first = Data("first".utf8), second = Data("second".utf8)
+        let scope = ResolvedRepository.fixture.scope
+        let a = CID.fromBlob(first).string, b = CID.fromBlob(second).string
+        let actions = BlobFileActions(service: BlobPayloadService { url, _ in
+            BlobPayloadResponse(data: url.query?.contains(a) == true ? first : second)
+        }, inventory: nil)
+        let published = AsyncSignal(), release = AsyncSignal()
+        let destination = root.appendingPathComponent(batch ? "Public Files" : "report")
+        let id: UUID
+        if batch {
+            let rows = [a, b].map { cid in
+                BlobTableItem(blob: BlobDescriptor(
+                    locator: BlobLocator(scope: scope, cid: cid), referenceCount: 0, referenceIndexComplete: false,
+                    availability: .unknown, verification: .notVerified
+                ))
+            }
+            let selection = try #require(PublicFileBatch(ids: Set(rows.map(\.id)), rows: rows, scope: scope))
+            id = queue.enqueuePublicFile(title: "Two files", subtitle: "Folder") { publication, report in
+                let url = try await selection.save(to: root, using: actions, publication: publication, report: report)
+                await published.signal()
+                await release.wait()
+                return url
+            }
+        } else {
+            let locator = BlobLocator(scope: scope, cid: a)
+            id = actions.enqueueDownload(locator, title: "report", to: destination, in: queue) { _ in
+                await published.signal()
+                await release.wait()
+            }
+        }
+        // Also unblock on unexpected I/O failure so a regression fails rather than hanging.
+        let finished = Task {
+            await queue.waitForJob(id: id)
+            await published.signal()
+        }
+        await published.wait()
+        #expect(queue.isPublishing(jobID: id))
+        #expect(FileManager.default.fileExists(atPath: destination.path))
+        queue.cancel(jobID: id)
+        queue.clearFinished()
+        #expect(queue.job(id: id)?.state.isActive == true)
+        await release.signal()
+        await finished.value
+        let job = try #require(queue.job(id: id))
+        #expect(job.state == .completed)
+        #expect(job.activityDestinationPath == destination.path)
+        let restored = try #require(try store.load(normalizeInFlight: false).first)
+        #expect(restored.id == id && restored.state == .completed)
+        #expect(restored.activityDestinationPath == destination.path)
+        #expect(!queue.isPublishing(jobID: id))
+        #expect(!queue.canRetry(jobID: id))
+        let file = batch ? destination.appendingPathComponent(a) : destination
+        #expect(try Data(contentsOf: file) == first)
+        if batch { #expect(try Data(contentsOf: destination.appendingPathComponent(b)) == second) }
+        queue.clearFinished()
+        #expect(queue.job(id: id) == nil)
+    }
+
+    @Test("Cancelling before publication fences a late save even after clearing history")
+    func earlyPublicFileCancellation() async {
+        let queue = TransferQueue.inMemory()
+        let ready = AsyncSignal(), release = AsyncSignal(), entered = BoolBox()
+        let id = queue.enqueuePublicFile(title: "report", subtitle: "File") { publication, _ in
+            await ready.signal()
+            await release.wait()
+            try await publication.begin()
+            await entered.set(true)
+            throw TransferTestError.transientFailure
+        }
+        await ready.wait()
+        #expect(!queue.isPublishing(jobID: id))
+        queue.cancel(jobID: id)
+        #expect(queue.job(id: id)?.state == .cancelled)
+        queue.clearFinished()
+        await release.signal()
+        await queue.waitForJob(id: id)
+        #expect(await entered.get() == false)
+        #expect(queue.job(id: id) == nil)
+    }
+
+    @Test("A publication error survives late cancellation and a simultaneous preview stays cancellable")
+    func publicFilePublicationFailure() async {
+        let queue = TransferQueue.inMemory()
+        let ready = AsyncSignal(), release = AsyncSignal(), previewStarted = AsyncSignal()
+        let id = queue.enqueuePublicFile(title: "report", subtitle: "File") { publication, _ in
+            try await publication.begin()
+            await ready.signal()
+            await release.wait()
+            throw DriveError.cannotWrite
+        }
+        let preview = queue.enqueueAndRun(kind: .blobPreview, title: "preview") { _ in
+            await previewStarted.signal()
+            await release.wait()
+            return nil
+        }
+        await ready.wait()
+        await previewStarted.wait()
+        queue.cancel(jobID: id)
+        queue.cancel(jobID: preview)
+        #expect(queue.job(id: preview)?.state == .cancelled)
+        queue.clearFinished()
+        await release.signal()
+        await queue.waitForJob(id: id)
+        await queue.waitForJob(id: preview)
+        #expect(queue.job(id: preview) == nil)
+        #expect(queue.job(id: id)?.state == .failed)
+        #expect(queue.job(id: id)?.activityDestinationPath == nil)
+        #expect(!queue.canRetry(jobID: id))
     }
 
     @Test("cancel stops an in-flight job and fences late progress or completion updates")

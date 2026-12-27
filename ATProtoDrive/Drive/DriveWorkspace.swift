@@ -136,6 +136,23 @@ struct DriveWorkspace: View {
                 }
             }
             await model.load()
+            #if DEBUG
+            if !Task.isCancelled, model.loaded, model.library.isSample, model.account == nil,
+               let destination = model.library.sampleDocument,
+               let brief = model.visible.first(where: { $0.name == "Project brief.txt" }) {
+                model.library.sampleDocument = nil
+                model.selection = [brief.id]
+                switch destination {
+                case .editor:
+                    model.edit(brief)
+                case .move:
+                    model.dialog = .move
+                case .inspector, .comparison:
+                    session.isInspectorPresented = true
+                    if destination == .comparison { model.dialog = .compare(brief) }
+                }
+            }
+            #endif
         }
         .onChange(of: model.loaded ? model.catalog : nil, initial: true) { _, catalog in
             if let catalog { session.reconcileDriveFolders(in: catalog) }
@@ -381,6 +398,18 @@ struct DriveWorkspace: View {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField(searchPrompt, text: $model.query.search)
                         .textFieldStyle(.plain).focused($searching)
+                        .accessibilityHint("Press Down Arrow to select the first result.")
+                        .onKeyPress(.downArrow, phases: .down) { press in
+                            guard press.modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
+                                  !session.isLocationPickerPresented,
+                                  (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() != true,
+                                  let id = model.selectFirstSearchResult() else { return .ignored }
+                            lastSelection = id
+                            selectionAnchor = id
+                            searching = false
+                            filesFocused = true
+                            return .handled
+                        }
                         .onExitCommand { model.query.search = ""; searching = false }
                     if !model.query.search.isEmpty {
                         Button("Clear", systemImage: "xmark.circle.fill") { model.query.search = "" }
