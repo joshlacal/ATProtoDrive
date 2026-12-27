@@ -163,6 +163,28 @@ public final class BrowserSession {
         applyNavigation(newPath)
     }
 
+    /// Repair only this drive's entries. Other shares can use the same source
+    /// and have their own folder IDs. Keep both directions of history intact.
+    func reconcileDriveFolders(in catalog: DriveCatalog) {
+        guard let current = path, current.source.isDrive, current.source == selectedSource else { return }
+        func invalid(_ entry: BrowserPath) -> Bool {
+            guard entry.source == current.source, entry.driveShareURI == current.driveShareURI,
+                  let folder = entry.driveFolder else { return false }
+            return (try? catalog.folder(folder)) == nil
+        }
+        let destination = invalid(current) ? current.driveRootAfterRemoval : current
+        if let index = historyIndex, history.indices.contains(index), history[index] == current {
+            var before = history.prefix(index).filter { !invalid($0) }
+            var after = history.dropFirst(index + 1).filter { !invalid($0) }
+            if before.last == destination { before.removeLast() }
+            if after.first == destination { after.removeFirst() }
+            let repaired = before + [destination] + after
+            if history != repaired { history = repaired }
+            if historyIndex != before.count { historyIndex = before.count }
+        }
+        if destination != current { path = destination }
+    }
+
     public func goBack() {
         guard canGoBack, let index = historyIndex else { return }
         let newIndex = index - 1
@@ -191,5 +213,15 @@ public final class BrowserSession {
         if openedPublicRepositories.count > 10 {
             openedPublicRepositories = Array(openedPublicRepositories.prefix(10))
         }
+    }
+}
+
+extension BrowserPath {
+    var driveRootAfterRemoval: BrowserPath {
+        var root = self
+        root.driveFolder = nil
+        root.driveSelection = nil
+        if root.driveSection == DriveSection.files.rawValue { root.driveSection = nil }
+        return root
     }
 }

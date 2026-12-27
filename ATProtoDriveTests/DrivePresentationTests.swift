@@ -239,13 +239,15 @@
             let field = try XCTUnwrap(search.currentEditor())
             let firstMatch = (text as NSString).range(of: "field")
             let lastMatch = (text as NSString).range(of: "field", options: .backwards)
-            for (offset, target) in [firstMatch, lastMatch, firstMatch, lastMatch].enumerated() {
-                draft.requestFind(offset == 3 ? .previous : .next)
+            for (offset, target) in [lastMatch, firstMatch, lastMatch, firstMatch, lastMatch].enumerated() {
+                // Two consecutive commands in one render pass must land on the second result.
+                if offset == 0 { draft.requestFind(.next) }
+                draft.requestFind(offset == 4 ? .previous : .next)
                 let limit = ContinuousClock.now + .seconds(4)
                 while editor.selectedRange() != target && ContinuousClock.now < limit {
                     try await Task.sleep(for: .milliseconds(25))
                 }
-                XCTAssertEqual(editor.selectedRange(), target)
+                XCTAssertEqual(editor.selectedRange(), target, "Wrong selection at step \(offset)")
                 // A selected range can be far outside the visible document.
                 let visible = window.convertToScreen(editor.convert(editor.visibleRect, to: nil))
                 let match = editor.firstRect(forCharacterRange: target, actualRange: nil)
@@ -286,6 +288,26 @@
             window.orderBack(nil)
             try await Task.sleep(for: .milliseconds(450))
             XCTAssertTrue(model.loaded)
+            // A drive-wide search started in Design includes files in other folders.
+            let field = try XCTUnwrap(catalog.items.values.first { $0.name == "Field recordings" })
+            model.query.search = "August"
+            let source = try XCTUnwrap(model.visible.first)
+            XCTAssertEqual(source.parent, field.id)
+            model.selection = [source.id]
+            model.duplicate()
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while model.busy != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertNil(model.problem)
+            let copy = try XCTUnwrap(model.selected)
+            XCTAssertNotEqual(copy.id, source.id)
+            XCTAssertEqual(copy.name, "August checklist (2).txt")
+            let saved = try await library.disk.load()
+            XCTAssertEqual(saved.items[copy.id]?.parent, field.id)
+            XCTAssertEqual(saved.revision, catalog.revision + 1)
+            XCTAssertEqual(model.query.folder, design.id)
+            try await capture(view, name: "Duplicate beside original")
+            model.query.search = ""
+
             let sketches = try XCTUnwrap(model.visible.first { $0.name == "Sketches" })
             var nested = path
             nested.driveFolder = sketches.id

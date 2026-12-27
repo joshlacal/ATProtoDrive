@@ -1,4 +1,5 @@
 import Foundation
+import Petrel
 import Testing
 @testable import ATProtoDrive
 
@@ -282,6 +283,115 @@ struct DriveExperienceTests {
         #expect(browser.dialog == nil)
     }
 
+    @MainActor @Test func trashingOpenFolderOrAncestorRecoversWithoutResettingSearch() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        let original = browser.catalog
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+        let sketches = try #require(original.items.values.first { $0.name == "Sketches" })
+        let other = try #require(browser.visible.first { $0.id != design.id })
+        for target in [other, sketches, design] {
+            browser.navigate(to: sketches.id, section: .files)
+            browser.query.search = target.name
+            browser.query.sort = .size
+            browser.query.ascending = false
+            browser.query.filter = .folders
+            var expected = browser.query
+            if target != other { expected.folder = nil }
+            var draft = original
+            try draft.trash([target.id])
+            browser.apply(DriveChange(draft, []))
+            #expect(browser.query == expected)
+            browser.query.search = ""
+            browser.query.clearFilters()
+            #expect(browser.canAdd)
+            if target != other {
+                #expect(browser.visible.contains { $0.id == other.id })
+                _ = try draft.createFolder(named: "Recovered", parent: browser.query.folder)
+            }
+            await browser.load()
+        }
+    }
+
+    @MainActor @Test func refreshPrunesOnlyUnavailableFoldersAndPreservesForwardNavigation() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        let source = BrowserSource.global(.localDrive)
+        let session = BrowserSession(selectedSource: source)
+        func path(_ name: String) throws -> BrowserPath {
+            var result = BrowserPath(source: source)
+            result.driveFolder = try #require(browser.catalog.items.values.first { $0.name == name }?.id)
+            result.driveSection = DriveSection.files.rawValue
+            return result
+        }
+        let root = BrowserPath(source: source)
+        let design = try path("Design")
+        var sketches = try path("Sketches")
+        sketches.driveSelection = UUID()
+        let receipts = try path("Receipts")
+        var otherShare = design
+        otherShare.driveShareURI = "other"
+        for entry in [otherShare, root, design, sketches, receipts] { session.navigate(to: entry) }
+        session.goBack()
+        browser.navigate(to: sketches.driveFolder, section: .files)
+        browser.query.search = "Design"
+        var draft = browser.catalog
+        let ancestor = try #require(design.driveFolder)
+        try draft.trash([ancestor])
+        _ = try await library.disk.save(draft)
+        library.changed(nil)
+        await browser.refreshIfNeeded()
+        session.reconcileDriveFolders(in: browser.catalog)
+        #expect(browser.query.folder == nil)
+        #expect(browser.query.search == "Design")
+        #expect(session.path == root)
+        #expect(session.history == [root, otherShare, root, receipts])
+        session.goBack()
+        #expect(session.path == otherShare)
+        session.goForward()
+        #expect(session.path == root)
+        session.goForward()
+        #expect(session.path == receipts)
+        #expect(!session.canGoForward)
+    }
+
+    @MainActor @Test func syncRecoversAfterRemoteAncestorRemoval() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(id: "did:plc:abcdefghijklmnopqrstuvwx", handle: "demo.example",
+                                           client: client, credentials: credentials, authMode: .publicOAuth)
+        let remote = DriveTestSpace().drive()
+        var draft = DriveCatalog()
+        let parent = try draft.createFolder(named: "Parent", parent: nil)
+        let child = try draft.createFolder(named: "Child", parent: parent)
+        var saved = try await remote.save(draft)
+        _ = try await library.replica(for: account.id).sync(with: remote, owner: account.id, enable: true)
+        let browser = DriveBrowser(storage: remote, library: library, account: account, queue: .inMemory())
+        await browser.load(synchronize: false)
+        browser.navigate(to: child, section: .files)
+        #expect(browser.query.folder == child)
+        try saved.trash([parent])
+        _ = try await remote.save(saved)
+        browser.sync()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(browser.problem == nil)
+        #expect(browser.query.folder == nil)
+        #expect(browser.canAdd)
+    }
+
     @MainActor @Test func enclosingFolderTargetsTheCurrentFolderOrOneVisibleResult() async throws {
         let folder = try DriveTestDirectory()
         defer { folder.cleanUp() }
@@ -555,6 +665,26 @@ struct DriveExperienceTests {
         draft.query = "\r\n"
         let newline = try #require(await draft.find())
         #expect(draft.text[newline] == "\r\n")
+    }
+
+    @MainActor @Test func findKeepsEveryShortcutInOneDisplayPassAndDropsStaleSteps() {
+        let draft = DriveTextDraft(item: nil, value: "one two one")
+        draft.requestFind()
+        draft.query = "one"
+        draft.requestFind(.next)
+        draft.requestFind(.next)
+        draft.requestFind(.previous)
+        #expect(draft.takeFindActions() == [.show, .next, .next, .previous])
+        #expect(draft.takeFindActions().isEmpty)
+        draft.requestFind(.next)
+        draft.query = "two"
+        #expect(draft.takeFindActions().isEmpty)
+        draft.requestFind(.previous)
+        draft.text += " two"
+        #expect(draft.takeFindActions().isEmpty)
+        draft.requestFind(.next)
+        draft.endFind()
+        #expect(draft.takeFindActions().isEmpty)
     }
 
     @MainActor @Test func closingFindInvalidatesQueuedReturnsBeforeShowingTheSameQueryAgain() async throws {
