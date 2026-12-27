@@ -405,9 +405,9 @@ extension TransferQueue {
     /// Sample history for the isolated public-browser fixture. No files, accounts or network operations.
     func seedActivitySample() {
         guard !persistChanges, jobs.isEmpty else { return }
-        let failed = TransferJobRecord(kind: .blobDownload, title: "Coastline.jpg", state: .failed,
+        let failed = TransferJobRecord(kind: .blobPreview, title: "Coastline.jpg", state: .failed,
                                        bytesCompleted: 2_000_000, totalBytes: 8_000_000,
-                                       errorMessage: "The connection was lost during the download.",
+                                       errorMessage: "The connection was lost during the preview.",
                                        updatedAt: Date.now.addingTimeInterval(-120))
         jobs = [
             TransferJobRecord(kind: .backupExport, title: "December backup", state: .running,

@@ -72,15 +72,26 @@ extension TransferJobRecord {
         return !requiredAccountDIDs.isSubset(of: connected)
     }
 
+    /// Older downloads recorded the proposed Save panel path before verification.
+    /// Even if a file exists there, it may belong to an earlier operation.
+    var activityDestinationPath: String? {
+        guard kind != .blobDownload || state == .completed else { return nil }
+        return destinationPath
+    }
+
     /// Operations that need a fresh permission or a new app session cannot be retried in place.
     @MainActor
     func recoveryHint(canRetry: Bool, accountMissing: Bool = false) -> String? {
-        guard state == .failed || state == .interrupted, !canRetry else { return nil }
+        guard !canRetry else { return nil }
+        if kind == .blobDownload && state == .cancelled {
+            return "To download again, select the files and choose a destination."
+        }
+        guard state == .failed || state == .interrupted else { return nil }
         if accountMissing || errorMessage == TransferQueue.accountRemovalInterruptionMessage {
             return "Reconnect the original account, then start the transfer again."
         }
         switch kind {
-        case .blobDownload: return "Return to the selection and start the download again."
+        case .blobDownload: return "Select the files again and choose a destination to restart the download."
         case .blobPreview: return "Open the file again to load its preview."
         case .backupExport: return "Open Backups and choose the operation again."
         case .recordAttachment: return "Open the record and select the attachment again."
@@ -289,11 +300,6 @@ private struct ActivityJobRow: View {
     let onRetry: () -> Void
     let onRevealInFinder: (String) -> Void
 
-    private var destinationExists: Bool {
-        guard let path = job.destinationPath else { return false }
-        return FileManager.default.fileExists(atPath: path)
-    }
-
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: job.kind.symbolName)
@@ -399,7 +405,7 @@ private struct ActivityJobRow: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
-            if let destinationPath = job.destinationPath, destinationExists {
+            if let destinationPath = job.activityDestinationPath, FileManager.default.fileExists(atPath: destinationPath) {
                 Button("Reveal in Finder") {
                     onRevealInFinder(destinationPath)
                 }

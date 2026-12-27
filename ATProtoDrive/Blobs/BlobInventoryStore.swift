@@ -338,6 +338,20 @@ struct BlobFileActions: Sendable {
         }
     }
 
+    /// The Save panel approved one write. A later retry needs a new choice, and
+    /// the selected path may refer to an older file until this write succeeds.
+    @MainActor @discardableResult
+    func enqueueDownload(
+        _ locator: BlobLocator, title: String, to destination: URL, in queue: TransferQueue,
+        onVerified: (@Sendable (BlobVerificationResult) async -> Void)? = nil
+    ) -> UUID {
+        queue.enqueueAndRun(kind: .blobDownload, title: title, subtitle: locator.cid, allowRetry: false) { report in
+            let result = try await downloadBlob(locator, to: destination, onProgress: report)
+            await onVerified?(result.verification)
+            return result.destinationURL
+        }
+    }
+
     func downloadBlob(
         _ locator: BlobLocator, to destination: URL, onProgress: TransferProgressHandler? = nil
     ) async throws -> BlobDownloadResult {

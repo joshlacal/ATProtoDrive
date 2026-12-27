@@ -642,18 +642,7 @@ public struct BlobBrowserView: View {
             }
 
             if let queue {
-                queue.enqueueAndRun(
-                    kind: .blobDownload,
-                    title: suggestedFilename,
-                    subtitle: locator.cid,
-                    requiredAccountDIDs: [],
-                    destinationPath: destinationURL.path
-                ) { report in
-                    let result = try await service.downloadBlob(locator, to: destinationURL) { state, done, total in
-                        report(state, done, total)
-                    }
-                    return result.destinationURL
-                }
+                service.enqueueDownload(locator, title: suggestedFilename, to: destinationURL, in: queue)
             } else {
                 activeActionCID = locator.cid
                 defer {

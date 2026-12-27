@@ -606,6 +606,57 @@ struct BlobInventoryStoreTests {
         #expect(PublicFileBatch(ids: Set(privateRows.map(\.id)), rows: privateRows, scope: space) == nil)
     }
 
+    @Test("A Save panel choice permits one write and only a completed download exposes its destination")
+    func singleDownload() async throws {
+        let bytes = Data("verified payload".utf8), original = Data("already here".utf8)
+        let repository = ResolvedRepository.fixture
+        let locator = BlobLocator(scope: repository.scope, cid: CID.fromBlob(bytes).string)
+        for outcome in [TransferState.failed, .cancelled, .completed] {
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let destination = try folder.file("report", bytes: original)
+            let gate = DeferredBlobService()
+            let actions = BlobFileActions(service: BlobPayloadService { _, _ in
+                _ = try await gate.listBlobs(in: repository, cursor: nil, limit: 1)
+                return BlobPayloadResponse(data: outcome == .failed ? original : bytes)
+            }, inventory: nil)
+            let store = TransferStore(fileURL: folder.root.appendingPathComponent("history.json"))
+            let queue = TransferQueue(store: store)
+            let id = actions.enqueueDownload(locator, title: "report", to: destination, in: queue)
+            await gate.waitUntilStarted()
+            #expect(queue.job(id: id)?.destinationPath == nil)
+            #expect(try store.load(normalizeInFlight: false).first?.destinationPath == nil)
+            if outcome == .cancelled { queue.cancel(jobID: id) }
+            await gate.finish(.success(.init(cids: [])))
+            await queue.waitForJob(id: id)
+            let job = try #require(queue.job(id: id))
+            #expect(job.state == outcome)
+            #expect(job.destinationPath == (outcome == .completed ? destination.path : nil))
+            #expect(job.activityDestinationPath == job.destinationPath)
+            #expect(!queue.canRetry(jobID: id))
+            queue.retry(jobID: id)
+            #expect(queue.job(id: id) == job)
+            #expect(try Data(contentsOf: destination) == (outcome == .completed ? bytes : original))
+        }
+    }
+
+    @Test("Cancelling during verification preserves the previously chosen file")
+    func cancelBeforeSingleWrite() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let original = Data("old".utf8), bytes = Data("new".utf8)
+        let destination = try folder.file("report", bytes: original)
+        let locator = BlobLocator(scope: ResolvedRepository.fixture.scope, cid: CID.fromBlob(bytes).string)
+        let service = BlobPayloadService { _, _ in BlobPayloadResponse(data: bytes) }
+        let download = Task {
+            try await service.downloadBlob(locator, to: destination) { state, _, _ in
+                if state == .verifying { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+        }
+        await #expect(throws: CancellationError.self) { try await download.value }
+        #expect(try Data(contentsOf: destination) == original)
+    }
+
     @Test("Folder downloads stage privately, survive a name collision and discard partial results on failure or cancellation")
     func batchDownload() async throws {
         enum Outcome: Sendable { case success, mismatch, cancelled, stageMoved }

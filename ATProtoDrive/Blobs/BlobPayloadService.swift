@@ -340,6 +340,7 @@ public actor BlobPayloadService {
         onProgress: (@Sendable (TransferState, Int64, Int64?) -> Void)? = nil
     ) async throws -> BlobDownloadResult {
         let verified = try await fetchVerifiedBlob(locator, onProgress: onProgress)
+        try Task.checkCancellation()
         try Self.writeVerifiedDataAtomically(verified.data, to: destinationURL)
         return BlobDownloadResult(
             locator: locator,

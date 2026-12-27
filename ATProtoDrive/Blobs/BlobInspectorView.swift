@@ -448,18 +448,8 @@ public struct BlobInspectorView: View {
 
             if let queue {
                 let verificationCapture = BlobVerificationCapture()
-                let jobID = queue.enqueueAndRun(
-                    kind: .blobDownload,
-                    title: suggestedFilename,
-                    subtitle: locator.cid,
-                    requiredAccountDIDs: [],
-                    destinationPath: destinationURL.path
-                ) { report in
-                    let result = try await service.downloadBlob(locator, to: destinationURL) { state, done, total in
-                        report(state, done, total)
-                    }
-                    await verificationCapture.set(result.verification)
-                    return result.destinationURL
+                let jobID = service.enqueueDownload(locator, title: suggestedFilename, to: destinationURL, in: queue) {
+                    await verificationCapture.set($0)
                 }
                 statusMessage = "Download queued in Activity."
                 await queue.waitForJob(id: jobID)
