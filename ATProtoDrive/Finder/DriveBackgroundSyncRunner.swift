@@ -7,12 +7,21 @@ import Network
 /// Used by `ATProtoDriveSyncAgent` when `ATProtoDrive.app` is closed, and directly
 /// testable in `ATProtoDriveTests`.
 actor DriveBackgroundSyncRunner {
+    static let defaultMaxConcurrentAccounts = 4
+
     let configStore: DriveSharedConfigStore
     let offlineRoot: URL
     let locksRoot: URL
     let vaultStore: any DriveVaultKeyStore
+    let maxConcurrentAccounts: Int
     let storageFactory: @Sendable (String) async throws -> any DriveStorage
     let signalDomain: @Sendable (NSFileProviderDomain) async -> Void
+
+    private struct AccountSyncOutcome: Sendable {
+        let index: Int
+        let status: DriveDomainSyncStatus?
+        let sawTransientFailure: Bool
+    }
 
     private var consecutiveFailures = 0
     private var monitor: NWPathMonitor?
@@ -25,6 +34,7 @@ actor DriveBackgroundSyncRunner {
         offlineRoot: URL = DriveSharedContainer.offlineRootURL(),
         locksRoot: URL = DriveSharedContainer.locksRootURL(),
         vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
+        maxConcurrentAccounts: Int = DriveBackgroundSyncRunner.defaultMaxConcurrentAccounts,
         storageFactory: @escaping @Sendable (String) async throws -> any DriveStorage = { did in
             try await DriveSharedAuthClient.makePersonalStorage(for: did, acquireAuthLock: false)
         },
@@ -39,6 +49,7 @@ actor DriveBackgroundSyncRunner {
         self.offlineRoot = offlineRoot
         self.locksRoot = locksRoot
         self.vaultStore = vaultStore
+        self.maxConcurrentAccounts = max(1, maxConcurrentAccounts)
         self.storageFactory = storageFactory
         self.signalDomain = signalDomain
     }
@@ -48,115 +59,177 @@ actor DriveBackgroundSyncRunner {
         let config = configStore.loadConfig()
         let accounts = configStore.loadAccounts()
         let accountMap = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
-        var results: [DriveDomainSyncStatus] = []
-        var sawTransientFailure = false
+        let orderedAccounts: [(index: Int, did: String, record: DrivePersistedAccountRecord)] = config.enabledAccountDIDs
+            .sorted()
+            .compactMap { did in accountMap[did].map { (did, $0) } }
+            .enumerated()
+            .map { (index: $0.offset, did: $0.element.0, record: $0.element.1) }
 
-        for did in config.enabledAccountDIDs.sorted() {
-            guard !Task.isCancelled else { break }
-            guard let record = accountMap[did] else { continue }
-            let domain = DriveDomainDescriptor.makeAccountDomain(did: did, handle: record.handle)
-            let domainID = domain.identifier.rawValue
-            let replica = DriveReplica(root: offlineRoot, account: did)
-            let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
+        guard !orderedAccounts.isEmpty else {
+            consecutiveFailures = 0
+            return []
+        }
 
-            let priorStatus = configStore.loadStatus(for: domainID)
-            if let spaceURI = try? SpaceDriveStorage.personalSpaceURI(forAccountDID: did) {
-                do {
-                    try vaultStore.requireNotLocked(for: spaceURI)
-                } catch {
-                    await DriveSharedAuthClient.invalidateCachedStorage(for: did)
-                    let status = DriveDomainSyncStatus(
-                        domainID: domainID,
-                        accountDID: did,
-                        displayName: domain.displayName,
-                        state: .vaultLocked,
-                        lastCheckedAt: Date(),
-                        lastSyncedAt: priorStatus?.lastSyncedAt,
-                        pendingChangesCount: 0,
-                        remoteRevision: priorStatus?.remoteRevision,
-                        localGeneration: nil,
-                        lastError: error.localizedDescription
+        let limit = max(1, maxConcurrentAccounts)
+        let configStore = self.configStore
+        let offlineRoot = self.offlineRoot
+        let locksRoot = self.locksRoot
+        let vaultStore = self.vaultStore
+        let storageFactory = self.storageFactory
+        let signalDomain = self.signalDomain
+        let syncPaused = config.syncPaused
+
+        var outcomes: [AccountSyncOutcome] = []
+        outcomes.reserveCapacity(orderedAccounts.count)
+
+        await withTaskGroup(of: AccountSyncOutcome.self) { group in
+            var nextIndex = 0
+
+            func enqueueNext(into group: inout TaskGroup<AccountSyncOutcome>) {
+                guard nextIndex < orderedAccounts.count, !Task.isCancelled else { return }
+                let item = orderedAccounts[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    await Self.syncAccount(
+                        index: item.index,
+                        did: item.did,
+                        record: item.record,
+                        syncPaused: syncPaused,
+                        force: force,
+                        configStore: configStore,
+                        offlineRoot: offlineRoot,
+                        locksRoot: locksRoot,
+                        vaultStore: vaultStore,
+                        storageFactory: storageFactory,
+                        signalDomain: signalDomain
                     )
-                    try? configStore.saveStatus(status)
-                    results.append(status)
-                    if priorStatus?.state != .vaultLocked {
-                        await signalDomain(domain)
-                    }
-                    continue
                 }
             }
 
-            if config.syncPaused && !force {
-                let pending = (try? await replica.pendingItemIDs().count) ?? 0
+            for _ in 0..<min(limit, orderedAccounts.count) {
+                enqueueNext(into: &group)
+            }
+
+            while let outcome = await group.next() {
+                outcomes.append(outcome)
+                enqueueNext(into: &group)
+            }
+        }
+
+        let sortedOutcomes = outcomes.sorted { $0.index < $1.index }
+        let sawTransientFailure = sortedOutcomes.contains(where: \.sawTransientFailure)
+        let results = sortedOutcomes.compactMap(\.status)
+
+        consecutiveFailures = sawTransientFailure ? min(consecutiveFailures + 1, 6) : 0
+        return results
+    }
+
+    private static func syncAccount(
+        index: Int,
+        did: String,
+        record: DrivePersistedAccountRecord,
+        syncPaused: Bool,
+        force: Bool,
+        configStore: DriveSharedConfigStore,
+        offlineRoot: URL,
+        locksRoot: URL,
+        vaultStore: any DriveVaultKeyStore,
+        storageFactory: @escaping @Sendable (String) async throws -> any DriveStorage,
+        signalDomain: @escaping @Sendable (NSFileProviderDomain) async -> Void
+    ) async -> AccountSyncOutcome {
+        guard !Task.isCancelled else {
+            return AccountSyncOutcome(index: index, status: nil, sawTransientFailure: false)
+        }
+        let domain = DriveDomainDescriptor.makeAccountDomain(did: did, handle: record.handle)
+        let domainID = domain.identifier.rawValue
+        let replica = DriveReplica(root: offlineRoot, account: did)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
+
+        let priorStatus = configStore.loadStatus(for: domainID)
+        if let spaceURI = try? SpaceDriveStorage.personalSpaceURI(forAccountDID: did) {
+            do {
+                try vaultStore.requireNotLocked(for: spaceURI)
+            } catch {
+                await DriveSharedAuthClient.invalidateCachedStorage(for: did)
                 let status = DriveDomainSyncStatus(
                     domainID: domainID,
                     accountDID: did,
                     displayName: domain.displayName,
-                    state: .paused,
+                    state: .vaultLocked,
                     lastCheckedAt: Date(),
                     lastSyncedAt: priorStatus?.lastSyncedAt,
-                    pendingChangesCount: pending,
-                    remoteRevision: try? await replica.baseRevision(),
-                    localGeneration: try? await replica.snapshot()?.catalog.revision
+                    pendingChangesCount: 0,
+                    remoteRevision: priorStatus?.remoteRevision,
+                    localGeneration: nil,
+                    lastError: error.localizedDescription
                 )
                 try? configStore.saveStatus(status)
-                results.append(status)
-                continue
-            }
-
-            let engine = DriveFileProviderEngine(
-                domainID: domainID,
-                displayName: domain.displayName,
-                backend: .cloud(
-                    accountDID: did,
-                    replica: replica,
-                    remoteProvider: { [storageFactory] in try await storageFactory(did) },
-                    remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: did, locksRoot: locksRoot)
-                ),
-                stateStore: stateStore,
-                configStore: configStore,
-                vaultStore: vaultStore,
-                onNotifyChange: { _, _ in }
-            )
-
-            do {
-                let changed = try await engine.syncWithRemote(force: force)
-                let updatedStatus = configStore.loadStatus(for: domainID)
-                if let updatedStatus {
-                    results.append(updatedStatus)
-                }
-                if changed || priorStatus?.state != updatedStatus?.state {
-                    await signalDomain(domain)
-                }
-            } catch DriveError.offlineConflict {
-                if let updatedStatus = configStore.loadStatus(for: domainID) {
-                    results.append(updatedStatus)
-                }
-                if priorStatus?.state != .conflict {
-                    await signalDomain(domain)
-                }
-            } catch DriveError.vaultLocked {
-                await DriveSharedAuthClient.invalidateCachedStorage(for: did)
-                if let updatedStatus = configStore.loadStatus(for: domainID) {
-                    results.append(updatedStatus)
-                }
                 if priorStatus?.state != .vaultLocked {
                     await signalDomain(domain)
                 }
-            } catch {
-                sawTransientFailure = true
-                let updatedStatus = configStore.loadStatus(for: domainID)
-                if let updatedStatus {
-                    results.append(updatedStatus)
-                }
-                if priorStatus?.state != updatedStatus?.state {
-                    await signalDomain(domain)
-                }
+                return AccountSyncOutcome(index: index, status: status, sawTransientFailure: false)
             }
         }
 
-        consecutiveFailures = sawTransientFailure ? min(consecutiveFailures + 1, 6) : 0
-        return results
+        if syncPaused && !force {
+            let pending = (try? await replica.pendingItemIDs().count) ?? 0
+            let status = DriveDomainSyncStatus(
+                domainID: domainID,
+                accountDID: did,
+                displayName: domain.displayName,
+                state: .paused,
+                lastCheckedAt: Date(),
+                lastSyncedAt: priorStatus?.lastSyncedAt,
+                pendingChangesCount: pending,
+                remoteRevision: try? await replica.baseRevision(),
+                localGeneration: try? await replica.snapshot()?.catalog.revision
+            )
+            try? configStore.saveStatus(status)
+            return AccountSyncOutcome(index: index, status: status, sawTransientFailure: false)
+        }
+
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: domain.displayName,
+            backend: .cloud(
+                accountDID: did,
+                replica: replica,
+                remoteProvider: { try await storageFactory(did) },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: did, locksRoot: locksRoot)
+            ),
+            stateStore: stateStore,
+            configStore: configStore,
+            vaultStore: vaultStore,
+            onNotifyChange: { _, _ in }
+        )
+
+        do {
+            let changed = try await engine.syncWithRemote(force: force)
+            let updatedStatus = configStore.loadStatus(for: domainID)
+            if changed || priorStatus?.state != updatedStatus?.state {
+                await signalDomain(domain)
+            }
+            return AccountSyncOutcome(index: index, status: updatedStatus, sawTransientFailure: false)
+        } catch DriveError.offlineConflict {
+            let updatedStatus = configStore.loadStatus(for: domainID)
+            if priorStatus?.state != .conflict {
+                await signalDomain(domain)
+            }
+            return AccountSyncOutcome(index: index, status: updatedStatus, sawTransientFailure: false)
+        } catch DriveError.vaultLocked {
+            await DriveSharedAuthClient.invalidateCachedStorage(for: did)
+            let updatedStatus = configStore.loadStatus(for: domainID)
+            if priorStatus?.state != .vaultLocked {
+                await signalDomain(domain)
+            }
+            return AccountSyncOutcome(index: index, status: updatedStatus, sawTransientFailure: false)
+        } catch {
+            let updatedStatus = configStore.loadStatus(for: domainID)
+            if priorStatus?.state != updatedStatus?.state {
+                await signalDomain(domain)
+            }
+            return AccountSyncOutcome(index: index, status: updatedStatus, sawTransientFailure: true)
+        }
     }
 
     private func triggerWakeup() {

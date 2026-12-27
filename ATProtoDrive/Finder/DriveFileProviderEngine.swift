@@ -1353,7 +1353,7 @@ actor DriveFileProviderEngine {
                     if DriveSharedAuthClient.isNetworkUnreachableError(error) {
                         return false
                     }
-                    throw mapToFileProviderError(error)
+                    throw error
                 }
                 do {
                     return try await executeSyncPass(
@@ -1398,69 +1398,94 @@ actor DriveFileProviderEngine {
         beforeSnap: DriveReplica.Snapshot?,
         pendingBefore: Set<UUID>
     ) async throws -> Bool {
-        // Cheap head check: skip catalog block download when remote revision is unchanged and nothing is pending.
-        if !force, let beforeSnap, !beforeSnap.status.pending, let space = remote as? SpaceDriveStorage {
-            let remoteRev = try await space.latestRevision()
-            let baseRev = try await replica.baseRevision()
-            lastRemoteCheckAt = Date()
-            if let baseRev, remoteRev == baseRev {
-                let conflictCleared = (try? await stateStore.setConflict(false)) ?? false
-                try? recordStatus(state: .upToDate, lastCheckedAt: Date(), pendingCount: 0, remoteRevision: remoteRev, localGeneration: beforeSnap.catalog.revision, lastError: nil)
-                if conflictCleared { onNotifyChange(domainID, true) }
-                return conflictCleared
+        let beforeBaseRev = try? await replica.baseRevision()
+        let savedCheckpoint: DriveRemoteCommitCheckpoint?
+        if !force,
+           let beforeBaseRev,
+           let stored = try? await replica.remoteCheckpoint(),
+           stored.revision == beforeBaseRev {
+            savedCheckpoint = stored
+        } else {
+            savedCheckpoint = nil
+        }
+
+        func runSync() async throws -> Bool {
+            // Cheap head check: skip catalog block download when remote revision is unchanged and nothing is pending.
+            if !force, let beforeSnap, !beforeSnap.status.pending, let space = remote as? SpaceDriveStorage {
+                let remoteRev = try await space.latestRevision()
+                let baseRev = try await replica.baseRevision()
+                lastRemoteCheckAt = Date()
+                if let baseRev, remoteRev == baseRev {
+                    if let updatedCheckpoint = await space.activeSyncPassCheckpoint(),
+                       updatedCheckpoint.revision == baseRev,
+                       updatedCheckpoint != savedCheckpoint {
+                        try? await replica.recordRemoteCheckpoint(updatedCheckpoint, waitForLock: .seconds(5))
+                    }
+                    let conflictCleared = (try? await stateStore.setConflict(false)) ?? false
+                    try? recordStatus(state: .upToDate, lastCheckedAt: Date(), pendingCount: 0, remoteRevision: remoteRev, localGeneration: beforeSnap.catalog.revision, lastError: nil)
+                    if conflictCleared { onNotifyChange(domainID, true) }
+                    return conflictCleared
+                }
+            }
+
+            try? recordStatus(state: .syncing, lastCheckedAt: Date(), pendingCount: pendingBefore.count, remoteRevision: try? await replica.baseRevision(), localGeneration: beforeSnap?.catalog.revision)
+
+            let existingMode = (try? await replica.syncMode()) ?? .onDemand
+            do {
+                let result = try await replica.sync(
+                    with: remote,
+                    owner: did,
+                    enable: beforeSnap == nil,
+                    downloadAllBlocks: existingMode == .fullOffline,
+                    waitForLock: .seconds(10)
+                )
+                lastRemoteCheckAt = Date()
+                let conflictFlipped = (try? await stateStore.setConflict(false)) ?? false
+                let catalogChanged = beforeSnap?.catalog.revision != result.catalog.revision
+                    || beforeSnap?.catalog.items != result.catalog.items
+                let pendingAfter = (try? await replica.pendingItemIDs()) ?? []
+                let pendingCleared = !pendingBefore.isEmpty && pendingAfter.isEmpty
+                if pendingCleared && !catalogChanged && !conflictFlipped {
+                    try? await stateStore.bumpStateVersion()
+                }
+                try? recordStatus(
+                    state: .upToDate,
+                    lastCheckedAt: Date(),
+                    lastSyncedAt: result.status.lastSync,
+                    pendingCount: pendingAfter.count,
+                    remoteRevision: try? await replica.baseRevision(),
+                    localGeneration: result.catalog.revision,
+                    lastError: nil
+                )
+                let shouldNotify = catalogChanged || conflictFlipped || pendingCleared
+                if shouldNotify {
+                    onNotifyChange(domainID, true)
+                }
+                return shouldNotify
+            } catch DriveError.offlineConflict {
+                lastRemoteCheckAt = Date()
+                let flipped = (try? await stateStore.setConflict(true)) ?? false
+                try? recordStatus(
+                    state: .conflict,
+                    lastCheckedAt: Date(),
+                    pendingCount: pendingBefore.count,
+                    remoteRevision: try? await replica.baseRevision(),
+                    localGeneration: beforeSnap?.catalog.revision,
+                    lastError: DriveError.offlineConflict.localizedDescription
+                )
+                if flipped {
+                    onNotifyChange(domainID, true)
+                }
+                throw DriveError.offlineConflict
             }
         }
 
-        try? recordStatus(state: .syncing, lastCheckedAt: Date(), pendingCount: pendingBefore.count, remoteRevision: try? await replica.baseRevision(), localGeneration: beforeSnap?.catalog.revision)
-
-        let existingMode = (try? await replica.syncMode()) ?? .onDemand
-        do {
-            let result = try await replica.sync(
-                with: remote,
-                owner: did,
-                enable: beforeSnap == nil,
-                downloadAllBlocks: existingMode == .fullOffline,
-                waitForLock: .seconds(10)
-            )
-            lastRemoteCheckAt = Date()
-            let conflictFlipped = (try? await stateStore.setConflict(false)) ?? false
-            let catalogChanged = beforeSnap?.catalog.revision != result.catalog.revision
-                || beforeSnap?.catalog.items != result.catalog.items
-            let pendingAfter = (try? await replica.pendingItemIDs()) ?? []
-            let pendingCleared = !pendingBefore.isEmpty && pendingAfter.isEmpty
-            if pendingCleared && !catalogChanged && !conflictFlipped {
-                try? await stateStore.bumpStateVersion()
-            }
-            try? recordStatus(
-                state: .upToDate,
-                lastCheckedAt: Date(),
-                lastSyncedAt: result.status.lastSync,
-                pendingCount: pendingAfter.count,
-                remoteRevision: try? await replica.baseRevision(),
-                localGeneration: result.catalog.revision,
-                lastError: nil
-            )
-            let shouldNotify = catalogChanged || conflictFlipped || pendingCleared
-            if shouldNotify {
-                onNotifyChange(domainID, true)
-            }
-            return shouldNotify
-        } catch DriveError.offlineConflict {
-            lastRemoteCheckAt = Date()
-            let flipped = (try? await stateStore.setConflict(true)) ?? false
-            try? recordStatus(
-                state: .conflict,
-                lastCheckedAt: Date(),
-                pendingCount: pendingBefore.count,
-                remoteRevision: try? await replica.baseRevision(),
-                localGeneration: beforeSnap?.catalog.revision,
-                lastError: DriveError.offlineConflict.localizedDescription
-            )
-            if flipped {
-                onNotifyChange(domainID, true)
-            }
-            throw DriveError.offlineConflict
+        if let space = remote as? SpaceDriveStorage {
+            return try await space.withSyncPass(checkpoint: savedCheckpoint) {
+                try await runSync()
+            }.value
         }
+        return try await runSync()
     }
 
     private func handleSyncError(_ error: Error, pendingCount: Int) {
