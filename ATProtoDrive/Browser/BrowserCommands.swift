@@ -25,6 +25,7 @@ public extension FocusedValues {
 }
 
 extension FocusedValues {
+    @Entry var driveOpen: DriveOpenAction?
     @Entry var enclosingFolderSession: BrowserSession?
     @Entry var folderBrowser: DriveBrowser?
     @Entry var driveTextDraft: DriveTextDraft?
@@ -46,6 +47,7 @@ public struct BrowserCommands: Commands {
     private var refreshAction: BrowserRefreshAction? { comparing == true ? nil : focusedRefreshAction }
     private var focusSearchAction: BrowserFocusSearchAction? { comparing == true ? nil : focusedSearchAction }
 
+    @FocusedValue(\.driveOpen) private var driveOpen
     @FocusedValue(\.enclosingFolderSession) private var enclosingFolderSession
 
     public init() {}
@@ -60,6 +62,14 @@ public struct BrowserCommands: Commands {
             }
             .keyboardShortcut(enclosingFolderSession == nil ? nil : KeyboardShortcut(.upArrow, modifiers: .command))
             .disabled(enclosingFolderSession == nil)
+
+            Button("Open Selection") {
+                guard let window = NSApp.keyWindow, window.sheetParent == nil, window.attachedSheet == nil,
+                      !(window.firstResponder is NSTextView) else { return }
+                driveOpen?.perform()
+            }
+            .keyboardShortcut(driveOpen == nil ? nil : KeyboardShortcut(.downArrow, modifiers: .command))
+            .disabled(driveOpen == nil)
 
             Button("Go to Location…") {
                 session?.isLocationPickerPresented = true
