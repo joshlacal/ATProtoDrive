@@ -754,8 +754,22 @@ struct DriveMoveTarget: Identifiable, Sendable, Hashable {
     let path: String
     var id: Self { self }
 
-    static func choices(in catalog: DriveCatalog, selection: Set<UUID>, root: String) -> [Self] {
-        guard let sources = try? catalog.roots(of: selection), !sources.contains(where: catalog.isTrashed) else { return [] }
+    struct Choices: Sendable {
+        let targets: [DriveMoveTarget]
+        let conflictingName: String?
+    }
+
+    static func choices(in catalog: DriveCatalog, selection: Set<UUID>, root: String) -> Choices {
+        guard let sources = try? catalog.roots(of: selection), !sources.contains(where: catalog.isTrashed) else {
+            return Choices(targets: [], conflictingName: nil)
+        }
+        // Only roots become siblings. A selected descendant stays inside its parent.
+        var names = Set<String>()
+        for source in sources {
+            guard names.insert(DriveFormat.nameKey(source.name)).inserted else {
+                return Choices(targets: [], conflictingName: source.name)
+            }
+        }
         let parents = Set(sources.map(\.parent))
         let singleLocation = parents.count == 1
         var targets = catalog.items.values.compactMap { item -> Self? in
@@ -766,7 +780,7 @@ struct DriveMoveTarget: Identifiable, Sendable, Hashable {
             return Self(folder: item.id, path: (ancestors.map(\.name) + [item.name]).joined(separator: "/"))
         }.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
         if !singleLocation || !parents.contains(nil) { targets.insert(Self(folder: nil, path: root), at: 0) }
-        return targets
+        return Choices(targets: targets, conflictingName: nil)
     }
 
     static func filtered(_ targets: [Self], by query: String) -> [Self] {
@@ -786,7 +800,7 @@ struct DriveMoveTarget: Identifiable, Sendable, Hashable {
 private struct DriveMovePicker: View {
     @Bindable var model: DriveBrowser
     @State private var filter = ""
-    @State private var targets: [DriveMoveTarget]?
+    @State private var choices: DriveMoveTarget.Choices?
     @State private var matches: [DriveMoveTarget] = []
     @State private var matchedFilter: String?
     @State private var destination: DriveMoveTarget?
@@ -799,7 +813,8 @@ private struct DriveMovePicker: View {
 
     var body: some View {
         let selection = model.selection
-        let ready = targets != nil && matchedFilter == filter
+        let targets = choices?.targets
+        let ready = targets != nil && matchedFilter == filter && choices?.conflictingName == nil
         let visible = ready ? matches : []
         let choice = destination.flatMap { visible.contains($0) ? $0 : nil }
         VStack(alignment: .leading, spacing: 12) {
@@ -812,6 +827,7 @@ private struct DriveMovePicker: View {
             ScrollViewReader { proxy in
                 VStack(spacing: 8) {
                     TextField("Find a folder by name or path", text: $filter)
+                        .disabled(choices?.conflictingName != nil)
                         .textFieldStyle(.roundedBorder)
                         .focused($searching)
                         .onKeyPress(.return) {
@@ -837,7 +853,14 @@ private struct DriveMovePicker: View {
                     }
                     .frame(height: 244)
                     .overlay {
-                        if !ready {
+                        if let name = choices?.conflictingName {
+                            ContentUnavailableView {
+                                Label("Selected items share a name", systemImage: "doc.on.doc")
+                            } description: {
+                                Text(verbatim: name).lineLimit(1).truncationMode(.middle).help(name)
+                                Text("Rename one of these items or move them separately.")
+                            }
+                        } else if !ready {
                             ProgressView()
                         } else if targets?.isEmpty == true {
                             ContentUnavailableView("No other folders", systemImage: "folder",
@@ -850,8 +873,10 @@ private struct DriveMovePicker: View {
                 }
             }
             HStack {
-                Text(choice.map { "To: " + $0.path } ?? "Choose a folder with ↑ or ↓")
-                    .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                if choices?.conflictingName == nil {
+                    Text(choice.map { "To: " + $0.path } ?? "Choose a folder with ↑ or ↓")
+                        .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
                 Spacer()
                 Button("Cancel") { model.dialog = nil }.keyboardShortcut(.cancelAction)
                 Button("Move") { move(selection, to: choice) }
@@ -864,14 +889,14 @@ private struct DriveMovePicker: View {
         .task(id: Source(revision: model.catalog.revision, selection: selection)) {
             destination = nil
             matchedFilter = nil
-            targets = nil
+            choices = nil
             let catalog = model.catalog
             let root = model.account == nil ? "On My Mac" : "My Drive"
             let result = await Task.detached(priority: .userInitiated) {
                 DriveMoveTarget.choices(in: catalog, selection: selection, root: root)
             }.value
             guard !Task.isCancelled else { return }
-            targets = result
+            choices = result
         }
         .task(id: targets == nil ? nil : filter) {
             guard let targets else { return }

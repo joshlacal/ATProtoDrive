@@ -112,6 +112,31 @@ struct DriveExperienceTests {
         #expect(try catalog.resolveFolder("/archive", from: nil) == restoredName)
     }
 
+    @Test func moveRejectsConflictingRootNamesEvenWhenDestinationIsEmpty() throws {
+        for (first, second) in [("Notes.txt", "Notes.txt"), ("Notes.txt", "NOTES.TXT"), ("Café.txt", "Cafe\u{301}.txt")] {
+            var catalog = DriveCatalog()
+            let left = try catalog.createFolder(named: "Left", parent: nil)
+            let right = try catalog.createFolder(named: "Right", parent: nil)
+            let empty = try catalog.createFolder(named: "Empty", parent: nil)
+            let version = DriveVersion(size: 0, blocks: [])
+            let a = DriveItem(parent: left, name: first, kind: .file, versions: [version])
+            let b = DriveItem(parent: right, name: second, kind: .file, versions: [version])
+            try catalog.insert(a)
+            try catalog.insert(b)
+            let choices = DriveMoveTarget.choices(in: catalog, selection: [a.id, b.id], root: "My Drive")
+            #expect(choices.targets.isEmpty)
+            #expect(choices.conflictingName.map(DriveFormat.nameKey) == DriveFormat.nameKey(first))
+            #expect(throws: DriveError.duplicateName) { try catalog.move([a.id, b.id], into: empty) }
+
+            // Moving the parent and its selected child together only moves one root.
+            let allowed = DriveMoveTarget.choices(in: catalog, selection: [left, a.id, b.id], root: "My Drive")
+            #expect(allowed.conflictingName == nil)
+            #expect(allowed.targets.contains { $0.folder == empty })
+            try catalog.move([left, a.id, b.id], into: empty)
+            #expect(catalog.items[a.id]?.parent == left)
+        }
+    }
+
     @Test func movingRequiresAnotherVisibleDestination() throws {
         var catalog = DriveCatalog()
         let design = try catalog.createFolder(named: "Design", parent: nil)
@@ -121,14 +146,14 @@ struct DriveExperienceTests {
         let trash = try catalog.createFolder(named: "Trash", parent: nil)
         _ = try catalog.createFolder(named: "Hidden", parent: trash)
         try catalog.trash([trash])
-        let targets = DriveMoveTarget.choices(in: catalog, selection: [nested, child], root: "On My Mac")
+        let targets = DriveMoveTarget.choices(in: catalog, selection: [nested, child], root: "On My Mac").targets
         #expect(targets.map(\.folder) == [nil, archive])
         #expect(DriveMoveTarget.filtered(targets, by: "missing").isEmpty)
         #expect(DriveMoveTarget.filtered(targets, by: "archive").map(\.folder) == [archive])
         #expect(DriveMoveTarget.filtered(targets, by: "On My Mac").map(\.folder) == [nil])
-        #expect(DriveMoveTarget.choices(in: catalog, selection: [design, archive], root: "My Drive").isEmpty)
-        #expect(DriveMoveTarget.choices(in: catalog, selection: [UUID()], root: "My Drive").isEmpty)
-        let mixed = DriveMoveTarget.choices(in: catalog, selection: [archive, child], root: "My Drive")
+        #expect(DriveMoveTarget.choices(in: catalog, selection: [design, archive], root: "My Drive").targets.isEmpty)
+        #expect(DriveMoveTarget.choices(in: catalog, selection: [UUID()], root: "My Drive").targets.isEmpty)
+        let mixed = DriveMoveTarget.choices(in: catalog, selection: [archive, child], root: "My Drive").targets
         #expect(mixed.map(\.folder) == [nil, design, nested])
         #expect(DriveMoveTarget.filtered(mixed, by: "/").map(\.folder) == [nil])
         #expect(DriveMoveTarget.filtered(mixed, by: "/Design/").map(\.folder) == [design, nested])
