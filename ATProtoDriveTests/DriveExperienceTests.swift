@@ -338,6 +338,120 @@ struct DriveExperienceTests {
         #expect(browser.dialog == nil)
     }
 
+    @MainActor private func finishAddition(_ browser: DriveBrowser) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(browser.busy == nil)
+        try #require(browser.problem == nil)
+    }
+
+    @MainActor @Test func hiddenAdditionsRespectFiltersAndRefreshTheirTargets() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.query.filter = .documents
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        browser.selection = [brief.id]
+        browser.update("Creating folder", adding: true) { try [$0.createFolder(named: "Plans", parent: nil)] }
+        try await finishAddition(browser)
+        let added = try #require(browser.hiddenAddition?.target)
+        #expect(added.name == "Plans")
+        #expect(browser.selection == [brief.id])
+        #expect(browser.query.filter == .documents)
+        browser.query.clearFilters()
+        #expect(browser.hiddenAddition == nil)
+        browser.query.filter = .folders
+        browser.saveText("draft", name: "Report.txt", id: nil)
+        try await finishAddition(browser)
+        #expect(browser.hiddenAddition?.target.name == "Report.txt")
+        browser.dismissAddition()
+        #expect(browser.hiddenAddition == nil)
+        browser.saveTextCopy("copy", name: "Report.txt")
+        try await finishAddition(browser)
+        let copy = try #require(browser.hiddenAddition?.target)
+        #expect(copy.name == "Report (2).txt")
+        #expect(browser.notice == nil)
+        var latest = try await library.disk.load()
+        try latest.move([copy.id], into: added.id)
+        _ = try await library.disk.save(latest)
+        await browser.load(synchronize: false)
+        #expect(browser.hiddenAddition?.target.parent == added.id)
+        latest = try await library.disk.load()
+        try latest.trash([added.id])
+        _ = try await library.disk.save(latest)
+        await browser.load(synchronize: false)
+        #expect(browser.hiddenAddition == nil)
+    }
+
+    @MainActor @Test func duplicateAndImportsReportOnlyHiddenRoots() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root.appendingPathComponent("Drive"), isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+        browser.query.search = "brief.txt"
+        let brief = try #require(browser.visible.first)
+        browser.selection = [brief.id]
+        browser.duplicate()
+        try await finishAddition(browser)
+        #expect(browser.selection == [brief.id])
+        #expect(browser.hiddenAddition?.target.name == "Project brief (2).txt")
+        browser.query.search = ""
+        #expect(browser.hiddenAddition == nil)
+        let a = try directory.file("Alpha.png", bytes: Data([1]))
+        let z = try directory.file("Zebra.png", bytes: Data([2]))
+        let note = try directory.file("Notes.txt", bytes: Data([3]))
+        browser.query.filter = .documents
+        browser.importFiles([z, note, a])
+        try await finishAddition(browser)
+        #expect(browser.selected?.name == "Notes.txt")
+        #expect(browser.hiddenAddition?.ids.count == 2)
+        #expect(browser.hiddenAddition?.target.name == "Alpha.png")
+        #expect(browser.notice == nil)
+        browser.query.clearFilters()
+        browser.selection = [design.id]
+        browser.importFiles([note], into: design.id)
+        try await finishAddition(browser)
+        #expect(browser.selection == [design.id])
+        #expect(browser.hiddenAddition?.target.parent == design.id)
+        #expect(browser.notice == nil)
+        browser.navigate(to: design.id, section: .files, selecting: browser.hiddenAddition?.target.id)
+        #expect(browser.selected?.name == "Notes.txt")
+        #expect(browser.hiddenAddition == nil)
+    }
+
+    @MainActor @Test func asyncAdditionsNeverOverrideNewerSelectionOrSearch() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+        // Change UI state before the queued main-actor task can start.
+        browser.saveText("hello", name: "Hello.txt", id: nil)
+        browser.selection = [design.id]
+        try await finishAddition(browser)
+        #expect(browser.selection == [design.id])
+        #expect(browser.hiddenAddition == nil)
+        browser.saveText("hi", name: "Hello again.txt", id: nil)
+        browser.query.search = "Hello"
+        try await finishAddition(browser)
+        #expect(browser.query.search == "Hello")
+        #expect(browser.visible.count == 2)
+        #expect(browser.selection.isEmpty)
+        #expect(browser.hiddenAddition == nil)
+        browser.query.search = ""
+        browser.saveText("latest", name: "Select me.txt", id: nil)
+        try await finishAddition(browser)
+        #expect(browser.selected?.name == "Select me.txt")
+    }
+
     @MainActor @Test func trashingOpenFolderOrAncestorRecoversWithoutResettingSearch() async throws {
         let directory = try DriveTestDirectory()
         defer { directory.cleanUp() }
