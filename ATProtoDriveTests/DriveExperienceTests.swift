@@ -79,6 +79,26 @@ struct DriveExperienceTests {
         #expect(query.results(in: catalog).map(\.id) == [other.id])
     }
 
+    @Test func foldersWithExtensionsOnlyAppearInFolderAndAllFilters() {
+        for name in ["Trip.csv", "Notes.MD", "Project.pages", "Photos.atdlock", "Sunset.jpg", "Film.mp4"] {
+            let item = DriveItem(name: name, kind: .folder)
+            let filters = DriveFilter.allCases.filter { $0.matches(item) }
+            #expect(filters == [.all, .folders])
+            #expect(item.compactKindLabel == "Folder")
+        }
+        #expect(DriveFilter.documents.matches(DriveItem(name: "Trip.csv", kind: .file)))
+        #expect(DriveFilter.archives.matches(DriveItem(name: "Copy.ATDLOCK", kind: .file)))
+    }
+
+    @Test func narrowKindFallbackKeepsRecognizableExtensions() {
+        let examples = ["Trip.Csv": "CSV", "Read.me.md": "MD", "Track.mp3": "MP3", "Untitled": "File",
+                        "Mail.longunknownextension": "File", "Draft.???": "File", "Plan.📋": "File"]
+        for (name, short) in examples {
+            let item = DriveItem(name: name, kind: .file)
+            #expect(item.compactKindLabel == short)
+        }
+    }
+
     @Test func detailFiltersCombineWithTypeAndResetWithoutChangingOrderOrScope() throws {
         var catalog = DriveCatalog()
         let parent = try catalog.createFolder(named: "Reports", parent: nil)

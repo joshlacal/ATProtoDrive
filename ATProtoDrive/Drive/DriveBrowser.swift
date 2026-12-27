@@ -35,9 +35,11 @@ enum DriveFilter: String, CaseIterable, Identifiable {
     var id: Self { self }
 
     func matches(_ item: DriveItem) -> Bool {
+        // Folders can have names like Reports.csv or Photos.atdlock.
+        if item.isFolder { return self == .all || self == .folders }
         switch self {
         case .all: return true
-        case .folders: return item.isFolder
+        case .folders: return false
         case .images: return item.contentType.conforms(to: .image)
         case .documents: return item.contentType.conforms(to: .text) || item.contentType.conforms(to: .pdf)
             || ["md", "csv", "docx", "xlsx", "pptx", "pages", "numbers", "key", "odt"].contains(item.fileExtension)
