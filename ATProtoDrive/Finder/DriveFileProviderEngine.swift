@@ -73,6 +73,7 @@ actor DriveFileProviderEngine {
     let backend: Backend
     let stateStore: DriveDomainStateStore
     let configStore: DriveSharedConfigStore
+    let vaultStore: any DriveVaultKeyStore
     let onNotifyChange: @Sendable (_ domainID: String, _ signalWorkingSet: Bool) -> Void
 
     private var lastRemoteCheckAt: Date?
@@ -95,6 +96,7 @@ actor DriveFileProviderEngine {
         backend: Backend,
         stateStore: DriveDomainStateStore,
         configStore: DriveSharedConfigStore,
+        vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
         onNotifyChange: @escaping @Sendable (_ domainID: String, _ signalWorkingSet: Bool) -> Void = { _, _ in }
     ) {
         self.domainID = domainID
@@ -102,6 +104,7 @@ actor DriveFileProviderEngine {
         self.backend = backend
         self.stateStore = stateStore
         self.configStore = configStore
+        self.vaultStore = vaultStore
         self.onNotifyChange = onNotifyChange
     }
 
@@ -112,14 +115,23 @@ actor DriveFileProviderEngine {
 
     // MARK: - Initialization & Storage Access
 
+    private func requireVaultUnlocked(for accountDID: String) throws {
+        guard let spaceURI = try? SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID) else {
+            return
+        }
+        try vaultStore.requireNotLocked(for: spaceURI)
+    }
+
     func ensureInitialized() async throws {
         guard case .cloud(let did, let replica, let remoteProvider, let remoteLockURL) = backend else {
             return
         }
+        try requireVaultUnlocked(for: did)
         if try await replica.snapshot() != nil {
             return
         }
         try await DriveCrossProcessLock.withLock(at: remoteLockURL, timeout: .seconds(20)) {
+            try requireVaultUnlocked(for: did)
             if try await replica.snapshot() != nil {
                 return
             }
@@ -143,12 +155,13 @@ actor DriveFileProviderEngine {
         }
     }
 
-    private func loadLocalSnapshot() async throws -> (catalog: DriveCatalog, pendingIDs: Set<UUID>, hasConflict: Bool) {
+    func loadLocalSnapshot() async throws -> (catalog: DriveCatalog, pendingIDs: Set<UUID>, hasConflict: Bool) {
         switch backend {
         case .local(let disk):
             let catalog = try await disk.load()
             return (catalog, [], false)
-        case .cloud(_, let replica, _, _):
+        case .cloud(let did, let replica, _, _):
+            try requireVaultUnlocked(for: did)
             if let snapshot = try await replica.snapshot() {
                 let pending = (try? await replica.pendingItemIDs()) ?? []
                 let conflict = await stateStore.hasConflict()
@@ -483,7 +496,8 @@ actor DriveFileProviderEngine {
             switch backend {
             case .local(let disk):
                 data = try await disk.verified(key, size: expectedSize)
-            case .cloud(_, let replica, let remoteProvider, let remoteLockURL):
+            case .cloud(let did, let replica, let remoteProvider, let remoteLockURL):
+                try requireVaultUnlocked(for: did)
                 if let cached = try? await replica.localDisk().verified(key, size: expectedSize) {
                     data = cached
                 } else {
@@ -601,6 +615,9 @@ actor DriveFileProviderEngine {
     ) async throws -> DriveFileProviderItem {
         if isUnsupportedTemplate(template) {
             throw NSFileProviderError(.excludedFromSync)
+        }
+        if case .cloud(let did, _, _, _) = backend {
+            try requireVaultUnlocked(for: did)
         }
         do {
             try DriveFormat.validate(name: template.filename)
@@ -730,6 +747,9 @@ actor DriveFileProviderEngine {
     ) async throws -> DriveFileProviderItem {
         guard let uuid = UUID(uuidString: item.clientID) else {
             throw NSFileProviderError(.noSuchItem)
+        }
+        if case .cloud(let did, _, _, _) = backend {
+            try requireVaultUnlocked(for: did)
         }
 
         if changedFields.contains(.filename) {
@@ -1024,6 +1044,13 @@ actor DriveFileProviderEngine {
     func syncWithRemote(force: Bool = false) async throws -> Bool {
         guard case .cloud(let did, let replica, let remoteProvider, let remoteLockURL) = backend else {
             return false
+        }
+        do {
+            try requireVaultUnlocked(for: did)
+        } catch {
+            lastRemoteCheckAt = Date()
+            handleSyncError(error, pendingCount: 0)
+            throw error
         }
         let config = configStore.loadConfig()
         if config.isPaused(accountDID: did) && !force {

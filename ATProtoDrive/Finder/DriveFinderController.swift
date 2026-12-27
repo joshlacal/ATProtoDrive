@@ -577,6 +577,47 @@ final class DriveFinderController {
         await handleAccountReconnected(did: did)
     }
 
+    func handleVaultLocked(did: String) async {
+        let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
+        let stateStore = DriveDomainStateStore(domainID: id, root: configStore.root)
+        try? await stateStore.clear()
+
+        let existing = configStore.loadStatus(for: id)
+        let displayName = existing?.displayName ?? DriveDomainDescriptor.displayName(
+            forAccountHandle: config.accountHandles[did] ?? "",
+            did: did
+        )
+        let lockedStatus = DriveDomainSyncStatus(
+            domainID: id,
+            accountDID: did,
+            displayName: displayName,
+            state: .vaultLocked,
+            lastCheckedAt: Date(),
+            lastSyncedAt: existing?.lastSyncedAt,
+            pendingChangesCount: 0,
+            remoteRevision: existing?.remoteRevision,
+            localGeneration: nil,
+            lastError: DriveError.vaultLocked.localizedDescription,
+            updatedAt: Date()
+        )
+        try? configStore.saveStatus(lockedStatus)
+        statuses[id] = lockedStatus
+
+        guard !isDisabled else { return }
+        if let domains = try? await NSFileProviderManager.domains(),
+           let domain = domains.first(where: { $0.identifier.rawValue == id }) {
+            _ = try? await NSFileProviderManager.remove(domain, mode: .removeAll)
+            if config.enabledAccountDIDs.contains(did) {
+                try? await NSFileProviderManager.add(domain)
+                if let manager = NSFileProviderManager(for: domain) {
+                    try? await manager.signalEnumerator(for: .workingSet)
+                }
+            }
+        }
+        DriveDistributedSignals.post(DriveDistributedSignals.driveDidChange, domainID: id)
+        await refresh()
+    }
+
     private func removeDomainIfPresent(rawID: String) async throws {
         let domains = try await NSFileProviderManager.domains()
         guard let domain = domains.first(where: { $0.identifier.rawValue == rawID }) else { return }
