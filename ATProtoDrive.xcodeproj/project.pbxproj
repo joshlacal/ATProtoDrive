@@ -193,7 +193,7 @@
 		E70000000000000000000182 /* DriveBackgroundSyncRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000181 /* DriveBackgroundSyncRunner.swift */; };
 		E70000000000000000000184 /* DriveBackgroundSyncRunner.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000181 /* DriveBackgroundSyncRunner.swift */; };
 		E70000000000000000000192 /* DriveFinderController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000191 /* DriveFinderController.swift */; };
-		E700000000000000000001A2 /* DriveFinderSyncSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = E700000000000000000001A1 /* DriveFinderSyncSheet.swift */; };
+		E700000000000000000001A2 /* DriveFinderStatusPopover.swift in Sources */ = {isa = PBXBuildFile; fileRef = E700000000000000000001A1 /* DriveFinderStatusPopover.swift */; };
 		E700000000000000000001B2 /* DriveMenuBarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E700000000000000000001B1 /* DriveMenuBarView.swift */; };
 		E70000000000000000000201 /* DriveCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 928363927030221ECE4FD42C /* DriveCatalog.swift */; };
 		E70000000000000000000202 /* DriveCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 928363927030221ECE4FD42C /* DriveCatalog.swift */; };
@@ -470,7 +470,7 @@
 		E70000000000000000000171 /* DriveFileProviderEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFileProviderEngine.swift; sourceTree = "<group>"; };
 		E70000000000000000000181 /* DriveBackgroundSyncRunner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveBackgroundSyncRunner.swift; sourceTree = "<group>"; };
 		E70000000000000000000191 /* DriveFinderController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFinderController.swift; sourceTree = "<group>"; };
-		E700000000000000000001A1 /* DriveFinderSyncSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFinderSyncSheet.swift; sourceTree = "<group>"; };
+		E700000000000000000001A1 /* DriveFinderStatusPopover.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveFinderStatusPopover.swift; sourceTree = "<group>"; };
 		E700000000000000000001B1 /* DriveMenuBarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveMenuBarView.swift; sourceTree = "<group>"; };
 		E70000000000000000000301 /* ATProtoDriveFileProviderExtension.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ATProtoDriveFileProviderExtension.swift; sourceTree = "<group>"; };
 		E70000000000000000000303 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
@@ -915,7 +915,7 @@
 				E70000000000000000000171 /* DriveFileProviderEngine.swift */,
 				E70000000000000000000181 /* DriveBackgroundSyncRunner.swift */,
 				E70000000000000000000191 /* DriveFinderController.swift */,
-				E700000000000000000001A1 /* DriveFinderSyncSheet.swift */,
+				E700000000000000000001A1 /* DriveFinderStatusPopover.swift */,
 				E700000000000000000001B1 /* DriveMenuBarView.swift */,
 			);
 			path = Finder;
@@ -1179,7 +1179,7 @@
 				E70000000000000000000172 /* DriveFileProviderEngine.swift in Sources */,
 				E70000000000000000000182 /* DriveBackgroundSyncRunner.swift in Sources */,
 				E70000000000000000000192 /* DriveFinderController.swift in Sources */,
-				E700000000000000000001A2 /* DriveFinderSyncSheet.swift in Sources */,
+				E700000000000000000001A2 /* DriveFinderStatusPopover.swift in Sources */,
 				E700000000000000000001B2 /* DriveMenuBarView.swift in Sources */,
 				3E128D3B2BA3F48B03E8DF54 /* DriveUsage.swift in Sources */,
 				5687C4DC721762BFA1977F4A /* DriveFinderUpdateSheet.swift in Sources */,

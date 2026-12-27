@@ -299,6 +299,35 @@ actor DriveFileProviderEngine {
         }
     }
 
+    static func makeTransferItems(
+        from catalog: DriveCatalog?,
+        pendingIDs: Set<UUID>,
+        state: DriveTransferItemState,
+        errorMessage: String? = nil,
+        limit: Int = DriveDomainSyncStatus.maxSerializedTransferItems
+    ) -> [DriveDomainTransferItem] {
+        guard let catalog, !pendingIDs.isEmpty, limit > 0 else { return [] }
+        let pendingItems = pendingIDs.compactMap { catalog.items[$0] }
+            .sorted { lhs, rhs in
+                if lhs.modified != rhs.modified { return lhs.modified > rhs.modified }
+                return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+            }
+        return pendingItems.prefix(limit).map { item in
+            let ancestors = catalog.ancestors(of: item).map(\.name)
+            let relativePath = (ancestors + [item.name]).joined(separator: "/")
+            return DriveDomainTransferItem(
+                itemID: item.id,
+                filename: item.name,
+                relativePath: relativePath,
+                direction: .upload,
+                byteSize: item.current?.size ?? 0,
+                state: state,
+                errorMessage: errorMessage,
+                updatedAt: item.modified
+            )
+        }
+    }
+
     private func recordStatus(
         state: DriveSyncHealthState,
         lastCheckedAt: Date? = Date(),
@@ -306,7 +335,8 @@ actor DriveFileProviderEngine {
         pendingCount: Int = 0,
         remoteRevision: Int? = nil,
         localGeneration: Int? = nil,
-        lastError: String? = nil
+        lastError: String? = nil,
+        transferItems: [DriveDomainTransferItem]? = nil
     ) throws {
         let existing = configStore.loadStatus(for: domainID)
         let status = DriveDomainSyncStatus(
@@ -320,7 +350,8 @@ actor DriveFileProviderEngine {
             remoteRevision: remoteRevision ?? existing?.remoteRevision,
             localGeneration: localGeneration ?? existing?.localGeneration,
             lastError: lastError,
-            updatedAt: Date()
+            updatedAt: Date(),
+            transferItems: transferItems ?? existing?.transferItems ?? []
         )
         try configStore.saveStatus(status)
     }
@@ -394,7 +425,7 @@ actor DriveFileProviderEngine {
             return
         }
         let config = configStore.loadConfig()
-        if config.syncPaused { return }
+        if config.isPaused(accountDID: accountDID) { return }
         scheduleBackgroundSync(force: false)
     }
 
@@ -1278,20 +1309,26 @@ actor DriveFileProviderEngine {
         let pending = (try? await replica.pendingItemIDs()) ?? []
         let conflictIDs = await stateStore.conflictItemIDs()
         let config = configStore.loadConfig()
-        if config.syncPaused {
+        if config.isPaused(accountDID: accountDID) {
+            let snap = try? await replica.snapshot()
+            let items = Self.makeTransferItems(from: snap?.catalog, pendingIDs: pending, state: .pending)
             try? recordStatus(
                 state: .paused,
                 pendingCount: pending.count,
                 remoteRevision: try? await replica.baseRevision(),
-                localGeneration: try? await replica.snapshot()?.catalog.revision
+                localGeneration: snap?.catalog.revision,
+                transferItems: items
             )
         } else {
             if !pending.isEmpty {
+                let snap = try? await replica.snapshot()
+                let items = Self.makeTransferItems(from: snap?.catalog, pendingIDs: pending, state: .pending)
                 try? recordStatus(
                     state: .pendingUpload,
                     pendingCount: pending.count,
                     remoteRevision: try? await replica.baseRevision(),
-                    localGeneration: try? await replica.snapshot()?.catalog.revision
+                    localGeneration: snap?.catalog.revision,
+                    transferItems: items
                 )
             }
             scheduleBackgroundSync(force: false)
@@ -1315,21 +1352,30 @@ actor DriveFileProviderEngine {
             throw error
         }
         let config = configStore.loadConfig()
-        if config.syncPaused && !force {
+        if config.isPaused(accountDID: did) && !force {
+            let snap = try? await replica.snapshot()
             let pending = (try? await replica.pendingItemIDs()) ?? []
-            try? recordStatus(state: .paused, pendingCount: pending.count, remoteRevision: try? await replica.baseRevision(), localGeneration: try? await replica.snapshot()?.catalog.revision)
+            let items = Self.makeTransferItems(from: snap?.catalog, pendingIDs: pending, state: .pending)
+            try? recordStatus(
+                state: .paused,
+                pendingCount: pending.count,
+                remoteRevision: try? await replica.baseRevision(),
+                localGeneration: snap?.catalog.revision,
+                transferItems: items
+            )
             return false
         }
 
         let beforeSnap = try await replica.snapshot()
         let pendingBefore = (try? await replica.pendingItemIDs()) ?? []
+        let pendingItemsBefore = Self.makeTransferItems(from: beforeSnap?.catalog, pendingIDs: pendingBefore, state: .pending)
         let remote: any DriveStorage
         let generation: UInt64
         do {
             (remote, generation) = try await resolveRemoteStorage()
         } catch {
             lastRemoteCheckAt = Date()
-            handleSyncError(error, pendingCount: pendingBefore.count)
+            handleSyncError(error, pendingCount: pendingBefore.count, pendingItems: pendingItemsBefore)
             if DriveSharedAuthClient.isNetworkUnreachableError(error) {
                 return false
             }
@@ -1343,7 +1389,8 @@ actor DriveFileProviderEngine {
                 remote: remote,
                 force: force,
                 beforeSnap: beforeSnap,
-                pendingBefore: pendingBefore
+                pendingBefore: pendingBefore,
+                pendingItemsBefore: pendingItemsBefore
             )
         } catch DriveError.offlineConflict {
             throw DriveError.offlineConflict
@@ -1354,7 +1401,7 @@ actor DriveFileProviderEngine {
                     refreshed = try await refreshRemoteStorageAfterAuthError(failedGeneration: generation)
                 } catch {
                     lastRemoteCheckAt = Date()
-                    handleSyncError(error, pendingCount: pendingBefore.count)
+                    handleSyncError(error, pendingCount: pendingBefore.count, pendingItems: pendingItemsBefore)
                     if DriveSharedAuthClient.isNetworkUnreachableError(error) {
                         return false
                     }
@@ -1367,7 +1414,8 @@ actor DriveFileProviderEngine {
                         remote: refreshed,
                         force: force,
                         beforeSnap: beforeSnap,
-                        pendingBefore: pendingBefore
+                        pendingBefore: pendingBefore,
+                        pendingItemsBefore: pendingItemsBefore
                     )
                 } catch DriveError.offlineConflict {
                     throw DriveError.offlineConflict
@@ -1376,7 +1424,7 @@ actor DriveFileProviderEngine {
                         await invalidateRemoteStorage()
                     }
                     lastRemoteCheckAt = Date()
-                    handleSyncError(error, pendingCount: pendingBefore.count)
+                    handleSyncError(error, pendingCount: pendingBefore.count, pendingItems: pendingItemsBefore)
                     if DriveSharedAuthClient.isNetworkUnreachableError(error) {
                         return false
                     }
@@ -1387,7 +1435,7 @@ actor DriveFileProviderEngine {
                 await invalidateRemoteStorage()
             }
             lastRemoteCheckAt = Date()
-            handleSyncError(error, pendingCount: pendingBefore.count)
+            handleSyncError(error, pendingCount: pendingBefore.count, pendingItems: pendingItemsBefore)
             if DriveSharedAuthClient.isNetworkUnreachableError(error) {
                 return false
             }
@@ -1401,7 +1449,8 @@ actor DriveFileProviderEngine {
         remote: any DriveStorage,
         force: Bool,
         beforeSnap: DriveReplica.Snapshot?,
-        pendingBefore: Set<UUID>
+        pendingBefore: Set<UUID>,
+        pendingItemsBefore: [DriveDomainTransferItem]
     ) async throws -> Bool {
         let beforeBaseRev = try? await replica.baseRevision()
         let savedCheckpoint: DriveRemoteCommitCheckpoint?
@@ -1429,22 +1478,31 @@ actor DriveFileProviderEngine {
                     let conflictIDs = beforeSnap.status.catalogConflictIDs(in: beforeSnap.catalog)
                     let conflictsChanged = (try? await stateStore.setConflictItemIDs(conflictIDs)) ?? false
                     if beforeSnap.status.hasConflicts {
+                        let conflictItems = Self.makeTransferItems(
+                            from: beforeSnap.catalog,
+                            pendingIDs: conflictIDs,
+                            state: .conflict,
+                            errorMessage: DriveError.offlineConflict.localizedDescription
+                        )
                         try? recordStatus(
                             state: .conflict,
                             lastCheckedAt: Date(),
                             pendingCount: beforeSnap.status.conflicts.count,
                             remoteRevision: remoteRev,
                             localGeneration: beforeSnap.catalog.revision,
-                            lastError: DriveError.offlineConflict.localizedDescription
+                            lastError: DriveError.offlineConflict.localizedDescription,
+                            transferItems: conflictItems
                         )
                     } else {
+                        let recentSynced = configStore.loadStatus(for: domainID)?.transferItems.filter { $0.state == .synced } ?? []
                         try? recordStatus(
                             state: .upToDate,
                             lastCheckedAt: Date(),
                             pendingCount: 0,
                             remoteRevision: remoteRev,
                             localGeneration: beforeSnap.catalog.revision,
-                            lastError: nil
+                            lastError: nil,
+                            transferItems: recentSynced
                         )
                     }
                     if conflictsChanged { onNotifyChange(domainID, true) }
@@ -1452,7 +1510,15 @@ actor DriveFileProviderEngine {
                 }
             }
 
-            try? recordStatus(state: .syncing, lastCheckedAt: Date(), pendingCount: pendingBefore.count, remoteRevision: try? await replica.baseRevision(), localGeneration: beforeSnap?.catalog.revision)
+            let activeItems = Self.makeTransferItems(from: beforeSnap?.catalog, pendingIDs: pendingBefore, state: .transferring)
+            try? recordStatus(
+                state: .syncing,
+                lastCheckedAt: Date(),
+                pendingCount: pendingBefore.count,
+                remoteRevision: try? await replica.baseRevision(),
+                localGeneration: beforeSnap?.catalog.revision,
+                transferItems: activeItems
+            )
 
             let existingMode = (try? await replica.syncMode()) ?? .onDemand
             do {
@@ -1474,6 +1540,12 @@ actor DriveFileProviderEngine {
                     try? await stateStore.bumpStateVersion()
                 }
                 if result.status.hasConflicts {
+                    let conflictItems = Self.makeTransferItems(
+                        from: result.catalog,
+                        pendingIDs: conflictIDs,
+                        state: .conflict,
+                        errorMessage: DriveError.offlineConflict.localizedDescription
+                    )
                     try? recordStatus(
                         state: .conflict,
                         lastCheckedAt: Date(),
@@ -1481,9 +1553,16 @@ actor DriveFileProviderEngine {
                         pendingCount: result.status.conflicts.count,
                         remoteRevision: try? await replica.baseRevision(),
                         localGeneration: result.catalog.revision,
-                        lastError: DriveError.offlineConflict.localizedDescription
+                        lastError: DriveError.offlineConflict.localizedDescription,
+                        transferItems: conflictItems
                     )
                 } else {
+                    let syncedItems = Self.makeTransferItems(
+                        from: result.catalog,
+                        pendingIDs: pendingBefore,
+                        state: .synced,
+                        limit: min(5, DriveDomainSyncStatus.maxSerializedTransferItems)
+                    )
                     try? recordStatus(
                         state: .upToDate,
                         lastCheckedAt: Date(),
@@ -1491,7 +1570,8 @@ actor DriveFileProviderEngine {
                         pendingCount: pendingAfter.count,
                         remoteRevision: try? await replica.baseRevision(),
                         localGeneration: result.catalog.revision,
-                        lastError: nil
+                        lastError: nil,
+                        transferItems: syncedItems
                     )
                 }
                 let shouldNotify = catalogChanged || conflictsChanged || pendingCleared
@@ -1501,13 +1581,20 @@ actor DriveFileProviderEngine {
                 return shouldNotify
             } catch DriveError.offlineConflict {
                 lastRemoteCheckAt = Date()
+                let conflictItems = Self.makeTransferItems(
+                    from: beforeSnap?.catalog,
+                    pendingIDs: pendingBefore,
+                    state: .conflict,
+                    errorMessage: DriveError.offlineConflict.localizedDescription
+                )
                 try? recordStatus(
                     state: .conflict,
                     lastCheckedAt: Date(),
                     pendingCount: pendingBefore.count,
                     remoteRevision: try? await replica.baseRevision(),
                     localGeneration: beforeSnap?.catalog.revision,
-                    lastError: DriveError.offlineConflict.localizedDescription
+                    lastError: DriveError.offlineConflict.localizedDescription,
+                    transferItems: conflictItems
                 )
                 throw DriveError.offlineConflict
             }
@@ -1521,17 +1608,23 @@ actor DriveFileProviderEngine {
         return try await runSync()
     }
 
-    private func handleSyncError(_ error: Error, pendingCount: Int) {
+    private func handleSyncError(_ error: Error, pendingCount: Int, pendingItems: [DriveDomainTransferItem] = []) {
+        let failedItems = pendingItems.map { item in
+            var copy = item
+            copy.state = DriveSharedAuthClient.isNetworkUnreachableError(error) ? .pending : .failed
+            copy.errorMessage = DriveSharedAuthClient.isNetworkUnreachableError(error) ? nil : error.localizedDescription
+            return copy
+        }
         if let driveError = error as? DriveError, driveError == .vaultLocked {
-            try? recordStatus(state: .vaultLocked, lastCheckedAt: Date(), pendingCount: pendingCount, lastError: error.localizedDescription)
+            try? recordStatus(state: .vaultLocked, lastCheckedAt: Date(), pendingCount: pendingCount, lastError: error.localizedDescription, transferItems: failedItems)
         } else if DriveSharedAuthClient.isAuthError(error) {
-            try? recordStatus(state: .authRequired, lastCheckedAt: Date(), pendingCount: pendingCount, lastError: error.localizedDescription)
+            try? recordStatus(state: .authRequired, lastCheckedAt: Date(), pendingCount: pendingCount, lastError: error.localizedDescription, transferItems: failedItems)
         } else if DriveSharedAuthClient.isNetworkUnreachableError(error) {
-            try? recordStatus(state: pendingCount > 0 ? .pendingUpload : .offline, lastCheckedAt: Date(), pendingCount: pendingCount, lastError: nil)
+            try? recordStatus(state: pendingCount > 0 ? .pendingUpload : .offline, lastCheckedAt: Date(), pendingCount: pendingCount, lastError: nil, transferItems: failedItems)
         } else if let driveError = error as? DriveError, driveError == .syncInProgress {
             return
         } else {
-            try? recordStatus(state: .error, lastCheckedAt: Date(), pendingCount: pendingCount, lastError: error.localizedDescription)
+            try? recordStatus(state: .error, lastCheckedAt: Date(), pendingCount: pendingCount, lastError: error.localizedDescription, transferItems: failedItems)
         }
     }
 
