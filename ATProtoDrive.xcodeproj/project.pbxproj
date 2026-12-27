@@ -100,6 +100,10 @@
 		5106B0D75A55143A1E34D608 /* PublicFilesNavigationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6243E96157C69A060DF68397 /* PublicFilesNavigationTests.swift */; };
 		4ECAA69630D6CEABEF75EF67 /* RecordInventoryScannerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABDE00ADC35159DF0F42E155 /* RecordInventoryScannerTests.swift */; };
 		617F8B54C334FD7C4F280F9D /* BlobBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8593B4EE2B39FA1FB61857C6 /* BlobBrowserView.swift */; };
+		E51000000000000000000011 /* PublicBlobThumbnailCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51000000000000000000001 /* PublicBlobThumbnailCache.swift */; };
+		E51000000000000000000012 /* PublicRepositoryToolbar.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51000000000000000000002 /* PublicRepositoryToolbar.swift */; };
+		E51000000000000000000013 /* JSONTreeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51000000000000000000003 /* JSONTreeView.swift */; };
+		E51000000000000000000014 /* PublicBlobContactSheetAndInspectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51000000000000000000004 /* PublicBlobContactSheetAndInspectorTests.swift */; };
 		44E8CCA03036E0A0BFB98730 /* BlobInspectorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 118B45487EC4F0D53E0F52C9 /* BlobInspectorView.swift */; };
 		3928F4B5520CB129204D2847 /* BlobTableProjection.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF240E089BCBD466CB86CEE0 /* BlobTableProjection.swift */; };
 		0F7B159A6B55D236BE0BDCA4 /* PublicFileBatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFB30DD61D670A0C74F42E6A /* PublicFileBatch.swift */; };
@@ -399,6 +403,10 @@
 		6243E96157C69A060DF68397 /* PublicFilesNavigationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicFilesNavigationTests.swift; sourceTree = "<group>"; };
 		ABDE00ADC35159DF0F42E155 /* RecordInventoryScannerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordInventoryScannerTests.swift; sourceTree = "<group>"; };
 		8593B4EE2B39FA1FB61857C6 /* BlobBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlobBrowserView.swift; sourceTree = "<group>"; };
+		E51000000000000000000001 /* PublicBlobThumbnailCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicBlobThumbnailCache.swift; sourceTree = "<group>"; };
+		E51000000000000000000002 /* PublicRepositoryToolbar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRepositoryToolbar.swift; sourceTree = "<group>"; };
+		E51000000000000000000003 /* JSONTreeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JSONTreeView.swift; sourceTree = "<group>"; };
+		E51000000000000000000004 /* PublicBlobContactSheetAndInspectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicBlobContactSheetAndInspectorTests.swift; sourceTree = "<group>"; };
 		118B45487EC4F0D53E0F52C9 /* BlobInspectorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlobInspectorView.swift; sourceTree = "<group>"; };
 		EF240E089BCBD466CB86CEE0 /* BlobTableProjection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlobTableProjection.swift; sourceTree = "<group>"; };
 		AFB30DD61D670A0C74F42E6A /* PublicFileBatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicFileBatch.swift; sourceTree = "<group>"; };
@@ -666,6 +674,7 @@
 				A286521D48C1E45C4BED8907 /* PublicFilesNavigationRaceTests.swift */,
 				ABDE00ADC35159DF0F42E155 /* RecordInventoryScannerTests.swift */,
 				6243E96157C69A060DF68397 /* PublicFilesNavigationTests.swift */,
+				E51000000000000000000004 /* PublicBlobContactSheetAndInspectorTests.swift */,
 				007FED251AC7036B99443ECE /* BlobServiceTests.swift */,
 				02596E06C76235C65F1F9178 /* BlobInventoryStoreTests.swift */,
 				A10000000000000000000025 /* AccountStoreTests.swift */,
@@ -739,6 +748,7 @@
 				B1000000000000000000001A /* BrowserCommands.swift */,
 				B1000000000000000000001B /* BrowserTableShell.swift */,
 				B1000000000000000000001C /* BrowserInspectorView.swift */,
+				E51000000000000000000003 /* JSONTreeView.swift */,
 				B1000000000000000000001D /* OpenPublicRepositorySheet.swift */,
 			);
 			path = Browser;
@@ -771,6 +781,7 @@
 				B10000000000000000000034 /* PublicRepositoryStore.swift */,
 				B10000000000000000000035 /* PublicRecordStore.swift */,
 				B10000000000000000000036 /* PublicRepositoryView.swift */,
+				E51000000000000000000002 /* PublicRepositoryToolbar.swift */,
 				B10000000000000000000037 /* PublicRecordTable.swift */,
 				D1000000000000000000001C /* PublicRecordEditorSheet.swift */,
 				D1000000000000000000001D /* PublicRecordMutationService.swift */,
@@ -795,6 +806,7 @@
 				AFB30DD61D670A0C74F42E6A /* PublicFileBatch.swift */,
 				118B45487EC4F0D53E0F52C9 /* BlobInspectorView.swift */,
 				8593B4EE2B39FA1FB61857C6 /* BlobBrowserView.swift */,
+				E51000000000000000000001 /* PublicBlobThumbnailCache.swift */,
 				D404B0B90C6D5EE5EA3B4AB5 /* RecordInventoryScanner.swift */,
 				8760A3ABFF97C727C713922B /* PublicBlobService.swift */,
 				4797A8060A9C8B9197378187 /* BlobInventoryStore.swift */,
@@ -1235,6 +1247,9 @@
 				0F7B159A6B55D236BE0BDCA4 /* PublicFileBatch.swift in Sources */,
 				44E8CCA03036E0A0BFB98730 /* BlobInspectorView.swift in Sources */,
 				617F8B54C334FD7C4F280F9D /* BlobBrowserView.swift in Sources */,
+				E51000000000000000000011 /* PublicBlobThumbnailCache.swift in Sources */,
+				E51000000000000000000012 /* PublicRepositoryToolbar.swift in Sources */,
+				E51000000000000000000013 /* JSONTreeView.swift in Sources */,
 				72A66D261919148E8BF0A2F1 /* RecordInventoryScanner.swift in Sources */,
 				1C1110E707409A719D1A589F /* PublicBlobService.swift in Sources */,
 				AAD78BD3A1349C0B14E7170F /* BlobInventoryStore.swift in Sources */,
@@ -1334,6 +1349,7 @@
 				0380A2C67E18EEC7AA7F9EA9 /* PublicFilesNavigationRaceTests.swift in Sources */,
 				4ECAA69630D6CEABEF75EF67 /* RecordInventoryScannerTests.swift in Sources */,
 				5106B0D75A55143A1E34D608 /* PublicFilesNavigationTests.swift in Sources */,
+				E51000000000000000000014 /* PublicBlobContactSheetAndInspectorTests.swift in Sources */,
 				CF5F5FD4DCB149C6E7D5AD46 /* BlobServiceTests.swift in Sources */,
 				E9DC4EA9E87EEE78B68CE4E7 /* BlobInventoryStoreTests.swift in Sources */,
 				A10000000000000000000043 /* AccountStoreTests.swift in Sources */,
