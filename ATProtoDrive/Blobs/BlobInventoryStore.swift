@@ -197,10 +197,8 @@ public final class BlobInventoryStore {
         _ outcome: Result<BlobVerificationResult, BlobPayloadError>, for locator: BlobLocator
     ) {
         guard !Task.isCancelled, locator.scope == repository.scope else { return }
-        // During a refresh the file may be on a later page. A retry must
-        // still invalidate an earlier success before that page returns.
-        let index = snapshot.blobs.firstIndex(where: { $0.locator == locator })
-        guard index != nil || checks[locator] != nil else { return }
+        // The action is bound to its original inventory and full locator. A refresh
+        // can unload that page even before the first verification completes.
         let state: BlobVerificationState
         switch outcome {
         case .success(let result) where result.cid == locator.cid:
@@ -213,7 +211,7 @@ public final class BlobInventoryStore {
         default:
             return
         }
-        guard let index else { return }
+        guard let index = snapshot.blobs.firstIndex(where: { $0.locator == locator }) else { return }
         let old = snapshot.blobs[index]
         guard old.verification != state else { return }
         var blobs = snapshot.blobs
