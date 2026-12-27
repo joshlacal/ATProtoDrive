@@ -190,6 +190,7 @@ public struct BlobBrowserView: View {
             get: { session.publicFileSearch },
             set: updateSearch
         ), prompt: Text("File name, CID or type"))
+        .searchClearButtonUpdatesBinding()
         .searchFocused($isSearchFocused)
         .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
         .onChange(of: session.filteredInspectorFile) { old, new in
@@ -752,5 +753,72 @@ public struct BlobBrowserView: View {
     private func copyCID(_ cid: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cid, forType: .string)
+    }
+}
+
+extension View {
+    /// SwiftUI reports search text only while the field is being edited. Pressing
+    /// the clear button of an unfocused field (VoiceOver and other accessibility
+    /// clients) empties the box but leaves the binding, so results stay filtered.
+    func searchClearButtonUpdatesBinding() -> some View {
+        background(SearchClearInstaller().accessibilityHidden(true))
+    }
+}
+
+private struct SearchClearInstaller: NSViewRepresentable {
+    func makeNSView(context: Context) -> InstallerView { InstallerView() }
+    func updateNSView(_ view: InstallerView, context: Context) { view.scheduleInstall() }
+
+    final class InstallerView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didUpdateNotification, object: nil)
+            guard let window else { return }
+            // The toolbar search field can appear, or be replaced, after this view.
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(install), name: NSWindow.didUpdateNotification, object: window
+            )
+            scheduleInstall()
+        }
+
+        func scheduleInstall() {
+            DispatchQueue.main.async { [weak self] in self?.install() }
+        }
+
+        @objc private func install() {
+            for case let item as NSSearchToolbarItem in window?.toolbar?.items ?? [] {
+                SearchClearAction.install(on: item.searchField)
+            }
+        }
+    }
+}
+
+/// Begins editing, as a mouse click does, before running the original clear action.
+@MainActor
+private final class SearchClearAction: NSObject {
+    private static var key: UInt8 = 0
+    private weak var field: NSSearchField?
+    private weak var target: AnyObject?
+    private let action: Selector
+
+    private init(field: NSSearchField, target: AnyObject?, action: Selector) {
+        self.field = field
+        self.target = target
+        self.action = action
+    }
+
+    static func install(on field: NSSearchField) {
+        guard let button = (field.cell as? NSSearchFieldCell)?.cancelButtonCell,
+              !(button.target is SearchClearAction), let action = button.action else { return }
+        let proxy = SearchClearAction(field: field, target: button.target, action: action)
+        // NSCell holds its target weakly, so the button cell has to retain the proxy.
+        objc_setAssociatedObject(button, &key, proxy, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        button.target = proxy
+        button.action = #selector(clear(_:))
+    }
+
+    @objc private func clear(_ sender: Any?) {
+        if let field, field.currentEditor() == nil { field.window?.makeFirstResponder(field) }
+        NSApp.sendAction(action, to: target, from: sender)
     }
 }
