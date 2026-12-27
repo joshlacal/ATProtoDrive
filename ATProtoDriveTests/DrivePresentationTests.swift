@@ -13,10 +13,23 @@
             let narrow = DriveInspectorLayout(available: CGSize(width: 510, height: 600))
             XCTAssertTrue(narrow.stacked)
             XCTAssertEqual(narrow.height, 270)
+            XCTAssertEqual(narrow.excerptLineLimit, 3)
             XCTAssertTrue(DriveInspectorLayout(available: CGSize(width: 644, height: 800)).stacked)
             let wide = DriveInspectorLayout(available: CGSize(width: 645, height: 600))
             XCTAssertFalse(wide.stacked)
             XCTAssertNil(wide.height)
+            XCTAssertEqual(wide.excerptLineLimit, 6)
+        }
+
+        func testCurrentFileActionsMoveAboveOnlyTheStackedTextPreview() {
+            let narrow = DriveInspectorLayout(available: CGSize(width: 510, height: 620))
+            let wide = DriveInspectorLayout(available: CGSize(width: 940, height: 620))
+            XCTAssertEqual(narrow.currentActions(hasTextPreview: true, showingPrevious: false), .beforePreview)
+            XCTAssertEqual(wide.currentActions(hasTextPreview: true, showingPrevious: false), .belowPreview)
+            for layout in [narrow, wide] {
+                XCTAssertEqual(layout.currentActions(hasTextPreview: false, showingPrevious: false), .belowPreview)
+                XCTAssertEqual(layout.currentActions(hasTextPreview: true, showingPrevious: true), .hidden)
+            }
         }
 
         @MainActor
@@ -388,6 +401,7 @@
             try await capture(view, name: "Folder inspector")
 
             let previous = DriveItemDetails(model: model, item: brief, title: "On My Mac · Sample",
+                                            layout: DriveInspectorLayout(available: window.contentLayoutRect.size),
                                             openFolder: { _ in }, reveal: { _ in }, showingPrevious: true)
             let comparison = NSHostingView(rootView: VStack(alignment: .leading, spacing: 14) {
                 previous
