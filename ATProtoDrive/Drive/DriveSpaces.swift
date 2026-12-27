@@ -104,6 +104,25 @@ struct DriveSpaces: Sendable {
                 throw DriveError.notConfigured
             }
         }
+        let getLatestCommit: (@Sendable (ComAtprotoSpaceGetLatestCommit.Parameters) async throws -> ComAtprotoSpaceGetLatestCommit.Output)?
+        let listRepoOps: (@Sendable (ComAtprotoSpaceListRepoOps.Parameters) async throws -> ComAtprotoSpaceListRepoOps.Output)?
+        if owned {
+            getLatestCommit = { input in
+                try await checkAccount()
+                let (status, output) = try await account.client.com.atproto.space.getLatestCommit(input: input)
+                guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
+                return output
+            }
+            listRepoOps = { input in
+                try await checkAccount()
+                let (status, output) = try await account.client.com.atproto.space.listRepoOps(input: input)
+                guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
+                return output
+            }
+        } else {
+            getLatestCommit = nil
+            listRepoOps = nil
+        }
         return try SpaceDriveStorage.make(ref: ref, access: access, vaultStore: vaultStore, policy: policy, list: { input in
             try await checkAccount()
             if !owned { return try await foreignRead("listRecords", query: input.asQueryItems(), space: ref) }
@@ -128,17 +147,7 @@ struct DriveSpaces: Sendable {
             let (status, output) = try await account.client.com.atproto.space.createRecord(input: input)
             guard (200...299).contains(status), let output else { throw DriveError.invalidData }
             return output
-        }, getLatestCommit: owned ? { input in
-            try await checkAccount()
-            let (status, output) = try await account.client.com.atproto.space.getLatestCommit(input: input)
-            guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
-            return output
-        } : nil, listRepoOps: owned ? { input in
-            try await checkAccount()
-            let (status, output) = try await account.client.com.atproto.space.listRepoOps(input: input)
-            guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
-            return output
-        } : nil)
+        }, getLatestCommit: getLatestCommit, listRepoOps: listRepoOps)
     }
 
     /// Petrel signs Space requests and checks the response MAC on getRecord.

@@ -886,18 +886,23 @@ extension SpaceDriveStorage {
             guard let number = Int(key), number > 0 else { throw DriveError.invalidData }
             return number
         }
-        let latestCommitRev: (@Sendable () async throws -> String?)? = getLatestCommit.map { fetchCommit in
-            {
+        let latestCommitRev: (@Sendable () async throws -> String?)?
+        if let fetchCommit = getLatestCommit {
+            latestCommitRev = {
                 try Task.checkCancellation()
                 do {
-                    return try await fetchCommit(.init(space: ref, repo: did)).commit.rev.description
+                    let params = ComAtprotoSpaceGetLatestCommit.Parameters(space: ref, repo: did)
+                    return try await fetchCommit(params).commit.rev.description
                 } catch let error where Self.isRepoNotFound(error) {
                     return nil
                 }
             }
+        } else {
+            latestCommitRev = nil
         }
-        let repoOps: (@Sendable (String) async throws -> Set<String>?)? = listRepoOps.map { fetchOps in
-            { sinceRev in
+        let repoOps: (@Sendable (String) async throws -> Set<String>?)?
+        if let fetchOps = listRepoOps {
+            repoOps = { sinceRev in
                 guard let since = try? TID(tidString: sinceRev) else { return nil }
                 var keys = Set<String>()
                 var seen = Set<String>()
@@ -905,14 +910,15 @@ extension SpaceDriveStorage {
                 repeat {
                     try Task.checkCancellation()
                     do {
-                        let page = try await fetchOps(.init(
+                        let params = ComAtprotoSpaceListRepoOps.Parameters(
                             space: ref,
                             repo: did,
                             since: since,
                             limit: Self.revisionPageSize,
                             cursor: cursor,
                             excludeValues: true
-                        ))
+                        )
+                        let page = try await fetchOps(params)
                         for entry in page.ops where entry.collection.description == Self.revisionCollection {
                             keys.insert(entry.rkey.description)
                         }
@@ -927,6 +933,8 @@ extension SpaceDriveStorage {
                 } while cursor != nil
                 return keys
             }
+        } else {
+            repoOps = nil
         }
         return Self(
             access: access,
