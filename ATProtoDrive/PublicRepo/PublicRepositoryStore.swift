@@ -106,6 +106,27 @@ public final class PublicRepositoryStore {
         }
     }
 
+    /// The reference scan covers pages the browser may never have loaded.
+    /// Read only the linked version without advancing the collection cursor.
+    func referencedRecord(_ locator: RecordLocator) async throws -> RecordRow {
+        guard let repository = state.snapshot?.repository,
+              repository.scope == locator.scope else { throw CancellationError() }
+        if let cached = record(for: .record(locator)) { return cached }
+
+        let requestGeneration = generation
+        let row = try await service.getRecord(
+            in: repository, collection: locator.collection, rkey: locator.rkey, cid: locator.cid
+        )
+        try Task.checkCancellation()
+        guard generation == requestGeneration,
+              state.snapshot?.repository.scope == locator.scope else { throw CancellationError() }
+        guard row.uri == locator.uri, row.collection == locator.collection,
+              row.rkey == locator.rkey, row.cid == locator.cid else {
+            throw BrowserFailure.notFound(resource: locator.uri)
+        }
+        return row
+    }
+
     public func blobStore(for scope: RepositoryScope? = nil) -> BlobInventoryStore? {
         guard let repository = state.snapshot?.repository,
               scope == nil || scope == repository.scope else { return nil }

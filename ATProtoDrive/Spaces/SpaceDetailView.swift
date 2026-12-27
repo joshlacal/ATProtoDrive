@@ -342,6 +342,23 @@ public struct SpaceDetailView: View {
             if publishPolicy {
                 LabeledContent("Published", value: "policy")
             }
+        case let .group(publicRead, unlisted, grants):
+            if !grants.isEmpty {
+                let roleSummary = grants.map { grant in
+                    let modes = [grant.read ? "read" : nil, grant.write ? "write" : nil]
+                        .compactMap { $0 }
+                        .joined(separator: "/")
+                    return modes.isEmpty ? grant.role : "\(grant.role) (\(modes))"
+                }.joined(separator: ", ")
+                LabeledContent("Group Roles", value: roleSummary)
+            }
+            if publicRead || unlisted {
+                let flags = [
+                    publicRead ? "public read" : nil,
+                    unlisted ? "unlisted" : nil
+                ].compactMap { $0 }.joined(separator: ", ")
+                LabeledContent("Visibility", value: flags)
+            }
         case .other:
             EmptyView()
         }

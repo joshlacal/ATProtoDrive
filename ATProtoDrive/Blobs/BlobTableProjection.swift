@@ -66,6 +66,28 @@ public struct BlobTableItem: Identifiable, Hashable, Sendable {
         return ByteCountFormatter.string(fromByteCount: Int64(size), countStyle: .file)
     }
 
+    /// A public record can omit the size or disagree with the verified bytes.
+    /// Keep the declared-size column and its sort key independent of downloads.
+    func verifiedSizeLabel(_ count: Int64?) -> String? {
+        guard case .hashVerified = blob.verification, let count, count >= 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+    }
+
+    func compactDetails(verifiedSize: Int64? = nil) -> String {
+        if let size = verifiedSizeLabel(verifiedSize) {
+            let type = blob.mimeType ?? "Unknown type"
+            return "\(type) · \(size) · \(verification)"
+        }
+        let details = blob.mimeType == nil && blob.declaredSize == nil
+            ? "Type and size unknown" : "\(mimeType) · \(declaredSizeLabel)"
+        return "\(details) · \(verification)"
+    }
+
+    var referenceSummary: String {
+        if !blob.referenceIndexComplete { return referenceCount == 0 ? "Not scanned" : referenceCountLabel }
+        return referenceCount == 1 ? "1 reference" : "\(referenceCount) references"
+    }
+
     public var referenceCountLabel: String {
         if blob.referenceIndexComplete {
             return "\(blob.referenceCount) found · scan complete"
@@ -81,6 +103,44 @@ public enum BlobBrowserSurfaceState: Equatable, Sendable {
     case unsupportedTokens([SearchToken])
 }
 
+/// A file type can become searchable either when the next page arrives or when a
+/// reference scan supplies the metadata. An empty result is only final after both.
+enum BlobSearchCoverage: Equatable {
+    case stale, morePages, needsReferences, complete
+
+    init(snapshot: BlobInventorySnapshot, stale: Bool) {
+        if stale { self = .stale }
+        else if !snapshot.blobEnumerationComplete { self = .morePages }
+        else if !snapshot.referenceScanComplete && !snapshot.blobs.isEmpty { self = .needsReferences }
+        else { self = .complete }
+    }
+
+    var title: String {
+        switch self {
+        case .stale: "No matches in the previous list"
+        case .morePages: "No matches in the files loaded so far"
+        case .needsReferences: "No matches in the available file details"
+        case .complete: "No files match this search"
+        }
+    }
+
+    var guidance: String {
+        switch self {
+        case .stale: "Retry the refresh to search the latest files."
+        case .morePages: "Load more files to keep searching. Your search will stay in place."
+        case .needsReferences: "Scan public records to look up file types and sizes without downloading file contents."
+        case .complete: "Try another file name, content ID or file type."
+        }
+    }
+}
+
+extension BlobBrowserSurfaceState {
+    var visibleCount: Int {
+        if case .rows(let items) = self { return items.count }
+        return 0
+    }
+}
+
 public enum BlobBrowserPresentation {
     public static func surface(blobs: [BlobDescriptor], query: SearchQuery) -> BlobBrowserSurfaceState {
         let unsupported = query.unsupportedTokens(for: .publicBlob)
@@ -88,6 +148,19 @@ public enum BlobBrowserPresentation {
         if blobs.isEmpty { return .emptyInventory }
         let matches = blobs.filter { query.matches(blob: $0) }.map(BlobTableItem.init)
         return matches.isEmpty ? .noMatches : .rows(matches)
+    }
+
+    /// An action must cover the entire selection or do nothing if the list changed.
+    static func inspectionSelection(
+        ids: Set<BlobTableItem.ID>,
+        rows: [BlobTableItem],
+        scope: RepositoryScope
+    ) -> Set<ResourceReference> {
+        let references = updatedSelection(
+            currentSelectedReferences: [:], repositoryScope: scope,
+            visibleItems: rows, newSelectedIDs: ids
+        )
+        return references.count == ids.count ? references : []
     }
 
     public static func updatedSelection(

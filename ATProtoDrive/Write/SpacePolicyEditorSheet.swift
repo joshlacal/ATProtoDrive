@@ -79,7 +79,7 @@ public struct SpacePolicyEditorSheet: View {
             _publishPolicy = State(initialValue: pubPolicy)
             _publishMembers = State(initialValue: pubMembers)
             _allowedAppsText = State(initialValue: apps.joined(separator: "\n"))
-        case .managed, .other, nil:
+        case .managed, .group, .other, nil:
             _policyKind = State(initialValue: .memberList)
             _publicRead = State(initialValue: false)
             _publicWrite = State(initialValue: false)

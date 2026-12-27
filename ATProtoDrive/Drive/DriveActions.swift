@@ -64,7 +64,7 @@ extension DriveWorkspace {
     @ViewBuilder var addActions: some View {
         if model.canAdd {
             Button("New Folder…", systemImage: "folder.badge.plus") { model.dialog = .newFolder }
-            Button("New Text Document…", systemImage: "doc.badge.plus") { model.dialog = .document(nil, "") }
+            Button("New Text Document…", systemImage: "doc.badge.plus") { model.newTextDocument() }
             Button(model.account == nil ? "Import…" : "Upload…", systemImage: "arrow.up.doc") { chooseFiles() }
         }
     }
@@ -122,11 +122,11 @@ extension DriveWorkspace {
                 Button("Share a Copy…", systemImage: "person.badge.plus") { model.selection = ids; model.dialog = .share }
             }
             Divider()
+            Button("Get Info", systemImage: "info.circle") {
+                model.selection = ids
+                session.isInspectorPresented = true
+            }
             if let single {
-                Button("Get Info", systemImage: "info.circle") {
-                    model.selection = ids
-                    session.isInspectorPresented = true
-                }
                 if single.parent != model.query.folder || !model.query.term.isEmpty || model.query.section != .files {
                     Button("Show in Folder", systemImage: "folder") { navigate(single.parent, selecting: single.id) }
                 }
@@ -139,6 +139,9 @@ extension DriveWorkspace {
                 if let single {
                     Button("Rename…", systemImage: "pencil") { model.selection = ids; model.dialog = .rename(single) }
                 }
+                if model.canAdd {
+                    Button("New Folder with Selection…", systemImage: "folder.badge.plus") { model.prepareGroup(ids) }
+                }
                 Button("Move to…", systemImage: "folder") { model.selection = ids; model.dialog = .move }
                 Button("Duplicate", systemImage: "plus.square.on.square") { model.selection = ids; model.duplicate() }
                 Divider()
@@ -147,68 +150,6 @@ extension DriveWorkspace {
                     model.trashOrRestore()
                 }
             }
-        }
-    }
-}
-
-struct DriveInspector: View {
-    @Bindable var model: DriveBrowser
-    let title: String
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                if let item = model.selected {
-                    DriveThumbnail(model: model, item: item, size: 100).id(item.current?.id).frame(maxWidth: .infinity)
-                    Text(item.name).font(.title3.bold()).textSelection(.enabled)
-                    Text(item.typeLabel).foregroundStyle(.secondary)
-                    Divider()
-                    if item.isFolder {
-                        let children = model.catalog.items.values.filter { $0.parent == item.id && $0.trashedAt == nil }
-                        LabeledContent("Items", value: children.count.formatted())
-                    } else {
-                        LabeledContent("Size", value: item.displaySize)
-                        LabeledContent("Versions", value: item.versions.count.formatted())
-                    }
-                    LabeledContent("Created", value: item.created.formatted(date: .abbreviated, time: .omitted))
-                    LabeledContent("Modified", value: item.modified.formatted(date: .abbreviated, time: .omitted))
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Location").foregroundStyle(.secondary)
-                        Text(([title] + model.catalog.ancestors(of: item).map(\.name)).joined(separator: "  ›  "))
-                            .textSelection(.enabled)
-                    }
-                    Divider()
-                    if model.query.section == .trash {
-                        Button("Restore", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
-                        if model.canDelete {
-                            Button("Delete Permanently…", systemImage: "trash", role: .destructive) { model.deletion = .items([item.id]) }
-                        }
-                    } else {
-                        if !item.isFolder {
-                            Button("Quick Look", systemImage: "eye") { model.quickLook(item) }
-                            if !model.readOnly {
-                                Button("Version History…", systemImage: "clock.arrow.circlepath") { model.dialog = .versions(item) }
-                            }
-                        }
-                        if !model.readOnly {
-                            Button(item.starred ? "Remove from Starred" : "Add to Starred", systemImage: item.starred ? "star.slash" : "star") {
-                                model.toggleStars()
-                            }
-                        }
-                    }
-                } else {
-                    let items = model.catalog.items.values.filter { model.selection.isEmpty || model.selection.contains($0.id) }
-                    Text(model.selection.isEmpty ? title : "\(items.count) selected").font(.title3.bold())
-                    LabeledContent("Files", value: items.filter { !$0.isFolder }.count.formatted())
-                    LabeledContent("Folders", value: items.filter(\.isFolder).count.formatted())
-                    let bytes = items.reduce(Int64(0)) { $0 + ($1.current?.size ?? 0) }
-                    LabeledContent("Current size", value: ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))
-                    Divider()
-                    Text("Select one file to see its details and version history.").foregroundStyle(.secondary)
-                }
-            }
-            .disabled(model.busy != nil)
-            .padding(18)
         }
     }
 }

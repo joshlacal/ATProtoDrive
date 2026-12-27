@@ -16,6 +16,13 @@ final class DriveLibrary {
     private var waiting: [String: Date] = [:]
     let isSample: Bool
 
+    #if DEBUG
+    // Consumed once per temporary library. Opening a new window or refreshing
+    // a sample must not bring back a sheet the reviewer dismissed.
+    enum SampleDocument: String { case editor, inspector, comparison, move }
+    @ObservationIgnored var sampleDocument: SampleDocument?
+    #endif
+
     init(root: URL = DiskDriveStorage.liveRoot(), isSample: Bool = false) {
         disk = DiskDriveStorage(root: root)
         backups = DriveBackupShelf(root: root.appending(path: "Encrypted Backups", directoryHint: .isDirectory))

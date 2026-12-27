@@ -5,6 +5,177 @@ import Testing
 
 @Suite("Drive navigation, search and transfers")
 struct DriveExperienceTests {
+    @Test func namingOffersTheSameChoicesAsTheCatalogWithoutMakingAnEdit() throws {
+        var catalog = DriveCatalog()
+        let parent = try catalog.createFolder(named: "Design", parent: nil)
+        _ = try catalog.createFolder(named: "Design (2)", parent: nil)
+        let former = try catalog.createFolder(named: "Design (3)", parent: nil)
+        try catalog.trash([former])
+        let original = catalog
+        let names = DriveNameReview(catalog: catalog, folder: nil)
+        #expect(names.check("design") == .occupied("design (3)"))
+        #expect(names.check("design (3)") == .available)
+        #expect(DriveNameReview(catalog: catalog, folder: parent).check("design") == .available)
+        #expect(catalog == original)
+        let newFolder = try catalog.createFolder(named: "design (3)", parent: nil)
+        #expect(catalog.items[newFolder]?.name == "design (3)")
+    }
+
+    @Test func renamingSearchResultsChecksTheActualParentAndPreservesExtensions() throws {
+        var catalog = DriveCatalog()
+        let nested = try catalog.createFolder(named: "Notes", parent: nil)
+        let file = DriveItem(name: "Café.txt", kind: .file)
+        try catalog.insert(file)
+        try catalog.insert(DriveItem(name: "Archive.tar.gz", kind: .file))
+        _ = try catalog.createFolder(named: "Other", parent: nested)
+        let review = DriveNameReview(catalog: catalog, folder: nested, item: file)
+        #expect(review.check(file.name) == .unchanged)
+        #expect(review.check("CAFÉ.txt") == .available)
+        #expect(review.check("Cafe\u{301}.txt") == .available)
+        #expect(review.check("Other") == .available)
+        #expect(review.check("Archive.tar.gz") == .occupied("Archive.tar (2).gz"))
+        let root = DriveNameReview(catalog: catalog, folder: nil)
+        #expect(root.check("Cafe\u{301}.txt") == .occupied("Café (2).txt"))
+    }
+
+    @Test func renameSuggestionsSkipTheCurrentNumberedCopy() throws {
+        var catalog = DriveCatalog()
+        let file = DriveItem(name: "Project brief (2).txt", kind: .file)
+        try catalog.insert(file)
+        try catalog.insert(DriveItem(name: "Project brief.txt", kind: .file))
+        let review = DriveNameReview(catalog: catalog, folder: nil, item: file)
+        #expect(review.check(file.name) == .unchanged)
+        #expect(review.check("PROJECT BRIEF (2).txt") == .available)
+        #expect(review.check("Project brief.txt") == .occupied("Project brief (3).txt"))
+        #expect(review.check("Project brief (3).txt") == .available)
+        try catalog.rename(file.id, to: "Project brief (3).txt")
+        #expect(catalog.items.count == 2)
+        #expect(catalog.items[file.id]?.name == "Project brief (3).txt")
+    }
+
+    @Test func nameFeedbackUsesUtf8AndRejectsInvalidInputBeforeSubmitting() throws {
+        var catalog = DriveCatalog()
+        let limit = String(repeating: "樹", count: 85)
+        _ = try catalog.createFolder(named: limit, parent: nil)
+        let review = DriveNameReview(catalog: catalog, folder: nil)
+        #expect(review.check("") == .empty)
+        for invalid in [" ", ".", "..", "one/two", "a:b", "a\nb", limit + "a"] {
+            guard case .invalid(let reason) = review.check(invalid) else {
+                Issue.record("Expected invalid name feedback")
+                continue
+            }
+            #expect(!reason.isEmpty)
+        }
+        guard case .occupied(let candidate) = review.check(limit) else {
+            Issue.record("Expected a shorter numbered name")
+            return
+        }
+        #expect(candidate.utf8.count <= 255)
+        #expect(try catalog.uniqueName(limit, in: nil) == candidate)
+        #expect(review.check(candidate) == .available)
+    }
+
+    @MainActor @Test func documentSuggestionsUseTheFinalNameWithTheAddedExtension() throws {
+        var catalog = DriveCatalog()
+        try catalog.insert(DriveItem(name: "Checklist.txt", kind: .file))
+        let review = DriveNameReview(catalog: catalog, folder: nil)
+        let draft = DriveTextDraft(item: nil, value: "")
+        draft.name = "Checklist"
+        #expect(review.check(draft.filename) == .occupied("Checklist (2).txt"))
+        #expect(draft.canSave)
+        #expect(draft.name == "Checklist")
+    }
+
+    @MainActor @Test func aPendingNameCannotBeSavedUsingAnEarlierSuggestion() async throws {
+        var catalog = DriveCatalog()
+        try catalog.insert(DriveItem(name: "Untitled.txt", kind: .file))
+        let lookup = DriveNameLookup()
+        #expect(lookup.result(for: "Untitled.txt") == nil)
+        await lookup.update(.init(name: "Untitled.txt"), catalog: catalog, folder: nil)
+        #expect(lookup.result(for: "Untitled.txt") == .occupied("Untitled (2).txt"))
+        #expect(lookup.result(for: "Café.txt") == nil)
+        await lookup.update(.init(name: "Café.txt"), catalog: catalog, folder: nil)
+        #expect(lookup.result(for: "Café.txt") == .available)
+        #expect(lookup.result(for: "Cafe\u{301}.txt") == nil)
+        #expect(lookup.result(for: "Untitled.txt") == nil)
+    }
+
+    @Test func folderPathsResolveWithinTheCurrentCatalog() throws {
+        var catalog = DriveCatalog()
+        let travel = try catalog.createFolder(named: "Travel", parent: nil)
+        let notes = try catalog.createFolder(named: "Café notes", parent: travel)
+        let other = try catalog.createFolder(named: "Café notes", parent: nil)
+        #expect(try catalog.resolveFolder("/travel/Cafe\u{301} notes/", from: other) == notes)
+        #expect(try catalog.resolveFolder("./CAFÉ NOTES", from: travel) == notes)
+        #expect(try catalog.resolveFolder("../Café notes", from: travel) == other)
+        #expect(try catalog.resolveFolder("..", from: notes) == travel)
+        #expect(try catalog.resolveFolder("/", from: notes) == nil)
+    }
+
+    @Test func folderPathsExcludeFilesTrashAndOtherRoots() throws {
+        var catalog = DriveCatalog()
+        let trash = try catalog.createFolder(named: "Archive", parent: nil)
+        let hidden = try catalog.createFolder(named: "Drafts", parent: trash)
+        try catalog.trash([trash])
+        try catalog.insert(DriveItem(name: "Readme", kind: .file))
+        for path in ["", "..", "/../", "/Archive/Drafts", "Readme", "Readme/..", "file:///Archive",
+                     String(repeating: "./", count: DriveFormat.maximumDepth + 1)] {
+            #expect(throws: DriveError.invalidLocation) { try catalog.resolveFolder(path, from: nil) }
+        }
+        #expect(throws: DriveError.invalidLocation) { try catalog.resolveFolder(".", from: hidden) }
+        let restoredName = try catalog.createFolder(named: "Archive", parent: nil)
+        #expect(try catalog.resolveFolder("/archive", from: nil) == restoredName)
+    }
+
+    @Test func moveRejectsConflictingRootNamesEvenWhenDestinationIsEmpty() throws {
+        for (first, second) in [("Notes.txt", "Notes.txt"), ("Notes.txt", "NOTES.TXT"), ("Café.txt", "Cafe\u{301}.txt")] {
+            var catalog = DriveCatalog()
+            let left = try catalog.createFolder(named: "Left", parent: nil)
+            let right = try catalog.createFolder(named: "Right", parent: nil)
+            let empty = try catalog.createFolder(named: "Empty", parent: nil)
+            let version = DriveVersion(size: 0, blocks: [])
+            let a = DriveItem(parent: left, name: first, kind: .file, versions: [version])
+            let b = DriveItem(parent: right, name: second, kind: .file, versions: [version])
+            try catalog.insert(a)
+            try catalog.insert(b)
+            let choices = DriveMoveTarget.choices(in: catalog, selection: [a.id, b.id], root: "My Drive")
+            #expect(choices.targets.isEmpty)
+            #expect(choices.conflictingName.map(DriveFormat.nameKey) == DriveFormat.nameKey(first))
+            #expect(throws: DriveError.duplicateName) { try catalog.move([a.id, b.id], into: empty) }
+
+            // Moving the parent and its selected child together only moves one root.
+            let allowed = DriveMoveTarget.choices(in: catalog, selection: [left, a.id, b.id], root: "My Drive")
+            #expect(allowed.conflictingName == nil)
+            #expect(allowed.targets.contains { $0.folder == empty })
+            try catalog.move([left, a.id, b.id], into: empty)
+            #expect(catalog.items[a.id]?.parent == left)
+        }
+    }
+
+    @Test func movingRequiresAnotherVisibleDestination() throws {
+        var catalog = DriveCatalog()
+        let design = try catalog.createFolder(named: "Design", parent: nil)
+        let nested = try catalog.createFolder(named: "Sketches", parent: design)
+        let child = try catalog.createFolder(named: "Old", parent: nested)
+        let archive = try catalog.createFolder(named: "Archive", parent: nil)
+        let trash = try catalog.createFolder(named: "Trash", parent: nil)
+        _ = try catalog.createFolder(named: "Hidden", parent: trash)
+        try catalog.trash([trash])
+        let targets = DriveMoveTarget.choices(in: catalog, selection: [nested, child], root: "On My Mac").targets
+        #expect(targets.map(\.folder) == [nil, archive])
+        #expect(DriveMoveTarget.filtered(targets, by: "missing").isEmpty)
+        #expect(DriveMoveTarget.filtered(targets, by: "archive").map(\.folder) == [archive])
+        #expect(DriveMoveTarget.filtered(targets, by: "On My Mac").map(\.folder) == [nil])
+        #expect(DriveMoveTarget.choices(in: catalog, selection: [design, archive], root: "My Drive").targets.isEmpty)
+        #expect(DriveMoveTarget.choices(in: catalog, selection: [UUID()], root: "My Drive").targets.isEmpty)
+        let mixed = DriveMoveTarget.choices(in: catalog, selection: [archive, child], root: "My Drive").targets
+        #expect(mixed.map(\.folder) == [nil, design, nested])
+        #expect(DriveMoveTarget.filtered(mixed, by: "/").map(\.folder) == [nil])
+        #expect(DriveMoveTarget.filtered(mixed, by: "/Design/").map(\.folder) == [design, nested])
+        #expect(DriveMoveTarget.filtered(mixed, by: "/ske").isEmpty)
+        #expect(DriveMoveTarget.filtered(mixed, by: " /design/ske ").map(\.folder) == [nested])
+    }
+
     @Test func searchSpansFoldersButNeverReturnsTrash() throws {
         var catalog = DriveCatalog()
         let active = try catalog.createFolder(named: "Travel", parent: nil)
@@ -28,6 +199,688 @@ struct DriveExperienceTests {
         #expect(share.items.count == 3)
         #expect(share.items[first.id]?.parent == active)
         #expect(share.items[hidden.id] == nil)
+    }
+
+    @Test func folderSearchIncludesDescendantsAndKeepsOtherSectionsIndependent() throws {
+        var catalog = DriveCatalog()
+        let parent = try catalog.createFolder(named: "Trip", parent: nil)
+        let child = try catalog.createFolder(named: "Notes", parent: parent)
+        let deleted = try catalog.createFolder(named: "Removed", parent: child)
+        let direct = DriveItem(parent: parent, name: "Trip.txt", kind: .file)
+        let nested = DriveItem(parent: child, name: "Trip.md", kind: .file)
+        let other = DriveItem(name: "Trip.csv", kind: .file)
+        let hidden = DriveItem(parent: deleted, name: "Trip.jpg", kind: .file)
+        for item in [direct, nested, other, hidden] { try catalog.insert(item) }
+        try catalog.trash([deleted])
+        try catalog.star([other.id], value: true)
+        var query = DriveQuery(folder: parent, search: " trip ")
+        #expect(query.results(in: catalog).count == 4)
+        query.searchInFolder = true
+        #expect(Set(query.results(in: catalog).map(\.id)) == [direct.id, nested.id])
+        query.search = " "
+        #expect(query.results(in: catalog).map(\.id) == [child, direct.id])
+        query.search = "trip"
+        query.section = .starred
+        #expect(query.results(in: catalog).map(\.id) == [other.id])
+    }
+
+    @Test func foldersWithExtensionsOnlyAppearInFolderAndAllFilters() {
+        for name in ["Trip.csv", "Notes.MD", "Project.pages", "Photos.atdlock", "Sunset.jpg", "Film.mp4"] {
+            let item = DriveItem(name: name, kind: .folder)
+            let filters = DriveFilter.allCases.filter { $0.matches(item) }
+            #expect(filters == [.all, .folders])
+            #expect(item.compactKindLabel == "Folder")
+        }
+        #expect(DriveFilter.documents.matches(DriveItem(name: "Trip.csv", kind: .file)))
+        #expect(DriveFilter.archives.matches(DriveItem(name: "Copy.ATDLOCK", kind: .file)))
+    }
+
+    @Test func narrowKindFallbackKeepsRecognizableExtensions() {
+        let examples = ["Trip.Csv": "CSV", "Read.me.md": "MD", "Track.mp3": "MP3", "Untitled": "File",
+                        "Mail.longunknownextension": "File", "Draft.???": "File", "Plan.📋": "File"]
+        for (name, short) in examples {
+            let item = DriveItem(name: name, kind: .file)
+            #expect(item.compactKindLabel == short)
+        }
+    }
+
+    @Test func narrowSizeFallbackUsesLocalizedByteUnitsAndKeepsLargerUnits() {
+        func file(_ size: Int64) -> DriveItem {
+            DriveItem(name: "Brief.txt", kind: .file, versions: [DriveVersion(size: size, blocks: [])])
+        }
+        for size: Int64 in [0, 1, 122, 999] {
+            let item = file(size)
+            #expect(item.compactSizeLabel(locale: Locale(identifier: "en_US")) == "\(size)B")
+            #expect(item.compactSizeLabel(locale: Locale(identifier: "fr_FR")) == "\(size)o")
+            #expect(item.displaySize == ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+        }
+        for item in [file(1_000), file(1_222), file(9_999), file(8_000_000), DriveItem(name: "Folder", kind: .folder)] {
+            #expect(item.compactSizeLabel() == item.displaySize)
+        }
+    }
+
+    @Test func detailFiltersCombineWithTypeAndResetWithoutChangingOrderOrScope() throws {
+        var catalog = DriveCatalog()
+        let parent = try catalog.createFolder(named: "Reports", parent: nil)
+        let large = DriveVersion(size: 10_000_000, blocks: [])
+        let small = DriveVersion(size: 9_999_999, blocks: [])
+        let report = DriveItem(parent: parent, name: "Annual.txt", kind: .file, versions: [large, small])
+        let image = DriveItem(parent: parent, name: "Annual.jpg", kind: .file, versions: [large])
+        for item in [report, image] { try catalog.insert(item) }
+        try catalog.star([image.id], value: true)
+        var query = DriveQuery(folder: parent, search: "Annual", filter: .documents, criterion: .versions,
+                               searchInFolder: true, sort: .size, ascending: false)
+        #expect(query.results(in: catalog).map(\.id) == [report.id])
+        query.criterion = .large
+        #expect(query.results(in: catalog).isEmpty)
+        query.filter = .all
+        #expect(query.results(in: catalog).map(\.id) == [image.id])
+        query.criterion = .starred
+        #expect(query.results(in: catalog).map(\.id) == [image.id])
+        query.clearFilters()
+        #expect(!query.hasFilters)
+        #expect(query.scopedFolder == parent)
+        #expect(query.term == "Annual")
+        #expect(query.results(in: catalog).map(\.id) == [image.id, report.id])
+    }
+
+    @Test func gridRangeFollowsVisibleOrderInEitherDirection() {
+        let items = (1...5).map { DriveItem(name: "\($0).txt", kind: .file) }
+        let anchor = items[2].id
+        let remaining: Set<UUID> = [items[1].id, items[3].id]
+        #expect(DriveGridRange.anchor(anchor, selected: remaining, in: items) == items[1].id)
+        #expect(DriveGridRange.anchor(items[3].id, selected: remaining, in: items) == items[3].id)
+        #expect(DriveGridRange.anchor(anchor, selected: [], in: items) == nil)
+        #expect(DriveGridRange.ids(from: anchor, through: items[4].id, in: items) == Set(items[2...].map(\.id)))
+        #expect(DriveGridRange.ids(from: anchor, through: items[1].id, in: items) == Set(items[1...2].map(\.id)))
+        #expect(DriveGridRange.ids(from: anchor, through: anchor, in: items) == [anchor])
+        #expect(DriveGridRange.ids(from: UUID(), through: anchor, in: items) == nil)
+    }
+
+    @MainActor @Test func groupSelectionSavesOncePreservesHistoryAndRejectsConflicts() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        let original = browser.catalog
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let reading = try #require(browser.visible.first { $0.name == "Reading list.md" })
+        let ids: Set<UUID> = [brief.id, reading.id]
+        browser.query.filter = .documents
+        browser.prepareGroup(ids)
+        @MainActor func finish() async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+            while browser.busy != nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+            #expect(browser.busy == nil)
+        }
+        browser.group(ids, in: nil, named: "Design")
+        try await finish()
+        #expect(browser.problem != nil)
+        #expect(try await library.disk.load() == original)
+        #expect(browser.dialog != nil)
+        browser.group(ids, in: nil, named: "Reference")
+        try await finish()
+        #expect(browser.problem == nil)
+        #expect(browser.dialog == nil)
+        #expect(browser.query.filter == .all)
+        let group = try #require(browser.selected)
+        #expect(group.name == "Reference")
+        let saved = try await library.disk.load()
+        #expect(saved.revision == original.revision + 1)
+        #expect(saved.items[brief.id]?.parent == group.id)
+        #expect(saved.items[brief.id]?.versions == brief.versions)
+        #expect(saved.items[reading.id]?.parent == group.id)
+        #expect(saved.items[reading.id]?.starred == true)
+        browser.query.search = "Project"
+        browser.prepareGroup(ids)
+        #expect(browser.dialog == nil)
+    }
+
+    @MainActor private func finishChange(_ browser: DriveBrowser) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(browser.busy == nil)
+        try #require(browser.problem == nil)
+    }
+
+    @MainActor @Test func quickLookLatestSpaceWinsAndRepeatedSpaceCloses() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+        let first = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let second = try #require(browser.visible.first { $0.name == "Reading list.md" })
+        browser.selection = [first.id]
+        browser.quickLook(first)
+        browser.quickLook(first)
+        try await finishChange(browser)
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+
+        browser.quickLook(first)
+        browser.selection = [second.id]
+        browser.selection = [first.id]
+        try await finishChange(browser)
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+
+        browser.quickLook(first)
+        browser.selection = [second.id]
+        browser.quickLook(second)
+        try await finishChange(browser)
+        let file = try #require(browser.preview)
+        let directory = try #require(browser.previewDirectory)
+        #expect(file.lastPathComponent == second.name)
+        #expect(try String(contentsOf: file, encoding: .utf8).contains("The Peregrine"))
+        browser.quickLook(second)
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+        #expect(!FileManager.default.fileExists(atPath: directory.path))
+
+        var unrelatedFinished = false
+        browser.run("Importing files") {
+            try Task.checkCancellation()
+            unrelatedFinished = true
+        }
+        browser.selection = [first.id]
+        #expect(!browser.quickLook(first))
+        try await finishChange(browser)
+        #expect(unrelatedFinished && browser.preview == nil)
+    }
+
+    @MainActor @Test func quickLookLatestSelectionRejectsALateReadAfterReturningToTheSameItem() async throws {
+        actor PausedRead: DriveStorage {
+            let disk: DiskDriveStorage
+            private var gate: CheckedContinuation<Void, Never>?
+            var waiting: Bool { gate != nil }
+            init(_ disk: DiskDriveStorage) { self.disk = disk }
+            func load() async throws -> DriveCatalog { try await disk.load() }
+            func get(_ block: DriveBlock) async throws -> Data {
+                await withCheckedContinuation { gate = $0 }
+                // Simulate a storage provider returning an error after cancellation.
+                throw DriveError.invalidBlock
+            }
+            func resume() { gate?.resume(); gate = nil }
+            func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                        progress: @escaping DriveProgress) async throws -> DriveCatalog { throw DriveError.cannotWrite }
+        }
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let source = PausedRead(library.disk)
+        let browser = DriveBrowser(storage: source, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+        let first = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let second = try #require(browser.visible.first { $0.name == "Reading list.md" })
+        browser.selection = [first.id]
+        browser.quickLook(first)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !(await source.waiting), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let waiting = await source.waiting
+        try #require(waiting)
+        browser.selection = [second.id]
+        browser.selection = [first.id]
+        await source.resume()
+        try await finishChange(browser)
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+        #expect(browser.selection == [first.id])
+    }
+
+    @MainActor @Test func trashReceiptRevealsTheSavedNameAndFolderAfterACollision() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        var catalog = try await library.disk.load()
+        let sketches = try #require(catalog.items.values.first { $0.name == "Sketches" })
+        try catalog.trash([sketches.id])
+        let replacement = try catalog.createFolder(named: sketches.name, parent: sketches.parent)
+        _ = try await library.disk.save(catalog)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.navigate(to: nil, section: .trash)
+        browser.query.search = "Sketch"
+        browser.selection = [sketches.id]
+        browser.trashOrRestore()
+        try await finishChange(browser)
+        let result = try #require(browser.hiddenResult)
+        #expect(result.kind == .restored && result.target.id == sketches.id)
+        #expect(result.target.name == "Sketches (2)")
+        #expect(result.target.parent == sketches.parent)
+        #expect(result.title(in: browser.catalog, root: "Files") == "Restored to Design")
+        #expect(browser.query.search == "Sketch" && browser.selection.isEmpty)
+        browser.navigate(to: result.target.parent, section: .files, selecting: result.target.id)
+        #expect(browser.selection == [sketches.id] && browser.hiddenResult == nil)
+        #expect(browser.catalog.items[replacement]?.name == "Sketches")
+    }
+
+    @MainActor @Test func delayedRestoreProtectsNewerSelectionsAndReportsOnlyHiddenItems() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        var catalog = try await library.disk.load()
+        let sketches = try #require(catalog.items.values.first { $0.name == "Sketches" })
+        let old = try #require(catalog.items.values.first { $0.name == "Old drafts" })
+        let design = try #require(sketches.parent)
+        try catalog.trash([sketches.id])
+        _ = try await library.disk.save(catalog)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.navigate(to: nil, section: .trash)
+        browser.selection = [old.id, sketches.id]
+        browser.trashOrRestore()
+        browser.navigate(to: nil, section: .files, selecting: design)
+        try await finishChange(browser)
+        #expect(browser.selection == [design])
+        #expect(browser.hiddenResult?.ids == [sketches.id])
+        #expect(browser.visible.contains { $0.id == old.id })
+        var updated = try await library.disk.load()
+        try updated.move([sketches.id], into: nil)
+        _ = try await library.disk.save(updated)
+        await browser.load()
+        #expect(browser.hiddenResult == nil && browser.selection == [design])
+    }
+
+    @MainActor @Test func failedRestoreDoesNotClaimSuccess() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.navigate(to: nil, section: .trash)
+        let old = try #require(browser.visible.first)
+        browser.selection = [old.id]
+        var changed = browser.catalog
+        _ = try changed.createFolder(named: "Another window", parent: nil)
+        _ = try await library.disk.save(changed)
+        browser.trashOrRestore()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(browser.problem == DriveError.conflict.localizedDescription)
+        #expect(browser.hiddenResult == nil && browser.selection == [old.id])
+    }
+
+    @MainActor @Test func renameKeepsSearchAndOffersTheSameItemWhenItStopsMatching() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.query.search = "design"
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+        browser.selection = [design.id]
+        browser.rename(design.id, to: "Design notes")
+        try await finishChange(browser)
+        #expect(browser.selected?.id == design.id)
+        #expect(browser.hiddenResult == nil)
+
+        browser.rename(design.id, to: "Plans")
+        try await finishChange(browser)
+        #expect(browser.query.search == "design")
+        #expect(browser.selection.isEmpty)
+        #expect(browser.hiddenResult?.kind == .renamed)
+        #expect(browser.hiddenResult?.target.name == "Plans")
+        browser.query.filter = .folders
+        let result = try #require(browser.hiddenResult)
+        #expect(result.kind == .renamed)
+        #expect(result.target.id == design.id)
+        browser.navigate(to: result.target.parent, section: .files, selecting: result.target.id)
+        #expect(browser.selected?.name == "Plans")
+        #expect(browser.hiddenResult == nil)
+    }
+
+    @MainActor @Test func renameRespectsTypeFiltersAndNewerSelections() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.query.filter = .documents
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let other = try #require(browser.visible.first { $0.name == "Reading list.md" })
+        browser.selection = [brief.id]
+        browser.rename(brief.id, to: "Project brief.png")
+        browser.selection = [other.id]
+        try await finishChange(browser)
+        #expect(browser.query.filter == .documents)
+        #expect(browser.selected?.id == other.id)
+        #expect(browser.hiddenResult?.target.id == brief.id)
+        browser.query.clearFilters()
+        #expect(browser.hiddenResult == nil)
+        #expect(browser.selected?.id == other.id)
+    }
+
+    @MainActor @Test func hiddenAdditionsRespectFiltersAndRefreshTheirTargets() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.query.filter = .documents
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        browser.selection = [brief.id]
+        browser.update("Creating folder", reveal: .added) { try [$0.createFolder(named: "Plans", parent: nil)] }
+        try await finishChange(browser)
+        let added = try #require(browser.hiddenResult?.target)
+        #expect(added.name == "Plans")
+        #expect(browser.selection == [brief.id])
+        #expect(browser.query.filter == .documents)
+        browser.query.clearFilters()
+        #expect(browser.hiddenResult == nil)
+        browser.query.filter = .folders
+        browser.saveText("draft", name: "Report.txt", id: nil)
+        try await finishChange(browser)
+        #expect(browser.hiddenResult?.target.name == "Report.txt")
+        browser.dismissResult()
+        #expect(browser.hiddenResult == nil)
+        browser.saveTextCopy("copy", name: "Report.txt")
+        try await finishChange(browser)
+        let copy = try #require(browser.hiddenResult?.target)
+        #expect(copy.name == "Report (2).txt")
+        #expect(browser.notice == nil)
+        var latest = try await library.disk.load()
+        try latest.move([copy.id], into: added.id)
+        _ = try await library.disk.save(latest)
+        await browser.load(synchronize: false)
+        #expect(browser.hiddenResult?.target.parent == added.id)
+        latest = try await library.disk.load()
+        try latest.trash([added.id])
+        _ = try await library.disk.save(latest)
+        await browser.load(synchronize: false)
+        #expect(browser.hiddenResult == nil)
+    }
+
+    @MainActor @Test func duplicateAndImportsReportOnlyHiddenRoots() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root.appendingPathComponent("Drive"), isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+        browser.query.search = "brief.txt"
+        let brief = try #require(browser.visible.first)
+        browser.selection = [brief.id]
+        browser.duplicate()
+        try await finishChange(browser)
+        #expect(browser.selection == [brief.id])
+        #expect(browser.hiddenResult?.target.name == "Project brief (2).txt")
+        browser.query.search = ""
+        #expect(browser.hiddenResult == nil)
+        let a = try directory.file("Alpha.png", bytes: Data([1]))
+        let z = try directory.file("Zebra.png", bytes: Data([2]))
+        let note = try directory.file("Notes.txt", bytes: Data([3]))
+        browser.query.filter = .documents
+        browser.importFiles([z, note, a])
+        try await finishChange(browser)
+        #expect(browser.selected?.name == "Notes.txt")
+        #expect(browser.hiddenResult?.ids.count == 2)
+        #expect(browser.hiddenResult?.target.name == "Alpha.png")
+        #expect(browser.notice == nil)
+        browser.query.clearFilters()
+        browser.selection = [design.id]
+        browser.importFiles([note], into: design.id)
+        try await finishChange(browser)
+        #expect(browser.selection == [design.id])
+        #expect(browser.hiddenResult?.target.parent == design.id)
+        #expect(browser.notice == nil)
+        browser.navigate(to: design.id, section: .files, selecting: browser.hiddenResult?.target.id)
+        #expect(browser.selected?.name == "Notes.txt")
+        #expect(browser.hiddenResult == nil)
+    }
+
+    @MainActor @Test func asyncAdditionsNeverOverrideNewerSelectionOrSearch() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+        // Change UI state before the queued main-actor task can start.
+        browser.saveText("hello", name: "Hello.txt", id: nil)
+        browser.selection = [design.id]
+        try await finishChange(browser)
+        #expect(browser.selection == [design.id])
+        #expect(browser.hiddenResult == nil)
+        browser.saveText("hi", name: "Hello again.txt", id: nil)
+        browser.query.search = "Hello"
+        try await finishChange(browser)
+        #expect(browser.query.search == "Hello")
+        #expect(browser.visible.count == 2)
+        #expect(browser.selection.isEmpty)
+        #expect(browser.hiddenResult == nil)
+        browser.query.search = ""
+        browser.saveText("latest", name: "Select me.txt", id: nil)
+        try await finishChange(browser)
+        #expect(browser.selected?.name == "Select me.txt")
+    }
+
+    @MainActor @Test func trashingOpenFolderOrAncestorRecoversWithoutResettingSearch() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        let original = browser.catalog
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+        let sketches = try #require(original.items.values.first { $0.name == "Sketches" })
+        let other = try #require(browser.visible.first { $0.id != design.id })
+        for target in [other, sketches, design] {
+            browser.navigate(to: sketches.id, section: .files)
+            browser.query.search = target.name
+            browser.query.sort = .size
+            browser.query.ascending = false
+            browser.query.filter = .folders
+            var expected = browser.query
+            if target != other { expected.folder = nil }
+            var draft = original
+            try draft.trash([target.id])
+            browser.apply(DriveChange(draft, []))
+            #expect(browser.query == expected)
+            browser.query.search = ""
+            browser.query.clearFilters()
+            #expect(browser.canAdd)
+            if target != other {
+                #expect(browser.visible.contains { $0.id == other.id })
+                _ = try draft.createFolder(named: "Recovered", parent: browser.query.folder)
+            }
+            await browser.load()
+        }
+    }
+
+    @MainActor @Test func refreshPrunesOnlyUnavailableFoldersAndPreservesForwardNavigation() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        let source = BrowserSource.global(.localDrive)
+        let session = BrowserSession(selectedSource: source)
+        func path(_ name: String) throws -> BrowserPath {
+            var result = BrowserPath(source: source)
+            result.driveFolder = try #require(browser.catalog.items.values.first { $0.name == name }?.id)
+            result.driveSection = DriveSection.files.rawValue
+            return result
+        }
+        let root = BrowserPath(source: source)
+        let design = try path("Design")
+        var sketches = try path("Sketches")
+        sketches.driveSelection = UUID()
+        let receipts = try path("Receipts")
+        var otherShare = design
+        otherShare.driveShareURI = "other"
+        for entry in [otherShare, root, design, sketches, receipts] { session.navigate(to: entry) }
+        session.goBack()
+        browser.navigate(to: sketches.driveFolder, section: .files)
+        browser.query.search = "Design"
+        var draft = browser.catalog
+        let ancestor = try #require(design.driveFolder)
+        try draft.trash([ancestor])
+        _ = try await library.disk.save(draft)
+        library.changed(nil)
+        await browser.refreshIfNeeded()
+        session.reconcileDriveFolders(in: browser.catalog)
+        #expect(browser.query.folder == nil)
+        #expect(browser.query.search == "Design")
+        #expect(session.path == root)
+        #expect(session.history == [root, otherShare, root, receipts])
+        session.goBack()
+        #expect(session.path == otherShare)
+        session.goForward()
+        #expect(session.path == root)
+        session.goForward()
+        #expect(session.path == receipts)
+        #expect(!session.canGoForward)
+    }
+
+    @MainActor @Test func syncRecoversAfterRemoteAncestorRemoval() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: true)
+        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(id: "did:plc:abcdefghijklmnopqrstuvwx", handle: "demo.example",
+                                           client: client, credentials: credentials, authMode: .publicOAuth)
+        let remote = DriveTestSpace().drive()
+        var draft = DriveCatalog()
+        let parent = try draft.createFolder(named: "Parent", parent: nil)
+        let child = try draft.createFolder(named: "Child", parent: parent)
+        var saved = try await remote.save(draft)
+        _ = try await library.replica(for: account.id).sync(with: remote, owner: account.id, enable: true)
+        let browser = DriveBrowser(storage: remote, library: library, account: account, queue: .inMemory())
+        await browser.load(synchronize: false)
+        browser.navigate(to: child, section: .files)
+        #expect(browser.query.folder == child)
+        try saved.trash([parent])
+        _ = try await remote.save(saved)
+        browser.sync()
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(browser.problem == nil)
+        #expect(browser.query.folder == nil)
+        #expect(browser.canAdd)
+    }
+
+    @MainActor @Test func enclosingFolderTargetsTheCurrentFolderOrOneVisibleResult() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+        let sketches = try #require(browser.catalog.items.values.first { $0.name == "Sketches" })
+        let site = try #require(browser.catalog.items.values.first { $0.name == "Site outline.md" })
+        browser.selection = [design.id]
+        #expect(browser.enclosingFolderChild == nil)
+        browser.navigate(to: sketches.id, section: .files)
+        #expect(browser.enclosingFolderChild?.id == sketches.id)
+        #expect(browser.breadcrumbChild(of: nil) == design.id)
+        #expect(browser.breadcrumbChild(of: design.id) == sketches.id)
+        #expect(browser.breadcrumbChild(of: sketches.id) == nil)
+        browser.query.search = "."
+        #expect(browser.enclosingFolderChild == nil)
+        browser.selection = [site.id]
+        #expect(browser.enclosingFolderChild?.parent == design.id)
+        #expect(browser.breadcrumbChild(of: nil) == nil)
+        browser.dialog = .goToFolder
+        #expect(browser.enclosingFolderChild == nil)
+        browser.dialog = nil
+        browser.preview = folder.root
+        #expect(browser.enclosingFolderChild == nil)
+        browser.preview = nil
+        browser.selection = Set(browser.visible.map(\.id))
+        #expect(browser.enclosingFolderChild == nil)
+        browser.navigate(to: nil, section: .trash)
+        browser.selection = Set(browser.visible.map(\.id))
+        #expect(browser.enclosingFolderChild == nil)
+    }
+
+    @MainActor @Test func driveKeyboardSearchSelectsTheFirstVisibleMatchWithoutOpeningIt() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        #expect(browser.selectFirstSearchResult() == nil)
+        browser.query.search = ".txt"
+        browser.query.filter = .documents
+        browser.query.ascending = false
+        let query = browser.query
+        let first = try #require(browser.visible.first)
+        #expect(first.name == "Project brief.txt")
+        browser.selection = Set(browser.visible.map(\.id))
+        #expect(browser.selectFirstSearchResult() == first.id)
+        #expect(browser.selection == [first.id])
+        #expect(browser.query == query)
+        #expect(browser.dialog == nil && browser.preview == nil)
+        browser.query.search = "missing sample"
+        #expect(browser.selectFirstSearchResult() == nil)
+        #expect(browser.selection.isEmpty)
+    }
+
+    @MainActor @Test func driveKeyboardOpenUsesOneCurrentVisibleItemAndRejectsStaleCommands() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        let session = BrowserSession(selectedSource: .global(.localDrive))
+        var opened: [String] = []
+        func action() -> DriveOpenAction? {
+            DriveOpenAction(model: browser, session: session) { opened.append($0.name) }
+        }
+        await browser.load()
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+        let file = try #require(browser.visible.first { $0.name == "Reading list.md" })
+        #expect(action() == nil)
+        browser.selection = [design.id]
+        let folderAction = try #require(action())
+        folderAction.perform()
+        browser.selection = [design.id, file.id]
+        #expect(action() == nil)
+        browser.selection = [file.id]
+        folderAction.perform()
+        let fileAction = try #require(action())
+        fileAction.perform()
+        session.isLocationPickerPresented = true
+        fileAction.perform()
+        #expect(action() == nil)
+        session.isLocationPickerPresented = false
+        browser.busy = "Importing"
+        #expect(action() == nil)
+        browser.busy = nil
+        browser.preview = folder.root
+        #expect(action() == nil)
+        browser.preview = nil
+        browser.dialog = .goToFolder
+        #expect(action() == nil)
+        browser.dialog = nil
+        session.selectSource(.global(.localStarred))
+        fileAction.perform()
+        browser.query.search = "Design"
+        browser.selection = [file.id]
+        #expect(action() == nil)
+        browser.navigate(to: nil, section: .trash)
+        browser.selection = [try #require(browser.visible.first).id]
+        #expect(action() == nil)
+        #expect(opened == ["Design", "Reading list.md"])
     }
 
     @MainActor @Test func driveCommandsReachOnlyTheWindowThatProvidesThem() async {
@@ -141,6 +994,183 @@ struct DriveExperienceTests {
         await #expect(throws: CancellationError.self) { try await operation.value }
         #expect(queue.job(id: jobID)?.state == .interrupted)
         #expect(!queue.canRetry(jobID: jobID))
+    }
+
+    @MainActor @Test func newTextDocumentClearsOnlyAnEarlierProblem() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.problem = "Earlier failure"
+        browser.newTextDocument()
+        #expect(browser.problem == nil)
+        guard case .document(nil, "") = browser.dialog else {
+            Issue.record("Expected a new blank document")
+            return
+        }
+        browser.problem = "Current failure"
+        browser.newTextDocument()
+        #expect(browser.problem == "Current failure")
+    }
+
+    @MainActor @Test func newDocumentsProtectNameChangesAndValidateTheFinalFilename() {
+        let draft = DriveTextDraft(item: nil, value: "")
+        #expect(!draft.changed && draft.canSave)
+        draft.name = "Trip notes"
+        #expect(draft.changed && draft.canSave)
+        #expect(draft.filename == "Trip notes.txt")
+        draft.name = "Trip.md"
+        #expect(draft.filename == "Trip.md")
+        for invalid in ["", " ", ".", "..", "Bad/name", "A:B", "Name\n", String(repeating: "x", count: 252)] {
+            draft.name = invalid
+            #expect(!draft.canSave && draft.changed)
+        }
+        draft.name = "Untitled.txt"
+        #expect(!draft.changed)
+        draft.text = "é"
+        #expect(draft.changed && draft.canSave)
+        draft.text = String(repeating: "é", count: 2 * 1024 * 1024)
+        #expect(draft.canSave)
+        draft.text.append("x")
+        #expect(!draft.canSave && draft.changed)
+    }
+
+    @MainActor @Test func draftChangesRespectSavedBytesAndUndo() {
+        let item = DriveItem(name: "Essay", kind: .file)
+        let draft = DriveTextDraft(item: item, value: "Café")
+        #expect(draft.filename == "Essay")
+        #expect(!draft.changed && !draft.canSave)
+        draft.text = "Cafe\u{301}"
+        #expect(draft.changed && draft.canSave)
+        draft.text = "Café"
+        #expect(!draft.changed && !draft.canSave)
+        draft.text = ""
+        #expect(draft.changed && draft.canSave)
+    }
+
+    @MainActor @Test func documentFindWrapsAndResetsAfterEditing() async throws {
+        let draft = DriveTextDraft(item: nil, value: "😀 first, FIRST")
+        draft.query = "first"
+        let first = try #require(await draft.find())
+        draft.query = "first" // TextField commits the same value on Return.
+        let second = try #require(await draft.find())
+        #expect(draft.text[first] == "first" && draft.text[second] == "FIRST")
+        #expect(await draft.find() == first)
+        #expect(await draft.find(backwards: true) == second)
+        #expect(!draft.changed)
+        draft.text = "x"
+        #expect(await draft.find() == nil && draft.noMatch)
+        draft.query = "X"
+        #expect(!draft.noMatch)
+        #expect(await draft.find() == draft.text.startIndex..<draft.text.endIndex)
+        draft.query = ""
+        #expect(await draft.find() == nil && !draft.noMatch)
+    }
+
+    @MainActor @Test func documentFindCountsBeforeSelectingAndFollowsTheKeyboard() async throws {
+        let draft = DriveTextDraft(item: nil, value: "📖 Field notes, FIELD guide, field")
+        draft.query = "field"
+        await draft.countMatches()
+        #expect(draft.findStatus == "3 matches")
+        #expect(draft.matchNumber == nil)
+        let last = try #require(await draft.find(backwards: true))
+        #expect(draft.text[last] == "field")
+        #expect(draft.findStatus == "3 of 3")
+        await draft.countMatches()
+        draft.query = "field"
+        let first = try #require(await draft.find())
+        #expect(draft.text[first] == "Field")
+        #expect(draft.findStatus == "1 of 3")
+        #expect(await draft.find(backwards: true) == last)
+        #expect(!draft.changed)
+    }
+
+    @MainActor @Test func documentFindInvalidatesRangesForByteChangesAndQueries() async throws {
+        let draft = DriveTextDraft(item: nil, value: "Café Café")
+        draft.query = "CAFÉ"
+        #expect(await draft.find() != nil)
+        draft.text = "Cafe\u{301} Cafe\u{301}"
+        #expect(draft.findStatus == nil && draft.matchNumber == nil)
+        let last = try #require(await draft.find(backwards: true))
+        #expect(draft.text[last].utf8.elementsEqual("Cafe\u{301}".utf8))
+        #expect(draft.findStatus == "2 of 2")
+        draft.query = "missing"
+        await draft.countMatches()
+        #expect(draft.findStatus == "No matches")
+        #expect(await draft.find() == nil)
+        draft.text += " missing"
+        await draft.countMatches()
+        #expect(draft.findStatus == "1 match")
+        draft.query = ""
+        await draft.countMatches()
+        #expect(draft.findStatus == nil && !draft.noMatch)
+    }
+
+    @MainActor @Test func documentFindOnlySelectsWholeCharacters() async throws {
+        let draft = DriveTextDraft(item: nil, value: "👩‍💻 👩 🇺🇸\r\n")
+        draft.query = "👩"
+        let standalone = try #require(await draft.find())
+        #expect(draft.text[standalone] == "👩")
+        #expect(draft.findStatus == "1 of 1")
+        for fragment in ["💻", "🇺", "\r", "\n"] {
+            draft.query = fragment
+            #expect(await draft.find() == nil)
+            #expect(draft.noMatch && draft.matchNumber == nil)
+        }
+        draft.query = "\r\n"
+        let newline = try #require(await draft.find())
+        #expect(draft.text[newline] == "\r\n")
+    }
+
+    @MainActor @Test func findKeepsEveryShortcutInOneDisplayPassAndDropsStaleSteps() {
+        let draft = DriveTextDraft(item: nil, value: "one two one")
+        draft.requestFind()
+        draft.query = "one"
+        draft.requestFind(.next)
+        draft.requestFind(.next)
+        draft.requestFind(.previous)
+        #expect(draft.takeFindActions() == [.show, .next, .next, .previous])
+        #expect(draft.takeFindActions().isEmpty)
+        draft.requestFind(.next)
+        draft.query = "two"
+        #expect(draft.takeFindActions().isEmpty)
+        draft.requestFind(.previous)
+        draft.text += " two"
+        #expect(draft.takeFindActions().isEmpty)
+        draft.requestFind(.next)
+        draft.endFind()
+        #expect(draft.takeFindActions().isEmpty)
+    }
+
+    @MainActor @Test func closingFindInvalidatesQueuedReturnsBeforeShowingTheSameQueryAgain() async throws {
+        let draft = DriveTextDraft(item: nil, value: "Field FIELD field")
+        draft.query = "field"
+        var visible = [String]()
+        let a = draft.navigateFind { visible.append(String(draft.text[$0])) }
+        let b = draft.navigateFind { visible.append(String(draft.text[$0])) }
+        draft.endFind()
+        let c = draft.navigateFind { visible.append(String(draft.text[$0])) }
+        let d = draft.navigateFind { visible.append(String(draft.text[$0])) }
+        for task in [a, b, c, d] { await task.value }
+        #expect(visible == ["Field", "FIELD"])
+        #expect(draft.findStatus == "2 of 3")
+        draft.endFind()
+        let next = try #require(await draft.find())
+        #expect(draft.text[next] == "field")
+        #expect(!draft.changed)
+    }
+
+    @MainActor @Test func documentFindCountLimitNeverTruncatesNavigation() async throws {
+        let draft = DriveTextDraft(item: nil, value: String(repeating: "a", count: 1_001) + "A")
+        draft.query = "a"
+        let last = try #require(await draft.find(backwards: true))
+        #expect(draft.text[last] == "A")
+        #expect(draft.findStatus?.contains("+") == true)
+        #expect(await draft.find()?.lowerBound == draft.text.startIndex)
+        draft.text = String(repeating: "a", count: 1_000)
+        #expect(await draft.find(backwards: true)?.upperBound == draft.text.endIndex)
+        #expect(draft.matchNumber == 1_000)
     }
 
     @MainActor @Test func secondWindowCannotReplaceAnOpenDraft() async throws {
@@ -335,5 +1365,96 @@ struct DriveExperienceTests {
         await browser.dismissDropped()
         #expect(browser.droppedNote == nil)
         #expect(try await replica.snapshot()?.dropped.isEmpty == true)
+    }
+}
+
+extension DriveExperienceTests {
+    @Test func documentIdentityKeepsHistoryOpenWhenStarChangesAndResetsForNewContents() {
+        let empty = DriveVersion(size: 0, blocks: [])
+        var item = DriveItem(name: "Notes.md", kind: .file, versions: [empty, DriveVersion(size: 0, blocks: [])])
+        let original = DriveInspectorDocumentID(item)
+        item.starred.toggle()
+        item.modified = .distantFuture
+        #expect(DriveInspectorDocumentID(item) == original)
+        item.name = "Notes.dat"
+        #expect(DriveInspectorDocumentID(item) != original)
+        item.name = "Notes.md"
+        item.versions.append(DriveVersion(size: 0, blocks: []))
+        #expect(DriveInspectorDocumentID(item) != original)
+    }
+
+    @Test func inspectorCountsCurrentListedBytesAndHistorySeparately() {
+        let folder = DriveItem(name: "Folder", kind: .folder)
+        let text = DriveItem(name: "Notes.txt", kind: .file,
+                             versions: [DriveVersion(size: 10, blocks: []), DriveVersion(size: 125, blocks: [])])
+        let summary = DriveInspectorSummary([folder, text])
+        #expect(summary.files == 1)
+        #expect(summary.folders == 1)
+        #expect(summary.bytes == 125)
+        #expect(summary.earlierVersions == 1)
+        #expect(DriveInspectorSummary([folder]).displaySize == "0 bytes")
+    }
+
+    @MainActor @Test func inspectorOnlyReadsLocalTextOutsideTrash() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        let disk = library.disk
+        let model = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        let version = DriveVersion(size: 0, blocks: [])
+        var item = DriveItem(name: "Notes.MD", kind: .file, versions: [version])
+        #expect(DriveTextPreview.localSource(for: item, in: model) === disk)
+        let other = DriveBrowser(storage: directory.disk, library: library, queue: .inMemory())
+        #expect(DriveTextPreview.localSource(for: item, in: other) == nil)
+        let remote = DriveBrowser(storage: DriveTestSpace().drive(), library: library, queue: .inMemory())
+        #expect(DriveTextPreview.localSource(for: item, in: remote) == nil)
+        let shared = DriveBrowser(storage: disk, library: library, queue: .inMemory(), readOnly: true)
+        #expect(DriveTextPreview.localSource(for: item, in: shared) == nil)
+        model.query.section = .trash
+        #expect(DriveTextPreview.localSource(for: item, in: model) == nil)
+        model.query.section = .files
+        item.trashedAt = Date()
+        #expect(DriveTextPreview.localSource(for: item, in: model) == nil)
+        item.trashedAt = nil
+        item.name = "Backup.atdlock"
+        #expect(DriveTextPreview.localSource(for: item, in: model) == nil)
+        #expect(await disk.inspectorPreview(version)?.text == "")
+    }
+
+    @Test func localPreviewChecksActualBytesAndDigestWithoutFollowingLinks() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let disk = directory.disk
+        let data = Data("# Current\n[link](https://example.invalid/)".utf8)
+        let key = try await disk.store(data)
+        let version = DriveVersion(size: Int64(data.count), blocks: [key])
+        #expect(await disk.inspectorPreview(version)?.text == String(decoding: data, as: UTF8.self))
+        let earlier = Data("Earlier".utf8)
+        let prior = DriveVersion(size: Int64(earlier.count), blocks: [try await disk.store(earlier)])
+        #expect(await disk.inspectorPreview(prior)?.text == "Earlier")
+        let missing = DriveVersion(size: 1, blocks: [DriveFormat.digest(Data([0]))])
+        #expect(await disk.inspectorPreview(missing) == nil)
+        let manager = FileManager.default
+        let diskRoot = await disk.root
+        let symlink = directory.root.appendingPathComponent("Alias")
+        try manager.createSymbolicLink(at: symlink, withDestinationURL: diskRoot)
+        #expect(await DiskDriveStorage(root: symlink).inspectorPreview(version) == nil)
+        let object = diskRoot.appendingPathComponent("Objects").appendingPathComponent(key)
+        try Data(repeating: 65, count: DriveTextPreview.maximumBytes + 1).write(to: object)
+        #expect(await disk.inspectorPreview(version) == nil)
+        try Data(repeating: 65, count: data.count).write(to: object)
+        #expect(await disk.inspectorPreview(version) == nil)
+        let target = try directory.file("target", bytes: data)
+        try manager.moveItem(at: object, to: directory.root.appendingPathComponent("bad-object"))
+        try manager.createSymbolicLink(at: object, withDestinationURL: target)
+        #expect(await disk.inspectorPreview(version) == nil)
+    }
+
+    @Test func localPreviewRejectsBinaryAndOversizedTextAndBoundsLayout() {
+        #expect(DriveTextPreview(data: Data([255])) == nil)
+        #expect(DriveTextPreview(data: Data([65, 0, 66])) == nil)
+        #expect(DriveTextPreview(data: Data(repeating: 65, count: DriveTextPreview.maximumBytes + 1)) == nil)
+        let long = DriveTextPreview(data: Data(repeating: 65, count: DriveTextPreview.maximumBytes))
+        #expect(long?.text == String(repeating: "A", count: 512) + "…")
     }
 }
