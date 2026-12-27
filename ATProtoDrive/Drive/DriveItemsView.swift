@@ -23,6 +23,14 @@ extension DriveItem {
 
     var displaySize: String { current.map { ByteCountFormatter.string(fromByteCount: $0.size, countStyle: .file) } ?? "—" }
 
+    // File-style formatting already switches to compact KB at 1,000 bytes.
+    // Below that threshold use the locale’s narrow byte unit when needed.
+    func compactSizeLabel(locale: Locale = .current) -> String {
+        guard let size = current?.size, size < 1_000 else { return displaySize }
+        return Measurement(value: Double(size), unit: UnitInformationStorage.bytes)
+            .formatted(.measurement(width: .narrow, usage: .asProvided).locale(locale))
+    }
+
     var canEditText: Bool {
         !isFolder && (current?.size ?? 0) <= 4 * 1024 * 1024 &&
             (contentType.conforms(to: .plainText) || ["md", "txt", "csv", "json", "log", "yaml", "toml"].contains(fileExtension))
@@ -166,8 +174,15 @@ extension DriveWorkspace {
                 .help(date.formatted(date: .complete, time: .standard))
             }.width(min: 100, ideal: 135, max: 220)
             TableColumn("Size", sortUsing: DriveOrder(field: .size)) { item in
-                Text(item.displaySize).monospacedDigit().lineLimit(1)
-                    .foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
+                let label = item.displaySize
+                ViewThatFits(in: .horizontal) {
+                    Text(verbatim: label).fixedSize()
+                    Text(verbatim: item.compactSizeLabel()).minimumScaleFactor(0.85)
+                }
+                .monospacedDigit().lineLimit(1).foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .help(label)
+                .accessibilityLabel(Text(verbatim: label))
             }.width(min: 60, ideal: 84, max: 124)
         }
         // Search adds a second line to file rows. Don't reuse AppKit's measured
