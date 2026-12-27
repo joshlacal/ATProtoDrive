@@ -3,6 +3,55 @@ import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// A preview and a save can finish in either order. Keep the save result
+/// separate, even when the preview changes the same file’s verification state.
+enum BlobDownloadFeedback: Equatable {
+    case tracking(UUID)
+    case saving
+    case saved(String)
+    case cancelled
+    case failed(String)
+    case cleared
+
+    /// Cancellation is visible in Activity before the network task unwinds.
+    /// Never infer success, failure or cancellation solely from a missing row.
+    @MainActor
+    func resolved(in queue: TransferQueue?) -> Self {
+        guard case .tracking(let id) = self else { return self }
+        guard let job = queue?.job(id: id) else { return .cleared }
+        switch job.state {
+        case .completed:
+            guard let file = job.destinationURL else { return .cleared }
+            return .saved(file.lastPathComponent)
+        case .cancelled: return .cancelled
+        case .failed: return .failed(job.errorMessage ?? "Try again.")
+        case .interrupted: return .failed(job.errorMessage ?? "The transfer was interrupted.")
+        default: return self
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .tracking: "Download in progress. See Activity for details."
+        case .saving: "Downloading…"
+        case .saved(let name): "Saved and verified at \(name)."
+        case .cancelled: "Download cancelled."
+        case .failed(let reason): "Download failed: \(reason)"
+        case .cleared: "Download history cleared. Check the destination before downloading again."
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .tracking, .saving: "arrow.down.circle"
+        case .saved: "checkmark.circle.fill"
+        case .cancelled: "xmark.circle"
+        case .failed: "exclamationmark.triangle.fill"
+        case .cleared: "info.circle"
+        }
+    }
+}
+
 private actor BlobVerificationCapture {
     private var result: BlobVerificationResult?
 
@@ -84,12 +133,17 @@ public struct BlobInspectorView: View {
     @Environment(BlobInventoryStore.self) private var inventory: BlobInventoryStore?
     @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
 
-    @State private var isLoadingPreview = false
+    @State private var previewID: UUID?
+    private var isLoadingPreview: Bool {
+        guard let previewID else { return false }
+        return session == nil || session?.publicFilePreview.pendingInspector == previewID
+    }
     @State private var isDownloading = false
+    @State private var downloadFeedback: BlobDownloadFeedback?
     // A task captures a value copy of the old view. A second look at A after
     // switching to B must not inherit A's outstanding panel or error.
     @State private var inspectionID = UUID()
-    @State private var quickLookURL: URL?
+    @State private var standalonePreviewURL: URL?
     @State private var previewResult: BlobPreviewResult?
     @State private var previewImage: NSImage?
     @State private var verifiedState: BlobVerificationState?
@@ -159,6 +213,13 @@ public struct BlobInspectorView: View {
                 }
                 actionBar
 
+                if let feedback = downloadFeedback?.resolved(in: transferQueue) {
+                    Label(feedback.message, systemImage: feedback.symbol)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+
                 if isLoadingPreview || previewImage != nil || previewResult != nil || errorMessage != nil || statusMessage != nil {
                     previewSection
                 }
@@ -209,7 +270,10 @@ public struct BlobInspectorView: View {
             .padding(16)
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .quickLookPreview($quickLookURL)
+        .background {
+            // In a Files window the table presents Quick Look for both views.
+            if session == nil { Color.clear.quickLookPreview($standalonePreviewURL) }
+        }
         .onDisappear { resetTransientState() }
         .onChange(of: blob.id) { _, _ in
             resetTransientState()
@@ -218,7 +282,7 @@ public struct BlobInspectorView: View {
         .onChange(of: references) { referenceStart = 0 }
         .onChange(of: effectiveVerification) { _, state in
             if case .failed = state {
-                quickLookURL = nil
+                standalonePreviewURL = nil
                 previewImage = nil
                 previewResult = nil
                 verifiedByteCount = nil
@@ -265,7 +329,7 @@ public struct BlobInspectorView: View {
                 Button {
                     downloadBlob()
                 } label: {
-                    Label(isDownloading ? "Downloading…" : "Download…", systemImage: "arrow.down.circle")
+                    Label("Download…", systemImage: "arrow.down.circle")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -368,22 +432,30 @@ public struct BlobInspectorView: View {
     }
 
     private func previewBlob() {
-        guard isPublicBlob, !isLoadingPreview else { return }
+        guard isPublicBlob, !isActiveDownloadOnly, !isLoadingPreview else { return }
+        let id: UUID
+        if let session {
+            guard inventory != nil,
+                  let next = session.publicFilePreview.beginInspector(blob, in: session) else { return }
+            id = next
+        } else {
+            id = UUID()
+        }
         let locator = blob.locator
         let mimeType = blob.mimeType
         let service = BlobFileActions(service: payloadService, inventory: inventory)
         let request = inspectionID
 
         let check = session?.beginInspectorCheck(for: locator)
-        isLoadingPreview = true
+        previewID = id
         errorMessage = nil
         statusMessage = nil
 
         Task {
             defer {
                 session?.finishInspectorCheck(check, in: inventory)
-                if inspectionID == request {
-                    isLoadingPreview = false
+                if inspectionID == request, previewID == id {
+                    previewID = nil
                 }
             }
             do {
@@ -391,23 +463,29 @@ public struct BlobInspectorView: View {
                     for: locator,
                     mimeType: mimeType
                 )
-                guard inspectionID == request else { return }
-                if let session, !session.isInspectorPresented || session.inspectedFile != locator { return }
+                guard inspectionID == request, previewID == id, isLoadingPreview else { return }
+                let effectiveMIME = result.contentType ?? mimeType
+                let loadedImage = BlobPayloadService.isInlinePreviewableImage(mimeType: effectiveMIME)
+                    ? NSImage(contentsOf: result.fileURL) : nil
+                if let session, let inventory {
+                    guard session.publicFilePreview.finish(
+                        id, file: result.fileURL, in: session, store: inventory, inline: loadedImage != nil
+                    ) else { return }
+                } else if loadedImage == nil {
+                    standalonePreviewURL = result.fileURL
+                }
                 previewResult = result
                 verifiedState = result.verification.state
                 verifiedByteCount = result.verification.byteCount
-
-                let effectiveMIME = result.contentType ?? mimeType
-                if BlobPayloadService.isInlinePreviewableImage(mimeType: effectiveMIME),
-                   let loadedImage = NSImage(contentsOf: result.fileURL) {
-                    previewImage = loadedImage
+                previewImage = loadedImage
+                if loadedImage != nil {
                     statusMessage = "Loaded verified inline preview."
-                } else {
-                    previewImage = nil
-                    quickLookURL = result.fileURL
                 }
             } catch {
-                guard inspectionID == request else { return }
+                guard inspectionID == request, previewID == id else { return }
+                if let session, let inventory {
+                    guard session.publicFilePreview.finish(id, file: nil, in: session, store: inventory) else { return }
+                }
                 let message = error.localizedDescription
                 errorMessage = message
                 if case BlobPayloadError.cidDigestMismatch = error {
@@ -438,8 +516,7 @@ public struct BlobInspectorView: View {
 
             guard inspectionID == request else { return }
             isDownloading = true
-            errorMessage = nil
-            statusMessage = nil
+            downloadFeedback = .saving
             defer {
                 if inspectionID == request {
                     isDownloading = false
@@ -451,35 +528,22 @@ public struct BlobInspectorView: View {
                 let jobID = service.enqueueDownload(locator, title: suggestedFilename, to: destinationURL, in: queue) {
                     await verificationCapture.set($0)
                 }
-                statusMessage = "Download queued in Activity."
+                let tracking = BlobDownloadFeedback.tracking(jobID)
+                downloadFeedback = tracking
                 await queue.waitForJob(id: jobID)
                 guard inspectionID == request else { return }
-                if let job = queue.job(id: jobID) {
-                    switch job.state {
-                    case .completed:
-                        if let captured = await verificationCapture.get() {
-                            guard inspectionID == request else { return }
-                            verifiedState = captured.state
-                            verifiedByteCount = captured.byteCount
-                        } else {
-                            verifiedByteCount = job.bytesCompleted
-                        }
-                        statusMessage = "Saved and verified at \(destinationURL.lastPathComponent)."
-                    case .failed:
-                        let message = job.errorMessage ?? "Download failed."
-                        errorMessage = message
-                        if message.localizedStandardContains("CID verification failed") {
-                            verifiedState = .failed(reason: message)
-                        }
-                        statusMessage = nil
-                    case .cancelled:
-                        statusMessage = "Download cancelled."
-                    case .interrupted:
-                        errorMessage = job.errorMessage ?? "Download interrupted."
-                        statusMessage = nil
-                    default:
-                        break
+                let result = tracking.resolved(in: queue)
+                downloadFeedback = result
+                switch result {
+                case .saved:
+                    if let captured = await verificationCapture.get() {
+                        guard inspectionID == request else { return }
+                        verifiedState = captured.state
+                        verifiedByteCount = captured.byteCount
                     }
+                case .failed(let message) where message.localizedStandardContains("CID verification failed"):
+                    verifiedState = .failed(reason: message)
+                default: break
                 }
             } else {
                 do {
@@ -487,11 +551,11 @@ public struct BlobInspectorView: View {
                     guard inspectionID == request else { return }
                     verifiedState = result.verification.state
                     verifiedByteCount = result.verification.byteCount
-                    statusMessage = "Saved and verified at \(destinationURL.lastPathComponent)."
+                    downloadFeedback = .saved(destinationURL.lastPathComponent)
                 } catch {
                     guard inspectionID == request else { return }
                     let message = error.localizedDescription
-                    errorMessage = message
+                    downloadFeedback = error is CancellationError ? .cancelled : .failed(message)
                     if case BlobPayloadError.cidDigestMismatch = error {
                         verifiedState = .failed(reason: message)
                     }
@@ -515,9 +579,13 @@ public struct BlobInspectorView: View {
 
     private func resetTransientState() {
         inspectionID = UUID()
-        quickLookURL = nil
-        isLoadingPreview = false
+        if let previewID, session?.publicFilePreview.pendingInspector == previewID {
+            session?.publicFilePreview.dismissInspector()
+        }
+        standalonePreviewURL = nil
+        previewID = nil
         isDownloading = false
+        downloadFeedback = nil
         previewResult = nil
         previewImage = nil
         verifiedState = nil
