@@ -232,7 +232,7 @@ struct BlobInventoryStoreTests {
         let item = try #require(store.blob(for: locator))
         let token = try #require(preview.begin(item, in: session))
         let actions = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
-            BlobPayloadResponse(data: bytes)
+            BlobPayloadResponse(data: bytes, contentType: "text/plain")
         }, inventory: store)
         let local = try await actions.materializePreview(for: locator, mimeType: "text/plain")
         session.replaceSelection(with: [])
@@ -249,7 +249,7 @@ struct BlobInventoryStoreTests {
         #expect(preview.url == nil)
     }
 
-    @Test("Space does not start a preview for download-only content", arguments: ["image/svg+xml", "text/html"])
+    @Test("Space does not start a preview for download-only content", arguments: ["image/svg+xml", "text/html", "application/x-sh", "application/zip"])
     func quickLookSkipsDownloadOnly(type: String) {
         let scope = ResolvedRepository.fixture.scope
         let session = BrowserSession()
@@ -338,7 +338,7 @@ struct BlobInventoryStoreTests {
         session.replaceSelection(with: [.blob(locator)])
         #expect(!session.retainFilteredInspectorFile(in: store))
         let actions = BlobFileActions(service: BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
-            BlobPayloadResponse(data: bytes)
+            BlobPayloadResponse(data: bytes, contentType: "text/plain")
         }, inventory: store)
         let check = try #require(session.beginInspectorCheck(for: locator))
         _ = try await actions.materializePreview(for: locator, mimeType: nil)
@@ -571,7 +571,10 @@ struct BlobInventoryStoreTests {
             let gate = DeferredBlobService()
             let service = BlobPayloadService(previewRootDirectory: folder.root) { _, _ in
                 _ = try await gate.listBlobs(in: repository, cursor: nil, limit: 1)
-                return BlobPayloadResponse(data: check == .mismatch ? Data("different".utf8) : bytes)
+                return BlobPayloadResponse(
+                    data: check == .mismatch ? Data("different".utf8) : bytes,
+                    contentType: "text/plain"
+                )
             }
             let actions = BlobFileActions(service: service, inventory: store)
             let target = check == .otherServer ? BlobLocator(scope: other, cid: locator.cid) : locator

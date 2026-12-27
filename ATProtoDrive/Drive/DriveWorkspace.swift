@@ -38,6 +38,21 @@ struct DriveWorkspace: View {
     @State private var unlockCode = LabyrinthRecoveryCode()
     @State private var unlockValidationMessage: String?
 
+    @discardableResult
+    nonisolated static func copyRecoveryCode(
+        _ code: String,
+        clearAfter: TimeInterval = SecurePasteboard.defaultClearDelay,
+        pasteboard: any PasteboardWriting = AppKitPasteboard(),
+        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
+    ) -> Int? {
+        SecurePasteboard.copySecret(
+            code,
+            clearAfter: clearAfter,
+            pasteboard: pasteboard,
+            schedule: schedule
+        )
+    }
+
     init(session: BrowserSession, refreshToken: Int, storage: any DriveStorage,
          library: DriveLibrary, queue: TransferQueue, account: AccountStore.Account? = nil, readOnly: Bool = false) {
         self.init(session: session, refreshToken: refreshToken,
@@ -352,7 +367,6 @@ struct DriveWorkspace: View {
                                 .frame(maxWidth: 400)
                         }
                     }
-
                     VStack(spacing: 10) {
                         Picker("Storage protection", selection: $encryptOnSetup) {
                             Text("End-to-end encrypted with Labyrinth").tag(true)

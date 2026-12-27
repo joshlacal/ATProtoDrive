@@ -314,6 +314,21 @@ struct LabyrinthRecoveryCardView: View {
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
 
+    @discardableResult
+    nonisolated static func copyRecoveryCode(
+        _ code: String,
+        clearAfter: TimeInterval = TimeInterval(DriveCodeCopyFeedback.lifetime),
+        pasteboard: any PasteboardWriting = AppKitPasteboard(),
+        schedule: SecurePasteboard.Scheduler = SecurePasteboard.defaultScheduler
+    ) -> Int? {
+        SecurePasteboard.copySecret(
+            code,
+            clearAfter: clearAfter,
+            pasteboard: pasteboard,
+            schedule: schedule
+        )
+    }
+
     var isReady: Bool {
         hasRecordedCard && challenge.isSatisfied(first: firstAnswer, second: secondAnswer)
     }
@@ -356,8 +371,9 @@ struct LabyrinthRecoveryCardView: View {
                         copyFeedback.generation == nil ? "Copy Code" : "Copied",
                         systemImage: copyFeedback.generation == nil ? "doc.on.doc" : "checkmark"
                     ) {
-                        if PasteboardHelper.copyString(code.groupedHyphenated) {
-                            copyFeedback.record(NSPasteboard.general.changeCount)
+                        let generation = Self.copyRecoveryCode(code.groupedHyphenated)
+                        copyFeedback.record(generation)
+                        if generation != nil {
                             hasRecordedCard = true
                             savedConfirmation = "Copied to clipboard"
                         }
