@@ -382,6 +382,22 @@ protocol DriveVaultKeyStore: Sendable {
     func removeAllRecoveryCodes() throws
 }
 
+extension DriveVaultKeyStore {
+    /// Fail-closed check before reading any local plaintext cache or replica.
+    /// Throws `DriveError.vaultLocked` when this Mac knows the Space is encrypted
+    /// (or upgrading) and has no recovery code in Keychain, or propagates
+    /// `DriveKeychainError` when Keychain state or recovery code cannot be read.
+    func requireNotLocked(for spaceURI: String) throws {
+        guard !spaceURI.isEmpty else { return }
+        let state = try vaultState(for: spaceURI)
+        if state == .encrypted || state == .upgrading {
+            guard try recoveryCode(for: spaceURI) != nil else {
+                throw DriveError.vaultLocked
+            }
+        }
+    }
+}
+
 struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
     static let service = "blue.catbird.atprotodrive.vault.v2"
     static let stateService = "blue.catbird.atprotodrive.vault-state.v2"
