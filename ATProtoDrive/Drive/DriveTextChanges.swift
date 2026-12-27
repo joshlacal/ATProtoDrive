@@ -16,6 +16,25 @@ struct DriveTextChanges: Sendable {
         let text: String
         let ending: String
 
+        fileprivate var endingChanged = false
+        fileprivate var alternateSpelling: String?
+
+        var endingName: String {
+            switch ending {
+            case "\r\n": return "Carriage return and line feed"
+            case "\n": return "Line feed"
+            case "\r": return "Carriage return"
+            case "\u{2028}": return "Line separator"
+            case "\u{2029}": return "Paragraph separator"
+            default: return "No line ending"
+            }
+        }
+
+        var annotation: String? {
+            let parts = [endingChanged ? endingName : nil, alternateSpelling].compactMap { $0 }
+            return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        }
+
         var added: Bool { previousLine == nil }
         var removed: Bool { currentLine == nil }
         var changed: Bool { added || removed }
@@ -39,6 +58,39 @@ struct DriveTextChanges: Sendable {
     let removals: Int
     let changedBlocks: [Int]
     let whitespaceOnly: Bool
+    let hasSpacingEdits: Bool
+
+    /// Pair lines within a single edit, never across unchanged context. Grouping
+    /// uses Swift's canonical text equality, while the actual diff uses exact bytes.
+    private static func explainHiddenChanges(in rows: inout [Row], blocks: [Int]) -> Bool {
+        var spacing = false
+        for start in blocks {
+            let changed = rows.indices[start...].prefix { rows[$0].changed }
+            let groups = Dictionary(grouping: changed) { index in
+                rows[index].text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            }
+            for group in groups.values {
+                let removed = group.filter { rows[$0].removed }
+                let added = group.filter { rows[$0].added }
+                for (left, right) in zip(removed, added) {
+                    let old = rows[left]
+                    let new = rows[right]
+                    if old.ending != new.ending {
+                        rows[left].endingChanged = true
+                        rows[right].endingChanged = true
+                    }
+                    if old.text != new.text {
+                        spacing = true
+                    } else if let different = zip(old.text.unicodeScalars, new.text.unicodeScalars)
+                        .first(where: { $0 != $1 }) {
+                        rows[left].alternateSpelling = String(format: "U+%04X", different.0.value)
+                        rows[right].alternateSpelling = String(format: "U+%04X", different.1.value)
+                    }
+                }
+            }
+        }
+        return spacing
+    }
 
     /// Limit both the longest line rendered by Text and the worst case for
     /// CollectionDifference. Never compare only a prefix when either bound fails.
@@ -106,6 +158,7 @@ struct DriveTextChanges: Sendable {
                 right += 1
             }
         }
+        hasSpacingEdits = Self.explainHiddenChanges(in: &rows, blocks: blocks)
         self.rows = rows
         insertions = added.count
         removals = removed.count
