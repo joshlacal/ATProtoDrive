@@ -13,6 +13,98 @@ private actor TransportCallRecorder {
     }
 }
 
+private enum StubBlobProtocolAction: Sendable {
+    case redirect(statusCode: Int, location: String)
+    case response(statusCode: Int, headers: [String: String], chunks: [Data])
+}
+
+private final class StubBlobURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let state = OSAllocatedUnfairLock(
+        initialState: (
+            routes: [String: StubBlobProtocolAction](),
+            recordedRequests: [String: [URLRequest]]()
+        )
+    )
+
+    static func register(routeKey: String, action: StubBlobProtocolAction) {
+        state.withLock { $0.routes[routeKey] = action }
+    }
+
+    static func clear(routeKeys: [String]) {
+        state.withLock { s in
+            for key in routeKeys {
+                s.routes.removeValue(forKey: key)
+                s.recordedRequests.removeValue(forKey: key)
+            }
+        }
+    }
+
+    static func recordedRequests(for routeKey: String) -> [URLRequest] {
+        state.withLock { $0.recordedRequests[routeKey] ?? [] }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+
+        let key = url.absoluteString
+        let action: StubBlobProtocolAction? = Self.state.withLock { s in
+            s.recordedRequests[key, default: []].append(request)
+            return s.routes[key]
+        }
+
+        guard let action else {
+            client?.urlProtocol(self, didFailWithError: URLError(.fileDoesNotExist))
+            return
+        }
+
+        switch action {
+        case .redirect(let statusCode, let location):
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Location": location]
+            )!
+            guard let nextURL = URL(string: location, relativeTo: url)?.absoluteURL else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                return
+            }
+            var redirectedRequest = request
+            redirectedRequest.url = nextURL
+            redirectedRequest.setValue("Bearer leaked-token", forHTTPHeaderField: "Authorization")
+            redirectedRequest.setValue("dpop-proof", forHTTPHeaderField: "DPoP")
+            redirectedRequest.setValue("sid=leaked", forHTTPHeaderField: "Cookie")
+            client?.urlProtocol(self, wasRedirectedTo: redirectedRequest, redirectResponse: response)
+
+        case .response(let statusCode, let headers, let chunks):
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            for chunk in chunks {
+                client?.urlProtocol(self, didLoad: chunk)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+        }
+    }
+
+    override func stopLoading() {}
+}
+
 @Suite("Blob payload service")
 struct BlobPayloadServiceTests {
     private static func sha256Hex(_ data: Data) -> String {
@@ -252,5 +344,233 @@ struct BlobPayloadServiceTests {
             )
         }
         #expect(await recorder.urls.isEmpty)
+    }
+
+    @Test(arguments: [
+        "http://pds.example.com",
+        "http://localhost:2583",
+        "https://localhost:2583",
+        "https://127.0.0.1",
+        "https://[::1]",
+        "https://169.254.169.254",
+        "https://10.0.0.1",
+        "https://192.168.1.1",
+        "https://node.local",
+        "https://auth.internal",
+        "https://mesh.alt",
+        "https://router.in-addr.arpa",
+        "https://hidden.onion",
+        "https://identity.test",
+        "https://user:pass@pds.example.com",
+        "https://pds.example.com/subpath"
+    ])
+    func buildPublicGetBlobURLRejectsPlaintextHTTPAndDisallowedHosts(rawPDS: String) throws {
+        let pdsURL = try #require(URL(string: rawPDS))
+        #expect(throws: BlobPayloadError.invalidPDSURL(pdsURL.absoluteString)) {
+            _ = try BlobPayloadService.buildPublicGetBlobURL(
+                did: "did:plc:alice123",
+                pdsURL: pdsURL,
+                cid: "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+            )
+        }
+    }
+
+    @Test("buildPublicGetBlobURL canonicalizes HTTPS origins and allows localhost HTTP only in dev mode")
+    func buildPublicGetBlobURLCanonicalizationAndDevLocalhost() throws {
+        let upperPDS = try #require(URL(string: "https://PDS.EXAMPLE.COM:443/"))
+        let canonical = try BlobPayloadService.buildPublicGetBlobURL(
+            did: "did:plc:alice123",
+            pdsURL: upperPDS,
+            cid: "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+        )
+        #expect(
+            canonical.absoluteString
+                == "https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=did:plc:alice123&cid=bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+        )
+
+        let localhostPDS = try #require(URL(string: "http://localhost:2583/"))
+        let devURL = try BlobPayloadService.buildPublicGetBlobURL(
+            did: "did:plc:alice123",
+            pdsURL: localhostPDS,
+            cid: "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
+            allowLocalhostDevelopment: true
+        )
+        #expect(
+            devURL.absoluteString
+                == "http://localhost:2583/xrpc/com.atproto.sync.getBlob?did=did:plc:alice123&cid=bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku"
+        )
+    }
+
+    @Test("live anonymous transport blocks disallowed redirects, enforces hop caps, and strips headers")
+    func liveAnonymousTransportRedirectPolicy() async throws {
+        let config = AnonymousHTTPTransport.makeEphemeralConfiguration(
+            protocolClasses: [StubBlobURLProtocol.self]
+        )
+
+        let downgradeSource = "https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=did:plc:a&cid=downgrade"
+        let ipSource = "https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=did:plc:a&cid=ipredirect"
+        let internalSource = "https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=did:plc:a&cid=internal"
+        let hop1 = "https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=did:plc:a&cid=hop1"
+        let hop2 = "https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=did:plc:a&cid=hop2"
+        let hop3 = "https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=did:plc:a&cid=hop3"
+        let hop4 = "https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=did:plc:a&cid=hop4"
+        let rebindSource = "https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=did:plc:a&cid=rebind"
+        let rebindTarget = "https://rebind.example.com/blob"
+        let cleanSource = "https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=did:plc:a&cid=clean"
+        let cleanTarget = "https://cdn.example.com/blob-clean"
+
+        let keys = [
+            downgradeSource, ipSource, internalSource,
+            hop1, hop2, hop3, hop4,
+            rebindSource, rebindTarget,
+            cleanSource, cleanTarget
+        ]
+        defer { StubBlobURLProtocol.clear(routeKeys: keys) }
+
+        StubBlobURLProtocol.register(
+            routeKey: downgradeSource,
+            action: .redirect(statusCode: 302, location: "http://pds.example.com/downgraded")
+        )
+        StubBlobURLProtocol.register(
+            routeKey: ipSource,
+            action: .redirect(statusCode: 302, location: "https://127.0.0.1/secret")
+        )
+        StubBlobURLProtocol.register(
+            routeKey: internalSource,
+            action: .redirect(statusCode: 302, location: "https://auth.internal/secret")
+        )
+        StubBlobURLProtocol.register(routeKey: hop1, action: .redirect(statusCode: 302, location: hop2))
+        StubBlobURLProtocol.register(routeKey: hop2, action: .redirect(statusCode: 302, location: hop3))
+        StubBlobURLProtocol.register(routeKey: hop3, action: .redirect(statusCode: 302, location: hop4))
+        StubBlobURLProtocol.register(
+            routeKey: hop4,
+            action: .response(statusCode: 200, headers: [:], chunks: [Data("ok".utf8)])
+        )
+        StubBlobURLProtocol.register(
+            routeKey: rebindSource,
+            action: .redirect(statusCode: 302, location: rebindTarget)
+        )
+        StubBlobURLProtocol.register(
+            routeKey: rebindTarget,
+            action: .response(statusCode: 200, headers: [:], chunks: [Data("should-not-load".utf8)])
+        )
+        StubBlobURLProtocol.register(
+            routeKey: cleanSource,
+            action: .redirect(statusCode: 302, location: cleanTarget)
+        )
+        StubBlobURLProtocol.register(
+            routeKey: cleanTarget,
+            action: .response(
+                statusCode: 200,
+                headers: ["Content-Type": "application/octet-stream"],
+                chunks: [Data("verified-redirect".utf8)]
+            )
+        )
+
+        let transport = BlobPayloadService.makeLiveAnonymousTransport(
+            allowLocalhostDevelopment: false,
+            maxBytes: 1024,
+            maxRedirectHops: 2,
+            dnsResolver: { host in
+                if host == "rebind.example.com" {
+                    return ["10.0.0.42"]
+                }
+                return ["93.184.216.34"]
+            },
+            sessionConfiguration: config
+        )
+
+        for blocked in [downgradeSource, ipSource, internalSource, hop1, rebindSource] {
+            await #expect(throws: BlobPayloadError.self) {
+                _ = try await transport(URL(string: blocked)!) { _, _ in }
+            }
+        }
+        #expect(StubBlobURLProtocol.recordedRequests(for: rebindTarget).isEmpty)
+
+        // Allowed redirect succeeds and sends no Authorization / DPoP / Cookie headers
+        let allowed = try await transport(URL(string: cleanSource)!) { _, _ in }
+        #expect(allowed.data == Data("verified-redirect".utf8))
+        let targetRequests = StubBlobURLProtocol.recordedRequests(for: cleanTarget)
+        #expect(targetRequests.count == 1)
+        #expect(targetRequests[0].value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(targetRequests[0].value(forHTTPHeaderField: "DPoP") == nil)
+        #expect(targetRequests[0].value(forHTTPHeaderField: "Cookie") == nil)
+    }
+
+    @Test("live anonymous transport streams with progress and aborts oversized Content-Length or streamed bodies")
+    func liveAnonymousTransportStreamingAndSizeCap() async throws {
+        let config = AnonymousHTTPTransport.makeEphemeralConfiguration(
+            protocolClasses: [StubBlobURLProtocol.self]
+        )
+
+        let streamingURL = "https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=did:plc:a&cid=streamok"
+        let headerCapURL = "https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=did:plc:a&cid=headercap"
+        let streamCapURL = "https://pds.example.com/xrpc/com.atproto.sync.getBlob?did=did:plc:a&cid=streamcap"
+        let keys = [streamingURL, headerCapURL, streamCapURL]
+        defer { StubBlobURLProtocol.clear(routeKeys: keys) }
+
+        let chunk = Data(repeating: 0xAB, count: 40_000)
+        let fullPayload = chunk + chunk + chunk // 120_000 bytes
+        StubBlobURLProtocol.register(
+            routeKey: streamingURL,
+            action: .response(
+                statusCode: 200,
+                headers: [
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": "\(fullPayload.count)"
+                ],
+                chunks: [chunk, chunk, chunk]
+            )
+        )
+        StubBlobURLProtocol.register(
+            routeKey: headerCapURL,
+            action: .response(
+                statusCode: 200,
+                headers: ["Content-Length": "4096"],
+                chunks: [Data(repeating: 0x01, count: 64)]
+            )
+        )
+        StubBlobURLProtocol.register(
+            routeKey: streamCapURL,
+            action: .response(
+                statusCode: 200,
+                headers: [:],
+                chunks: [
+                    Data(repeating: 0x02, count: 200),
+                    Data(repeating: 0x03, count: 200)
+                ]
+            )
+        )
+
+        // Incremental progress during bounded streaming
+        let streamTransport = BlobPayloadService.makeLiveAnonymousTransport(
+            allowLocalhostDevelopment: false,
+            maxBytes: 256_000,
+            dnsResolver: { _ in ["93.184.216.34"] },
+            sessionConfiguration: config
+        )
+        let progressEvents = OSAllocatedUnfairLock(initialState: [(Int64, Int64?)]())
+        let streamed = try await streamTransport(URL(string: streamingURL)!) { done, total in
+            progressEvents.withLock { $0.append((done, total)) }
+        }
+        #expect(streamed.data == fullPayload)
+        let recorded = progressEvents.withLock { $0 }
+        #expect(recorded.count >= 3)
+        #expect(recorded.last?.0 == Int64(fullPayload.count))
+        #expect(recorded.last?.1 == Int64(fullPayload.count))
+
+        // Typed payloadTooLarge error on Content-Length pre-check and on unbounded stream
+        let tightTransport = BlobPayloadService.makeLiveAnonymousTransport(
+            allowLocalhostDevelopment: false,
+            maxBytes: 256,
+            dnsResolver: { _ in ["93.184.216.34"] },
+            sessionConfiguration: config
+        )
+        await #expect(throws: BlobPayloadError.payloadTooLarge(maxBytes: 256)) {
+            _ = try await tightTransport(URL(string: headerCapURL)!) { _, _ in }
+        }
+        await #expect(throws: BlobPayloadError.payloadTooLarge(maxBytes: 256)) {
+            _ = try await tightTransport(URL(string: streamCapURL)!) { _, _ in }
+        }
     }
 }

@@ -1,0 +1,572 @@
+import Darwin
+import Foundation
+import os
+
+/// Resolves a hostname to its IPv4/IPv6 string representations (e.g. `"93.184.216.34"`, `"2606:2800:220:1:248:1893:25c8:1946"`).
+public typealias HostIPAddressResolver = @Sendable (_ host: String) async throws -> [String]
+
+/// Policy and streaming errors raised by `AnonymousHTTPTransport`.
+public enum AnonymousHTTPTransportError: Error, LocalizedError, Equatable, Sendable {
+    case urlRejectedByPolicy(String)
+    case redirectRejectedByPolicy(String)
+    case redirectDowngradeRejected(from: String, to: String)
+    case redirectLimitExceeded(maxHops: Int)
+    case dnsResolutionFailed(host: String, reason: String)
+    case restrictedIPAddress(host: String, address: String)
+    case responseTooLarge(maxBytes: Int)
+    case nonHTTPResponse
+
+    public var errorDescription: String? {
+        switch self {
+        case .urlRejectedByPolicy(let url):
+            return "URL rejected by policy: \(url)"
+        case .redirectRejectedByPolicy(let url):
+            return "Redirect rejected by policy: \(url)"
+        case .redirectDowngradeRejected(let from, let to):
+            return "HTTPS-to-HTTP redirect downgrade rejected (\(from) -> \(to))"
+        case .redirectLimitExceeded(let maxHops):
+            return "Redirect limit exceeded (maximum \(maxHops) hops)"
+        case .dnsResolutionFailed(let host, let reason):
+            return "DNS resolution failed for '\(host)': \(reason)"
+        case .restrictedIPAddress(let host, let address):
+            return "Host '\(host)' resolved to a restricted IP address (\(address))"
+        case .responseTooLarge(let maxBytes):
+            return "Response exceeded maximum allowed size of \(maxBytes) bytes"
+        case .nonHTTPResponse:
+            return "Non-HTTP response received"
+        }
+    }
+}
+
+/// Bounded HTTP response returned by `AnonymousHTTPTransport.fetch`.
+public struct AnonymousHTTPResponse: Equatable, Sendable {
+    public let statusCode: Int
+    public let data: Data
+    public let contentType: String?
+    public let finalURL: URL?
+
+    public init(
+        statusCode: Int,
+        data: Data,
+        contentType: String? = nil,
+        finalURL: URL? = nil
+    ) {
+        self.statusCode = statusCode
+        self.data = data
+        self.contentType = contentType
+        self.finalURL = finalURL
+    }
+}
+
+private struct UncheckedSendableCompletion<Value>: @unchecked Sendable {
+    let call: (Value) -> Void
+}
+
+/// Shared `URLSessionTaskDelegate` enforcing anonymous redirect policy:
+/// - Caps redirect hops (default 5).
+/// - Rejects `https` to `http` downgrades.
+/// - Validates every redirect target URL via `DIDDocumentPDSResolver.validateFetchURL`.
+/// - Strips `Authorization`, `DPoP`, and `Cookie` headers and disables cookies on every hop.
+/// - Runs pre-flight DNS IP-range validation before following each redirect hop.
+///
+/// - Note: **Residual DNS-rebinding TOCTOU limitation:** Because `URLSession` performs its own
+///   internal DNS resolution when opening sockets (preserving macOS system proxies, TLS trust
+///   evaluation, and HTTP/2/3), pre-flight DNS validation narrows but does not mathematically
+///   eliminate a fast-TTL DNS rebinding attack occurring between validation and socket connect.
+final class AnonymousHTTPRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private struct State {
+        var redirectCount: Int = 0
+        var redirectFailure: Error?
+    }
+
+    let allowLocalhostDevelopment: Bool
+    let maxRedirectHops: Int
+    private let dnsResolver: HostIPAddressResolver
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var redirectFailure: Error? {
+        state.withLock { $0.redirectFailure }
+    }
+
+    var redirectCount: Int {
+        state.withLock { $0.redirectCount }
+    }
+
+    init(
+        allowLocalhostDevelopment: Bool = false,
+        maxRedirectHops: Int = AnonymousHTTPTransport.defaultMaxRedirectHops,
+        dnsResolver: @escaping HostIPAddressResolver = AnonymousHTTPTransport.systemResolveIPAddresses
+    ) {
+        self.allowLocalhostDevelopment = allowLocalhostDevelopment
+        self.maxRedirectHops = max(0, maxRedirectHops)
+        self.dnsResolver = dnsResolver
+    }
+
+    private func recordFailure(_ error: Error) {
+        state.withLock { state in
+            if state.redirectFailure == nil {
+                state.redirectFailure = error
+            }
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let exceeded = state.withLock { state -> Bool in
+            state.redirectCount += 1
+            if state.redirectCount > maxRedirectHops {
+                if state.redirectFailure == nil {
+                    state.redirectFailure = AnonymousHTTPTransportError.redirectLimitExceeded(
+                        maxHops: maxRedirectHops
+                    )
+                }
+                return true
+            }
+            return false
+        }
+        if exceeded {
+            completionHandler(nil)
+            return
+        }
+
+        guard let targetURL = newRequest.url else {
+            recordFailure(AnonymousHTTPTransportError.redirectRejectedByPolicy("missing redirect URL"))
+            completionHandler(nil)
+            return
+        }
+
+        let sourceScheme = response.url?.scheme?.lowercased()
+            ?? task.currentRequest?.url?.scheme?.lowercased()
+            ?? task.originalRequest?.url?.scheme?.lowercased()
+        let targetScheme = targetURL.scheme?.lowercased()
+        if sourceScheme == "https" && targetScheme == "http" {
+            recordFailure(
+                AnonymousHTTPTransportError.redirectDowngradeRejected(
+                    from: response.url?.absoluteString
+                        ?? task.currentRequest?.url?.absoluteString
+                        ?? "https",
+                    to: targetURL.absoluteString
+                )
+            )
+            completionHandler(nil)
+            return
+        }
+
+        guard DIDDocumentPDSResolver.validateFetchURL(
+            targetURL,
+            allowLocalhostDevelopment: allowLocalhostDevelopment
+        ) else {
+            recordFailure(AnonymousHTTPTransportError.redirectRejectedByPolicy(targetURL.absoluteString))
+            completionHandler(nil)
+            return
+        }
+
+        let sanitized = AnonymousHTTPTransport.sanitizedAnonymousRequest(newRequest)
+        if allowLocalhostDevelopment && targetURL.host?.lowercased() == "localhost" {
+            completionHandler(sanitized)
+            return
+        }
+
+        let completionBox = UncheckedSendableCompletion(call: completionHandler)
+        let allowLocal = allowLocalhostDevelopment
+        let resolver = dnsResolver
+        Task { [weak self] in
+            do {
+                try await AnonymousHTTPTransport.validateResolvedHostIPs(
+                    for: targetURL,
+                    allowLocalhostDevelopment: allowLocal,
+                    dnsResolver: resolver
+                )
+                completionBox.call(sanitized)
+            } catch {
+                self?.recordFailure(error)
+                completionBox.call(nil)
+            }
+        }
+    }
+}
+
+/// Shared anonymous, redirect-validated, DNS-guarded, size-capped `URLSession` transport for
+/// untrusted public AT Protocol endpoints (DID documents, public blobs, and public repo backups).
+///
+/// - Note: **Residual DNS-rebinding TOCTOU limitation:** Because `URLSession` performs its own
+///   internal DNS resolution when establishing TCP/QUIC sockets (preserving macOS system proxy
+///   settings, App Sandbox entitlements, TLS certificate trust evaluation, and HTTP/2/3), the
+///   pre-flight DNS resolution guard narrows the attack window against private/internal IP ranges
+///   but does not mathematically eliminate a fast-TTL DNS rebinding attack between validation and
+///   socket connect.
+public enum AnonymousHTTPTransport {
+    public static let defaultMaxRedirectHops: Int = 5
+
+    private static let strippedHeaderNames: Set<String> = [
+        "authorization",
+        "dpop",
+        "cookie"
+    ]
+
+    /// Returns a copy of `request` with cookies disabled and `Authorization`, `DPoP`, and `Cookie`
+    /// headers stripped case-insensitively.
+    public static func sanitizedAnonymousRequest(_ request: URLRequest) -> URLRequest {
+        var sanitized = request
+        sanitized.httpShouldHandleCookies = false
+        if let headers = sanitized.allHTTPHeaderFields {
+            for key in headers.keys where strippedHeaderNames.contains(key.lowercased()) {
+                sanitized.setValue(nil, forHTTPHeaderField: key)
+            }
+        }
+        sanitized.setValue(nil, forHTTPHeaderField: "Authorization")
+        sanitized.setValue(nil, forHTTPHeaderField: "DPoP")
+        sanitized.setValue(nil, forHTTPHeaderField: "Cookie")
+        return sanitized
+    }
+
+    /// Creates an ephemeral `URLSessionConfiguration` with cookies, caches, and credential storage
+    /// disabled while preserving macOS system proxy and TLS trust defaults.
+    public static func makeEphemeralConfiguration(
+        protocolClasses: [AnyClass]? = nil
+    ) -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        if let protocolClasses {
+            configuration.protocolClasses = protocolClasses
+        }
+        return configuration
+    }
+
+    /// Resolves `host` via Darwin `getaddrinfo` off the Swift cooperative thread pool.
+    public static func systemResolveIPAddresses(for host: String) async throws -> [String] {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var hints = addrinfo()
+                hints.ai_family = AF_UNSPEC
+                hints.ai_socktype = SOCK_STREAM
+
+                var resultList: UnsafeMutablePointer<addrinfo>?
+                let status = getaddrinfo(host, nil, &hints, &resultList)
+                guard status == 0 else {
+                    let message = String(cString: gai_strerror(status))
+                    continuation.resume(
+                        throwing: AnonymousHTTPTransportError.dnsResolutionFailed(
+                            host: host,
+                            reason: message
+                        )
+                    )
+                    return
+                }
+                defer {
+                    if let resultList {
+                        freeaddrinfo(resultList)
+                    }
+                }
+
+                var addresses: [String] = []
+                var seen = Set<String>()
+                var cursor = resultList
+                while let info = cursor?.pointee {
+                    if let sockaddr = info.ai_addr {
+                        switch Int32(sockaddr.pointee.sa_family) {
+                        case AF_INET:
+                            var addr = sockaddr.withMemoryRebound(
+                                to: sockaddr_in.self,
+                                capacity: 1
+                            ) { $0.pointee.sin_addr }
+                            var buffer = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                            if inet_ntop(AF_INET, &addr, &buffer, socklen_t(INET_ADDRSTRLEN)) != nil {
+                                let ip = String(cString: buffer)
+                                if seen.insert(ip).inserted {
+                                    addresses.append(ip)
+                                }
+                            }
+                        case AF_INET6:
+                            var addr = sockaddr.withMemoryRebound(
+                                to: sockaddr_in6.self,
+                                capacity: 1
+                            ) { $0.pointee.sin6_addr }
+                            var buffer = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+                            if inet_ntop(AF_INET6, &addr, &buffer, socklen_t(INET6_ADDRSTRLEN)) != nil {
+                                let ip = String(cString: buffer)
+                                if seen.insert(ip).inserted {
+                                    addresses.append(ip)
+                                }
+                            }
+                        default:
+                            break
+                        }
+                    }
+                    cursor = info.ai_next
+                }
+
+                continuation.resume(returning: addresses)
+            }
+        }
+    }
+
+    /// Returns `true` if `ipString` parses to a loopback, RFC 1918 private, link-local, CGNAT,
+    /// ULA, unspecified, multicast, or reserved IPv4/IPv6 address (including IPv4-mapped IPv6),
+    /// or if the string cannot be parsed as a valid IP address (fail closed).
+    public static func isRestrictedIPAddress(_ ipString: String) -> Bool {
+        let trimmed = ipString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+
+        // Strip IPv6 zone identifier if present (e.g. "fe80::1%en0").
+        let cleaned = trimmed.split(separator: "%", maxSplits: 1).first.map(String.init) ?? trimmed
+
+        var v4 = in_addr()
+        if inet_pton(AF_INET, cleaned, &v4) == 1 {
+            return isRestrictedIPv4(UInt32(bigEndian: v4.s_addr))
+        }
+
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, cleaned, &v6) == 1 {
+            let bytes = withUnsafeBytes(of: v6) { Array($0) }
+            return isRestrictedIPv6(bytes)
+        }
+
+        // Unrecognized address format -> fail closed.
+        return true
+    }
+
+    private static func isRestrictedIPv4(_ ip: UInt32) -> Bool {
+        let b0 = UInt8((ip >> 24) & 0xFF)
+        let b1 = UInt8((ip >> 16) & 0xFF)
+
+        if b0 == 0 { return true }                              // 0.0.0.0/8 (unspecified / "this network")
+        if b0 == 10 { return true }                             // 10.0.0.0/8 (RFC 1918 private)
+        if b0 == 100 && (64 ... 127).contains(b1) { return true } // 100.64.0.0/10 (RFC 6598 CGNAT)
+        if b0 == 127 { return true }                            // 127.0.0.0/8 (loopback)
+        if b0 == 169 && b1 == 254 { return true }               // 169.254.0.0/16 (RFC 3927 link-local)
+        if b0 == 172 && (16 ... 31).contains(b1) { return true } // 172.16.0.0/12 (RFC 1918 private)
+        if b0 == 192 && b1 == 168 { return true }               // 192.168.0.0/16 (RFC 1918 private)
+        if (224 ... 239).contains(b0) { return true }           // 224.0.0.0/4 (multicast)
+        if b0 >= 240 { return true }                            // 240.0.0.0/4 (reserved & broadcast 255.255.255.255)
+        return false
+    }
+
+    private static func isRestrictedIPv6(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 16 else { return true }
+
+        let allZero = bytes.allSatisfy { $0 == 0 }
+        if allZero { return true }                              // ::/128 (unspecified)
+
+        let first15Zero = bytes[0 ..< 15].allSatisfy { $0 == 0 }
+        if first15Zero && bytes[15] == 1 { return true }        // ::1/128 (loopback)
+
+        // IPv4-mapped IPv6 (::ffff:0:0/96)
+        let first10Zero = bytes[0 ..< 10].allSatisfy { $0 == 0 }
+        if first10Zero && bytes[10] == 0xFF && bytes[11] == 0xFF {
+            let embeddedIPv4 =
+                (UInt32(bytes[12]) << 24)
+                | (UInt32(bytes[13]) << 16)
+                | (UInt32(bytes[14]) << 8)
+                | UInt32(bytes[15])
+            return isRestrictedIPv4(embeddedIPv4)
+        }
+
+        // NAT64 well-known prefix (64:ff9b::/96)
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xFF && bytes[3] == 0x9B
+            && bytes[4 ..< 12].allSatisfy({ $0 == 0 }) {
+            let embeddedIPv4 =
+                (UInt32(bytes[12]) << 24)
+                | (UInt32(bytes[13]) << 16)
+                | (UInt32(bytes[14]) << 8)
+                | UInt32(bytes[15])
+            return isRestrictedIPv4(embeddedIPv4)
+        }
+
+        // Deprecated IPv4-compatible IPv6 (::0:0/96, excluding :: and ::1 handled above)
+        if bytes[0 ..< 12].allSatisfy({ $0 == 0 }) {
+            let embeddedIPv4 =
+                (UInt32(bytes[12]) << 24)
+                | (UInt32(bytes[13]) << 16)
+                | (UInt32(bytes[14]) << 8)
+                | UInt32(bytes[15])
+            return isRestrictedIPv4(embeddedIPv4)
+        }
+
+        if (bytes[0] & 0xFE) == 0xFC { return true }            // fc00::/7 (RFC 4193 ULA)
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80 { return true } // fe80::/10 (RFC 4291 link-local)
+        if bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0xC0 { return true } // fec0::/10 (deprecated site-local)
+        if bytes[0] == 0xFF { return true }                     // ff00::/8 (multicast)
+
+        return false
+    }
+
+    /// Pre-flight DNS resolution guard: resolves `url.host` and rejects if resolution fails,
+    /// yields no addresses, or returns any restricted IP address (unless `allowLocalhostDevelopment`
+    /// is `true` for `localhost`).
+    ///
+    /// - Note: **Residual DNS-rebinding TOCTOU limitation:** `URLSession` performs its own internal
+    ///   DNS resolution when opening sockets, so this pre-flight check narrows but does not
+    ///   mathematically eliminate a fast-TTL DNS rebinding attack between validation and connect.
+    public static func validateResolvedHostIPs(
+        for url: URL,
+        allowLocalhostDevelopment: Bool = false,
+        dnsResolver: @escaping HostIPAddressResolver = systemResolveIPAddresses
+    ) async throws {
+        guard let host = url.host?.lowercased(), !host.isEmpty else {
+            throw AnonymousHTTPTransportError.urlRejectedByPolicy(url.absoluteString)
+        }
+
+        if allowLocalhostDevelopment && host == "localhost" {
+            return
+        }
+
+        let addresses: [String]
+        do {
+            addresses = try await dnsResolver(host)
+        } catch let error as AnonymousHTTPTransportError {
+            throw error
+        } catch {
+            throw AnonymousHTTPTransportError.dnsResolutionFailed(
+                host: host,
+                reason: error.localizedDescription
+            )
+        }
+
+        guard !addresses.isEmpty else {
+            throw AnonymousHTTPTransportError.dnsResolutionFailed(
+                host: host,
+                reason: "No IP addresses resolved"
+            )
+        }
+
+        for address in addresses {
+            if isRestrictedIPAddress(address) {
+                throw AnonymousHTTPTransportError.restrictedIPAddress(host: host, address: address)
+            }
+        }
+    }
+
+    /// Performs a policy-validated, DNS-guarded, redirect-constrained, size-bounded streaming
+    /// anonymous HTTP fetch using `URLSession.bytes(for:delegate:)`.
+    public static func fetch(
+        request: URLRequest,
+        maxBytes: Int,
+        allowLocalhostDevelopment: Bool = false,
+        maxRedirectHops: Int = defaultMaxRedirectHops,
+        dnsResolver: @escaping HostIPAddressResolver = systemResolveIPAddresses,
+        sessionConfiguration: URLSessionConfiguration? = nil,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
+    ) async throws -> AnonymousHTTPResponse {
+        guard let url = request.url,
+              DIDDocumentPDSResolver.validateFetchURL(
+                  url,
+                  allowLocalhostDevelopment: allowLocalhostDevelopment
+              )
+        else {
+            throw AnonymousHTTPTransportError.urlRejectedByPolicy(
+                request.url?.absoluteString ?? "missing URL"
+            )
+        }
+
+        try await validateResolvedHostIPs(
+            for: url,
+            allowLocalhostDevelopment: allowLocalhostDevelopment,
+            dnsResolver: dnsResolver
+        )
+        try Task.checkCancellation()
+
+        let sanitizedRequest = sanitizedAnonymousRequest(request)
+        let configuration = sessionConfiguration ?? makeEphemeralConfiguration()
+        let session = URLSession(configuration: configuration)
+        var completedNormally = false
+        defer {
+            if completedNormally {
+                session.finishTasksAndInvalidate()
+            } else {
+                session.invalidateAndCancel()
+            }
+        }
+
+        let delegate = AnonymousHTTPRedirectDelegate(
+            allowLocalhostDevelopment: allowLocalhostDevelopment,
+            maxRedirectHops: maxRedirectHops,
+            dnsResolver: dnsResolver
+        )
+
+        onProgress?(0, nil)
+        let (asyncBytes, response) = try await session.bytes(
+            for: sanitizedRequest,
+            delegate: delegate
+        )
+
+        if let redirectError = delegate.redirectFailure {
+            throw redirectError
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw AnonymousHTTPTransportError.nonHTTPResponse
+        }
+
+        if (300 ... 399).contains(httpResponse.statusCode) {
+            throw AnonymousHTTPTransportError.redirectRejectedByPolicy(
+                httpResponse.url?.absoluteString ?? url.absoluteString
+            )
+        }
+
+        let expectedLength: Int64? = {
+            if response.expectedContentLength > 0 {
+                return response.expectedContentLength
+            }
+            if let header = httpResponse.value(forHTTPHeaderField: "Content-Length"),
+               let parsed = Int64(header.trimmingCharacters(in: .whitespaces)),
+               parsed > 0 {
+                return parsed
+            }
+            return nil
+        }()
+
+        let effectiveMaxBytes = max(0, maxBytes)
+        if let expectedLength, expectedLength > Int64(effectiveMaxBytes) {
+            throw AnonymousHTTPTransportError.responseTooLarge(maxBytes: effectiveMaxBytes)
+        }
+
+        if let expectedLength {
+            onProgress?(0, expectedLength)
+        }
+
+        var data = Data()
+        if let expectedLength, expectedLength <= Int64(effectiveMaxBytes) {
+            data.reserveCapacity(min(Int(expectedLength), 1024 * 1024))
+        }
+
+        var totalBytes = 0
+        var lastReportedBytes = 0
+        let progressStride = 65_536
+
+        for try await byte in asyncBytes {
+            try Task.checkCancellation()
+            totalBytes += 1
+            if totalBytes > effectiveMaxBytes {
+                throw AnonymousHTTPTransportError.responseTooLarge(maxBytes: effectiveMaxBytes)
+            }
+            data.append(byte)
+            if totalBytes - lastReportedBytes >= progressStride {
+                lastReportedBytes = totalBytes
+                onProgress?(Int64(totalBytes), expectedLength)
+            }
+        }
+
+        if totalBytes != lastReportedBytes || totalBytes == 0 {
+            onProgress?(Int64(totalBytes), expectedLength ?? Int64(totalBytes))
+        }
+
+        completedNormally = true
+        return AnonymousHTTPResponse(
+            statusCode: httpResponse.statusCode,
+            data: data,
+            contentType: httpResponse.value(forHTTPHeaderField: "Content-Type"),
+            finalURL: httpResponse.url
+        )
+    }
+}
