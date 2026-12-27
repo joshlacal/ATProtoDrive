@@ -25,13 +25,18 @@ struct KeychainDriveV3MarkStore: DriveV3MarkStore {
     static let service = "blue.catbird.atprotodrive.mark.v3"
     private let keychain: KeychainDriveVaultKeyStore
 
-    init(accessGroup: String? = DriveSharedContainer.keychainAccessGroup) {
-        keychain = KeychainDriveVaultKeyStore(accessGroup: accessGroup)
+    init(
+        accessGroup: String? = DriveSharedContainer.keychainAccessGroup,
+        backend: any DriveKeychainBackend = SystemDriveKeychainBackend()
+    ) {
+        keychain = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
     }
 
     func mark(for space: String) throws -> DriveV3Mark? {
         guard let data = try keychain.data(for: space, service: Self.service) else { return nil }
-        guard let mark = try? JSONDecoder().decode(DriveV3Mark.self, from: data) else { throw DriveError.vaultLocked }
+        guard let mark = try? JSONDecoder().decode(DriveV3Mark.self, from: data) else {
+            throw DriveKeychainError.invalidPayload
+        }
         return mark
     }
 
@@ -90,7 +95,7 @@ actor DriveV3Store {
     func keys() async throws -> DriveV3Keys {
         if let unlocked { return unlocked }
         let vault = try await storedVault()
-        guard let code = vaultStore.recoveryCode(for: space) else { throw DriveError.vaultLocked }
+        guard let code = try vaultStore.recoveryCode(for: space) else { throw DriveError.vaultLocked }
         let keys = try vault.open(space: space, recoveryCode: code)
         unlocked = keys
         return keys
@@ -161,7 +166,7 @@ actor DriveV3Store {
         // Another window or process may have finished creating the drive meanwhile.
         guard try vaultStore.vaultState(for: space) != .encrypted else { throw DriveError.conflict }
         // Save the code first: a drive whose code was lost can't be recovered.
-        let previous = vaultStore.recoveryCode(for: space)
+        let previous = try vaultStore.recoveryCode(for: space)
         try vaultStore.setRecoveryCode(recoveryCode, for: space)
         try vaultStore.setVaultState(.upgrading, for: space)
         do {
@@ -174,7 +179,7 @@ actor DriveV3Store {
             guard stored == vault else {
                 // Another drive is there, perhaps from this Mac's own earlier attempt.
                 // Undo only what this attempt saved, never the code of whoever won.
-                if vaultStore.recoveryCode(for: space) == recoveryCode,
+                if (try? vaultStore.recoveryCode(for: space)) == recoveryCode,
                    (try? vaultStore.vaultState(for: space)) == .upgrading {
                     if let previous {
                         try? vaultStore.setRecoveryCode(previous, for: space)

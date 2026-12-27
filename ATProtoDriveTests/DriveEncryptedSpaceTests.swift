@@ -1,6 +1,7 @@
 import FileProvider
 import Foundation
 import Petrel
+import Security
 import Testing
 @testable import ATProtoDrive
 
@@ -419,5 +420,349 @@ struct DriveEncryptedSpaceTests {
         )
         let content = try Data(contentsOf: fetched.url)
         #expect(content == Data("Encrypted cloud Finder note".utf8))
+    }
+
+    @Test func keychainWritesAlwaysTargetDataProtectionWithDeviceOnlyAccessibilityAndAccessGroup() throws {
+        let backend = MockDriveKeychainBackend()
+        let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
+        let store = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
+        let markStore = KeychainDriveV3MarkStore(accessGroup: accessGroup, backend: backend)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let mark = DriveV3Mark(sequence: 7, digest: Data([1, 2, 3, 4]))
+
+        try store.setRecoveryCode(code, for: Self.spaceURI)
+        try store.setVaultState(.encrypted, for: Self.spaceURI)
+        try markStore.setMark(mark, for: Self.spaceURI)
+
+        let addOps = backend.recordedOperations.filter { $0.kind == .add }
+        #expect(addOps.count == 3)
+        for op in addOps {
+            #expect(op.dataProtection == true)
+            #expect(op.accessGroup == accessGroup)
+            #expect(op.accessible == (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String))
+        }
+        #expect(backend.dataProtectionItem(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup) == Data(code.utf8))
+        #expect(backend.dataProtectionItem(service: KeychainDriveVaultKeyStore.stateService, account: Self.spaceURI, accessGroup: accessGroup) == Data("encrypted".utf8))
+        #expect(backend.dataProtectionItem(service: KeychainDriveV3MarkStore.service, account: Self.spaceURI, accessGroup: accessGroup) != nil)
+        #expect(backend.legacyItemCount == 0)
+    }
+
+    @Test func lazyMigrationPromotesLegacyItemsWriteBeforeDeleteAndNeverDowngrades() throws {
+        let backend = MockDriveKeychainBackend()
+        let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
+        let store = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
+        let markStore = KeychainDriveV3MarkStore(accessGroup: accessGroup, backend: backend)
+        let legacyCode = try DriveSpaceCipher.generateRecoveryCode()
+        let legacyMark = DriveV3Mark(sequence: 4, digest: Data([9, 8, 7]))
+        let encodedMark = try JSONEncoder().encode(legacyMark)
+
+        // Seed legacy login.keychain-db items without kSecUseDataProtectionKeychain.
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data(legacyCode.utf8))
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.stateService, account: Self.spaceURI, accessGroup: accessGroup, data: Data("encrypted".utf8))
+        backend.seedLegacy(service: KeychainDriveV3MarkStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: encodedMark)
+
+        // First read promotes recovery code: read DP (miss) -> read legacy (hit) -> write DP -> delete legacy.
+        let readCode = try store.recoveryCode(for: Self.spaceURI)
+        #expect(readCode == legacyCode)
+        #expect(backend.dataProtectionItem(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup) == Data(legacyCode.utf8))
+        #expect(backend.legacyItem(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup) == nil)
+
+        let codeOps = backend.recordedOperations.filter { $0.service == KeychainDriveVaultKeyStore.service }
+        let writeIndex = try #require(codeOps.firstIndex(where: { $0.kind == .add && $0.dataProtection }))
+        let legacyDeleteIndex = try #require(codeOps.firstIndex(where: { $0.kind == .delete && !$0.dataProtection }))
+        #expect(writeIndex < legacyDeleteIndex)
+
+        // Vault state and V3 mark also lazily promote on first read.
+        #expect(try store.vaultState(for: Self.spaceURI) == .encrypted)
+        #expect(try markStore.mark(for: Self.spaceURI) == legacyMark)
+        #expect(backend.legacyItemCount == 0)
+
+        // Subsequent read hits Data Protection Keychain directly and never consults legacy Keychain.
+        let staleLegacyCode = try DriveSpaceCipher.generateRecoveryCode()
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data(staleLegacyCode.utf8))
+        backend.clearRecordedOperations()
+        #expect(try store.recoveryCode(for: Self.spaceURI) == legacyCode)
+        #expect(backend.recordedOperations.allSatisfy { $0.dataProtection })
+    }
+
+    @Test func lazyMigrationLeavesLegacyItemIntactWhenDataProtectionWriteFails() throws {
+        let backend = MockDriveKeychainBackend()
+        let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
+        let store = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
+        let legacyCode = try DriveSpaceCipher.generateRecoveryCode()
+
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data(legacyCode.utf8))
+        backend.nextAddStatus = errSecMissingEntitlement
+
+        #expect(throws: DriveKeychainError.entitlementMissing(errSecMissingEntitlement)) {
+            _ = try store.recoveryCode(for: Self.spaceURI)
+        }
+        // Legacy item must still be present and untouched.
+        #expect(backend.legacyItem(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup) == Data(legacyCode.utf8))
+        #expect(backend.dataProtectionItem(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup) == nil)
+    }
+
+    @Test func dualStoreDeletionClearsBothKeychainsAndRemoveAllPreservesStateAndMarks() throws {
+        let backend = MockDriveKeychainBackend()
+        let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
+        let store = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
+        let markStore = KeychainDriveV3MarkStore(accessGroup: accessGroup, backend: backend)
+        let code1 = try DriveSpaceCipher.generateRecoveryCode()
+        let code2 = try DriveSpaceCipher.generateRecoveryCode()
+        let mark = DriveV3Mark(sequence: 3, digest: Data([4, 5, 6]))
+
+        // Seed both stores for spaceURI and otherURI.
+        try store.setRecoveryCode(code1, for: Self.spaceURI)
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data(code1.utf8))
+        try store.setVaultState(.encrypted, for: Self.spaceURI)
+        try markStore.setMark(mark, for: Self.spaceURI)
+
+        try store.removeRecoveryCode(for: Self.spaceURI)
+        #expect(backend.dataProtectionItem(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup) == nil)
+        #expect(backend.legacyItem(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup) == nil)
+        #expect(try store.recoveryCode(for: Self.spaceURI) == nil)
+
+        // Seed multiple items across both stores and verify removeAllRecoveryCodes purges only vault.v2.
+        try store.setRecoveryCode(code1, for: Self.spaceURI)
+        try store.setRecoveryCode(code2, for: Self.otherURI)
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data(code1.utf8))
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: Self.otherURI, accessGroup: accessGroup, data: Data(code2.utf8))
+
+        try store.removeAllRecoveryCodes()
+        #expect(try store.recoveryCode(for: Self.spaceURI) == nil)
+        #expect(try store.recoveryCode(for: Self.otherURI) == nil)
+        #expect(backend.legacyItemCount == 0)
+        // Non-secret vault state and V3 anti-rollback marks must survive.
+        #expect(try store.vaultState(for: Self.spaceURI) == .encrypted)
+        #expect(try markStore.mark(for: Self.spaceURI) == mark)
+    }
+
+    @Test func recoveryCodeThrowsTypedKeychainErrorsAndSpaceDriveStorageDoesNotMaskThemAsVaultLocked() async throws {
+        let backend = MockDriveKeychainBackend()
+        let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
+        let store = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
+
+        // Missing item in both stores returns nil.
+        #expect(try store.recoveryCode(for: Self.spaceURI) == nil)
+
+        // Locked Keychain throws DriveKeychainError.locked instead of nil.
+        backend.nextCopyMatchingStatus = errSecInteractionNotAllowed
+        #expect(throws: DriveKeychainError.locked(errSecInteractionNotAllowed)) {
+            _ = try store.recoveryCode(for: Self.spaceURI)
+        }
+
+        // Auth failure throws DriveKeychainError.authenticationFailed.
+        backend.nextCopyMatchingStatus = errSecAuthFailed
+        #expect(throws: DriveKeychainError.authenticationFailed(errSecAuthFailed)) {
+            _ = try store.recoveryCode(for: Self.spaceURI)
+        }
+
+        // Missing entitlement throws DriveKeychainError.entitlementMissing.
+        backend.nextCopyMatchingStatus = errSecMissingEntitlement
+        #expect(throws: DriveKeychainError.entitlementMissing(errSecMissingEntitlement)) {
+            _ = try store.recoveryCode(for: Self.spaceURI)
+        }
+
+        // Corrupt UTF-8 payload throws DriveKeychainError.invalidPayload.
+        backend.seedDataProtection(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data([0xFF, 0xFE]))
+        #expect(throws: DriveKeychainError.invalidPayload) {
+            _ = try store.recoveryCode(for: Self.spaceURI)
+        }
+
+        // SpaceDriveStorage propagates DriveKeychainError instead of misclassifying as DriveError.vaultLocked.
+        let server = MockEncryptedSpaceServer()
+        let ownerStore = InMemoryDriveVaultKeyStore()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await server.makeStorage(vaultStore: ownerStore).initializeEncryption(recoveryCode: code)
+
+        let failingStore = InMemoryDriveVaultKeyStore()
+        failingStore.setRecoveryCodeErrorForTesting(DriveKeychainError.locked(errSecInteractionNotAllowed))
+        let storage = server.makeStorage(vaultStore: failingStore)
+        await #expect(throws: DriveKeychainError.locked(errSecInteractionNotAllowed)) {
+            _ = try await storage.load()
+        }
+        #expect(throws: DriveKeychainError.locked(errSecInteractionNotAllowed)) {
+            _ = try storage.storedRecoveryCode()
+        }
+    }
+}
+
+final class MockDriveKeychainBackend: DriveKeychainBackend, @unchecked Sendable {
+    enum OperationKind: Equatable {
+        case copyMatching, add, update, delete
+    }
+
+    struct RecordedOperation {
+        let kind: OperationKind
+        let service: String?
+        let account: String?
+        let accessGroup: String?
+        let dataProtection: Bool
+        let accessible: String?
+    }
+
+    private struct Key: Hashable {
+        let service: String
+        let account: String
+        let accessGroup: String
+    }
+
+    private let lock = NSLock()
+    private var dataProtectionItems: [Key: Data] = [:]
+    private var legacyItems: [Key: Data] = [:]
+    private var operations: [RecordedOperation] = []
+
+    var nextCopyMatchingStatus: OSStatus? {
+        get { lock.withLock { _nextCopyMatchingStatus } }
+        set { lock.withLock { _nextCopyMatchingStatus = newValue } }
+    }
+    private var _nextCopyMatchingStatus: OSStatus?
+
+    var nextAddStatus: OSStatus? {
+        get { lock.withLock { _nextAddStatus } }
+        set { lock.withLock { _nextAddStatus = newValue } }
+    }
+    private var _nextAddStatus: OSStatus?
+
+    var recordedOperations: [RecordedOperation] {
+        lock.withLock { operations }
+    }
+
+    var legacyItemCount: Int {
+        lock.withLock { legacyItems.count }
+    }
+
+    func clearRecordedOperations() {
+        lock.withLock { operations.removeAll() }
+    }
+
+    func seedLegacy(service: String, account: String, accessGroup: String?, data: Data) {
+        lock.withLock {
+            legacyItems[Key(service: service, account: account, accessGroup: accessGroup ?? "")] = data
+        }
+    }
+
+    func seedDataProtection(service: String, account: String, accessGroup: String?, data: Data) {
+        lock.withLock {
+            dataProtectionItems[Key(service: service, account: account, accessGroup: accessGroup ?? "")] = data
+        }
+    }
+
+    func legacyItem(service: String, account: String, accessGroup: String?) -> Data? {
+        lock.withLock {
+            legacyItems[Key(service: service, account: account, accessGroup: accessGroup ?? "")]
+        }
+    }
+
+    func dataProtectionItem(service: String, account: String, accessGroup: String?) -> Data? {
+        lock.withLock {
+            dataProtectionItems[Key(service: service, account: account, accessGroup: accessGroup ?? "")]
+        }
+    }
+
+    private func record(_ kind: OperationKind, query: [String: Any], values: [String: Any]? = nil) {
+        operations.append(RecordedOperation(
+            kind: kind,
+            service: query[kSecAttrService as String] as? String,
+            account: query[kSecAttrAccount as String] as? String,
+            accessGroup: query[kSecAttrAccessGroup as String] as? String,
+            dataProtection: (query[kSecUseDataProtectionKeychain as String] as? Bool) == true,
+            accessible: (values?[kSecAttrAccessible as String] ?? query[kSecAttrAccessible as String]) as? String
+        ))
+    }
+
+    private func key(from query: [String: Any]) -> Key? {
+        guard let service = query[kSecAttrService as String] as? String,
+              let account = query[kSecAttrAccount as String] as? String else { return nil }
+        let group = query[kSecAttrAccessGroup as String] as? String ?? ""
+        return Key(service: service, account: account, accessGroup: group)
+    }
+
+    func copyMatching(_ query: [String: Any]) -> (OSStatus, Any?) {
+        lock.withLock {
+            record(.copyMatching, query: query)
+            if let forced = _nextCopyMatchingStatus {
+                _nextCopyMatchingStatus = nil
+                return (forced, nil)
+            }
+            guard let k = key(from: query) else { return (errSecParam, nil) }
+            let isDP = (query[kSecUseDataProtectionKeychain as String] as? Bool) == true
+            let dict = isDP ? dataProtectionItems : legacyItems
+            guard let data = dict[k] else { return (errSecItemNotFound, nil) }
+            return (errSecSuccess, data)
+        }
+    }
+
+    func add(_ attributes: [String: Any]) -> OSStatus {
+        lock.withLock {
+            record(.add, query: attributes)
+            if let forced = _nextAddStatus {
+                _nextAddStatus = nil
+                return forced
+            }
+            guard let k = key(from: attributes), let data = attributes[kSecValueData as String] as? Data else {
+                return errSecParam
+            }
+            let isDP = (attributes[kSecUseDataProtectionKeychain as String] as? Bool) == true
+            if isDP {
+                if dataProtectionItems[k] != nil { return errSecDuplicateItem }
+                dataProtectionItems[k] = data
+            } else {
+                if legacyItems[k] != nil { return errSecDuplicateItem }
+                legacyItems[k] = data
+            }
+            return errSecSuccess
+        }
+    }
+
+    func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus {
+        lock.withLock {
+            record(.update, query: query, values: attributes)
+            guard let k = key(from: query), let data = attributes[kSecValueData as String] as? Data else {
+                return errSecParam
+            }
+            let isDP = (query[kSecUseDataProtectionKeychain as String] as? Bool) == true
+            if isDP {
+                guard dataProtectionItems[k] != nil else { return errSecItemNotFound }
+                dataProtectionItems[k] = data
+            } else {
+                guard legacyItems[k] != nil else { return errSecItemNotFound }
+                legacyItems[k] = data
+            }
+            return errSecSuccess
+        }
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus {
+        lock.withLock {
+            record(.delete, query: query)
+            guard let service = query[kSecAttrService as String] as? String else { return errSecParam }
+            let group = query[kSecAttrAccessGroup as String] as? String ?? ""
+            let isDP = (query[kSecUseDataProtectionKeychain as String] as? Bool) == true
+
+            if let account = query[kSecAttrAccount as String] as? String {
+                let k = Key(service: service, account: account, accessGroup: group)
+                if isDP {
+                    return dataProtectionItems.removeValue(forKey: k) != nil ? errSecSuccess : errSecItemNotFound
+                } else {
+                    return legacyItems.removeValue(forKey: k) != nil ? errSecSuccess : errSecItemNotFound
+                }
+            }
+
+            // Bulk delete by service + accessGroup.
+            if isDP {
+                let matching = dataProtectionItems.keys.filter { $0.service == service && $0.accessGroup == group }
+                guard !matching.isEmpty else { return errSecItemNotFound }
+                for k in matching { dataProtectionItems.removeValue(forKey: k) }
+                return errSecSuccess
+            } else {
+                // Simulate legacy macOS Keychain deleting one matching item per SecItemDelete call.
+                guard let first = legacyItems.keys.first(where: { $0.service == service && $0.accessGroup == group }) else {
+                    return errSecItemNotFound
+                }
+                legacyItems.removeValue(forKey: first)
+                return errSecSuccess
+            }
+        }
     }
 }

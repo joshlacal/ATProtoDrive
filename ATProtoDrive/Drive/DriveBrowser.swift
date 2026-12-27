@@ -458,8 +458,8 @@ final class DriveBrowser {
         }
     }
 
-    func storedRecoveryCode() -> String? {
-        spaceStorage?.storedRecoveryCode()
+    func storedRecoveryCode() throws -> String? {
+        try spaceStorage?.storedRecoveryCode()
     }
 
     func run(_ label: String, retainingResult: Bool = false, _ operation: @escaping @MainActor () async throws -> Void) {
@@ -494,6 +494,7 @@ final class DriveBrowser {
 
     static func describe(_ error: any Error) -> String {
         if let error = error as? DriveError { return error.localizedDescription }
+        if let error = error as? DriveKeychainError { return error.localizedDescription }
         if let error = error as? CocoaError { return error.localizedDescription }
         if let error = error as? URLError { return error.localizedDescription }
         if let error = error as? BackupError { return error.localizedDescription }

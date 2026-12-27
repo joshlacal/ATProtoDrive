@@ -118,7 +118,12 @@ struct DriveEncryptionSheet: View {
         } else {
             HStack {
                 Button("Reveal Recovery Code", systemImage: "key") {
-                    revealedCode = model.storedRecoveryCode()
+                    do {
+                        model.problem = nil
+                        revealedCode = try model.storedRecoveryCode()
+                    } catch {
+                        model.problem = DriveBrowser.describe(error)
+                    }
                 }
                 Spacer()
                 Button("Lock on This Mac…", systemImage: "lock", role: .destructive) {

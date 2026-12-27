@@ -1119,6 +1119,14 @@ actor DriveFileProviderEngine {
             default: return NSFileProviderError(.cannotSynchronize)
             }
         }
+        if let keychainError = error as? DriveKeychainError {
+            switch keychainError {
+            case .locked, .authenticationFailed:
+                return NSFileProviderError(.notAuthenticated)
+            case .entitlementMissing, .invalidPayload, .unexpectedStatus:
+                return NSFileProviderError(.cannotSynchronize)
+            }
+        }
         return error
     }
 }
