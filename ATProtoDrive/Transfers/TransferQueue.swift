@@ -14,6 +14,18 @@ public typealias TransferOperation = @Sendable (
     _ report: @escaping TransferProgressHandler
 ) async throws -> URL?
 
+/// Serialize the final cancellation check with cancel(jobID:). Once a public
+/// file or folder can become visible, only the filesystem result can settle it.
+@MainActor @Observable
+final class PublicFilePublication {
+    private(set) var started = false
+
+    func begin() throws {
+        try Task.checkCancellation()
+        started = true
+    }
+}
+
 /// App-scoped durable transfer queue managing execution, cancellation fencing,
 /// retry closures, and atomic metadata persistence.
 @MainActor @Observable
@@ -36,6 +48,7 @@ public final class TransferQueue {
         let generation: UInt64
         let requiredAccountDIDs: Set<String>
         let task: Task<Void, Never>
+        var publication: PublicFilePublication?
     }
 
     @ObservationIgnored private let store: TransferStore
@@ -43,7 +56,8 @@ public final class TransferQueue {
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var activeTasks: [UUID: ActiveTaskHandle] = [:]
     @ObservationIgnored private var executionGenerations: [UUID: UInt64] = [:]
-    @ObservationIgnored private var retryOperations: [UUID: TransferOperation] = [:]
+    // Removing an account can revoke retry without changing a finished job's state.
+    private var retryOperations: [UUID: TransferOperation] = [:]
 
     public init(
         store: TransferStore = TransferStore(),
@@ -131,10 +145,28 @@ public final class TransferQueue {
         return record.id
     }
 
+    @discardableResult
+    func enqueuePublicFile(
+        title: String, subtitle: String,
+        operation: @escaping @Sendable (PublicFilePublication, @escaping TransferProgressHandler) async throws -> URL
+    ) -> UUID {
+        let publication = PublicFilePublication()
+        let id = enqueueAndRun(kind: .blobDownload, title: title, subtitle: subtitle, allowRetry: false) { report in
+            try await operation(publication, report)
+        }
+        // begin() must hop to this actor, so registration always happens first.
+        activeTasks[id]?.publication = publication
+        return id
+    }
+
+    func isPublishing(jobID: UUID) -> Bool {
+        activeTasks[jobID]?.publication?.started == true
+    }
+
     /// Cancels an active job and fences any late progress or completion callbacks from its running task.
     public func cancel(jobID: UUID) {
         guard let index = jobs.firstIndex(where: { $0.id == jobID }) else { return }
-        guard jobs[index].state.isActive else { return }
+        guard jobs[index].state.isActive, !isPublishing(jobID: jobID) else { return }
 
         executionGenerations[jobID] = (executionGenerations[jobID] ?? 0) &+ 1
         jobs[index].state = .cancelled
@@ -398,3 +430,32 @@ public final class TransferQueue {
         return String(stripped.prefix(297)) + "…"
     }
 }
+
+#if DEBUG
+extension TransferQueue {
+    /// Sample history for the isolated public-browser fixture. No files, accounts or network operations.
+    func seedActivitySample() {
+        guard !persistChanges, jobs.isEmpty else { return }
+        let failed = TransferJobRecord(kind: .blobPreview, title: "Coastline.jpg", state: .failed,
+                                       bytesCompleted: 2_000_000, totalBytes: 8_000_000,
+                                       errorMessage: "The connection was lost during the preview.",
+                                       updatedAt: Date.now.addingTimeInterval(-120))
+        jobs = [
+            TransferJobRecord(kind: .backupExport, title: "December backup", state: .running,
+                              bytesCompleted: 144_000_000, totalBytes: 240_000_000),
+            failed,
+            TransferJobRecord(kind: .blobDownload, title: "Field recordings.aiff", state: .interrupted,
+                              errorMessage: TransferStore.relaunchInterruptionMessage,
+                              updatedAt: Date.now.addingTimeInterval(-600)),
+            TransferJobRecord(kind: .blobPreview, title: "Harbour.pdf", state: .completed,
+                              bytesCompleted: 960_000, totalBytes: 960_000, updatedAt: Date.now.addingTimeInterval(-3600)),
+            TransferJobRecord(kind: .blobDownload, title: "Field notes.pdf", state: .cancelled,
+                              updatedAt: Date.now.addingTimeInterval(-7200))
+        ]
+        retryOperations[failed.id] = { report in
+            report(.running, 8_000_000, 8_000_000)
+            return nil
+        }
+    }
+}
+#endif

@@ -10,6 +10,30 @@ extension DriveArchiveFixture {
 
 @Suite("Portable Labyrinth backups")
 struct DriveArchiveTests {
+    @Test func copyFeedbackTracksOnlyTheLatestSyntheticClipboardGeneration() {
+        var feedback = DriveCodeCopyFeedback()
+        #expect(DriveCodeCopyFeedback.lifetime == 60)
+        feedback.record(nil)
+        #expect(!feedback.hasCopied)
+        #expect(feedback.generation == nil)
+
+        feedback.record(10)
+        feedback.refresh(observing: 10, current: 10)
+        #expect(feedback.generation == 10)
+        feedback.record(12)
+        feedback.refresh(observing: 10, current: 12)
+        #expect(feedback.generation == 12)
+
+        // The clipboard changes on both expiry and replacement by another copy.
+        feedback.refresh(observing: 12, current: 13)
+        #expect(feedback.generation == nil)
+        #expect(feedback.hasCopied)
+        feedback.record(14)
+        feedback.record(nil)
+        #expect(feedback.generation == nil)
+        #expect(!feedback.hasCopied)
+    }
+
     /// Public, synthetic compatibility vector written by a standalone Rust
     /// caller of the bridge. Future writers or Labyrinth upgrades must keep
     /// reading this version, even if both sides of a round trip change together.
@@ -378,7 +402,14 @@ struct DriveArchiveTests {
         try FileManager.default.createSymbolicLink(at: folder.appendingPathComponent("shortcut.atdlock"), withDestinationURL: url)
         try DiskDriveStorage.makePrivateDirectory(folder.appendingPathComponent("folder.atdlock"))
         let entries = try await shelf.list()
-        #expect(entries.map(\.url) == [url])
+        // Enumeration may return /private/var for a temporary folder under /var.
+        // Check the exact file identity and name without resolving shortcut targets.
+        #expect(entries.map(\.url.lastPathComponent) == [url.lastPathComponent])
+        let listed = try #require(entries.first?.url)
+        let info = try listed.resourceValues(forKeys: [.fileResourceIdentifierKey, .isSymbolicLinkKey])
+        let expected = try #require(url.resourceValues(forKeys: [.fileResourceIdentifierKey]).fileResourceIdentifier)
+        #expect(info.isSymbolicLink == false)
+        #expect(info.fileResourceIdentifier?.isEqual(expected) == true)
         #expect(try entries.first?.size == Int64(Data(contentsOf: url).count))
         #expect(try await DriveArchive.inspect(url, code: code).count == 0)
     }

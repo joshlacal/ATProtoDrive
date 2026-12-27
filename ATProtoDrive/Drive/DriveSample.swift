@@ -17,7 +17,7 @@
             let entries: [(String, String, UUID?)] = [
                 ("Reading list.md", "# Reading list\n\n- The Living Mountain\n- The Peregrine\n- Wintering\n", nil),
                 ("Trip budget.csv", "Item,Estimate,Actual\nTrain,84,76\nCampsite,40,40\nCoffee,12,9\n", nil),
-                ("Project brief.txt", "Build a field guide for the birds of the North Atlantic.\n\nFirst review on Friday.", nil),
+                ("Project brief.txt", "North Atlantic field guide\n\nFirst review on Thursday\nShare a copy with the field team.\n\n1. Sandpipers\n2. Gulls\n3. Puffins\n", nil),
                 ("Site outline.md", "# Field guide\n\n## Places\n\n## Species\n\n## Sources", project),
                 ("August checklist.txt", "Pack spare batteries, a windscreen and a notebook.\n", travel),
                 ("Color reference.txt", "Midnight blue, cedar green, sunrise yellow", project)
@@ -29,9 +29,16 @@
                 let current = DriveVersion(date: date, size: Int64(bytes.count), blocks: [key])
                 var versions = [current]
                 if index == 2 {
-                    let earlier = Data("Draft field guide for northern birds.".utf8)
-                    let first = try await disk.store(earlier)
-                    versions.insert(DriveVersion(date: date.addingTimeInterval(-86400), size: Int64(earlier.count), blocks: [first]), at: 0)
+                    let drafts = [
+                        "North Atlantic field guide\n\nFirst review on Friday\nShare a copy with the field team.\n\n1. Sandpipers\n2. Gulls",
+                        "Field notes\n\nFirst review on Monday\n"
+                    ]
+                    for (days, draft) in drafts.enumerated() {
+                        let data = Data(draft.utf8)
+                        let key = try await disk.store(data)
+                        let made = date.addingTimeInterval(-86400 * Double(days + 1))
+                        versions.insert(DriveVersion(date: made, size: Int64(data.count), blocks: [key]), at: 0)
+                    }
                 }
                 let item = DriveItem(parent: entry.2, name: entry.0, kind: .file, date: date, versions: versions)
                 try catalog.insert(item)

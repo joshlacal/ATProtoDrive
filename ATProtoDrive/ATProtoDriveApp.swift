@@ -20,6 +20,7 @@ private struct BrowserSceneRoot: View {
     private let isFixtureMode: Bool
     #if DEBUG
     @State private var fixtureReadiness: FixtureReadiness = .idle
+    private static let fixtureDefaults = UserDefaults(suiteName: "ATProtoDrive.Sample.\(UUID().uuidString)")!
     #endif
 
     init(
@@ -56,6 +57,8 @@ private struct BrowserSceneRoot: View {
                         publicRepositoryStore: publicRepositoryStore,
                         recentRepositoryStore: recentRepositoryStore
                     )
+                    .defaultAppStorage(Self.fixtureDefaults)
+                    .environment(\.publicBlobPayloadService, PublicBrowserFixture.payloadService)
                     .accessibilityIdentifier("public-browser-ready")
                 case .failed(let failure):
                     VStack(spacing: 12) {
@@ -107,6 +110,12 @@ private struct BrowserSceneRoot: View {
             guard isFixtureMode, fixtureReadiness == .idle else { return }
             fixtureReadiness = .loading
             do {
+                if ProcessInfo.processInfo.environment["ATPROTODRIVE_INITIAL_DESTINATION"] == "activity" {
+                    transferQueue.seedActivitySample()
+                    session.selectSource(.global(.localActivity))
+                    fixtureReadiness = .ready
+                    return
+                }
                 if library.isSample {
                     try await DriveSample.seed(library.disk)
                     session.selectSource(.global(.localDrive))
@@ -116,7 +125,8 @@ private struct BrowserSceneRoot: View {
                 try await PublicBrowserFixture.bootstrap(
                     session: session,
                     repositoryStore: publicRepositoryStore,
-                    recentRepositoryStore: recentRepositoryStore
+                    recentRepositoryStore: recentRepositoryStore,
+                    showPublicFiles: ProcessInfo.processInfo.environment["ATPROTODRIVE_INITIAL_DESTINATION"] == "public-files"
                 )
                 fixtureReadiness = .ready
             } catch is CancellationError {
@@ -151,7 +161,9 @@ struct ATProtoDriveApp: App {
         let fixtureMode = env["ATPROTODRIVE_FIXTURE_MODE"] == "public-browser" || driveSample
         self.isFixtureMode = fixtureMode
         if fixtureMode {
-            self.publicRepositoryService = FixturePublicRepositoryService()
+            self.publicRepositoryService = FixturePublicRepositoryService(
+                fullFirstPage: env["ATPROTODRIVE_FIXTURE_FULL_PAGE"] == "1"
+            )
             self.publicBlobService = FixturePublicBlobService()
             self.recentRepositoryStore = RecentRepositoryStore(
                 persistence: MemoryRecentRepositoryPersistence()
@@ -195,6 +207,11 @@ struct ATProtoDriveApp: App {
                 root: FileManager.default.temporaryDirectory.appendingPathComponent("ATD-Sample-\(UUID().uuidString)"),
                 isSample: driveSample
             )
+            #if DEBUG
+            if driveSample, let destination = env["ATPROTODRIVE_INITIAL_DESTINATION"] {
+                sampleLibrary.sampleDocument = DriveLibrary.SampleDocument(rawValue: destination)
+            }
+            #endif
             _driveLibrary = State(initialValue: sampleLibrary)
             _finderController = State(initialValue: DriveFinderController(library: sampleLibrary, isDisabled: true))
         } else {

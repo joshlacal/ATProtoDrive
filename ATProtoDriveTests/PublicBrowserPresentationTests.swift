@@ -5,6 +5,49 @@ import Testing
 
 @Suite("Public browser presentation")
 struct PublicBrowserPresentationTests {
+    @Test("An empty inspector distinguishes an unfinished scan from a complete result")
+    func emptyReferencePage() {
+        let pending = BlobReferencePage([], complete: false, start: 0)
+        #expect(pending.summary.contains("Scan references"))
+        let empty = BlobReferencePage([], complete: true, start: 3)
+        #expect(empty.summary == "No references found.")
+        #expect(empty.rows.isEmpty)
+        #expect(empty.previous == nil && empty.next == nil)
+    }
+
+    @Test("Reference pages preserve distinct fields, exact record versions and unfamiliar collections")
+    func fileReferencePages() throws {
+        let scope = ResolvedRepository.fixture.scope
+        let blob = BlobLocator(scope: scope, cid: "file")
+        func record(_ collection: String, _ key: String) -> RecordLocator {
+            RecordLocator(
+                scope: scope, uri: "at://\(ResolvedRepository.fixture.did)/\(collection)/\(key)",
+                collection: collection, rkey: key, cid: "version-\(key)"
+            )
+        }
+        let post = record("app.bsky.feed.post", "third")
+        let other = record("com.example.files.entry", "fourth")
+        let references = (0..<7).map { index in
+            BlobReferenceOccurrence(
+                blob: blob, record: index < 3 ? post : other, jsonPointer: "/images/\(index)/image"
+            )
+        }
+        let first = BlobReferencePage(references, complete: false, start: 0)
+        #expect(first.summary == "1–3 of 7 · Scan incomplete")
+        #expect(first.previous == nil)
+        #expect(first.rows.count == 3)
+        #expect(BlobReferencePage.title(for: post) == "Posts · third")
+        #expect(BlobReferencePage.title(for: other) == "com.example.files.entry · fourth")
+        let middle = BlobReferencePage(references, complete: true, start: try #require(first.next))
+        let last = BlobReferencePage(references, complete: true, start: try #require(middle.next))
+        #expect(last.summary == "7 of 7")
+        #expect(last.next == nil && last.previous == middle.rows.startIndex)
+        #expect(Array(first.rows) + Array(middle.rows) + Array(last.rows) == references)
+        let rescanned = BlobReferencePage(Array(references.prefix(1)), complete: true, start: 6)
+        #expect(rescanned.rows.first?.record == post)
+        #expect(rescanned.summary == "1 found")
+    }
+
     @Test("collection projection preserves server order and stable selection")
     func collectionProjection() {
         let description = RepositoryDescription.fixture(collections: [
@@ -545,6 +588,46 @@ struct PublicBrowserPresentationTests {
         #expect(!unsupported.matches(blob: blob))
     }
 
+    @Test("verification filters distinguish unchecked files, verified hashes and explicit failures")
+    func verificationSearchResults() {
+        let states: [BlobVerificationState] = [.notVerified, .hashVerified(sha256: "digest"), .failed(reason: "mismatch")]
+        let blobs = states.enumerated().map { index, state in
+            BlobDescriptor(
+                locator: .fixturePublic(cid: "bafkrei\(index)"), mimeType: "image/png",
+                referenceCount: 1, referenceIndexComplete: true, availability: .unknown, verification: state
+            )
+        }
+        for (index, token) in ["not-verified", "VERIFIED", "failed"].enumerated() {
+            let query = SearchQueryParser.parse("owner:did:plc:alice mime:image/png verification:\(token)")
+            #expect(query.unsupportedTokens(for: .publicBlob).isEmpty)
+            #expect(query.unsupportedTokens(for: .publicRecord) == [.mimeType("image/png"), .verification(token)])
+            let surface = BlobBrowserPresentation.surface(blobs: blobs, query: query)
+            #expect(surface == .rows([BlobTableItem(blob: blobs[index])]))
+        }
+        let invalid = SearchQueryParser.parse("verification:any")
+        #expect(BlobBrowserPresentation.surface(blobs: blobs, query: invalid) == .unsupportedTokens([.verification("any")]))
+        #expect(!invalid.matches(blob: blobs[0]))
+        let conflict = SearchQueryParser.parse("verification:verified verification:failed")
+        #expect(BlobBrowserPresentation.surface(blobs: blobs, query: conflict) == .noMatches)
+    }
+
+    @Test("changing the verification menu edits only real verification tokens")
+    func verificationMenuSearch() {
+        let raw = #"owner:"John \"Doe\" verification:failed"  mime:"image/png" "hi verification:verified here" 🐦"#
+        let filtered = SearchQueryParser.settingVerification(.notVerified, in: raw)
+        #expect(filtered == raw + " verification:not-verified")
+        #expect(SearchQueryParser.settingVerification(nil, in: filtered) == raw)
+        let typed = #"VerifiCation:"VERIFIED" "# + raw + " verification:invalid"
+        #expect(SearchQueryParser.parse(typed).verificationValues == ["verified", "invalid"])
+        let failed = SearchQueryParser.settingVerification(.failed, in: typed)
+        #expect(failed == "verification:failed " + raw)
+        #expect(SearchQueryParser.settingVerification(nil, in: failed) == raw)
+        #expect(SearchQueryParser.settingVerification(.verified, in: "") == "verification:verified")
+        #expect(SearchQueryParser.settingVerification(nil, in: "verification:failed") == "")
+        #expect(SearchQueryParser.settingVerification(.verified, in: "mime:image/png verification:failed photo")
+            == "mime:image/png verification:verified photo")
+    }
+
     @Test("public file projection labels inferred and unknown metadata honestly")
     func publicFileProjectionLabels() {
         let png = BlobDescriptor(
@@ -619,6 +702,17 @@ struct PublicBrowserPresentationTests {
             second.id: second.reference,
             foreign.stableID: foreign
         ]
+
+        let both: Set<BlobTableItem.ID> = [first.id, second.id]
+        #expect(BlobBrowserPresentation.inspectionSelection(
+            ids: both, rows: [second, first], scope: first.blob.locator.scope
+        ) == [first.reference, second.reference])
+        #expect(BlobBrowserPresentation.inspectionSelection(
+            ids: both, rows: [second], scope: first.blob.locator.scope
+        ).isEmpty)
+        #expect(BlobBrowserPresentation.inspectionSelection(
+            ids: [second.id], rows: [second, first], scope: first.blob.locator.scope
+        ) == [second.reference])
 
         let filtered = BlobBrowserPresentation.updatedSelection(
             currentSelectedReferences: current,

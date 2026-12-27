@@ -1,6 +1,56 @@
 import AppKit
+import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
+
+/// A preview and a save can finish in either order. Keep the save result
+/// separate, even when the preview changes the same file’s verification state.
+enum BlobDownloadFeedback: Equatable {
+    case tracking(UUID)
+    case saving
+    case saved(String)
+    case cancelled
+    case failed(String)
+    case cleared
+
+    /// Cancellation is visible in Activity before the network task unwinds.
+    /// Never infer success, failure or cancellation solely from a missing row.
+    @MainActor
+    func resolved(in queue: TransferQueue?) -> Self {
+        guard case .tracking(let id) = self else { return self }
+        guard let job = queue?.job(id: id) else { return .cleared }
+        switch job.state {
+        case .completed:
+            guard let file = job.destinationURL else { return .cleared }
+            return .saved(file.lastPathComponent)
+        case .cancelled: return .cancelled
+        case .failed: return .failed(job.errorMessage ?? "Try again.")
+        case .interrupted: return .failed(job.errorMessage ?? "The transfer was interrupted.")
+        default: return self
+        }
+    }
+
+    var message: String {
+        switch self {
+        case .tracking: "Download in progress. See Activity for details."
+        case .saving: "Downloading…"
+        case .saved(let name): "Saved and verified at \(name)."
+        case .cancelled: "Download cancelled."
+        case .failed(let reason): "Download failed: \(reason)"
+        case .cleared: "Download history cleared. Check the destination before downloading again."
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .tracking, .saving: "arrow.down.circle"
+        case .saved: "checkmark.circle.fill"
+        case .cancelled: "xmark.circle"
+        case .failed: "exclamationmark.triangle.fill"
+        case .cleared: "info.circle"
+        }
+    }
+}
 
 private actor BlobVerificationCapture {
     private var result: BlobVerificationResult?
@@ -43,16 +93,57 @@ enum BlobSavePanelHelper {
     }
 }
 
+/// Page occurrences, not just records. One record can use a file in several fields.
+struct BlobReferencePage {
+    let rows: ArraySlice<BlobReferenceOccurrence>
+    let summary: String
+    let previous: Int?
+    let next: Int?
+
+    init(_ references: [BlobReferenceOccurrence], complete: Bool, start: Int) {
+        let count = references.count
+        let limit = 3
+        let lower = references.indices.contains(start) ? start : 0
+        let upper = min(count, lower + limit)
+        rows = references[lower..<upper]
+        previous = lower > 0 ? max(0, lower - limit) : nil
+        next = upper < count ? upper : nil
+        if count == 0 {
+            summary = complete ? "No references found." : "Scan references to find records that use this file."
+        } else {
+            let span = upper == lower + 1 ? "\(upper)" : "\(lower + 1)–\(upper)"
+            let range = count > limit ? "\(span) of \(count)" : "\(count) found"
+            summary = complete ? range : "\(range) · Scan incomplete"
+        }
+    }
+
+    static func title(for record: RecordLocator) -> String {
+        let collection = KnownCollectionNames.title(for: record.collection) ?? record.collection
+        return "\(collection) · \(record.rkey)"
+    }
+}
+
 public struct BlobInspectorView: View {
     public let blob: BlobDescriptor
     public let references: [BlobReferenceOccurrence]
     public let onOpenRecord: ((RecordLocator) -> Void)?
 
     private let payloadService: BlobPayloadService
+    @Environment(BrowserSession.self) private var session: BrowserSession?
+    @Environment(BlobInventoryStore.self) private var inventory: BlobInventoryStore?
     @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
 
-    @State private var isLoadingPreview = false
+    @State private var previewID: UUID?
+    private var isLoadingPreview: Bool {
+        guard let previewID else { return false }
+        return session == nil || session?.publicFilePreview.pendingInspector == previewID
+    }
     @State private var isDownloading = false
+    @State private var downloadFeedback: BlobDownloadFeedback?
+    // A task captures a value copy of the old view. A second look at A after
+    // switching to B must not inherit A's outstanding panel or error.
+    @State private var inspectionID = UUID()
+    @State private var standalonePreviewURL: URL?
     @State private var previewResult: BlobPreviewResult?
     @State private var previewImage: NSImage?
     @State private var verifiedState: BlobVerificationState?
@@ -60,6 +151,7 @@ public struct BlobInspectorView: View {
     @State private var statusMessage: String?
     @State private var errorMessage: String?
     @State private var copiedCID = false
+    @State private var referenceStart = 0
 
     public init(
         blob: BlobDescriptor,
@@ -87,7 +179,12 @@ public struct BlobInspectorView: View {
     }
 
     private var effectiveVerification: BlobVerificationState {
-        verifiedState ?? blob.verification
+        inventory == nil ? (verifiedState ?? blob.verification) : blob.verification
+    }
+
+    private var effectiveByteCount: Int64? {
+        if let inventory { return inventory.verifiedSize(for: blob.locator) }
+        return verifiedByteCount
     }
 
     private var effectiveVerificationLabel: String {
@@ -105,11 +202,29 @@ public struct BlobInspectorView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 18) {
                 fileHeader
+                if let session, session.filteredInspectorFile == blob.locator {
+                    HStack {
+                        Text(session.searchQuery.matches(blob: blob) ? "File matches again" : "Hidden by verification filter")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Reveal") { session.revealInspectorFile(blob) }
+                            .help("Show this file in the list by removing the verification filter")
+                    }
+                }
                 actionBar
+
+                if let feedback = downloadFeedback?.resolved(in: transferQueue) {
+                    Label(feedback.message, systemImage: feedback.symbol)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
 
                 if isLoadingPreview || previewImage != nil || previewResult != nil || errorMessage != nil || statusMessage != nil {
                     previewSection
                 }
+
+                referenceSection
 
                 inspectorSection("Identity & Location") {
                     metadataRow("CID", blob.locator.cid, lines: 3)
@@ -123,7 +238,7 @@ public struct BlobInspectorView: View {
                 inspectorSection("Metadata") {
                     metadataRow("MIME Type", blob.displayMIMEType)
                     metadataRow("Declared Size", BlobTableItem(blob: blob).declaredSizeLabel, monospaced: false)
-                    if let verifiedByteCount {
+                    if let verifiedByteCount = effectiveByteCount {
                         metadataRow(
                             "Verified Size",
                             ByteCountFormatter.string(fromByteCount: verifiedByteCount, countStyle: .file),
@@ -150,26 +265,31 @@ public struct BlobInspectorView: View {
                             : "This file belongs to a permissioned Space and never falls back to anonymous public sync endpoints."
                     )
                 }
-
-                inspectorSection("Record References") {
-                    note(referenceSummary)
-                    if references.isEmpty {
-                        note(blob.referenceIndexComplete
-                            ? "No references found."
-                            : "Scan references to find record usage.")
-                    } else {
-                        ForEach(Array(references.enumerated()), id: \.offset) { _, occurrence in
-                            referenceRow(occurrence)
-                        }
-                    }
-                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background {
+            // In a Files window the table presents Quick Look for both views.
+            if session == nil { Color.clear.quickLookPreview($standalonePreviewURL) }
+        }
+        .onDisappear { resetTransientState() }
         .onChange(of: blob.id) { _, _ in
             resetTransientState()
+            referenceStart = 0
+        }
+        .onChange(of: references) { referenceStart = 0 }
+        .onChange(of: effectiveVerification) { _, state in
+            if case .failed = state {
+                standalonePreviewURL = nil
+                previewImage = nil
+                previewResult = nil
+                verifiedByteCount = nil
+                statusMessage = nil
+            } else if case .hashVerified = state {
+                errorMessage = nil
+            }
         }
     }
 
@@ -204,11 +324,12 @@ public struct BlobInspectorView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(!isPublicBlob || isLoadingPreview || isActiveDownloadOnly)
+                .help("Verify this file and preview it here or in Quick Look")
 
                 Button {
                     downloadBlob()
                 } label: {
-                    Label(isDownloading ? "Downloading…" : "Download…", systemImage: "arrow.down.circle")
+                    Label("Download…", systemImage: "arrow.down.circle")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -310,26 +431,31 @@ public struct BlobInspectorView: View {
         }
     }
 
-    private var referenceSummary: String {
-        let suffix = blob.referenceIndexComplete ? "scan complete" : "scan incomplete"
-        return "\(references.count) occurrence\(references.count == 1 ? "" : "s") · \(suffix)"
-    }
-
     private func previewBlob() {
-        guard isPublicBlob, !isLoadingPreview else { return }
+        guard isPublicBlob, !isActiveDownloadOnly, !isLoadingPreview else { return }
+        let id: UUID
+        if let session {
+            guard inventory != nil,
+                  let next = session.publicFilePreview.beginInspector(blob, in: session) else { return }
+            id = next
+        } else {
+            id = UUID()
+        }
         let locator = blob.locator
         let mimeType = blob.mimeType
-        let service = payloadService
-        let currentBlobID = blob.id
+        let service = BlobFileActions(service: payloadService, inventory: inventory)
+        let request = inspectionID
 
-        isLoadingPreview = true
+        let check = session?.beginInspectorCheck(for: locator)
+        previewID = id
         errorMessage = nil
         statusMessage = nil
 
         Task {
             defer {
-                if blob.id == currentBlobID {
-                    isLoadingPreview = false
+                session?.finishInspectorCheck(check, in: inventory)
+                if inspectionID == request, previewID == id {
+                    previewID = nil
                 }
             }
             do {
@@ -337,23 +463,29 @@ public struct BlobInspectorView: View {
                     for: locator,
                     mimeType: mimeType
                 )
-                guard blob.id == currentBlobID else { return }
+                guard inspectionID == request, previewID == id, isLoadingPreview else { return }
+                let effectiveMIME = result.contentType ?? mimeType
+                let loadedImage = BlobPayloadService.isInlinePreviewableImage(mimeType: effectiveMIME)
+                    ? NSImage(contentsOf: result.fileURL) : nil
+                if let session, let inventory {
+                    guard session.publicFilePreview.finish(
+                        id, file: result.fileURL, in: session, store: inventory, inline: loadedImage != nil
+                    ) else { return }
+                } else if loadedImage == nil {
+                    standalonePreviewURL = result.fileURL
+                }
                 previewResult = result
                 verifiedState = result.verification.state
                 verifiedByteCount = result.verification.byteCount
-
-                let effectiveMIME = result.contentType ?? mimeType
-                if BlobPayloadService.isInlinePreviewableImage(mimeType: effectiveMIME),
-                   let loadedImage = NSImage(contentsOf: result.fileURL) {
-                    previewImage = loadedImage
+                previewImage = loadedImage
+                if loadedImage != nil {
                     statusMessage = "Loaded verified inline preview."
-                } else {
-                    previewImage = nil
-                    NSWorkspace.shared.open(result.fileURL)
-                    statusMessage = "Opened verified preview file."
                 }
             } catch {
-                guard blob.id == currentBlobID else { return }
+                guard inspectionID == request, previewID == id else { return }
+                if let session, let inventory {
+                    guard session.publicFilePreview.finish(id, file: nil, in: session, store: inventory) else { return }
+                }
                 let message = error.localizedDescription
                 errorMessage = message
                 if case BlobPayloadError.cidDigestMismatch = error {
@@ -368,11 +500,13 @@ public struct BlobInspectorView: View {
         let locator = blob.locator
         let suggestedFilename = blob.suggestedFilename
         let mimeType = blob.mimeType
-        let service = payloadService
+        let service = BlobFileActions(service: payloadService, inventory: inventory)
         let queue = transferQueue
-        let currentBlobID = blob.id
+        let request = inspectionID
 
+        let check = session?.beginInspectorCheck(for: locator)
         Task {
+            defer { session?.finishInspectorCheck(check, in: inventory) }
             guard let destinationURL = await BlobSavePanelHelper.presentSavePanel(
                 suggestedFilename: suggestedFilename,
                 mimeType: mimeType
@@ -380,71 +514,48 @@ public struct BlobInspectorView: View {
                 return
             }
 
-            guard blob.id == currentBlobID else { return }
+            guard inspectionID == request else { return }
             isDownloading = true
-            errorMessage = nil
-            statusMessage = nil
+            downloadFeedback = .saving
             defer {
-                if blob.id == currentBlobID {
+                if inspectionID == request {
                     isDownloading = false
                 }
             }
 
             if let queue {
                 let verificationCapture = BlobVerificationCapture()
-                let jobID = queue.enqueueAndRun(
-                    kind: .blobDownload,
-                    title: suggestedFilename,
-                    subtitle: locator.cid,
-                    requiredAccountDIDs: [],
-                    destinationPath: destinationURL.path
-                ) { report in
-                    let result = try await service.downloadBlob(locator, to: destinationURL) { state, done, total in
-                        report(state, done, total)
-                    }
-                    await verificationCapture.set(result.verification)
-                    return result.destinationURL
+                let jobID = service.enqueueDownload(locator, title: suggestedFilename, to: destinationURL, in: queue) {
+                    await verificationCapture.set($0)
                 }
-                statusMessage = "Download queued in Activity."
+                let tracking = BlobDownloadFeedback.tracking(jobID)
+                downloadFeedback = tracking
                 await queue.waitForJob(id: jobID)
-                guard blob.id == currentBlobID else { return }
-                if let job = queue.job(id: jobID) {
-                    switch job.state {
-                    case .completed:
-                        if let captured = await verificationCapture.get() {
-                            verifiedState = captured.state
-                            verifiedByteCount = captured.byteCount
-                        } else {
-                            verifiedByteCount = job.bytesCompleted
-                        }
-                        statusMessage = "Saved and verified at \(destinationURL.lastPathComponent)."
-                    case .failed:
-                        let message = job.errorMessage ?? "Download failed."
-                        errorMessage = message
-                        if message.localizedStandardContains("CID verification failed") {
-                            verifiedState = .failed(reason: message)
-                        }
-                        statusMessage = nil
-                    case .cancelled:
-                        statusMessage = "Download cancelled."
-                    case .interrupted:
-                        errorMessage = job.errorMessage ?? "Download interrupted."
-                        statusMessage = nil
-                    default:
-                        break
+                guard inspectionID == request else { return }
+                let result = tracking.resolved(in: queue)
+                downloadFeedback = result
+                switch result {
+                case .saved:
+                    if let captured = await verificationCapture.get() {
+                        guard inspectionID == request else { return }
+                        verifiedState = captured.state
+                        verifiedByteCount = captured.byteCount
                     }
+                case .failed(let message) where message.localizedStandardContains("CID verification failed"):
+                    verifiedState = .failed(reason: message)
+                default: break
                 }
             } else {
                 do {
                     let result = try await service.downloadBlob(locator, to: destinationURL)
-                    guard blob.id == currentBlobID else { return }
+                    guard inspectionID == request else { return }
                     verifiedState = result.verification.state
                     verifiedByteCount = result.verification.byteCount
-                    statusMessage = "Saved and verified at \(destinationURL.lastPathComponent)."
+                    downloadFeedback = .saved(destinationURL.lastPathComponent)
                 } catch {
-                    guard blob.id == currentBlobID else { return }
+                    guard inspectionID == request else { return }
                     let message = error.localizedDescription
-                    errorMessage = message
+                    downloadFeedback = error is CancellationError ? .cancelled : .failed(message)
                     if case BlobPayloadError.cidDigestMismatch = error {
                         verifiedState = .failed(reason: message)
                     }
@@ -457,18 +568,24 @@ public struct BlobInspectorView: View {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(blob.locator.cid, forType: .string)
         copiedCID = true
-        let currentBlobID = blob.id
+        let request = inspectionID
         Task {
             try? await Task.sleep(for: .seconds(1.5))
-            if blob.id == currentBlobID {
+            if inspectionID == request {
                 copiedCID = false
             }
         }
     }
 
     private func resetTransientState() {
-        isLoadingPreview = false
+        inspectionID = UUID()
+        if let previewID, session?.publicFilePreview.pendingInspector == previewID {
+            session?.publicFilePreview.dismissInspector()
+        }
+        standalonePreviewURL = nil
+        previewID = nil
         isDownloading = false
+        downloadFeedback = nil
         previewResult = nil
         previewImage = nil
         verifiedState = nil
@@ -523,38 +640,84 @@ public struct BlobInspectorView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    @ViewBuilder
-    private func referenceRow(_ occurrence: BlobReferenceOccurrence) -> some View {
-        if let onOpenRecord {
-            Button {
-                onOpenRecord(occurrence.record)
-            } label: {
-                referenceLabel(occurrence)
+    private var referenceSection: some View {
+        let page = BlobReferencePage(references, complete: blob.referenceIndexComplete, start: referenceStart)
+        return inspectorSection("Record References") {
+            HStack(spacing: 6) {
+                note(page.summary)
+                if page.previous != nil || page.next != nil {
+                    Button {
+                        if let start = page.previous { referenceStart = start }
+                    } label: {
+                        Label("Previous references", systemImage: "chevron.left")
+                    }
+                    .disabled(page.previous == nil)
+                    .help("Previous references")
+                    Button {
+                        if let start = page.next { referenceStart = start }
+                    } label: {
+                        Label("Next references", systemImage: "chevron.right")
+                    }
+                    .disabled(page.next == nil)
+                    .help("Next references")
+                }
             }
-            .buttonStyle(.plain)
-        } else {
-            referenceLabel(occurrence)
+            .labelStyle(.iconOnly)
+            ForEach(page.rows.indices, id: \.self) { index in
+                if index != page.rows.startIndex { Divider() }
+                referenceRow(page.rows[index])
+            }
         }
     }
 
-    private func referenceLabel(_ occurrence: BlobReferenceOccurrence) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(occurrence.record.uri)
+    private func referenceRow(_ occurrence: BlobReferenceOccurrence) -> some View {
+        let title = BlobReferencePage.title(for: occurrence.record)
+        let details = "\(occurrence.record.uri)\nJSON Pointer: \(occurrence.jsonPointer)"
+        return Group {
+            if let onOpenRecord {
+                Button {
+                    onOpenRecord(occurrence.record)
+                } label: {
+                    HStack {
+                        referenceLabel(title, pointer: occurrence.jsonPointer)
+                        Label("Open", systemImage: "arrow.up.forward")
+                            .font(.callout.weight(.medium))
+                            .foregroundStyle(.tint)
+                            .fixedSize()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(verbatim: "Open \(title)"))
+                .accessibilityValue(Text(verbatim: details))
+            } else {
+                referenceLabel(title, pointer: occurrence.jsonPointer)
+            }
+        }
+        .help(Text(verbatim: details))
+        .contextMenu {
+            Button("Copy Record URI") { copyReference(occurrence.record.uri) }
+            Button("Copy JSON Pointer") { copyReference(occurrence.jsonPointer) }
+        }
+    }
+
+    private func referenceLabel(_ title: String, pointer: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(verbatim: title)
+                .font(.body.weight(.medium))
+                .lineLimit(2)
+                .truncationMode(.middle)
+            Text(verbatim: pointer.isEmpty ? "Record root" : pointer)
                 .font(.system(.caption, design: .monospaced))
-                .lineLimit(3)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Text("JSON Pointer: \(occurrence.jsonPointer)")
-                .font(.system(.caption2, design: .monospaced))
                 .foregroundStyle(.secondary)
-                .lineLimit(3)
+                .lineLimit(1)
                 .truncationMode(.middle)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
+    }
+
+    private func copyReference(_ value: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
     }
 }
