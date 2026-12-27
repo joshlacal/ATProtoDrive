@@ -236,7 +236,20 @@
             draft.query = "field"
             window.appearance = NSAppearance(named: .darkAqua)
             window.setContentSize(editor.fittingSize)
+            let countDeadline = ContinuousClock.now + .seconds(4)
+            while draft.matchCount == nil && ContinuousClock.now < countDeadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
             try await capture(editor, name: "Document find")
+            XCTAssertEqual(draft.matchCount, 2)
+            XCTAssertNil(draft.matchNumber)
+            draft.requestFind(.previous)
+            let selectionDeadline = ContinuousClock.now + .seconds(4)
+            while draft.matchNumber == nil && ContinuousClock.now < selectionDeadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try await capture(editor, name: "Document match")
+            XCTAssertEqual(draft.matchNumber, 2)
         }
 
         @MainActor

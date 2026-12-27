@@ -216,7 +216,7 @@ final class DriveTextDraft {
     var name: String
     var text: String {
         didSet {
-            if match != nil || noMatch, !oldValue.utf8.elementsEqual(text.utf8) { resetFind() }
+            if !query.isEmpty, !oldValue.utf8.elementsEqual(text.utf8) { resetFind() }
         }
     }
     // The field writes the current value again on Return. Only a new
@@ -227,8 +227,22 @@ final class DriveTextDraft {
     enum FindAction { case show, next, previous }
     private(set) var findRequest = 0
     private(set) var findAction: FindAction = .show
-    private(set) var noMatch = false
+    private(set) var searchRevision = 0
+    private(set) var matchCount: Int?
+    private(set) var matchNumber: Int?
+    @ObservationIgnored private var matches = [NSRange]()
     @ObservationIgnored private var match: Range<String.Index>?
+    private nonisolated static let countLimit = 1_000
+
+    var noMatch: Bool { matchCount == 0 }
+
+    var findStatus: String? {
+        guard let count = matchCount else { return nil }
+        if count == 0 { return "No matches" }
+        if count > Self.countLimit { return "\(Self.countLimit.formatted())+ matches" }
+        if let matchNumber { return "\(matchNumber.formatted()) of \(count.formatted())" }
+        return count == 1 ? "1 match" : "\(count.formatted()) matches"
+    }
 
     init(item: DriveItem?, value: String) {
         self.item = item
@@ -267,19 +281,63 @@ final class DriveTextDraft {
     }
 
     private func resetFind() {
+        searchRevision &+= 1
+        matches.removeAll(keepingCapacity: true)
+        matchNumber = nil
+        matchCount = nil
         match = nil
-        noMatch = false
+    }
+
+    /// Count without moving the insertion point. Keep one UTF-16 view during
+    /// the scan. Only the selected range needs Swift string indices.
+    private nonisolated static func ranges(in text: String, query: String) -> [NSRange] {
+        let document = text as NSString
+        var result = [NSRange]()
+        var start = 0
+        while start < document.length && result.count <= countLimit {
+            let range = document.range(of: query, options: .caseInsensitive,
+                                       range: NSRange(location: start, length: document.length - start))
+            guard range.location != NSNotFound, range.length > 0 else { break }
+            result.append(range)
+            start = NSMaxRange(range)
+        }
+        return result
+    }
+
+    /// The typing preview can race a newer query, an edit, or an immediate Return.
+    func countMatches() async {
+        guard !query.isEmpty, matchCount == nil else { return }
+        let revision = searchRevision
+        let result = await Task.detached(priority: .userInitiated) { [text, query] in
+            Self.ranges(in: text, query: query)
+        }.value
+        guard !Task.isCancelled, revision == searchRevision, matchCount == nil else { return }
+        matches = result
+        matchCount = result.count
     }
 
     func find(backwards: Bool = false) -> Range<String.Index>? {
         guard !query.isEmpty else { return nil }
+        if matchCount == nil {
+            matches = Self.ranges(in: text, query: query)
+            matchCount = matches.count
+        }
+        let count = matches.count
+        guard count > 0 else { return nil }
+        if count <= Self.countLimit {
+            let index = backwards ? ((matchNumber ?? 1) + count - 2) % count : (matchNumber ?? 0) % count
+            matchNumber = index + 1
+            match = Range(matches[index], in: text)
+            return match
+        }
+
+        // A dense document has a bounded count, but every match is reachable.
         let options: String.CompareOptions = backwards ? [.caseInsensitive, .backwards] : .caseInsensitive
         let range = backwards
             ? text.startIndex..<(match?.lowerBound ?? text.endIndex)
             : (match?.upperBound ?? text.startIndex)..<text.endIndex
         match = text.range(of: query, options: options, range: range)
             ?? (match == nil ? nil : text.range(of: query, options: options))
-        noMatch = match == nil
         return match
     }
 }
@@ -339,14 +397,24 @@ struct DriveDocumentEditor: View {
                         .textFieldStyle(.roundedBorder).focused($focus, equals: .find)
                         .accessibilityLabel("Find in document")
                         .onSubmit { find() }
-                    if draft.noMatch { Text("No matches").foregroundStyle(.secondary) }
+                        .task(id: draft.searchRevision) {
+                            guard !draft.query.isEmpty else { return }
+                            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+                            await draft.countMatches()
+                        }
+                    if let status = draft.findStatus {
+                        Text(status)
+                            .monospacedDigit().foregroundStyle(.secondary)
+                            .fixedSize()
+                            .accessibilityLabel(draft.matchNumber == nil ? status : "Match \(status)")
+                    }
                     Group {
                         Button("Previous Match", systemImage: "chevron.up") { find(backwards: true) }
                             .help("Previous Match (⇧⌘G)")
                         Button("Next Match", systemImage: "chevron.down") { find() }
                             .help("Next Match (⌘G or Return)")
                     }
-                    .labelStyle(.iconOnly).disabled(draft.query.isEmpty)
+                    .labelStyle(.iconOnly).disabled(draft.query.isEmpty || draft.noMatch)
                     Button("Done") { finding = false; focus = .body }
                         .keyboardShortcut(.cancelAction)
                 }
