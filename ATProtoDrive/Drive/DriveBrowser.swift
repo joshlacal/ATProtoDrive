@@ -465,12 +465,15 @@ final class DriveBrowser {
     }
 
     func hasPendingOfflineEdits() async -> Bool {
-        if offlineStatus?.pending == true { return true }
+        if offlineStatus?.pending == true || !offlineConflicts.isEmpty { return true }
         guard let replica else { return false }
         if let pending = try? await replica.pendingItemIDs(), !pending.isEmpty {
             return true
         }
-        return (try? await replica.snapshot()?.status.pending) == true
+        if let status = try? await replica.snapshot()?.status, status.pending || status.hasConflicts {
+            return true
+        }
+        return false
     }
 
     @discardableResult
@@ -629,10 +632,10 @@ final class DriveBrowser {
 
     private func syncFinderConflictState(owner: String, snapshot: DriveReplica.Snapshot) async {
         let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
-        let stateStore = DriveDomainStateStore(domainID: domainID)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
         let conflictIDs = snapshot.status.catalogConflictIDs(in: snapshot.catalog)
         _ = try? await stateStore.setConflictItemIDs(conflictIDs)
-        let configStore = DriveSharedConfigStore()
+        let configStore = DriveSharedConfigStore(root: syncStateRoot)
         if let existing = configStore.loadStatus(for: domainID) {
             let updated = DriveDomainSyncStatus(
                 domainID: existing.domainID,
@@ -732,18 +735,30 @@ final class DriveBrowser {
 
     func prepareConflictPreview(for item: DriveItem, isLocal: Bool) async throws -> (file: URL, directory: URL) {
         guard !item.isFolder, let version = item.current else { throw DriveError.missing }
+        if version.size > DriveFormat.maximumQuickLookBytes {
+            throw DriveError.previewTooLarge
+        }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-conflict-preview-\(UUID().uuidString)")
         do {
             try DiskDriveStorage.makePrivateDirectory(directory)
             var single = DriveCatalog()
             try single.insert(DriveItem(parent: nil, name: item.name, kind: .file, date: version.date, versions: [version]))
+            if single.byteCount > DriveFormat.maximumQuickLookBytes {
+                throw DriveError.previewTooLarge
+            }
+            _ = try single.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
             let readable: any DriveReadable
             if isLocal, let replica {
                 readable = await replica.hybridReadable(remote: source)
             } else {
                 readable = source
             }
-            let file = try await DriveFiles.export(single, from: readable, to: directory)
+            let file = try await DriveFiles.export(
+                single,
+                from: readable,
+                to: directory,
+                maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
+            )
             return (file, directory)
         } catch {
             try? FileManager.default.removeItem(at: directory)

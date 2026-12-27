@@ -340,4 +340,103 @@ struct DriveReplicaTests {
         #expect(try await DriveFiles.read(alphaVer, from: server, maximum: 64) == Data("a-local".utf8))
         #expect(try await DriveFiles.read(betaVer, from: server, maximum: 64) == Data("b-remote".utf8))
     }
+
+    @Test func cacheBlockAfterPurgeDoesNotResurrectPlaintextObjects() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let remote = DriveTestSpace().drive()
+        let change = try await DriveFiles.text("secret", named: "Private.txt", parent: nil, catalog: DriveCatalog(), storage: remote)
+        let blockKey = try #require(change.catalog.items.values.first?.current?.blocks.first)
+
+        let replica = DriveReplica(root: folder.root, account: owner)
+        _ = try await replica.sync(with: remote, owner: owner, enable: true)
+        try await replica.purgePermanently(discardingPendingEdits: true)
+
+        let key = DriveFormat.digest(Data(owner.utf8))
+        let replicaDir = folder.root.appendingPathComponent(key, isDirectory: true)
+        #expect(!FileManager.default.fileExists(atPath: replicaDir.path))
+
+        await #expect(throws: DriveError.offline) {
+            try await replica.cacheBlock(Data("secret".utf8), key: blockKey)
+        }
+        #expect(!FileManager.default.fileExists(atPath: replicaDir.path))
+    }
+
+    @Test func purgePermanentlyWaitsForInFlightSyncLockBeforeRemovingReplica() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let baseRemote = DriveTestSpace().drive()
+        _ = try await DriveFiles.text("initial", named: "Doc.txt", parent: nil, catalog: DriveCatalog(), storage: baseRemote)
+
+        let replica = DriveReplica(root: folder.root, account: owner)
+        _ = try await replica.sync(with: baseRemote, owner: owner, enable: true)
+
+        // Update remote while holding a slow load so sync holds syncLockURL across network I/O.
+        let entered = AsyncSignal()
+        let release = AsyncSignal()
+        let slowRemote = GatedDriveStorage(wrapping: baseRemote, onLoad: {
+            await entered.signal()
+            await release.wait()
+        })
+
+        let syncTask = Task {
+            try await replica.sync(with: slowRemote, owner: owner, enable: false)
+        }
+        await entered.wait()
+
+        // Without waiting, purgePermanently must see syncLockURL held and throw syncInProgress.
+        await #expect(throws: DriveError.syncInProgress) {
+            try await replica.purgePermanently(discardingPendingEdits: true, waitForLock: nil)
+        }
+
+        // With waitForLock, purgePermanently waits until sync finishes, then removes everything cleanly.
+        let purgeTask = Task {
+            try await replica.purgePermanently(discardingPendingEdits: true, waitForLock: .seconds(5))
+        }
+        await release.signal()
+        _ = try await syncTask.value
+        try await purgeTask.value
+
+        let key = DriveFormat.digest(Data(owner.utf8))
+        let replicaDir = folder.root.appendingPathComponent(key, isDirectory: true)
+        #expect(!FileManager.default.fileExists(atPath: replicaDir.path))
+    }
+}
+
+private actor AsyncSignal {
+    private var signaled = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        signaled = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
+    }
+
+    func wait() async {
+        if signaled { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+}
+
+private struct GatedDriveStorage: DriveStorage {
+    let base: any DriveStorage
+    let onLoad: @Sendable () async -> Void
+
+    init(wrapping base: any DriveStorage, onLoad: @escaping @Sendable () async -> Void) {
+        self.base = base
+        self.onLoad = onLoad
+    }
+
+    func load() async throws -> DriveCatalog {
+        await onLoad()
+        return try await base.load()
+    }
+
+    func get(_ key: String) async throws -> Data { try await base.get(key) }
+    func put(_ data: Data, key: String) async throws { try await base.put(data, key: key) }
+    func commit(_ catalog: DriveCatalog, replacing revision: Int) async throws {
+        try await base.commit(catalog, replacing: revision)
+    }
 }
