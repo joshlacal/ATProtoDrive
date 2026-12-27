@@ -230,6 +230,7 @@ final class DriveTextDraft {
     private(set) var searchRevision = 0
     private(set) var matchCount: Int?
     private(set) var matchNumber: Int?
+    @ObservationIgnored private var scan: Task<[NSRange], Never>?
     @ObservationIgnored private var matches = [NSRange]()
     @ObservationIgnored private var match: Range<String.Index>?
     private nonisolated static let countLimit = 1_000
@@ -282,6 +283,8 @@ final class DriveTextDraft {
 
     private func resetFind() {
         searchRevision &+= 1
+        scan?.cancel()
+        scan = nil
         matches.removeAll(keepingCapacity: true)
         matchNumber = nil
         matchCount = nil
@@ -294,7 +297,7 @@ final class DriveTextDraft {
         let document = text as NSString
         var result = [NSRange]()
         var start = 0
-        while start < document.length && result.count <= countLimit {
+        while start < document.length && result.count <= countLimit && !Task.isCancelled {
             let range = document.range(of: query, options: .caseInsensitive,
                                        range: NSRange(location: start, length: document.length - start))
             guard range.location != NSNotFound, range.length > 0 else { break }
@@ -308,22 +311,21 @@ final class DriveTextDraft {
     func countMatches() async {
         guard !query.isEmpty, matchCount == nil else { return }
         let revision = searchRevision
-        let result = await Task.detached(priority: .userInitiated) { [text, query] in
+        let job = scan ?? Task.detached(priority: .userInitiated) { [text, query] in
             Self.ranges(in: text, query: query)
-        }.value
+        }
+        scan = job
+        let result = await job.value
         guard !Task.isCancelled, revision == searchRevision, matchCount == nil else { return }
+        scan = nil
         matches = result
         matchCount = result.count
     }
 
-    func find(backwards: Bool = false) -> Range<String.Index>? {
-        guard !query.isEmpty else { return nil }
-        if matchCount == nil {
-            matches = Self.ranges(in: text, query: query)
-            matchCount = matches.count
-        }
-        let count = matches.count
-        guard count > 0 else { return nil }
+    func find(backwards: Bool = false) async -> Range<String.Index>? {
+        let revision = searchRevision
+        await countMatches()
+        guard !Task.isCancelled, revision == searchRevision, let count = matchCount, count > 0 else { return nil }
         if count <= Self.countLimit {
             let index = backwards ? ((matchNumber ?? 1) + count - 2) % count : (matchNumber ?? 0) % count
             matchNumber = index + 1
@@ -332,13 +334,17 @@ final class DriveTextDraft {
         }
 
         // A dense document has a bounded count, but every match is reachable.
-        let options: String.CompareOptions = backwards ? [.caseInsensitive, .backwards] : .caseInsensitive
-        let range = backwards
-            ? text.startIndex..<(match?.lowerBound ?? text.endIndex)
-            : (match?.upperBound ?? text.startIndex)..<text.endIndex
-        match = text.range(of: query, options: options, range: range)
-            ?? (match == nil ? nil : text.range(of: query, options: options))
-        return match
+        let next = await Task.detached(priority: .userInitiated) { [text, query, match] in
+            let options: String.CompareOptions = backwards ? [.caseInsensitive, .backwards] : .caseInsensitive
+            let range = backwards
+                ? text.startIndex..<(match?.lowerBound ?? text.endIndex)
+                : (match?.upperBound ?? text.startIndex)..<text.endIndex
+            return text.range(of: query, options: options, range: range)
+                ?? (match == nil ? nil : text.range(of: query, options: options))
+        }.value
+        guard !Task.isCancelled, revision == searchRevision else { return nil }
+        match = next
+        return next
     }
 }
 
@@ -349,6 +355,7 @@ struct DriveDocumentEditor: View {
     @State private var resumeFocus: Field?
     @State private var finding = false
     @State private var selection: TextSelection?
+    @State private var navigation: Task<Void, Never>?
     @FocusState private var focus: Field?
     private enum Field { case name, body, find }
 
@@ -418,6 +425,7 @@ struct DriveDocumentEditor: View {
                     Button("Done") { finding = false; focus = .body }
                         .keyboardShortcut(.cancelAction)
                 }
+                .onDisappear { navigation?.cancel(); navigation = nil }
             }
             TextEditor(text: $draft.text, selection: $selection)
                 .font(.body.monospaced())
@@ -470,8 +478,15 @@ struct DriveDocumentEditor: View {
     }
 
     private func find(backwards: Bool = false) {
-        if let range = draft.find(backwards: backwards) {
-            selection = TextSelection(range: range)
+        // Serialize rapid key presses while the first search is still counting.
+        let previous = navigation
+        let revision = draft.searchRevision
+        navigation = Task {
+            await previous?.value
+            guard !Task.isCancelled, finding, revision == draft.searchRevision else { return }
+            if let range = await draft.find(backwards: backwards) {
+                selection = TextSelection(range: range)
+            }
         }
     }
 }

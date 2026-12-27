@@ -324,23 +324,23 @@ struct DriveExperienceTests {
         #expect(draft.changed && draft.canSave)
     }
 
-    @MainActor @Test func documentFindWrapsAndResetsAfterEditing() throws {
+    @MainActor @Test func documentFindWrapsAndResetsAfterEditing() async throws {
         let draft = DriveTextDraft(item: nil, value: "😀 first, FIRST")
         draft.query = "first"
-        let first = try #require(draft.find())
+        let first = try #require(await draft.find())
         draft.query = "first" // TextField commits the same value on Return.
-        let second = try #require(draft.find())
+        let second = try #require(await draft.find())
         #expect(draft.text[first] == "first" && draft.text[second] == "FIRST")
-        #expect(draft.find() == first)
-        #expect(draft.find(backwards: true) == second)
+        #expect(await draft.find() == first)
+        #expect(await draft.find(backwards: true) == second)
         #expect(!draft.changed)
         draft.text = "x"
-        #expect(draft.find() == nil && draft.noMatch)
+        #expect(await draft.find() == nil && draft.noMatch)
         draft.query = "X"
         #expect(!draft.noMatch)
-        #expect(draft.find() == draft.text.startIndex..<draft.text.endIndex)
+        #expect(await draft.find() == draft.text.startIndex..<draft.text.endIndex)
         draft.query = ""
-        #expect(draft.find() == nil && !draft.noMatch)
+        #expect(await draft.find() == nil && !draft.noMatch)
     }
 
     @MainActor @Test func documentFindCountsBeforeSelectingAndFollowsTheKeyboard() async throws {
@@ -349,30 +349,31 @@ struct DriveExperienceTests {
         await draft.countMatches()
         #expect(draft.findStatus == "3 matches")
         #expect(draft.matchNumber == nil)
-        let last = try #require(draft.find(backwards: true))
+        let last = try #require(await draft.find(backwards: true))
         #expect(draft.text[last] == "field")
         #expect(draft.findStatus == "3 of 3")
         await draft.countMatches()
         draft.query = "field"
-        let first = try #require(draft.find())
+        let first = try #require(await draft.find())
         #expect(draft.text[first] == "Field")
         #expect(draft.findStatus == "1 of 3")
-        #expect(draft.find(backwards: true) == last)
+        #expect(await draft.find(backwards: true) == last)
         #expect(!draft.changed)
     }
 
     @MainActor @Test func documentFindInvalidatesRangesForByteChangesAndQueries() async throws {
         let draft = DriveTextDraft(item: nil, value: "Café Café")
         draft.query = "CAFÉ"
-        #expect(draft.find() != nil)
+        #expect(await draft.find() != nil)
         draft.text = "Cafe\u{301} Cafe\u{301}"
         #expect(draft.findStatus == nil && draft.matchNumber == nil)
-        let last = try #require(draft.find(backwards: true))
+        let last = try #require(await draft.find(backwards: true))
         #expect(draft.text[last].utf8.elementsEqual("Cafe\u{301}".utf8))
         #expect(draft.findStatus == "2 of 2")
         draft.query = "missing"
         await draft.countMatches()
-        #expect(draft.findStatus == "No matches" && draft.find() == nil)
+        #expect(draft.findStatus == "No matches")
+        #expect(await draft.find() == nil)
         draft.text += " missing"
         await draft.countMatches()
         #expect(draft.findStatus == "1 match")
@@ -381,15 +382,15 @@ struct DriveExperienceTests {
         #expect(draft.findStatus == nil && !draft.noMatch)
     }
 
-    @MainActor @Test func documentFindCountLimitNeverTruncatesNavigation() throws {
+    @MainActor @Test func documentFindCountLimitNeverTruncatesNavigation() async throws {
         let draft = DriveTextDraft(item: nil, value: String(repeating: "a", count: 1_001) + "A")
         draft.query = "a"
-        let last = try #require(draft.find(backwards: true))
+        let last = try #require(await draft.find(backwards: true))
         #expect(draft.text[last] == "A")
         #expect(draft.findStatus?.contains("+") == true)
-        #expect(draft.find()?.lowerBound == draft.text.startIndex)
+        #expect(await draft.find()?.lowerBound == draft.text.startIndex)
         draft.text = String(repeating: "a", count: 1_000)
-        #expect(draft.find(backwards: true)?.upperBound == draft.text.endIndex)
+        #expect(await draft.find(backwards: true)?.upperBound == draft.text.endIndex)
         #expect(draft.matchNumber == 1_000)
     }
 
