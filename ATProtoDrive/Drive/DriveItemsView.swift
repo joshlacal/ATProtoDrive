@@ -2,12 +2,139 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-private struct DriveDrag: Codable, Transferable {
+struct DriveDrag: Codable, Transferable {
     let windowID: UUID
     let ids: Set<UUID>
 
     static var transferRepresentation: some TransferRepresentation {
         CodableRepresentation(contentType: UTType(exportedAs: "blue.catbird.atprotodrive.move"))
+    }
+}
+
+extension Color {
+    static let driveAccentBlue = Color(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0)
+    static let driveStarGold = Color(red: 1.0, green: 214.0 / 255.0, blue: 10.0 / 255.0)
+}
+
+enum DriveMarqueeSelection {
+    static func rect(from start: CGPoint, to current: CGPoint) -> CGRect {
+        CGRect(
+            x: min(start.x, current.x),
+            y: min(start.y, current.y),
+            width: abs(current.x - start.x),
+            height: abs(current.y - start.y)
+        )
+    }
+
+    static func updatedSelection(
+        initial: Set<UUID>,
+        intersecting: Set<UUID>,
+        command: Bool,
+        shift: Bool
+    ) -> Set<UUID> {
+        if command {
+            return initial.symmetricDifference(intersecting)
+        }
+        if shift {
+            return initial.union(intersecting)
+        }
+        return intersecting
+    }
+}
+
+struct DriveInlineNameField: View {
+    let model: DriveBrowser
+    let item: DriveItem
+    var font: Font = .body
+    var alignment: TextAlignment = .leading
+    @State private var draft: String
+    @State private var didFinish = false
+    @FocusState private var isFocused: Bool
+
+    init(model: DriveBrowser, item: DriveItem, font: Font = .body, alignment: TextAlignment = .leading) {
+        self.model = model
+        self.item = item
+        self.font = font
+        self.alignment = alignment
+        _draft = State(initialValue: item.name)
+    }
+
+    var body: some View {
+        TextField("Name", text: $draft)
+            .textFieldStyle(.plain)
+            .font(font)
+            .multilineTextAlignment(alignment)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 4))
+            .overlay(
+                RoundedRectangle(cornerRadius: 4)
+                    .strokeBorder(Color.driveAccentBlue, lineWidth: 1.5)
+            )
+            .focused($isFocused)
+            .onAppear {
+                draft = item.name
+                didFinish = false
+                isFocused = true
+            }
+            .onSubmit {
+                commit()
+            }
+            .onExitCommand {
+                cancel()
+            }
+            .onChange(of: isFocused) { oldValue, newValue in
+                if oldValue && !newValue && !didFinish {
+                    commit()
+                }
+            }
+            .accessibilityLabel("Rename \(item.name)")
+    }
+
+    private func commit() {
+        guard !didFinish else { return }
+        if model.commitInlineRename(for: item, proposedName: draft) {
+            didFinish = true
+        } else {
+            isFocused = true
+        }
+    }
+
+    private func cancel() {
+        didFinish = true
+        model.cancelInlineRename()
+    }
+}
+
+struct DriveStarButton: View {
+    let starred: Bool
+    let interactive: Bool
+    let isContainerHovered: Bool
+    var font: Font = .caption
+    let action: () -> Void
+    @State private var isButtonHovered = false
+
+    var body: some View {
+        if interactive {
+            let showOutline = !starred && (isContainerHovered || isButtonHovered)
+            Button(action: action) {
+                Image(systemName: starred ? "star.fill" : "star")
+                    .font(font)
+                    .foregroundStyle(starred ? Color.driveStarGold : Color.secondary.opacity(isButtonHovered ? 0.9 : 0.55))
+                    .opacity(starred || showOutline ? 1 : 0)
+                    .frame(width: 20, height: 20)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            .onHover { isButtonHovered = $0 }
+            .help(starred ? "Remove from Starred" : "Add to Starred")
+            .accessibilityLabel(starred ? "Remove from Starred" : "Add to Starred")
+        } else if starred {
+            Image(systemName: "star.fill")
+                .font(font)
+                .foregroundStyle(Color.driveStarGold)
+                .accessibilityLabel("Starred")
+        }
     }
 }
 
@@ -76,7 +203,7 @@ enum DriveGridRange {
 
 extension DriveBrowser {
     private var acceptsFileCommands: Bool {
-        loaded && busy == nil && dialog == nil && preview == nil
+        loaded && busy == nil && dialog == nil && preview == nil && inlineRename == nil
     }
 
     fileprivate var itemToOpen: DriveItem? {
@@ -159,14 +286,19 @@ extension DriveWorkspace {
         } isTargeted: { dropTarget = $0 }
         .focusedValue(\.driveOpen, openSelection)
         .onDeleteCommand {
-            guard !searching, !model.readOnly, !model.selection.isEmpty, model.query.section != .trash else { return }
+            guard !searching, model.inlineRename == nil, !model.readOnly, !model.selection.isEmpty, model.query.section != .trash else { return }
             model.trashOrRestore()
         }
         .onKeyPress(.space) {
-            guard !searching, let item = model.selected, !item.isFolder, model.query.section != .trash else { return .ignored }
+            guard !searching, model.inlineRename == nil, let item = model.selected, !item.isFolder, model.query.section != .trash else { return .ignored }
             return model.quickLook(item) ? .handled : .ignored
         }
         .onKeyPress(.return) {
+            guard !searching, model.inlineRename == nil else { return .ignored }
+            if let selected = model.selected, model.canInlineRename(selected) {
+                model.beginInlineRename(selected, surface: .canvas)
+                return .handled
+            }
             guard let openSelection else { return .ignored }
             openSelection.perform()
             return .handled
@@ -183,25 +315,11 @@ extension DriveWorkspace {
         @Bindable var model = model
         return Table(items, selection: $model.selection, sortOrder: $model.query.sortOrder) {
             TableColumn("Name", sortUsing: DriveOrder(field: .name)) { item in
-                draggable(item) {
-                    HStack(spacing: 9) {
-                        DriveIcon(item: item, size: 26)
-                        VStack(alignment: .leading, spacing: 1) {
-                            Text(item.name).lineLimit(1).truncationMode(.middle)
-                            if model.query.showsLocation {
-                                Text(path(for: item)).lineLimit(1).truncationMode(.head)
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        if item.starred {
-                            Image(systemName: "star.fill").foregroundStyle(.yellow).font(.caption)
-                                .accessibilityLabel("Starred")
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .contentShape(.rect)
-                    .frame(minHeight: 38)
-                }
+                DriveTableNameCell(
+                    model: model,
+                    item: item,
+                    locationPath: model.query.showsLocation ? path(for: item) : nil
+                )
             }.width(min: 145, ideal: 210)
             TableColumn("Kind", sortUsing: DriveOrder(field: .kind)) { item in
                 let label = item.typeLabel
@@ -258,106 +376,21 @@ extension DriveWorkspace {
     }
 
     private func tiles(_ items: [DriveItem]) -> some View {
-        GeometryReader { bounds in
-            let columns = max(1, Int((bounds.size.width - 20) / 158))
-            let sizing = GridItem(.flexible(minimum: 72, maximum: 226), spacing: 12)
-            ScrollViewReader { scroll in
-                ScrollView {
-                    LazyVGrid(columns: Array(repeating: sizing, count: columns), spacing: 12) {
-                        ForEach(items) { item in
-                            let selected = model.selection.contains(item.id)
-                            draggable(item) {
-                                VStack(spacing: 7) {
-                                    ZStack(alignment: .topTrailing) {
-                                        DriveThumbnail(model: model, item: item, size: 62)
-                                            .frame(maxWidth: .infinity).frame(height: 80)
-                                        if item.starred {
-                                            Image(systemName: "star.fill").font(.callout)
-                                                .foregroundStyle(.yellow).accessibilityLabel("Starred")
-                                        }
-                                    }
-                                    Text(item.name).lineLimit(1).truncationMode(.middle).fontWeight(.medium)
-                                    Text(model.query.showsLocation ? path(for: item) : (item.isFolder ? "Folder" : item.displaySize))
-                                        .font(.caption).foregroundStyle(.secondary)
-                                        .lineLimit(1).truncationMode(.head)
-                                }
-                                .frame(maxWidth: .infinity).padding(12)
-                                .background(selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.06), in: .rect(cornerRadius: 12))
-                                .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? Color.accentColor : Color.clear))
-                                .contentShape(.rect)
-                                .onTapGesture(count: 2) { open(item) }
-                                .onTapGesture {
-                                    let modifiers = NSEvent.modifierFlags
-                                    select(item, in: items, extending: modifiers.contains(.shift), toggling: modifiers.contains(.command))
-                                }
-                                .help(model.query.showsLocation ? "\(path(for: item))  ›  \(item.name)" : item.name)
-                                .contextMenu { actions(selected ? model.selection : [item.id]) }
-                                .accessibilityElement(children: .combine)
-                                .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
-                                .accessibilityAction { open(item) }
-                                .id(item.id)
-                            }
-                        }
-                    }.padding(16)
-                }
-                .onChange(of: revealID, initial: true) { _, id in
-                    if let id {
-                        scroll.scrollTo(id)
-                        if revealWindow != nil { filesFocused = true }
-                    }
-                }
-                .onChange(of: filesFocused) { scrollToSearchResult(scroll) }
-                .focusable()
-                .focused($filesFocused)
-                .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { press in
-                    guard !searching, !items.isEmpty,
-                          press.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }
-                    let delta = switch press.key {
-                    case .leftArrow: -1
-                    case .rightArrow: 1
-                    case .upArrow: -columns
-                    default: columns
-                    }
-                    let selected = DriveGridRange.anchor(lastSelection, selected: model.selection, in: items)
-                    let current = items.firstIndex { $0.id == selected }
-                    let next = current.map { min(max(0, $0 + delta), items.count - 1) } ?? 0
-                    select(items[next], in: items, extending: press.modifiers.contains(.shift))
-                    scroll.scrollTo(items[next].id)
-                    return .handled
-                }
-                .onKeyPress(keys: ["a"]) { press in
-                    guard press.modifiers.contains(.command), !searching else { return .ignored }
-                    model.selection = Set(items.map(\.id))
-                    selectionAnchor = items.first?.id
-                    lastSelection = items.last?.id
-                    return .handled
-                }
-                .onExitCommand { model.selection = []; lastSelection = nil; selectionAnchor = nil }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func draggable(_ item: DriveItem, @ViewBuilder label: () -> some View) -> some View {
-        if model.readOnly || model.query.section == .trash {
-            label()
-        } else {
-            label()
-                .dropDestination(for: URL.self) { urls, _ in
-                    guard model.canAdd, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
-                    model.importFiles(urls, into: item.isFolder ? item.id : nil)
-                    return true
-                }
-                .draggable(DriveDrag(windowID: model.windowID, ids: model.selection.contains(item.id) ? model.selection : [item.id]))
-                .dropDestination(for: DriveDrag.self) { payloads, _ in
-                    guard item.isFolder, let payload = payloads.first, payload.windowID == model.windowID else { return false }
-                    model.update("Moving files") { catalog in
-                        try catalog.move(payload.ids, into: item.id)
-                        return []
-                    }
-                    return true
-                }
-        }
+        DriveGridCanvasView(
+            model: model,
+            items: items,
+            searching: searching,
+            filesFocused: $filesFocused,
+            revealID: revealID,
+            hasRevealWindow: { revealWindow != nil },
+            lastSelection: $lastSelection,
+            selectionAnchor: $selectionAnchor,
+            open: open,
+            pathForItem: path(for:),
+            selectItem: select,
+            scrollToSearchResult: scrollToSearchResult,
+            contextActions: actions
+        )
     }
 
     private func select(_ item: DriveItem, in items: [DriveItem], extending: Bool, toggling: Bool = false) {
@@ -512,6 +545,374 @@ extension DriveWorkspace {
     @ViewBuilder
     private var finderStatusControl: some View {
         DriveFinderStatusButton(model: model)
+    }
+}
+
+private struct DriveDropTargetModifier: ViewModifier {
+    let model: DriveBrowser
+    let item: DriveItem
+    let cornerRadius: CGFloat
+    @State private var isInternalTargeted = false
+    @State private var isURLTargeted = false
+
+    private var canDrop: Bool {
+        !model.readOnly && model.query.section != .trash
+    }
+
+    private var isFolderDropHighlighted: Bool {
+        canDrop && item.isFolder && (isInternalTargeted || isURLTargeted)
+    }
+
+    func body(content: Content) -> some View {
+        if !canDrop {
+            content
+        } else {
+            content
+                .overlay {
+                    if isFolderDropHighlighted {
+                        RoundedRectangle(cornerRadius: cornerRadius)
+                            .fill(Color.driveAccentBlue.opacity(0.12))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: cornerRadius)
+                                    .strokeBorder(Color.driveAccentBlue, lineWidth: 2)
+                            )
+                            .allowsHitTesting(false)
+                    }
+                }
+                .dropDestination(for: URL.self) { urls, _ in
+                    guard model.canAdd, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+                    model.importFiles(urls, into: item.isFolder ? item.id : nil)
+                    return true
+                } isTargeted: { targeted in
+                    isURLTargeted = targeted && item.isFolder && model.canAdd
+                }
+                .draggable(DriveDrag(windowID: model.windowID, ids: model.selection.contains(item.id) ? model.selection : [item.id]))
+                .dropDestination(for: DriveDrag.self) { payloads, _ in
+                    guard item.isFolder, let payload = payloads.first, payload.windowID == model.windowID,
+                          !payload.ids.contains(item.id) else { return false }
+                    model.moveItems(payload.ids, into: item.id)
+                    return true
+                } isTargeted: { targeted in
+                    isInternalTargeted = targeted && item.isFolder
+                }
+        }
+    }
+}
+
+private struct DriveTableNameCell: View {
+    let model: DriveBrowser
+    let item: DriveItem
+    let locationPath: String?
+    @State private var isHovered = false
+
+    private var isRenaming: Bool {
+        model.inlineRename == DriveInlineRename(itemID: item.id, surface: .canvas)
+    }
+
+    private var isSingleSelected: Bool {
+        model.selection == [item.id]
+    }
+
+    private var canMutate: Bool {
+        !model.readOnly && model.query.section != .trash
+    }
+
+    var body: some View {
+        HStack(spacing: 9) {
+            DriveIcon(item: item, size: 26)
+            VStack(alignment: .leading, spacing: 1) {
+                if isRenaming {
+                    DriveInlineNameField(model: model, item: item)
+                } else if isSingleSelected && model.canInlineRename(item) {
+                    Text(item.name)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .onTapGesture {
+                            model.beginInlineRename(item, surface: .canvas)
+                        }
+                } else {
+                    Text(item.name)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                if let locationPath {
+                    Text(locationPath)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 4)
+            DriveStarButton(
+                starred: item.starred,
+                interactive: canMutate,
+                isContainerHovered: isHovered,
+                font: .caption
+            ) {
+                model.toggleStar(for: item)
+            }
+        }
+        .padding(.horizontal, 4)
+        .contentShape(.rect)
+        .frame(minHeight: 38)
+        .onHover { isHovered = $0 }
+        .modifier(DriveDropTargetModifier(model: model, item: item, cornerRadius: 8))
+    }
+}
+
+private struct DriveGridTileView<ContextMenuContent: View>: View {
+    let model: DriveBrowser
+    let item: DriveItem
+    let selected: Bool
+    let isSingleSelected: Bool
+    let locationPath: String?
+    let onOpen: () -> Void
+    let onSelect: () -> Void
+    @ViewBuilder let contextMenuContent: () -> ContextMenuContent
+    @State private var isHovered = false
+
+    private var isRenaming: Bool {
+        model.inlineRename == DriveInlineRename(itemID: item.id, surface: .canvas)
+    }
+
+    private var canMutate: Bool {
+        !model.readOnly && model.query.section != .trash
+    }
+
+    var body: some View {
+        VStack(spacing: 7) {
+            ZStack(alignment: .topTrailing) {
+                DriveThumbnail(model: model, item: item, size: 62)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 80)
+                DriveStarButton(
+                    starred: item.starred,
+                    interactive: canMutate,
+                    isContainerHovered: isHovered,
+                    font: .callout
+                ) {
+                    model.toggleStar(for: item)
+                }
+            }
+            if isRenaming {
+                DriveInlineNameField(model: model, item: item, font: .body.weight(.medium), alignment: .center)
+            } else if isSingleSelected && model.canInlineRename(item) {
+                Text(item.name)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .fontWeight(.medium)
+                    .onTapGesture {
+                        model.beginInlineRename(item, surface: .canvas)
+                    }
+            } else {
+                Text(item.name)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .fontWeight(.medium)
+            }
+            Text(locationPath ?? (item.isFolder ? "Folder" : item.displaySize))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.head)
+                .monospacedDigit()
+        }
+        .frame(maxWidth: .infinity)
+        .padding(12)
+        .background(selected ? Color.driveAccentBlue.opacity(0.14) : Color.secondary.opacity(0.06), in: .rect(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? Color.driveAccentBlue : Color.clear))
+        .contentShape(.rect)
+        .onHover { isHovered = $0 }
+        .onTapGesture(count: 2) {
+            guard !isRenaming else { return }
+            onOpen()
+        }
+        .onTapGesture {
+            guard !isRenaming else { return }
+            onSelect()
+        }
+        .help(locationPath.map { "\($0)  ›  \(item.name)" } ?? item.name)
+        .contextMenu { contextMenuContent() }
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
+        .accessibilityAction { onOpen() }
+        .modifier(DriveDropTargetModifier(model: model, item: item, cornerRadius: 12))
+    }
+}
+
+private struct DriveGridCanvasView<ContextMenuContent: View>: View {
+    let model: DriveBrowser
+    let items: [DriveItem]
+    let searching: Bool
+    let filesFocused: FocusState<Bool>.Binding
+    let revealID: UUID?
+    let hasRevealWindow: () -> Bool
+    @Binding var lastSelection: UUID?
+    @Binding var selectionAnchor: UUID?
+    let open: (DriveItem) -> Void
+    let pathForItem: (DriveItem) -> String
+    let selectItem: (DriveItem, [DriveItem], Bool, Bool) -> Void
+    let scrollToSearchResult: (ScrollViewProxy) -> Void
+    @ViewBuilder let contextActions: (Set<UUID>) -> ContextMenuContent
+
+    @State private var tileFrames: [UUID: CGRect] = [:]
+    @State private var marqueeStart: CGPoint?
+    @State private var marqueeCurrent: CGPoint?
+    @State private var marqueeInitialSelection: Set<UUID> = []
+
+    private var marqueeRect: CGRect? {
+        guard let start = marqueeStart, let current = marqueeCurrent else { return nil }
+        return DriveMarqueeSelection.rect(from: start, to: current)
+    }
+
+    var body: some View {
+        GeometryReader { bounds in
+            let columns = max(1, Int((bounds.size.width - 20) / 158))
+            let sizing = GridItem(.flexible(minimum: 72, maximum: 226), spacing: 12)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    ZStack(alignment: .topLeading) {
+                        Color.clear
+                            .frame(minWidth: bounds.size.width, minHeight: bounds.size.height)
+                            .contentShape(.rect)
+                            .onTapGesture {
+                                if model.inlineRename != nil {
+                                    model.cancelInlineRename()
+                                }
+                                let modifiers = NSEvent.modifierFlags
+                                if !modifiers.contains(.command) && !modifiers.contains(.shift) {
+                                    model.selection = []
+                                    lastSelection = nil
+                                    selectionAnchor = nil
+                                }
+                            }
+
+                        LazyVGrid(columns: Array(repeating: sizing, count: columns), spacing: 12) {
+                            ForEach(items) { item in
+                                let selected = model.selection.contains(item.id)
+                                let isSingleSelected = model.selection == [item.id]
+                                DriveGridTileView(
+                                    model: model,
+                                    item: item,
+                                    selected: selected,
+                                    isSingleSelected: isSingleSelected,
+                                    locationPath: model.query.showsLocation ? pathForItem(item) : nil,
+                                    onOpen: { open(item) },
+                                    onSelect: {
+                                        let modifiers = NSEvent.modifierFlags
+                                        selectItem(item, items, modifiers.contains(.shift), modifiers.contains(.command))
+                                    },
+                                    contextMenuContent: {
+                                        contextActions(selected ? model.selection : [item.id])
+                                    }
+                                )
+                                .onGeometryChange(for: CGRect.self) { proxy in
+                                    proxy.frame(in: .named("driveGridCanvas"))
+                                } action: { frame in
+                                    tileFrames[item.id] = frame
+                                }
+                                .id(item.id)
+                            }
+                        }
+                        .padding(16)
+
+                        if let rect = marqueeRect {
+                            Rectangle()
+                                .fill(Color.driveAccentBlue.opacity(0.16))
+                                .overlay(
+                                    Rectangle()
+                                        .strokeBorder(Color.driveAccentBlue, lineWidth: 1)
+                                )
+                                .frame(width: rect.width, height: rect.height)
+                                .offset(x: rect.minX, y: rect.minY)
+                                .allowsHitTesting(false)
+                        }
+                    }
+                    .coordinateSpace(name: "driveGridCanvas")
+                    .gesture(
+                        DragGesture(minimumDistance: 4, coordinateSpace: .named("driveGridCanvas"))
+                            .onChanged { value in
+                                guard model.inlineRename == nil else { return }
+                                if marqueeStart == nil {
+                                    marqueeStart = value.startLocation
+                                    marqueeInitialSelection = model.selection
+                                    filesFocused.wrappedValue = true
+                                }
+                                marqueeCurrent = value.location
+                                let rect = DriveMarqueeSelection.rect(from: value.startLocation, to: value.location)
+                                var intersecting = Set<UUID>()
+                                for item in items {
+                                    if let frame = tileFrames[item.id], frame.intersects(rect) {
+                                        intersecting.insert(item.id)
+                                    }
+                                }
+                                let modifiers = NSEvent.modifierFlags
+                                let updated = DriveMarqueeSelection.updatedSelection(
+                                    initial: marqueeInitialSelection,
+                                    intersecting: intersecting,
+                                    command: modifiers.contains(.command),
+                                    shift: modifiers.contains(.shift)
+                                )
+                                if model.selection != updated {
+                                    model.selection = updated
+                                    selectionAnchor = DriveGridRange.anchor(selectionAnchor, selected: updated, in: items)
+                                    lastSelection = selectionAnchor
+                                }
+                            }
+                            .onEnded { _ in
+                                marqueeStart = nil
+                                marqueeCurrent = nil
+                                marqueeInitialSelection = []
+                            }
+                    )
+                }
+                .onChange(of: model.query) {
+                    tileFrames.removeAll()
+                    marqueeStart = nil
+                    marqueeCurrent = nil
+                    marqueeInitialSelection = []
+                }
+                .onChange(of: revealID, initial: true) { _, id in
+                    if let id {
+                        scroll.scrollTo(id)
+                        if hasRevealWindow() { filesFocused.wrappedValue = true }
+                    }
+                }
+                .onChange(of: filesFocused.wrappedValue) { scrollToSearchResult(scroll) }
+                .focusable()
+                .focused(filesFocused)
+                .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { press in
+                    guard !searching, model.inlineRename == nil, !items.isEmpty,
+                          press.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }
+                    let delta = switch press.key {
+                    case .leftArrow: -1
+                    case .rightArrow: 1
+                    case .upArrow: -columns
+                    default: columns
+                    }
+                    let selected = DriveGridRange.anchor(lastSelection, selected: model.selection, in: items)
+                    let current = items.firstIndex { $0.id == selected }
+                    let next = current.map { min(max(0, $0 + delta), items.count - 1) } ?? 0
+                    selectItem(items[next], items, press.modifiers.contains(.shift), false)
+                    scroll.scrollTo(items[next].id)
+                    return .handled
+                }
+                .onKeyPress(keys: ["a"]) { press in
+                    guard press.modifiers.contains(.command), !searching, model.inlineRename == nil else { return .ignored }
+                    model.selection = Set(items.map(\.id))
+                    selectionAnchor = items.first?.id
+                    lastSelection = items.last?.id
+                    return .handled
+                }
+                .onExitCommand {
+                    guard model.inlineRename == nil else { return }
+                    model.selection = []
+                    lastSelection = nil
+                    selectionAnchor = nil
+                }
+            }
+        }
     }
 }
 

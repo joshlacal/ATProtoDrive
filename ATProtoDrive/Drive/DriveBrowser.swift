@@ -170,6 +170,16 @@ enum DriveDialog: Identifiable {
     }
 }
 
+enum DriveInlineRenameSurface: Equatable {
+    case canvas
+    case inspector
+}
+
+struct DriveInlineRename: Equatable {
+    let itemID: UUID
+    let surface: DriveInlineRenameSurface
+}
+
 @MainActor @Observable
 final class DriveBrowser {
     let windowID = UUID()
@@ -208,6 +218,7 @@ final class DriveBrowser {
         didSet {
             if oldValue != query {
                 interaction &+= 1
+                inlineRename = nil
                 refreshVisible()
             }
         }
@@ -216,10 +227,14 @@ final class DriveBrowser {
         didSet {
             if oldValue != selection {
                 interaction &+= 1
+                if let active = inlineRename, selection != [active.itemID] {
+                    inlineRename = nil
+                }
                 invalidateQuickLook()
             }
         }
     }
+    var inlineRename: DriveInlineRename?
     @ObservationIgnored private var interaction: UInt = 0
 
     enum ResultKind { case added, renamed, restored }
@@ -317,8 +332,50 @@ final class DriveBrowser {
     var accounts: Set<String> { account.map { [$0.id] } ?? [] }
     var selected: DriveItem? { selection.count == 1 ? selection.first.flatMap { catalog.items[$0] } : nil }
     var canAdd: Bool { !readOnly && query.section == .files && query.term.isEmpty && loaded && busy == nil }
+    var canMutateActiveItems: Bool { !readOnly && query.section != .trash && loaded && busy == nil }
     var progress: TransferJobRecord? { job.flatMap { queue.job(id: $0) } }
     var selectedAreStarred: Bool { selection.allSatisfy { catalog.items[$0]?.starred == true } }
+
+    func canInlineRename(_ item: DriveItem) -> Bool {
+        canMutateActiveItems && dialog == nil && catalog.items[item.id] != nil
+    }
+
+    func beginInlineRename(_ item: DriveItem, surface: DriveInlineRenameSurface) {
+        guard canInlineRename(item) else { return }
+        problem = nil
+        if selection != [item.id] {
+            selection = [item.id]
+        }
+        inlineRename = DriveInlineRename(itemID: item.id, surface: surface)
+    }
+
+    func cancelInlineRename() {
+        inlineRename = nil
+    }
+
+    @discardableResult
+    func commitInlineRename(for item: DriveItem, proposedName: String) -> Bool {
+        guard canInlineRename(item) else {
+            inlineRename = nil
+            return false
+        }
+        let review = DriveNameReview(catalog: catalog, folder: item.parent, item: item).check(proposedName)
+        switch review {
+        case .empty, .unchanged:
+            inlineRename = nil
+            return true
+        case .available:
+            inlineRename = nil
+            rename(item.id, to: proposedName)
+            return true
+        case .occupied(let suggestion):
+            problem = "An item named “\(proposedName)” already exists in this folder. Try “\(suggestion)”."
+            return false
+        case .invalid(let reason):
+            problem = reason
+            return false
+        }
+    }
 
     init(storage: any DriveStorage, library: DriveLibrary, account: AccountStore.Account? = nil,
          queue: TransferQueue, readOnly: Bool = false,
@@ -355,6 +412,7 @@ final class DriveBrowser {
 
     func navigate(to folder: UUID?, section: DriveSection, selecting id: UUID? = nil) {
         dismissResult()
+        inlineRename = nil
         selection.removeAll()
         var destination = DriveQuery(folder: folder, section: section)
         if section == .recent || section == .trash {
@@ -538,6 +596,7 @@ final class DriveBrowser {
             pendingReload = false
             hiddenResult = nil
             dialog = nil
+            inlineRename = nil
             movePopoverPresented = false
             closeStorageLens()
             closeStage()
@@ -871,6 +930,43 @@ final class DriveBrowser {
         }
     }
 
+    func toggleStar(for item: DriveItem) {
+        guard canMutateActiveItems else { return }
+        let targetID = item.id
+        let newValue = !item.starred
+        let preservedSelection = selection
+        update("Updating star") { catalog in
+            try catalog.star([targetID], value: newValue)
+            return preservedSelection
+        }
+    }
+
+    func setStarred(_ ids: Set<UUID>, value: Bool) {
+        guard canMutateActiveItems, !ids.isEmpty else { return }
+        let preservedSelection = selection
+        update(value ? "Adding to Starred" : "Removing from Starred") { catalog in
+            try catalog.star(ids, value: value)
+            return preservedSelection
+        }
+    }
+
+    func moveItems(_ ids: Set<UUID>, into destination: UUID?) {
+        guard canMutateActiveItems, !ids.isEmpty else { return }
+        if let destination, ids.contains(destination) { return }
+        update("Moving files") { catalog in
+            try catalog.move(ids, into: destination)
+            return []
+        }
+    }
+
+    func trashItems(_ ids: Set<UUID>) {
+        guard canMutateActiveItems, !ids.isEmpty else { return }
+        update("Moving to Trash") { catalog in
+            try catalog.trash(ids)
+            return []
+        }
+    }
+
     func trashOrRestore() {
         let ids = selection, restore = !isShowingStorageLens && query.section == .trash
         update(restore ? "Restoring" : "Moving to Trash", reveal: restore ? .restored : nil) { catalog in
@@ -924,13 +1020,25 @@ final class DriveBrowser {
     }
 
     func importFiles(_ urls: [URL], replacing id: UUID? = nil, into destination: UUID? = nil) {
-        guard canAdd || (id != nil && !readOnly && loaded) else { return }
-        let folder = destination ?? query.folder, snapshot = catalog, target = storage
+        let folder = destination ?? query.folder
+        importFiles(urls, replacing: id, intoFolder: folder, starImported: false)
+    }
+
+    func importFiles(_ urls: [URL], replacing id: UUID? = nil, intoFolder folder: UUID?, starImported: Bool = false, allowFromAnySection: Bool = false) {
+        let canImportToExplicitDestination = !readOnly && loaded && busy == nil && (query.section != .trash)
+        guard canAdd || (id != nil && !readOnly && loaded) || (canImportToExplicitDestination && (starImported || allowFromAnySection || folder != query.folder)) else { return }
+        let snapshot = catalog, target = storage
         let pending = id == nil ? (ResultKind.added, interaction) : nil
         let label = id != nil ? "Uploading new version" : (account == nil ? "Importing files" : "Uploading files")
         run(label) {
-            let result = try await self.queue.driveOperation(label, accounts: self.accounts, onStart: { self.job = $0 }) { report in
+            var result = try await self.queue.driveOperation(label, accounts: self.accounts, onStart: { self.job = $0 }) { report in
                 try await DriveFiles.importItems(urls, into: folder, catalog: snapshot, storage: target, replacing: id, progress: report)
+            }
+            if starImported && !result.selection.isEmpty {
+                var starredCatalog = result.catalog
+                try starredCatalog.star(result.selection, value: true)
+                let saved = try await target.save(starredCatalog)
+                result = DriveChange(saved, result.selection)
             }
             self.apply(result, reveal: pending)
             guard self.hiddenResult == nil else { return }

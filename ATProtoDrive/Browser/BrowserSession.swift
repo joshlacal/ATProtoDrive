@@ -3,6 +3,33 @@ import Observation
 import SwiftUI
 
 @MainActor
+struct DriveSidebarDropTarget {
+    let windowID: UUID
+    let source: BrowserSource
+    let readOnly: Bool
+    let inTrash: Bool
+    let accountDID: String?
+    let handleInternalDrop: @MainActor (BrowserSource, Set<UUID>) -> Bool
+    let handleFileDrop: @MainActor (BrowserSource, [URL]) -> Bool
+
+    func acceptsInternalDrop(on target: BrowserSource) -> Bool {
+        guard !readOnly, !inTrash else { return false }
+        if let accountDID {
+            return target == .account(did: accountDID, destination: .drive)
+        }
+        return target == .global(.localDrive) || target == .global(.localStarred) || target == .global(.localTrash)
+    }
+
+    func acceptsFileDrop(on target: BrowserSource) -> Bool {
+        guard !readOnly, !inTrash else { return false }
+        if let accountDID {
+            return target == .account(did: accountDID, destination: .drive)
+        }
+        return target == .global(.localDrive) || target == .global(.localStarred)
+    }
+}
+
+@MainActor
 @Observable
 public final class BrowserSession {
     public var selectedSource: BrowserSource?
@@ -13,6 +40,7 @@ public final class BrowserSession {
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
     var isLocationPickerPresented = false
+    var activeDriveDropTarget: DriveSidebarDropTarget?
     public var isInspectorPresented: Bool {
         didSet {
             if !isInspectorPresented {

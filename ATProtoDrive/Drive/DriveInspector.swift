@@ -77,14 +77,42 @@ struct DriveInspector: View {
     let layout: DriveInspectorLayout
     let openFolder: (DriveItem) -> Void
     let reveal: (DriveItem) -> Void
+    var openAncestor: ((UUID?) -> Void)?
+    var saveToFinder: (() -> Void)?
     @State private var showMovePopover = false
+
+    init(
+        model: DriveBrowser,
+        title: String,
+        layout: DriveInspectorLayout,
+        openFolder: @escaping (DriveItem) -> Void,
+        reveal: @escaping (DriveItem) -> Void,
+        openAncestor: ((UUID?) -> Void)? = nil,
+        saveToFinder: (() -> Void)? = nil
+    ) {
+        self.model = model
+        self.title = title
+        self.layout = layout
+        self.openFolder = openFolder
+        self.reveal = reveal
+        self.openAncestor = openAncestor
+        self.saveToFinder = saveToFinder
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if let item = model.selected {
-                    DriveItemDetails(model: model, item: item, title: title, layout: layout, openFolder: openFolder, reveal: reveal)
-                        .id(DriveInspectorDocumentID(item))
+                    DriveItemDetails(
+                        model: model,
+                        item: item,
+                        title: title,
+                        layout: layout,
+                        openFolder: openFolder,
+                        reveal: reveal,
+                        openAncestor: openAncestor
+                    )
+                    .id(DriveInspectorDocumentID(item))
                 } else {
                     let allVisible = model.selection.isEmpty
                     let items = allVisible ? model.visible : model.visible.filter { model.selection.contains($0.id) }
@@ -143,7 +171,40 @@ struct DriveInspector: View {
             }
         } else {
             VStack(alignment: .leading, spacing: 10) {
-                Button("Back Up Selection…", systemImage: "lock.doc") { model.backUpSelection(model.selection) }
+                HStack(spacing: 6) {
+                    if !model.readOnly {
+                        batchActionButton(
+                            model.selectedAreStarred ? "Unstar" : "Star",
+                            systemImage: model.selectedAreStarred ? "star.slash" : "star.fill",
+                            tint: model.selectedAreStarred ? .secondary : Color.driveStarGold
+                        ) {
+                            model.toggleStars()
+                        }
+                    }
+                    if let saveToFinder {
+                        batchActionButton("Save", systemImage: "square.and.arrow.down") {
+                            saveToFinder()
+                        }
+                        .help("Save selected items to Finder")
+                    }
+                    batchActionButton("Back Up", systemImage: "lock.doc") {
+                        model.backUpSelection(model.selection)
+                    }
+                    .help("Back up selected items")
+                    if !model.readOnly {
+                        batchActionButton("Trash", systemImage: "trash", role: .destructive) {
+                            model.trashOrRestore()
+                        }
+                        .help("Move selected items to Trash")
+                    }
+                }
+                .padding(6)
+                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8)
+                        .strokeBorder(.separator.opacity(0.6), lineWidth: 1)
+                )
+
                 if !model.readOnly {
                     if model.canAdd {
                         Button("New Folder with Selection…", systemImage: "folder.badge.plus") {
@@ -156,11 +217,33 @@ struct DriveInspector: View {
                                 showMovePopover = false
                             }
                         }
-                    Button(model.selectedAreStarred ? "Remove from Starred" : "Add to Starred",
-                           systemImage: model.selectedAreStarred ? "star.slash" : "star") { model.toggleStars() }
                 }
             }
         }
+    }
+
+    private func batchActionButton(
+        _ title: String,
+        systemImage: String,
+        tint: Color? = nil,
+        role: ButtonRole? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(role: role, action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: systemImage)
+                    .font(.callout)
+                    .foregroundStyle(tint ?? (role == .destructive ? Color.red : Color.primary))
+                Text(title)
+                    .font(.caption2)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel(title)
     }
 }
 
@@ -171,11 +254,37 @@ struct DriveItemDetails: View {
     let layout: DriveInspectorLayout
     let openFolder: (DriveItem) -> Void
     let reveal: (DriveItem) -> Void
-    @State var showingPrevious = false
+    var openAncestor: ((UUID?) -> Void)?
+    @State var showingPrevious: Bool
+    @State private var isTitleHovered = false
+
+    init(
+        model: DriveBrowser,
+        item: DriveItem,
+        title: String,
+        layout: DriveInspectorLayout,
+        openFolder: @escaping (DriveItem) -> Void,
+        reveal: @escaping (DriveItem) -> Void,
+        openAncestor: ((UUID?) -> Void)? = nil,
+        showingPrevious: Bool = false
+    ) {
+        self.model = model
+        self.item = item
+        self.title = title
+        self.layout = layout
+        self.openFolder = openFolder
+        self.reveal = reveal
+        self.openAncestor = openAncestor
+        _showingPrevious = State(initialValue: showingPrevious)
+    }
 
     private var previous: DriveVersion? {
         guard let version = item.versions.dropLast().last, DriveTextPreview.supports(item, version: version) else { return nil }
         return version
+    }
+
+    private var isRenamingInInspector: Bool {
+        model.inlineRename == DriveInlineRename(itemID: item.id, surface: .inspector)
     }
 
     var body: some View {
@@ -183,8 +292,28 @@ struct DriveItemDetails: View {
         HStack(spacing: 10) {
             DriveIcon(item: item, size: 36)
             VStack(alignment: .leading, spacing: 3) {
-                Text(item.name).font(.headline).textSelection(.enabled)
-                    .lineLimit(3).truncationMode(.middle).help(item.name)
+                if isRenamingInInspector {
+                    DriveInlineNameField(model: model, item: item, font: .headline)
+                } else if model.canInlineRename(item) {
+                    Text(item.name)
+                        .font(.headline)
+                        .lineLimit(3)
+                        .truncationMode(.middle)
+                        .padding(.horizontal, isTitleHovered ? 4 : 0)
+                        .padding(.vertical, 1)
+                        .background(
+                            isTitleHovered ? Color.secondary.opacity(0.14) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 4)
+                        )
+                        .onHover { isTitleHovered = $0 }
+                        .onTapGesture {
+                            model.beginInlineRename(item, surface: .inspector)
+                        }
+                        .help("Click to rename “\(item.name)”")
+                } else {
+                    Text(item.name).font(.headline).textSelection(.enabled)
+                        .lineLimit(3).truncationMode(.middle).help(item.name)
+                }
                 Text(item.typeLabel).foregroundStyle(.secondary).lineLimit(2)
             }
             Spacer(minLength: 0)
@@ -194,7 +323,7 @@ struct DriveItemDetails: View {
                 } label: {
                     Image(systemName: item.starred ? "star.fill" : "star")
                         .font(.title3)
-                        .foregroundStyle(item.starred ? Color.yellow : Color.secondary)
+                        .foregroundStyle(item.starred ? Color.driveStarGold : Color.secondary)
                         .frame(width: 24, height: 28)
                 }
                 .buttonStyle(.plain)
@@ -224,8 +353,8 @@ struct DriveItemDetails: View {
                         .help("See the changes in this local document without restoring a version")
                 }
             }
-        } else if !trash && DriveThumbnails.supports(item) && (model.storage is DiskDriveStorage || model.offlineStatus != nil) {
-            DriveThumbnail(model: model, item: item, size: 112).frame(maxWidth: .infinity)
+        } else if !trash {
+            previewStage
         }
         if !trash {
             actions(showCurrent: placement == .belowPreview)
@@ -241,7 +370,25 @@ struct DriveItemDetails: View {
                 DriveInfoRow("Folders", summary.folders.formatted())
             } else {
                 DriveInfoRow("Current size", item.displaySize)
-                DriveInfoRow("Versions", item.versions.count.formatted())
+                if !model.readOnly && !trash {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("Versions").foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        Button {
+                            model.dialog = .versions(item)
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(item.versions.count.formatted()).monospacedDigit()
+                                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .help("Open Version History")
+                        .accessibilityLabel("Version History, \(item.versions.count.formatted())")
+                    }
+                } else {
+                    DriveInfoRow("Versions", item.versions.count.formatted())
+                }
             }
             DriveInfoRow("Created", item.created.formatted(date: .abbreviated, time: .omitted))
             DriveInfoRow("Modified", item.modified.formatted(date: .abbreviated, time: .omitted))
@@ -249,11 +396,71 @@ struct DriveItemDetails: View {
         Divider()
         VStack(alignment: .leading, spacing: 6) {
             Text("Location").foregroundStyle(.secondary)
-            Text(([title] + model.catalog.ancestors(of: item).map(\.name)).joined(separator: "  ›  "))
-                .textSelection(.enabled)
+            ancestorBreadcrumbs
             if !trash && model.query.showsLocation {
                 Button("Show in Folder", systemImage: "folder") { reveal(item) }.buttonStyle(.link)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var previewStage: some View {
+        let supportsThumbnail = DriveThumbnails.supports(item) && (model.storage is DiskDriveStorage || model.offlineStatus != nil)
+        Button {
+            if item.isFolder {
+                openFolder(item)
+            } else if item.fileExtension == DriveArchive.fileExtension {
+                model.dialog = .openBackup(item)
+            } else {
+                model.openInlinePreview(for: item)
+            }
+        } label: {
+            Group {
+                if supportsThumbnail {
+                    DriveThumbnail(model: model, item: item, size: 112)
+                } else {
+                    DriveIcon(item: item, size: 56)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(minHeight: supportsThumbnail ? 124 : 88)
+            .padding(12)
+            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(.separator.opacity(0.6), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .help(item.isFolder ? "Open folder" : "Open inline preview")
+    }
+
+    @ViewBuilder
+    private var ancestorBreadcrumbs: some View {
+        let ancestors = model.catalog.ancestors(of: item)
+        if let openAncestor {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    Button(title) {
+                        openAncestor(nil)
+                    }
+                    .buttonStyle(.link)
+                    .lineLimit(1)
+                    ForEach(ancestors) { ancestor in
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                        Button(ancestor.name) {
+                            openAncestor(ancestor.id)
+                        }
+                        .buttonStyle(.link)
+                        .lineLimit(1)
+                    }
+                }
+            }
+        } else {
+            Text(([title] + ancestors.map(\.name)).joined(separator: "  ›  "))
+                .textSelection(.enabled)
         }
     }
 

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Petrel
 import Testing
@@ -1355,5 +1356,191 @@ extension DriveExperienceTests {
         #expect(DriveTextPreview(data: Data(repeating: 65, count: DriveTextPreview.maximumBytes + 1)) == nil)
         let long = DriveTextPreview(data: Data(repeating: 65, count: DriveTextPreview.maximumBytes))
         #expect(long?.text == String(repeating: "A", count: 512) + "…")
+    }
+
+    @Test func inspectorLayoutClampsResizableWidthBetween240And360() {
+        let tooNarrow = DriveInspectorLayout(available: CGSize(width: 1000, height: 700), preferredWidth: 180)
+        #expect(!tooNarrow.stacked)
+        #expect(tooNarrow.width == 240)
+
+        let mid = DriveInspectorLayout(available: CGSize(width: 1000, height: 700), preferredWidth: 310)
+        #expect(!mid.stacked)
+        #expect(mid.width == 310)
+
+        let tooWide = DriveInspectorLayout(available: CGSize(width: 1000, height: 700), preferredWidth: 480)
+        #expect(!tooWide.stacked)
+        #expect(tooWide.width == 360)
+
+        let constrained = DriveInspectorLayout(available: CGSize(width: 681, height: 700), preferredWidth: 360)
+        #expect(!constrained.stacked)
+        #expect(constrained.width == 300)
+
+        let stacked = DriveInspectorLayout(available: CGSize(width: 620, height: 700), preferredWidth: 264)
+        #expect(stacked.stacked)
+        #expect(stacked.height == 315)
+    }
+
+    @Test func marqueeSelectionNormalizesRectAndSupportsCommandAndShiftModifiers() {
+        let normalized = DriveMarqueeSelection.rect(from: CGPoint(x: 120, y: 90), to: CGPoint(x: 40, y: 20))
+        #expect(normalized == CGRect(x: 40, y: 20, width: 80, height: 70))
+
+        let a = UUID()
+        let b = UUID()
+        let c = UUID()
+        #expect(DriveMarqueeSelection.updatedSelection(initial: [a], intersecting: [b, c], command: false, shift: false) == [b, c])
+        #expect(DriveMarqueeSelection.updatedSelection(initial: [a], intersecting: [b, c], command: false, shift: true) == [a, b, c])
+        #expect(DriveMarqueeSelection.updatedSelection(initial: [a, b], intersecting: [b, c], command: true, shift: false) == [a, c])
+    }
+
+    @Test func bannerRecoveryResolvesContextualActions() {
+        #expect(DriveBannerRecovery.resolve(
+            message: "Synced unaffected files. 2 conflicts need your review.",
+            failed: false,
+            hasOfflineConflict: true,
+            hasOfflineStatus: true,
+            hasAccount: true,
+            hasSelection: false
+        ) == .resolveConflicts)
+
+        #expect(DriveBannerRecovery.resolve(
+            message: "Sync paused. The offline copy is still available.",
+            failed: true,
+            hasOfflineConflict: false,
+            hasOfflineStatus: true,
+            hasAccount: true,
+            hasSelection: false
+        ) == .syncNow)
+
+        #expect(DriveBannerRecovery.resolve(
+            message: DriveError.storageFull.localizedDescription,
+            failed: true,
+            hasOfflineConflict: false,
+            hasOfflineStatus: false,
+            hasAccount: true,
+            hasSelection: false
+        ) == .showStorageLens)
+
+        #expect(DriveBannerRecovery.resolve(
+            message: DriveError.previewTooLarge.localizedDescription,
+            failed: true,
+            hasOfflineConflict: false,
+            hasOfflineStatus: false,
+            hasAccount: false,
+            hasSelection: true
+        ) == .saveToFinder)
+
+        #expect(DriveBannerRecovery.resolve(
+            message: DriveError.conflict.localizedDescription,
+            failed: true,
+            hasOfflineConflict: false,
+            hasOfflineStatus: false,
+            hasAccount: false,
+            hasSelection: false
+        ) == .refresh)
+
+        #expect(DriveBannerRecovery.resolve(
+            message: "Added 2 items",
+            failed: false,
+            hasOfflineConflict: false,
+            hasOfflineStatus: false,
+            hasAccount: false,
+            hasSelection: false
+        ) == nil)
+    }
+
+    @MainActor @Test func sidebarDropTargetEnforcesAccountBoundariesAndReadOnlyGuards() {
+        let localTarget = DriveSidebarDropTarget(
+            windowID: UUID(),
+            source: .global(.localDrive),
+            readOnly: false,
+            inTrash: false,
+            accountDID: nil,
+            handleInternalDrop: { _, _ in true },
+            handleFileDrop: { _, _ in true }
+        )
+        #expect(localTarget.acceptsInternalDrop(on: .global(.localDrive)))
+        #expect(localTarget.acceptsInternalDrop(on: .global(.localStarred)))
+        #expect(localTarget.acceptsInternalDrop(on: .global(.localTrash)))
+        #expect(!localTarget.acceptsInternalDrop(on: .account(did: "did:plc:alice", destination: .drive)))
+        #expect(localTarget.acceptsFileDrop(on: .global(.localDrive)))
+        #expect(localTarget.acceptsFileDrop(on: .global(.localStarred)))
+        #expect(!localTarget.acceptsFileDrop(on: .global(.localTrash)))
+
+        let accountTarget = DriveSidebarDropTarget(
+            windowID: UUID(),
+            source: .account(did: "did:plc:alice", destination: .drive),
+            readOnly: false,
+            inTrash: false,
+            accountDID: "did:plc:alice",
+            handleInternalDrop: { _, _ in true },
+            handleFileDrop: { _, _ in true }
+        )
+        #expect(accountTarget.acceptsInternalDrop(on: .account(did: "did:plc:alice", destination: .drive)))
+        #expect(!accountTarget.acceptsInternalDrop(on: .account(did: "did:plc:bob", destination: .drive)))
+        #expect(!accountTarget.acceptsInternalDrop(on: .global(.localDrive)))
+
+        let readOnlyTarget = DriveSidebarDropTarget(
+            windowID: UUID(),
+            source: .global(.localDrive),
+            readOnly: true,
+            inTrash: false,
+            accountDID: nil,
+            handleInternalDrop: { _, _ in true },
+            handleFileDrop: { _, _ in true }
+        )
+        #expect(!readOnlyTarget.acceptsInternalDrop(on: .global(.localDrive)))
+        #expect(!readOnlyTarget.acceptsFileDrop(on: .global(.localDrive)))
+
+        let trashTarget = DriveSidebarDropTarget(
+            windowID: UUID(),
+            source: .global(.localTrash),
+            readOnly: false,
+            inTrash: true,
+            accountDID: nil,
+            handleInternalDrop: { _, _ in true },
+            handleFileDrop: { _, _ in true }
+        )
+        #expect(!trashTarget.acceptsInternalDrop(on: .global(.localDrive)))
+        #expect(!trashTarget.acceptsFileDrop(on: .global(.localStarred)))
+    }
+
+    @MainActor @Test func inlineRenameAndSingleStarToggleRespectWritableAndTrashGuards() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load(synchronize: false)
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+
+        browser.beginInlineRename(brief, surface: .canvas)
+        #expect(browser.inlineRename == DriveInlineRename(itemID: brief.id, surface: .canvas))
+        #expect(!browser.commitInlineRename(for: brief, proposedName: "Design"))
+        #expect(browser.problem != nil)
+        #expect(browser.inlineRename == DriveInlineRename(itemID: brief.id, surface: .canvas))
+
+        #expect(browser.commitInlineRename(for: brief, proposedName: "Project brief.txt"))
+        #expect(browser.inlineRename == nil)
+
+        browser.selection = [design.id]
+        let originalStar = brief.starred
+        browser.toggleStar(for: brief)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(browser.catalog.items[brief.id]?.starred == !originalStar)
+        #expect(browser.selection == [design.id])
+
+        browser.query.section = .trash
+        #expect(!browser.canInlineRename(brief))
+        browser.beginInlineRename(brief, surface: .inspector)
+        #expect(browser.inlineRename == nil)
+
+        let readOnlyBrowser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory(), readOnly: true)
+        await readOnlyBrowser.load(synchronize: false)
+        #expect(!readOnlyBrowser.canInlineRename(brief))
     }
 }
