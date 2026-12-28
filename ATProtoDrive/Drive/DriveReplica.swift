@@ -304,7 +304,8 @@ actor DriveReplica: DriveBlockStorage {
         for item in catalog.items.values where !catalog.isTrashed(item) && !item.isFolder {
             allNonTrashedFiles.append(item)
             if let current = item.current {
-                if current.size == 0 || await contains(current) {
+                let isAvailable = current.size == 0 ? true : await contains(current)
+                if isAvailable {
                     cachedFiles.insert(item.id)
                 }
             } else {

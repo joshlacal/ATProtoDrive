@@ -18,7 +18,7 @@ struct DriveWorkspaceLensTests {
 
         let model = DriveBrowser(storage: disk, library: library, queue: .inMemory())
         await model.load()
-        model.navigate(to: docsID, section: .files, selecting: [fileID])
+        model.navigate(to: docsID, section: .files, selecting: fileID)
 
         #expect(model.activeLens == nil)
         #expect(!model.isShowingStorageLens)
@@ -119,24 +119,99 @@ struct DriveWorkspaceLensTests {
         _ = try await replica.sync(with: storage, owner: owner, enable: true)
 
         let catalog = try await replica.load()
-        let initialPinned = try await replica.offlineItemAvailability(for: catalog)
+        let item = try #require(catalog.items[itemID])
+        let initialPinned = await replica.offlineItemAvailability(for: catalog)
         #expect(initialPinned.contains(itemID))
 
         // Evict the synced file from local cache.
-        try await replica.evictItem(itemID, in: catalog)
-        let afterEvict = try await replica.offlineItemAvailability(for: catalog)
+        _ = try await replica.evictItem(item, in: catalog)
+        let afterEvict = await replica.offlineItemAvailability(for: catalog)
         #expect(!afterEvict.contains(itemID))
 
         // Pin it back from remote storage.
-        try await replica.pinItem(itemID, in: catalog, from: storage)
-        let afterPin = try await replica.offlineItemAvailability(for: catalog)
+        try await replica.pinItem(item, in: catalog, from: storage)
+        let afterPin = await replica.offlineItemAvailability(for: catalog)
         #expect(afterPin.contains(itemID))
 
         // Make a pending local edit and verify eviction is refused with pendingChanges.
         _ = try await DriveFiles.text("unsynced edit", named: "Spec.txt", parent: nil, catalog: replica.load(), storage: replica, replacing: itemID)
         let dirtyCatalog = try await replica.load()
+        let dirtyItem = try #require(dirtyCatalog.items[itemID])
         await #expect(throws: DriveError.pendingChanges) {
-            try await replica.evictItem(itemID, in: dirtyCatalog)
+            _ = try await replica.evictItem(dirtyItem, in: dirtyCatalog)
         }
+    }
+
+    @Test func offlineItemAvailabilityHandlesZeroByteUncachedAndMixedFolders() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let host = DriveV3FakeHost()
+        let owner = "did:plc:availability"
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let desk = try DriveV3Desk(host, in: folder.root, code: code)
+        let storage = try desk.storage()
+        _ = try await storage.create(recoveryCode: code)
+
+        // Create two folders: one with only a zero-byte file, and one with both zero-byte and non-empty files.
+        let before = try await storage.load()
+        var draft = before
+        let zeroOnlyFolderID = try draft.createFolder(named: "ZeroOnly", parent: nil)
+        let mixedFolderID = try draft.createFolder(named: "Mixed", parent: nil)
+        _ = try await storage.save(draft, replacing: before)
+
+        let emptyRoot = try await DriveFiles.text("", named: "Empty.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let emptyRootID = try #require(emptyRoot.selection.first)
+        let uncachedRoot = try await DriveFiles.text("remote payload", named: "RemoteOnly.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let uncachedRootID = try #require(uncachedRoot.selection.first)
+
+        let placeholder = try await DriveFiles.text("", named: "Placeholder.txt", parent: zeroOnlyFolderID, catalog: storage.load(), storage: storage)
+        let placeholderID = try #require(placeholder.selection.first)
+
+        let zeroInMixed = try await DriveFiles.text("", named: "Zero.txt", parent: mixedFolderID, catalog: storage.load(), storage: storage)
+        let zeroInMixedID = try #require(zeroInMixed.selection.first)
+        let payloadInMixed = try await DriveFiles.text("mixed payload", named: "Payload.txt", parent: mixedFolderID, catalog: storage.load(), storage: storage)
+        let payloadInMixedID = try #require(payloadInMixed.selection.first)
+
+        let replica = DriveReplica(root: folder.root.appending(path: "Offline"), account: owner)
+        _ = try await replica.sync(with: storage, owner: owner, enable: true)
+
+        let catalog = try await replica.load()
+        let uncachedRootItem = try #require(catalog.items[uncachedRootID])
+        let payloadInMixedItem = try #require(catalog.items[payloadInMixedID])
+        let mixedFolderItem = try #require(catalog.items[mixedFolderID])
+
+        // Initially all synced items (including zero-byte files and folders) are available offline.
+        let initial = await replica.offlineItemAvailability(for: catalog)
+        #expect(initial.contains(emptyRootID))
+        #expect(initial.contains(uncachedRootID))
+        #expect(initial.contains(placeholderID))
+        #expect(initial.contains(zeroOnlyFolderID))
+        #expect(initial.contains(zeroInMixedID))
+        #expect(initial.contains(payloadInMixedID))
+        #expect(initial.contains(mixedFolderID))
+
+        // Evict the non-empty root file and the non-empty file inside Mixed.
+        _ = try await replica.evictItem(uncachedRootItem, in: catalog)
+        _ = try await replica.evictItem(payloadInMixedItem, in: catalog)
+
+        let afterEvict = await replica.offlineItemAvailability(for: catalog)
+        // Zero-byte files remain available without local blocks.
+        #expect(afterEvict.contains(emptyRootID))
+        #expect(afterEvict.contains(placeholderID))
+        #expect(afterEvict.contains(zeroInMixedID))
+        // Uncached non-empty files are no longer available.
+        #expect(!afterEvict.contains(uncachedRootID))
+        #expect(!afterEvict.contains(payloadInMixedID))
+        // Folder with only zero-byte files stays available; mixed folder is unavailable while a child is uncached.
+        #expect(afterEvict.contains(zeroOnlyFolderID))
+        #expect(!afterEvict.contains(mixedFolderID))
+
+        // Pinning the mixed folder restores availability for the folder and its uncached child, leaving RemoteOnly.txt uncached.
+        try await replica.pinItem(mixedFolderItem, in: catalog, from: storage)
+        let afterPinMixed = await replica.offlineItemAvailability(for: catalog)
+        #expect(afterPinMixed.contains(mixedFolderID))
+        #expect(afterPinMixed.contains(payloadInMixedID))
+        #expect(afterPinMixed.contains(zeroInMixedID))
+        #expect(!afterPinMixed.contains(uncachedRootID))
     }
 }
