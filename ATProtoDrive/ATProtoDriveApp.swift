@@ -152,6 +152,9 @@ struct ATProtoDriveApp: App {
 
     init() {
         let isTesting = DriveSharedContainer.isTestingEnvironment()
+        if !isTesting {
+            BlobPayloadService.sweepStalePreviewDirectories()
+        }
 
         #if DEBUG
         let env = ProcessInfo.processInfo.environment

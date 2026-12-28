@@ -119,8 +119,10 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
     private let engine: DriveFileProviderEngine
     private let configStore: DriveSharedConfigStore
     private let manager: NSFileProviderManager?
+    private let signalLedger: DriveSignalLedger
+    private var changeCoalescer: DriveSignalCoalescer<DriveSignalScope>?
     private var pathMonitor: NWPathMonitor?
-    private var notificationTokens: [NSObjectProtocol] = []
+    private var signalTokens: [DriveSignalObserverToken] = []
     private let pollLock = NSLock()
     private var pollTask: Task<Void, Never>?
     private var isInvalidated = false
@@ -131,6 +133,8 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
         self.manager = manager
         let configStore = DriveSharedConfigStore()
         self.configStore = configStore
+        let signalLedger = DriveSignalLedger(root: configStore.root)
+        self.signalLedger = signalLedger
         let domainID = domain.identifier.rawValue
         let domainDisplayName = domain.displayName
         let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
@@ -145,7 +149,7 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
                     mgr.signalEnumerator(for: .workingSet) { _ in }
                 }
             }
-            DriveDistributedSignals.post(DriveDistributedSignals.driveDidChange, domainID: changedID)
+            signalLedger.record(.driveDidChange, scope: .domain(changedID))
         }
 
         if domainID == DriveDomainDescriptor.localDomainRawID {
@@ -243,44 +247,42 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
         let domainID = domain.identifier.rawValue
         let isCloud = domainID != DriveDomainDescriptor.localDomainRawID
 
-        let changeToken = DriveDistributedSignals.observe(DriveDistributedSignals.driveDidChange) { [weak self] changedDomainID in
+        let coalescer = DriveSignalCoalescer<DriveSignalScope>(delay: .milliseconds(150)) { [weak self] _ in
             guard let self else { return }
-            if changedDomainID == nil || changedDomainID == domainID {
-                self.manager?.signalEnumerator(for: .workingSet) { _ in }
+            self.manager?.signalEnumerator(for: .workingSet) { _ in }
+        }
+        self.changeCoalescer = coalescer
+
+        let observedKinds: Set<DriveSignalKind> = isCloud
+            ? [.driveDidChange, .syncRequested, .authResolved, .configDidChange]
+            : [.driveDidChange]
+
+        let token = signalLedger.observe(kinds: observedKinds, domainID: domainID) { [weak self] entry in
+            guard let self else { return }
+            switch entry.kind {
+            case .driveDidChange:
+                Task {
+                    await coalescer.submit(entry.scope)
+                }
+            case .syncRequested:
+                guard isCloud else { return }
+                Task {
+                    await self.engine.scheduleBackgroundSync(force: true)
+                }
+            case .authResolved:
+                guard isCloud else { return }
+                Task {
+                    await self.engine.invalidateRemoteStorage()
+                    await self.engine.scheduleBackgroundSync(force: false)
+                }
+            case .configDidChange:
+                guard isCloud else { return }
+                self.restartPollTask()
             }
         }
-        notificationTokens.append(changeToken)
+        signalTokens.append(token)
 
         if isCloud {
-            let syncToken = DriveDistributedSignals.observe(DriveDistributedSignals.syncRequested) { [weak self] targetDomainID in
-                guard let self else { return }
-                if targetDomainID == nil || targetDomainID == domainID {
-                    Task {
-                        await self.engine.scheduleBackgroundSync(force: true)
-                    }
-                }
-            }
-            notificationTokens.append(syncToken)
-
-            let authToken = DriveDistributedSignals.observe(DriveDistributedSignals.authResolved) { [weak self] targetDomainID in
-                guard let self else { return }
-                if targetDomainID == nil || targetDomainID == domainID {
-                    Task {
-                        await self.engine.invalidateRemoteStorage()
-                        await self.engine.scheduleBackgroundSync(force: false)
-                    }
-                }
-            }
-            notificationTokens.append(authToken)
-
-            let configToken = DriveDistributedSignals.observe(DriveDistributedSignals.configDidChange) { [weak self] targetDomainID in
-                guard let self else { return }
-                if targetDomainID == nil || targetDomainID == domainID {
-                    self.restartPollTask()
-                }
-            }
-            notificationTokens.append(configToken)
-
             let monitor = NWPathMonitor()
             monitor.pathUpdateHandler = { [weak self] path in
                 guard path.status == .satisfied, let self else { return }
@@ -335,10 +337,14 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
         activePollTask?.cancel()
         pathMonitor?.cancel()
         pathMonitor = nil
-        for token in notificationTokens {
-            DriveDistributedSignals.removeObserver(token)
+        for token in signalTokens {
+            token.invalidate()
         }
-        notificationTokens.removeAll()
+        signalTokens.removeAll()
+        if let coalescer = changeCoalescer {
+            changeCoalescer = nil
+            Task { await coalescer.cancel() }
+        }
         let engine = self.engine
         Task { await engine.cancelBackgroundSync() }
     }
