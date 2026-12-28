@@ -160,7 +160,7 @@ struct DriveInspector: View {
                 if let team = model.teamDrive {
                     Divider()
                     TeamDriveInspectorSection(team: team, isEncrypted: model.isEncrypted) {
-                        model.dialog = .encryption
+                        model.openLens(.vault)
                     }
                 }
             }

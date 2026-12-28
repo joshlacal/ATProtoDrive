@@ -1,6 +1,7 @@
 import CoreServices
 import CryptoKit
 import Darwin
+import DriveCore
 import Foundation
 import UniformTypeIdentifiers
 

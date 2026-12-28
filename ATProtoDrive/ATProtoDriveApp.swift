@@ -89,6 +89,14 @@ private struct BrowserSceneRoot: View {
         .onOpenURL { url in
             if let backup = DriveArchive.OpenFile(url) {
                 pendingArchive = backup
+            } else if url.scheme?.caseInsensitiveCompare(DriveOAuthConfiguration.callbackScheme) == .orderedSame {
+                Task {
+                    do {
+                        try await accountStore.handleCallback(url)
+                    } catch {
+                        // Error is already recorded in accountStore.oauthAttemptState for active sign-in / reconnect views.
+                    }
+                }
             }
         }
         .sheet(item: $pendingArchive) { file in
