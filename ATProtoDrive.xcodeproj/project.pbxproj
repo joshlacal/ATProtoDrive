@@ -78,6 +78,7 @@
 		E90000000000000000000022 /* OmniPaletteModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000012 /* OmniPaletteModel.swift */; };
 		E90000000000000000000023 /* OmniLocationPaletteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000013 /* OmniLocationPaletteView.swift */; };
 		B10000000000000000000049 /* AnonymousHTTPTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000039 /* AnonymousHTTPTransport.swift */; };
+		B1000000000000000000004A /* PublicATProtoClientPool.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003A /* PublicATProtoClientPool.swift */; };
 		B10000000000000000000042 /* PublicRepositoryTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000032 /* PublicRepositoryTypes.swift */; };
 		B10000000000000000000043 /* PublicRepositoryService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000033 /* PublicRepositoryService.swift */; };
 		B10000000000000000000044 /* PublicRepositoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000034 /* PublicRepositoryStore.swift */; };
@@ -448,6 +449,7 @@
 		E90000000000000000000012 /* OmniPaletteModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniPaletteModel.swift; sourceTree = "<group>"; };
 		E90000000000000000000013 /* OmniLocationPaletteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniLocationPaletteView.swift; sourceTree = "<group>"; };
 		B10000000000000000000039 /* AnonymousHTTPTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnonymousHTTPTransport.swift; sourceTree = "<group>"; };
+		B1000000000000000000003A /* PublicATProtoClientPool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicATProtoClientPool.swift; sourceTree = "<group>"; };
 		B10000000000000000000032 /* PublicRepositoryTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRepositoryTypes.swift; sourceTree = "<group>"; };
 		B10000000000000000000033 /* PublicRepositoryService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRepositoryService.swift; sourceTree = "<group>"; };
 		B10000000000000000000034 /* PublicRepositoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRepositoryStore.swift; sourceTree = "<group>"; };
@@ -886,6 +888,7 @@
 				B10000000000000000000031 /* DIDDocumentPDSResolver.swift */,
 				E90000000000000000000011 /* ATProtoIdentifierResolver.swift */,
 				B10000000000000000000039 /* AnonymousHTTPTransport.swift */,
+				B1000000000000000000003A /* PublicATProtoClientPool.swift */,
 			);
 			path = Resolution;
 			sourceTree = "<group>";
@@ -1433,6 +1436,7 @@
 				E90000000000000000000022 /* OmniPaletteModel.swift in Sources */,
 				E90000000000000000000023 /* OmniLocationPaletteView.swift in Sources */,
 				B10000000000000000000049 /* AnonymousHTTPTransport.swift in Sources */,
+				B1000000000000000000004A /* PublicATProtoClientPool.swift in Sources */,
 				B10000000000000000000042 /* PublicRepositoryTypes.swift in Sources */,
 				B10000000000000000000043 /* PublicRepositoryService.swift in Sources */,
 				B10000000000000000000044 /* PublicRepositoryStore.swift in Sources */,

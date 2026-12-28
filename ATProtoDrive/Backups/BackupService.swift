@@ -439,8 +439,7 @@ public struct BackupService: Sendable {
     public static func liveResolveAtprotoSigningKey(
         for did: String
     ) async throws -> RepoVerifier.ResolvedAtprotoSigningKey {
-        let resolver = DIDDocumentPDSResolver()
-        let document = try await resolver.resolveDIDDocument(for: did)
+        let document = try await DIDDocumentPDSResolver.shared.resolveDIDDocument(for: did)
         return try RepoVerifier.extractAtprotoSigningKey(from: document, expectedDID: did)
     }
 
