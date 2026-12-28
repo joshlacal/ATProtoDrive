@@ -199,12 +199,12 @@ enum DriveSharedAuthClient {
         let authMode: String
     }
 
-    static let cabClientId = "https://atprotodrive.catbird.blue/oauth-client-metadata.json"
-    static let publicClientId = "https://atprotodrive.catbird.blue/public-client-metadata.json"
-    static let cabBackendURL = URL(string: "https://atprotodrive.catbird.blue")!
-    static let redirectUri = "blue.catbird.atprotodrive:/callback"
+    static let cabClientId = DriveOAuthConfiguration.cabClientId
+    static let publicClientId = DriveOAuthConfiguration.publicClientId
+    static let cabBackendURL = DriveOAuthConfiguration.cabBackendURL
+    static let redirectUri = DriveOAuthConfiguration.redirectUri
     /// Every sign-in asks for this. Both client metadata documents must list all of it, or servers refuse the sign-in.
-    static let scope = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete blob:application/octet-stream"
+    static let scope = DriveOAuthConfiguration.scope
 
     /// Whether these granted scopes let Drive upload files.
     static func canUpload(_ granted: Set<String>) -> Bool {
@@ -216,7 +216,7 @@ enum DriveSharedAuthClient {
     })
 
     static func namespace(for did: String) -> String {
-        "atprotodrive.\(did)"
+        DriveOAuthConfiguration.namespace(for: did)
     }
 
     /// The account's drive, in whichever format it has. When the server's limit is reached this storage stops

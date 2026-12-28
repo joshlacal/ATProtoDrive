@@ -275,10 +275,7 @@ public struct ContentBrowserView: View {
                             accountDID: did,
                             refreshToken: serverAccountRefreshToken,
                             onReconnect: { targetDID in
-                                let authURL = try await accountStore.reconnectAccount(did: targetDID)
-                                #if os(macOS)
-                                NSWorkspace.shared.open(authURL)
-                                #endif
+                                try await accountStore.reconnect(did: targetDID)
                             },
                             onRemoveAccount: { targetDID in
                                 let queue = activeTransferQueue

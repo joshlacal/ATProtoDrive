@@ -29,6 +29,10 @@
 		A10000000000000000000040 /* ATProtoDriveApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000020 /* ATProtoDriveApp.swift */; };
 		A10000000000000000000041 /* AccountStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000023 /* AccountStore.swift */; };
 		A10000000000000000000042 /* AddAccountView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000024 /* AddAccountView.swift */; };
+		A100000000000000000000F2 /* DriveOAuthConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000F1 /* DriveOAuthConfiguration.swift */; };
+		A100000000000000000000F3 /* DriveOAuthConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000F1 /* DriveOAuthConfiguration.swift */; };
+		A100000000000000000000F4 /* DriveOAuthConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000F1 /* DriveOAuthConfiguration.swift */; };
+		A100000000000000000000F6 /* OAuthAuthenticationCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000F5 /* OAuthAuthenticationCoordinator.swift */; };
 		A10000000000000000000044 /* SpaceListModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000026 /* SpaceListModel.swift */; };
 		A10000000000000000000045 /* SidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000027 /* SidebarView.swift */; };
 		A10000000000000000000043 /* AccountStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000025 /* AccountStoreTests.swift */; };
@@ -381,6 +385,8 @@
 		A10000000000000000000022 /* ATProtoDrive.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ATProtoDrive.entitlements; sourceTree = "<group>"; };
 		A10000000000000000000023 /* AccountStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountStore.swift; sourceTree = "<group>"; };
 		A10000000000000000000024 /* AddAccountView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AddAccountView.swift; sourceTree = "<group>"; };
+		A100000000000000000000F1 /* DriveOAuthConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveOAuthConfiguration.swift; sourceTree = "<group>"; };
+		A100000000000000000000F5 /* OAuthAuthenticationCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OAuthAuthenticationCoordinator.swift; sourceTree = "<group>"; };
 		A10000000000000000000026 /* SpaceListModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpaceListModel.swift; sourceTree = "<group>"; };
 		A10000000000000000000027 /* SidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SidebarView.swift; sourceTree = "<group>"; };
 		A10000000000000000000025 /* AccountStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountStoreTests.swift; sourceTree = "<group>"; };
@@ -686,6 +692,8 @@
 			children = (
 				A10000000000000000000023 /* AccountStore.swift */,
 				A10000000000000000000024 /* AddAccountView.swift */,
+				A100000000000000000000F1 /* DriveOAuthConfiguration.swift */,
+				A100000000000000000000F5 /* OAuthAuthenticationCoordinator.swift */,
 			);
 			path = Accounts;
 			sourceTree = "<group>";
@@ -1336,6 +1344,8 @@
 				A10000000000000000000040 /* ATProtoDriveApp.swift in Sources */,
 				A10000000000000000000041 /* AccountStore.swift in Sources */,
 				A10000000000000000000042 /* AddAccountView.swift in Sources */,
+				A100000000000000000000F2 /* DriveOAuthConfiguration.swift in Sources */,
+				A100000000000000000000F6 /* OAuthAuthenticationCoordinator.swift in Sources */,
 				A10000000000000000000044 /* SpaceListModel.swift in Sources */,
 				A10000000000000000000045 /* SidebarView.swift in Sources */,
 				A10000000000000000000047 /* SpaceDetailModel.swift in Sources */,
@@ -1498,6 +1508,7 @@
 				E70000000000000000000123 /* DriveCrossProcessLock.swift in Sources */,
 				E70000000000000000000133 /* DriveSharedConfig.swift in Sources */,
 				E70000000000000000000143 /* DriveSharedAuthClient.swift in Sources */,
+				A100000000000000000000F3 /* DriveOAuthConfiguration.swift in Sources */,
 				E70000000000000000000153 /* DriveSyncAnchor.swift in Sources */,
 				E70000000000000000000163 /* DriveFileProviderItem.swift in Sources */,
 				E70000000000000000000173 /* DriveFileProviderEngine.swift in Sources */,
@@ -1535,6 +1546,7 @@
 				E70000000000000000000124 /* DriveCrossProcessLock.swift in Sources */,
 				E70000000000000000000134 /* DriveSharedConfig.swift in Sources */,
 				E70000000000000000000144 /* DriveSharedAuthClient.swift in Sources */,
+				A100000000000000000000F4 /* DriveOAuthConfiguration.swift in Sources */,
 				E70000000000000000000154 /* DriveSyncAnchor.swift in Sources */,
 				E70000000000000000000164 /* DriveFileProviderItem.swift in Sources */,
 				E70000000000000000000174 /* DriveFileProviderEngine.swift in Sources */,

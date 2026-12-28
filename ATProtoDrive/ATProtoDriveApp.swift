@@ -88,8 +88,6 @@ private struct BrowserSceneRoot: View {
         .onOpenURL { url in
             if let backup = DriveArchive.OpenFile(url) {
                 pendingArchive = backup
-            } else if !url.isFileURL {
-                Task { try? await accountStore.handleCallback(url) }
             }
         }
         .sheet(item: $pendingArchive) { file in

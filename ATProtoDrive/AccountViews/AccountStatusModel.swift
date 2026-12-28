@@ -412,7 +412,7 @@ public final class AccountStatusModel {
             spaceProtocolProfile: existing?.spaceProtocolProfile ?? AccountDiagnosticsSnapshot.currentSpaceProtocolProfile,
             status: .reconnecting,
             checkedAt: now(),
-            diagnosticNote: "Waiting for OAuth re-authentication in your browser…"
+            diagnosticNote: "Waiting for OAuth re-authentication…"
         )
     }
 

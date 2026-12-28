@@ -20,12 +20,34 @@ struct AccountStoreTests {
         #expect(AccountStore.namespace(for: did1) != AccountStore.namespace(for: did2))
     }
 
-    @Test("OAuth constants match protocol requirements")
+    @Test("OAuth constants match protocol requirements and live hosted client metadata")
     func testOAuthConstants() throws {
-        #expect(AccountStore.cabClientId == "https://atprotodrive.catbird.blue/oauth-client-metadata.json")
-        #expect(AccountStore.publicClientId == "https://atprotodrive.catbird.blue/public-client-metadata.json")
-        #expect(AccountStore.cabBackendURL == URL(string: "https://atprotodrive.catbird.blue")!)
-        #expect(AccountStore.redirectUri == "blue.catbird.atprotodrive:/callback")
+        #expect(AccountStore.cabClientId == DriveOAuthConfiguration.cabClientId)
+        #expect(AccountStore.publicClientId == DriveOAuthConfiguration.publicClientId)
+        #expect(AccountStore.cabBackendURL == DriveOAuthConfiguration.cabBackendURL)
+        #expect(AccountStore.redirectUri == DriveOAuthConfiguration.redirectUri)
+        #expect(AccountStore.scope == DriveOAuthConfiguration.scope)
+
+        #expect(DriveSharedAuthClient.cabClientId == DriveOAuthConfiguration.cabClientId)
+        #expect(DriveSharedAuthClient.publicClientId == DriveOAuthConfiguration.publicClientId)
+        #expect(DriveSharedAuthClient.cabBackendURL == DriveOAuthConfiguration.cabBackendURL)
+        #expect(DriveSharedAuthClient.redirectUri == DriveOAuthConfiguration.redirectUri)
+        #expect(DriveSharedAuthClient.scope == DriveOAuthConfiguration.scope)
+
+        #expect(DriveOAuthConfiguration.cabClientId == "https://atprotodrive.catbird.blue/oauth-client-metadata.json")
+        #expect(DriveOAuthConfiguration.publicClientId == "https://atprotodrive.catbird.blue/public-client-metadata.json")
+        #expect(DriveOAuthConfiguration.cabBackendURL == URL(string: "https://atprotodrive.catbird.blue")!)
+        #expect(DriveOAuthConfiguration.redirectUri == "blue.catbird.atprotodrive:/callback")
+
+        let expectedSpaceScope = "space:*?authority=*&collection=*&manage=create&manage=update&manage=delete"
+        let expectedBlobScope = "blob:application/octet-stream"
+        let expectedScope = "atproto \(expectedSpaceScope) \(expectedBlobScope)"
+
+        #expect(DriveOAuthConfiguration.requestedScopes == ["atproto", expectedSpaceScope, expectedBlobScope])
+        #expect(DriveOAuthConfiguration.requestedScopes.joined(separator: " ") == DriveOAuthConfiguration.scope)
+        #expect(AccountStore.scope == expectedScope)
+        #expect(DriveSharedAuthClient.scope == expectedScope)
+        #expect(DriveSharedAuthClient.canUpload(Set(DriveOAuthConfiguration.requestedScopes)))
 
         // Private-use URI scheme redirect URI for discoverable client metadata must be the FQDN reversed
         let cabHost = try #require(URL(string: AccountStore.cabClientId)?.host)
@@ -38,10 +60,33 @@ struct AccountStoreTests {
 
         #expect(redirectScheme == expectedScheme)
         #expect(redirectScheme == publicExpectedScheme)
+        #expect(redirectScheme == DriveOAuthConfiguration.callbackScheme)
+    }
+
+    @Test("validateAuthorizationURL accepts HTTPS with non-empty host and rejects unsafe schemes")
+    func testValidateAuthorizationURL() throws {
+        let validLowercase = try #require(URL(string: "https://bsky.social/oauth/authorize?state=abc"))
+        let validUppercase = try #require(URL(string: "HTTPS://auth.example.com/authorize?state=xyz"))
+        #expect(try DriveOAuthConfiguration.validateAuthorizationURL(validLowercase) == validLowercase)
+        #expect(try DriveOAuthConfiguration.validateAuthorizationURL(validUppercase) == validUppercase)
+
+        let rejectedURLs: [URL] = [
+            try #require(URL(string: "http://bsky.social/oauth/authorize?state=abc")),
+            try #require(URL(string: "file:///Applications/Calculator.app")),
+            try #require(URL(string: "javascript:alert(1)")),
+            try #require(URL(string: "https:///missing-host")),
+            try #require(URL(string: "blue.catbird.atprotodrive:/callback?state=abc")),
+        ]
+
+        for badURL in rejectedURLs {
+            #expect(throws: DriveOAuthError.invalidAuthorizationURL) {
+                try DriveOAuthConfiguration.validateAuthorizationURL(badURL)
+            }
+        }
     }
 
     @Test func bothSignInPathsAskForTheSameScope() {
-        let wanted = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete blob:application/octet-stream"
+        let wanted = DriveOAuthConfiguration.scope
         #expect(AccountStore.scope == wanted)
         #expect(DriveSharedAuthClient.scope == wanted)
     }
@@ -141,7 +186,7 @@ struct AccountStoreTests {
     }
 
     @MainActor
-    @Test("handleCallback rejects unknown or missing state parameter while preserving legitimate pending entries")
+    @Test("handleCallback rejects wrong scheme, wrong path, missing or unknown state while preserving valid pending entries")
     func testHandleCallbackPreservesPendingLoginsOnInvalidState() async throws {
         let store = AccountStore()
         let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
@@ -159,24 +204,182 @@ struct AccountStoreTests {
         #expect(store.pendingLoginCount == 1)
         #expect(store.hasPendingLogin(for: legitimateState))
 
-        // Act & Assert 1: Missing state parameter in callback
+        // Act & Assert 1: Wrong scheme
+        let wrongSchemeURL = URL(string: "https://atprotodrive.catbird.blue/callback?code=testcode&state=\(legitimateState)")!
+        await #expect(throws: DriveOAuthError.invalidCallbackScheme) {
+            try await store.handleCallback(wrongSchemeURL)
+        }
+        #expect(store.hasPendingLogin(for: legitimateState))
+
+        // Act & Assert 2: Wrong path or unexpected host
+        let wrongPathURL = URL(string: "blue.catbird.atprotodrive:/other?code=testcode&state=\(legitimateState)")!
+        await #expect(throws: DriveOAuthError.invalidCallbackPath) {
+            try await store.handleCallback(wrongPathURL)
+        }
+        let unexpectedHostURL = URL(string: "blue.catbird.atprotodrive://evil.example/callback?code=testcode&state=\(legitimateState)")!
+        await #expect(throws: DriveOAuthError.invalidCallbackPath) {
+            try await store.handleCallback(unexpectedHostURL)
+        }
+        #expect(store.hasPendingLogin(for: legitimateState))
+
+        // Act & Assert 3: Missing or empty state parameter in callback
         let noStateURL = URL(string: "blue.catbird.atprotodrive:/callback?code=testcode")!
-        await #expect(throws: Error.self) {
+        await #expect(throws: DriveOAuthError.missingCallbackState) {
             try await store.handleCallback(noStateURL)
+        }
+        let emptyStateURL = URL(string: "blue.catbird.atprotodrive:/callback?code=testcode&state=")!
+        await #expect(throws: DriveOAuthError.missingCallbackState) {
+            try await store.handleCallback(emptyStateURL)
         }
         #expect(store.hasPendingLogin(for: legitimateState))
         #expect(store.pendingLoginCount == 1)
 
-        // Act & Assert 2: Unknown / mismatched state parameter in callback
+        // Act & Assert 4: Unknown / mismatched state parameter in callback
         let unknownStateURL = URL(string: "blue.catbird.atprotodrive:/callback?code=testcode&state=unknown_unrelated_state")!
-        await #expect(throws: Error.self) {
+        await #expect(throws: DriveOAuthError.unknownPendingLogin) {
             try await store.handleCallback(unknownStateURL)
         }
 
         #expect(store.hasPendingLogin(for: legitimateState))
         #expect(store.pendingLoginCount == 1)
-
         #expect(store.accounts.isEmpty)
+    }
+
+    @MainActor
+    @Test("handleCallback rejects expired pending logins and prunes them without disturbing unexpired entries")
+    func testPendingLoginTTLExpirationAndPruning() async throws {
+        let baseDate = Date(timeIntervalSince1970: 1_700_000_000)
+        final class ClockBox: @unchecked Sendable {
+            var current: Date
+            init(_ date: Date) { self.current = date }
+        }
+        let clock = ClockBox(baseDate)
+        let store = AccountStore(now: { clock.current })
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+
+        let expiredState = "expired_state_token"
+        let freshState = "fresh_state_token"
+
+        store.registerPendingLoginForTesting(
+            state: expiredState,
+            client: dummyClient,
+            did: "did:plc:expired",
+            handle: "expired.bsky.social",
+            authMode: .cab,
+            createdAt: baseDate
+        )
+        store.registerPendingLoginForTesting(
+            state: freshState,
+            client: dummyClient,
+            did: "did:plc:fresh",
+            handle: "fresh.bsky.social",
+            authMode: .publicOAuth,
+            createdAt: baseDate.addingTimeInterval(AccountStore.pendingLoginTTL / 2)
+        )
+
+        // Advance past TTL for expiredState, while freshState remains unexpired
+        clock.current = baseDate.addingTimeInterval(AccountStore.pendingLoginTTL + 1)
+
+        let expiredCallback = URL(string: "blue.catbird.atprotodrive:/callback?code=abc&state=\(expiredState)")!
+        await #expect(throws: DriveOAuthError.expiredPendingLogin) {
+            try await store.handleCallback(expiredCallback)
+        }
+
+        #expect(!store.hasPendingLogin(for: expiredState))
+        #expect(store.hasPendingLogin(for: freshState))
+        #expect(store.pendingLoginCount == 1)
+
+        // Advance past TTL for freshState and verify explicit pruning clears it
+        clock.current = baseDate.addingTimeInterval(AccountStore.pendingLoginTTL * 2)
+        let prunedCount = store.pruneExpiredPendingLogins()
+        #expect(prunedCount == 1)
+        #expect(store.pendingLoginCount == 0)
+    }
+
+    @MainActor
+    @Test("completeInteractiveLogin rejects non-HTTPS authorization URLs before launching session and cleans up pending state")
+    func testCompleteInteractiveLoginRejectsNonHTTPSBeforeLaunch() async throws {
+        @MainActor
+        final class RecordingPresenter: OAuthSessionPresenting {
+            var callCount = 0
+            func authenticate(url: URL, callbackScheme: String) async throws -> URL {
+                callCount += 1
+                return URL(string: "\(callbackScheme):/callback?state=unexpected")!
+            }
+        }
+
+        let store = AccountStore()
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let presenter = RecordingPresenter()
+        let state = "unsafe_url_state"
+
+        store.registerPendingLoginForTesting(
+            state: state,
+            client: dummyClient,
+            did: "did:plc:unsafe",
+            handle: "unsafe.example",
+            authMode: .cab
+        )
+
+        let challenge = AccountStore.OAuthLoginChallenge(
+            authorizationURL: URL(string: "http://insecure.example/oauth/authorize?state=\(state)")!,
+            state: state
+        )
+
+        await #expect(throws: DriveOAuthError.invalidAuthorizationURL) {
+            try await store.completeInteractiveLogin(challenge: challenge, using: presenter)
+        }
+
+        #expect(presenter.callCount == 0)
+        #expect(!store.hasPendingLogin(for: state))
+    }
+
+    @MainActor
+    @Test("Canceling ASWebAuthenticationSession removes only the canceled pending login")
+    func testCompleteInteractiveLoginCancellationRemovesPendingLogin() async throws {
+        @MainActor
+        final class CancelingPresenter: OAuthSessionPresenting {
+            var receivedScheme: String?
+            func authenticate(url: URL, callbackScheme: String) async throws -> URL {
+                receivedScheme = callbackScheme
+                throw DriveOAuthError.userCancelled
+            }
+        }
+
+        let store = AccountStore()
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let presenter = CancelingPresenter()
+        let canceledState = "canceled_state"
+        let otherState = "other_valid_state"
+
+        store.registerPendingLoginForTesting(
+            state: canceledState,
+            client: dummyClient,
+            did: "did:plc:canceled",
+            handle: "canceled.example",
+            authMode: .cab
+        )
+        store.registerPendingLoginForTesting(
+            state: otherState,
+            client: dummyClient,
+            did: "did:plc:other",
+            handle: "other.example",
+            authMode: .publicOAuth
+        )
+
+        let challenge = AccountStore.OAuthLoginChallenge(
+            authorizationURL: URL(string: "https://auth.example/oauth/authorize?state=\(canceledState)")!,
+            state: canceledState
+        )
+
+        await #expect(throws: DriveOAuthError.userCancelled) {
+            try await store.completeInteractiveLogin(challenge: challenge, using: presenter)
+        }
+
+        #expect(presenter.receivedScheme == DriveOAuthConfiguration.callbackScheme)
+        #expect(!store.hasPendingLogin(for: canceledState))
+        #expect(store.hasPendingLogin(for: otherState))
+        #expect(store.pendingLoginCount == 1)
     }
 
     @MainActor
