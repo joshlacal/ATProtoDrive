@@ -157,6 +157,8 @@ public enum DriveSidebarProjection {
             ("My Drive", "icloud")
         case .sharedDrive:
             ("Shared with Me", "person.2")
+        case .teamDrives:
+            ("Team Drives", "person.3")
         case .overview:
             ("Overview", "house")
         case .publicRecords:
@@ -282,6 +284,30 @@ public struct DriveSidebarView: View {
 
     @ViewBuilder
     private func rowView(for row: DriveSidebarRow) -> some View {
+        DriveSidebarRowView(row: row, dropTarget: session.activeDriveDropTarget)
+            .tag(row.source)
+    }
+}
+
+private struct DriveSidebarRowView: View {
+    let row: DriveSidebarRow
+    let dropTarget: DriveSidebarDropTarget?
+    @State private var isInternalTargeted = false
+    @State private var isURLTargeted = false
+
+    private var acceptsInternal: Bool {
+        dropTarget?.acceptsInternalDrop(on: row.source) == true
+    }
+
+    private var acceptsFiles: Bool {
+        dropTarget?.acceptsFileDrop(on: row.source) == true
+    }
+
+    private var isDropHighlighted: Bool {
+        (isInternalTargeted && acceptsInternal) || (isURLTargeted && acceptsFiles)
+    }
+
+    var body: some View {
         Label {
             VStack(alignment: .leading, spacing: 2) {
                 Text(row.title)
@@ -298,7 +324,31 @@ public struct DriveSidebarView: View {
         } icon: {
             Image(systemName: row.symbolName)
         }
+        .padding(.vertical, 2)
+        .padding(.horizontal, 4)
+        .background(
+            isDropHighlighted ? Color.driveAccentBlue.opacity(0.14) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 6)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(isDropHighlighted ? Color.driveAccentBlue : Color.clear, lineWidth: 1.5)
+        )
         .help(row.subtitle ?? row.title)
-        .tag(row.source)
+        .dropDestination(for: DriveDrag.self) { payloads, _ in
+            guard let dropTarget, acceptsInternal,
+                  let payload = payloads.first,
+                  payload.windowID == dropTarget.windowID else { return false }
+            return dropTarget.handleInternalDrop(row.source, payload.ids)
+        } isTargeted: { targeted in
+            isInternalTargeted = targeted && acceptsInternal
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard let dropTarget, acceptsFiles,
+                  !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+            return dropTarget.handleFileDrop(row.source, urls)
+        } isTargeted: { targeted in
+            isURLTargeted = targeted && acceptsFiles
+        }
     }
 }

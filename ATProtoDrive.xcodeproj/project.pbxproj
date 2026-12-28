@@ -104,6 +104,10 @@
 		5106B0D75A55143A1E34D608 /* PublicFilesNavigationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6243E96157C69A060DF68397 /* PublicFilesNavigationTests.swift */; };
 		4ECAA69630D6CEABEF75EF67 /* RecordInventoryScannerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ABDE00ADC35159DF0F42E155 /* RecordInventoryScannerTests.swift */; };
 		617F8B54C334FD7C4F280F9D /* BlobBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8593B4EE2B39FA1FB61857C6 /* BlobBrowserView.swift */; };
+		E51000000000000000000011 /* PublicBlobThumbnailCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51000000000000000000001 /* PublicBlobThumbnailCache.swift */; };
+		E51000000000000000000012 /* PublicRepositoryToolbar.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51000000000000000000002 /* PublicRepositoryToolbar.swift */; };
+		E51000000000000000000013 /* JSONTreeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51000000000000000000003 /* JSONTreeView.swift */; };
+		E51000000000000000000014 /* PublicBlobContactSheetAndInspectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E51000000000000000000004 /* PublicBlobContactSheetAndInspectorTests.swift */; };
 		44E8CCA03036E0A0BFB98730 /* BlobInspectorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 118B45487EC4F0D53E0F52C9 /* BlobInspectorView.swift */; };
 		3928F4B5520CB129204D2847 /* BlobTableProjection.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF240E089BCBD466CB86CEE0 /* BlobTableProjection.swift */; };
 		0F7B159A6B55D236BE0BDCA4 /* PublicFileBatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = AFB30DD61D670A0C74F42E6A /* PublicFileBatch.swift */; };
@@ -146,6 +150,7 @@
 		5458A4B1902A4C3D9121D798 /* DriveInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5BD7C32D6D014A13866C27A9 /* DriveInspector.swift */; };
 		A6B4E25F81E44C7E8E84BAFE /* DriveTextChanges.swift in Sources */ = {isa = PBXBuildFile; fileRef = 058B69B1940843BF96520075 /* DriveTextChanges.swift */; };
 		D43135FFC0324CD7A0B56F05 /* DriveVersionComparison.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CEB3D9BD1044A53B057DA21 /* DriveVersionComparison.swift */; };
+		C4A91F208D3E4B71A20C5F12 /* DriveComparisonCanvas.swift in Sources */ = {isa = PBXBuildFile; fileRef = C4A91F208D3E4B71A20C5F11 /* DriveComparisonCanvas.swift */; };
 		8F630CF69809719B6099770C /* DriveArchiveSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34CB5D6F292D813128A72CEB /* DriveArchiveSheet.swift */; };
 		66F29A5B49BEE8714E821B5C /* DriveBrowser.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF9130775FC26F5E874A835 /* DriveBrowser.swift */; };
 		0D62D6B90B554796545793CA /* DriveDialogs.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD15CEF246447BD78FAD1F5F /* DriveDialogs.swift */; };
@@ -303,6 +308,14 @@
 		A76000000000000000000002 /* DriveV3GroupHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = A76000000000000000000001 /* DriveV3GroupHost.swift */; };
 		A76000000000000000000004 /* DriveV3TeamDriveBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A76000000000000000000003 /* DriveV3TeamDriveBridge.swift */; };
 		A76000000000000000000006 /* DriveV3GroupHostTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A76000000000000000000005 /* DriveV3GroupHostTests.swift */; };
+		A77000000000000000000011 /* TeamDriveStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A77000000000000000000002 /* TeamDriveStorage.swift */; };
+		A77000000000000000000012 /* TeamDrivesModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A77000000000000000000003 /* TeamDrivesModel.swift */; };
+		A77000000000000000000013 /* TeamDrivesAccountView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A77000000000000000000004 /* TeamDrivesAccountView.swift */; };
+		A7700000000000000000001C /* DriveV3GroupHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = A76000000000000000000001 /* DriveV3GroupHost.swift */; };
+		A7700000000000000000001E /* TeamDriveStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A77000000000000000000002 /* TeamDriveStorage.swift */; };
+		A77000000000000000000027 /* DriveV3GroupHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = A76000000000000000000001 /* DriveV3GroupHost.swift */; };
+		A77000000000000000000029 /* TeamDriveStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A77000000000000000000002 /* TeamDriveStorage.swift */; };
+		A7700000000000000000002A /* TeamDriveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A77000000000000000000005 /* TeamDriveTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -455,6 +468,10 @@
 		6243E96157C69A060DF68397 /* PublicFilesNavigationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicFilesNavigationTests.swift; sourceTree = "<group>"; };
 		ABDE00ADC35159DF0F42E155 /* RecordInventoryScannerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordInventoryScannerTests.swift; sourceTree = "<group>"; };
 		8593B4EE2B39FA1FB61857C6 /* BlobBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlobBrowserView.swift; sourceTree = "<group>"; };
+		E51000000000000000000001 /* PublicBlobThumbnailCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicBlobThumbnailCache.swift; sourceTree = "<group>"; };
+		E51000000000000000000002 /* PublicRepositoryToolbar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRepositoryToolbar.swift; sourceTree = "<group>"; };
+		E51000000000000000000003 /* JSONTreeView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = JSONTreeView.swift; sourceTree = "<group>"; };
+		E51000000000000000000004 /* PublicBlobContactSheetAndInspectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicBlobContactSheetAndInspectorTests.swift; sourceTree = "<group>"; };
 		118B45487EC4F0D53E0F52C9 /* BlobInspectorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlobInspectorView.swift; sourceTree = "<group>"; };
 		EF240E089BCBD466CB86CEE0 /* BlobTableProjection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlobTableProjection.swift; sourceTree = "<group>"; };
 		AFB30DD61D670A0C74F42E6A /* PublicFileBatch.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicFileBatch.swift; sourceTree = "<group>"; };
@@ -497,6 +514,7 @@
 		5BD7C32D6D014A13866C27A9 /* DriveInspector.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveInspector.swift; sourceTree = "<group>"; };
 		058B69B1940843BF96520075 /* DriveTextChanges.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveTextChanges.swift; sourceTree = "<group>"; };
 		4CEB3D9BD1044A53B057DA21 /* DriveVersionComparison.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveVersionComparison.swift; sourceTree = "<group>"; };
+		C4A91F208D3E4B71A20C5F11 /* DriveComparisonCanvas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveComparisonCanvas.swift; sourceTree = "<group>"; };
 		34CB5D6F292D813128A72CEB /* DriveArchiveSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveArchiveSheet.swift; sourceTree = "<group>"; };
 		ACF9130775FC26F5E874A835 /* DriveBrowser.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveBrowser.swift; sourceTree = "<group>"; };
 		FD15CEF246447BD78FAD1F5F /* DriveDialogs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveDialogs.swift; sourceTree = "<group>"; };
@@ -595,6 +613,10 @@
 		A76000000000000000000001 /* DriveV3GroupHost.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3GroupHost.swift; sourceTree = "<group>"; };
 		A76000000000000000000003 /* DriveV3TeamDriveBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3TeamDriveBridge.swift; sourceTree = "<group>"; };
 		A76000000000000000000005 /* DriveV3GroupHostTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveV3GroupHostTests.swift; sourceTree = "<group>"; };
+		A77000000000000000000002 /* TeamDriveStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamDriveStorage.swift; sourceTree = "<group>"; };
+		A77000000000000000000003 /* TeamDrivesModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamDrivesModel.swift; sourceTree = "<group>"; };
+		A77000000000000000000004 /* TeamDrivesAccountView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamDrivesAccountView.swift; sourceTree = "<group>"; };
+		A77000000000000000000005 /* TeamDriveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamDriveTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -714,6 +736,7 @@
 		A10000000000000000000007 /* ATProtoDriveTests */ = {
 			isa = PBXGroup;
 			children = (
+				A77000000000000000000005 /* TeamDriveTests.swift */,
 				E920C33349E0F59F07A799C9 /* DriveV3RepairTests.swift */,
 				E92FA2D220F1963C014DCF8A /* DriveCleanupTests.swift */,
 				E9513FE2B8C68F1BC4B4A38A /* DriveLocatorTests.swift */,
@@ -751,6 +774,7 @@
 				A286521D48C1E45C4BED8907 /* PublicFilesNavigationRaceTests.swift */,
 				ABDE00ADC35159DF0F42E155 /* RecordInventoryScannerTests.swift */,
 				6243E96157C69A060DF68397 /* PublicFilesNavigationTests.swift */,
+				E51000000000000000000004 /* PublicBlobContactSheetAndInspectorTests.swift */,
 				007FED251AC7036B99443ECE /* BlobServiceTests.swift */,
 				02596E06C76235C65F1F9178 /* BlobInventoryStoreTests.swift */,
 				A10000000000000000000025 /* AccountStoreTests.swift */,
@@ -824,6 +848,7 @@
 				B1000000000000000000001A /* BrowserCommands.swift */,
 				B1000000000000000000001B /* BrowserTableShell.swift */,
 				B1000000000000000000001C /* BrowserInspectorView.swift */,
+				E51000000000000000000003 /* JSONTreeView.swift */,
 				B1000000000000000000001D /* OpenPublicRepositorySheet.swift */,
 			);
 			path = Browser;
@@ -856,6 +881,7 @@
 				B10000000000000000000034 /* PublicRepositoryStore.swift */,
 				B10000000000000000000035 /* PublicRecordStore.swift */,
 				B10000000000000000000036 /* PublicRepositoryView.swift */,
+				E51000000000000000000002 /* PublicRepositoryToolbar.swift */,
 				B10000000000000000000037 /* PublicRecordTable.swift */,
 				D1000000000000000000001C /* PublicRecordEditorSheet.swift */,
 				D1000000000000000000001D /* PublicRecordMutationService.swift */,
@@ -880,6 +906,7 @@
 				AFB30DD61D670A0C74F42E6A /* PublicFileBatch.swift */,
 				118B45487EC4F0D53E0F52C9 /* BlobInspectorView.swift */,
 				8593B4EE2B39FA1FB61857C6 /* BlobBrowserView.swift */,
+				E51000000000000000000001 /* PublicBlobThumbnailCache.swift */,
 				D404B0B90C6D5EE5EA3B4AB5 /* RecordInventoryScanner.swift */,
 				8760A3ABFF97C727C713922B /* PublicBlobService.swift */,
 				4797A8060A9C8B9197378187 /* BlobInventoryStore.swift */,
@@ -954,6 +981,8 @@
 		F10000000000000000000001 /* Drive */ = {
 			isa = PBXGroup;
 			children = (
+				A77000000000000000000004 /* TeamDrivesAccountView.swift */,
+				A77000000000000000000003 /* TeamDrivesModel.swift */,
 				E920A420F9BE7EF6CDE73859 /* DriveRepairView.swift */,
 				E98395CC62EA4896E9E2096B /* DriveCleanup.swift */,
 				E9E49634758073D7571ADAED /* DriveLocator.swift */,
@@ -982,6 +1011,7 @@
 				5BD7C32D6D014A13866C27A9 /* DriveInspector.swift */,
 				058B69B1940843BF96520075 /* DriveTextChanges.swift */,
 				4CEB3D9BD1044A53B057DA21 /* DriveVersionComparison.swift */,
+				C4A91F208D3E4B71A20C5F11 /* DriveComparisonCanvas.swift */,
 				DF1D6721A69A5D39D0F9588B /* DriveAccountView.swift */,
 				36AA376A6959486CBC240BCC /* SpaceDriveStorage.swift */,
 				E80000000000000000000101 /* DriveSpaceVault.swift */,
@@ -1060,6 +1090,7 @@
 		E993FE2672479E033EB315C8 /* V3 */ = {
 			isa = PBXGroup;
 			children = (
+				A77000000000000000000002 /* TeamDriveStorage.swift */,
 				E9E14429AE870A52AE2B0854 /* DriveV3Repair.swift */,
 				E9F11C6A8A4C32217BAE83C8 /* DriveV3PacedHost.swift */,
 				E9BB9ADF43441CCB626D4B02 /* DriveV3StateFile.swift */,
@@ -1322,6 +1353,7 @@
 				5458A4B1902A4C3D9121D798 /* DriveInspector.swift in Sources */,
 				A6B4E25F81E44C7E8E84BAFE /* DriveTextChanges.swift in Sources */,
 				D43135FFC0324CD7A0B56F05 /* DriveVersionComparison.swift in Sources */,
+				C4A91F208D3E4B71A20C5F12 /* DriveComparisonCanvas.swift in Sources */,
 				FE0418B3A6259D937E5F9550 /* DriveAccountView.swift in Sources */,
 				D44A1F452949AB7931383F42 /* SpaceDriveStorage.swift in Sources */,
 				E80000000000000000000102 /* DriveSpaceVault.swift in Sources */,
@@ -1338,6 +1370,9 @@
 				0F7B159A6B55D236BE0BDCA4 /* PublicFileBatch.swift in Sources */,
 				44E8CCA03036E0A0BFB98730 /* BlobInspectorView.swift in Sources */,
 				617F8B54C334FD7C4F280F9D /* BlobBrowserView.swift in Sources */,
+				E51000000000000000000011 /* PublicBlobThumbnailCache.swift in Sources */,
+				E51000000000000000000012 /* PublicRepositoryToolbar.swift in Sources */,
+				E51000000000000000000013 /* JSONTreeView.swift in Sources */,
 				72A66D261919148E8BF0A2F1 /* RecordInventoryScanner.swift in Sources */,
 				1C1110E707409A719D1A589F /* PublicBlobService.swift in Sources */,
 				AAD78BD3A1349C0B14E7170F /* BlobInventoryStore.swift in Sources */,
@@ -1404,6 +1439,9 @@
 				D10000000000000000000060 /* TransferStore.swift in Sources */,
 				D10000000000000000000061 /* TransferTypes.swift in Sources */,
 				D10000000000000000000062 /* SpacePolicyEditorSheet.swift in Sources */,
+				A77000000000000000000011 /* TeamDriveStorage.swift in Sources */,
+				A77000000000000000000012 /* TeamDrivesModel.swift in Sources */,
+				A77000000000000000000013 /* TeamDrivesAccountView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1448,6 +1486,7 @@
 				0380A2C67E18EEC7AA7F9EA9 /* PublicFilesNavigationRaceTests.swift in Sources */,
 				4ECAA69630D6CEABEF75EF67 /* RecordInventoryScannerTests.swift in Sources */,
 				5106B0D75A55143A1E34D608 /* PublicFilesNavigationTests.swift in Sources */,
+				E51000000000000000000014 /* PublicBlobContactSheetAndInspectorTests.swift in Sources */,
 				CF5F5FD4DCB149C6E7D5AD46 /* BlobServiceTests.swift in Sources */,
 				E9DC4EA9E87EEE78B68CE4E7 /* BlobInventoryStoreTests.swift in Sources */,
 				A10000000000000000000043 /* AccountStoreTests.swift in Sources */,
@@ -1475,6 +1514,7 @@
 				D10000000000000000000065 /* BlobPayloadServiceTests.swift in Sources */,
 				D10000000000000000000066 /* PublicCrudAndSpacePolicyTests.swift in Sources */,
 				D10000000000000000000067 /* TransferQueueTests.swift in Sources */,
+				A7700000000000000000002A /* TeamDriveTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1513,6 +1553,8 @@
 				E70000000000000000000163 /* DriveFileProviderItem.swift in Sources */,
 				E70000000000000000000173 /* DriveFileProviderEngine.swift in Sources */,
 				E70000000000000000000302 /* ATProtoDriveFileProviderExtension.swift in Sources */,
+				A7700000000000000000001C /* DriveV3GroupHost.swift in Sources */,
+				A7700000000000000000001E /* TeamDriveStorage.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1552,6 +1594,8 @@
 				E70000000000000000000174 /* DriveFileProviderEngine.swift in Sources */,
 				E70000000000000000000184 /* DriveBackgroundSyncRunner.swift in Sources */,
 				E70000000000000000000402 /* main.swift in Sources */,
+				A77000000000000000000027 /* DriveV3GroupHost.swift in Sources */,
+				A77000000000000000000029 /* TeamDriveStorage.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

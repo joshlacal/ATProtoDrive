@@ -95,7 +95,9 @@ struct DriveEncryptionSheet: View {
             clearAllTransientBuffers()
         }
         .alert(
-            hasPendingEdits ? "Unsynced changes on this Mac" : "Lock My Drive on this Mac?",
+            hasPendingEdits
+                ? "Unsynced changes on this Mac"
+                : (model.teamDrive != nil ? "Lock Team Drive on this Mac?" : "Lock My Drive on this Mac?"),
             isPresented: $confirmingLock
         ) {
             if hasPendingEdits {
@@ -119,7 +121,9 @@ struct DriveEncryptionSheet: View {
             }
         } message: {
             if hasPendingEdits {
-                Text("You have local edits that haven’t synced to your personal Space yet. Locking permanently removes the local offline copy, cached previews, Finder cache, and recovery code from this Mac, discarding unsynced edits. Sync first to keep your changes, or discard them to lock now. Your encrypted files on the server stay intact.")
+                Text(model.teamDrive != nil
+                     ? "You have local edits that haven’t synced to this Team Shared Drive yet. Locking permanently removes the local offline copy, cached previews, Finder cache, and recovery code from this Mac, discarding unsynced edits. Sync first to keep your changes, or discard them to lock now. Your encrypted files on the server stay intact."
+                     : "You have local edits that haven’t synced to your personal Space yet. Locking permanently removes the local offline copy, cached previews, Finder cache, and recovery code from this Mac, discarding unsynced edits. Sync first to keep your changes, or discard them to lock now. Your encrypted files on the server stay intact.")
             } else {
                 Text("This removes the recovery code from this Mac’s Keychain and permanently deletes the local offline copy, cached previews, and Finder cache from this Mac. Background Finder sync pauses until you enter your 40-character Labyrinth recovery code again. Your encrypted files stay on the server.")
             }
@@ -185,12 +189,23 @@ struct DriveEncryptionSheet: View {
 
     @ViewBuilder
     private var activeView: some View {
-        Text("Every file, folder name, version history entry, and catalog revision stored in your personal Space is encrypted on this Mac before upload using Labyrinth v1.1 (AES-256-DNDK-GCM) with keyed record identifiers.")
+        Text(model.teamDrive != nil
+             ? "Every file, folder name, version history entry, and catalog revision stored in this Team Shared Drive is encrypted on this Mac before upload using Labyrinth Storage v3. Access policy is governed by the Atmosphere Group (`org.atgrp.policy`) while ciphertext keys stay local."
+             : "Every file, folder name, version history entry, and catalog revision stored in your personal Space is encrypted on this Mac before upload using Labyrinth v1.1 (AES-256-DNDK-GCM) with keyed record identifiers.")
             .foregroundStyle(.secondary)
 
         if let space = model.cloud {
             VStack(alignment: .leading, spacing: 6) {
-                LabeledContent("Suite", value: DriveSpaceVaultDescriptor.suiteName)
+                LabeledContent("Suite", value: model.teamDrive != nil ? "Labyrinth Storage v3" : DriveSpaceVaultDescriptor.suiteName)
+                if let team = model.teamDrive {
+                    LabeledContent("Group Authority") {
+                        Text(team.groupDID)
+                            .font(.caption.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                }
                 LabeledContent("Space") {
                     Text(space.spaceURI)
                         .font(.caption.monospaced())
@@ -216,9 +231,11 @@ struct DriveEncryptionSheet: View {
             .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
         }
 
-        Text("Shared copies created with Share a Copy are separate restricted Spaces and remain readable by their hosting server.")
-            .font(.callout)
-            .foregroundStyle(.secondary)
+        if model.teamDrive == nil {
+            Text("Shared copies created with Share a Copy are separate restricted Spaces and remain readable by their hosting server.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
 
         Divider()
 

@@ -12,7 +12,7 @@ struct DriveSidebarTests {
         #expect(rows.contains { $0.source == .global(.addAccount) })
     }
 
-    @Test("each account has all ten stable product destinations")
+    @Test("each account has all eleven stable product destinations")
     func accountDestinations() {
         let did = ResolvedRepository.fixture.did
         let rows = DriveSidebarProjection.rows(
@@ -21,7 +21,10 @@ struct DriveSidebarTests {
         )
         let accountRows = rows.filter { $0.accountDID == did }
         #expect(Set(accountRows.compactMap(\.accountDestination)) == Set(AccountDestination.allCases))
-        #expect(accountRows.count == 10)
+        #expect(accountRows.count == 11)
+        let teamRow = accountRows.first { $0.accountDestination == .teamDrives }
+        #expect(teamRow?.title == "Team Drives")
+        #expect(teamRow?.symbolName == "person.3")
     }
 
     @Test("opened repositories have a visible recent row")

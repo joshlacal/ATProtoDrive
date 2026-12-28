@@ -59,17 +59,45 @@ extension DriveArchive {
 }
 
 /// Only explicitly saved local backups appear here. Listing a backup never
-/// requires a recovery code and never claims to have verified its contents.
+/// requires a recovery code and never claims to have verified its contents
+/// unless its current file size and modification timestamp match a recorded
+/// verification on this Mac.
 actor DriveBackupShelf {
+    struct VerificationRecord: Codable, Equatable, Sendable {
+        let verifiedAt: Date
+        let itemCount: Int
+        let kind: DriveArchive.Kind
+    }
+
     struct Entry: Identifiable, Sendable {
         let url: URL
         let modified: Date
         let size: Int64
+        let verification: VerificationRecord?
         var id: URL { url }
+
+        init(url: URL, modified: Date, size: Int64, verification: VerificationRecord? = nil) {
+            self.url = url
+            self.modified = modified
+            self.size = size
+            self.verification = verification
+        }
     }
+
+    private struct StoredVerification: Codable, Equatable, Sendable {
+        let fileSize: Int64
+        let modifiedAt: Date
+        let verification: VerificationRecord
+    }
+
+    private static let historyFilename = ".verification-history.json"
 
     let root: URL
     init(root: URL) { self.root = root }
+
+    private var historyURL: URL {
+        root.appendingPathComponent(Self.historyFilename)
+    }
 
     func directory() throws -> URL {
         try DiskDriveStorage.makePrivateDirectory(root)
@@ -82,14 +110,85 @@ actor DriveBackupShelf {
         guard FileManager.default.fileExists(atPath: root.path) else { return [] }
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
         let urls = try FileManager.default.contentsOfDirectory(at: directory(), includingPropertiesForKeys: Array(keys))
+        let history = loadHistory()
         var result = [Entry]()
         for url in urls {
             try Task.checkCancellation()
             guard DriveArchive.OpenFile(url) != nil, let info = try? url.resourceValues(forKeys: keys),
                   info.isRegularFile == true, info.isSymbolicLink != true,
                   let size = info.fileSize, let date = info.contentModificationDate else { continue }
-            result.append(Entry(url: url, modified: date, size: Int64(size)))
+            let byteCount = Int64(size)
+            let verification = matchedVerification(for: url, size: byteCount, modified: date, in: history)
+            result.append(Entry(url: url, modified: date, size: byteCount, verification: verification))
         }
         return result.sorted { $0.modified == $1.modified ? $0.url.path < $1.url.path : $0.modified > $1.modified }
+    }
+
+    /// Persists verification history bound to the file's current size and modification timestamp.
+    /// If the file is later modified or replaced, `list()` will no longer report it as verified.
+    func recordVerification(for url: URL, summary: DriveArchive.Summary, verifiedAt: Date = Date()) throws {
+        guard DriveArchive.OpenFile(url) != nil else { return }
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        var freshURL = url
+        freshURL.removeAllCachedResourceValues()
+        guard let info = try? freshURL.resourceValues(forKeys: keys),
+              info.isRegularFile == true, info.isSymbolicLink != true,
+              let size = info.fileSize, let modified = info.contentModificationDate else {
+            return
+        }
+        _ = try directory()
+        var history = loadHistory()
+        let record = StoredVerification(
+            fileSize: Int64(size),
+            modifiedAt: modified,
+            verification: VerificationRecord(verifiedAt: verifiedAt, itemCount: summary.count, kind: summary.kind)
+        )
+        history[canonicalKey(for: url)] = record
+        try saveHistory(history)
+    }
+
+    private func canonicalKey(for url: URL) -> String {
+        url.standardizedFileURL.resolvingSymlinksInPath().path
+    }
+
+    private func matchedVerification(
+        for url: URL,
+        size: Int64,
+        modified: Date,
+        in history: [String: StoredVerification]
+    ) -> VerificationRecord? {
+        guard let stored = history[canonicalKey(for: url)],
+              stored.fileSize == size,
+              abs(stored.modifiedAt.timeIntervalSince(modified)) < 0.001 else {
+            return nil
+        }
+        return stored.verification
+    }
+
+    private func loadHistory() -> [String: StoredVerification] {
+        guard let data = try? Data(contentsOf: historyURL),
+              let decoded = try? JSONDecoder().decode([String: StoredVerification].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    private func saveHistory(_ history: [String: StoredVerification]) throws {
+        let data = try JSONEncoder().encode(history)
+        let stage = root.appendingPathComponent(".\(UUID().uuidString).history.tmp")
+        let fd = open(stage.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw DriveError.cannotWrite }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: stage)
+        }
+        try handle.write(contentsOf: data)
+        try handle.close()
+        if FileManager.default.fileExists(atPath: historyURL.path) {
+            _ = try FileManager.default.replaceItemAt(historyURL, withItemAt: stage)
+        } else {
+            try FileManager.default.moveItem(at: stage, to: historyURL)
+        }
     }
 }

@@ -52,14 +52,26 @@ public struct ServerAndAccountView: View {
             if let account = accountStore.account(for: accountDID) {
                 let snapshot = statusModel.snapshot(for: account.id)
                 let isLoading = statusModel.isLoading(for: account.id)
+                let isProbingAny = statusModel.isProbingAny(for: account.id)
 
-                Form {
-                    identitySection(account: account, snapshot: snapshot, isLoading: isLoading)
-                    didDocumentSection(snapshot: snapshot, isLoading: isLoading)
-                    oauthAndScopesSection(account: account, snapshot: snapshot)
-                    accountControlsSection(account: account)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) {
+                        identitySection(account: account, snapshot: snapshot, isLoading: isLoading)
+                        didDocumentSection(
+                            account: account,
+                            snapshot: snapshot,
+                            isLoading: isLoading,
+                            isProbingAny: isProbingAny
+                        )
+                        oauthAndScopesSection(account: account, snapshot: snapshot)
+                        accountControlsSection(account: account)
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 18)
+                    .frame(maxWidth: 920, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
                 }
-                .formStyle(.grouped)
+                .background(Color(NSColor.windowBackgroundColor))
                 .navigationTitle("Server & Account")
                 .task(id: "\(account.id)-\(refreshToken)") {
                     await statusModel.load(account: account)
@@ -100,27 +112,23 @@ public struct ServerAndAccountView: View {
             ? .reconnecting
             : (snapshot?.status ?? .connected)
 
-        Section {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 8) {
-                        Text(formattedHandle(account.handle.isEmpty ? account.id : account.handle))
-                            .font(.headline)
-                        connectionStatusBadge(status)
-                    }
-
-                    if let checkedAt = snapshot?.checkedAt {
-                        Text("Last verified \(checkedAt.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else if isLoading {
-                        Text("Checking DID document and session…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                Text("Identity & Exact-DID Verification")
+                    .font(.headline)
 
                 Spacer()
+
+                if let checkedAt = snapshot?.checkedAt {
+                    Text("Verified \(checkedAt.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } else if isLoading {
+                    Text("Checking DID document…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
 
                 Button {
                     Task {
@@ -133,15 +141,31 @@ public struct ServerAndAccountView: View {
                         ProgressView()
                             .controlSize(.small)
                     } else {
-                        Label("Refresh Diagnostics", systemImage: "arrow.clockwise")
+                        Label("Refresh", systemImage: "arrow.clockwise")
                     }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderless)
                 .controlSize(.small)
+                .foregroundStyle(Color.accentColor)
                 .disabled(isLoading || isReconnecting || isRemoving)
             }
+            .padding(.bottom, 8)
 
-            LabeledContent("Exact Account DID") {
+            Divider()
+
+            keyValueRow(label: "Account") {
+                HStack(spacing: 10) {
+                    Text(formattedHandle(account.handle.isEmpty ? account.id : account.handle))
+                        .font(.body.weight(.medium))
+                    Text(status.displayTitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(statusColor(status))
+                }
+            }
+
+            Divider()
+
+            keyValueRow(label: "Exact Account DID") {
                 HStack(spacing: 6) {
                     Text(account.id)
                         .font(.system(.body, design: .monospaced))
@@ -158,57 +182,99 @@ public struct ServerAndAccountView: View {
                         }
                     } label: {
                         Image(systemName: copiedDID ? "checkmark" : "doc.on.doc")
+                            .font(.caption)
                     }
                     .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
                     .help("Copy DID")
                 }
             }
 
-            LabeledContent("Session Handle", value: account.handle.isEmpty ? "Unavailable" : account.handle)
-                .textSelection(.enabled)
+            Divider()
+
+            keyValueRow(label: "Session Handle") {
+                Text(account.handle.isEmpty ? "Unavailable" : account.handle)
+                    .textSelection(.enabled)
+            }
 
             if let snapshot {
-                LabeledContent("DID Document Handle", value: snapshot.declaredHandle ?? "Not declared in alsoKnownAs")
-                    .textSelection(.enabled)
+                Divider()
 
-                LabeledContent("Identity Verification") {
+                keyValueRow(label: "DID Document Handle") {
+                    Text(snapshot.declaredHandle ?? "Not declared in alsoKnownAs")
+                        .foregroundStyle(snapshot.declaredHandle == nil ? .secondary : .primary)
+                        .textSelection(.enabled)
+                }
+
+                Divider()
+
+                keyValueRow(label: "Identity Verification") {
                     if snapshot.status == .connected && snapshot.did == account.id {
-                        Label("Exact DID verified", systemImage: "checkmark.seal.fill")
+                        Text("Exact DID verified")
+                            .font(.body.weight(.medium))
                             .foregroundStyle(.green)
                     } else if snapshot.status == .reconnecting {
-                        Label("Reconnecting", systemImage: "arrow.triangle.2.circlepath")
-                            .foregroundStyle(.blue)
+                        Text("Reconnecting…")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
                     } else {
-                        Label("Needs attention", systemImage: "exclamationmark.triangle.fill")
+                        Text("Needs attention")
+                            .font(.body.weight(.medium))
                             .foregroundStyle(.orange)
                     }
                 }
 
                 if let note = snapshot.diagnosticNote, !note.isEmpty {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: snapshot.status == .needsAttention ? "exclamationmark.triangle.fill" : "info.circle")
+                    Divider()
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: snapshot.status == .needsAttention ? "exclamationmark.triangle" : "info.circle")
+                            .font(.caption)
                             .foregroundStyle(snapshot.status == .needsAttention ? Color.orange : Color.secondary)
                         Text(note)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(snapshot.status == .needsAttention ? Color.orange : Color.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                    .padding(.vertical, 6)
                 }
             }
-        } header: {
-            Text("Identity & Exact-DID Verification")
+
+            Divider()
         }
     }
 
-    // MARK: - PDS & DID Document Service / Key Checks
+    // MARK: - PDS & DID Document Live Probes
 
     @ViewBuilder
     private func didDocumentSection(
+        account: AccountStore.Account,
         snapshot: AccountDiagnosticsSnapshot?,
-        isLoading: Bool
+        isLoading: Bool,
+        isProbingAny: Bool
     ) -> some View {
-        Section {
-            LabeledContent("PDS Endpoint") {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                Text("PDS & DID Document Probes")
+                    .font(.headline)
+
+                Spacer()
+
+                Button("Probe All") {
+                    Task {
+                        await statusModel.probeAll(for: account)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.accentColor)
+                .disabled(isProbingAny || isLoading)
+            }
+            .padding(.bottom, 8)
+
+            Divider()
+
+            keyValueRow(label: "PDS Endpoint") {
                 if let pdsURL = snapshot?.resolvedPDSURL {
                     Text(pdsURL.absoluteString)
                         .font(.system(.body, design: .monospaced))
@@ -222,8 +288,10 @@ public struct ServerAndAccountView: View {
                 }
             }
 
-            LabeledContent("Space Protocol Profile") {
-                VStack(alignment: .trailing, spacing: 2) {
+            Divider()
+
+            keyValueRow(label: "Space Protocol Profile") {
+                HStack(spacing: 8) {
                     Text(AccountDiagnosticsSnapshot.currentSpaceProtocolDisplayName)
                     Text(snapshot?.spaceProtocolProfile ?? AccountDiagnosticsSnapshot.currentSpaceProtocolProfile)
                         .font(.system(.caption, design: .monospaced))
@@ -231,45 +299,26 @@ public struct ServerAndAccountView: View {
                 }
             }
 
-            diagnosticCheckRow(
-                identifier: "#atproto_pds",
-                label: "Personal Data Server Service",
-                isPresent: snapshot?.hasValidPDSService ?? false,
-                isLoading: isLoading && snapshot == nil,
-                presentDetail: snapshot?.resolvedPDSURL?.absoluteString ?? "Verified",
-                absentDetail: "Missing or invalid #atproto_pds endpoint",
-                isRequired: true
-            )
+            Divider()
 
-            diagnosticCheckRow(
-                identifier: "#atproto_kem",
-                label: "Spaces Author P-256 KEM Key",
-                isPresent: snapshot?.hasSpaceKEMKey ?? false,
-                isLoading: isLoading && snapshot == nil,
-                presentDetail: "Published and controlled by this DID",
-                absentDetail: "Not published in DID document",
-                isRequired: false
-            )
+            ForEach(AccountDiagnosticProbeTarget.allCases) { target in
+                diagnosticProbeRow(
+                    account: account,
+                    target: target,
+                    snapshot: snapshot,
+                    isLoading: isLoading
+                )
+                Divider()
+            }
 
-            diagnosticCheckRow(
-                identifier: "#atproto_space_host",
-                label: "Dedicated Space Host Service",
-                isPresent: snapshot?.hasSpaceHostService ?? false,
-                isLoading: isLoading && snapshot == nil,
-                presentDetail: snapshot?.spaceHostURL?.absoluteString ?? "Published",
-                absentDetail: "Not published (November 12, 2026 alpha uses #atproto_pds)",
-                isRequired: false
-            )
-        } header: {
-            Text("PDS & DID Document Checks")
-        } footer: {
             Text("Permissioned Spaces are access-controlled repositories evaluated against your DID document and OAuth session.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .padding(.top, 8)
         }
     }
 
-    // MARK: - OAuth Session & Scopes
+    // MARK: - Unified OAuth Scope Diff & Targeted Re-Consent
 
     @ViewBuilder
     private func oauthAndScopesSection(
@@ -278,10 +327,44 @@ public struct ServerAndAccountView: View {
     ) -> some View {
         let requestedScopes = snapshot?.requestedScopes ?? AccountStatusModel.parseScopes(from: AccountStore.scope)
         let grantedScopes = snapshot?.grantedScopes ?? []
+        let scopeDiff = AccountStatusModel.diffScopes(requested: requestedScopes, granted: grantedScopes)
 
-        Section {
-            LabeledContent("OAuth Mode") {
-                VStack(alignment: .trailing, spacing: 2) {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                Text("OAuth Session & Scope Diff")
+                    .font(.headline)
+
+                Spacer()
+
+                Text("\(scopeDiff.matchedCount) matched · \(scopeDiff.missingCount) missing\(scopeDiff.extraCount > 0 ? " · \(scopeDiff.extraCount) extra" : "")")
+                    .font(.caption)
+                    .foregroundStyle(scopeDiff.hasMissingGrants ? Color.orange : Color.secondary)
+                    .monospacedDigit()
+
+                if scopeDiff.hasMissingGrants {
+                    Button {
+                        performReconnect(account: account)
+                    } label: {
+                        if isReconnecting {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text("Re-Consent")
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(Color.accentColor)
+                    .disabled(isReconnecting || isRemoving)
+                    .help("Re-authorize missing OAuth scopes for this account")
+                }
+            }
+            .padding(.bottom, 8)
+
+            Divider()
+
+            keyValueRow(label: "OAuth Mode") {
+                VStack(alignment: .leading, spacing: 2) {
                     Text(account.authMode == .cab ? "CAB Confidential" : "Public OAuth")
                         .font(.body.weight(.medium))
                     Text(
@@ -294,45 +377,45 @@ public struct ServerAndAccountView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Granted Scopes")
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
-                    Text(grantedScopes.isEmpty ? "Not reported" : "\(grantedScopes.count)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+            Divider()
 
-                if grantedScopes.isEmpty {
-                    Text("Not reported by this OAuth mode. Requested scopes below reflect what ATProtoDrive asked for, not guaranteed server grants.")
+            if !scopeDiff.grantedScopesReported {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                } else {
-                    ForEach(grantedScopes, id: \.self) { scope in
-                        scopeRow(AccountStatusModel.summarizeScope(scope))
-                    }
+                    Text("Granted scopes were not reported by this OAuth mode. Requested scopes below are marked missing until verified via Re-Consent.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                .padding(.vertical, 6)
+
+                Divider()
             }
-            .padding(.vertical, 2)
 
-            VStack(alignment: .leading, spacing: 6) {
-                HStack {
-                    Text("Requested Scopes")
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
-                    Text("\(requestedScopes.count)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                ForEach(requestedScopes, id: \.self) { scope in
-                    scopeRow(AccountStatusModel.summarizeScope(scope))
-                }
+            // Column headers for unified scope diff table
+            HStack(spacing: 12) {
+                Text("Scope")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("Requested")
+                    .frame(width: 72, alignment: .center)
+                Text("Granted")
+                    .frame(width: 72, alignment: .center)
+                Text("Status")
+                    .frame(width: 110, alignment: .trailing)
             }
-            .padding(.vertical, 2)
-        } header: {
-            Text("OAuth Session & Scopes")
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            ForEach(scopeDiff.entries) { entry in
+                scopeDiffRow(entry: entry, account: account)
+                Divider()
+            }
         }
     }
 
@@ -340,7 +423,13 @@ public struct ServerAndAccountView: View {
 
     @ViewBuilder
     private func accountControlsSection(account: AccountStore.Account) -> some View {
-        Section {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Account Controls")
+                .font(.headline)
+                .padding(.bottom, 8)
+
+            Divider()
+
             ForEach(AccountControlCatalog.actions) { descriptor in
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 2) {
@@ -369,6 +458,7 @@ public struct ServerAndAccountView: View {
                             }
                         }
                         .buttonStyle(.bordered)
+                        .controlSize(.small)
                         .disabled(isReconnecting || isRemoving)
 
                     case .removeFromApp:
@@ -386,29 +476,34 @@ public struct ServerAndAccountView: View {
                             }
                         }
                         .buttonStyle(.bordered)
+                        .controlSize(.small)
                         .disabled(isReconnecting || isRemoving)
                     }
                 }
-                .padding(.vertical, 4)
+                .frame(minHeight: 38)
+                .padding(.vertical, 8)
+
+                Divider()
             }
 
             if let actionFeedbackMessage {
                 Label(actionFeedbackMessage, systemImage: "checkmark.circle.fill")
                     .font(.caption)
                     .foregroundStyle(.green)
+                    .padding(.top, 8)
             }
 
             if let actionErrorMessage {
                 Label(actionErrorMessage, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(.red)
+                    .padding(.top, 8)
             }
-        } header: {
-            Text("Account Controls")
-        } footer: {
+
             Text("ATProtoDrive only manages local sessions on this Mac.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .padding(.top, 8)
         }
     }
 
@@ -462,84 +557,209 @@ public struct ServerAndAccountView: View {
     // MARK: - Subview Helpers
 
     @ViewBuilder
-    private func diagnosticCheckRow(
-        identifier: String,
+    private func keyValueRow<Value: View>(
         label: String,
-        isPresent: Bool,
-        isLoading: Bool,
-        presentDetail: String,
-        absentDetail: String,
-        isRequired: Bool
+        @ViewBuilder value: () -> Value
     ) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            if isLoading {
-                ProgressView()
-                    .controlSize(.small)
-                    .frame(width: 16, height: 16)
-            } else {
-                Image(systemName: isPresent ? "checkmark.circle.fill" : (isRequired ? "exclamationmark.triangle.fill" : "minus.circle"))
-                    .foregroundStyle(isPresent ? Color.green : (isRequired ? Color.orange : Color.secondary))
-                    .frame(width: 16, height: 16)
-            }
+        HStack(alignment: .center, spacing: 12) {
+            Text(label)
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .frame(width: 170, alignment: .leading)
 
+            value()
+
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: 38)
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func diagnosticProbeRow(
+        account: AccountStore.Account,
+        target: AccountDiagnosticProbeTarget,
+        snapshot: AccountDiagnosticsSnapshot?,
+        isLoading: Bool
+    ) -> some View {
+        let probeResult = statusModel.probeResult(for: account.id, target: target)
+        let isProbing = statusModel.isProbing(did: account.id, target: target)
+        let isPresent = isTargetPresent(target, in: snapshot)
+
+        let stateText: String = {
+            if let probeResult { return probeResult.outcome.statusSummary }
+            if isLoading && snapshot == nil { return "Checking…" }
+            if isPresent { return "Verified" }
+            return target.isRequired ? "Missing" : "Not Published"
+        }()
+
+        let stateColor: Color = {
+            if let probeResult {
+                switch probeResult.outcome {
+                case .reachable, .verifiedKey:
+                    return .green
+                case .missing:
+                    return target.isRequired ? .orange : .secondary
+                case .unreachable:
+                    return .orange
+                }
+            }
+            if isLoading && snapshot == nil { return .secondary }
+            if isPresent { return .green }
+            return target.isRequired ? .orange : .secondary
+        }()
+
+        let detailText: String = {
+            if let probeResult { return probeResult.outcome.detail }
+            if isLoading && snapshot == nil { return "Checking DID document…" }
+            switch target {
+            case .pds:
+                return snapshot?.resolvedPDSURL?.absoluteString ?? "Missing or invalid #atproto_pds endpoint"
+            case .kem:
+                return (snapshot?.hasSpaceKEMKey == true)
+                    ? "Published and controlled by this DID"
+                    : "Not published in DID document"
+            case .spaceHost:
+                return snapshot?.spaceHostURL?.absoluteString
+                    ?? "Not published (November 12, 2026 alpha uses #atproto_pds)"
+            }
+        }()
+
+        HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(identifier)
-                        .font(.system(.subheadline, design: .monospaced).weight(.medium))
-                    Text(label)
+                HStack(spacing: 8) {
+                    Text(target.rawValue)
+                        .font(.system(.body, design: .monospaced).weight(.medium))
+                        .textSelection(.enabled)
+                    Text(target.label)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
 
-                Text(isLoading ? "Checking DID document…" : (isPresent ? presentDetail : absentDetail))
+                Text(detailText)
                     .font(.caption)
-                    .foregroundStyle((!isPresent && isRequired) ? Color.orange : Color.secondary)
+                    .foregroundStyle((!isPresent && target.isRequired && probeResult == nil) ? Color.orange : Color.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                     .textSelection(.enabled)
             }
+
+            Spacer(minLength: 12)
+
+            Text(stateText)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(stateColor)
+                .fixedSize()
+
+            Text(probeResult?.latencyText ?? "—")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .frame(width: 58, alignment: .trailing)
+
+            Button {
+                Task {
+                    _ = await statusModel.probe(target: target, for: account)
+                }
+            } label: {
+                if isProbing {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 44)
+                } else {
+                    Text("Probe")
+                        .font(.caption.weight(.medium))
+                        .frame(width: 44, alignment: .trailing)
+                }
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(Color.accentColor)
+            .disabled(isProbing)
+            .help("Probe \(target.rawValue)")
         }
-        .padding(.vertical, 2)
+        .frame(minHeight: 38)
+        .padding(.vertical, 6)
     }
 
     @ViewBuilder
-    private func scopeRow(_ item: ScopeSummaryItem) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                Text(item.category)
-                    .font(.caption2.weight(.medium))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.secondary.opacity(0.14), in: Capsule())
-                    .foregroundStyle(.secondary)
+    private func scopeDiffRow(
+        entry: ScopeDiffEntry,
+        account: AccountStore.Account
+    ) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(entry.rawScope)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .textSelection(.enabled)
+                    .lineLimit(2)
 
-                Text(item.detail)
+                Text("\(entry.summary.category) · \(entry.summary.detail)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
-            Text(item.rawScope)
-                .font(.system(.caption, design: .monospaced))
-                .textSelection(.enabled)
-                .foregroundStyle(.primary)
+            Text(entry.isRequested ? "Yes" : "—")
+                .font(.caption)
+                .foregroundStyle(entry.isRequested ? .primary : .tertiary)
+                .frame(width: 72, alignment: .center)
+
+            Text(entry.isGranted ? "Yes" : "No")
+                .font(.caption)
+                .foregroundStyle(entry.isGranted ? Color.green : Color.orange)
+                .frame(width: 72, alignment: .center)
+
+            HStack(spacing: 8) {
+                switch entry.status {
+                case .matched:
+                    Text("Matched")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.green)
+                case .missing:
+                    Button("Re-Consent") {
+                        performReconnect(account: account)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .disabled(isReconnecting || isRemoving)
+                case .extra:
+                    Text("Extra")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(width: 110, alignment: .trailing)
         }
-        .padding(8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.06), in: .rect(cornerRadius: 6))
+        .frame(minHeight: 38)
+        .padding(.vertical, 6)
     }
 
-    @ViewBuilder
-    private func connectionStatusBadge(_ status: AccountConnectionStatus) -> some View {
-        let tint: Color = switch status {
+    private func isTargetPresent(
+        _ target: AccountDiagnosticProbeTarget,
+        in snapshot: AccountDiagnosticsSnapshot?
+    ) -> Bool {
+        guard let snapshot else { return false }
+        switch target {
+        case .pds:
+            return snapshot.hasValidPDSService
+        case .kem:
+            return snapshot.hasSpaceKEMKey
+        case .spaceHost:
+            return snapshot.hasSpaceHostService
+        }
+    }
+
+    private func statusColor(_ status: AccountConnectionStatus) -> Color {
+        switch status {
         case .connected: .green
-        case .reconnecting: .blue
+        case .reconnecting: .accentColor
         case .needsAttention: .orange
         case .disconnected: .secondary
         }
-        Label(status.displayTitle, systemImage: status.symbolName)
-            .font(.caption.weight(.medium))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 2)
-            .background(tint.opacity(0.14), in: Capsule())
-            .foregroundStyle(tint)
     }
 
     private func formattedHandle(_ raw: String) -> String {

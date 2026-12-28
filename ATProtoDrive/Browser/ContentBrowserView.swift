@@ -161,7 +161,7 @@ public struct ContentBrowserView: View {
         if session.selectedSource == .global(.recovery) { return BrowserRefreshAction { activeBackupStore.reload() } }
         if case .account(let did, let destination) = session.selectedSource {
             switch destination {
-            case .drive, .sharedDrive:
+            case .drive, .sharedDrive, .teamDrives:
                 return session.driveRefreshAction
             case .overview:
                 if accountStore.account(for: did) != nil {
@@ -223,6 +223,15 @@ public struct ContentBrowserView: View {
                         } else {
                             ContentUnavailableView("Account Disconnected", systemImage: "person.crop.circle.badge.exclamationmark")
                         }
+                    case .teamDrives:
+                        if let account = accountStore.account(for: did) {
+                            TeamDrivesAccountView(account: account, session: session,
+                                                  refreshToken: session.driveRefreshToken, library: driveLibrary, queue: activeTransferQueue)
+                                .id(ObjectIdentifier(account.client))
+                                .id(selectedSource)
+                        } else {
+                            ContentUnavailableView("Account Disconnected", systemImage: "person.crop.circle.badge.exclamationmark")
+                        }
                     case .overview:
                         AccountOverviewView(
                             accountDID: did,
@@ -235,7 +244,8 @@ public struct ContentBrowserView: View {
                         SpacesBrowserView(
                             accountDID: did,
                             pendingOpenSpaceURI: $pendingOpenSpaceURI,
-                            refreshToken: spacesRefreshToken
+                            refreshToken: spacesRefreshToken,
+                            session: session
                         )
                     case .publicRecords, .publicBlobs:
                         repositoryContentView(
@@ -406,13 +416,8 @@ public struct ContentBrowserView: View {
         selectedSource: BrowserSource,
         owningAccount: AccountStore.Account?
     ) -> some View {
-        VStack(spacing: 0) {
-            if let repository = publicRepositoryStore.state.snapshot?.repository {
-                repositoryDestinationPicker(repository: repository)
-            }
-            repositoryDetail(owningAccount: owningAccount)
-        }
-        .task(id: selectedSource) {
+        repositoryDetail(owningAccount: owningAccount)
+            .task(id: selectedSource) {
             if publicRepositoryStore.state.snapshot == nil || session.path?.source != selectedSource {
                 await PublicRepositoryOpenCoordinator.open(
                     target,
@@ -451,18 +456,11 @@ public struct ContentBrowserView: View {
                     BrowserTableShell(state: recordStore.state, retry: {
                         Task { await recordStore.refresh() }
                     }) { _ in
-                        VStack(spacing: 0) {
-                            BrowserBreadcrumbView(
-                                session: session,
-                                repository: recordStore.repository,
-                                currentCollection: collection
-                            )
-                            PublicRecordTable(
-                                store: recordStore,
-                                session: session,
-                                owningAccount: owningAccount
-                            )
-                        }
+                        PublicRecordTable(
+                            store: recordStore,
+                            session: session,
+                            owningAccount: owningAccount
+                        )
                     }
                     .task(id: "\(collection)|\(recordStore.repository.did)") {
                         if case .idle = recordStore.state {
@@ -484,38 +482,5 @@ public struct ContentBrowserView: View {
                 )
             }
         }
-    }
-
-    private func repositoryDestinationPicker(repository: ResolvedRepository) -> some View {
-        HStack {
-            Label(repository.handle ?? repository.did, systemImage: "externaldrive.connected.to.line.below")
-                .font(.headline)
-                .lineLimit(1)
-            Spacer()
-            Picker("Repository content", selection: Binding(
-                get: { session.path?.repositoryDestination ?? .records },
-                set: { destination in
-                    guard let currentSource = session.selectedSource else { return }
-                    let source: BrowserSource
-                    if case .account(let did, _) = currentSource {
-                        source = .account(did: did, destination: destination == .files ? .publicBlobs : .publicRecords)
-                    } else { source = currentSource }
-                    session.navigate(to: BrowserPath(
-                        source: source,
-                        components: [.repository(repository.scope)],
-                        repositoryDestination: destination
-                    ))
-                }
-            )) {
-                Text("Records").tag(RepositoryBrowserDestination.records)
-                Text("Public Files").tag(RepositoryBrowserDestination.files)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 220)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(.bar)
     }
 }

@@ -307,4 +307,90 @@ struct SpacesBrowserTests {
         #expect(model.members == nil)
         #expect(await flag.called == false)
     }
+
+    @MainActor
+    @Test("BrowserSession enables unified right inspector for Spaces and clears inspectedSpaceRecord on source change")
+    func testBrowserSessionSpacesInspectorRouting() throws {
+        let session = BrowserSession(selectedSource: .account(did: "did:plc:alice123", destination: .spaces))
+        #expect(session.supportsInspector == true)
+
+        let space = try SpaceItem(
+            uriString: "at:space/did:plc:alice123/space.swan.drive/self",
+            accountDID: "did:plc:alice123"
+        )
+        let repo = RepoEntry(did: "did:plc:alice123", rev: "3l3vbfz2zsk22", hash: "YWJj")
+        let record = RecordRow(
+            uri: "at:space/did:plc:alice123/space.swan.drive/self/did:plc:alice123/space.swan.note/1",
+            collection: "space.swan.note",
+            rkey: "1",
+            cid: "bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a",
+            json: #"{"$type":"space.swan.note","title":"Meeting notes"}"#
+        )
+        session.inspectedSpaceRecord = SpaceRecordInspection(
+            record: record,
+            commit: (rev: "3l3vbfz2zsk22", hash: "YWJj"),
+            space: space,
+            repo: repo,
+            account: nil,
+            model: RecordListModel()
+        )
+        #expect(session.inspectedSpaceRecord?.record.id == record.id)
+
+        session.selectSource(.global(.recovery))
+        #expect(session.inspectedSpaceRecord == nil)
+        #expect(session.supportsInspector == false)
+    }
+
+    @Test("AllowedAppsTokenValidator validates URIs, deduplicates tokens, and detects ATProtoDrive client omission")
+    func testAllowedAppsTokenValidator() {
+        let validMerge = AllowedAppsTokenValidator.merge(
+            input: "https://catbird.blue/oauth-client-metadata.json, https://example.com/client.json",
+            into: ["https://catbird.blue/oauth-client-metadata.json"]
+        )
+        #expect(validMerge == .valid([
+            "https://catbird.blue/oauth-client-metadata.json",
+            "https://example.com/client.json"
+        ]))
+
+        let invalidMerge = AllowedAppsTokenValidator.merge(
+            input: "not a valid uri",
+            into: []
+        )
+        #expect(invalidMerge == .invalidURI("not a valid uri"))
+
+        #expect(AllowedAppsTokenValidator.omitsATProtoDriveClient(in: []) == false)
+        #expect(AllowedAppsTokenValidator.omitsATProtoDriveClient(in: ["https://example.com/client.json"]) == true)
+        #expect(AllowedAppsTokenValidator.omitsATProtoDriveClient(in: [AccountStore.cabClientId]) == false)
+        #expect(AllowedAppsTokenValidator.omitsATProtoDriveClient(in: [AccountStore.publicClientId]) == false)
+    }
+
+    @Test("RecordInspectorFieldParser parses structured fields, nested containers, and falls back on invalid JSON")
+    func testRecordInspectorFieldParser() {
+        let json = """
+        {
+          "title": "Design Spec",
+          "$type": "space.swan.doc",
+          "published": true,
+          "revision": 4,
+          "author": {
+            "did": "did:plc:alice123"
+          },
+          "tags": ["spaces", "ui"],
+          "notes": null
+        }
+        """
+
+        let fields = RecordInspectorFieldParser.parseFields(from: json)
+        #expect(fields.first?.key == "$type")
+        #expect(fields.first?.value == "space.swan.doc")
+        #expect(fields.contains(where: { $0.key == "published" && $0.value == "true" }))
+        #expect(fields.contains(where: { $0.key == "revision" && $0.value == "4" }))
+        #expect(fields.contains(where: { $0.key == "notes" && $0.value == "null" }))
+        #expect(fields.contains(where: { $0.key == "author" && $0.isSectionHeader && $0.depth == 0 }))
+        #expect(fields.contains(where: { $0.key == "did" && $0.value == "did:plc:alice123" && $0.depth == 1 }))
+        #expect(fields.contains(where: { $0.key == "tags" && $0.isSectionHeader && $0.value == "2 items" }))
+        #expect(fields.contains(where: { $0.key == "[0]" && $0.value == "spaces" && $0.depth == 1 }))
+
+        #expect(RecordInspectorFieldParser.parseFields(from: "not-json").isEmpty)
+    }
 }

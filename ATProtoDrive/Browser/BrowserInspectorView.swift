@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 public struct BrowserInspectorValue: Equatable, Sendable {
@@ -42,25 +43,32 @@ public struct BrowserInspectorView: View {
     public let references: [ResourceReference]
     public let primaryRecord: RecordRow?
     public let referenceScanComplete: Bool
+    public let onOpenBlob: ((String) -> Void)?
+
+    @State private var copiedField: String?
 
     public init(
         references: [ResourceReference] = [],
         primaryRecord: RecordRow? = nil,
-        referenceScanComplete: Bool = false
+        referenceScanComplete: Bool = false,
+        onOpenBlob: ((String) -> Void)? = nil
     ) {
         self.references = references
         self.primaryRecord = primaryRecord
         self.referenceScanComplete = referenceScanComplete
+        self.onOpenBlob = onOpenBlob
     }
 
     public init(
         reference: ResourceReference?,
         record: RecordRow? = nil,
-        referenceScanComplete: Bool = false
+        referenceScanComplete: Bool = false,
+        onOpenBlob: ((String) -> Void)? = nil
     ) {
         self.references = reference.map { [$0] } ?? []
         self.primaryRecord = record
         self.referenceScanComplete = referenceScanComplete
+        self.onOpenBlob = onOpenBlob
     }
 
     public var body: some View {
@@ -82,6 +90,9 @@ public struct BrowserInspectorView: View {
                 }
             }
         }
+        .onChange(of: references) { _, _ in
+            copiedField = nil
+        }
     }
 
     public static func commonAccessClassification(for references: [ResourceReference]) -> AccessClassification? {
@@ -99,37 +110,46 @@ public struct BrowserInspectorView: View {
         count: Int,
         references: [ResourceReference]
     ) -> some View {
-        Form {
-            Section("Multiple Selection") {
-                LabeledContent("Selected Items", value: "\(count) items")
-                if let commonAccess = Self.commonAccessClassification(for: references) {
-                    switch commonAccess {
-                    case .publicRepository(let did):
-                        LabeledContent("Source", value: "Public Repository")
-                        LabeledContent("DID", value: did)
-                            .textSelection(.enabled)
-                    case .permissionedSpace(let spaceURI, let writerDID):
-                        LabeledContent("Source", value: "Permissioned Space")
-                        LabeledContent("Space URI", value: spaceURI)
-                            .textSelection(.enabled)
-                        LabeledContent("Writer DID", value: writerDID)
-                            .textSelection(.enabled)
-                    case .privateAppState(let provider, let accountDID):
-                        LabeledContent("Source", value: "Private App State")
-                        LabeledContent("Provider", value: provider)
-                        LabeledContent("Account DID", value: accountDID)
-                            .textSelection(.enabled)
-                    case .localBackup(let backupID, _):
-                        LabeledContent("Source", value: "Local Backup")
-                        LabeledContent("Backup ID", value: backupID.uuidString)
-                            .textSelection(.enabled)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(count) Items Selected")
+                        .font(.headline)
+                        .monospacedDigit()
+                    Text("Multiple selection")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider()
+
+                inspectorSection("Scope") {
+                    if let commonAccess = Self.commonAccessClassification(for: references) {
+                        switch commonAccess {
+                        case .publicRepository(let did):
+                            tabularRow("Source", "Public Repository")
+                            copyableMonoRow("DID", did, fieldKey: "multi-did")
+                        case .permissionedSpace(let spaceURI, let writerDID):
+                            tabularRow("Source", "Permissioned Space")
+                            copyableMonoRow("Space URI", spaceURI, fieldKey: "multi-space")
+                            copyableMonoRow("Writer DID", writerDID, fieldKey: "multi-writer")
+                        case .privateAppState(let provider, let accountDID):
+                            tabularRow("Source", "Private App State")
+                            tabularRow("Provider", provider)
+                            copyableMonoRow("Account DID", accountDID, fieldKey: "multi-account")
+                        case .localBackup(let backupID, _):
+                            tabularRow("Source", "Local Backup")
+                            copyableMonoRow("Backup ID", backupID.uuidString, fieldKey: "multi-backup")
+                        }
+                    } else {
+                        tabularRow("Source", "Multiple Sources")
                     }
-                } else {
-                    LabeledContent("Source", value: "Multiple Sources")
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
         }
-        .formStyle(.grouped)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     @ViewBuilder
@@ -138,105 +158,252 @@ public struct BrowserInspectorView: View {
         record: RecordRow,
         locator: RecordLocator
     ) -> some View {
-        Form {
-            Section("Preview") {
-                VStack(alignment: .leading, spacing: 4) {
+        let timestamps = RecordTimestampProjection.fields(in: record)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(locator.rkey)
-                        .font(.headline)
-                    Text(locator.collection)
-                        .font(.subheadline)
+                        .font(.system(.headline, design: .monospaced))
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Text(KnownCollectionNames.title(for: locator.collection) ?? locator.collection)
+                        .font(.caption)
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(locator.collection)
                 }
-            }
 
-            Section("Identity & Location") {
-                LabeledContent("URI", value: locator.uri)
-                    .textSelection(.enabled)
-                LabeledContent("CID", value: locator.cid)
-                    .textSelection(.enabled)
-                LabeledContent("Collection", value: locator.collection)
-                    .textSelection(.enabled)
-                LabeledContent("Record Key", value: locator.rkey)
-                    .textSelection(.enabled)
-                LabeledContent("Repository Scope", value: locator.scope.stableID)
-                    .textSelection(.enabled)
-                if case .publicRepository(let did, let pdsURL) = locator.scope {
-                    LabeledContent("DID", value: did)
-                        .textSelection(.enabled)
-                    LabeledContent("PDS", value: pdsURL.absoluteString)
-                        .textSelection(.enabled)
-                } else if case .permissionedSpace(let spaceURI, let writerDID, _) = locator.scope {
-                    LabeledContent("Space URI", value: spaceURI)
-                        .textSelection(.enabled)
-                    LabeledContent("Writer DID", value: writerDID)
-                        .textSelection(.enabled)
-                }
-            }
-
-            Section("Access") {
-                if let access = value.access {
-                    switch access {
-                    case .publicRepository(let did):
-                        LabeledContent("Classification", value: "Public Repository")
-                        LabeledContent("DID", value: did)
-                            .textSelection(.enabled)
-                    case .permissionedSpace(let spaceURI, let writerDID):
-                        LabeledContent("Classification", value: "Permissioned Space")
-                        LabeledContent("Space URI", value: spaceURI)
-                            .textSelection(.enabled)
-                        LabeledContent("Writer DID", value: writerDID)
-                            .textSelection(.enabled)
-                    case .privateAppState(let provider, let accountDID):
-                        LabeledContent("Classification", value: "Private App State")
-                        LabeledContent("Provider", value: provider)
-                        LabeledContent("Account DID", value: accountDID)
-                    case .localBackup(let backupID, _):
-                        LabeledContent("Classification", value: "Local Backup")
-                        LabeledContent("Backup ID", value: backupID.uuidString)
+                if !timestamps.isEmpty {
+                    Divider()
+                    inspectorSection("Timestamps") {
+                        ForEach(timestamps, id: \.field) { field in
+                            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                Text(field.field)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer(minLength: 0)
+                                Text(field.date, format: .dateTime.month(.abbreviated).day().year().hour().minute())
+                                    .font(.callout)
+                                    .monospacedDigit()
+                                    .multilineTextAlignment(.trailing)
+                                    .help(field.sourceValue)
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
                     }
-                } else {
-                    Text("Source unavailable")
-                        .foregroundStyle(.secondary)
                 }
-            }
 
-            Section("Blob References") {
-                if record.blobRefs.isEmpty {
-                    Text("No blob references")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(record.blobRefs, id: \.self) { cid in
+                Divider()
+
+                inspectorSection("Identity & Access") {
+                    copyableMonoRow("AT URI", locator.uri, fieldKey: "uri", lines: 3)
+                    copyableMonoRow("CID", locator.cid, fieldKey: "cid", lines: 3)
+                    copyableMonoRow("Collection", locator.collection, fieldKey: "collection", lines: 2)
+                    if case .publicRepository(let did, let pdsURL) = locator.scope {
+                        tabularRow("Classification", "Public Repository")
+                        copyableMonoRow("DID", did, fieldKey: "did", lines: 2)
+                        copyableMonoRow("PDS", pdsURL.absoluteString, fieldKey: "pds", lines: 2)
+                    } else if case .permissionedSpace(let spaceURI, let writerDID, _) = locator.scope {
+                        tabularRow("Classification", "Permissioned Space")
+                        copyableMonoRow("Space URI", spaceURI, fieldKey: "space-uri", lines: 2)
+                        copyableMonoRow("Writer DID", writerDID, fieldKey: "writer-did", lines: 2)
+                    } else if let access = value.access {
+                        accessDetails(access)
+                    }
+                }
+
+                Divider()
+
+                inspectorSection("Blob References") {
+                    if record.blobRefs.isEmpty {
+                        Text("No blob references")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(record.blobRefs, id: \.self) { cid in
+                            blobReferenceRow(cid: cid)
+                        }
+                    }
+                    Text(referenceScanComplete ? "Reference scan complete" : "Reference scan incomplete")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+
+                Divider()
+
+                JSONTreeView(rawJSON: value.rawJSON)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func blobReferenceRow(cid: String) -> some View {
+        HStack(spacing: 6) {
+            if let onOpenBlob {
+                Button {
+                    onOpenBlob(cid)
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "photo")
+                            .font(.caption)
+                            .foregroundStyle(Color.accentColor)
                         Text(cid)
                             .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
+                            .foregroundStyle(Color.accentColor)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Image(systemName: "arrow.up.forward")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(Color.accentColor)
                     }
+                    .contentShape(Rectangle())
                 }
-                Text(referenceScanComplete ? "Reference scan complete" : "Reference scan incomplete")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+                .buttonStyle(.plain)
+                .help("Inspect blob \(cid)")
+                .accessibilityLabel("Inspect blob \(cid)")
+            } else {
+                Text(cid)
+                    .font(.system(.caption, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            Section("Raw JSON") {
-                ScrollView(.horizontal) {
-                    Text(value.rawJSON)
-                        .font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
-                }
+            Button {
+                copyValue(cid, fieldKey: "blob-\(cid)")
+            } label: {
+                Image(systemName: copiedField == "blob-\(cid)" ? "checkmark" : "doc.on.doc")
+                    .font(.caption2)
+                    .foregroundStyle(copiedField == "blob-\(cid)" ? Color.green : Color.secondary)
             }
+            .buttonStyle(.plain)
+            .help("Copy CID")
+            .accessibilityLabel("Copy CID")
         }
-        .formStyle(.grouped)
+        .contextMenu {
+            if let onOpenBlob {
+                Button("Inspect Blob") { onOpenBlob(cid) }
+            }
+            Button("Copy CID") { copyValue(cid, fieldKey: "blob-\(cid)") }
+        }
+    }
+
+    @ViewBuilder
+    private func accessDetails(_ access: AccessClassification) -> some View {
+        switch access {
+        case .publicRepository(let did):
+            tabularRow("Classification", "Public Repository")
+            copyableMonoRow("DID", did, fieldKey: "access-did", lines: 2)
+        case .permissionedSpace(let spaceURI, let writerDID):
+            tabularRow("Classification", "Permissioned Space")
+            copyableMonoRow("Space URI", spaceURI, fieldKey: "access-space", lines: 2)
+            copyableMonoRow("Writer DID", writerDID, fieldKey: "access-writer", lines: 2)
+        case .privateAppState(let provider, let accountDID):
+            tabularRow("Classification", "Private App State")
+            tabularRow("Provider", provider)
+            copyableMonoRow("Account DID", accountDID, fieldKey: "access-account", lines: 2)
+        case .localBackup(let backupID, _):
+            tabularRow("Classification", "Local Backup")
+            copyableMonoRow("Backup ID", backupID.uuidString, fieldKey: "access-backup", lines: 2)
+        }
     }
 
     @ViewBuilder
     private func inspectorGeneralReference(_ reference: ResourceReference) -> some View {
-        Form {
-            Section("Selection") {
-                LabeledContent("Stable ID", value: reference.stableID)
-                    .textSelection(.enabled)
-                LabeledContent("Scope", value: reference.scope.stableID)
-                    .textSelection(.enabled)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                inspectorSection("Selection") {
+                    copyableMonoRow("Stable ID", reference.stableID, fieldKey: "stable-id", lines: 3)
+                    copyableMonoRow("Scope", reference.scope.stableID, fieldKey: "scope-id", lines: 3)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(16)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func inspectorSection<Content: View>(
+        _ title: String,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+            VStack(alignment: .leading, spacing: 10) {
+                content()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func tabularRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Text(value)
+                .font(.callout)
+                .monospacedDigit()
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func copyableMonoRow(
+        _ label: String,
+        _ value: String,
+        fieldKey: String,
+        lines: Int = 2
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(label)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button {
+                    copyValue(value, fieldKey: fieldKey)
+                } label: {
+                    Image(systemName: copiedField == fieldKey ? "checkmark" : "doc.on.doc")
+                        .font(.caption2)
+                        .foregroundStyle(copiedField == fieldKey ? Color.green : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Copy \(label)")
+                .accessibilityLabel("Copy \(label)")
+            }
+            Text(value)
+                .font(.system(.caption, design: .monospaced))
+                .lineLimit(lines)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func copyValue(_ value: String, fieldKey: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        copiedField = fieldKey
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            if copiedField == fieldKey {
+                copiedField = nil
             }
         }
-        .formStyle(.grouped)
     }
 }

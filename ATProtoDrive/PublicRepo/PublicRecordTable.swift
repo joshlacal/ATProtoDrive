@@ -341,9 +341,21 @@ public struct PublicRecordTable: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            if writableAccount != nil {
-                ownerActionBar
-                Divider()
+            PublicRepositoryToolbar(
+                session: session,
+                repository: store.repository,
+                destination: .records,
+                currentCollection: store.collection,
+                searchText: $searchInput,
+                searchPrompt: "Search records by key, URI, CID, or text",
+                isSearchFocused: $isSearchFocused,
+                onClearSearch: {
+                    searchInput = ""
+                    session.searchQuery = SearchQuery()
+                },
+                onSubmitSearch: handleSearchSubmit
+            ) {
+                recordToolbarActions
             }
             contentView
         }
@@ -448,51 +460,45 @@ public struct PublicRecordTable: View {
         }
     }
 
-    private var ownerActionBar: some View {
+    @ViewBuilder
+    private var recordToolbarActions: some View {
         HStack(spacing: 8) {
-            Label("Owner · Public Repository", systemImage: "globe")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            Spacer()
-
             if isDeletingRecord {
                 ProgressView()
                     .controlSize(.small)
             }
 
-            if let selected = singleSelectedRecord {
+            if writableAccount != nil {
+                if let selected = singleSelectedRecord {
+                    Button {
+                        editorMode = .edit(record: selected)
+                    } label: {
+                        Label("Edit", systemImage: "pencil")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isDeletingRecord)
+
+                    Button(role: .destructive) {
+                        recordPendingDelete = selected
+                    } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isDeletingRecord)
+                }
+
                 Button {
-                    editorMode = .edit(record: selected)
+                    editorMode = .create(defaultCollection: store.collection)
                 } label: {
-                    Label("Edit", systemImage: "pencil")
+                    Label("New Record", systemImage: "plus")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isDeletingRecord)
-
-                Button(role: .destructive) {
-                    recordPendingDelete = selected
-                } label: {
-                    Label("Delete", systemImage: "trash")
-                }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(isDeletingRecord)
             }
-
-            Button {
-                editorMode = .create(defaultCollection: store.collection)
-            } label: {
-                Label("New Record", systemImage: "plus")
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(isDeletingRecord)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(.background.secondary)
     }
 
     private func performDelete(record: RecordRow, account: AccountStore.Account) async {
@@ -665,8 +671,10 @@ public struct PublicRecordTable: View {
                 }
                 TableColumn("URI", value: \.record.uri) { item in
                     Text(item.record.uri)
+                        .font(.system(.caption, design: .monospaced))
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .help(item.record.uri)
                 }
                 TableColumn("CID", value: \.record.cid) { item in
                     Text(item.record.cid)
@@ -674,16 +682,22 @@ public struct PublicRecordTable: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .help(item.record.cid)
                 }
                 TableColumnForEach(timestampColumns, id: \.self) { fieldName in
                     TableColumn(fieldName) { item in
                         if let field = item.timestampFields.first(where: { $0.field == fieldName }) {
-                            Text(field.sourceValue)
-                                .font(.system(.caption, design: .monospaced))
+                            Text(field.date, format: .dateTime.month(.abbreviated).day().year().hour().minute())
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .help(field.sourceValue)
                         }
                     }
                 }
             }
+            .tableStyle(.inset(alternatesRowBackgrounds: false))
             .contextMenu(forSelectionType: PublicRecordItem.ID.self) { selection in
                 if selection.count == 1,
                    let selectedID = selection.first,

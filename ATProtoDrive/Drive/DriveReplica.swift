@@ -120,7 +120,8 @@ actor DriveReplica: DriveBlockStorage {
         }
     }
 
-    let account: String
+    nonisolated let ownerKey: String
+    nonisolated let account: String
     private let root: URL
     private let lockURL: URL
     private let syncLockURL: URL
@@ -136,6 +137,7 @@ actor DriveReplica: DriveBlockStorage {
     private static let maxBytes = 3 * DriveFormat.maximumIndexBytes + 65536
 
     init(root: URL, account: String) {
+        self.ownerKey = account
         self.account = account
         let key = DriveFormat.digest(Data(account.utf8))
         let directory = root.appending(path: key, directoryHint: .isDirectory)
@@ -476,9 +478,20 @@ actor DriveReplica: DriveBlockStorage {
     /// interruption the next sync continues from there. Another Mac may save meanwhile, so it is tried three times.
     private func exchange(before original: State?, with remote: any DriveStorage, mode: SyncMode, keepsEdits: Bool = true,
                           dropped skipped: [String] = [], progress: @escaping DriveProgress) async throws -> Snapshot {
-        guard let drive = remote as? DriveV3Storage else { throw DriveError.unsupportedServer }
+        let drive: DriveV3Storage
+        if let direct = remote as? DriveV3Storage {
+            drive = direct
+        } else if let team = remote as? TeamDriveStorage {
+            try await team.checkPolicy()
+            drive = team.v3Storage
+        } else {
+            throw DriveError.unsupportedServer
+        }
         var attempt = 1, before = original
         while true {
+            if let team = remote as? TeamDriveStorage {
+                try await team.checkPolicy()
+            }
             let server = try await drive.received(), latest = try server.catalog()
             let there = Set(latest.items.values.flatMap { $0.versions.map(\.id) })
             var merged = latest, dropped = skipped
@@ -732,6 +745,13 @@ actor DriveReplica: DriveBlockStorage {
 
         case .keepLocal:
             guard var localItem = conflict.localItem else { return }
+            if !localItem.isFolder, let remoteItem = conflict.remoteItem, !remoteItem.isFolder {
+                let remoteIDs = Set(remoteItem.versions.map(\.id))
+                let localOnly = localItem.versions.filter { !remoteIDs.contains($0.id) }
+                if !remoteItem.versions.isEmpty && !localOnly.isEmpty {
+                    localItem.versions = remoteItem.versions + localOnly
+                }
+            }
             if localItem.trashedAt != nil {
                 // Applying a local trash action.
                 localItem.parent = validActiveParent(preferred: localItem.parent, excluding: localItem.id, in: catalog)

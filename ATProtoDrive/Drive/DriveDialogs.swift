@@ -115,6 +115,15 @@ struct DriveDialogView: View {
                 DriveEncryptionSheet(model: model)
             case .finderUpdate(let plan):
                 DriveFinderUpdateSheet(plan: plan, model: model)
+            case .versions(let item):
+                DriveComparisonCanvas(
+                    mode: .versionHistory(item),
+                    location: model.account != nil ? "My Drive" : (model.library.isSample ? "On My Mac · Sample" : "On My Mac"),
+                    model: model
+                ) {
+                    model.dialog = nil
+                }
+                .frame(minWidth: 880, minHeight: 560)
             case .document(let item, let value):
                 DriveDocumentEditor(model: model, draft: DriveTextDraft(item: item, value: value))
             case .share:
@@ -128,7 +137,6 @@ struct DriveDialogView: View {
                     case .group(let ids, let parent): groupEditor(ids, in: parent)
                     case .rename(let item): nameEditor(item)
                     case .move: DriveMovePicker(model: model)
-                    case .versions(let item): versions(item)
                     default: EmptyView()
                     }
                     if let error = model.problem { Text(error).foregroundStyle(.red).textSelection(.enabled) }
@@ -234,47 +242,6 @@ struct DriveDialogView: View {
                 .disabled(names.result(for: name) != .available)
             }
         }.frame(width: 344, alignment: .leading)
-    }
-
-    private func versions(_ item: DriveItem) -> some View {
-        Group {
-            Text("Version History").font(.title2.weight(.semibold))
-            Text(item.name).lineLimit(1).foregroundStyle(.secondary)
-            List(item.versions.reversed()) { version in
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(version.date.formatted(date: .abbreviated, time: .standard)).fontWeight(.medium)
-                        Text(ByteCountFormatter.string(fromByteCount: version.size, countStyle: .file)).foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button("Save to Finder", systemImage: "square.and.arrow.down") {
-                        if let url = DrivePanels.directory("Save This Version") {
-                            model.exportVersion(version, of: item, to: url)
-                        }
-                    }
-                    .labelStyle(.iconOnly).buttonStyle(.bordered).help("Save this version to Finder")
-                    if version.id == item.current?.id { Text("Current").foregroundStyle(.secondary) }
-                    else {
-                        Button("Restore") {
-                            model.update("Restoring version") { catalog in
-                                try catalog.restoreVersion(version.id, of: item.id)
-                                return [item.id]
-                            }
-                        }.buttonStyle(.bordered)
-                        if model.canDelete {
-                            Button("Delete Version…", systemImage: "trash") { model.deletion = .version(version.id, of: item.id) }
-                                .labelStyle(.iconOnly).buttonStyle(.bordered).help("Delete this version permanently")
-                        }
-                    }
-                }.padding(.vertical, 5)
-            }.frame(height: 220)
-            Text("Restoring adds a new version and keeps the current one in history.").foregroundStyle(.secondary)
-                .confirmsDeletion(model)
-            HStack {
-                Spacer()
-                Button("Done") { model.dialog = nil }.keyboardShortcut(.defaultAction)
-            }
-        }.frame(width: 430, alignment: .leading)
     }
 }
 

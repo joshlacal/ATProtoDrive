@@ -7,6 +7,15 @@ import SwiftUI
 import Petrel
 
 public struct SpaceDetailView: View {
+    private enum InlinePolicyControl: Hashable {
+        case policyKind
+        case publicRead
+        case publicWrite
+        case publishPolicy
+        case publishMembers
+        case allowedApps
+    }
+
     @Environment(AccountStore.self) private var accountStore
 
     let space: SpaceItem
@@ -20,17 +29,38 @@ public struct SpaceDetailView: View {
     @State private var showingAddMemberSheet = false
     @State private var showingCreateRecordSheet = false
     @State private var showingEditPolicySheet = false
-    @State private var memberPendingPermissionEdit: SpaceMemberEntry?
+    @State private var pendingPolicyOverride: SpacePolicySummary?
+    @State private var updatingPolicyControl: InlinePolicyControl?
+    @State private var confirmingSwitchToPersonal = false
+    @State private var allowedAppDraft: String = ""
+    @State private var allowedAppValidationError: String?
+    @State private var pendingMemberOverrides: [String: SpaceMemberEntry] = [:]
     @State private var updatingMemberDIDs: Set<String> = []
     @State private var memberToRemove: String?
     @State private var showingDeleteSpaceConfirmation = false
+    @State private var inlineMutationError: String?
     @State private var actionError: String?
+
+    private var effectivePolicySummary: SpacePolicySummary? {
+        pendingPolicyOverride ?? model.policySummary
+    }
 
     private var isManagedSpace: Bool {
         if case .managed = model.policySummary {
             return true
         }
         return false
+    }
+
+    private var canEditPolicyInline: Bool {
+        space.isOwnAuthority && account != nil && !isManagedSpace && {
+            switch effectivePolicySummary {
+            case .personal, .memberList:
+                return true
+            case .managed, .group, .other, nil:
+                return false
+            }
+        }()
     }
 
     public init(
@@ -46,10 +76,15 @@ public struct SpaceDetailView: View {
         self.refreshToken = refreshToken
         self.onDelete = onDelete
     }
+
     public var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 20) {
                 headerSection
+
+                if let inlineMutationError {
+                    inlineErrorBanner(inlineMutationError)
+                }
 
                 Divider()
 
@@ -60,7 +95,7 @@ public struct SpaceDetailView: View {
                         description: Text("The owning account for this space is no longer available. Please sign in again.")
                     )
                     .padding(.top, 24)
-                } else if model.isLoading && model.repos.isEmpty && model.errorState == nil {
+                } else if model.isLoading && model.repos.isEmpty && model.policySummary == nil && model.errorState == nil {
                     HStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)
@@ -70,18 +105,26 @@ public struct SpaceDetailView: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .center)
                     .padding(.vertical, 32)
-                } else if let errorState = model.errorState {
-                    errorStateView(errorState)
                 } else {
-                    reposSection
-
-                    if let members = model.members {
+                    if effectivePolicySummary != nil {
+                        policySection
                         Divider()
-                        membersSection(members)
+                    }
+
+                    if let errorState = model.errorState {
+                        errorStateView(errorState)
+                    } else {
+                        if let members = model.members {
+                            membersSection(members)
+                            Divider()
+                        }
+
+                        reposSection
                     }
                 }
             }
-            .padding()
+            .padding(.horizontal, 20)
+            .padding(.vertical, 18)
         }
         .id(space.id)
         .navigationTitle(space.skey)
@@ -101,7 +144,7 @@ public struct SpaceDetailView: View {
                     space: space,
                     repo: RepoEntry(did: account.id, rev: "", hash: ""),
                     account: account,
-                    model: recordListModel,
+                    model: recordListModel
                 ) {
                     Task {
                         await model.load(space: space, account: account)
@@ -133,16 +176,6 @@ public struct SpaceDetailView: View {
                 )
             }
         }
-        .sheet(item: $memberPendingPermissionEdit) { memberEntry in
-            if let account {
-                MemberPermissionsEditorSheet(
-                    member: memberEntry,
-                    space: space,
-                    account: account,
-                    model: model
-                )
-            }
-        }
         .confirmationDialog(
             "Remove Member",
             isPresented: Binding(
@@ -157,7 +190,7 @@ public struct SpaceDetailView: View {
                         do {
                             try await model.removeMember(did: did, space: space, account: account)
                         } catch {
-                            actionError = error.localizedDescription
+                            inlineMutationError = formattedError(error)
                         }
                     }
                 }
@@ -179,7 +212,7 @@ public struct SpaceDetailView: View {
                             selectedRepo = nil
                             onDelete?()
                         } catch {
-                            actionError = error.localizedDescription
+                            actionError = formattedError(error)
                         }
                     }
                 }
@@ -197,46 +230,55 @@ public struct SpaceDetailView: View {
         }
     }
 
+    // MARK: - Inline Error Banner
+
+    private func inlineErrorBanner(_ message: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                inlineMutationError = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss Error")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(Color.red.opacity(0.3), lineWidth: 1)
+        )
+    }
+
     // MARK: - Header Section
 
     private var headerSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .center, spacing: 8) {
-                Text(space.skey)
-                    .font(.title2.bold())
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                Image(systemName: space.isOwnAuthority ? "folder.fill" : "folder.fill.badge.person.crop")
+                    .font(.title2)
+                    .foregroundStyle(space.isOwnAuthority ? Color.cyan.gradient : Color.indigo.gradient)
 
-                Text(space.isOwnAuthority ? "Owned Space" : "Shared Space")
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(space.isOwnAuthority ? Color.blue.opacity(0.15) : Color.purple.opacity(0.15))
-                    .foregroundStyle(space.isOwnAuthority ? .blue : .purple)
-                    .clipShape(Capsule())
-
-                if let policySummary = model.policySummary {
-                    Text(policySummary.title)
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.secondary.opacity(0.14))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(space.skey)
+                        .font(.title2.bold())
+                    Text("\(space.spaceType) · \(space.isOwnAuthority ? "Owned Space" : "Shared Space")")
+                        .font(.callout)
                         .foregroundStyle(.secondary)
-                        .clipShape(Capsule())
                 }
 
                 Spacer()
 
                 if let account {
-                    if space.isOwnAuthority && !isManagedSpace {
-                        Button {
-                            showingEditPolicySheet = true
-                        } label: {
-                            Label("Edit Policy…", systemImage: "slider.horizontal.3")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .help("Edit Space Access Policy")
-                    }
-
                     Button {
                         showingCreateRecordSheet = true
                     } label: {
@@ -260,14 +302,11 @@ public struct SpaceDetailView: View {
                 }
 
                 Menu {
-                    if space.isOwnAuthority && account != nil {
+                    if space.isOwnAuthority && account != nil && isManagedSpace {
                         Button {
                             showingEditPolicySheet = true
                         } label: {
-                            Label(
-                                isManagedSpace ? "Edit Policy (Managed Space)…" : "Edit Policy…",
-                                systemImage: "slider.horizontal.3"
-                            )
+                            Label("Replace Managed Policy…", systemImage: "slider.horizontal.3")
                         }
                         Divider()
                     }
@@ -284,83 +323,596 @@ public struct SpaceDetailView: View {
                         .font(.title3)
                 }
                 .menuStyle(.borderlessButton)
+                .fixedSize()
             }
 
-            Text(space.spaceType)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-
-            VStack(alignment: .leading, spacing: 4) {
-                LabeledContent("Authority", value: space.authorityDID)
-                    .textSelection(.enabled)
-                LabeledContent("Type", value: space.spaceType)
-                    .textSelection(.enabled)
-                LabeledContent("Key", value: space.skey)
-                    .textSelection(.enabled)
-                LabeledContent("URI", value: space.ref.uriString())
-                    .textSelection(.enabled)
-                    .contextMenu {
-                        ContextMenuEntriesView(items: RecordMenuDescriptors.spaceRowMenu(for: space))
-                    }
-                if let spaceRev = space.spaceRev, !spaceRev.isEmpty {
-                    LabeledContent("Space Revision", value: spaceRev)
+            HStack(spacing: 16) {
+                HStack(spacing: 4) {
+                    Text("Authority")
+                        .foregroundStyle(.tertiary)
+                    Text(space.authorityDID)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
                         .textSelection(.enabled)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
-                if let policySummary = model.policySummary {
-                    policyMetadataRows(policySummary)
+
+                if let spaceRev = space.spaceRev, !spaceRev.isEmpty {
+                    HStack(spacing: 4) {
+                        Text("Rev")
+                            .foregroundStyle(.tertiary)
+                        Text(spaceRev)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .textSelection(.enabled)
+                    }
                 }
             }
             .font(.caption)
-            .padding(.top, 4)
+
+            Text(space.ref.uriString())
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.tertiary)
+                .textSelection(.enabled)
+                .lineLimit(1)
+                .truncationMode(.middle)
         }
         .contextMenu {
             ContextMenuEntriesView(items: RecordMenuDescriptors.spaceRowMenu(for: space))
         }
     }
 
+    // MARK: - Inline Policy Section
+
     @ViewBuilder
-    private func policyMetadataRows(_ policy: SpacePolicySummary) -> some View {
-        LabeledContent("Policy", value: policy.title)
+    private var policySection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Text("Policy")
+                    .font(.headline)
+
+                if updatingPolicyControl != nil {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+
+                Spacer()
+
+                if canEditPolicyInline, let account {
+                    Picker("Policy Type", selection: policyKindBinding(account: account)) {
+                        Text("Personal Space").tag(SpacePolicyEditorSheet.PolicyKind.personal)
+                        Text("Member List Policy").tag(SpacePolicyEditorSheet.PolicyKind.memberList)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(maxWidth: 280)
+                    .disabled(updatingPolicyControl != nil)
+                } else if let summary = effectivePolicySummary {
+                    Text(summary.title)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if confirmingSwitchToPersonal, let account {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Switching from Member List Policy to Personal Space discards the existing member list on the server.")
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                        HStack(spacing: 8) {
+                            Button("Switch to Personal Space", role: .destructive) {
+                                confirmingSwitchToPersonal = false
+                                Task {
+                                    await applyInlinePolicy(
+                                        .personal,
+                                        control: .policyKind,
+                                        account: account
+                                    )
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.orange)
+                            .controlSize(.small)
+                            .disabled(updatingPolicyControl != nil)
+
+                            Button("Cancel") {
+                                confirmingSwitchToPersonal = false
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
+                )
+            }
+
+            if canEditPolicyInline, let account {
+                editablePolicyBody(account: account)
+            } else if let summary = effectivePolicySummary {
+                readOnlyPolicyBody(summary)
+            }
+        }
+    }
+
+    private func policyKindBinding(account: AccountStore.Account) -> Binding<SpacePolicyEditorSheet.PolicyKind> {
+        Binding(
+            get: {
+                if confirmingSwitchToPersonal {
+                    return .personal
+                }
+                if case .personal = effectivePolicySummary {
+                    return .personal
+                }
+                return .memberList
+            },
+            set: { newKind in
+                switch newKind {
+                case .personal:
+                    if case .memberList = effectivePolicySummary {
+                        confirmingSwitchToPersonal = true
+                    } else {
+                        confirmingSwitchToPersonal = false
+                    }
+                case .memberList:
+                    confirmingSwitchToPersonal = false
+                    if case .personal = effectivePolicySummary {
+                        Task {
+                            await applyInlinePolicy(
+                                .memberList(
+                                    publicRead: false,
+                                    publicWrite: false,
+                                    allowedApps: [],
+                                    publishPolicy: false,
+                                    publishMembers: false
+                                ),
+                                control: .policyKind,
+                                account: account
+                            )
+                        }
+                    }
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func editablePolicyBody(account: AccountStore.Account) -> some View {
+        switch effectivePolicySummary {
+        case .personal:
+            Text("Only your account and authorized apps can access records in this Space.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+        case let .memberList(publicRead, publicWrite, allowedApps, publishPolicy, publishMembers):
+            VStack(alignment: .leading, spacing: 14) {
+                // Inline policy switches
+                LazyVGrid(
+                    columns: [
+                        GridItem(.flexible(minimum: 180), alignment: .leading),
+                        GridItem(.flexible(minimum: 180), alignment: .leading)
+                    ],
+                    alignment: .leading,
+                    spacing: 10
+                ) {
+                    inlinePolicyToggle(
+                        title: "Public Read",
+                        isOn: publicRead,
+                        control: .publicRead
+                    ) { nextValue in
+                        await applyInlinePolicy(
+                            .memberList(
+                                publicRead: nextValue,
+                                publicWrite: publicWrite,
+                                allowedApps: allowedApps,
+                                publishPolicy: publishPolicy,
+                                publishMembers: publishMembers
+                            ),
+                            control: .publicRead,
+                            account: account
+                        )
+                    }
+
+                    inlinePolicyToggle(
+                        title: "Public Write",
+                        isOn: publicWrite,
+                        control: .publicWrite
+                    ) { nextValue in
+                        await applyInlinePolicy(
+                            .memberList(
+                                publicRead: publicRead,
+                                publicWrite: nextValue,
+                                allowedApps: allowedApps,
+                                publishPolicy: publishPolicy,
+                                publishMembers: publishMembers
+                            ),
+                            control: .publicWrite,
+                            account: account
+                        )
+                    }
+
+                    inlinePolicyToggle(
+                        title: "Publish Policy Record",
+                        isOn: publishPolicy,
+                        control: .publishPolicy
+                    ) { nextValue in
+                        await applyInlinePolicy(
+                            .memberList(
+                                publicRead: publicRead,
+                                publicWrite: publicWrite,
+                                allowedApps: allowedApps,
+                                publishPolicy: nextValue,
+                                publishMembers: publishMembers
+                            ),
+                            control: .publishPolicy,
+                            account: account
+                        )
+                    }
+
+                    inlinePolicyToggle(
+                        title: "Publish Member List",
+                        isOn: publishMembers,
+                        control: .publishMembers
+                    ) { nextValue in
+                        await applyInlinePolicy(
+                            .memberList(
+                                publicRead: publicRead,
+                                publicWrite: publicWrite,
+                                allowedApps: allowedApps,
+                                publishPolicy: publishPolicy,
+                                publishMembers: nextValue
+                            ),
+                            control: .publishMembers,
+                            account: account
+                        )
+                    }
+                }
+
+                // Tokenized Allowed Apps URI field
+                allowedAppsTokenSection(
+                    allowedApps: allowedApps,
+                    publicRead: publicRead,
+                    publicWrite: publicWrite,
+                    publishPolicy: publishPolicy,
+                    publishMembers: publishMembers,
+                    account: account
+                )
+            }
+
+        case .managed, .group, .other, nil:
+            EmptyView()
+        }
+    }
+
+    private func inlinePolicyToggle(
+        title: String,
+        isOn: Bool,
+        control: InlinePolicyControl,
+        onToggle: @escaping (Bool) async -> Void
+    ) -> some View {
+        HStack(spacing: 8) {
+            Toggle(
+                title,
+                isOn: Binding(
+                    get: { isOn },
+                    set: { newValue in
+                        Task {
+                            await onToggle(newValue)
+                        }
+                    }
+                )
+            )
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .font(.callout)
+            .disabled(updatingPolicyControl != nil)
+
+            if updatingPolicyControl == control {
+                ProgressView()
+                    .controlSize(.mini)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func allowedAppsTokenSection(
+        allowedApps: [String],
+        publicRead: Bool,
+        publicWrite: Bool,
+        publishPolicy: Bool,
+        publishMembers: Bool,
+        account: AccountStore.Account
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("Allowed Apps")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                if updatingPolicyControl == .allowedApps {
+                    ProgressView()
+                        .controlSize(.mini)
+                }
+                Spacer()
+                if allowedApps.isEmpty {
+                    Text("All OAuth apps allowed")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+
+            if !allowedApps.isEmpty {
+                TokenFlowLayout(spacing: 6) {
+                    ForEach(allowedApps, id: \.self) { appURI in
+                        HStack(spacing: 5) {
+                            Text(appURI)
+                                .font(.system(.caption, design: .monospaced))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+
+                            Button {
+                                let updated = allowedApps.filter { $0 != appURI }
+                                Task {
+                                    await applyInlinePolicy(
+                                        .memberList(
+                                            publicRead: publicRead,
+                                            publicWrite: publicWrite,
+                                            allowedApps: updated,
+                                            publishPolicy: publishPolicy,
+                                            publishMembers: publishMembers
+                                        ),
+                                        control: .allowedApps,
+                                        account: account
+                                    )
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(updatingPolicyControl != nil)
+                            .help("Remove \(appURI)")
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }
+            }
+
+            HStack(spacing: 6) {
+                TextField(
+                    "Add OAuth client URI (e.g. https://example.com/oauth-client-metadata.json) and press Return",
+                    text: $allowedAppDraft
+                )
+                .textFieldStyle(.plain)
+                .font(.system(.caption, design: .monospaced))
+                .disabled(updatingPolicyControl != nil)
+                .onChange(of: allowedAppDraft) { _, _ in
+                    if allowedAppValidationError != nil {
+                        allowedAppValidationError = nil
+                    }
+                }
+                .onSubmit {
+                    commitAllowedAppDraft(
+                        existing: allowedApps,
+                        publicRead: publicRead,
+                        publicWrite: publicWrite,
+                        publishPolicy: publishPolicy,
+                        publishMembers: publishMembers,
+                        account: account
+                    )
+                }
+
+                if !allowedAppDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button("Add") {
+                        commitAllowedAppDraft(
+                            existing: allowedApps,
+                            publicRead: publicRead,
+                            publicWrite: publicWrite,
+                            publishPolicy: publishPolicy,
+                            publishMembers: publishMembers,
+                            account: account
+                        )
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(updatingPolicyControl != nil)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(
+                        allowedAppValidationError != nil ? Color.red : Color.secondary.opacity(0.25),
+                        lineWidth: 1
+                    )
+            )
+
+            if let allowedAppValidationError {
+                Label(allowedAppValidationError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            if AllowedAppsTokenValidator.omitsATProtoDriveClient(in: allowedApps) {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "info.circle.fill")
+                        .foregroundStyle(.orange)
+                    Text("ATProtoDrive's OAuth client ID is not in Allowed Apps; reading writers via Space credentials from this app may be restricted.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private func commitAllowedAppDraft(
+        existing: [String],
+        publicRead: Bool,
+        publicWrite: Bool,
+        publishPolicy: Bool,
+        publishMembers: Bool,
+        account: AccountStore.Account
+    ) {
+        let trimmed = allowedAppDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        switch AllowedAppsTokenValidator.merge(input: trimmed, into: existing) {
+        case .invalidURI(let invalid):
+            allowedAppValidationError = "Invalid URI: \(invalid)"
+        case .valid(let merged):
+            allowedAppValidationError = nil
+            allowedAppDraft = ""
+            guard merged != existing else { return }
+            Task {
+                await applyInlinePolicy(
+                    .memberList(
+                        publicRead: publicRead,
+                        publicWrite: publicWrite,
+                        allowedApps: merged,
+                        publishPolicy: publishPolicy,
+                        publishMembers: publishMembers
+                    ),
+                    control: .allowedApps,
+                    account: account
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func readOnlyPolicyBody(_ policy: SpacePolicySummary) -> some View {
         switch policy {
         case .personal:
-            EmptyView()
-        case let .memberList(_, _, allowedApps, publishPolicy, publishMembers):
-            if !allowedApps.isEmpty {
-                LabeledContent("Allowed Apps", value: allowedApps.joined(separator: ", "))
-                    .textSelection(.enabled)
-            }
-            if publishPolicy || publishMembers {
+            Text("Only the Space authority and authorized apps can access records in this Space.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+
+        case let .memberList(publicRead, publicWrite, allowedApps, publishPolicy, publishMembers):
+            VStack(alignment: .leading, spacing: 6) {
                 let flags = [
-                    publishPolicy ? "policy" : nil,
-                    publishMembers ? "members" : nil
-                ].compactMap { $0 }.joined(separator: ", ")
-                LabeledContent("Published", value: flags)
+                    publicRead ? "Public Read" : nil,
+                    publicWrite ? "Public Write" : nil,
+                    publishPolicy ? "Publish Policy" : nil,
+                    publishMembers ? "Publish Members" : nil
+                ].compactMap { $0 }
+                if !flags.isEmpty {
+                    Text(flags.joined(separator: " · "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if !allowedApps.isEmpty {
+                    TokenFlowLayout(spacing: 6) {
+                        ForEach(allowedApps, id: \.self) { appURI in
+                            Text(appURI)
+                                .font(.system(.caption, design: .monospaced))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
             }
+
         case let .managed(managingApp, publishPolicy):
-            LabeledContent("Managing App", value: managingApp)
-                .textSelection(.enabled)
-            if publishPolicy {
-                LabeledContent("Published", value: "policy")
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Managed by \(managingApp)")
+                            .font(.callout.weight(.medium))
+                            .textSelection(.enabled)
+                        Text("This Space's access checks are managed externally. Replacing the policy disconnects \(managingApp).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    if space.isOwnAuthority, account != nil {
+                        Button("Replace Policy…") {
+                            showingEditPolicySheet = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+
+                if publishPolicy {
+                    Text("Policy record is published.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
+
         case let .group(publicRead, unlisted, grants):
-            if !grants.isEmpty {
-                let roleSummary = grants.map { grant in
-                    let modes = [grant.read ? "read" : nil, grant.write ? "write" : nil]
-                        .compactMap { $0 }
-                        .joined(separator: "/")
-                    return modes.isEmpty ? grant.role : "\(grant.role) (\(modes))"
-                }.joined(separator: ", ")
-                LabeledContent("Group Roles", value: roleSummary)
+            VStack(alignment: .leading, spacing: 6) {
+                if !grants.isEmpty {
+                    let roleSummary = grants.map { grant in
+                        let modes = [grant.read ? "read" : nil, grant.write ? "write" : nil]
+                            .compactMap { $0 }
+                            .joined(separator: "/")
+                        return modes.isEmpty ? grant.role : "\(grant.role) (\(modes))"
+                    }.joined(separator: ", ")
+                    Text("Group Roles: \(roleSummary)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                let visibility = [
+                    publicRead ? "Public Read" : nil,
+                    unlisted ? "Unlisted" : nil
+                ].compactMap { $0 }
+                if !visibility.isEmpty {
+                    Text(visibility.joined(separator: " · "))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
-            if publicRead || unlisted {
-                let flags = [
-                    publicRead ? "public read" : nil,
-                    unlisted ? "unlisted" : nil
-                ].compactMap { $0 }.joined(separator: ", ")
-                LabeledContent("Visibility", value: flags)
-            }
-        case .other:
-            EmptyView()
+
+        case let .other(name):
+            Text(name)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func applyInlinePolicy(
+        _ policy: EditableSpacePolicy,
+        control: InlinePolicyControl,
+        account: AccountStore.Account
+    ) async {
+        inlineMutationError = nil
+        pendingPolicyOverride = policy.policySummary
+        updatingPolicyControl = control
+        defer {
+            pendingPolicyOverride = nil
+            updatingPolicyControl = nil
+        }
+
+        do {
+            try await model.updateSpacePolicy(
+                space: space,
+                policy: policy,
+                account: account
+            )
+        } catch {
+            inlineMutationError = formattedError(error)
         }
     }
 
@@ -472,17 +1024,160 @@ public struct SpaceDetailView: View {
         }
     }
 
-    // MARK: - Repos Section
+    // MARK: - Members Section (Inline Permission Matrix)
+
+    private func membersSection(_ members: [String]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Members")
+                    .font(.headline)
+                Text("\(members.count)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Spacer()
+
+                if space.isOwnAuthority, account != nil {
+                    Button {
+                        showingAddMemberSheet = true
+                    } label: {
+                        Label("Add Member", systemImage: "person.badge.plus")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            if members.isEmpty {
+                Text("No members in this space.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else {
+                let entriesByDID = Dictionary(
+                    uniqueKeysWithValues: (model.memberEntries ?? []).map { ($0.did, $0) }
+                )
+                VStack(spacing: 0) {
+                    ForEach(Array(members.enumerated()), id: \.element) { index, memberDID in
+                        let storedEntry = entriesByDID[memberDID] ?? SpaceMemberEntry(did: memberDID, read: true, write: true)
+                        let effectiveEntry = pendingMemberOverrides[memberDID] ?? storedEntry
+                        let isUpdating = updatingMemberDIDs.contains(memberDID)
+                        let canToggle = space.isOwnAuthority && account != nil && !isUpdating
+
+                        HStack(spacing: 10) {
+                            Text(memberDID)
+                                .font(.system(.body, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+
+                            Spacer(minLength: 12)
+
+                            if isUpdating {
+                                ProgressView()
+                                    .controlSize(.mini)
+                            }
+
+                            HStack(spacing: 6) {
+                                memberPermissionButton(
+                                    title: "Read",
+                                    isActive: effectiveEntry.read,
+                                    isInteractive: canToggle
+                                ) {
+                                    guard let account else { return }
+                                    Task {
+                                        await applyMemberPermissions(
+                                            did: memberDID,
+                                            read: !effectiveEntry.read,
+                                            write: effectiveEntry.write,
+                                            account: account
+                                        )
+                                    }
+                                }
+
+                                memberPermissionButton(
+                                    title: "Write",
+                                    isActive: effectiveEntry.write,
+                                    isInteractive: canToggle
+                                ) {
+                                    guard let account else { return }
+                                    Task {
+                                        await applyMemberPermissions(
+                                            did: memberDID,
+                                            read: effectiveEntry.read,
+                                            write: !effectiveEntry.write,
+                                            account: account
+                                        )
+                                    }
+                                }
+                            }
+
+                            if space.isOwnAuthority, account != nil {
+                                Button(role: .destructive) {
+                                    memberToRemove = memberDID
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(isUpdating)
+                                .help("Remove Member")
+                            }
+                        }
+                        .frame(minHeight: 40)
+                        .padding(.vertical, 4)
+
+                        if index < members.count - 1 {
+                            Divider()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func memberPermissionButton(
+        title: String,
+        isActive: Bool,
+        isInteractive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(isActive ? Color.white : Color.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background {
+                    if isActive {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(Color.accentColor)
+                    } else {
+                        RoundedRectangle(cornerRadius: 6)
+                            .fill(.quaternary.opacity(0.65))
+                    }
+                }
+        }
+        .buttonStyle(.plain)
+        .disabled(!isInteractive)
+        .accessibilityLabel("\(title) permission")
+        .accessibilityValue(isActive ? "Enabled" : "Disabled")
+    }
+
+    // MARK: - Repos Section (Hairline-Divided Rows)
 
     private var reposSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("Writer Repos")
+                Text("Writer Repositories")
                     .font(.headline)
-                Spacer()
                 Text("\(model.repos.count)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                Spacer()
             }
 
             if model.repos.isEmpty {
@@ -513,66 +1208,86 @@ public struct SpaceDetailView: View {
                 }
                 .padding(.vertical, 8)
             } else {
-                VStack(spacing: 8) {
-                    ForEach(model.repos) { repo in
-                        Button {
-                            selectedRepo = repo
-                        } label: {
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack {
-                                    Text(repo.did)
-                                        .font(.system(.body, design: .monospaced))
-                                        .foregroundStyle(.primary)
-                                    if repo.did == account?.id {
-                                        Text("You")
-                                            .font(.caption2.weight(.medium))
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.accentColor.opacity(0.15))
-                                            .foregroundStyle(Color.accentColor)
-                                            .clipShape(Capsule())
-                                    }
-                                    Spacer()
-                                    verificationBadge(for: repo)
-                                    if account != nil {
-                                        Button {
-                                            Task {
-                                                do {
-                                                    _ = try await model.verifyRepo(repo: repo, space: space, account: account!)
-                                                } catch {
-                                                    actionError = error.localizedDescription
-                                                }
+                VStack(spacing: 0) {
+                    ForEach(Array(model.repos.enumerated()), id: \.element.id) { index, repo in
+                        HStack(spacing: 12) {
+                            Button {
+                                selectedRepo = repo
+                            } label: {
+                                HStack(spacing: 10) {
+                                    Image(systemName: "folder.fill")
+                                        .font(.title3)
+                                        .foregroundStyle(Color.cyan.gradient)
+                                        .frame(width: 22)
+
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(repo.did)
+                                                .font(.system(.body, design: .monospaced))
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                            if repo.did == account?.id {
+                                                Text("You")
+                                                    .font(.caption)
+                                                    .foregroundStyle(Color.accentColor)
                                             }
-                                        } label: {
-                                            Label("Verify", systemImage: "checkmark.shield")
                                         }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
-                                        .disabled(model.verifyingRepoDIDs.contains(repo.did))
+
+                                        HStack(spacing: 12) {
+                                            Text(repo.rev)
+                                                .font(.system(.caption, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .monospacedDigit()
+
+                                            Text(repo.hash)
+                                                .font(.system(.caption, design: .monospaced))
+                                                .foregroundStyle(.tertiary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                        }
                                     }
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.tertiary)
-                                }
 
-                                HStack(spacing: 12) {
-                                    Label(repo.rev, systemImage: "clock.arrow.circlepath")
-                                        .font(.system(.caption, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-
-                                    Label(repo.hash, systemImage: "number")
-                                        .font(.system(.caption, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
+                                    Spacer(minLength: 8)
                                 }
+                                .contentShape(Rectangle())
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(10)
-                            .background(selectedRepo?.did == repo.did ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.08))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .buttonStyle(.plain)
+
+                            verificationStatus(for: repo)
+
+                            if let account {
+                                Button {
+                                    Task {
+                                        do {
+                                            _ = try await model.verifyRepo(repo: repo, space: space, account: account)
+                                        } catch {
+                                            inlineMutationError = formattedError(error)
+                                        }
+                                    }
+                                } label: {
+                                    Label("Verify", systemImage: "checkmark.shield")
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .disabled(model.verifyingRepoDIDs.contains(repo.did))
+                            }
+
+                            Button {
+                                selectedRepo = repo
+                            } label: {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+                        .frame(minHeight: 46)
+                        .padding(.vertical, 4)
+
+                        if index < model.repos.count - 1 {
+                            Divider()
+                        }
                     }
                 }
             }
@@ -580,7 +1295,7 @@ public struct SpaceDetailView: View {
     }
 
     @ViewBuilder
-    private func verificationBadge(for repo: RepoEntry) -> some View {
+    private func verificationStatus(for repo: RepoEntry) -> some View {
         if model.verifyingRepoDIDs.contains(repo.did) {
             HStack(spacing: 4) {
                 ProgressView()
@@ -589,253 +1304,33 @@ public struct SpaceDetailView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Color.secondary.opacity(0.1))
-            .clipShape(Capsule())
         } else if let report = model.verificationReport(for: repo) {
             switch report.outcome {
             case .verified(let count):
-                HStack(spacing: 4) {
-                    Image(systemName: "checkmark.seal.fill")
-                        .foregroundStyle(.green)
-                    Text("Verified (\(count) recs)")
-                        .font(.caption2)
-                        .foregroundStyle(.green)
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.green.opacity(0.12))
-                .clipShape(Capsule())
-                .help("Repository archive and digest verified successfully for revision \(report.rev)")
-            case .signatureInvalid:
-                HStack(spacing: 4) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                    Text("Invalid Signature")
-                        .font(.caption2)
-                        .foregroundStyle(.red)
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.red.opacity(0.12))
-                .clipShape(Capsule())
-                .help("Author signature verification failed")
-            case .hashMismatch(let expected, let computed):
-                HStack(spacing: 4) {
-                    Image(systemName: "xmark.octagon.fill")
-                        .foregroundStyle(.red)
-                    Text("Hash Mismatch")
-                        .font(.caption2)
-                        .foregroundStyle(.red)
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.red.opacity(0.12))
-                .clipShape(Capsule())
-                .help("Expected: \(expected)\nComputed: \(computed)")
-            case .malformedArchive(let errorMsg):
-                HStack(spacing: 4) {
-                    Image(systemName: "exclamationmark.circle.fill")
-                        .foregroundStyle(.orange)
-                    Text("Malformed archive")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.orange.opacity(0.12))
-                .clipShape(Capsule())
-                .help(errorMsg)
-            }
-        }
-    }
-
-    // MARK: - Members Section
-
-    private func membersSection(_ members: [String]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Members")
-                    .font(.headline)
-                Spacer()
-                Text("\(members.count)")
+                Label("Verified (\(count))", systemImage: "checkmark.seal.fill")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                if space.isOwnAuthority, account != nil {
-                    Button {
-                        showingAddMemberSheet = true
-                    } label: {
-                        Label("Add Member", systemImage: "person.badge.plus")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-            }
-
-            if members.isEmpty {
-                Text("No members in this space.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 8)
-            } else {
-                let entriesByDID = Dictionary(
-                    uniqueKeysWithValues: (model.memberEntries ?? []).map { ($0.did, $0) }
-                )
-                VStack(spacing: 6) {
-                    ForEach(members, id: \.self) { memberDID in
-                        let entry = entriesByDID[memberDID] ?? SpaceMemberEntry(did: memberDID, read: true, write: true)
-                        let isUpdating = updatingMemberDIDs.contains(memberDID)
-                        HStack(spacing: 8) {
-                            Image(systemName: "person.circle.fill")
-                                .foregroundStyle(.secondary)
-                            Text(memberDID)
-                                .font(.system(.body, design: .monospaced))
-                                .textSelection(.enabled)
-                            Spacer()
-
-                            if let storedEntry = entriesByDID[memberDID] {
-                                HStack(spacing: 4) {
-                                    if storedEntry.read {
-                                        Text("Read")
-                                            .font(.caption2)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.secondary.opacity(0.14))
-                                            .clipShape(Capsule())
-                                    }
-                                    if storedEntry.write {
-                                        Text("Write")
-                                            .font(.caption2)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.blue.opacity(0.14))
-                                            .foregroundStyle(.blue)
-                                            .clipShape(Capsule())
-                                    }
-                                    if !storedEntry.read && !storedEntry.write {
-                                        Text("No Access")
-                                            .font(.caption2)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.orange.opacity(0.14))
-                                            .foregroundStyle(.orange)
-                                            .clipShape(Capsule())
-                                    }
-                                }
-                            }
-
-                            if space.isOwnAuthority, let account {
-                                if isUpdating {
-                                    ProgressView()
-                                        .controlSize(.mini)
-                                }
-
-                                Menu {
-                                    Button {
-                                        Task {
-                                            await applyMemberPermissions(
-                                                did: memberDID,
-                                                read: true,
-                                                write: true,
-                                                account: account
-                                            )
-                                        }
-                                    } label: {
-                                        if entry.read && entry.write {
-                                            Label("Read & Write", systemImage: "checkmark")
-                                        } else {
-                                            Text("Read & Write")
-                                        }
-                                    }
-
-                                    Button {
-                                        Task {
-                                            await applyMemberPermissions(
-                                                did: memberDID,
-                                                read: true,
-                                                write: false,
-                                                account: account
-                                            )
-                                        }
-                                    } label: {
-                                        if entry.read && !entry.write {
-                                            Label("Read Only", systemImage: "checkmark")
-                                        } else {
-                                            Text("Read Only")
-                                        }
-                                    }
-
-                                    Button {
-                                        Task {
-                                            await applyMemberPermissions(
-                                                did: memberDID,
-                                                read: false,
-                                                write: true,
-                                                account: account
-                                            )
-                                        }
-                                    } label: {
-                                        if !entry.read && entry.write {
-                                            Label("Write Only", systemImage: "checkmark")
-                                        } else {
-                                            Text("Write Only")
-                                        }
-                                    }
-
-                                    Button {
-                                        Task {
-                                            await applyMemberPermissions(
-                                                did: memberDID,
-                                                read: false,
-                                                write: false,
-                                                account: account
-                                            )
-                                        }
-                                    } label: {
-                                        if !entry.read && !entry.write {
-                                            Label("No Access", systemImage: "checkmark")
-                                        } else {
-                                            Text("No Access")
-                                        }
-                                    }
-
-                                    Divider()
-
-                                    Button {
-                                        memberPendingPermissionEdit = entry
-                                    } label: {
-                                        Label("Edit Permissions…", systemImage: "slider.horizontal.3")
-                                    }
-                                } label: {
-                                    Label("Permissions", systemImage: "slider.horizontal.3")
-                                        .labelStyle(.iconOnly)
-                                }
-                                .menuStyle(.borderlessButton)
-                                .fixedSize()
-                                .disabled(isUpdating)
-                                .help("Edit Member Read/Write Permissions")
-
-                                Button(role: .destructive) {
-                                    memberToRemove = memberDID
-                                } label: {
-                                    Image(systemName: "trash")
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(isUpdating)
-                                .help("Remove Member")
-                            }
-                        }
-                        .padding(8)
-                        .background(Color.secondary.opacity(0.08))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    }
-                }
+                    .foregroundStyle(.green)
+                    .help("Repository archive and digest verified successfully for revision \(report.rev)")
+            case .signatureInvalid:
+                Label("Invalid Signature", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .help("Author signature verification failed")
+            case .hashMismatch(let expected, let computed):
+                Label("Hash Mismatch", systemImage: "xmark.octagon.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .help("Expected: \(expected)\nComputed: \(computed)")
+            case .malformedArchive(let errorMsg):
+                Label("Malformed", systemImage: "exclamationmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .help(errorMsg)
             }
         }
     }
+
+    // MARK: - Member Permission Mutation
 
     private func applyMemberPermissions(
         did: String,
@@ -843,8 +1338,13 @@ public struct SpaceDetailView: View {
         write: Bool,
         account: AccountStore.Account
     ) async {
+        inlineMutationError = nil
+        pendingMemberOverrides[did] = SpaceMemberEntry(did: did, read: read, write: write)
         updatingMemberDIDs.insert(did)
-        defer { updatingMemberDIDs.remove(did) }
+        defer {
+            pendingMemberOverrides.removeValue(forKey: did)
+            updatingMemberDIDs.remove(did)
+        }
 
         do {
             try await model.updateMemberPermissions(
@@ -855,152 +1355,64 @@ public struct SpaceDetailView: View {
                 account: account
             )
         } catch {
-            if let xrpc = error as? ATProtoXRPCError {
-                actionError = xrpc.errorDescription ?? xrpc.error
-            } else {
-                actionError = error.localizedDescription
-            }
+            inlineMutationError = formattedError(error)
         }
+    }
+
+    private func formattedError(_ error: Error) -> String {
+        if let xrpc = error as? ATProtoXRPCError {
+            return xrpc.errorDescription ?? xrpc.error
+        }
+        return error.localizedDescription
     }
 }
 
-private struct MemberPermissionsEditorSheet: View {
-    @Environment(\.dismiss) private var dismiss
+private struct TokenFlowLayout: Layout {
+    var spacing: CGFloat = 6
 
-    let member: SpaceMemberEntry
-    let space: SpaceItem
-    let account: AccountStore.Account
-    let model: SpaceDetailModel
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var totalWidth: CGFloat = 0
 
-    @State private var canRead: Bool
-    @State private var canWrite: Bool
-    @State private var isSubmitting: Bool = false
-    @State private var errorMessage: String?
-
-    init(
-        member: SpaceMemberEntry,
-        space: SpaceItem,
-        account: AccountStore.Account,
-        model: SpaceDetailModel
-    ) {
-        self.member = member
-        self.space = space
-        self.account = account
-        self.model = model
-        _canRead = State(initialValue: member.read)
-        _canWrite = State(initialValue: member.write)
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text("Edit Member Permissions")
-                    .font(.headline)
-                Spacer()
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                        .font(.title3)
-                }
-                .buttonStyle(.plain)
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += rowHeight + spacing
+                rowHeight = 0
             }
-            .padding()
-
-            Divider()
-
-            Form {
-                Section {
-                    LabeledContent("Member DID", value: member.did)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                } header: {
-                    Text("Member")
-                        .font(.subheadline.bold())
-                }
-
-                Section {
-                    Toggle("Allow Read", isOn: $canRead)
-                    Toggle("Allow Write", isOn: $canWrite)
-                } header: {
-                    Text("Permissions")
-                        .font(.subheadline.bold())
-                } footer: {
-                    Text("Updates are applied via com.atproto.memberspace.putMembers for space \(space.skey).")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .formStyle(.grouped)
-
-            if let errorMessage {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                    Text(errorMessage)
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 8)
-                .background(Color.red.opacity(0.1))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .padding(.horizontal)
-                .padding(.bottom, 8)
-            }
-
-            Divider()
-
-            HStack {
-                Button("Cancel", role: .cancel) {
-                    dismiss()
-                }
-                .keyboardShortcut(.cancelAction)
-
-                Spacer()
-
-                if isSubmitting {
-                    ProgressView()
-                        .controlSize(.small)
-                        .padding(.trailing, 4)
-                }
-
-                Button("Save Permissions") {
-                    Task {
-                        await submit()
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(isSubmitting)
-                .keyboardShortcut(.defaultAction)
-            }
-            .padding()
+            rowHeight = max(rowHeight, size.height)
+            currentX += size.width + spacing
+            totalWidth = max(totalWidth, currentX - spacing)
         }
-        .frame(minWidth: 420, idealWidth: 460, minHeight: 280, idealHeight: 320)
+
+        return CGSize(
+            width: min(maxWidth, totalWidth),
+            height: currentY + rowHeight
+        )
     }
 
-    private func submit() async {
-        isSubmitting = true
-        errorMessage = nil
-        defer { isSubmitting = false }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
 
-        do {
-            try await model.updateMemberPermissions(
-                did: member.did,
-                read: canRead,
-                write: canWrite,
-                space: space,
-                account: account
-            )
-            dismiss()
-        } catch {
-            if let xrpc = error as? ATProtoXRPCError {
-                errorMessage = xrpc.errorDescription ?? xrpc.error
-            } else {
-                errorMessage = error.localizedDescription
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += rowHeight + spacing
+                rowHeight = 0
             }
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                proposal: ProposedViewSize(size)
+            )
+            rowHeight = max(rowHeight, size.height)
+            currentX += size.width + spacing
         }
     }
 }

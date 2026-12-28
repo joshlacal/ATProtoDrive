@@ -13,19 +13,30 @@ struct DriveFinderStatusPopover: View {
     @State private var unlockError: String?
 
     private var domainID: String {
-        finderController.domainID(for: model.account?.id)
+        if let teamURI = model.teamDrive?.spaceURI {
+            return finderController.domainID(forTeamSpaceURI: teamURI)
+        }
+        return finderController.domainID(for: model.account?.id)
     }
 
     private var isMounted: Bool {
-        finderController.isMounted(for: model.account?.id)
+        if let teamURI = model.teamDrive?.spaceURI {
+            return finderController.isMounted(forTeamSpaceURI: teamURI)
+        }
+        return finderController.isMounted(for: model.account?.id)
     }
 
     private var needsSystemEnablement: Bool {
-        isMounted && finderController.registeredDomainIDs.contains(domainID) && !finderController.isUserEnabled(for: model.account?.id)
+        let userEnabled = model.teamDrive.map { finderController.isUserEnabled(forTeamSpaceURI: $0.spaceURI) }
+            ?? finderController.isUserEnabled(for: model.account?.id)
+        return isMounted && finderController.registeredDomainIDs.contains(domainID) && !userEnabled
     }
 
     private var status: DriveDomainSyncStatus? {
-        finderController.status(for: model.account?.id)
+        if let teamURI = model.teamDrive?.spaceURI {
+            return finderController.status(forTeamSpaceURI: teamURI)
+        }
+        return finderController.status(for: model.account?.id)
     }
 
     private var isDrivePaused: Bool {
@@ -168,7 +179,13 @@ struct DriveFinderStatusPopover: View {
                         .controlSize(.small)
 
                         Button("Sync Now", systemImage: "arrow.triangle.2.circlepath") {
-                            Task { await finderController.syncNow(account: account) }
+                            Task {
+                                if let teamDrive = model.teamDrive {
+                                    await finderController.syncNow(teamDrive: teamDrive, account: account)
+                                } else {
+                                    await finderController.syncNow(account: account)
+                                }
+                            }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -377,7 +394,12 @@ struct DriveFinderStatusPopover: View {
         Task {
             defer { unlocking = false }
             do {
-                try await finderController.unlockVault(for: account, recoveryCode: code)
+                if let teamDrive = model.teamDrive, let teamStorage = model.teamStorage {
+                    try await teamStorage.unlock(with: code)
+                    await finderController.handleVaultUnlocked(teamSpaceURI: teamDrive.spaceURI)
+                } else {
+                    try await finderController.unlockVault(for: account, recoveryCode: code)
+                }
                 recoveryCode = ""
                 await model.load()
             } catch {
@@ -390,7 +412,9 @@ struct DriveFinderStatusPopover: View {
         working = true
         Task {
             defer { working = false }
-            if let account = model.account {
+            if let teamDrive = model.teamDrive, let account = model.account {
+                await finderController.setTeamDriveFinderEnabled(enabled, drive: teamDrive, account: account)
+            } else if let account = model.account {
                 await finderController.setAccountFinderEnabled(enabled, account: account)
             } else {
                 await finderController.setLocalDriveEnabled(enabled)
