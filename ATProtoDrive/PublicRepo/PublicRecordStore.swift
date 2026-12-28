@@ -4,6 +4,8 @@ import Observation
 @MainActor @Observable
 public final class PublicRecordStore {
     public private(set) var state: LoadState<[RecordRow]> = .idle
+    public private(set) var items: [PublicRecordItem] = []
+    public private(set) var itemsRevision: UInt64 = 0
     public private(set) var nextCursor: String?
     public private(set) var completedCursors: Set<String> = []
     public private(set) var appendFailure: BrowserFailure?
@@ -14,6 +16,7 @@ public final class PublicRecordStore {
     public var canLoadMore: Bool { nextCursor != nil && appendFailure == nil && !isLoadingPage }
     public var canRetryPage: Bool { retryCursor != nil && appendFailure != nil && !isLoadingPage }
 
+    @ObservationIgnored private var rowIndexByURI: [String: Int] = [:]
     private let service: any PublicRepositoryServing
     public let repository: ResolvedRepository
     public let collection: String
@@ -125,18 +128,32 @@ public final class PublicRecordStore {
     ) {
         if let requestedCursor { completedCursors.insert(requestedCursor) }
         var merged = replacingSnapshot ? [] : (state.snapshot ?? [])
-        var identities = Set(merged.map { "\($0.uri)\u{1F}\($0.cid)" })
+        var mergedItems = replacingSnapshot ? [] : items
+        var indexByURI = replacingSnapshot ? [:] : rowIndexByURI
+        var didMutate = replacingSnapshot
+
         for row in page.records {
-            let identity = "\(row.uri)\u{1F}\(row.cid)"
-            guard identities.insert(identity).inserted else { continue }
-            if let existing = merged.firstIndex(where: { $0.uri == row.uri }) {
-                identities.remove("\(merged[existing].uri)\u{1F}\(merged[existing].cid)")
-                merged[existing] = row
+            if let existingIndex = indexByURI[row.uri] {
+                if merged[existingIndex].cid == row.cid {
+                    continue
+                }
+                merged[existingIndex] = row
+                mergedItems[existingIndex] = PublicRecordItem(record: row, repository: repository)
+                didMutate = true
             } else {
+                indexByURI[row.uri] = merged.count
                 merged.append(row)
+                mergedItems.append(PublicRecordItem(record: row, repository: repository))
+                didMutate = true
             }
         }
+
+        rowIndexByURI = indexByURI
+        items = mergedItems
         state = .loaded(merged)
+        if didMutate {
+            itemsRevision &+= 1
+        }
         if let cursor = page.cursor,
            cursor != requestedCursor,
            !completedCursors.contains(cursor) {
