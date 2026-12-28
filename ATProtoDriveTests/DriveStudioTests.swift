@@ -285,12 +285,12 @@ struct DriveStudioTests {
 
         let session = BrowserSession(selectedSource: .global(.localDrive))
         let browser = DriveBrowser(storage: disk, library: library, queue: .inMemory())
-        browser.onSwitchSource = { [weak session] nextSource in
-            session?.selectSource(nextSource)
+        browser.onSessionNavigation = { [weak session] transition in
+            session?.performNavigation(transition)
         }
-        session.sourceChangeGuard = BrowserSession.SourceChangeGuard(ownerID: browser.windowID) { [weak browser] nextSource in
+        session.navigationGuard = BrowserSession.NavigationGuard(ownerID: browser.windowID) { [weak browser] transition in
             guard let browser else { return true }
-            return browser.requestSourceSwitch(to: nextSource)
+            return browser.requestSessionNavigation(transition)
         }
 
         await browser.load()
@@ -308,7 +308,7 @@ struct DriveStudioTests {
         // Switching sidebar source is intercepted while dirty
         session.selectSource(.global(.recovery))
         #expect(session.selectedSource == .global(.localDrive))
-        #expect(browser.pendingStageTransition == .switchSource(.global(.recovery)))
+        #expect(browser.pendingStageTransition == .sessionNavigation(.selectSource(.global(.recovery))))
         #expect(browser.stage == .document(draft))
 
         // Cancelling keeps both the source and dirty draft intact
@@ -322,5 +322,177 @@ struct DriveStudioTests {
         #expect(browser.stage == nil)
         #expect(browser.pendingStageTransition == nil)
         #expect(session.selectedSource == .global(.recovery))
+    }
+
+    @MainActor @Test func dirtyNewDocumentInNestedFolderGuardsSidebarGoToLocation() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+
+        var catalog = DriveCatalog()
+        let projectsID = try catalog.createFolder(named: "Projects", parent: nil)
+        let notesID = try catalog.createFolder(named: "Notes", parent: projectsID)
+        _ = try await disk.save(catalog)
+
+        let session = BrowserSession(selectedSource: .global(.localDrive))
+        var nestedPath = BrowserPath(source: .global(.localDrive))
+        nestedPath.driveFolder = notesID
+        nestedPath.driveSection = DriveSection.files.rawValue
+        session.navigate(to: nestedPath)
+
+        let browser = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.navigate(to: notesID, section: .files)
+
+        browser.onSessionNavigation = { [weak session] transition in
+            session?.performNavigation(transition)
+        }
+        session.navigationGuard = BrowserSession.NavigationGuard(ownerID: browser.windowID) { [weak browser] transition in
+            guard let browser else { return true }
+            return browser.requestSessionNavigation(transition)
+        }
+
+        browser.requestNewTextDocument()
+        guard case .document(let draft) = browser.stage else {
+            Issue.record("Expected new Document Studio draft")
+            return
+        }
+        draft.name = "Plan.md"
+        draft.text = "Unsaved nested draft"
+        #expect(browser.stage?.isDirty == true)
+
+        let originalHistory = session.history
+        let originalIndex = session.historyIndex
+
+        // Real sidebar path (`DriveSidebarView` -> `session.goToLocation`) across local destinations
+        for destination: BrowserSource in [
+            .global(.localRecent),
+            .global(.localStarred),
+            .global(.localTrash),
+            .global(.localDrive)
+        ] {
+            session.goToLocation(destination)
+            #expect(session.selectedSource == .global(.localDrive))
+            #expect(session.path == nestedPath)
+            #expect(session.history == originalHistory)
+            #expect(session.historyIndex == originalIndex)
+            #expect(browser.query.folder == notesID)
+            #expect(browser.query.section == .files)
+            #expect(browser.pendingStageTransition == .sessionNavigation(.goToLocation(destination)))
+            #expect(browser.stage == .document(draft))
+
+            // Cancel keeps original source, folder, history and dirty draft intact
+            browser.cancelPendingStageTransition()
+            #expect(browser.pendingStageTransition == nil)
+            #expect(session.selectedSource == .global(.localDrive))
+            #expect(session.path == nestedPath)
+            #expect(session.history == originalHistory)
+            #expect(session.historyIndex == originalIndex)
+            #expect(browser.query.folder == notesID)
+            #expect(browser.query.section == .files)
+            #expect(browser.stage == .document(draft))
+            #expect(draft.text == "Unsaved nested draft")
+        }
+
+        // Save & Continue saves into the original nested folder, then completes goToLocation preserving history
+        session.goToLocation(.global(.localRecent))
+        #expect(browser.pendingStageTransition == .sessionNavigation(.goToLocation(.global(.localRecent))))
+        browser.saveAndContinuePendingStageTransition()
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let savedItem = try #require(browser.catalog.items.values.first { $0.name == "Plan.md" })
+        #expect(savedItem.parent == notesID)
+        #expect(browser.stage == nil)
+        #expect(browser.pendingStageTransition == nil)
+        #expect(session.selectedSource == .global(.localRecent))
+        #expect(session.path == BrowserPath(source: .global(.localRecent)))
+        #expect(session.history == originalHistory + [BrowserPath(source: .global(.localRecent))])
+        #expect(session.historyIndex == originalHistory.count)
+        #expect(session.canGoBack)
+    }
+
+    @MainActor @Test func dirtyDraftGuardsCrossSourceBackAndForwardNavigation() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+
+        var catalog = DriveCatalog()
+        let notesID = try catalog.createFolder(named: "Notes", parent: nil)
+        _ = try await disk.save(catalog)
+
+        // Build cross-source history: [Recent, On My Mac/Notes, Starred] positioned at On My Mac/Notes
+        let session = BrowserSession(selectedSource: .global(.localRecent))
+        var nestedPath = BrowserPath(source: .global(.localDrive))
+        nestedPath.driveFolder = notesID
+        nestedPath.driveSection = DriveSection.files.rawValue
+        session.navigate(to: nestedPath)
+        session.goToLocation(.global(.localStarred))
+        session.goBack()
+        #expect(session.selectedSource == .global(.localDrive))
+        #expect(session.path == nestedPath)
+        #expect(session.historyIndex == 1)
+        #expect(session.canGoBack)
+        #expect(session.canGoForward)
+
+        let browser = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.navigate(to: notesID, section: .files)
+
+        browser.onSessionNavigation = { [weak session] transition in
+            session?.performNavigation(transition)
+        }
+        session.navigationGuard = BrowserSession.NavigationGuard(ownerID: browser.windowID) { [weak browser] transition in
+            guard let browser else { return true }
+            return browser.requestSessionNavigation(transition)
+        }
+
+        browser.requestNewTextDocument()
+        guard case .document(let draft) = browser.stage else {
+            Issue.record("Expected new Document Studio draft")
+            return
+        }
+        draft.text = "Unsaved cross-source history draft"
+
+        let originalHistory = session.history
+
+        // Cross-source Back is intercepted before mutating historyIndex or selectedSource
+        session.goBack()
+        #expect(session.selectedSource == .global(.localDrive))
+        #expect(session.path == nestedPath)
+        #expect(session.history == originalHistory)
+        #expect(session.historyIndex == 1)
+        #expect(browser.query.folder == notesID)
+        #expect(browser.pendingStageTransition == .sessionNavigation(.goBack))
+        #expect(browser.stage == .document(draft))
+
+        browser.cancelPendingStageTransition()
+        #expect(session.selectedSource == .global(.localDrive))
+        #expect(session.historyIndex == 1)
+        #expect(browser.stage == .document(draft))
+
+        // Cross-source Forward is intercepted before mutating historyIndex or selectedSource
+        session.goForward()
+        #expect(session.selectedSource == .global(.localDrive))
+        #expect(session.path == nestedPath)
+        #expect(session.history == originalHistory)
+        #expect(session.historyIndex == 1)
+        #expect(browser.query.folder == notesID)
+        #expect(browser.pendingStageTransition == .sessionNavigation(.goForward))
+        #expect(browser.stage == .document(draft))
+
+        // Confirming discard closes stage and advances Forward cleanly without mutating history array
+        browser.discardAndContinuePendingStageTransition()
+        #expect(browser.stage == nil)
+        #expect(browser.pendingStageTransition == nil)
+        #expect(session.selectedSource == .global(.localStarred))
+        #expect(session.path == BrowserPath(source: .global(.localStarred)))
+        #expect(session.history == originalHistory)
+        #expect(session.historyIndex == 2)
     }
 }

@@ -198,8 +198,8 @@ struct DriveWorkspace: View {
                 if session.activeDriveDropTarget?.windowID == model.windowID {
                     session.activeDriveDropTarget = nil
                 }
-                if session.sourceChangeGuard?.ownerID == model.windowID {
-                    session.sourceChangeGuard = nil
+                if session.navigationGuard?.ownerID == model.windowID {
+                    session.navigationGuard = nil
                 }
                 clearTransientVaultBuffers()
                 model.clearPreview()
@@ -1133,12 +1133,12 @@ struct DriveWorkspace: View {
         model.onOpenFolder = { folder in
             navigate(folder.id)
         }
-        model.onSwitchSource = { [weak session] nextSource in
-            session?.selectSource(nextSource)
+        model.onSessionNavigation = { [weak session] transition in
+            session?.performNavigation(transition)
         }
-        session.sourceChangeGuard = BrowserSession.SourceChangeGuard(ownerID: model.windowID) { [weak model] nextSource in
+        session.navigationGuard = BrowserSession.NavigationGuard(ownerID: model.windowID) { [weak model] transition in
             guard let model else { return true }
-            return model.requestSourceSwitch(to: nextSource)
+            return model.requestSessionNavigation(transition)
         }
     }
 

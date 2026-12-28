@@ -65,15 +65,23 @@ public final class BrowserSession {
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
+    enum NavigationTransition: Equatable {
+        case selectSource(BrowserSource?)
+        case goToLocation(BrowserSource)
+        case navigate(BrowserPath)
+        case goBack
+        case goForward
+    }
+
     @MainActor
-    struct SourceChangeGuard {
+    struct NavigationGuard {
         let ownerID: UUID
-        let shouldAllow: @MainActor (BrowserSource?) -> Bool
+        let shouldAllow: @MainActor (NavigationTransition) -> Bool
     }
 
     var isLocationPickerPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
-    var sourceChangeGuard: SourceChangeGuard?
+    var navigationGuard: NavigationGuard?
     public var isInspectorPresented: Bool {
         didSet {
             if !isInspectorPresented {
@@ -235,9 +243,60 @@ public final class BrowserSession {
     func goToLocation(_ source: BrowserSource) {
         if let current = selectedSource, current.isDrive, source.isDrive,
            (current == source || (current.isLocalDrive && source.isLocalDrive)) {
-            navigate(to: BrowserPath(source: source))
+            let target = BrowserPath(source: source)
+            guard path != target else { return }
+            if shouldGuardNavigation(to: target),
+               let navigationGuard, !navigationGuard.shouldAllow(.goToLocation(source)) {
+                return
+            }
+            navigateUnchecked(to: target)
         } else {
+            guard selectedSource != source else { return }
+            if let navigationGuard, !navigationGuard.shouldAllow(.goToLocation(source)) {
+                return
+            }
+            selectSourceUnchecked(source)
+        }
+    }
+
+    func performNavigation(_ transition: NavigationTransition) {
+        switch transition {
+        case .selectSource(let source):
             selectSource(source)
+        case .goToLocation(let source):
+            goToLocation(source)
+        case .navigate(let newPath):
+            navigate(to: newPath)
+        case .goBack:
+            goBack()
+        case .goForward:
+            goForward()
+        }
+    }
+
+    private func shouldGuardNavigation(to newPath: BrowserPath) -> Bool {
+        if newPath.source != selectedSource {
+            return true
+        }
+        guard let currentPath = path else {
+            return false
+        }
+        if newPath.driveFolder != currentPath.driveFolder {
+            return true
+        }
+        return effectiveDriveSection(for: newPath) != effectiveDriveSection(for: currentPath)
+    }
+
+    private func effectiveDriveSection(for browserPath: BrowserPath) -> String? {
+        if let section = browserPath.driveSection {
+            return section
+        }
+        switch browserPath.source {
+        case .global(.localDrive): return DriveSection.files.rawValue
+        case .global(.localRecent): return DriveSection.recent.rawValue
+        case .global(.localStarred): return DriveSection.starred.rawValue
+        case .global(.localTrash): return DriveSection.trash.rawValue
+        default: return browserPath.source.isDrive ? DriveSection.files.rawValue : nil
         }
     }
 
@@ -282,9 +341,13 @@ public final class BrowserSession {
 
     public func selectSource(_ source: BrowserSource?) {
         guard selectedSource != source else { return }
-        if let sourceChangeGuard, !sourceChangeGuard.shouldAllow(source) {
+        if let navigationGuard, !navigationGuard.shouldAllow(.selectSource(source)) {
             return
         }
+        selectSourceUnchecked(source)
+    }
+
+    private func selectSourceUnchecked(_ source: BrowserSource?) {
         publicFilePreview.dismiss()
         clearInspectorChecks()
         inspectedSpaceRecord = nil
@@ -310,6 +373,14 @@ public final class BrowserSession {
 
     public func navigate(to newPath: BrowserPath) {
         guard path != newPath else { return }
+        if shouldGuardNavigation(to: newPath),
+           let navigationGuard, !navigationGuard.shouldAllow(.navigate(newPath)) {
+            return
+        }
+        navigateUnchecked(to: newPath)
+    }
+
+    private func navigateUnchecked(to newPath: BrowserPath) {
         rememberPublicFiles()
         if let index = historyIndex, index < history.count - 1 {
             history = Array(history.prefix(upTo: index + 1))
@@ -346,18 +417,28 @@ public final class BrowserSession {
 
     public func goBack() {
         guard canGoBack, let index = historyIndex else { return }
+        let target = history[index - 1]
+        if shouldGuardNavigation(to: target),
+           let navigationGuard, !navigationGuard.shouldAllow(.goBack) {
+            return
+        }
         rememberPublicFiles()
         let newIndex = index - 1
         historyIndex = newIndex
-        applyNavigation(history[newIndex])
+        applyNavigation(target)
     }
 
     public func goForward() {
         guard canGoForward, let index = historyIndex else { return }
+        let target = history[index + 1]
+        if shouldGuardNavigation(to: target),
+           let navigationGuard, !navigationGuard.shouldAllow(.goForward) {
+            return
+        }
         rememberPublicFiles()
         let newIndex = index + 1
         historyIndex = newIndex
-        applyNavigation(history[newIndex])
+        applyNavigation(target)
     }
 
     private func applyNavigation(_ newPath: BrowserPath) {

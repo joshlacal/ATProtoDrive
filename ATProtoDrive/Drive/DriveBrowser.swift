@@ -204,7 +204,7 @@ enum PendingStageTransition: Equatable {
     case railSelect(DriveItem)
     case railOpen(DriveItem)
     case railSpace(DriveItem)
-    case switchSource(BrowserSource?)
+    case sessionNavigation(BrowserSession.NavigationTransition)
 }
 
 @MainActor @Observable
@@ -249,7 +249,7 @@ final class DriveBrowser {
     var onTeamVaultUnlocked: (@MainActor (_ spaceURI: String) -> Void)?
     var onTeamVaultLocked: (@MainActor (_ spaceURI: String) async -> Void)?
     var onOpenFolder: (@MainActor (_ folder: DriveItem) -> Void)?
-    var onSwitchSource: (@MainActor (_ source: BrowserSource?) -> Void)?
+    var onSessionNavigation: (@MainActor (_ transition: BrowserSession.NavigationTransition) -> Void)?
     private(set) var visible: [DriveItem] = []
     private(set) var catalog = DriveCatalog() {
         didSet {
@@ -1571,9 +1571,9 @@ final class DriveBrowser {
         quickLook(item)
     }
 
-    func requestSourceSwitch(to source: BrowserSource?) -> Bool {
+    func requestSessionNavigation(_ transition: BrowserSession.NavigationTransition) -> Bool {
         guard stage?.isDirty == true else { return true }
-        pendingStageTransition = .switchSource(source)
+        pendingStageTransition = .sessionNavigation(transition)
         return false
     }
 
@@ -1617,9 +1617,9 @@ final class DriveBrowser {
         case .railSpace(let item):
             selection = [item.id]
             quickLook(item)
-        case .switchSource(let source):
+        case .sessionNavigation(let transition):
             closeStage()
-            onSwitchSource?(source)
+            onSessionNavigation?(transition)
         }
     }
 
