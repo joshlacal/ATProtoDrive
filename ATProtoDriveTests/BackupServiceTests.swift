@@ -715,8 +715,9 @@ struct BackupServiceTests {
         ))
 
         let store = BackupStore(rootDirectory: rootDir, service: service)
-        store.reload()
+        await store.reload()
         #expect(store.packages.isEmpty)
+        #expect(store.isLoading == false)
 
         let created = try await store.createPublicBackup(
             did: Self.aliceDID,
@@ -733,25 +734,26 @@ struct BackupServiceTests {
         #expect(store.verificationReports[created.id]?.isValid == true)
 
         // Load offline records via store
-        let records = try store.loadRecords(for: created)
+        let records = try await store.loadRecords(for: created)
         #expect(records.count == 2)
 
         // Export copy to another folder and verify copy integrity
         let exportedURL = exportDir.appendingPathComponent(created.packageURL.lastPathComponent, isDirectory: true)
-        let copied = try store.export(package: created, to: exportedURL)
+        let copied = try await store.export(package: created, to: exportedURL)
         let copiedReport = try await service.verifyPackage(at: copied)
         #expect(copiedReport.isValid == true)
 
         // Move to Trash via store
-        try store.trash(package: created)
+        try await store.trash(package: created)
         #expect(store.packages.isEmpty)
         #expect(store.verificationReports[created.id] == nil)
         #expect(!FileManager.default.fileExists(atPath: created.packageURL.path))
 
         // Fresh store reload against the same directory confirms package is gone
         let reloadedStore = BackupStore(rootDirectory: rootDir, service: service)
-        reloadedStore.reload()
+        await reloadedStore.reload()
         #expect(reloadedStore.packages.isEmpty)
+        #expect(reloadedStore.isLoading == false)
     }
 
     @Test("Private Space backups enforce 0o700 directories, 0o600 files, and isExcludedFromBackup")
@@ -1201,5 +1203,194 @@ struct BackupServiceTests {
         #expect(expandable.contains("$.facets[0]"))
         #expect(expandable.contains("$.facets[0].index"))
         #expect(!expandable.contains("$.text"))
+    }
+
+    // MARK: - Async Offloading, Cancellation & Browser Cache Parity
+
+    @Test("BackupStore async reload, loadRecords, export, and trash handle overlapping reloads and errors cleanly")
+    @MainActor
+    func testBackupStoreAsyncConcurrencyAndErrors() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveAsyncStoreTests")
+        let exportDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveAsyncExportTests")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+
+        let store = BackupStore(rootDirectory: rootDir, service: service)
+        let created = try await store.createPublicBackup(did: Self.aliceDID, pdsURL: pdsURL)
+
+        // Overlapping reloads converge cleanly with isLoading == false and consistent packages
+        async let firstReload: Void = store.reload()
+        async let secondReload: Void = store.reload()
+        _ = await (firstReload, secondReload)
+        #expect(store.isLoading == false)
+        #expect(store.packages.map(\.id) == [created.id])
+        #expect(store.error == nil)
+
+        // Async export copies package off MainActor and verifies cleanly
+        let exportURL = exportDir.appendingPathComponent("async-copy.\(BackupManifest.packageExtension)", isDirectory: true)
+        let copied = try await store.export(package: created, to: exportURL)
+        #expect(copied == exportURL)
+        #expect(try await service.verifyPackage(at: copied).isValid)
+
+        // Async trash removes package and updates published state
+        try await store.trash(package: created)
+        #expect(store.packages.isEmpty)
+        #expect(store.error == nil)
+
+        // Trashing an already-missing package surfaces BackupError and sets store.error
+        await #expect(throws: BackupError.self) {
+            try await store.trash(package: created)
+        }
+        #expect(store.error != nil)
+
+        // Loading records from a missing package throws BackupError
+        await #expect(throws: BackupError.self) {
+            _ = try await store.loadRecords(for: created)
+        }
+    }
+
+    @Test("Rapid package switches cancel stale loadRecords tasks without corrupting newer loads")
+    @MainActor
+    func testBackupStoreLoadRecordsCancellationDuringRapidPackageSwitches() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveCancelSwitchTests")
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let aliceFixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID, rev: "3l3vbfz2zsk22")
+        let bobFixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.bobDID, rev: "3l3vbfz2zsk99")
+
+        let aliceService = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in aliceFixture.carData },
+            resolveAtprotoSigningKey: { _ in aliceFixture.resolvedSigningKey }
+        ))
+        let bobService = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in bobFixture.carData },
+            resolveAtprotoSigningKey: { _ in bobFixture.resolvedSigningKey }
+        ))
+
+        let packageA = try await aliceService.createPublicBackup(did: Self.aliceDID, pdsURL: pdsURL, rootDirectory: rootDir)
+        let packageB = try await bobService.createPublicBackup(did: Self.bobDID, pdsURL: pdsURL, rootDirectory: rootDir)
+
+        let store = BackupStore(rootDirectory: rootDir, service: aliceService)
+        await store.reload()
+        #expect(store.packages.count == 2)
+
+        // Cancel a load task immediately (simulating rapid switch from packageA to packageB)
+        let cancelledTask = Task {
+            try await store.loadRecords(for: packageA)
+        }
+        cancelledTask.cancel()
+
+        let activeTask = Task {
+            try await store.loadRecords(for: packageB)
+        }
+
+        do {
+            _ = try await cancelledTask.value
+        } catch is CancellationError {
+            // Expected when cancelled before completion
+        }
+
+        let activeRecords = try await activeTask.value
+        #expect(activeRecords.count == 2)
+        #expect(Set(activeRecords.map(\.id)) == [
+            "app.bsky.actor.profile/self",
+            "app.bsky.feed.post/3kpost1",
+        ])
+
+        // Cancelled reload does not leave store stuck loading or with an error
+        let cancelledReload = Task {
+            await store.reload()
+        }
+        cancelledReload.cancel()
+        await cancelledReload.value
+        #expect(store.isLoading == false)
+        #expect(store.error == nil)
+    }
+
+    @Test("LocalBackupBrowserView cached collection entries, O(1) lookup, and filterAndSortRecords match filterRecords parity")
+    @MainActor
+    func testLocalBackupBrowserViewFilterSortAndCacheParity() {
+        let records: [BackupRecordEntry] = [
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "3kpost2",
+                cid: "bafyreizpost2",
+                prettyJSON: #"{"text":"Beta offline note","tags":["swift"]}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.actor.profile",
+                rkey: "self",
+                cid: "bafyreiaprofile",
+                prettyJSON: #"{"displayName":"Alice Archive"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "3kpost1",
+                cid: "bafyreiapost1",
+                prettyJSON: #"{"text":"Alpha offline note","tags":["atproto"]}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.graph.follow",
+                rkey: "3kfollow1",
+                cid: "bafyreimfollow1",
+                prettyJSON: #"{"subject":"did:plc:bob"}"#
+            ),
+        ]
+
+        // 1. Collection grouping and sorted counts
+        let collections = LocalBackupBrowserView.buildCollectionEntries(from: records)
+        #expect(collections == [
+            LocalBackupBrowserView.CollectionEntry(nsid: "app.bsky.actor.profile", count: 1),
+            LocalBackupBrowserView.CollectionEntry(nsid: "app.bsky.feed.post", count: 2),
+            LocalBackupBrowserView.CollectionEntry(nsid: "app.bsky.graph.follow", count: 1),
+        ])
+
+        // 2. O(1) lookup dictionary resolves every record by id
+        let byID = LocalBackupBrowserView.buildRecordsByID(from: records)
+        #expect(byID.count == records.count)
+        for record in records {
+            #expect(byID[record.id] == record)
+        }
+
+        // 3. Exact parity between filterAndSortRecords and filterRecords + sorted(using:)
+        let sortVariants: [[KeyPathComparator<BackupRecordEntry>]] = [
+            [KeyPathComparator(\.collection, order: .forward), KeyPathComparator(\.rkey, order: .forward)],
+            [KeyPathComparator(\.collection, order: .reverse), KeyPathComparator(\.rkey, order: .reverse)],
+            [KeyPathComparator(\.rkey, order: .forward)],
+            [KeyPathComparator(\.cid, order: .reverse)],
+        ]
+        let collectionFilters: [String?] = [nil, "app.bsky.feed.post", "app.bsky.actor.profile"]
+        let queries = ["", "  ", "offline note", "bafyreimfollow1", "3kpost1", "ALICE ARCHIVE"]
+
+        for comparators in sortVariants {
+            let descriptors = LocalBackupBrowserView.sortDescriptors(from: comparators)
+            for collection in collectionFilters {
+                for query in queries {
+                    let expected = LocalBackupBrowserView.filterRecords(
+                        records,
+                        collection: collection,
+                        query: query
+                    ).sorted(using: comparators)
+
+                    let actual = LocalBackupBrowserView.filterAndSortRecords(
+                        records,
+                        collection: collection,
+                        query: query,
+                        sortDescriptors: descriptors
+                    )
+                    #expect(actual == expected)
+                }
+            }
+        }
     }
 }
