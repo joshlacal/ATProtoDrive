@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Petrel
@@ -1671,5 +1672,250 @@ extension DriveExperienceTests {
         let readOnlyBrowser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory(), readOnly: true)
         await readOnlyBrowser.load(synchronize: false)
         #expect(!readOnlyBrowser.canInlineRename(brief))
+    }
+
+    @MainActor @Test func activeTransferDoesNotBlockReadsOrMutationsAndCancelsIndividually() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load(synchronize: false)
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+
+        var firstCancelled = false
+        var secondCancelled = false
+        let firstTask = Task {
+            do { try await Task.sleep(for: .seconds(30)) } catch { firstCancelled = true }
+        }
+        let secondTask = Task {
+            do { try await Task.sleep(for: .seconds(30)) } catch { secondCancelled = true }
+        }
+        let firstID = browser.trackExternalTransfer(title: "Uploading Video.mov", task: firstTask)
+        let secondID = browser.trackExternalTransfer(title: "Exporting Archive.zip", task: secondTask)
+        defer {
+            firstTask.cancel()
+            secondTask.cancel()
+            browser.finishExternalTransfer(firstID)
+            browser.finishExternalTransfer(secondID)
+        }
+
+        #expect(browser.activeTransfers.count == 2)
+        #expect(browser.hasActiveTransfers)
+        #expect(!browser.hasModalOperation)
+        #expect(browser.canAdd)
+        #expect(browser.canMutateActiveItems)
+        #expect(!browser.isMutating(brief.id))
+
+        // Read track (Document Studio edit) and mutation track (star toggle) remain unblocked during active transfers.
+        let originalStar = brief.starred
+        browser.toggleStar(for: brief)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.activeMutationLabel != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(browser.catalog.items[brief.id]?.starred == !originalStar)
+
+        browser.edit(brief)
+        let editDeadline = ContinuousClock.now + .seconds(5)
+        while browser.isReadingDocument && ContinuousClock.now < editDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(browser.stage?.itemID == brief.id)
+
+        // Cancelling one transfer cancels only that transfer.
+        browser.cancelTransfer(id: firstID)
+        await firstTask.value
+        #expect(firstCancelled)
+        #expect(!secondCancelled)
+    }
+
+    @MainActor @Test func undoManagerReplaysAndRedoesCatalogMutations() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        browser.undoManager = undoManager
+        await browser.load(synchronize: false)
+
+        func waitForMutations() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while (browser.activeMutationLabel != nil || browser.hasModalOperation) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        // 1. Create folder -> Undo -> Redo
+        undoManager.beginUndoGrouping()
+        browser.createFolder(named: "Wave3Folder", in: nil)
+        try await waitForMutations()
+        undoManager.endUndoGrouping()
+        let createdFolder = try #require(browser.catalog.items.values.first { $0.name == "Wave3Folder" })
+        #expect(undoManager.canUndo)
+
+        undoManager.undo()
+        try await waitForMutations()
+        #expect(browser.catalog.items[createdFolder.id] == nil)
+        #expect(undoManager.canRedo)
+
+        undoManager.redo()
+        try await waitForMutations()
+        #expect(browser.catalog.items[createdFolder.id]?.name == "Wave3Folder")
+
+        // 2. Rename -> Undo -> Redo
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        undoManager.beginUndoGrouping()
+        browser.rename(brief.id, to: "Project brief v2.txt")
+        try await waitForMutations()
+        undoManager.endUndoGrouping()
+        #expect(browser.catalog.items[brief.id]?.name == "Project brief v2.txt")
+
+        undoManager.undo()
+        try await waitForMutations()
+        #expect(browser.catalog.items[brief.id]?.name == "Project brief.txt")
+
+        undoManager.redo()
+        try await waitForMutations()
+        #expect(browser.catalog.items[brief.id]?.name == "Project brief v2.txt")
+
+        // 3. Move -> Undo -> Redo
+        undoManager.beginUndoGrouping()
+        browser.moveItems([brief.id], into: createdFolder.id)
+        try await waitForMutations()
+        undoManager.endUndoGrouping()
+        #expect(browser.catalog.items[brief.id]?.parent == createdFolder.id)
+
+        undoManager.undo()
+        try await waitForMutations()
+        #expect(browser.catalog.items[brief.id]?.parent == nil)
+
+        // 4. Trash -> Undo
+        undoManager.beginUndoGrouping()
+        browser.trashItems([brief.id])
+        try await waitForMutations()
+        undoManager.endUndoGrouping()
+        #expect(browser.catalog.items[brief.id]?.trashedAt != nil)
+
+        undoManager.undo()
+        try await waitForMutations()
+        #expect(browser.catalog.items[brief.id]?.trashedAt == nil)
+    }
+
+    @MainActor @Test func undoRejectsStaleRevisionAfterExternalCatalogChange() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        browser.undoManager = undoManager
+        await browser.load(synchronize: false)
+
+        func waitForMutations() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while (browser.activeMutationLabel != nil || browser.hasModalOperation) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        undoManager.beginUndoGrouping()
+        browser.rename(brief.id, to: "Renamed.txt")
+        try await waitForMutations()
+        undoManager.endUndoGrouping()
+        #expect(browser.catalog.items[brief.id]?.name == "Renamed.txt")
+
+        // Simulate a concurrent external save advancing the catalog revision.
+        var external = browser.catalog
+        try external.rename(brief.id, to: "External.txt")
+        _ = try await library.disk.save(external)
+        library.changed(nil)
+        await browser.refreshIfNeeded()
+        #expect(browser.catalog.items[brief.id]?.name == "External.txt")
+
+        // Undo must not clobber the newer external state.
+        if undoManager.canUndo {
+            undoManager.undo()
+            try await waitForMutations()
+        }
+        #expect(browser.catalog.items[brief.id]?.name == "External.txt")
+    }
+
+    @MainActor @Test func pasteCopiesIntoTargetFolderAndClipboardRoundTrip() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        browser.undoManager = undoManager
+        await browser.load(synchronize: false)
+
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("ATProtoDriveClipboardTest-\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+
+        browser.selection = [brief.id]
+        #expect(browser.copySelectionToPasteboard(pasteboard: pasteboard))
+        #expect(browser.canPasteFromPasteboard(pasteboard: pasteboard))
+
+        browser.navigate(to: design.id, section: .files)
+        undoManager.beginUndoGrouping()
+        browser.pasteFromPasteboard(pasteboard: pasteboard)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.activeMutationLabel != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        undoManager.endUndoGrouping()
+
+        let copied = try #require(browser.catalog.items.values.first { $0.parent == design.id && $0.name == "Project brief.txt" })
+        #expect(copied.id != brief.id)
+        #expect(copied.current?.blocks == brief.current?.blocks)
+
+        undoManager.undo()
+        let undoDeadline = ContinuousClock.now + .seconds(5)
+        while browser.activeMutationLabel != nil && ContinuousClock.now < undoDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(browser.catalog.items[copied.id] == nil)
+    }
+
+    @MainActor @Test func exportPromiseStreamsVerifiedFileAndFolderToDestination() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let catalog = try await library.disk.load()
+
+        let brief = try #require(catalog.items.values.first { $0.name == "Project brief.txt" })
+        let design = try #require(catalog.items.values.first { $0.name == "Design" })
+
+        let outDir = directory.root.appendingPathComponent("PromiseOut", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        let fileSubset = try catalog.selection([brief.id])
+        let fileDest = outDir.appendingPathComponent("Project brief.txt")
+        try await DriveFiles.exportPromise(fileSubset, from: library.disk, to: fileDest)
+        #expect(FileManager.default.fileExists(atPath: fileDest.path))
+        let exportedData = try Data(contentsOf: fileDest)
+        #expect(!exportedData.isEmpty)
+
+        let folderSubset = try catalog.selection([design.id])
+        let folderDest = outDir.appendingPathComponent("Design", isDirectory: true)
+        try await DriveFiles.exportPromise(folderSubset, from: library.disk, to: folderDest)
+        var isDir: ObjCBool = false
+        #expect(FileManager.default.fileExists(atPath: folderDest.path, isDirectory: &isDir) && isDir.boolValue)
+
+        // Ensure no temporary staging directories were left behind.
+        let contents = try FileManager.default.contentsOfDirectory(atPath: outDir.path)
+        #expect(!contents.contains { $0.hasPrefix(".ATProtoDrive-promise-") })
     }
 }

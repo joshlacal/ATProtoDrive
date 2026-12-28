@@ -88,6 +88,7 @@ struct DriveWorkspace: View {
     @State var model: DriveBrowser
     @Environment(AccountStore.self) var accounts
     @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
+    @Environment(\.undoManager) private var undoManager
     @AppStorage("ATProtoDrive.showGrid") var grid = false
     @AppStorage("ATProtoDrive.inspectorWidth") private var inspectorWidth: Double = Double(DriveInspectorLayout.inspectorWidth)
     @FocusState var searching: Bool
@@ -96,6 +97,7 @@ struct DriveWorkspace: View {
     @State var compactControls = false
     @State var lastSelection: UUID?
     @State var selectionAnchor: UUID?
+    @State var showTransfersPopover = false
     @State private var setupRecoveryCode: LabyrinthRecoveryCode?
     @State private var setupChallenge: LabyrinthRecoveryVerificationChallenge?
     @State private var setupFirstAnswer = ""
@@ -198,7 +200,11 @@ struct DriveWorkspace: View {
                 syncSidebarDropTarget()
             }
             .onAppear {
+                model.undoManager = undoManager
                 syncSidebarDropTarget()
+            }
+            .onChange(of: undoManager) { _, manager in
+                model.undoManager = manager
             }
             .onDisappear {
                 if session.activeDriveDropTarget?.windowID == model.windowID {
@@ -206,7 +212,7 @@ struct DriveWorkspace: View {
                 }
                 clearTransientVaultBuffers()
                 model.clearPreview()
-                if model.busy == "Preparing preview" { model.cancel() }
+                model.cancelPreview()
             }
             .confirmsDeletion(model, active: model.dialog == nil && !model.isShowingStorageLens)
             .sheet(item: $model.dialog) { dialog in
@@ -232,7 +238,7 @@ struct DriveWorkspace: View {
                     ?? (model.library.isSample ? "Temporary library" : "Local files")
             )
             .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
-            .focusedSceneValue(\.folderBrowser, model.loaded && model.busy == nil && model.dialog == nil && model.comparison == nil && model.preview == nil ? model : nil)
+            .focusedSceneValue(\.folderBrowser, model.loaded && !model.hasModalOperation && model.dialog == nil && model.comparison == nil && model.preview == nil ? model : nil)
             .onChange(of: session.driveFindToken) { searching = true }
             .focusedSceneValue(\.enclosingFolderSession, canGoUp ? session : nil)
             .onChange(of: session.enclosingFolderToken) {
@@ -851,7 +857,7 @@ struct DriveWorkspace: View {
                     toolbarLabel("Backups", symbol: "lock.shield")
                 }
                 .menuStyle(.button).fixedSize().help("Create, verify or restore an encrypted backup")
-                .disabled(model.busy != nil)
+                .disabled(model.hasModalOperation || model.isPreparingBackup)
                 Spacer(minLength: 0)
                 if model.account != nil, !model.readOnly {
                     Picker("Show", selection: Binding(get: { model.query.section }, set: { navigate(nil, section: $0) })) {
@@ -924,7 +930,7 @@ struct DriveWorkspace: View {
                 }
                 if model.query.section == .trash, model.canDelete {
                     Button("Empty Trash…", systemImage: "trash") { model.deletion = model.trashDeletion }
-                        .disabled(model.trashCount == 0 || model.busy != nil)
+                        .disabled(model.trashCount == 0 || model.hasModalOperation)
                 }
                 Menu {
                     Picker("Type", selection: $model.query.filter) {
@@ -1239,20 +1245,25 @@ private struct DriveBreadcrumbDropSegment: View {
                     .strokeBorder(isHighlighted ? Color.driveAccentBlue : Color.clear, lineWidth: 1.5)
             )
             .dropDestination(for: DriveDrag.self) { payloads, _ in
-                guard isDropEnabled, let payload = payloads.first,
-                      payload.windowID == model.windowID else { return false }
+                guard isDropEnabled, model.canMutateActiveItems, let payload = payloads.first,
+                      payload.windowID == model.windowID, !payload.ids.isEmpty else { return false }
                 if let targetFolder, payload.ids.contains(targetFolder) { return false }
+                let hasMovableItem = payload.ids.contains { id in
+                    guard let item = model.catalog.items[id], !model.catalog.isTrashed(item) else { return false }
+                    return item.parent != targetFolder
+                }
+                guard hasMovableItem else { return false }
                 model.moveItems(payload.ids, into: targetFolder)
                 return true
             } isTargeted: { targeted in
-                isInternalTargeted = targeted && isDropEnabled
+                isInternalTargeted = targeted && isDropEnabled && model.canMutateActiveItems
             }
             .dropDestination(for: URL.self) { urls, _ in
-                guard isDropEnabled, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+                guard isDropEnabled, model.canMutateActiveItems, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
                 model.importFiles(urls, intoFolder: targetFolder, allowFromAnySection: true)
                 return true
             } isTargeted: { targeted in
-                isURLTargeted = targeted && isDropEnabled
+                isURLTargeted = targeted && isDropEnabled && model.canMutateActiveItems
             }
     }
 }

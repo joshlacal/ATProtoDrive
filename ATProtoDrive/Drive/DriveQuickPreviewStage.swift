@@ -131,7 +131,7 @@ struct DriveQuickPreviewStage: View {
             DriveQLPreviewRepresentable(url: url)
                 .id(url)
                 .padding(8)
-        } else if model.busy == "Preparing preview" {
+        } else if model.isPreparingPreview {
             ProgressView("Preparing preview…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
