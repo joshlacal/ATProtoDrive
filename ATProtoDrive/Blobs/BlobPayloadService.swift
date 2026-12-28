@@ -154,6 +154,8 @@ public actor BlobPayloadService {
     public static let quarantineAttributeName = "com.apple.quarantine"
 
     typealias QuarantineApplier = @Sendable (URL) throws -> Void
+    typealias SiblingStageWriter = @Sendable (Data, URL) throws -> Void
+    typealias ReplacementDirectoryProvider = @Sendable (URL) throws -> URL
 
     private let customTransport: BlobPayloadTransport?
     private let previewRootDirectory: URL
@@ -683,7 +685,9 @@ public actor BlobPayloadService {
     static func writeVerifiedDataAtomically(
         _ data: Data,
         to destinationURL: URL,
-        applyQuarantine: QuarantineApplier
+        applyQuarantine: QuarantineApplier,
+        writeSiblingStage: SiblingStageWriter = Self.defaultWriteSiblingStage,
+        createReplacementDirectory: ReplacementDirectoryProvider = Self.defaultCreateReplacementDirectory
     ) throws {
         let didStartAccessing = destinationURL.startAccessingSecurityScopedResource()
         defer {
@@ -706,18 +710,18 @@ public actor BlobPayloadService {
             ".\(destinationURL.lastPathComponent).\(UUID().uuidString).tmp",
             isDirectory: false
         )
-        let stagedSuccessfully: Bool
+        let stagedSibling: Bool
         do {
-            try data.write(to: stageURL, options: [.withoutOverwriting])
-            stagedSuccessfully = true
+            try writeSiblingStage(data, stageURL)
+            stagedSibling = true
         } catch where isPermissionError(error) {
             // In strict App Sandbox single-file Powerbox grants (`NSSavePanel`), creating
             // an arbitrary sibling filename in `parentDirectory` may fail with EPERM while
-            // writing directly to `destinationURL` is permitted.
-            stagedSuccessfully = false
+            // item-replacement staging or creating a brand-new `destinationURL` is permitted.
+            stagedSibling = false
         }
 
-        if stagedSuccessfully {
+        if stagedSibling {
             do {
                 try applyQuarantine(stageURL)
             } catch {
@@ -738,33 +742,119 @@ public actor BlobPayloadService {
                 try? FileManager.default.removeItem(at: stageURL)
                 throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
             }
-        } else {
-            try data.write(to: destinationURL, options: [.atomic])
-            do {
-                try applyQuarantine(destinationURL)
-            } catch {
-                try? FileManager.default.removeItem(at: destinationURL)
-                throw error
+            return
+        }
+
+        // Fallback 1: stage inside a system item-replacement directory and apply quarantine
+        // BEFORE atomically replacing `destinationURL`. Works with App Sandbox single-file
+        // Powerbox grants while preserving any existing destination file on failure.
+        let replacementDirectory: URL?
+        do {
+            replacementDirectory = try createReplacementDirectory(destinationURL)
+        } catch where isPermissionError(error) || isUnsupportedFeatureError(error) {
+            replacementDirectory = nil
+        }
+
+        if let replacementDirectory {
+            defer {
+                try? FileManager.default.removeItem(at: replacementDirectory)
             }
+            let fileName = destinationURL.lastPathComponent.isEmpty
+                ? UUID().uuidString
+                : destinationURL.lastPathComponent
+            let replacementStageURL = replacementDirectory.appendingPathComponent(
+                fileName,
+                isDirectory: false
+            )
+            try data.write(to: replacementStageURL, options: [.withoutOverwriting])
+            try applyQuarantine(replacementStageURL)
+            _ = try FileManager.default.replaceItemAt(
+                destinationURL,
+                withItemAt: replacementStageURL
+            )
+            return
+        }
+
+        // Fallback 2: safe staging is unavailable. Decline the overwrite before touching an
+        // existing destination so a failed quarantine can never destroy or corrupt prior bytes.
+        guard !pathExistsOrInaccessible(at: destinationURL) else {
+            throw BlobPayloadError.quarantineFailed(
+                path: destinationURL.path,
+                reason: "Safe staging is unavailable; refusing to overwrite existing file without pre-commit quarantine."
+            )
+        }
+
+        // Destination does not exist yet: `.withoutOverwriting` enforces O_CREAT | O_EXCL so
+        // an existing file can never be clobbered, and cleanup on quarantine failure only
+        // removes the file created here.
+        try data.write(to: destinationURL, options: [.withoutOverwriting])
+        do {
+            try applyQuarantine(destinationURL)
+        } catch {
+            try? FileManager.default.removeItem(at: destinationURL)
+            throw error
         }
     }
 
+    static func defaultWriteSiblingStage(_ data: Data, to stageURL: URL) throws {
+        try data.write(to: stageURL, options: [.withoutOverwriting])
+    }
+
+    static func defaultCreateReplacementDirectory(for destinationURL: URL) throws -> URL {
+        try FileManager.default.url(
+            for: .itemReplacementDirectory,
+            in: .userDomainMask,
+            appropriateFor: destinationURL,
+            create: true
+        )
+    }
+
+    private static func pathExistsOrInaccessible(at url: URL) -> Bool {
+        var st = stat()
+        let lstatResult = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else {
+                errno = EINVAL
+                return -1
+            }
+            return lstat(path, &st)
+        }
+        if lstatResult == 0 {
+            return true
+        }
+        return errno != ENOENT
+    }
+
     private static func isPermissionError(_ error: Error) -> Bool {
-        if let cocoa = error as? CocoaError, cocoa.code == .fileWriteNoPermission {
+        if let cocoa = error as? CocoaError,
+           cocoa.code == .fileWriteNoPermission || cocoa.code == .fileReadNoPermission {
             return true
         }
         if let posix = error as? POSIXError, posix.code == .EPERM || posix.code == .EACCES {
             return true
         }
         let nsError = error as NSError
-        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteNoPermissionError {
+        if nsError.domain == NSCocoaErrorDomain
+            && (nsError.code == NSFileWriteNoPermissionError || nsError.code == NSFileReadNoPermissionError) {
             return true
         }
         if nsError.domain == NSPOSIXErrorDomain
             && (nsError.code == Int(EPERM) || nsError.code == Int(EACCES)) {
             return true
         }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+           underlying.domain == NSPOSIXErrorDomain
+            && (underlying.code == Int(EPERM) || underlying.code == Int(EACCES)) {
+            return true
+        }
         return false
+    }
+
+    private static func isUnsupportedFeatureError(_ error: Error) -> Bool {
+        if let cocoa = error as? CocoaError, cocoa.code == .featureUnsupported {
+            return true
+        }
+        let nsError = error as NSError
+        return nsError.domain == NSCocoaErrorDomain && nsError.code == NSFeatureUnsupportedError
     }
 
     /// Verifies raw blob bytes against a canonical lowercase base32 CIDv1 (`b...`)
