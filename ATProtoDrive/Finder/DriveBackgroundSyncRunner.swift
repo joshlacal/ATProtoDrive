@@ -36,7 +36,11 @@ actor DriveBackgroundSyncRunner {
         vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
         maxConcurrentAccounts: Int = DriveBackgroundSyncRunner.defaultMaxConcurrentAccounts,
         storageFactory: @escaping @Sendable (String) async throws -> any DriveStorage = { did in
-            try await DriveSharedAuthClient.makePersonalStorage(for: did, acquireAuthLock: false)
+            try await DriveSharedAuthClient.makePersonalStorage(
+                for: did,
+                replica: DriveReplica(root: DriveSharedContainer.offlineRootURL(), account: did),
+                acquireAuthLock: false
+            )
         },
         signalDomain: @escaping @Sendable (NSFileProviderDomain) async -> Void = { domain in
             if let manager = NSFileProviderManager(for: domain) {
@@ -77,7 +81,6 @@ actor DriveBackgroundSyncRunner {
         let vaultStore = self.vaultStore
         let storageFactory = self.storageFactory
         let signalDomain = self.signalDomain
-        let syncPaused = config.syncPaused
 
         var outcomes: [AccountSyncOutcome] = []
         outcomes.reserveCapacity(orderedAccounts.count)
@@ -89,12 +92,13 @@ actor DriveBackgroundSyncRunner {
                 guard nextIndex < orderedAccounts.count, !Task.isCancelled else { return }
                 let item = orderedAccounts[nextIndex]
                 nextIndex += 1
+                let accountPaused = config.isPaused(accountDID: item.did)
                 group.addTask {
                     await Self.syncAccount(
                         index: item.index,
                         did: item.did,
                         record: item.record,
-                        syncPaused: syncPaused,
+                        syncPaused: accountPaused,
                         force: force,
                         configStore: configStore,
                         offlineRoot: offlineRoot,
@@ -172,7 +176,13 @@ actor DriveBackgroundSyncRunner {
         }
 
         if syncPaused && !force {
-            let pending = (try? await replica.pendingItemIDs().count) ?? 0
+            let snap = try? await replica.snapshot()
+            let pendingIDs = (try? await replica.pendingItemIDs()) ?? []
+            let transferItems = DriveFileProviderEngine.makeTransferItems(
+                from: snap?.catalog,
+                pendingIDs: pendingIDs,
+                state: .pending
+            )
             let status = DriveDomainSyncStatus(
                 domainID: domainID,
                 accountDID: did,
@@ -180,9 +190,10 @@ actor DriveBackgroundSyncRunner {
                 state: .paused,
                 lastCheckedAt: Date(),
                 lastSyncedAt: priorStatus?.lastSyncedAt,
-                pendingChangesCount: pending,
+                pendingChangesCount: pendingIDs.count,
                 remoteRevision: try? await replica.baseRevision(),
-                localGeneration: try? await replica.snapshot()?.catalog.revision
+                localGeneration: snap?.catalog.revision,
+                transferItems: transferItems
             )
             try? configStore.saveStatus(status)
             return AccountSyncOutcome(index: index, status: status, sawTransientFailure: false)
@@ -269,7 +280,15 @@ actor DriveBackgroundSyncRunner {
         }
     }
 
-    private func nextPollInterval() -> TimeInterval {
+    /// Wakes when a server's limit ends, and not before then if every account is waiting for one.
+    func nextPollInterval(after statuses: [DriveDomainSyncStatus], now: Date = Date()) -> TimeInterval {
+        let ends = statuses.compactMap { $0.state == .limited ? $0.resumesAt : nil }
+        guard let first = ends.min() else { return usualPollInterval() }
+        let left = max(1, first.timeIntervalSince(now))
+        return ends.count == statuses.count ? left : min(usualPollInterval(), left)
+    }
+
+    private func usualPollInterval() -> TimeInterval {
         let base = TimeInterval(configStore.loadConfig().clampedPollIntervalSeconds)
         if consecutiveFailures == 0 { return base }
         let multiplier = min(pow(2.0, Double(consecutiveFailures - 1)), 5.0)
@@ -324,8 +343,7 @@ actor DriveBackgroundSyncRunner {
         defer { stop() }
 
         while !Task.isCancelled {
-            _ = await syncAll(force: false)
-            let interval = nextPollInterval()
+            let interval = await nextPollInterval(after: syncAll(force: false))
             await waitForNextCycle(interval: interval)
         }
     }

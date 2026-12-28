@@ -101,13 +101,10 @@ actor DriveV3TeamDriveStorage: DriveStorage {
     let spaceRef: SpaceRef
     let groupDID: String
     let store: DriveV3Store
-    private let vaultStore: any DriveVaultKeyStore
-    private let journalURL: URL
+    nonisolated var v3Space: String? { spaceRef.uriString() }
 
-    private var cachedState: DriveV3State?
-    private var stagedBlocks: [String: Data] = [:]
-    private var versionContents: [UUID: [DriveV3Content]] = [:]
-    private var blockIndex: [String: (versionID: UUID, size: Int64, blockIndex: Int)] = [:]
+    private let vaultStore: any DriveVaultKeyStore
+    private let backing: DriveV3Storage
 
     init(
         groupDID: String,
@@ -120,218 +117,65 @@ actor DriveV3TeamDriveStorage: DriveStorage {
         self.groupDID = groupDID
         self.spaceRef = space
         self.vaultStore = vaultStore
-        self.store = try DriveV3TeamDriveBridge.makeEncryptedStore(
+        let store = try DriveV3TeamDriveBridge.makeEncryptedStore(
             groupDID: groupDID,
             space: space,
             calls: calls,
             vaultStore: vaultStore,
             marks: marks
         )
+        self.store = store
+        let resolvedJournalURL: URL
         if let journalURL {
-            self.journalURL = journalURL
+            resolvedJournalURL = journalURL
         } else {
             let safeKey = Data(space.uriString().utf8).base64EncodedString()
                 .replacingOccurrences(of: "/", with: "_")
                 .replacingOccurrences(of: "+", with: "-")
-            self.journalURL = FileManager.default.temporaryDirectory
+            resolvedJournalURL = FileManager.default.temporaryDirectory
                 .appendingPathComponent("ATProtoDrive-TeamJournals", isDirectory: true)
                 .appendingPathComponent("\(safeKey).json")
         }
+        let journal = try DriveV3Journal(file: resolvedJournalURL)
+        self.backing = DriveV3Storage(store: store, vaultStore: vaultStore, journal: journal, known: nil)
     }
 
     func createVault(recoveryCode: String) async throws -> DriveCatalog {
-        let state = try await store.create(recoveryCode: recoveryCode)
-        cachedState = state
-        return try await buildCatalog(from: state)
+        try await backing.create(recoveryCode: recoveryCode)
     }
 
     func unlock(recoveryCode: String) async throws {
-        try await store.unlock(recoveryCode: recoveryCode)
-        cachedState = nil
+        try await backing.unlock(with: recoveryCode)
     }
 
     nonisolated func storedRecoveryCode() -> String? {
         vaultStore.recoveryCode(for: spaceRef.uriString())
     }
 
-    func lockLocally() throws {
-        try vaultStore.removeRecoveryCode(for: spaceRef.uriString())
-        cachedState = nil
-        versionContents.removeAll()
-        blockIndex.removeAll()
+    func lockLocally() async throws {
+        try await backing.lockLocally()
     }
 
     func load() async throws -> DriveCatalog {
         try await store.host.checkPolicy()
-        let state = try await store.sync(from: cachedState)
-        cachedState = state
-        return try await buildCatalog(from: state)
+        return try await backing.load()
     }
 
-    func put(_ data: Data, key: String) async throws {
-        guard (1...DriveFormat.blockSize).contains(data.count), DriveFormat.digest(data) == key else {
-            throw DriveError.invalidBlock
-        }
-        stagedBlocks[key] = data
+    func blocks(of version: DriveVersion) async throws -> [String] {
+        try await backing.blocks(of: version)
     }
 
-    func get(_ key: String) async throws -> Data {
-        guard DriveFormat.isDigest(key) else { throw DriveError.invalidBlock }
-        if let staged = stagedBlocks[key] {
-            return staged
-        }
-        if let location = blockIndex[key], let contents = versionContents[location.versionID] {
-            return try await store.block(location.blockIndex, of: contents, size: location.size)
-        }
-        // Reload state once if a block hasn't been indexed yet.
-        _ = try await load()
-        if let location = blockIndex[key], let contents = versionContents[location.versionID] {
-            return try await store.block(location.blockIndex, of: contents, size: location.size)
-        }
-        throw DriveError.invalidBlock
+    func get(_ block: DriveBlock) async throws -> Data {
+        try await backing.get(block)
     }
 
-    func commit(_ catalog: DriveCatalog, replacing revision: Int) async throws {
-        let currentState: DriveV3State
-        if let cachedState {
-            currentState = cachedState
-        } else {
-            currentState = try await store.sync(from: nil)
-        }
-        guard currentState.sequence == revision else { throw DriveError.conflict }
-
-        let journal = try DriveV3Journal(file: journalURL)
-        var putItems: [DriveV3Item] = []
-        var newContents: [DriveV3Sealed] = []
-
-        var existingItems: [UUID: DriveV3Item] = [:]
-        for case .item(let existing) in currentState.entries.values {
-            existingItems[existing.id] = existing
-        }
-
-        for item in catalog.items.values {
-            let existing = existingItems[item.id]
-            let existingVersionsByID = Dictionary(uniqueKeysWithValues: (existing?.versions ?? []).map { ($0.id, $0) })
-
-            var mappedVersions: [DriveV3Version] = []
-            mappedVersions.reserveCapacity(item.versions.count)
-
-            for version in item.versions {
-                if let alreadyStored = existingVersionsByID[version.id] {
-                    mappedVersions.append(alreadyStored)
-                } else {
-                    let blocks = version.blocks
-                    let staged = stagedBlocks
-                    let prepared = try await store.prepare(
-                        version: version.id,
-                        date: version.date,
-                        size: version.size,
-                        reusing: [],
-                        journal: journal,
-                        progress: { _, _ in }
-                    ) { index in
-                        guard index < blocks.count else { throw DriveError.invalidBlock }
-                        let key = blocks[index]
-                        if let data = staged[key] { return data }
-                        return try await self.get(key)
-                    }
-                    mappedVersions.append(prepared.version)
-                    newContents.append(contentsOf: prepared.contents)
-                }
-            }
-
-            let v3Item = DriveV3Item(
-                id: item.id,
-                parent: item.parent,
-                name: item.name,
-                kind: item.kind,
-                created: item.created,
-                modified: item.modified,
-                starred: item.starred,
-                trashedAt: item.trashedAt,
-                versions: mappedVersions
-            )
-            if existing != v3Item {
-                putItems.append(v3Item)
-            }
-        }
-
-        let removedIDs = Set(existingItems.keys).subtracting(catalog.items.keys)
-        var referencedAfter = Set<String>()
-        for item in catalog.items.values {
-            if let existing = existingItems[item.id] {
-                for v in existing.versions where item.versions.contains(where: { $0.id == v.id }) {
-                    for ref in v.content where ref.repo == nil {
-                        referencedAfter.insert(ref.key)
-                    }
-                }
-            }
-        }
-        for content in newContents {
-            referencedAfter.insert(content.key)
-        }
-        let dropContents = Set(currentState.contentDigests.keys).subtracting(referencedAfter)
-
-        let edits = DriveV3Edits(
-            put: putItems,
-            remove: removedIDs,
-            contents: newContents,
-            dropContents: dropContents
-        )
-        let updatedState = try await store.commit(edits, on: currentState)
-        cachedState = updatedState
-        for item in putItems {
-            for version in item.versions {
-                try? await journal.finish(version.id)
-            }
-        }
-        stagedBlocks.removeAll()
-        _ = try await buildCatalog(from: updatedState)
-    }
-
-    private func buildCatalog(from state: DriveV3State) async throws -> DriveCatalog {
-        var catalog = DriveCatalog()
-        for case .item(let v3Item) in state.entries.values {
-            var versions: [DriveVersion] = []
-            versions.reserveCapacity(v3Item.versions.count)
-            for v3Version in v3Item.versions {
-                var blockKeys: [String] = []
-                if v3Version.size > 0 {
-                    let contents: [DriveV3Content]
-                    if let cached = versionContents[v3Version.id] {
-                        contents = cached
-                    } else {
-                        contents = try await store.content(of: v3Version)
-                        versionContents[v3Version.id] = contents
-                    }
-                    var runningIndex = 0
-                    for content in contents {
-                        let count = content.hashes.count / 32
-                        for offset in 0..<count {
-                            let hashSlice = content.hashes.subdata(in: (offset * 32)..<((offset + 1) * 32))
-                            let hex = hashSlice.map { String(format: "%02x", $0) }.joined()
-                            blockKeys.append(hex)
-                            blockIndex[hex] = (versionID: v3Version.id, size: v3Version.size, blockIndex: runningIndex)
-                            runningIndex += 1
-                        }
-                    }
-                }
-                versions.append(DriveVersion(id: v3Version.id, date: v3Version.date, size: v3Version.size, blocks: blockKeys))
-            }
-            var item = DriveItem(
-                id: v3Item.id,
-                parent: v3Item.parent,
-                name: v3Item.name,
-                kind: v3Item.kind,
-                date: v3Item.created,
-                versions: versions
-            )
-            item.modified = v3Item.modified
-            item.starred = v3Item.starred
-            item.trashedAt = v3Item.trashedAt
-            try catalog.insert(item)
-        }
-        return catalog.atRevision(state.sequence)
+    func commit(
+        _ catalog: DriveCatalog,
+        replacing before: DriveCatalog,
+        from source: any DriveReadable,
+        progress: @escaping DriveProgress
+    ) async throws -> DriveCatalog {
+        try await backing.commit(catalog, replacing: before, from: source, progress: progress)
     }
 }
 
@@ -681,7 +525,7 @@ final class DriveV3TeamDriveModel {
         if let existing = storages[key] {
             return existing
         }
-        let calls = DriveV3AccountCalls(account: account)
+        let calls = DriveV3ClientCalls(client: account.client, did: account.id)
         let storage = try DriveV3TeamDriveStorage(
             groupDID: groupDID,
             space: ref,

@@ -19,6 +19,58 @@ struct DriveFinderConfig: Codable, Equatable, Sendable {
     var showMenuBarExtra: Bool = true
     var syncPaused: Bool = false
     var pollIntervalSeconds: Int = 60
+    var pausedAccountDIDs: Set<String> = []
+
+    init(
+        enabledAccountDIDs: Set<String> = [],
+        accountHandles: [String: String] = [:],
+        localDriveEnabled: Bool = false,
+        backgroundSyncEnabled: Bool = true,
+        showMenuBarExtra: Bool = true,
+        syncPaused: Bool = false,
+        pollIntervalSeconds: Int = 60,
+        pausedAccountDIDs: Set<String> = []
+    ) {
+        self.enabledAccountDIDs = enabledAccountDIDs
+        self.accountHandles = accountHandles
+        self.localDriveEnabled = localDriveEnabled
+        self.backgroundSyncEnabled = backgroundSyncEnabled
+        self.showMenuBarExtra = showMenuBarExtra
+        self.syncPaused = syncPaused
+        self.pollIntervalSeconds = pollIntervalSeconds
+        self.pausedAccountDIDs = pausedAccountDIDs
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabledAccountDIDs
+        case accountHandles
+        case localDriveEnabled
+        case backgroundSyncEnabled
+        case showMenuBarExtra
+        case syncPaused
+        case pollIntervalSeconds
+        case pausedAccountDIDs
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        enabledAccountDIDs = try container.decodeIfPresent(Set<String>.self, forKey: .enabledAccountDIDs) ?? []
+        accountHandles = try container.decodeIfPresent([String: String].self, forKey: .accountHandles) ?? [:]
+        localDriveEnabled = try container.decodeIfPresent(Bool.self, forKey: .localDriveEnabled) ?? false
+        backgroundSyncEnabled = try container.decodeIfPresent(Bool.self, forKey: .backgroundSyncEnabled) ?? true
+        showMenuBarExtra = try container.decodeIfPresent(Bool.self, forKey: .showMenuBarExtra) ?? true
+        syncPaused = try container.decodeIfPresent(Bool.self, forKey: .syncPaused) ?? false
+        pollIntervalSeconds = try container.decodeIfPresent(Int.self, forKey: .pollIntervalSeconds) ?? 60
+        pausedAccountDIDs = try container.decodeIfPresent(Set<String>.self, forKey: .pausedAccountDIDs) ?? []
+    }
+
+    func isPaused(accountDID: String?) -> Bool {
+        if syncPaused { return true }
+        if let accountDID {
+            return pausedAccountDIDs.contains(accountDID)
+        }
+        return false
+    }
 
     var clampedPollIntervalSeconds: Int {
         min(max(pollIntervalSeconds, 15), 3600)
@@ -26,6 +78,53 @@ struct DriveFinderConfig: Codable, Equatable, Sendable {
 
     mutating func sanitize() {
         pollIntervalSeconds = clampedPollIntervalSeconds
+    }
+}
+
+enum DriveTransferDirection: String, Codable, Equatable, Hashable, Sendable {
+    case upload
+    case download
+}
+
+enum DriveTransferItemState: String, Codable, Equatable, Hashable, Sendable {
+    case pending
+    case transferring
+    case synced
+    case conflict
+    case failed
+}
+
+struct DriveDomainTransferItem: Codable, Equatable, Hashable, Identifiable, Sendable {
+    let id: String
+    let itemID: UUID?
+    let filename: String
+    let relativePath: String
+    let direction: DriveTransferDirection
+    let byteSize: Int64
+    var state: DriveTransferItemState
+    var errorMessage: String?
+    var updatedAt: Date
+
+    init(
+        id: String? = nil,
+        itemID: UUID? = nil,
+        filename: String,
+        relativePath: String,
+        direction: DriveTransferDirection = .upload,
+        byteSize: Int64 = 0,
+        state: DriveTransferItemState = .pending,
+        errorMessage: String? = nil,
+        updatedAt: Date = Date()
+    ) {
+        self.id = id ?? itemID?.uuidString.lowercased() ?? relativePath
+        self.itemID = itemID
+        self.filename = filename
+        self.relativePath = relativePath
+        self.direction = direction
+        self.byteSize = max(0, byteSize)
+        self.state = state
+        self.errorMessage = errorMessage
+        self.updatedAt = updatedAt
     }
 }
 
@@ -37,6 +136,8 @@ enum DriveSyncHealthState: String, Codable, Equatable, Sendable {
     case conflict
     case vaultLocked
     case authRequired
+    /// The server takes no more requests for now.
+    case limited
     case paused
     case error
 
@@ -49,6 +150,7 @@ enum DriveSyncHealthState: String, Codable, Equatable, Sendable {
         case .conflict: "Needs attention"
         case .vaultLocked: "Unlock required"
         case .authRequired: "Sign in required"
+        case .limited: "Waiting for server"
         case .paused: "Paused"
         case .error: "Sync error"
         }
@@ -63,6 +165,7 @@ enum DriveSyncHealthState: String, Codable, Equatable, Sendable {
         case .conflict: "exclamationmark.icloud"
         case .vaultLocked: "lock.icloud"
         case .authRequired: "person.crop.circle.badge.exclamationmark"
+        case .limited: "hourglass"
         case .paused: "pause.circle"
         case .error: "exclamationmark.triangle"
         }
@@ -70,6 +173,8 @@ enum DriveSyncHealthState: String, Codable, Equatable, Sendable {
 }
 
 struct DriveDomainSyncStatus: Codable, Equatable, Identifiable, Sendable {
+    static let maxSerializedTransferItems = 25
+
     var id: String { domainID }
     let domainID: String
     let accountDID: String?
@@ -81,7 +186,10 @@ struct DriveDomainSyncStatus: Codable, Equatable, Identifiable, Sendable {
     var remoteRevision: Int?
     var localGeneration: Int?
     var lastError: String?
+    /// When the server takes requests again, while `state` is `limited`.
+    var resumesAt: Date?
     var updatedAt: Date
+    var transferItems: [DriveDomainTransferItem]
 
     init(
         domainID: String,
@@ -94,7 +202,9 @@ struct DriveDomainSyncStatus: Codable, Equatable, Identifiable, Sendable {
         remoteRevision: Int? = nil,
         localGeneration: Int? = nil,
         lastError: String? = nil,
-        updatedAt: Date = Date()
+        resumesAt: Date? = nil,
+        updatedAt: Date = Date(),
+        transferItems: [DriveDomainTransferItem] = []
     ) {
         self.domainID = domainID
         self.accountDID = accountDID
@@ -106,7 +216,49 @@ struct DriveDomainSyncStatus: Codable, Equatable, Identifiable, Sendable {
         self.remoteRevision = remoteRevision
         self.localGeneration = localGeneration
         self.lastError = lastError
+        self.resumesAt = resumesAt
         self.updatedAt = updatedAt
+        self.transferItems = Array(transferItems.prefix(Self.maxSerializedTransferItems))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case domainID
+        case accountDID
+        case displayName
+        case state
+        case lastCheckedAt
+        case lastSyncedAt
+        case pendingChangesCount
+        case remoteRevision
+        case localGeneration
+        case lastError
+        case resumesAt
+        case updatedAt
+        case transferItems
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        domainID = try container.decode(String.self, forKey: .domainID)
+        accountDID = try container.decodeIfPresent(String.self, forKey: .accountDID)
+        displayName = try container.decode(String.self, forKey: .displayName)
+        state = try container.decode(DriveSyncHealthState.self, forKey: .state)
+        lastCheckedAt = try container.decodeIfPresent(Date.self, forKey: .lastCheckedAt)
+        lastSyncedAt = try container.decodeIfPresent(Date.self, forKey: .lastSyncedAt)
+        pendingChangesCount = try container.decodeIfPresent(Int.self, forKey: .pendingChangesCount) ?? 0
+        remoteRevision = try container.decodeIfPresent(Int.self, forKey: .remoteRevision)
+        localGeneration = try container.decodeIfPresent(Int.self, forKey: .localGeneration)
+        lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
+        resumesAt = try container.decodeIfPresent(Date.self, forKey: .resumesAt)
+        updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+        let decodedItems = try container.decodeIfPresent([DriveDomainTransferItem].self, forKey: .transferItems) ?? []
+        transferItems = Array(decodedItems.prefix(Self.maxSerializedTransferItems))
+    }
+
+    mutating func boundTransferItems() {
+        if transferItems.count > Self.maxSerializedTransferItems {
+            transferItems = Array(transferItems.prefix(Self.maxSerializedTransferItems))
+        }
     }
 }
 
@@ -259,10 +411,12 @@ struct DriveSharedConfigStore: Sendable {
 
     func saveStatus(_ status: DriveDomainSyncStatus) throws {
         try DiskDriveStorage.makePrivateDirectory(statusDirectory)
-        let url = statusURL(for: status.domainID)
+        var sanitized = status
+        sanitized.boundTransferItems()
+        let url = statusURL(for: sanitized.domainID)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let data = try encoder.encode(status)
+        let data = try encoder.encode(sanitized)
         guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
         try data.write(to: url, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
