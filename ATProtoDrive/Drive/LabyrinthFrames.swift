@@ -25,44 +25,71 @@ enum LabyrinthFrames {
         return magic + Data(salt)
     }
 
-    static func transform(open: Bool, code: String, header: Data, index: UInt64, kind: Kind, input: Data) throws -> Data {
-        let expected = input.count + (open ? -overhead : overhead)
-        guard (1...256).contains(code.utf8.count) else { throw DriveError.invalidCode }
-        guard header.count == 24, expected > 0, expected <= maximum + overhead else { throw DriveError.invalidArchive }
-        var output = Data(count: expected)
-        var secret = Array(code.utf8)
-        defer { secret.withUnsafeMutableBufferPointer { atd_labyrinth_clear($0.baseAddress, $0.count) } }
-        let secretSize = secret.count
-        let written = output.withUnsafeMutableBytes { out in
-            header.withUnsafeBytes { context in
+    /// Session-scoped archive key derived once from a recovery code and 24-byte header.
+    /// Zeroizes and frees the underlying Rust key material on deinitialization.
+    final class Session: @unchecked Sendable {
+        private let raw: OpaquePointer
+
+        init(code: String, header: Data, open: Bool) throws {
+            guard (1...256).contains(code.utf8.count) else { throw open ? DriveError.invalidArchive : DriveError.invalidCode }
+            guard header.count == 24 else { throw DriveError.invalidArchive }
+            var secret = Array(code.utf8)
+            defer { secret.withUnsafeMutableBufferPointer { atd_labyrinth_clear($0.baseAddress, $0.count) } }
+            let secretSize = secret.count
+            let pointer: OpaquePointer? = header.withUnsafeBytes { context in
+                atd_labyrinth_archive_session_new(
+                    &secret, secretSize,
+                    context.bindMemory(to: UInt8.self).baseAddress, context.count
+                )
+            }
+            guard let pointer else { throw open ? DriveError.invalidArchive : DriveError.invalidCode }
+            self.raw = pointer
+        }
+
+        deinit {
+            atd_labyrinth_archive_session_free(raw)
+        }
+
+        func transform(open: Bool, index: UInt64, kind: Kind, input: Data) throws -> Data {
+            let expected = input.count + (open ? -overhead : overhead)
+            guard expected > 0, expected <= maximum + overhead else { throw DriveError.invalidArchive }
+            var output = Data(count: expected)
+            let written = output.withUnsafeMutableBytes { out in
                 input.withUnsafeBytes { source in
-                    atd_labyrinth_frame(open, &secret, secretSize,
-                                        context.bindMemory(to: UInt8.self).baseAddress, context.count, index, kind.rawValue,
-                                        source.bindMemory(to: UInt8.self).baseAddress, source.count,
-                                        out.bindMemory(to: UInt8.self).baseAddress, out.count)
+                    atd_labyrinth_archive_session_frame(
+                        raw, open, index, kind.rawValue,
+                        source.bindMemory(to: UInt8.self).baseAddress, source.count,
+                        out.bindMemory(to: UInt8.self).baseAddress, out.count
+                    )
                 }
             }
+            guard written == expected else { throw open ? DriveError.invalidArchive : DriveError.invalidCode }
+            return output
         }
-        guard written == expected else { throw open ? DriveError.invalidArchive : DriveError.invalidCode }
-        return output
+    }
+
+    static func transform(open: Bool, code: String, header: Data, index: UInt64, kind: Kind, input: Data) throws -> Data {
+        let session = try Session(code: code, header: header, open: open)
+        return try session.transform(open: open, index: index, kind: kind, input: input)
     }
 
     struct Writer {
         let file: FileHandle
-        let code: String
+        private let session: Session
         private let header: Data
         private var index: UInt64 = 0
 
         init(file: FileHandle, code: String) throws {
             self.file = file
-            self.code = code
-            header = try newHeader()
+            let header = try newHeader()
+            self.session = try Session(code: code, header: header, open: false)
+            self.header = header
             try file.write(contentsOf: header)
         }
 
         mutating func write(_ data: Data, as kind: Kind) throws {
             try Task.checkCancellation()
-            let sealed = try transform(open: false, code: code, header: header, index: index, kind: kind, input: data)
+            let sealed = try session.transform(open: false, index: index, kind: kind, input: data)
             var length = UInt32(sealed.count).bigEndian
             try withUnsafeBytes(of: &length) { try file.write(contentsOf: $0) }
             try file.write(contentsOf: sealed)
@@ -82,38 +109,19 @@ enum LabyrinthFrames {
         }
     }
 
-    struct Position: Sendable {
-        let offset: UInt64
-        let index: UInt64
-
-        func after(contentSize: Int) -> Position {
-            Position(offset: offset + UInt64(4 + overhead + contentSize), index: index + 1)
-        }
-    }
-
     struct Reader {
         let file: FileHandle
-        let code: String
         let header: Data
+        private let session: Session
         private var index: UInt64 = 0
 
         init(file: FileHandle, code: String) throws {
             self.file = file
-            self.code = code
             guard let header = try file.read(upToCount: 24), header.count == 24, header.starts(with: magic) else {
                 throw DriveError.unsupportedArchive
             }
             self.header = header
-        }
-
-        func position() throws -> Position {
-            try Position(offset: file.offset(), index: index)
-        }
-
-        mutating func readContent(at position: Position, size: Int) throws -> Data {
-            try file.seek(toOffset: position.offset)
-            index = position.index
-            return try read(.content, expected: size)
+            self.session = try Session(code: code, header: header, open: true)
         }
 
         mutating func read(_ kind: Kind, expected: Int? = nil) throws -> Data {
@@ -123,7 +131,7 @@ enum LabyrinthFrames {
             guard (overhead + 1...maximum + overhead).contains(count),
                   expected == nil || expected == count - overhead,
                   let bytes = try file.read(upToCount: count), bytes.count == count else { throw DriveError.invalidArchive }
-            let data = try transform(open: true, code: code, header: header, index: index, kind: kind, input: bytes)
+            let data = try session.transform(open: true, index: index, kind: kind, input: bytes)
             index += 1
             return data
         }
