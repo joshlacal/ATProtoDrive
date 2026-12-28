@@ -213,13 +213,13 @@ public actor PublicRepositoryService: PublicRepositoryServing {
         )
     }
 
-    public func listRecords(
+    public func listDecodedRecords(
         in repository: ResolvedRepository,
         collection: String,
         cursor: String?,
         limit: Int,
         reverse: Bool
-    ) async throws -> RepositoryRecordPage {
+    ) async throws -> RepositoryDecodedRecordPage {
         let repoIdentifier: ATIdentifier
         do {
             repoIdentifier = try ATIdentifier(string: repository.did)
@@ -249,7 +249,8 @@ public actor PublicRepositoryService: PublicRepositoryServing {
             output: output
         )
 
-        var rows: [RecordRow] = []
+        var records: [PublicDecodedRecord] = []
+        records.reserveCapacity(listOutput.records.count)
         for record in listOutput.records {
             let atURI = record.uri
             guard atURI.authority == repository.did else {
@@ -268,21 +269,49 @@ public actor PublicRepositoryService: PublicRepositoryServing {
                 throw BrowserFailure.invalidIdentifier("Missing record key in URI: \(atURI.description)")
             }
 
-            let json = RecordListModel.formatPrettyJSON(from: record.value)
-            let blobEntries = RecordListModel.extractBlobEntries(from: record.value)
-            let row = RecordRow(
+            records.append(PublicDecodedRecord(
                 uri: atURI.description,
                 collection: collection,
                 rkey: rkey,
                 cid: record.cid.string,
-                json: json,
-                blobEntries: blobEntries,
+                value: record.value,
                 origin: .publicRepository(did: repository.did)
-            )
-            rows.append(row)
+            ))
         }
 
-        return RepositoryRecordPage(records: rows, cursor: listOutput.cursor)
+        return RepositoryDecodedRecordPage(records: records, cursor: listOutput.cursor)
+    }
+
+    public func listRecords(
+        in repository: ResolvedRepository,
+        collection: String,
+        cursor: String?,
+        limit: Int,
+        reverse: Bool
+    ) async throws -> RepositoryRecordPage {
+        let decodedPage = try await listDecodedRecords(
+            in: repository,
+            collection: collection,
+            cursor: cursor,
+            limit: limit,
+            reverse: reverse
+        )
+
+        let rows = decodedPage.records.map { record in
+            let json = RecordListModel.formatPrettyJSON(from: record.value)
+            let blobEntries = RecordListModel.extractBlobEntries(from: record.value)
+            return RecordRow(
+                uri: record.uri,
+                collection: record.collection,
+                rkey: record.rkey,
+                cid: record.cid,
+                json: json,
+                blobEntries: blobEntries,
+                origin: record.origin
+            )
+        }
+
+        return RepositoryRecordPage(records: rows, cursor: decodedPage.cursor)
     }
 
     public func getRecord(

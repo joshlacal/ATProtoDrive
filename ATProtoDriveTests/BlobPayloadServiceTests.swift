@@ -870,4 +870,329 @@ struct BlobPayloadServiceTests {
         #expect(await failRecorder.urls.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: restored.fileURL.path))
     }
+
+    @Test("downloadBlob persists com.apple.quarantine with ATProtoDrive agent metadata and fails closed on quarantine failure")
+    func downloadBlobQuarantinesAndFailsClosed() async throws {
+        let root = try FixtureRoot.make(prefix: "blob-payload-download-quarantine")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let payload = Data("<html><body>untrusted public download</body></html>".utf8)
+        let cid = CID.fromBlob(payload).string
+        let locator = BlobLocator.fixturePublic(cid: cid)
+        let destinationURL = root.appendingPathComponent("download.html", isDirectory: false)
+
+        let service = BlobPayloadService(previewRootDirectory: root) { _, _ in
+            BlobPayloadResponse(data: payload, contentType: "text/html")
+        }
+        let result = try await service.downloadBlob(locator, to: destinationURL)
+        #expect(result.destinationURL == destinationURL)
+        #expect(try Data(contentsOf: destinationURL) == payload)
+
+        let xattrSize = destinationURL.withUnsafeFileSystemRepresentation { path -> Int in
+            guard let path else { return -1 }
+            return getxattr(path, BlobPayloadService.quarantineAttributeName, nil, 0, 0, 0)
+        }
+        #expect(xattrSize > 0)
+        let resourceValues = try destinationURL.resourceValues(forKeys: [.quarantinePropertiesKey])
+        let quarantineProps = try #require(resourceValues.quarantineProperties)
+        #expect(quarantineProps[kLSQuarantineAgentNameKey as String] as? String == "ATProtoDrive")
+
+        // Fail closed for a brand-new destination: no file left behind on disk.
+        let newTargetURL = root.appendingPathComponent("fail-new.html", isDirectory: false)
+        let failingService = BlobPayloadService(
+            previewRootDirectory: root,
+            applyQuarantine: { url in
+                throw BlobPayloadError.quarantineFailed(path: url.path, reason: "injected download failure")
+            },
+            transport: { _, _ in
+                BlobPayloadResponse(data: payload, contentType: "text/html")
+            }
+        )
+        do {
+            _ = try await failingService.downloadBlob(locator, to: newTargetURL)
+            Issue.record("Expected quarantineFailed error for new destination")
+        } catch let error as BlobPayloadError {
+            guard case .quarantineFailed(_, let reason) = error else {
+                Issue.record("Expected quarantineFailed, got \(error)")
+                return
+            }
+            #expect(reason == "injected download failure")
+        }
+        #expect(!FileManager.default.fileExists(atPath: newTargetURL.path))
+
+        // Overwrite safety: if quarantine fails while overwriting an existing file, preserve the existing file.
+        let existingTargetURL = root.appendingPathComponent("existing.html", isDirectory: false)
+        let originalBytes = Data("original safe content".utf8)
+        try originalBytes.write(to: existingTargetURL)
+        do {
+            _ = try await failingService.downloadBlob(locator, to: existingTargetURL)
+            Issue.record("Expected quarantineFailed error for overwrite destination")
+        } catch let error as BlobPayloadError {
+            guard case .quarantineFailed(_, let reason) = error else {
+                Issue.record("Expected quarantineFailed, got \(error)")
+                return
+            }
+            #expect(reason == "injected download failure")
+        }
+        #expect(try Data(contentsOf: existingTargetURL) == originalBytes)
+        let remainingEntries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        #expect(!remainingEntries.contains { $0.hasSuffix(".tmp") })
+    }
+
+    @Test("preserves existing destination file when sibling staging is denied and quarantine fails")
+    func preservesExistingFileWhenSiblingStagingDeniedAndQuarantineFails() throws {
+        let root = try FixtureRoot.make(prefix: "blob-payload-denied-sibling-staging")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let existingURL = root.appendingPathComponent("existing.html", isDirectory: false)
+        let originalBytes = Data("original user file bytes".utf8)
+        let newBytes = Data("<html>untrusted replacement</html>".utf8)
+        try originalBytes.write(to: existingURL)
+
+        let deniedSiblingWriter: BlobPayloadService.SiblingStageWriter = { _, _ in
+            throw POSIXError(.EPERM)
+        }
+
+        // Case 1: Sibling staging is denied, item-replacement staging is available,
+        // and quarantine fails -> replacement stage is cleaned up and original bytes stay intact.
+        let quarantinedURLs = OSAllocatedUnfairLock(initialState: [URL]())
+        let createdReplacementDirs = OSAllocatedUnfairLock(initialState: [URL]())
+        do {
+            try BlobPayloadService.writeVerifiedDataAtomically(
+                newBytes,
+                to: existingURL,
+                applyQuarantine: { url in
+                    quarantinedURLs.withLock { $0.append(url) }
+                    throw BlobPayloadError.quarantineFailed(
+                        path: url.path,
+                        reason: "injected fallback quarantine failure"
+                    )
+                },
+                writeSiblingStage: deniedSiblingWriter,
+                createReplacementDirectory: { destinationURL in
+                    let dir = try FileManager.default.url(
+                        for: .itemReplacementDirectory,
+                        in: .userDomainMask,
+                        appropriateFor: destinationURL,
+                        create: true
+                    )
+                    createdReplacementDirs.withLock { $0.append(dir) }
+                    return dir
+                }
+            )
+            Issue.record("Expected quarantineFailed error when item-replacement quarantine fails")
+        } catch let error as BlobPayloadError {
+            guard case .quarantineFailed(_, let reason) = error else {
+                Issue.record("Expected quarantineFailed, got \(error)")
+                return
+            }
+            #expect(reason == "injected fallback quarantine failure")
+        }
+
+        // Quarantine was attempted on the staged replacement file, never on the live destination.
+        let attempted = quarantinedURLs.withLock { $0 }
+        #expect(attempted.count == 1)
+        #expect(attempted.first?.standardizedFileURL != existingURL.standardizedFileURL)
+        for dir in createdReplacementDirs.withLock({ $0 }) {
+            #expect(!FileManager.default.fileExists(atPath: dir.path))
+        }
+        #expect(FileManager.default.fileExists(atPath: existingURL.path))
+        #expect(try Data(contentsOf: existingURL) == originalBytes)
+
+        // Case 2: Both sibling staging and item-replacement staging are denied while
+        // destination already exists -> overwrite is declined before touching the existing file.
+        let quarantineCalledWhenNoStaging = OSAllocatedUnfairLock(initialState: false)
+        do {
+            try BlobPayloadService.writeVerifiedDataAtomically(
+                newBytes,
+                to: existingURL,
+                applyQuarantine: { url in
+                    quarantineCalledWhenNoStaging.withLock { $0 = true }
+                    throw BlobPayloadError.quarantineFailed(
+                        path: url.path,
+                        reason: "should not reach direct quarantine"
+                    )
+                },
+                writeSiblingStage: deniedSiblingWriter,
+                createReplacementDirectory: { _ in
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+            )
+            Issue.record("Expected quarantineFailed error when safe staging is unavailable for overwrite")
+        } catch let error as BlobPayloadError {
+            guard case .quarantineFailed(let path, _) = error else {
+                Issue.record("Expected quarantineFailed, got \(error)")
+                return
+            }
+            #expect(path == existingURL.path)
+        }
+        #expect(!quarantineCalledWhenNoStaging.withLock { $0 })
+        #expect(FileManager.default.fileExists(atPath: existingURL.path))
+        #expect(try Data(contentsOf: existingURL) == originalBytes)
+
+        // Case 3: Both staging paths denied, destination is brand new, and quarantine fails
+        // -> fail closed and remove the newly created file.
+        let newDestinationURL = root.appendingPathComponent("brand-new.html", isDirectory: false)
+        do {
+            try BlobPayloadService.writeVerifiedDataAtomically(
+                newBytes,
+                to: newDestinationURL,
+                applyQuarantine: { url in
+                    throw BlobPayloadError.quarantineFailed(
+                        path: url.path,
+                        reason: "injected new-file quarantine failure"
+                    )
+                },
+                writeSiblingStage: deniedSiblingWriter,
+                createReplacementDirectory: { _ in
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+            )
+            Issue.record("Expected quarantineFailed error for brand-new destination")
+        } catch let error as BlobPayloadError {
+            guard case .quarantineFailed(_, let reason) = error else {
+                Issue.record("Expected quarantineFailed, got \(error)")
+                return
+            }
+            #expect(reason == "injected new-file quarantine failure")
+        }
+        #expect(!FileManager.default.fileExists(atPath: newDestinationURL.path))
+
+        // Case 4: Denied sibling staging succeeds via item-replacement staging when quarantine succeeds.
+        try BlobPayloadService.writeVerifiedDataAtomically(
+            newBytes,
+            to: existingURL,
+            applyQuarantine: BlobPayloadService.applyQuarantineAttribute(to:),
+            writeSiblingStage: deniedSiblingWriter
+        )
+        #expect(try Data(contentsOf: existingURL) == newBytes)
+        let xattrSize = existingURL.withUnsafeFileSystemRepresentation { path -> Int in
+            guard let path else { return -1 }
+            return getxattr(path, BlobPayloadService.quarantineAttributeName, nil, 0, 0, 0)
+        }
+        #expect(xattrSize > 0)
+    }
+
+    @Test("materializeVerifiedPreview rejects active formats and MIME mismatches for record blobs without writing to disk")
+    func materializeVerifiedPreviewRejectsUnsafeRecordFormats() async throws {
+        let root = try FixtureRoot.make(prefix: "blob-payload-record-preview-reject")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let payload = Data("<svg onload=alert(1)></svg>".utf8)
+        let cid = CID.fromBlob(payload).string
+        let locator = BlobLocator(
+            scope: .permissionedSpace(
+                spaceURI: "at:space/did:plc:space1/com.example.drive/main",
+                writerDID: "did:plc:bob456",
+                accountDID: "did:plc:alice123"
+            ),
+            cid: cid
+        )
+        let service = BlobPayloadService(previewRootDirectory: root)
+
+        let unsafeCases: [(declared: String?, verified: String?, requireServer: Bool, expected: String)] = [
+            ("text/html", "text/html", true, "text/html"),
+            ("image/svg+xml", "image/svg+xml", true, "image/svg+xml"),
+            ("application/zip", "application/zip", true, "application/zip"),
+            ("application/x-sh", "application/x-sh", true, "application/x-sh"),
+            ("application/octet-stream", "application/octet-stream", true, "application/octet-stream"),
+            (nil, nil, true, "unknown"),
+            (nil, nil, false, "unknown"),
+            ("image/png", nil, true, "unknown"),
+            ("image/png", "text/html", true, "text/html"),
+            ("image/png", "application/pdf", true, "application/pdf"),
+            ("text/html", "image/png", true, "text/html")
+        ]
+
+        for testCase in unsafeCases {
+            await #expect(throws: BlobPayloadError.activeFormatDownloadOnly(mimeType: testCase.expected)) {
+                _ = try await service.materializeVerifiedPreview(
+                    for: locator,
+                    data: payload,
+                    declaredMIMEType: testCase.declared,
+                    verifiedContentType: testCase.verified,
+                    requireVerifiedContentType: testCase.requireServer
+                )
+            }
+        }
+
+        let entries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        #expect(entries.isEmpty)
+    }
+
+    @Test("materializeVerifiedPreview materializes allowlisted record previews in 0o700 dir with 0o600 permissions, safe extension, and quarantine")
+    func materializeVerifiedPreviewAllowsSafeRecordFormats() async throws {
+        let root = try FixtureRoot.make(prefix: "blob-payload-record-preview-safe")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let payload = Data("safe record preview text".utf8)
+        let cid = CID.fromBlob(payload).string
+        let locator = BlobLocator(
+            scope: .permissionedSpace(
+                spaceURI: "at:space/did:plc:space1/com.example.drive/main",
+                writerDID: "did:plc:bob456",
+                accountDID: "did:plc:alice123"
+            ),
+            cid: cid
+        )
+
+        let service = BlobPayloadService(previewRootDirectory: root)
+        let preview = try await service.materializeVerifiedPreview(
+            for: locator,
+            data: payload,
+            declaredMIMEType: "text/plain",
+            verifiedContentType: "text/plain; charset=utf-8",
+            requireVerifiedContentType: true
+        )
+
+        #expect(preview.contentType == "text/plain")
+        #expect(preview.fileURL.pathExtension == "txt")
+        #expect(try Data(contentsOf: preview.fileURL) == payload)
+
+        let parentDir = preview.fileURL.deletingLastPathComponent()
+        let dirMode = try FileManager.default.attributesOfItem(atPath: parentDir.path)[.posixPermissions] as? Int
+        let fileMode = try FileManager.default.attributesOfItem(atPath: preview.fileURL.path)[.posixPermissions] as? Int
+        #expect(dirMode == 0o700)
+        #expect(fileMode == 0o600)
+
+        let xattrSize = preview.fileURL.withUnsafeFileSystemRepresentation { path -> Int in
+            guard let path else { return -1 }
+            return getxattr(path, BlobPayloadService.quarantineAttributeName, nil, 0, 0, 0)
+        }
+        #expect(xattrSize > 0)
+        let resourceValues = try preview.fileURL.resourceValues(forKeys: [.quarantinePropertiesKey])
+        let quarantineProps = try #require(resourceValues.quarantineProperties)
+        #expect(quarantineProps[kLSQuarantineAgentNameKey as String] as? String == "ATProtoDrive")
+
+        // Fail closed when quarantine injection fails: no file or per-preview directory remains.
+        let failRoot = try FixtureRoot.make(prefix: "blob-payload-record-preview-qfail")
+        defer { try? FileManager.default.removeItem(at: failRoot) }
+        let failingService = BlobPayloadService(
+            previewRootDirectory: failRoot,
+            applyQuarantine: { url in
+                throw BlobPayloadError.quarantineFailed(path: url.path, reason: "injected record preview failure")
+            }
+        )
+        do {
+            _ = try await failingService.materializeVerifiedPreview(
+                for: locator,
+                data: payload,
+                declaredMIMEType: "text/plain",
+                verifiedContentType: "text/plain",
+                requireVerifiedContentType: true
+            )
+            Issue.record("Expected quarantineFailed error")
+        } catch let error as BlobPayloadError {
+            guard case .quarantineFailed(_, let reason) = error else {
+                Issue.record("Expected quarantineFailed, got \(error)")
+                return
+            }
+            #expect(reason == "injected record preview failure")
+        }
+
+        // Sweep stale preview directories cleans up root contents.
+        BlobPayloadService.sweepStalePreviewDirectories(in: root)
+        let afterSweep = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        #expect(afterSweep.isEmpty)
+    }
 }
