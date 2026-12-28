@@ -356,19 +356,22 @@ public struct ContentBrowserView: View {
                                 session.selectSource(.account(did: accountDID, destination: .spaces))
                             },
                             onAddAccount: {
-                                session.presentOmniPalette(intent: .addAccount)
+                                session.isAddAccountSheetPresented = true
                             }
                         )
                     case .addAccount:
                         ContentUnavailableView {
-                            Label("Add Account", systemImage: "person.badge.plus")
+                            Label("Sign In to ATProto Account", systemImage: "person.badge.plus")
                         } description: {
-                            Text("Sign in with your ATProto account in the Omni-Palette to manage Spaces and records.")
+                            Text("Sign in with your ATProto account to manage My Drive, Spaces, and records.")
                         } actions: {
-                            Button("Add Account…") {
-                                session.presentOmniPalette(intent: .addAccount)
+                            Button("Sign In to ATProto Account…") {
+                                session.isAddAccountSheetPresented = true
                             }
                             .buttonStyle(.borderedProminent)
+                        }
+                        .onAppear {
+                            session.isAddAccountSheetPresented = true
                         }
                     }
                 }
@@ -420,6 +423,12 @@ public struct ContentBrowserView: View {
                 .help("Toggle Inspector (⌥⌘I)")
                 .disabled(!session.supportsInspector)
             }
+        }
+        .sheet(isPresented: $session.isAddAccountSheetPresented) {
+            AddAccountView { did, destination in
+                session.goToLocation(.account(did: did, destination: destination))
+            }
+            .environment(accountStore)
         }
     }
 

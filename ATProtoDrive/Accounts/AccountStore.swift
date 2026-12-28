@@ -479,10 +479,11 @@ public final class AccountStore {
     }
 
     /// Runs the complete interactive OAuth sign-in flow using `ASWebAuthenticationSession`.
+    @discardableResult
     public func signIn(
         handle: String,
         using presenter: any OAuthSessionPresenting = ASWebAuthenticationSessionCoordinator.shared
-    ) async throws {
+    ) async throws -> Account {
         let challenge: OAuthLoginChallenge
         do {
             challenge = try await beginLoginChallenge(handle: handle)
@@ -490,7 +491,7 @@ public final class AccountStore {
             oauthAttemptState = .failed(targetDID: nil, message: Self.userFacingErrorMessage(for: error))
             throw error
         }
-        try await completeInteractiveLogin(challenge: challenge, using: presenter)
+        return try await completeInteractiveLogin(challenge: challenge, using: presenter)
     }
 
     /// Runs the complete interactive OAuth reconnection flow for an existing DID using `ASWebAuthenticationSession`.
@@ -511,10 +512,11 @@ public final class AccountStore {
     /// Presents an already-started OAuth challenge via `presenter` and completes token exchange.
     /// Removes the corresponding `PendingLogin` entry immediately if validation, presentation,
     /// cancellation, or callback handling fails.
+    @discardableResult
     public func completeInteractiveLogin(
         challenge: OAuthLoginChallenge,
         using presenter: any OAuthSessionPresenting = ASWebAuthenticationSessionCoordinator.shared
-    ) async throws {
+    ) async throws -> Account {
         let targetDID = pendingLogins[challenge.state]?.did ?? activeOAuthTargetDID
         let validURL: URL
         do {
@@ -534,8 +536,9 @@ public final class AccountStore {
         } catch {
             // If the callback already completed via .onOpenURL (e.g. after Reopen Browser), treat it as succeeded.
             if case .succeeded(let succeededDID) = oauthAttemptState,
-               targetDID == nil || succeededDID == targetDID {
-                return
+               targetDID == nil || succeededDID == targetDID,
+               let account = account(for: succeededDID) {
+                return account
             }
             cancelPendingLogin(state: challenge.state)
             oauthAttemptState = .failed(targetDID: targetDID, message: Self.userFacingErrorMessage(for: error))
@@ -543,7 +546,7 @@ public final class AccountStore {
         }
 
         do {
-            try await handleCallback(callbackURL)
+            return try await handleCallback(callbackURL)
         } catch {
             cancelPendingLogin(state: challenge.state)
             if case .failed = oauthAttemptState {
@@ -685,7 +688,8 @@ public final class AccountStore {
 
 
     /// Complete OAuth from an `ASWebAuthenticationSession` or custom-scheme callback URL.
-    public func handleCallback(_ url: URL) async throws {
+    @discardableResult
+    public func handleCallback(_ url: URL) async throws -> Account {
         let referenceDate = now()
         let fallbackTargetDID = activeOAuthTargetDID
 
@@ -718,14 +722,14 @@ public final class AccountStore {
         }
 
         do {
-            try await completeLogin(pending: pending, url: url)
+            return try await completeLogin(pending: pending, url: url)
         } catch {
             oauthAttemptState = .failed(targetDID: pending.did, message: Self.userFacingErrorMessage(for: error))
             throw error
         }
     }
 
-    private func completeLogin(pending: PendingLogin, url: URL) async throws {
+    private func completeLogin(pending: PendingLogin, url: URL) async throws -> Account {
         let storedDID: String?
         let storedHandle: String?
         if let oauthCallbackCompleter {
@@ -762,6 +766,7 @@ public final class AccountStore {
         await savePersistedAccounts()
         oauthAttemptState = .succeeded(accountDID: did)
         await onAccountAuthenticated?(did)
+        return account
     }
 
     private func recordAccountMutation(for did: String) {

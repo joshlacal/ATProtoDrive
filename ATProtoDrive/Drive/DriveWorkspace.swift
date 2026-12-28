@@ -82,6 +82,60 @@ enum DriveBannerRecovery: Equatable {
     }
 }
 
+struct DriveUnavailableView: View {
+    let title: String
+    let error: String
+    let account: AccountStore.Account?
+    let session: BrowserSession
+    let onRetry: () -> Void
+
+    @State private var statusModel = AccountStatusModel()
+
+    private var missingCapabilitiesNote: String? {
+        guard let account, let snapshot = statusModel.snapshot(for: account.id) else { return nil }
+        let missing = snapshot.missingSpacesCapabilities
+        guard !missing.isEmpty else { return nil }
+        return "This account’s DID document is missing \(missing.joined(separator: " and ")), which My Drive requires for AT Protocol Spaces."
+    }
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(title, systemImage: "icloud.slash")
+        } description: {
+            VStack(spacing: 8) {
+                if let missingCapabilitiesNote {
+                    Text(missingCapabilitiesNote)
+                        .foregroundStyle(.primary)
+                }
+                Text(error)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 460)
+        } actions: {
+            HStack(spacing: 10) {
+                if let account {
+                    Button("Open Server & Account") {
+                        session.goToLocation(.account(did: account.id, destination: .serverAndAccount))
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                if session.selectedSource != .global(.localDrive) {
+                    Button("Use On My Mac") {
+                        session.goToLocation(.global(.localDrive))
+                    }
+                }
+                Button("Try Again", action: onRetry)
+            }
+        }
+        .task(id: account?.id) {
+            guard let account else { return }
+            await statusModel.load(account: account)
+        }
+    }
+}
+
 struct DriveWorkspace: View {
     @Bindable var session: BrowserSession
     let refreshToken: Int
@@ -385,7 +439,7 @@ struct DriveWorkspace: View {
                     if let problem = model.problem { banner(problem, failed: true) { model.problem = nil } }
                     if model.rolledBack { repairBanner }
                     if let result = model.hiddenResult {
-                        banner(result.title(in: model.catalog, root: location), failed: false, result: result.target) {
+                        banner(result.title(in: model.catalogIndex, root: location), failed: false, result: result.target) {
                             model.dismissResult()
                         }
                     } else if let notice = model.notice {
@@ -404,13 +458,13 @@ struct DriveWorkspace: View {
             } else if model.rolledBack {
                 unloadedRollbackRepairView
             } else if let error = model.problem {
-                ContentUnavailableView {
-                    Label("Drive unavailable", systemImage: "icloud.slash")
-                } description: {
-                    Text(error)
-                } actions: {
-                    Button("Try Again") { Task { await model.load() } }
-                }
+                DriveUnavailableView(
+                    title: "Drive unavailable",
+                    error: error,
+                    account: model.account,
+                    session: session,
+                    onRetry: { Task { await model.load() } }
+                )
             } else {
                 ProgressView(model.waitingLabel ?? "Opening \(location)…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -953,7 +1007,7 @@ struct DriveWorkspace: View {
                 }
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField(searchPrompt, text: $model.query.search)
+                    TextField(searchPrompt, text: $model.searchText)
                         .textFieldStyle(.plain).focused($searching)
                         .accessibilityHint("Press Down Arrow to select the first result.")
                         .onKeyPress(.downArrow, phases: .down) { press in
@@ -967,9 +1021,9 @@ struct DriveWorkspace: View {
                             filesFocused = true
                             return .handled
                         }
-                        .onExitCommand { model.query.search = ""; searching = false }
-                    if !model.query.search.isEmpty {
-                        Button("Clear", systemImage: "xmark.circle.fill") { model.query.search = "" }
+                        .onExitCommand { model.clearSearch(); searching = false }
+                    if !model.searchText.isEmpty {
+                        Button("Clear", systemImage: "xmark.circle.fill") { model.clearSearch() }
                             .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
                     }
                 }
@@ -1118,7 +1172,7 @@ struct DriveWorkspace: View {
                 Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                 Text(model.query.section.rawValue).fontWeight(.medium)
             } else if let folder = model.query.folder.flatMap({ model.catalog.items[$0] }) {
-                let chain = model.catalog.ancestors(of: folder)
+                let chain = model.catalogIndex.ancestors(of: folder)
                 if chain.count > 2 {
                     Menu("…") {
                         ForEach(chain.dropLast(2)) { parent in Button(parent.name) { followBreadcrumb(parent.id) } }
@@ -1398,7 +1452,7 @@ struct DriveFolderPrompt: View {
 
     private var currentPath: String {
         guard let folder = model.query.folder.flatMap({ model.catalog.items[$0] }) else { return "/" }
-        return "/" + (model.catalog.ancestors(of: folder) + [folder]).map(\.name).joined(separator: "/")
+        return "/" + (model.catalogIndex.ancestors(of: folder) + [folder]).map(\.name).joined(separator: "/")
     }
 
     var body: some View {
