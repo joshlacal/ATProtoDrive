@@ -154,6 +154,7 @@ public actor BlobPayloadService {
     public static let quarantineAttributeName = "com.apple.quarantine"
 
     typealias QuarantineApplier = @Sendable (URL) throws -> Void
+    typealias QuarantineChecker = @Sendable (URL) -> Bool
     typealias SiblingStageWriter = @Sendable (Data, URL) throws -> Void
     typealias ReplacementDirectoryProvider = @Sendable (URL) throws -> URL
 
@@ -162,6 +163,7 @@ public actor BlobPayloadService {
     private let allowLocalhostDevelopment: Bool
     private let maxBlobBytes: Int
     private let applyQuarantine: QuarantineApplier
+    private let hasQuarantine: QuarantineChecker
 
     public init(
         previewRootDirectory: URL = BlobPayloadService.defaultPreviewRootDirectory,
@@ -174,6 +176,7 @@ public actor BlobPayloadService {
         self.maxBlobBytes = maxBlobBytes
         self.customTransport = transport
         self.applyQuarantine = BlobPayloadService.applyQuarantineAttribute(to:)
+        self.hasQuarantine = BlobPayloadService.hasQuarantineAttribute(at:)
     }
 
     init(
@@ -181,6 +184,7 @@ public actor BlobPayloadService {
         allowLocalhostDevelopment: Bool = false,
         maxBlobBytes: Int = BlobPayloadService.defaultMaxBlobBytes,
         applyQuarantine: @escaping QuarantineApplier,
+        hasQuarantine: @escaping QuarantineChecker = BlobPayloadService.hasQuarantineAttribute(at:),
         transport: BlobPayloadTransport? = nil
     ) {
         self.previewRootDirectory = previewRootDirectory
@@ -188,6 +192,7 @@ public actor BlobPayloadService {
         self.maxBlobBytes = maxBlobBytes
         self.customTransport = transport
         self.applyQuarantine = applyQuarantine
+        self.hasQuarantine = hasQuarantine
     }
 
     /// Creates a policy-validated, DNS-guarded, redirect-constrained, size-bounded streaming
@@ -501,7 +506,7 @@ public actor BlobPayloadService {
             return nil
         }
 
-        if !Self.hasQuarantineAttribute(at: candidateURL) {
+        if !hasQuarantine(candidateURL) {
             do {
                 try applyQuarantine(candidateURL)
             } catch {
