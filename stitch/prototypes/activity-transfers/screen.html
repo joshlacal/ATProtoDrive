@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Finder — Activity &amp; Durable Transfers</title>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-secondary-fixed-variant": "#004c69",
+            "primary": "#aac7ff",
+            "on-background": "#e2e2e6",
+            "error-container": "#93000a",
+            "on-tertiary-container": "#00320d",
+            "secondary-fixed": "#c4e7ff",
+            "tertiary-container": "#00a73e",
+            "primary-fixed": "#d6e3ff",
+            "on-secondary-fixed": "#001e2c",
+            "on-primary-container": "#002957",
+            "inverse-on-surface": "#2f3034",
+            "on-error": "#690005",
+            "tertiary-fixed": "#6cff82",
+            "surface-container": "#1e2023",
+            "surface-container-lowest": "#0c0e11",
+            "surface-tint": "#aac7ff",
+            "on-surface": "#e2e2e6",
+            "background": "#111317",
+            "surface-container-low": "#1a1c1f",
+            "inverse-surface": "#e2e2e6",
+            "surface": "#111317",
+            "surface-container-highest": "#333538",
+            "inverse-primary": "#005db8",
+            "on-tertiary": "#003910",
+            "surface-dim": "#111317",
+            "secondary-container": "#00a6e0",
+            "error": "#ffb4ab",
+            "outline": "#8b91a0",
+            "surface-bright": "#37393d",
+            "surface-variant": "#333538",
+            "on-secondary": "#00354a",
+            "on-error-container": "#ffdad6",
+            "on-secondary-container": "#00374d",
+            "tertiary": "#47e266",
+            "on-tertiary-fixed": "#002106",
+            "secondary-fixed-dim": "#7bd0ff",
+            "primary-fixed-dim": "#aac7ff",
+            "outline-variant": "#414754",
+            "tertiary-fixed-dim": "#47e266",
+            "on-primary-fixed": "#001b3e",
+            "on-primary-fixed-variant": "#00468d",
+            "on-tertiary-fixed-variant": "#00531a",
+            "primary-container": "#3e90ff",
+            "surface-container-high": "#282a2d",
+            "on-primary": "#003064",
+            "secondary": "#7bd0ff",
+            "on-surface-variant": "#c0c6d6"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xl": "1.5rem",
+            "space-lg": "1rem",
+            "margin": "1rem",
+            "space-sm": "0.5rem",
+            "gutter": "0px",
+            "space-md": "0.75rem",
+            "space-xs": "0.25rem"
+          },
+          "fontFamily": {
+            "mono-sm": ["JetBrains Mono"],
+            "label-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "headline-lg": ["Inter"],
+            "label-lg": ["Inter"],
+            "body-lg": ["Inter"],
+            "label-sm": ["Inter"],
+            "body-sm": ["Inter"],
+            "headline-md": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "body-md": ["Inter"]
+          },
+          "fontSize": {
+            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
+            "label-md": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-sm": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "headline-lg": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-lg": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "label-sm": ["10px", { "lineHeight": "12px", "letterSpacing": "0.04em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-md": ["16px", { "lineHeight": "22px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      user-select: none;
+    }
+    .material-symbols-filled {
+      font-variation-settings: 'FILL' 1, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #333538;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #414754;
+    }
+  </style>
+</head>
+<body class="bg-background text-on-surface antialiased selection:bg-primary-container selection:text-on-primary-container overflow-hidden h-screen w-screen flex items-center justify-center">
+<!-- Desktop Window Frame (1280 x 800) -->
+<div class="w-full h-full max-w-[1280px] max-h-[800px] flex bg-background border border-outline-variant overflow-hidden">
+<!-- Left Sidebar (SideNavBar) -->
+<aside class="bg-surface-container-low dark:bg-surface-container-low border-r border-outline-variant dark:border-outline-variant flex flex-col justify-between h-full p-space-md w-60 shrink-0 select-none">
+<div class="flex flex-col gap-space-lg overflow-y-auto pr-space-xs">
+<!-- macOS Traffic Lights -->
+<div class="flex items-center gap-2 px-space-sm pt-space-xs pb-space-sm">
+<span class="w-3 h-3 rounded-full bg-error-container border border-error/40 inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-surface-container-highest border border-outline-variant inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-tertiary-container/80 border border-tertiary/40 inline-block"></span>
+</div>
+<!-- Section: ON MY MAC -->
+<div class="flex flex-col gap-space-xs">
+<div class="px-space-sm py-space-xs text-label-sm font-label-sm tracking-wider text-on-surface-variant dark:text-on-surface-variant">
+            ON MY MAC
+          </div>
+<nav class="flex flex-col gap-0.5">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">folder</span>
+<span>Files</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">schedule</span>
+<span>Recent</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">star</span>
+<span>Starred</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">delete</span>
+<span>Trash</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">backup</span>
+<span>Backups</span>
+</a>
+<a class="flex items-center justify-between px-space-sm py-1.5 rounded-lg text-body-md font-body-md bg-surface-container-high text-primary dark:text-primary font-medium transition-all duration-150" href="#">
+<div class="flex items-center gap-space-sm">
+<span class="material-symbols-outlined text-[16px]">sync_alt</span>
+<span>Activity</span>
+</div>
+<span class="w-1.5 h-1.5 rounded-full bg-primary-container"></span>
+</a>
+</nav>
+</div>
+<!-- Section: CONNECTED ACCOUNT -->
+<div class="flex flex-col gap-space-xs">
+<div class="px-space-sm py-space-xs text-label-sm font-label-sm tracking-wider text-on-surface-variant dark:text-on-surface-variant">
+            CONNECTED ACCOUNT
+          </div>
+<nav class="flex flex-col gap-0.5">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">cloud</span>
+<span>My Drive</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">group</span>
+<span>Shared with Me</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">dashboard</span>
+<span>Overview</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">public</span>
+<span>Public Records</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">folder_shared</span>
+<span>Public Files</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">workspaces</span>
+<span>Spaces</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">lock</span>
+<span>Private App State</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">cloud_done</span>
+<span>Backups</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">dns</span>
+<span>Server &amp; Account</span>
+</a>
+</nav>
+</div>
+<!-- Section: UTILITIES -->
+<div class="flex flex-col gap-space-xs">
+<div class="px-space-sm py-space-xs text-label-sm font-label-sm tracking-wider text-on-surface-variant dark:text-on-surface-variant">
+            UTILITIES
+          </div>
+<nav class="flex flex-col gap-0.5">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-md font-body-md text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-[16px]">build</span>
+<span>Utilities</span>
+</a>
+</nav>
+</div>
+</div>
+<!-- Sidebar Footer -->
+<div class="pt-space-sm border-t border-outline-variant flex items-center justify-between px-space-sm">
+<div class="flex items-center gap-space-sm">
+<span class="material-symbols-outlined text-[16px] text-tertiary">verified_user</span>
+<span class="text-label-md font-label-md text-on-surface-variant">Labyrinth Daemon</span>
+</div>
+<span class="text-mono-sm font-mono-sm text-on-surface-variant">v2.4.1</span>
+</div>
+</aside>
+<!-- Main Workspace -->
+<main class="flex-1 flex flex-col h-full bg-background min-w-0">
+<!-- Top Toolbar (TopNavBar) -->
+<header class="bg-surface-container dark:bg-surface-container border-b border-outline-variant dark:border-outline-variant flex justify-between items-center w-full px-space-lg h-12 shrink-0">
+<!-- Left: Title -->
+<div class="flex items-center gap-space-md">
+<h1 class="text-headline-sm font-headline-sm font-semibold text-on-surface dark:text-on-surface">Activity</h1>
+<span class="text-label-md font-label-md text-on-surface-variant px-2 py-0.5 rounded bg-surface-container-high border border-outline-variant">Durable Transfers</span>
+</div>
+<!-- Center/Right: Segmented Filter Control -->
+<div aria-label="Filter transfers" class="flex items-center bg-surface-container-lowest border border-outline-variant rounded-lg p-0.5" role="tablist">
+<button class="filter-btn px-3 py-1 rounded text-label-lg font-label-lg bg-surface-container-high text-on-surface transition-all duration-150" data-filter="all" type="button">
+            All
+          </button>
+<button class="filter-btn px-3 py-1 rounded text-label-lg font-label-lg text-on-surface-variant hover:text-on-surface transition-all duration-150" data-filter="active" type="button">
+            Active
+          </button>
+<button class="filter-btn px-3 py-1 rounded text-label-lg font-label-lg text-on-surface-variant hover:text-on-surface transition-all duration-150" data-filter="completed" type="button">
+            Completed
+          </button>
+<button class="filter-btn px-3 py-1 rounded text-label-lg font-label-lg text-on-surface-variant hover:text-on-surface transition-all duration-150" data-filter="failed" type="button">
+            Failed
+          </button>
+</div>
+<!-- Right: Clear Completed Button -->
+<div class="flex items-center gap-space-sm">
+<button class="px-3 py-1.5 rounded-lg border border-outline-variant text-label-lg font-label-lg text-on-surface hover:bg-surface-container-high active:scale-[0.98] transition-all duration-150 flex items-center gap-space-xs" id="clear-completed-btn" type="button">
+<span class="material-symbols-outlined text-[15px]">cleaning_services</span>
+<span>Clear Completed</span>
+</button>
+</div>
+</header>
+<!-- Main Inset Table Area -->
+<div class="flex-1 overflow-y-auto bg-background">
+<!-- Table Header -->
+<div class="grid grid-cols-12 gap-space-md px-space-lg py-2 border-b border-outline-variant bg-surface-container-low text-label-sm font-label-sm text-on-surface-variant uppercase tracking-wider sticky top-0 z-10">
+<div class="col-span-6">Transfer Job</div>
+<div class="col-span-2 text-right">Size</div>
+<div class="col-span-2 text-right">Status / Time</div>
+<div class="col-span-2 text-right">Action</div>
+</div>
+<!-- Transfer Rows Container -->
+<div class="divide-y divide-outline-variant" id="transfer-list">
+<!-- 1. Active Encrypted Backup Export -->
+<div class="transfer-row grid grid-cols-12 gap-space-md items-center px-space-lg py-3.5 hover:bg-surface-container-low transition-colors duration-150" data-status="active">
+<div class="col-span-6 flex items-start gap-space-md min-w-0">
+<div class="w-8 h-8 rounded-lg bg-primary-container/15 border border-primary-container/30 flex items-center justify-center shrink-0 mt-0.5">
+<span class="material-symbols-outlined text-[18px] text-primary">encrypted</span>
+</div>
+<div class="flex flex-col gap-1.5 min-w-0 flex-1">
+<div class="flex items-center gap-space-sm min-w-0">
+<span class="text-body-md font-body-md font-medium text-on-surface truncate">Encrypted Backup Export — Vault_Main_2026-12-27.atdlock</span>
+</div>
+<!-- Progress Bar -->
+<div class="flex items-center gap-space-sm w-full max-w-md">
+<div class="flex-1 h-1.5 bg-surface-container-highest rounded-full overflow-hidden">
+<div class="h-full bg-primary-container rounded-full transition-all duration-300" style="width: 65%;"></div>
+</div>
+<span class="text-mono-sm font-mono-sm text-primary shrink-0">65%</span>
+</div>
+</div>
+</div>
+<div class="col-span-2 text-right">
+<span class="text-mono-md font-mono-md text-on-surface tabular-nums">3.14 GB / 4.82 GB</span>
+</div>
+<div class="col-span-2 text-right">
+<div class="text-body-sm font-body-sm text-primary">In progress</div>
+<div class="text-mono-sm font-mono-sm text-on-surface-variant">2m remaining</div>
+</div>
+<div class="col-span-2 flex justify-end">
+<button class="cancel-btn px-2.5 py-1 rounded-lg border border-outline-variant text-label-lg font-label-lg text-on-surface-variant hover:text-on-surface hover:bg-surface-container-high active:scale-[0.98] transition-all duration-150" type="button">
+                Cancel
+              </button>
+</div>
+</div>
+<!-- 2. Completed CIDv1 SHA-256 Verified Blob Download -->
+<div class="transfer-row grid grid-cols-12 gap-space-md items-center px-space-lg py-3.5 hover:bg-surface-container-low transition-colors duration-150" data-status="completed">
+<div class="col-span-6 flex items-center gap-space-md min-w-0">
+<div class="w-8 h-8 rounded-lg bg-tertiary-container/15 border border-tertiary/30 flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined material-symbols-filled text-[18px] text-tertiary">check_circle</span>
+</div>
+<div class="flex flex-col gap-1 min-w-0">
+<span class="text-body-md font-body-md font-medium text-on-surface truncate">CIDv1 Blob Download — bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xed...</span>
+<div class="flex items-center gap-space-xs">
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-tertiary-container/15 text-tertiary text-label-md font-label-md border border-tertiary/20">
+<span class="material-symbols-outlined text-[12px]">verified</span>
+                    SHA-256 Verified
+                  </span>
+</div>
+</div>
+</div>
+<div class="col-span-2 text-right">
+<span class="text-mono-md font-mono-md text-on-surface tabular-nums">1.42 MB</span>
+</div>
+<div class="col-span-2 text-right">
+<div class="text-body-sm font-body-sm text-tertiary">Completed</div>
+<div class="text-mono-sm font-mono-sm text-on-surface-variant">Today, 14:22:08</div>
+</div>
+<div class="col-span-2 flex justify-end">
+<button class="px-2.5 py-1 rounded-lg border border-outline-variant text-label-lg font-label-lg text-on-surface hover:bg-surface-container-high active:scale-[0.98] transition-all duration-150" type="button">
+                Reveal in Finder
+              </button>
+</div>
+</div>
+<!-- 3. Completed Space Sync Job -->
+<div class="transfer-row grid grid-cols-12 gap-space-md items-center px-space-lg py-3.5 hover:bg-surface-container-low transition-colors duration-150" data-status="completed">
+<div class="col-span-6 flex items-center gap-space-md min-w-0">
+<div class="w-8 h-8 rounded-lg bg-tertiary-container/15 border border-tertiary/30 flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined material-symbols-filled text-[18px] text-tertiary">check_circle</span>
+</div>
+<div class="flex flex-col gap-0.5 min-w-0">
+<span class="text-body-md font-body-md font-medium text-on-surface truncate">Space Sync — eng-core-vault</span>
+<span class="text-body-sm font-body-sm text-on-surface-variant">All objects synchronized with remote state</span>
+</div>
+</div>
+<div class="col-span-2 text-right">
+<span class="text-mono-md font-mono-md text-on-surface tabular-nums">42.8 MB</span>
+</div>
+<div class="col-span-2 text-right">
+<div class="text-body-sm font-body-sm text-tertiary">Completed</div>
+<div class="text-mono-sm font-mono-sm text-on-surface-variant">Today, 13:45:12</div>
+</div>
+<div class="col-span-2 flex justify-end">
+<span class="text-label-md font-label-md text-on-surface-variant">—</span>
+</div>
+</div>
+<!-- 4. Interrupted Transfer -->
+<div class="transfer-row grid grid-cols-12 gap-space-md items-center px-space-lg py-3.5 hover:bg-surface-container-low transition-colors duration-150" data-status="failed">
+<div class="col-span-6 flex items-center gap-space-md min-w-0">
+<div class="w-8 h-8 rounded-lg bg-error-container/30 border border-error/30 flex items-center justify-center shrink-0">
+<span class="material-symbols-outlined text-[18px] text-error">error</span>
+</div>
+<div class="flex flex-col gap-0.5 min-w-0">
+<span class="text-body-md font-body-md font-medium text-on-surface truncate">Interrupted Transfer — Field_Notes_Snapshot.atdlock</span>
+<span class="text-body-sm font-body-sm text-error">Connection reset by peer • Checksum checkpoint saved</span>
+</div>
+</div>
+<div class="col-span-2 text-right">
+<span class="text-mono-md font-mono-md text-on-surface tabular-nums">84.2 MB / 142.6 MB</span>
+</div>
+<div class="col-span-2 text-right">
+<div class="text-body-sm font-body-sm text-error">Interrupted</div>
+<div class="text-mono-sm font-mono-sm text-on-surface-variant">Today, 11:18:04</div>
+</div>
+<div class="col-span-2 flex justify-end">
+<button class="retry-btn px-3 py-1 rounded-lg bg-primary-container text-on-primary-container font-medium text-label-lg font-label-lg hover:opacity-90 active:scale-[0.98] transition-all duration-150" type="button">
+                Retry
+              </button>
+</div>
+</div>
+</div>
+<!-- Empty State (hidden by default) -->
+<div class="hidden flex-col items-center justify-center py-16 text-center" id="empty-state">
+<span class="material-symbols-outlined text-[32px] text-on-surface-variant mb-2">inbox</span>
+<p class="text-body-md font-body-md text-on-surface-variant">No transfer jobs match the selected filter.</p>
+</div>
+</div>
+<!-- Bottom Status Bar -->
+<footer class="h-8 px-space-lg bg-surface-container-low border-t border-outline-variant flex items-center justify-between shrink-0 select-none">
+<div class="text-label-md font-label-md text-on-surface-variant" id="status-summary">
+          4 jobs • 1 active, 2 completed, 1 interrupted
+        </div>
+<div class="flex items-center gap-space-md">
+<div class="flex items-center gap-1.5 text-label-md font-label-md text-tertiary">
+<span class="w-1.5 h-1.5 rounded-full bg-tertiary"></span>
+<span>End-to-End Encrypted</span>
+</div>
+<span class="text-outline-variant">|</span>
+<div class="flex items-center gap-1.5 text-label-md font-label-md text-on-surface-variant">
+<span class="material-symbols-outlined text-[14px]">lan</span>
+<span>Connected: us-west-vault-01</span>
+</div>
+</div>
+</footer>
+</main>
+</div>
+<script>
+    (function () {
+      const filterButtons = document.querySelectorAll('.filter-btn');
+      const rows = document.querySelectorAll('.transfer-row');
+      const emptyState = document.getElementById('empty-state');
+      const clearCompletedBtn = document.getElementById('clear-completed-btn');
+      const statusSummary = document.getElementById('status-summary');
+
+      let currentFilter = 'all';
+
+      function updateView() {
+        let visibleCount = 0;
+        let activeCount = 0;
+        let completedCount = 0;
+        let failedCount = 0;
+
+        rows.forEach(row => {
+          if (row.dataset.removed === 'true') return;
+          const status = row.dataset.status;
+          if (status === 'active') activeCount++;
+          if (status === 'completed') completedCount++;
+          if (status === 'failed') failedCount++;
+
+          if (currentFilter === 'all' || status === currentFilter) {
+            row.classList.remove('hidden');
+            visibleCount++;
+          } else {
+            row.classList.add('hidden');
+          }
+        });
+
+        const total = activeCount + completedCount + failedCount;
+        statusSummary.textContent = `${total} jobs • ${activeCount} active, ${completedCount} completed, ${failedCount} interrupted`;
+
+        if (visibleCount === 0) {
+          emptyState.classList.remove('hidden');
+          emptyState.classList.add('flex');
+        } else {
+          emptyState.classList.add('hidden');
+          emptyState.classList.remove('flex');
+        }
+      }
+
+      filterButtons.forEach(btn => {
+        btn.addEventListener('click', () => {
+          currentFilter = btn.dataset.filter;
+          filterButtons.forEach(b => {
+            b.classList.remove('bg-surface-container-high', 'text-on-surface');
+            b.classList.add('text-on-surface-variant');
+          });
+          btn.classList.add('bg-surface-container-high', 'text-on-surface');
+          btn.classList.remove('text-on-surface-variant');
+          updateView();
+        });
+      });
+
+      clearCompletedBtn.addEventListener('click', () => {
+        rows.forEach(row => {
+          if (row.dataset.status === 'completed') {
+            row.dataset.removed = 'true';
+            row.classList.add('hidden');
+          }
+        });
+        updateView();
+      });
+
+      document.querySelectorAll('.cancel-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const row = btn.closest('.transfer-row');
+          row.dataset.status = 'failed';
+          btn.textContent = 'Retry';
+          btn.classList.remove('cancel-btn', 'border', 'border-outline-variant', 'text-on-surface-variant');
+          btn.classList.add('retry-btn', 'bg-primary-container', 'text-on-primary-container', 'font-medium');
+          updateView();
+        });
+      });
+    })();
+  </script>
+</body></html>
