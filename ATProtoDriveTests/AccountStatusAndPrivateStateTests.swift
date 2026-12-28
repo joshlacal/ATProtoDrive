@@ -308,8 +308,7 @@ struct AccountStatusDiagnosticsTests {
         #expect(parsed == DriveOAuthConfiguration.requestedScopes)
         #expect(parsed == [
             "atproto",
-            "space:blue.catbird.drive.library?authority=*&collection=blue.catbird.drive.vault&collection=blue.catbird.drive.revision&collection=blue.catbird.drive.block&manage=create&manage=update&manage=delete",
-            "space:blue.catbird.drive.share?authority=*&collection=blue.catbird.drive.vault&collection=blue.catbird.drive.revision&collection=blue.catbird.drive.block&manage=create&manage=update&manage=delete",
+            "space:*?authority=*&collection=*&manage=create&manage=update&manage=delete",
             "blob:application/octet-stream"
         ])
 
