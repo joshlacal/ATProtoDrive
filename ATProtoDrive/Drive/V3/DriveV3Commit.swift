@@ -29,7 +29,7 @@ enum DriveV3Batches {
     static let maximumBytes = 900_000
     /// Room for the request itself and the head swap.
     private static let reservedWrites = 2
-    private static let reservedBytes = 2_000
+    private static let reservedBytes = 4_000
 
     static func plan(_ edits: DriveV3Edits, on state: DriveV3State, _ keys: DriveV3Keys) throws -> [DriveV3Batch] {
         var parents = state.entries.mapValues { entry -> UUID? in
@@ -164,6 +164,49 @@ extension DriveV3Store {
         return state
     }
 
+    /// Makes an older copy current again. Its next head goes one past what this Mac has seen, and nothing else changes.
+    /// Throws `.conflict` when the server no longer has that copy.
+    func accept(_ older: DriveV3State) async throws -> DriveV3State {
+        let keys = try await keys()
+        var next = older
+        next.sequence = try mark(ahead: older).sequence + 1
+        let digest = older.mark.digest
+        next.history = older.history.adding(digest, at: older.sequence, next: next.sequence)
+        let head = DriveV3Head(sequence: next.sequence, count: next.hashes.count, digest: digest, commit: UUID(), history: next.history)
+        let sealed = try DriveV3Codec.seal(head, keys)
+        try await host.checkPolicy()
+        do {
+            try await host.apply([.delete(.head, key: DriveV3Codec.headKey(older.sequence)), .create(.head, key: sealed.key, sealed.record)])
+        } catch {
+            // The answer may be lost, or the reason unnamed.
+            try Task.checkCancellation()
+            let found: DriveV3Head?
+            do { found = try await currentHead(keys) } catch _ { throw error }
+            if found?.commit != head.commit {
+                throw found?.sequence == older.sequence && found?.digest == head.digest ? error : DriveError.conflict
+            }
+        }
+        try marks.advance(to: DriveV3Mark(sequence: next.sequence, digest: head.digest), for: space)
+        return next
+    }
+
+    /// Deletes contents that this Mac has seen unused for a week, such as those of an upload that never finished.
+    /// The deletion moves the head, so it fails if another Mac starts using one meanwhile.
+    func removeUnused(on state: DriveV3State, seen: inout [String: Date], now: Date) async throws -> DriveV3State {
+        // An item this app can't read may use any of them.
+        guard state.newerItems == 0 else { return state }
+        let used = state.contentDigests
+        let unused = Set(try await host.list(.content, values: false).map(\.key)).filter { used[$0] == nil }
+        // A date from a clock that ran ahead must not delay this.
+        let known = seen
+        seen = Dictionary(uniqueKeysWithValues: unused.map { ($0, min(known[$0] ?? now, now)) })
+        let old = Set(seen.filter { now.timeIntervalSince($0.value) >= 7 * 24 * 60 * 60 }.keys)
+        guard !old.isEmpty else { return state }
+        let next = try await commit(DriveV3Edits(put: [], remove: [], contents: [], dropContents: old), on: state)
+        for key in old { seen[key] = nil }
+        return next
+    }
+
     private func store(_ batch: DriveV3Batch, on state: DriveV3State, _ keys: DriveV3Keys) async throws -> DriveV3State {
         // A batch that moves the head fails by itself when the head has moved.
         if !batch.movesHead { try await requireCurrent(state) }
@@ -221,6 +264,7 @@ extension DriveV3Store {
         guard batch.movesHead else { return (state, nil) }
         var next = state
         next.sequence += 1
+        next.history = state.history.adding(state.mark.digest, at: state.sequence, next: next.sequence)
         for sealed in batch.sealed {
             // Read back what other Macs will see, such as dates in whole milliseconds.
             let (entry, hash) = try DriveV3Codec.entry(sealed.record, key: sealed.key, keys)
@@ -233,7 +277,7 @@ extension DriveV3Store {
         }
         let head = DriveV3Head(
             sequence: next.sequence, count: next.hashes.count,
-            digest: DriveV3Codec.stateDigest(next.hashes), commit: UUID()
+            digest: DriveV3Codec.stateDigest(next.hashes), commit: UUID(), history: next.history
         )
         return try (next, (head, DriveV3Codec.seal(head, keys)))
     }

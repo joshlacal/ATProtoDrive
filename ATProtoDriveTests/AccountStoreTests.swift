@@ -26,7 +26,6 @@ struct AccountStoreTests {
         #expect(AccountStore.publicClientId == "https://atprotodrive.catbird.blue/public-client-metadata.json")
         #expect(AccountStore.cabBackendURL == URL(string: "https://atprotodrive.catbird.blue")!)
         #expect(AccountStore.redirectUri == "blue.catbird.atprotodrive:/callback")
-        #expect(AccountStore.scope == "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete")
 
         // Private-use URI scheme redirect URI for discoverable client metadata must be the FQDN reversed
         let cabHost = try #require(URL(string: AccountStore.cabClientId)?.host)
@@ -39,6 +38,26 @@ struct AccountStoreTests {
 
         #expect(redirectScheme == expectedScheme)
         #expect(redirectScheme == publicExpectedScheme)
+    }
+
+    @Test func bothSignInPathsAskForTheSameScope() {
+        let wanted = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete blob:application/octet-stream"
+        #expect(AccountStore.scope == wanted)
+        #expect(DriveSharedAuthClient.scope == wanted)
+    }
+
+    @Test func grantsDecideWhetherDriveCanUpload() {
+        let asked = Set(AccountStore.scope.split(separator: " ").map(String.init))
+        #expect(DriveSharedAuthClient.canUpload(asked))
+        #expect(DriveSharedAuthClient.canUpload(["atproto", "blob:*/*"]))
+        #expect(!DriveSharedAuthClient.canUpload(asked.filter { !$0.hasPrefix("blob:") }))
+        #expect(!DriveSharedAuthClient.canUpload(["atproto", "blob:image/*"]))
+        // Sessions from before Petrel kept the grants.
+        #expect(!DriveSharedAuthClient.canUpload([]))
+    }
+
+    @MainActor @Test func anUnknownAccountCannotUpload() async {
+        #expect(await !AccountStore().canUpload("did:plc:nobody"))
     }
 
     @MainActor

@@ -96,7 +96,6 @@ struct DriveWorkspace: View {
     @State var compactControls = false
     @State var lastSelection: UUID?
     @State var selectionAnchor: UUID?
-    @State private var encryptOnSetup = true
     @State private var setupRecoveryCode: LabyrinthRecoveryCode?
     @State private var setupChallenge: LabyrinthRecoveryVerificationChallenge?
     @State private var setupFirstAnswer = ""
@@ -204,6 +203,7 @@ struct DriveWorkspace: View {
                 model.clearPreview()
                 if model.busy == "Preparing preview" { model.cancel() }
             }
+            .confirmsDeletion(model, active: model.dialog == nil && !model.isShowingStorageLens)
             .sheet(item: $model.dialog) { dialog in
                 if case .goToFolder = dialog {
                     DriveFolderPrompt(model: model, location: location) { folder in
@@ -309,8 +309,8 @@ struct DriveWorkspace: View {
         VStack(spacing: 0) {
             if model.loaded {
                 if model.isShowingStorageLens {
-                    if let problem = model.problem { banner(problem, failed: true) }
-                    if let notice = model.notice { banner(notice, failed: false) }
+                    if let problem = model.problem { banner(problem, failed: true) { model.problem = nil } }
+                    if let notice = model.notice { banner(notice, failed: false) { model.notice = nil } }
                     DriveStorageLensView(
                         model: model,
                         location: model.readOnly ? "Shared copy" : location,
@@ -325,12 +325,17 @@ struct DriveWorkspace: View {
                 } else {
                     fileToolbar
                     Divider()
-                    if let problem = model.problem { banner(problem, failed: true) }
+                    if let problem = model.problem { banner(problem, failed: true) { model.problem = nil } }
+                    if model.rolledBack { repairBanner }
                     if let result = model.hiddenResult {
-                        banner(result.title(in: model.catalog, root: location), failed: false, result: result.target)
+                        banner(result.title(in: model.catalog, root: location), failed: false, result: result.target) {
+                            model.dismissResult()
+                        }
                     } else if let notice = model.notice {
-                        banner(notice, failed: false)
+                        banner(notice, failed: false) { model.notice = nil }
                     }
+                    if let note = model.droppedNote { banner(note, failed: true) { Task { await model.dismissDropped() } } }
+                    if let note = model.newerItemsNote { banner(note, failed: true, dismiss: nil) }
                     workspaceContent
                     Divider()
                     statusBar
@@ -339,6 +344,8 @@ struct DriveWorkspace: View {
                 unlockView
             } else if model.setupRequired {
                 setup
+            } else if model.rolledBack {
+                DriveRepairView(model: model).frame(maxHeight: .infinity)
             } else if let error = model.problem {
                 ContentUnavailableView {
                     Label("Drive unavailable", systemImage: "icloud.slash")
@@ -348,7 +355,7 @@ struct DriveWorkspace: View {
                     Button("Try Again") { Task { await model.load() } }
                 }
             } else {
-                ProgressView("Opening \(location)…").frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView(model.waitingLabel ?? "Opening \(location)…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
     }
@@ -414,7 +421,7 @@ struct DriveWorkspace: View {
     }
 
     private func prepareSetupRecoveryCode() {
-        guard encryptOnSetup, setupRecoveryCode == nil else { return }
+        guard setupRecoveryCode == nil else { return }
         do {
             let raw = try DriveSpaceCipher.generateRecoveryCode()
             guard let parsed = LabyrinthRecoveryCode.parse(raw),
@@ -460,7 +467,7 @@ struct DriveWorkspace: View {
     private func submitEncryptedSetup() {
         guard let code = setupRecoveryCode, canCreateEncryptedSetup, model.busy == nil else { return }
         let canonical = code.canonicalV2Code
-        model.createPersonal(encrypted: true, recoveryCode: canonical)
+        model.createPersonal(recoveryCode: canonical)
     }
 
     private var unlockView: some View {
@@ -537,8 +544,8 @@ struct DriveWorkspace: View {
                 VStack(spacing: 20) {
                     VStack(spacing: 14) {
                         LabyrinthVaultEmblem(
-                            systemImage: encryptOnSetup ? "lock.shield.fill" : "icloud.fill",
-                            accent: encryptOnSetup ? .indigo : .accentColor
+                            systemImage: "lock.shield.fill",
+                            accent: .indigo
                         )
                         VStack(spacing: 6) {
                             Text("Set up My Drive")
@@ -550,39 +557,14 @@ struct DriveWorkspace: View {
                                 .frame(maxWidth: 400)
                         }
                     }
-                    VStack(spacing: 10) {
-                        Picker("Storage protection", selection: $encryptOnSetup) {
-                            Text("End-to-end encrypted with Labyrinth").tag(true)
-                            Text("Standard Space storage").tag(false)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .disabled(model.busy != nil)
-                        .onChange(of: encryptOnSetup) { _, encrypted in
-                            model.problem = nil
-                            if encrypted {
-                                prepareSetupRecoveryCode()
-                            } else {
-                                setupRecoveryCode = nil
-                                setupChallenge = nil
-                                setupFirstAnswer = ""
-                                setupSecondAnswer = ""
-                                setupHasRecordedCard = false
-                            }
-                        }
 
-                        Text(
-                            encryptOnSetup
-                                ? "Every file, folder name, version, and index revision is encrypted before upload. Save the generated recovery card separately — losing it can make your drive unrecoverable."
-                                : "Standard Space files are readable by your hosting server."
-                        )
+                    Text("Files, folder names and versions are encrypted on this Mac before they are uploaded. You need a recovery code to open your drive on another device. If you lose the code and this Mac, nobody can recover your files.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                         .fixedSize(horizontal: false, vertical: true)
-                    }
 
-                    if encryptOnSetup, let code = setupRecoveryCode, let challenge = setupChallenge {
+                    if let code = setupRecoveryCode, let challenge = setupChallenge {
                         LabyrinthRecoveryCardView(
                             code: code,
                             challenge: challenge,
@@ -609,11 +591,11 @@ struct DriveWorkspace: View {
                     }
 
                     VStack(spacing: 12) {
-                        if let label = model.busy {
+                        if let label = model.busyLabel {
                             ProgressView(label).controlSize(.small)
-                        } else if encryptOnSetup {
+                        } else {
                             if setupRecoveryCode != nil {
-                                Button("Create Encrypted My Drive") {
+                                Button("Create My Drive") {
                                     submitEncryptedSetup()
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -624,17 +606,6 @@ struct DriveWorkspace: View {
                                 }
                                 .buttonStyle(.borderedProminent)
                             }
-                            Button("Refresh") {
-                                Task { await model.load() }
-                            }
-                            .buttonStyle(.plain)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                        } else {
-                            Button("Create Personal Space") {
-                                model.createPersonal(encrypted: false)
-                            }
-                            .buttonStyle(.borderedProminent)
                             Button("Refresh") {
                                 Task { await model.load() }
                             }
@@ -653,14 +624,12 @@ struct DriveWorkspace: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .windowBackgroundColor))
         .onAppear {
-            if encryptOnSetup {
-                prepareSetupRecoveryCode()
-            }
+            prepareSetupRecoveryCode()
         }
         .onDisappear { clearTransientVaultBuffers() }
     }
 
-    private func banner(_ message: String, failed: Bool, result: DriveItem? = nil) -> some View {
+    private func banner(_ message: String, failed: Bool, result: DriveItem? = nil, dismiss: (() -> Void)?) -> some View {
         let recovery = result == nil ? DriveBannerRecovery.resolve(
             message: message,
             failed: failed,
@@ -697,12 +666,23 @@ struct DriveWorkspace: View {
                     .fixedSize()
                 }
             }
-            Button("Dismiss", systemImage: "xmark") {
-                if failed { model.problem = nil }
-                else if result != nil { model.dismissResult() }
-                else { model.notice = nil }
+            if let dismiss {
+                Button("Dismiss", systemImage: "xmark", action: dismiss)
+                    .labelStyle(.iconOnly).buttonStyle(.plain)
             }
-            .labelStyle(.iconOnly).buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 8)
+        .background(.quaternary.opacity(0.5))
+    }
+
+    private var repairBanner: some View {
+        HStack {
+            Image(systemName: "exclamationmark.circle").foregroundStyle(.orange)
+            Text("Your server has an older copy of this drive. "
+                + (model.offlineStatus == nil ? "Changes can't be saved until it is repaired." : "Syncing is paused. Your offline copy hasn't changed."))
+                .lineLimit(3)
+            Spacer()
+            Button("Repair…") { model.dialog = .repair }.disabled(model.busy != nil)
         }
         .padding(.horizontal, 16).padding(.vertical, 8)
         .background(.quaternary.opacity(0.5))
@@ -900,6 +880,10 @@ struct DriveWorkspace: View {
                                 model.movePopoverPresented = false
                             }
                         }
+                }
+                if model.query.section == .trash, model.canDelete {
+                    Button("Empty Trash…", systemImage: "trash") { model.deletion = model.trashDeletion }
+                        .disabled(model.trashCount == 0 || model.busy != nil)
                 }
                 Menu {
                     Picker("Type", selection: $model.query.filter) {

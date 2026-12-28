@@ -36,7 +36,11 @@ actor DriveBackgroundSyncRunner {
         vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
         maxConcurrentAccounts: Int = DriveBackgroundSyncRunner.defaultMaxConcurrentAccounts,
         storageFactory: @escaping @Sendable (String) async throws -> any DriveStorage = { did in
-            try await DriveSharedAuthClient.makePersonalStorage(for: did, acquireAuthLock: false)
+            try await DriveSharedAuthClient.makePersonalStorage(
+                for: did,
+                replica: DriveReplica(root: DriveSharedContainer.offlineRootURL(), account: did),
+                acquireAuthLock: false
+            )
         },
         signalDomain: @escaping @Sendable (NSFileProviderDomain) async -> Void = { domain in
             if let manager = NSFileProviderManager(for: domain) {
@@ -276,7 +280,15 @@ actor DriveBackgroundSyncRunner {
         }
     }
 
-    private func nextPollInterval() -> TimeInterval {
+    /// Wakes when a server's limit ends, and not before then if every account is waiting for one.
+    func nextPollInterval(after statuses: [DriveDomainSyncStatus], now: Date = Date()) -> TimeInterval {
+        let ends = statuses.compactMap { $0.state == .limited ? $0.resumesAt : nil }
+        guard let first = ends.min() else { return usualPollInterval() }
+        let left = max(1, first.timeIntervalSince(now))
+        return ends.count == statuses.count ? left : min(usualPollInterval(), left)
+    }
+
+    private func usualPollInterval() -> TimeInterval {
         let base = TimeInterval(configStore.loadConfig().clampedPollIntervalSeconds)
         if consecutiveFailures == 0 { return base }
         let multiplier = min(pow(2.0, Double(consecutiveFailures - 1)), 5.0)
@@ -331,8 +343,7 @@ actor DriveBackgroundSyncRunner {
         defer { stop() }
 
         while !Task.isCancelled {
-            _ = await syncAll(force: false)
-            let interval = nextPollInterval()
+            let interval = await nextPollInterval(after: syncAll(force: false))
             await waitForNextCycle(interval: interval)
         }
     }

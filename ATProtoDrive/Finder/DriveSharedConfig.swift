@@ -136,6 +136,8 @@ enum DriveSyncHealthState: String, Codable, Equatable, Sendable {
     case conflict
     case vaultLocked
     case authRequired
+    /// The server takes no more requests for now.
+    case limited
     case paused
     case error
 
@@ -148,6 +150,7 @@ enum DriveSyncHealthState: String, Codable, Equatable, Sendable {
         case .conflict: "Needs attention"
         case .vaultLocked: "Unlock required"
         case .authRequired: "Sign in required"
+        case .limited: "Waiting for server"
         case .paused: "Paused"
         case .error: "Sync error"
         }
@@ -162,6 +165,7 @@ enum DriveSyncHealthState: String, Codable, Equatable, Sendable {
         case .conflict: "exclamationmark.icloud"
         case .vaultLocked: "lock.icloud"
         case .authRequired: "person.crop.circle.badge.exclamationmark"
+        case .limited: "hourglass"
         case .paused: "pause.circle"
         case .error: "exclamationmark.triangle"
         }
@@ -182,6 +186,8 @@ struct DriveDomainSyncStatus: Codable, Equatable, Identifiable, Sendable {
     var remoteRevision: Int?
     var localGeneration: Int?
     var lastError: String?
+    /// When the server takes requests again, while `state` is `limited`.
+    var resumesAt: Date?
     var updatedAt: Date
     var transferItems: [DriveDomainTransferItem]
 
@@ -196,6 +202,7 @@ struct DriveDomainSyncStatus: Codable, Equatable, Identifiable, Sendable {
         remoteRevision: Int? = nil,
         localGeneration: Int? = nil,
         lastError: String? = nil,
+        resumesAt: Date? = nil,
         updatedAt: Date = Date(),
         transferItems: [DriveDomainTransferItem] = []
     ) {
@@ -209,6 +216,7 @@ struct DriveDomainSyncStatus: Codable, Equatable, Identifiable, Sendable {
         self.remoteRevision = remoteRevision
         self.localGeneration = localGeneration
         self.lastError = lastError
+        self.resumesAt = resumesAt
         self.updatedAt = updatedAt
         self.transferItems = Array(transferItems.prefix(Self.maxSerializedTransferItems))
     }
@@ -224,6 +232,7 @@ struct DriveDomainSyncStatus: Codable, Equatable, Identifiable, Sendable {
         case remoteRevision
         case localGeneration
         case lastError
+        case resumesAt
         case updatedAt
         case transferItems
     }
@@ -240,6 +249,7 @@ struct DriveDomainSyncStatus: Codable, Equatable, Identifiable, Sendable {
         remoteRevision = try container.decodeIfPresent(Int.self, forKey: .remoteRevision)
         localGeneration = try container.decodeIfPresent(Int.self, forKey: .localGeneration)
         lastError = try container.decodeIfPresent(String.self, forKey: .lastError)
+        resumesAt = try container.decodeIfPresent(Date.self, forKey: .resumesAt)
         updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
         let decodedItems = try container.decodeIfPresent([DriveDomainTransferItem].self, forKey: .transferItems) ?? []
         transferItems = Array(decodedItems.prefix(Self.maxSerializedTransferItems))

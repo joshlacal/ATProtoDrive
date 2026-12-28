@@ -52,11 +52,40 @@ struct DriveV3RecordsTests {
     }
 
     @Test func aHeadMustMatchItsNumber() throws {
-        let head = DriveV3Head(sequence: 42, count: 3, digest: Data(repeating: 1, count: 32), commit: UUID())
+        let head = DriveV3Head(sequence: 42, count: 3, digest: Data(repeating: 1, count: 32), commit: UUID(),
+                               history: DriveV3History().adding(Data(repeating: 2, count: 32), at: 7, next: 42))
         let sealed = try DriveV3Codec.seal(head, keys)
         #expect(sealed.key == "000000000042")
         #expect(try DriveV3Codec.head(sealed.record, key: sealed.key, keys) == head)
         #expect(throws: DriveError.invalidData) { try DriveV3Codec.head(sealed.record, key: "000000000043", keys) }
+    }
+
+    @Test func aHistoryTellsWhatAHeadIncludes() throws {
+        func digest(_ number: Int, _ branch: UInt8 = 0) -> Data { Data([branch, UInt8(number & 255), UInt8(number >> 8)] + Array(repeating: 0, count: 29)) }
+        func go(_ history: DriveV3History, _ from: Int, _ to: Int, _ branch: UInt8 = 0) -> DriveV3History {
+            (from..<to).reduce(history) { $0.adding(digest($1, branch), at: $1, next: $1 + 1) }
+        }
+        let ninety = go(.init(), 1, 90)
+        #expect(ninety.includes(89, digest: digest(89), before: 90) && ninety.includes(90, digest: digest(90), before: 90))
+        #expect(!ninety.includes(89, digest: digest(89, 1), before: 90))
+        // Too long ago to tell.
+        #expect(ninety.includes(3, digest: digest(3, 1), before: 90))
+
+        // Restored at 50, repaired by a Mac that had seen 90.
+        let repaired = go(.init(), 1, 50).adding(digest(50), at: 50, next: 91)
+        #expect(repaired.includes(50, digest: digest(50), before: 91) && repaired.includes(49, digest: digest(49), before: 91))
+        for lost in [51, 89, 90] { #expect(!repaired.includes(lost, digest: digest(lost), before: 91)) }
+        let later = go(repaired, 91, 400)
+        #expect(!later.includes(70, digest: digest(70), before: 400) && !later.includes(90, digest: nil, before: 400))
+        #expect(later.includes(50, digest: digest(50), before: 400) && later.includes(91, digest: digest(91), before: 400))
+        #expect(later.isValid && later.recent.count == 384)
+
+        // Restored at 50, and a Mac that had seen no more than that carried on.
+        let unnoticed = go(go(.init(), 1, 50), 50, 95, 1)
+        #expect(!unnoticed.includes(90, digest: digest(90), before: 95) && unnoticed.includes(49, digest: digest(49), before: 95))
+
+        let many = (0..<20).reduce(DriveV3History()) { $0.adding(digest($1), at: $1 * 10 + 1, next: $1 * 10 + 11) }
+        #expect(many.isValid && many.rewinds.count == 16 && !many.includes(5, digest: nil, before: 1_000))
     }
 
     @Test func stateDigestIgnoresOrderAndSeesEveryChange() {

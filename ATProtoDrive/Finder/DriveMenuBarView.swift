@@ -506,7 +506,7 @@ struct DriveMenuBarView: View {
         switch state {
         case .upToDate: .green
         case .syncing, .pendingUpload: .accentColor
-        case .offline, .paused: .secondary
+        case .offline, .limited, .paused: .secondary
         case .conflict, .vaultLocked, .authRequired: .orange
         case .error: .red
         }

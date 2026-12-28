@@ -167,7 +167,14 @@ struct DriveInspector: View {
     @ViewBuilder private var selectionActions: some View {
         if model.query.section == .trash {
             if !model.readOnly {
-                Button("Restore Selection", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
+                VStack(alignment: .leading, spacing: 10) {
+                    Button("Restore Selection", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
+                    if model.canDelete, !model.selection.isEmpty {
+                        Button("Delete Permanently…", systemImage: "trash", role: .destructive) {
+                            model.deletion = .items(model.selection)
+                        }
+                    }
+                }
             }
         } else {
             VStack(alignment: .leading, spacing: 10) {
@@ -359,7 +366,14 @@ struct DriveItemDetails: View {
         if !trash {
             actions(showCurrent: placement == .belowPreview)
         } else if !model.readOnly {
-            Button("Restore", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
+            VStack(alignment: .leading, spacing: 10) {
+                Button("Restore", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
+                if model.canDelete {
+                    Button("Delete Permanently…", systemImage: "trash", role: .destructive) {
+                        model.deletion = .items([item.id])
+                    }
+                }
+            }
         }
         Divider()
         VStack(spacing: 10) {

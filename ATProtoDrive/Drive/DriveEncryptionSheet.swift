@@ -83,12 +83,12 @@ struct DriveEncryptionSheet: View {
         .interactiveDismissDisabled(model.busy != nil)
         .task {
             descriptor = try? await model.spaceStorage?.encryptionDescriptor()
-            hasStoredKeychainCode = model.storedRecoveryCode() != nil
+            hasStoredKeychainCode = await model.storedRecoveryCode() != nil
         }
         .onChange(of: model.isEncrypted) { _, encrypted in
             if encrypted {
                 clearPendingUpgradeBuffers()
-                hasStoredKeychainCode = model.storedRecoveryCode() != nil
+                Task { hasStoredKeychainCode = await model.storedRecoveryCode() != nil }
             }
         }
         .onDisappear {
@@ -179,7 +179,7 @@ struct DriveEncryptionSheet: View {
         Text("Every file, folder name, version history entry, and catalog revision stored in your personal Space is encrypted on this Mac before upload using Labyrinth v1.1 (AES-256-DNDK-GCM) with keyed record identifiers.")
             .foregroundStyle(.secondary)
 
-        if let space = model.spaceStorage {
+        if let space = model.cloud {
             VStack(alignment: .leading, spacing: 6) {
                 LabeledContent("Suite", value: DriveSpaceVaultDescriptor.suiteName)
                 LabeledContent("Space") {
@@ -237,7 +237,7 @@ struct DriveEncryptionSheet: View {
         } else {
             HStack(spacing: 10) {
                 Button("Reveal Recovery Code", systemImage: "key") {
-                    revealedCode = model.storedRecoveryCode()
+                    Task { revealedCode = await model.storedRecoveryCode() }
                     showingVerify = false
                     verifyCode.clear()
                     verificationStatus = nil
