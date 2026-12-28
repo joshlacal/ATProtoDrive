@@ -981,28 +981,60 @@ actor DriveReplica: DriveBlockStorage {
                 try await verifyVersions(of: current, with: remote, progress: progress)
             }
         }
-        let blocks = try current.snapshot.catalog.blocks()
-        let total = blocks.values.reduce(Int64(0)) { $0 + Int64($1.size) }
-        var available: [String: DriveBlock]?
-        var repaired = 0
+        struct VerifiedBlock: Sendable {
+            let block: DriveBlock
+            let intact: Bool
+        }
+        let blocks = Array(try current.snapshot.catalog.blocks().values)
+        let total = blocks.reduce(Int64(0)) { $0 + Int64($1.size) }
+        let disk = self.disk
+        var damaged: [DriveBlock] = []
         var done: Int64 = 0
         progress(0, total)
-        for (key, block) in blocks {
-            try Task.checkCancellation()
-            do {
-                _ = try await disk.verified(block)
-            } catch {
-                try Task.checkCancellation()
-                if available == nil { available = try await remote.load().blocks() }
-                guard let source = available?[key], source.size == block.size else { throw DriveError.invalidBlock }
-                let downloaded = try await remote.verified(source)
-                try await disk.put(downloaded, key: key)
-                _ = try await disk.verified(block)
-                repaired += 1
+        try await DriveBlockRunner.run(
+            blocks,
+            operation: { block in
+                do {
+                    _ = try await disk.verified(block)
+                    return VerifiedBlock(block: block, intact: true)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    try Task.checkCancellation()
+                    return VerifiedBlock(block: block, intact: false)
+                }
+            },
+            onComplete: { result in
+                if result.intact {
+                    done += Int64(result.block.size)
+                    progress(done, total)
+                } else {
+                    damaged.append(result.block)
+                }
             }
-            done += Int64(block.size)
-            progress(done, total)
+        )
+        guard !damaged.isEmpty else { return 0 }
+        let available = try await remote.load().blocks()
+        var sources: [DriveBlock] = []
+        sources.reserveCapacity(damaged.count)
+        for block in damaged {
+            guard let source = available[block.key], source.size == block.size else { throw DriveError.invalidBlock }
+            sources.append(source)
         }
+        var repaired = 0
+        try await DriveBlockRunner.run(
+            sources,
+            operation: { source in
+                let downloaded = try await remote.verified(source)
+                try await disk.put(downloaded, key: source.key)
+                return Int64(source.size)
+            },
+            onComplete: { size in
+                repaired += 1
+                done += size
+                progress(done, total)
+            }
+        )
         return repaired
     }
 
@@ -1013,6 +1045,7 @@ actor DriveReplica: DriveBlockStorage {
                 || FileManager.default.fileExists(atPath: lists.appending(path: "\($0.id.uuidString).json").path))
         }
         let total = versions.reduce(Int64(0)) { $0 + $1.size }
+        let disk = self.disk
         var repaired = 0, done: Int64 = 0
         progress(0, total)
         for version in versions {
@@ -1021,18 +1054,52 @@ actor DriveReplica: DriveBlockStorage {
             let keys: [String]
             if let known { keys = known } else { keys = try await remote.blocks(of: version) }
             try version.validate(list: keys)
-            for (index, key) in keys.enumerated() {
-                try Task.checkCancellation()
-                let block = version.block(key, at: index)
-                do {
-                    _ = try await disk.verified(block)
-                } catch {
-                    try Task.checkCancellation()
-                    try await disk.put(remote.verified(block), key: key)
-                    if known != nil { repaired += 1 }
+            struct VerifiedBlock: Sendable {
+                let block: DriveBlock
+                let intact: Bool
+            }
+            let versionBlocks = keys.enumerated().map { version.block($1, at: $0) }
+            var damagedBlocks: [DriveBlock] = []
+            var damagedBytes: [String: Int64] = [:]
+            try await DriveBlockRunner.run(
+                versionBlocks,
+                operation: { block in
+                    do {
+                        _ = try await disk.verified(block)
+                        return VerifiedBlock(block: block, intact: true)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        try Task.checkCancellation()
+                        return VerifiedBlock(block: block, intact: false)
+                    }
+                },
+                onComplete: { result in
+                    if result.intact {
+                        done += Int64(result.block.size)
+                        progress(done, total)
+                    } else {
+                        if damagedBytes[result.block.key] == nil {
+                            damagedBlocks.append(result.block)
+                        }
+                        damagedBytes[result.block.key, default: 0] += Int64(result.block.size)
+                    }
                 }
-                done += Int64(block.size)
-                progress(done, total)
+            )
+            if !damagedBlocks.isEmpty {
+                try await DriveBlockRunner.run(
+                    damagedBlocks,
+                    operation: { block -> String in
+                        let downloaded = try await remote.verified(block)
+                        try await disk.put(downloaded, key: block.key)
+                        return block.key
+                    },
+                    onComplete: { key in
+                        if known != nil { repaired += 1 }
+                        done += damagedBytes[key] ?? 0
+                        progress(done, total)
+                    }
+                )
             }
             if known == nil {
                 try write(keys, of: version)

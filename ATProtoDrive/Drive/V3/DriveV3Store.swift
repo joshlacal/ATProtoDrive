@@ -302,16 +302,32 @@ actor DriveV3Store {
     private func items(from cached: DriveV3State?, _ keys: DriveV3Keys) async throws -> DriveV3State? {
         if var state = cached, let since = state.rev, let changed = try await host.changes(since: since),
            changed.count <= Self.maximumSingleReads {
+            struct DecodedItem: Sendable {
+                let key: String
+                let entry: DriveV3Entry?
+                let hash: Data?
+            }
             var ids: [String: UUID] = [:]
             for id in state.entries.keys { try ids[keys.recordKey(.item, id: id)] = id }
-            for key in changed {
-                if let id = ids[key] { state.entries[id] = nil }
-                state.hashes[key] = nil
-                guard let record = try await host.read(.item, key: key) else { continue }
-                let (entry, hash) = try DriveV3Codec.entry(record, key: key, keys)
-                state.entries[entry.id] = entry
-                state.hashes[key] = hash
-            }
+            let host = host
+            try await DriveBlockRunner.run(
+                Array(changed),
+                operation: { key in
+                    guard let record = try await host.read(.item, key: key) else {
+                        return DecodedItem(key: key, entry: nil, hash: nil)
+                    }
+                    let (entry, hash) = try DriveV3Codec.entry(record, key: key, keys)
+                    return DecodedItem(key: key, entry: entry, hash: hash)
+                },
+                onComplete: { result in
+                    if let id = ids[result.key] { state.entries[id] = nil }
+                    state.hashes[result.key] = nil
+                    if let entry = result.entry, let hash = result.hash {
+                        state.entries[entry.id] = entry
+                        state.hashes[result.key] = hash
+                    }
+                }
+            )
             return state
         }
         var state = DriveV3State(sequence: 0, rev: nil, entries: [:], hashes: [:])
