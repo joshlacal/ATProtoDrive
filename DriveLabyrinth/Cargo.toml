@@ -9,7 +9,7 @@ publish = false
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-labyrinth = { git = "https://github.com/joshlacal/labyrinth.git", rev = "869b7d8ec0ca5e0bf1c7f1a7bbae1130cf016f50", default-features = false }
+labyrinth = { path = "../../labyrinth", default-features = false }
 zeroize = "1.9"
 rpassword = { version = "7.5", optional = true }
 rustix = { version = "1.1", features = ["fs"], optional = true }
@@ -19,20 +19,12 @@ sha2 = { version = "0.10", optional = true }
 tempfile = { version = "3.27", optional = true }
 uuid = { version = "1", features = ["serde"], optional = true }
 
-# Upstream labyrinth and catbird-atproto currently declare sibling path
-# dependencies; pin their transitive crates to exact git commits here so
-# clean-clone builds resolve without sibling checkouts.
-[patch."https://github.com/joshlacal/labyrinth.git"]
-atproto-spaces = { git = "https://github.com/joshlacal/catbird-atproto.git", rev = "b575395a96e41668f0a61c3d2db4ab1ea9f1241d" }
-petrel-spaces = { git = "https://github.com/joshlacal/Petrel.git", rev = "dedde3776793ac5ad664b51c071b0cd75d3321d1" }
-petrel-crypto = { git = "https://github.com/joshlacal/Petrel.git", rev = "dedde3776793ac5ad664b51c071b0cd75d3321d1" }
-
-[patch."https://github.com/joshlacal/catbird-atproto.git"]
-petrel-core = { git = "https://github.com/joshlacal/Petrel.git", rev = "dedde3776793ac5ad664b51c071b0cd75d3321d1" }
-petrel-api = { git = "https://github.com/joshlacal/Petrel.git", rev = "dedde3776793ac5ad664b51c071b0cd75d3321d1" }
-
 [profile.dev]
 debug = 0
+
+# Unoptimized encryption makes a debug build spend seconds on a large file.
+[profile.dev.package."*"]
+opt-level = 3
 
 [profile.release]
 strip = "debuginfo"

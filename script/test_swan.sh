@@ -14,8 +14,8 @@ else
 fi
 cp Integration/Swan/Client/Package.swift "$client"
 cp Integration/Swan/Client/{DriveRoundTrip,DriveV3RoundTrip}.swift Integration/Swan/Channel.swift ATProtoDriveTests/DriveArchiveFixture.swift "$sources"
-cp ATProtoDrive/Drive/{DriveCatalog,DriveStorage,DriveFiles,DriveFinderUpdate,DriveReplica,DriveSpaceVault,SpaceDriveStorage}.swift "$sources"
-cp ATProtoDrive/Drive/V3/{DriveV3Keys,DriveV3Records,DriveV3Host,DriveV3PetrelHost,DriveV3Store,DriveV3Commit,DriveV3Journal,DriveV3Contents}.swift "$sources"
+cp ATProtoDrive/Drive/{DriveCatalog,DriveStorage,DriveFiles,DriveFinderUpdate,DriveMerge,DriveReplica,DriveSpaceVault,SpaceDriveStorage}.swift "$sources"
+cp ATProtoDrive/Drive/V3/{DriveV3Keys,DriveV3Records,DriveV3Host,DriveV3PetrelHost,DriveV3Store,DriveV3Commit,DriveV3Journal,DriveV3Contents,DriveV3Catalog,DriveV3StateFile,DriveV3Storage,DriveV3Repair,DriveV3PacedHost}.swift "$sources"
 cp ATProtoDrive/Finder/DriveSharedContainer.swift "$sources"
 rm -f "$sources/SpacePolicySummary.swift"
 cp ATProtoDrive/Spaces/SpacePolicyTypes.swift "$sources/SpacePolicyTypes.swift"
@@ -29,24 +29,17 @@ ATD_TEST_CLIENT="$(swift build --package-path "$client" --show-bin-path)/DriveRo
 export ATD_TEST_CLIENT
 test -x "$ATD_TEST_CLIENT"
 cp Integration/Swan/Package.swift "$server"
-cp Integration/Swan/Channel.swift "$tests"
-SWAN_LOCAL_INTEGRATION=0 swift package --package-path "$server" resolve
-swan_checkout="$server/.build/checkouts/Swan"
-if [[ ! -d "$swan_checkout" && -d "$server/.build/checkouts/swan" ]]; then
-    swan_checkout="$server/.build/checkouts/swan"
-fi
-test -d "$swan_checkout"
-cp "$swan_checkout/Tests/SwanHTTPTests/SpaceCredentialSignatureTestSupport.swift" "$tests"
-cp "$swan_checkout/Profiles/permissioned-data-0016-2026-11-12.json" "$server/Profiles"
+cp Integration/Swan/Channel.swift ../Swan/Tests/SwanHTTPTests/SpaceCredentialSignatureTestSupport.swift "$tests"
+cp ../Swan/Profiles/permissioned-data-0016-2026-11-12.json "$server/Profiles"
 # The extension uses the fixture's private SQLite, OAuth and DPoP helpers.
 {
     awk '/^    func test/ { skip = 1 } /^    private func makeFixture/ { skip = 0 }
          !skip { print } /^private struct SimpleSpaceFixture:/ { exit }' \
-        "$swan_checkout/Tests/SwanHTTPTests/SimpleSpaceLifecycleHTTPTests.swift"
+        ../Swan/Tests/SwanHTTPTests/SimpleSpaceLifecycleHTTPTests.swift
     sed -n '/^private struct November12MACProvider:/,/^}/p; /^private struct StaticSigningKeyResolver:/,/^}/p' \
-        "$swan_checkout/Tests/SwanHTTPTests/SpaceCredentialHTTPTests.swift"
+        ../Swan/Tests/SwanHTTPTests/SpaceCredentialHTTPTests.swift
     cat Integration/Swan/DriveRoundTrip.swift
 } > "$tests/DriveRoundTrip.swift"
-export ATD_TEST_SCOPE="$(sed -n 's/.*static let scope = "\(.*\)"/\1/p' ATProtoDrive/Accounts/AccountStore.swift)"
+export ATD_TEST_SCOPE="$(sed -n 's/.*static let scope = "\(.*\)"/\1/p' ATProtoDrive/Finder/DriveSharedAuthClient.swift)"
 test -n "$ATD_TEST_SCOPE"
 SWAN_LOCAL_INTEGRATION=0 swift test --package-path "$server" --filter SimpleSpaceLifecycleHTTPTests.testATProtoDrive "$@"

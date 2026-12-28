@@ -10,14 +10,14 @@ struct DriveV3ContentRef: Codable, Hashable, Sendable {
     let digest: Data
 }
 
-struct DriveV3Version: Hashable, Identifiable, Sendable {
+struct DriveV3Version: Codable, Hashable, Identifiable, Sendable {
     let id: UUID
     let date: Date
     let size: Int64
     let content: [DriveV3ContentRef]
 }
 
-struct DriveV3Item: Hashable, Identifiable, Sendable {
+struct DriveV3Item: Codable, Hashable, Identifiable, Sendable {
     let id: UUID
     var parent: UUID?
     var name: String
@@ -29,7 +29,7 @@ struct DriveV3Item: Hashable, Identifiable, Sendable {
     var versions: [DriveV3Version]
 }
 
-enum DriveV3Entry: Equatable, Sendable {
+enum DriveV3Entry: Codable, Equatable, Sendable {
     case item(DriveV3Item)
     /// Written by a newer app. Its exact bytes are kept, and it can't be edited.
     case unknown(id: UUID, plain: Data)
@@ -82,6 +82,59 @@ struct DriveV3Head: Codable, Equatable, Sendable {
     let digest: Data
     /// Lets a Mac recognize its own commit when the server's answer is lost.
     let commit: UUID
+    var history = DriveV3History()
+}
+
+/// What a head was made from. A server restored from a backup continues from an older state, so a higher number
+/// alone doesn't mean that a head includes everything before it. Without this, files that the server lost would
+/// look like files deleted on another Mac.
+struct DriveV3History: Codable, Equatable, Sendable {
+    /// The states between the two were lost. Whoever repaired the drive had seen them.
+    struct Rewind: Codable, Equatable, Sendable {
+        var after: Int
+        var before: Int
+    }
+
+    private static let digestBytes = 6
+    private static let maximumDigests = 64
+    private static let maximumRewinds = 16
+
+    private(set) var rewinds: [Rewind] = []
+    /// The start of each earlier state's digest, newest last. Also tells when a Mac that noticed nothing carried on
+    /// from an older state.
+    private(set) var recent = Data()
+
+    var isValid: Bool {
+        recent.count.isMultiple(of: Self.digestBytes) && recent.count <= Self.maximumDigests * Self.digestBytes
+            && rewinds.count <= Self.maximumRewinds && rewinds.allSatisfy { $0.after < $0.before }
+    }
+
+    /// The history of head `next`, made from the state `sequence` with this history.
+    func adding(_ digest: Data, at sequence: Int, next: Int) -> DriveV3History {
+        var result = self
+        result.recent = Data((recent + digest.prefix(Self.digestBytes)).suffix(Self.maximumDigests * Self.digestBytes))
+        if next > sequence + 1 { result.rewinds.append(Rewind(after: sequence, before: next)) }
+        if result.rewinds.count > Self.maximumRewinds {
+            // Covering too much only means asking for less to be deleted.
+            let first = result.rewinds.removeFirst()
+            result.rewinds[0] = Rewind(after: min(first.after, result.rewinds[0].after), before: max(first.before, result.rewinds[0].before))
+        }
+        return result
+    }
+
+    /// Whether the head `sequence` with this history was made from a state seen earlier. True when nothing says otherwise.
+    func includes(_ earlier: Int, digest: Data?, before sequence: Int) -> Bool {
+        guard earlier < sequence else { return true }
+        var current = sequence, end = recent.endIndex
+        while end > recent.startIndex {
+            let start = end - Self.digestBytes
+            current = rewinds.last { $0.before == current }?.after ?? current - 1
+            if current == earlier { return digest.map { $0.prefix(Self.digestBytes) == recent[start..<end] } ?? true }
+            if current < earlier { return false }
+            end = start
+        }
+        return !rewinds.contains { $0.after < earlier && earlier < $0.before }
+    }
 }
 
 struct DriveV3Sealed: Equatable, Sendable {
@@ -162,7 +215,7 @@ enum DriveV3Codec {
     static func head(_ record: ATProtocolUnknown, key: String, _ keys: DriveV3Keys) throws -> DriveV3Head {
         let head = try decode(DriveV3Head.self, open(record, .head, key: key, keys).plain)
         guard (1...maximumSequence).contains(head.sequence), headKey(head.sequence) == key,
-              head.count >= 0, head.digest.count == 32 else { throw DriveError.invalidData }
+              head.count >= 0, head.digest.count == 32, head.history.isValid else { throw DriveError.invalidData }
         return head
     }
 

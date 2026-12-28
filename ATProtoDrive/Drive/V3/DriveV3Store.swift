@@ -25,13 +25,18 @@ struct KeychainDriveV3MarkStore: DriveV3MarkStore {
     static let service = "blue.catbird.atprotodrive.mark.v3"
     private let keychain: KeychainDriveVaultKeyStore
 
-    init(accessGroup: String? = DriveSharedContainer.keychainAccessGroup) {
-        keychain = KeychainDriveVaultKeyStore(accessGroup: accessGroup)
+    init(
+        accessGroup: String? = DriveSharedContainer.keychainAccessGroup,
+        backend: any DriveKeychainBackend = SystemDriveKeychainBackend()
+    ) {
+        keychain = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
     }
 
     func mark(for space: String) throws -> DriveV3Mark? {
         guard let data = try keychain.data(for: space, service: Self.service) else { return nil }
-        guard let mark = try? JSONDecoder().decode(DriveV3Mark.self, from: data) else { throw DriveError.vaultLocked }
+        guard let mark = try? JSONDecoder().decode(DriveV3Mark.self, from: data) else {
+            throw DriveKeychainError.invalidPayload
+        }
         return mark
     }
 
@@ -50,13 +55,16 @@ final class InMemoryDriveV3MarkStore: DriveV3MarkStore, @unchecked Sendable {
 }
 
 /// One verified copy of the file list.
-struct DriveV3State: Equatable, Sendable {
+struct DriveV3State: Codable, Equatable, Sendable {
     var sequence: Int
     /// Where the server's change log stood when this was read. It may be older than the state, never newer.
     var rev: String?
     var entries: [UUID: DriveV3Entry]
     /// Each item's record key and the SHA-256 of its `sealed` bytes.
     var hashes: [String: Data]
+    var history = DriveV3History()
+
+    var mark: DriveV3Mark { DriveV3Mark(sequence: sequence, digest: DriveV3Codec.stateDigest(hashes)) }
 }
 
 actor DriveV3Store {
@@ -90,7 +98,7 @@ actor DriveV3Store {
     func keys() async throws -> DriveV3Keys {
         if let unlocked { return unlocked }
         let vault = try await storedVault()
-        guard let code = vaultStore.recoveryCode(for: space) else { throw DriveError.vaultLocked }
+        guard let code = try vaultStore.recoveryCode(for: space) else { throw DriveError.vaultLocked }
         let keys = try vault.open(space: space, recoveryCode: code)
         unlocked = keys
         return keys
@@ -99,6 +107,11 @@ actor DriveV3Store {
     func unlock(recoveryCode: String) async throws {
         let keys = try await storedVault().open(space: space, recoveryCode: recoveryCode)
         try remember(keys, code: recoveryCode)
+    }
+
+    func lock() {
+        unlocked = nil
+        openedParts = []
     }
 
     private func remember(_ keys: DriveV3Keys, code: String) throws {
@@ -161,7 +174,7 @@ actor DriveV3Store {
         // Another window or process may have finished creating the drive meanwhile.
         guard try vaultStore.vaultState(for: space) != .encrypted else { throw DriveError.conflict }
         // Save the code first: a drive whose code was lost can't be recovered.
-        let previous = vaultStore.recoveryCode(for: space)
+        let previous = try vaultStore.recoveryCode(for: space)
         try vaultStore.setRecoveryCode(recoveryCode, for: space)
         try vaultStore.setVaultState(.upgrading, for: space)
         do {
@@ -174,7 +187,7 @@ actor DriveV3Store {
             guard stored == vault else {
                 // Another drive is there, perhaps from this Mac's own earlier attempt.
                 // Undo only what this attempt saved, never the code of whoever won.
-                if vaultStore.recoveryCode(for: space) == recoveryCode,
+                if (try? vaultStore.recoveryCode(for: space)) == recoveryCode,
                    (try? vaultStore.vaultState(for: space)) == .upgrading {
                     if let previous {
                         try? vaultStore.setRecoveryCode(previous, for: space)
@@ -219,11 +232,35 @@ actor DriveV3Store {
                 continue
             }
             state.sequence = head.sequence
+            state.history = head.history
             state.rev = rev
             try marks.advance(to: DriveV3Mark(sequence: head.sequence, digest: head.digest), for: space)
             return state
         }
         throw failure
+    }
+
+    /// The server's copy, checked against its own head but not against what this Mac has seen.
+    /// Throws `.conflict` when it isn't older than that.
+    func olderState() async throws -> DriveV3State {
+        let keys = try await keys()
+        for _ in 0...Self.attempts {
+            let rev = try await host.latestRev()
+            guard let head = try await currentHead(keys), var state = try await items(from: nil, keys), matches(state, head) else { continue }
+            state.sequence = head.sequence
+            state.history = head.history
+            state.rev = rev
+            _ = try mark(ahead: state)
+            return state
+        }
+        throw DriveError.invalidData
+    }
+
+    /// What this Mac has seen, if the server is behind it.
+    func mark(ahead state: DriveV3State) throws -> DriveV3Mark {
+        guard let mark = try marks.mark(for: space), state.sequence < mark.sequence
+            || (state.sequence == mark.sequence && DriveV3Codec.stateDigest(state.hashes) != mark.digest) else { throw DriveError.conflict }
+        return mark
     }
 
     /// The single current head, or nil when there isn't exactly one.

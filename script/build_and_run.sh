@@ -4,7 +4,7 @@ set -euo pipefail
 APP_NAME="ATProtoDrive"
 BUNDLE_ID="blue.catbird.atprotodrive"
 SCHEME="ATProtoDrive"
-CONFIGURATION="Debug"
+CONFIGURATION="${ATD_CONFIGURATION:-Debug}"
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PROJECT="$ROOT_DIR/ATProtoDrive.xcodeproj"
@@ -57,6 +57,19 @@ for argument in "$@"; do
   esac
 done
 
+SKIP_MACRO_VALIDATION=0
+if [[ -n "${ATD_SKIP_MACRO_VALIDATION:-}" && "${ATD_SKIP_MACRO_VALIDATION}" != "0" ]]; then
+  if [[ "$CONFIGURATION" != "Debug" ]]; then
+    echo "error: ATD_SKIP_MACRO_VALIDATION is only allowed for Debug builds (current configuration: $CONFIGURATION)" >&2
+    exit 1
+  fi
+  if [[ "$ATD_SKIP_MACRO_VALIDATION" != "1" ]]; then
+    echo "error: ATD_SKIP_MACRO_VALIDATION must be 1 or 0 (got: $ATD_SKIP_MACRO_VALIDATION)" >&2
+    exit 2
+  fi
+  SKIP_MACRO_VALIDATION=1
+fi
+
 stop_fixture() {
   [[ -f "$FIXTURE_PID_FILE" ]] || return 0
 
@@ -86,8 +99,10 @@ build_app() {
     -configuration "$CONFIGURATION"
     -destination "platform=macOS"
     -derivedDataPath "$DERIVED_DATA"
-    -skipMacroValidation
   )
+  if (( SKIP_MACRO_VALIDATION )); then
+    build_arguments+=(-skipMacroValidation)
+  fi
   if [[ -n "${ATD_CODE_SIGNING_ALLOWED:-}" ]]; then
     build_arguments+=("CODE_SIGNING_ALLOWED=$ATD_CODE_SIGNING_ALLOWED")
   fi

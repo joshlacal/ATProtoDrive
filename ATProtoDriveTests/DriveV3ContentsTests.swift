@@ -99,12 +99,13 @@ struct DriveV3ContentsTests {
 
         await host.setUploadsLeft(.max)
         await host.clearRequests()
+        let keys = try await store.keys()
         let journal = try DriveV3Journal(file: journalFile)
-        #expect(try await journal.uploads(for: version).count == 10)
+        #expect(await journal.recent(keys: keys).count == 10)
         let (_, saved) = try await save(data, version: version, journal: journal, mac.store(host), on: state)
         #expect(await uploads() == 17)
         #expect(try await read(saved, store) == data)
-        #expect(try await DriveV3Journal(file: journalFile).uploads(for: version).isEmpty)
+        #expect(try await DriveV3Journal(file: journalFile).recent(keys: keys).isEmpty)
     }
 
     @Test func aResumedUploadOfAnotherFileIsNotReused() async throws {
@@ -123,8 +124,151 @@ struct DriveV3ContentsTests {
         let (store, state) = try await created()
         await host.setUploadsLeft(1)
         await #expect(throws: URLError.self) { try await save(Self.bytes(12_000_000), store, on: state) }
-        let mode = try FileManager.default.attributesOfItem(atPath: journalFile.path)[.posixPermissions] as? Int
-        #expect(mode == 0o600)
+        let fileMode = try FileManager.default.attributesOfItem(atPath: journalFile.path)[.posixPermissions] as? Int
+        let dirMode = try FileManager.default.attributesOfItem(atPath: folder.path)[.posixPermissions] as? Int
+        let fileExcluded = try journalFile.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        let dirExcluded = try folder.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        #expect(fileMode == 0o600)
+        #expect(dirMode == 0o700)
+        #expect(fileExcluded == true)
+        #expect(dirExcluded == true)
+    }
+
+    @Test func journalWrapsPartKeysAndDiscardsWrongKeysOrLegacyPlaintext() async throws {
+        let (store, state) = try await created()
+        let keys = try await store.keys()
+        let version = UUID()
+        await host.setUploadsLeft(1)
+        await #expect(throws: URLError.self) { try await save(Self.bytes(12_000_000), version: version, store, on: state) }
+
+        let journal = try DriveV3Journal(file: journalFile)
+        let unwrapped = await journal.uploads(for: version, keys: keys)
+        #expect(unwrapped.count == 1)
+        let rawKey = try #require(unwrapped.first?.key)
+        #expect(rawKey.count == 32)
+
+        // Raw 32-byte part key must never appear in plaintext or base64 on disk.
+        let diskBytes = try Data(contentsOf: journalFile)
+        let diskText = String(decoding: diskBytes, as: UTF8.self)
+        #expect(!diskText.contains(rawKey.base64EncodedString()))
+        #expect(diskBytes.range(of: rawKey) == nil)
+
+        // Entries sealed under a different Space or drive key are safely discarded without crashing.
+        let differentSpaceKeys = DriveV3Keys.generate(space: "at:space/did:plc:other/blue.catbird.drive.library/main")
+        #expect(await journal.uploads(for: version, keys: differentSpaceKeys).isEmpty)
+
+        // Malformed or legacy plaintext JSON is treated safely as empty and overwritten on next write.
+        let legacyFile = folder.appending(path: "legacy.json")
+        let legacyJSON = """
+        [{"version":"\(version.uuidString)","firstBlock":0,"hashes":"AAAA","key":"\(rawKey.base64EncodedString())","blob":{"$type":"blob","mimeType":"application/octet-stream","size":10}}]
+        """
+        try Data(legacyJSON.utf8).write(to: legacyFile)
+        let legacyJournal = try DriveV3Journal(file: legacyFile)
+        #expect(await legacyJournal.uploads(for: version, keys: keys).isEmpty)
+
+        let upload = try #require(unwrapped.first)
+        try await legacyJournal.add(upload, keys: keys)
+        let rewritten = try String(decoding: Data(contentsOf: legacyFile), as: UTF8.self)
+        #expect(!rewritten.contains(rawKey.base64EncodedString()))
+        #expect(try await DriveV3Journal(file: legacyFile).uploads(for: version, keys: keys).count == 1)
+    }
+
+    @Test func journalPrunesExpiredEntriesOnInitAndMutation() async throws {
+        let keys = DriveV3Keys.generate(space: "at:space/did:plc:alice/blue.catbird.drive.library/main")
+        let versionA = UUID(), versionB = UUID()
+        let start = Date(timeIntervalSince1970: 1_800_000_000)
+        final class ClockBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Date
+            init(_ value: Date) { self.value = value }
+            func now() -> Date { lock.withLock { value } }
+            func advance(by interval: TimeInterval) { lock.withLock { value = value.addingTimeInterval(interval) } }
+        }
+        let clock = ClockBox(start)
+        let ttlFile = folder.appending(path: "ttl.json")
+        let blob = Blob(type: "blob", ref: nil, mimeType: "application/octet-stream", size: 16)
+        let keyA = Data(repeating: 0x11, count: 32)
+        let keyB = Data(repeating: 0x22, count: 32)
+
+        let journal = try DriveV3Journal(file: ttlFile, ttl: 60, now: { clock.now() })
+        try await journal.add(
+            DriveV3Upload(version: versionA, firstBlock: 0, hashes: Data(repeating: 1, count: 32), key: keyA, blob: blob, createdAt: clock.now()),
+            keys: keys
+        )
+        #expect(await journal.uploads(for: versionA, keys: keys).count == 1)
+
+        // Advance past TTL: reloaded journal prunes on init.
+        clock.advance(by: 61)
+        let reloaded = try DriveV3Journal(file: ttlFile, ttl: 60, now: { clock.now() })
+        #expect(await reloaded.uploads(for: versionA, keys: keys).isEmpty)
+
+        // Add fresh entry, then advance past TTL and verify mutation prunes it.
+        try await reloaded.add(
+            DriveV3Upload(version: versionB, firstBlock: 0, hashes: Data(repeating: 2, count: 32), key: keyB, blob: blob, createdAt: clock.now()),
+            keys: keys
+        )
+        #expect(await reloaded.uploads(for: versionB, keys: keys).count == 1)
+        clock.advance(by: 61)
+        #expect(await reloaded.uploads(for: versionB, keys: keys).isEmpty)
+    }
+
+    @Test func cancelledSaveDiscardsJournalEntriesImmediately() async throws {
+        let (store, state) = try await created()
+        let keys = try await store.keys()
+        let version = UUID()
+        let data = Self.bytes(12_000_000)
+        let journal = try DriveV3Journal(file: journalFile)
+
+        // Seed one part into the journal first via an interrupted attempt.
+        await host.setUploadsLeft(1)
+        await #expect(throws: URLError.self) {
+            try await save(data, version: version, journal: journal, store, on: state)
+        }
+        #expect(await journal.uploads(for: version, keys: keys).count == 1)
+
+        // An explicit cancellation during save clears the version's journal entries immediately.
+        await host.setUploadsLeft(.max)
+        await #expect(throws: CancellationError.self) {
+            try await store.save(
+                version: version, date: Date(timeIntervalSince1970: 1_798_000_000), size: Int64(data.count),
+                reusing: [], journal: journal, on: state, progress: { _, _ in },
+                block: { _ in throw CancellationError() }
+            ) { Self.edits($0, id: UUID()) }
+        }
+        #expect(await journal.uploads(for: version, keys: keys).isEmpty)
+        #expect(try await DriveV3Journal(file: journalFile).uploads(for: version, keys: keys).isEmpty)
+    }
+
+    @Test func conflictPreservesJournalEntriesForRetry() async throws {
+        let store = mac.store(host)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let state = try await store.create(recoveryCode: code)
+        let keys = try await store.keys()
+
+        let version = UUID()
+        let data = Self.bytes(12_000_000)
+        let journal = try DriveV3Journal(file: journalFile)
+
+        // Simulate another device committing after parts upload, before this apply lands.
+        let host = self.host
+        await host.beforeNextApply {
+            try await DriveV3Author(host, code: code).put([DriveV3Author.folder("Concurrent")])
+        }
+
+        await #expect(throws: DriveError.conflict) {
+            try await save(data, version: version, journal: journal, store, on: state)
+        }
+        let persistedCount = try await DriveV3Journal(file: journalFile).uploads(for: version, keys: keys).count
+        #expect(persistedCount > 0)
+
+        // Syncing and retrying reuses the journaled parts without re-uploading them.
+        let latestState = try await store.sync(from: nil)
+        await host.clearRequests()
+        let (_, committed) = try await save(data, version: version, journal: journal, store, on: latestState)
+        #expect(committed.id == version)
+        #expect(await uploads() == 0)
+        #expect(try await read(committed, store) == data)
+        #expect(await journal.uploads(for: version, keys: keys).isEmpty)
     }
 
     @Test func aChangedFileIsRefused() async throws {
@@ -374,5 +518,17 @@ private actor DriveV3Counter {
     func next(_ index: Int) -> Int {
         counts[index, default: 0] += 1
         return counts[index]!
+    }
+}
+
+extension DriveV3Store {
+    /// One version at a time, with the file hashed here.
+    func save(
+        version: UUID, date: Date, size: Int64, reusing earlier: [DriveV3Content], journal: DriveV3Journal,
+        on state: DriveV3State, progress: @escaping DriveProgress, block: @escaping @Sendable (Int) async throws -> Data,
+        edits: @Sendable (DriveV3Prepared) throws -> DriveV3Edits
+    ) async throws -> DriveV3State {
+        let new = DriveV3NewVersion(version: version, date: date, size: size, reusing: earlier, block: block)
+        return try await save([new], journal: journal, on: state, progress: progress) { try edits($0[0]) }
     }
 }

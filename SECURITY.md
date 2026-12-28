@@ -33,30 +33,26 @@ If you cannot access GitHub Security Advisories, contact the repository maintain
 
 ## Cryptographic & Supply-Chain Dependency Updates
 
-ATProtoDrive pins its core AT Protocol, Spaces, OAuth, and Labyrinth encryption dependencies to immutable 40-character git commit SHAs across both SwiftPM and Cargo:
+ATProtoDrive builds against local sibling checkouts of its core AT Protocol, Spaces, OAuth, and Labyrinth encryption repositories alongside locked transitive manifests (`Package.resolved` and `DriveLabyrinth/Cargo.lock`):
 
-- **SwiftPM (`ATProtoDrive.xcodeproj/project.pbxproj`, `Package.resolved`, `Integration/Swan/**/Package.swift`):** `Petrel` and `Swan`.
-- **Cargo (`DriveLabyrinth/Cargo.toml`, `DriveLabyrinth/Cargo.lock`, `DriveLabyrinth/deny.toml`):** `labyrinth`, `labyrinth-protocol`, `atproto-spaces`, `petrel-core`, `petrel-api`, `petrel-atproto`, `petrel-crypto`, `petrel-oauth-scopes`, and `petrel-spaces`.
+- **SwiftPM (`ATProtoDrive.xcodeproj/project.pbxproj`, `Package.resolved`, `Integration/Swan/**/Package.swift`):** `../Petrel` and `../Swan`.
+- **Cargo (`DriveLabyrinth/Cargo.toml`, `DriveLabyrinth/Cargo.lock`, `DriveLabyrinth/deny.toml`):** `../../labyrinth`, `../../catbird-atproto/atproto-spaces`, and `../../Petrel/rust/*`.
 
-### Auditing and Bumping Pinned Dependencies
+### Auditing and Updating Dependencies
 
-When updating any pinned cryptographic or protocol dependency:
+When updating any cryptographic or protocol dependency:
 
-1. **Review upstream changes:** Inspect the exact git diff between the currently pinned commit SHA and the target upstream commit in `Petrel`, `Swan`, `labyrinth`, or `catbird-atproto`, paying particular attention to key derivation, AEAD/DNDK-GCM framing, OAuth/DPoP token handling, and `.atdlock` recovery parsing.
-2. **Update pinned SHAs:**
-   - Update the 40-character `revision` in `ATProtoDrive.xcodeproj/project.pbxproj` (and `Integration/Swan/Package.swift` / `Integration/Swan/Client/Package.swift` as applicable), then refresh `ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`.
-   - Update the 40-character `rev` in `DriveLabyrinth/Cargo.toml`, then regenerate `DriveLabyrinth/Cargo.lock`.
-3. **Run automated supply-chain and advisory gates:**
+1. **Review upstream changes:** Inspect the exact diff in `Petrel`, `Swan`, `labyrinth`, or `catbird-atproto`, paying particular attention to key derivation, AEAD/DNDK-GCM framing, OAuth/DPoP token handling, and `.atdlock` recovery parsing.
+2. **Run advisory and policy checks:**
    ```bash
-   python3 script/check_supply_chain.py
    cargo audit --file DriveLabyrinth/Cargo.lock
    cargo deny --manifest-path DriveLabyrinth/Cargo.toml check advisories bans sources
    ```
-4. **Verify locked builds and recovery interoperability:**
+3. **Verify locked builds, clippy, Swan integration, and recovery interoperability:**
    ```bash
-   cargo build --locked --manifest-path DriveLabyrinth/Cargo.toml
-   cargo build --locked --features recovery-cli --manifest-path DriveLabyrinth/Cargo.toml
-   cargo test --locked --features recovery-cli --manifest-path DriveLabyrinth/Cargo.toml
-   python3 script/test_recovery.py DriveLabyrinth/target/debug/atd-recover ATProtoDrive/Support/Recovery/Practice.atdlock
+   cargo test --locked --all-features --manifest-path DriveLabyrinth/Cargo.toml
+   cargo clippy --locked --all-targets --all-features --manifest-path DriveLabyrinth/Cargo.toml -- -D warnings
+   bash script/test_swan.sh
+   python3 script/test_recovery.py DriveLabyrinth/target/debug/atd-recover <exported-xcresult-attachments-dir>
    ```
-5. **Verify deterministic recovery kits (for releases):** Re-run `script/package_recovery.py` with the newly built `atd-recover` binaries and confirm deterministic `SHA256SUMS` output before publishing.
+4. **Verify deterministic recovery kits (for releases):** Re-run `script/package_recovery.py` with the newly built `atd-recover` binaries and confirm deterministic `SHA256SUMS` output before publishing.

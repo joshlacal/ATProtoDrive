@@ -13,7 +13,7 @@ enum DriveV3Kind: String, Sendable {
 struct DriveV3Keys: Sendable {
     let space: String
     private let drive: SymmetricKey
-    private let head, item, content, name: SymmetricKey
+    private let head, item, content, name, journal: SymmetricKey
 
     init(drive: Data, space: String) throws {
         guard drive.count == 32 else { throw DriveError.invalidData }
@@ -36,6 +36,7 @@ struct DriveV3Keys: Sendable {
         item = derive("item")
         content = derive("content")
         name = derive("name")
+        journal = derive("journal")
     }
 
     /// `index` numbers the content records of one version. Every other record uses 0.
@@ -53,6 +54,14 @@ struct DriveV3Keys: Sendable {
 
     func open(_ sealed: Data, _ kind: DriveV3Kind, key: String) throws -> Data {
         try DriveV3Cipher.run(open: true, sealed, key: secret(kind), aad: DriveV3Cipher.aad(kind, space: space, key: key))
+    }
+
+    func sealJournal(_ plain: Data, version: UUID) throws -> Data {
+        try DriveV3Cipher.run(open: false, plain, key: journal, aad: DriveV3Cipher.journalAAD(space: space, version: version))
+    }
+
+    func openJournal(_ sealed: Data, version: UUID) throws -> Data {
+        try DriveV3Cipher.run(open: true, sealed, key: journal, aad: DriveV3Cipher.journalAAD(space: space, version: version))
     }
 
     func vault(recoveryCode: String) throws -> DriveV3Vault {
@@ -129,6 +138,10 @@ private enum DriveV3Cipher {
 
     static func aad(_ kind: DriveV3Kind, space: String, key: String) -> Data {
         Data("blue.catbird.drive.v3|\(kind.rawValue)|\(space)|\(key)".utf8)
+    }
+
+    static func journalAAD(space: String, version: UUID) -> Data {
+        Data("blue.catbird.drive.v3|journal|\(space)|\(version.uuidString.lowercased())".utf8)
     }
 
     static func wrappingKey(recoveryCode: String, salt: Data, space: String) throws -> SymmetricKey {

@@ -58,11 +58,13 @@ struct DriveReplicaTests {
         let initial = try await mac.sync(with: server, owner: owner, enable: true)
         let local = try await DriveFiles.text("local", named: "Plan.md", parent: nil, catalog: initial.catalog, storage: mac, replacing: id)
         let remote = try await DriveFiles.text("cloud", named: "Plan.md", parent: nil, catalog: start.catalog, storage: server, replacing: id)
-        await #expect(throws: DriveError.offlineConflict) { try await mac.sync(with: server, owner: owner) }
+        let synced = try await mac.sync(with: server, owner: owner)
+        #expect(synced.status.hasConflicts)
+        #expect(synced.status.conflictItemIDs == [id])
         #expect(try await server.load() == remote.catalog)
-        #expect(try await mac.load() == local.catalog)
         let resolved = try await mac.preserveAndRefresh(with: server, owner: owner, library: folder.disk)
         #expect(!resolved.status.pending)
+        #expect(!resolved.status.hasConflicts)
         #expect(resolved.catalog.items == remote.catalog.items)
         #expect(try await server.load() == remote.catalog)
         let saved = try await folder.disk.load()
@@ -86,11 +88,11 @@ struct DriveReplicaTests {
         let versions = try #require(edit.catalog.items[id]?.versions)
         let hash = DriveFormat.digest(Data(owner.utf8))
         let blocks = harness.root.appendingPathComponent(hash).appendingPathComponent("Objects")
-        let old = blocks.appendingPathComponent(try #require(versions.first?.blocks.first))
-        let pending = blocks.appendingPathComponent(try #require(versions.last?.blocks.first))
+        let old = blocks.appendingPathComponent(try #require(versions.first?.blocks?.first))
+        let pending = blocks.appendingPathComponent(try #require(versions.last?.blocks?.first))
         try Data("damaged!".utf8).write(to: old)
         let before = try await mac.snapshot()
-        await #expect(throws: DriveError.invalidBlock) { try await mac.get(versions[0].blocks[0]) }
+        await #expect(throws: DriveError.invalidBlock) { try await mac.get(try #require(versions[0].blocks?[0])) }
         #expect(try await mac.verifyOfflineFiles(with: server, owner: owner) == 1)
         #expect(try await mac.verifyOfflineFiles(with: server, owner: owner) == 0)
         #expect(try await mac.snapshot()?.status == before?.status)
@@ -151,5 +153,292 @@ struct DriveReplicaTests {
         #expect(throws: DriveError.offlineConflict) {
             try DriveCatalog.merge(base: base.nextRevision(), local: left, remote: base)
         }
+    }
+
+    @Test func replicaStateAndDirectoryArePrivateAndExcludedFromBackup() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let remote = DriveTestSpace().drive()
+        _ = try await DriveFiles.text("secret", named: "Private.txt", parent: nil, catalog: DriveCatalog(), storage: remote)
+        let replica = DriveReplica(root: folder.root, account: owner)
+        _ = try await replica.sync(with: remote, owner: owner, enable: true)
+
+        let key = DriveFormat.digest(Data(owner.utf8))
+        let replicaDir = folder.root.appendingPathComponent(key, isDirectory: true)
+        let stateURL = replicaDir.appendingPathComponent("state.json")
+
+        let dirMode = try FileManager.default.attributesOfItem(atPath: replicaDir.path)[.posixPermissions] as? Int
+        let fileMode = try FileManager.default.attributesOfItem(atPath: stateURL.path)[.posixPermissions] as? Int
+        let dirExcluded = try replicaDir.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        let fileExcluded = try stateURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+
+        #expect(dirMode == 0o700)
+        #expect(fileMode == 0o600)
+        #expect(dirExcluded == true)
+        #expect(fileExcluded == true)
+    }
+
+    @Test func mergeWithConflictsIsolatesAllConflictReasonsWhileMergingCleanEdits() throws {
+        var base = DriveCatalog()
+        let folderA = try base.createFolder(named: "FolderA", parent: nil)
+        let folderB = try base.createFolder(named: "FolderB", parent: nil)
+        let cleanID = UUID()
+        let sharedID = UUID()
+        let v1 = DriveVersion(size: 0, blocks: [])
+        try base.insert(DriveItem(id: cleanID, parent: folderA, name: "Clean.txt", kind: .file, versions: [v1]))
+        try base.insert(DriveItem(id: sharedID, parent: folderA, name: "Shared.md", kind: .file, versions: [v1]))
+
+        // 1. Concurrent edit + clean sibling edit
+        var local = base
+        try local.rename(cleanID, to: "Clean-edited.txt")
+        try local.rename(sharedID, to: "Shared-local.md")
+        var remote = base
+        try remote.rename(sharedID, to: "Shared-remote.md")
+
+        let concurrent = try DriveCatalog.mergeWithConflicts(base: base, local: local, remote: remote.nextRevision())
+        #expect(concurrent.catalog.items[cleanID]?.name == "Clean-edited.txt")
+        #expect(concurrent.catalog.items[sharedID]?.name == "Shared-remote.md")
+        #expect(concurrent.conflicts.count == 1)
+        #expect(concurrent.conflicts[0].id == sharedID)
+        #expect(concurrent.conflicts[0].reason == .concurrentEdit)
+        #expect(concurrent.conflicts[0].localItem?.name == "Shared-local.md")
+        #expect(concurrent.conflicts[0].remoteItem?.name == "Shared-remote.md")
+
+        // 2. Case-insensitive name collision
+        var localCollision = base
+        let localNewID = try localCollision.createFolder(named: "Added offline", parent: folderA)
+        var remoteCollision = base
+        let remoteNewID = try remoteCollision.createFolder(named: "ADDED OFFLINE", parent: folderA)
+
+        let nameConflict = try DriveCatalog.mergeWithConflicts(base: base, local: localCollision, remote: remoteCollision.nextRevision())
+        #expect(nameConflict.catalog.items[remoteNewID] != nil)
+        #expect(nameConflict.catalog.items[localNewID] == nil)
+        #expect(nameConflict.conflicts.count == 1)
+        #expect(nameConflict.conflicts[0].id == localNewID)
+        #expect(nameConflict.conflicts[0].reason == .nameCollision)
+        #expect(nameConflict.conflicts[0].remoteItem?.id == remoteNewID)
+
+        // 3. Invalid location (folder cycle: local moves A into B, remote moves B into A)
+        var localCycle = base
+        try localCycle.move([folderA], into: folderB)
+        var remoteCycle = base
+        try remoteCycle.move([folderB], into: folderA)
+
+        let cycleConflict = try DriveCatalog.mergeWithConflicts(base: base, local: localCycle, remote: remoteCycle.nextRevision())
+        try cycleConflict.catalog.validate()
+        #expect(cycleConflict.conflicts.count == 1)
+        #expect(cycleConflict.conflicts[0].id == folderA)
+        #expect(cycleConflict.conflicts[0].reason == .invalidLocation)
+
+        // 4. Trash-versus-edit (both directions)
+        var localAddChild = base
+        let childID = try localAddChild.createFolder(named: "Child", parent: folderA)
+        var remoteTrashFolder = base
+        try remoteTrashFolder.trash([folderA])
+
+        let remoteTrashConflict = try DriveCatalog.mergeWithConflicts(base: base, local: localAddChild, remote: remoteTrashFolder.nextRevision())
+        #expect(remoteTrashConflict.conflicts.count == 1)
+        #expect(remoteTrashConflict.conflicts[0].id == childID)
+        #expect(remoteTrashConflict.conflicts[0].reason == .trashVersusEdit)
+
+        let localTrashConflict = try DriveCatalog.mergeWithConflicts(base: base, local: remoteTrashFolder, remote: localAddChild.nextRevision())
+        #expect(localTrashConflict.conflicts.count == 1)
+        #expect(localTrashConflict.conflicts[0].id == folderA)
+        #expect(localTrashConflict.conflicts[0].reason == .trashVersusEdit)
+    }
+
+    @Test func partialSyncPublishesCleanEditsAndPerItemResolutionResolvesWithoutFullCopy() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let server = DriveTestSpace().drive()
+
+        var seedCatalog = DriveCatalog()
+        let docsID = try seedCatalog.createFolder(named: "Docs", parent: nil)
+        seedCatalog = try await server.save(seedCatalog)
+        let seedClean = try await DriveFiles.text("clean v1", named: "Clean.txt", parent: docsID, catalog: seedCatalog, storage: server)
+        let cleanID = try #require(seedClean.selection.first)
+        let seedShared = try await DriveFiles.text("shared v1", named: "Shared.md", parent: docsID, catalog: seedClean.catalog, storage: server)
+        let sharedID = try #require(seedShared.selection.first)
+
+        let mac = DriveReplica(root: folder.root, account: owner)
+        let pinned = try await mac.sync(with: server, owner: owner, enable: true)
+
+        // Offline edits to BOTH Clean.txt and Shared.md
+        let localClean = try await DriveFiles.text("clean v2 local", named: "Clean.txt", parent: docsID, catalog: pinned.catalog, storage: mac, replacing: cleanID)
+        _ = try await DriveFiles.text("shared v2 local", named: "Shared.md", parent: docsID, catalog: localClean.catalog, storage: mac, replacing: sharedID)
+
+        // Server edit to ONLY Shared.md
+        _ = try await DriveFiles.text("shared v2 remote", named: "Shared.md", parent: docsID, catalog: seedShared.catalog, storage: server, replacing: sharedID)
+
+        // Sync publishes Clean.txt immediately while isolating ONLY Shared.md
+        let synced = try await mac.sync(with: server, owner: owner)
+        #expect(!synced.status.pending)
+        #expect(synced.status.conflicts.count == 1)
+        #expect(synced.status.conflicts[0].id == sharedID)
+        #expect(synced.status.conflicts[0].relativePath == "Docs/Shared.md")
+        #expect(synced.status.conflicts[0].reason == .concurrentEdit)
+
+        let serverAfterSync = try await server.load()
+        let serverCleanVer = try #require(serverAfterSync.items[cleanID]?.current)
+        #expect(try await DriveFiles.read(serverCleanVer, from: server, maximum: 64) == Data("clean v2 local".utf8))
+        let serverSharedVer = try #require(serverAfterSync.items[sharedID]?.current)
+        #expect(try await DriveFiles.read(serverSharedVer, from: server, maximum: 64) == Data("shared v2 remote".utf8))
+
+        // Local conflict block is still intact on disk and replica cannot be trashed while unresolved
+        await #expect(throws: DriveError.pendingChanges) { try await mac.moveToTrash() }
+
+        // Resolve Shared.md with Keep Both: creates sibling conflicted copy inside My Drive / Docs
+        let resolved = try await mac.resolveConflict(sharedID, resolution: .keepBoth, with: server, owner: owner)
+        #expect(!resolved.status.hasConflicts)
+        #expect(!resolved.status.pending)
+
+        let finalServer = try await server.load()
+        let conflictedCopy = try #require(finalServer.items.values.first {
+            $0.parent == docsID && $0.name == "Shared (Conflicted Copy).md"
+        })
+        let copyVer = try #require(conflictedCopy.current)
+        #expect(try await DriveFiles.read(copyVer, from: server, maximum: 64) == Data("shared v2 local".utf8))
+        let keptServerVer = try #require(finalServer.items[sharedID]?.current)
+        #expect(try await DriveFiles.read(keptServerVer, from: server, maximum: 64) == Data("shared v2 remote".utf8))
+
+        // On My Mac remains untouched (empty)
+        #expect(try await folder.disk.load().items.isEmpty)
+    }
+
+    @Test func perItemKeepLocalKeepRemoteAndBulkResolution() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let server = DriveTestSpace().drive()
+
+        let f1 = try await DriveFiles.text("a1", named: "Alpha.txt", parent: nil, catalog: DriveCatalog(), storage: server)
+        let alphaID = try #require(f1.selection.first)
+        let f2 = try await DriveFiles.text("b1", named: "Beta.txt", parent: nil, catalog: f1.catalog, storage: server)
+        let betaID = try #require(f2.selection.first)
+
+        let mac = DriveReplica(root: folder.root, account: owner)
+        let pinned = try await mac.sync(with: server, owner: owner, enable: true)
+
+        let l1 = try await DriveFiles.text("a-local", named: "Alpha.txt", parent: nil, catalog: pinned.catalog, storage: mac, replacing: alphaID)
+        _ = try await DriveFiles.text("b-local", named: "Beta.txt", parent: nil, catalog: l1.catalog, storage: mac, replacing: betaID)
+        let r1 = try await DriveFiles.text("a-remote", named: "Alpha.txt", parent: nil, catalog: f2.catalog, storage: server, replacing: alphaID)
+        _ = try await DriveFiles.text("b-remote", named: "Beta.txt", parent: nil, catalog: r1.catalog, storage: server, replacing: betaID)
+
+        let synced = try await mac.sync(with: server, owner: owner)
+        #expect(synced.status.conflictItemIDs == [alphaID, betaID])
+
+        // Resolve Alpha with keepLocal and Beta with keepRemote in one atomic batch
+        let resolved = try await mac.resolveConflicts(
+            [alphaID: .keepLocal, betaID: .keepRemote],
+            with: server,
+            owner: owner
+        )
+        #expect(!resolved.status.hasConflicts)
+
+        let cloud = try await server.load()
+        let alphaVer = try #require(cloud.items[alphaID]?.current)
+        let betaVer = try #require(cloud.items[betaID]?.current)
+        #expect(try await DriveFiles.read(alphaVer, from: server, maximum: 64) == Data("a-local".utf8))
+        #expect(try await DriveFiles.read(betaVer, from: server, maximum: 64) == Data("b-remote".utf8))
+    }
+
+    @Test func cacheBlockAfterPurgeDoesNotResurrectPlaintextObjects() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let remote = DriveTestSpace().drive()
+        let change = try await DriveFiles.text("secret", named: "Private.txt", parent: nil, catalog: DriveCatalog(), storage: remote)
+        let blockKey = try #require(change.catalog.items.values.first?.current?.blocks?.first)
+
+        let replica = DriveReplica(root: folder.root, account: owner)
+        _ = try await replica.sync(with: remote, owner: owner, enable: true)
+        try await replica.purgePermanently(discardingPendingEdits: true)
+
+        let key = DriveFormat.digest(Data(owner.utf8))
+        let replicaDir = folder.root.appendingPathComponent(key, isDirectory: true)
+        #expect(!FileManager.default.fileExists(atPath: replicaDir.path))
+
+        await #expect(throws: DriveError.offline) {
+            try await replica.cacheBlock(Data("secret".utf8), key: blockKey)
+        }
+        #expect(!FileManager.default.fileExists(atPath: replicaDir.path))
+    }
+
+    @Test func purgePermanentlyWaitsForInFlightSyncLockBeforeRemovingReplica() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let baseRemote = DriveTestSpace().drive()
+        _ = try await DriveFiles.text("initial", named: "Doc.txt", parent: nil, catalog: DriveCatalog(), storage: baseRemote)
+
+        let replica = DriveReplica(root: folder.root, account: owner)
+        _ = try await replica.sync(with: baseRemote, owner: owner, enable: true)
+
+        // Update remote while holding a slow load so sync holds syncLockURL across network I/O.
+        let entered = AsyncSignal()
+        let release = AsyncSignal()
+        let slowRemote = GatedDriveStorage(wrapping: baseRemote, onLoad: {
+            await entered.signal()
+            await release.wait()
+        })
+
+        let syncTask = Task {
+            try await replica.sync(with: slowRemote, owner: owner, enable: false)
+        }
+        await entered.wait()
+
+        // Without waiting, purgePermanently must see syncLockURL held and throw syncInProgress.
+        await #expect(throws: DriveError.syncInProgress) {
+            try await replica.purgePermanently(discardingPendingEdits: true, waitForLock: nil)
+        }
+
+        // With waitForLock, purgePermanently waits until sync finishes, then removes everything cleanly.
+        let purgeTask = Task {
+            try await replica.purgePermanently(discardingPendingEdits: true, waitForLock: .seconds(5))
+        }
+        await release.signal()
+        _ = try await syncTask.value
+        try await purgeTask.value
+
+        let key = DriveFormat.digest(Data(owner.utf8))
+        let replicaDir = folder.root.appendingPathComponent(key, isDirectory: true)
+        #expect(!FileManager.default.fileExists(atPath: replicaDir.path))
+    }
+}
+
+private actor AsyncSignal {
+    private var signaled = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        signaled = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending { waiter.resume() }
+    }
+
+    func wait() async {
+        if signaled { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+}
+
+private struct GatedDriveStorage: DriveBlockStorage {
+    let base: any DriveBlockStorage
+    let onLoad: @Sendable () async -> Void
+
+    init(wrapping base: any DriveBlockStorage, onLoad: @escaping @Sendable () async -> Void) {
+        self.base = base
+        self.onLoad = onLoad
+    }
+
+    func load() async throws -> DriveCatalog {
+        await onLoad()
+        return try await base.load()
+    }
+
+    func get(_ key: String) async throws -> Data { try await base.get(key) }
+    func put(_ data: Data, key: String) async throws { try await base.put(data, key: key) }
+    func holds(_ key: String) async -> Bool { await base.holds(key) }
+    func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                progress: @escaping DriveProgress) async throws -> DriveCatalog {
+        try await base.commit(catalog, replacing: before, from: source, progress: progress)
     }
 }

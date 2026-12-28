@@ -7,7 +7,7 @@ Open **Backups → Practice Restore** to try a verified eight-item sample withou
 ## Available now
 
 - **Files** supports Finder import and export, reviewed updates from a later export, drag and drop, folders, list and grid views, search, type filters, sorting, stars, recent files, storage details, Trash, Quick Look, a UTF-8 text editor and version history.
-- **My Drive** stores content in a personal Space on a compatible server, with optional **transparent Labyrinth v1.1 end-to-end encryption** (`format: 2`, on by default for new personal Spaces) that encrypts every file, folder name, version, and index revision before upload using DNDK-GCM and keyed record identifiers. Keep an offline copy to edit on this Mac and sync later. On My Mac stays separate. Standard (unencrypted) Spaces and shared copies remain readable by the server.
+- **My Drive** stores content in a personal Space on a compatible server, end-to-end encrypted with Labyrinth. Files, names, folders and versions are encrypted before upload, and only your recovery code opens the drive on another Mac. Keep an offline copy to edit on this Mac and sync later. You can delete files, empty the Trash and remove old versions for good, and repair the drive after its server is restored from a backup. On My Mac stays separate. Drives created before storage v3 keep working as they are, and an unencrypted one stays readable by its server. So do shared copies.
 - **Sharing** copies selected current files to a separate restricted Space for one or more readers. Review resolved accounts before sharing, save addresses in Shared with Me and remove individual readers in Shared by Me.
 - **Encrypted backups** use the sibling Labyrinth library. Back up a whole library, selected files, a Finder folder or an existing repository package. Save a portable `.atdlock` file to a folder, the app’s local backups or a personal Drive. Verify before restoring, pick individual files and folders, or recover the entire library with versions and Trash.
 - **Offline recovery tool** verifies encrypted Drive backups and extracts current files to a new directory on macOS or Linux. [Build and use atd-recover](docs/drive-and-recovery.md#recover-files-without-the-mac-app) or [assemble an offline kit](docs/drive-and-recovery.md#package-a-recovery-kit).
@@ -30,16 +30,9 @@ See the [v1 plan index](docs/superpowers/plans/2026-08-23-atprotodrive-v1.md) an
 ## Prerequisites
 
 - **macOS 15.0+** (Sequoia)
-- Xcode with a Swift toolchain that supports the `swift-tools-version` of the commit-pinned `Petrel` and `Swan` Swift packages.
-- Clean clones build without sibling repositories: Xcode and SwiftPM fetch the commit-pinned `Petrel` and `Swan` revisions recorded in `ATProtoDrive.xcodeproj/project.pbxproj` and `Package.resolved`, and Cargo fetches the commit-pinned `labyrinth`, `catbird-atproto`, and `Petrel` Rust crates recorded in `DriveLabyrinth/Cargo.toml` and `DriveLabyrinth/Cargo.lock`.
-- Rust and Cargo supporting edition 2024 and Rust 1.89 or newer. Install the macOS targets needed by Xcode. For a universal build use `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Xcode runs [the bridge build](script/build_labyrinth.sh) with `--locked` against the checked-in Cargo lockfile.
-
-### Local Multi-Repository Development Overrides
-
-When iterating on uncommitted changes in local sibling checkouts (`../Petrel`, `../Swan`, `../labyrinth`, `../catbird-atproto`), use opt-in, gitignored overrides instead of editing tracked manifests with relative parent paths:
-
-- **Rust / Cargo (`DriveLabyrinth`):** Copy `DriveLabyrinth/.cargo/config.toml.local.example` to `DriveLabyrinth/.cargo/config.toml` (gitignored) and uncomment the `[patch]` entries pointing to your local checkouts. Omit `--locked` while iterating locally. Before opening a pull request, remove `DriveLabyrinth/.cargo/config.toml`, push your upstream commits, update the 40-character `rev` SHAs in `DriveLabyrinth/Cargo.toml`, and regenerate `DriveLabyrinth/Cargo.lock`.
-- **Swift / Xcode (`Petrel` and `Swan`):** Drag your local `Petrel` or `Swan` checkout into the Xcode project navigator to temporarily override the pinned remote package during local development (or revert local overrides before committing). CI rejects `XCLocalSwiftPackageReference` entries and relative `../` package paths via `python3 script/check_supply_chain.py`.
+- Xcode with a Swift toolchain that supports the `swift-tools-version` in each sibling’s `Package.swift`.
+- Put `Petrel`, `Swan`, `labyrinth` and `catbird-atproto` beside `ATProtoDrive`. Xcode resolves the first two Swift packages locally. The Rust bridge uses `../labyrinth` and its sibling path dependencies in `Petrel/rust` and `catbird-atproto/atproto-spaces`.
+- Rust and Cargo supporting edition 2024 and Rust 1.88 or newer. Install the macOS targets needed by Xcode. For a universal build use `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Xcode runs [the bridge build](script/build_labyrinth.sh) with the checked-in Cargo lockfile.
 
 ---
 
@@ -68,14 +61,16 @@ ATD_CODE_SIGNING_ALLOWED=NO ./script/build_and_run.sh --fixture --verify
 
 In the sample repository, choose **Public Files**, load the next page and select **Scan References** to populate file metadata and record links. This fixture validates presentation and navigation, not a live server or payload integrity. Build output defaults to `.build/DerivedData`; override it with `ATD_DERIVED_DATA` if needed.
 
+On the first build, approve the `SIMDSerializationMacros` macro from `swift-serialization-simd` once in Xcode. `script/build_and_run.sh` no longer passes `-skipMacroValidation` by default; for headless local `Debug` runs you may explicitly opt in with `ATD_SKIP_MACRO_VALIDATION=1` (rejected on `Release` builds).
+
 Direct Xcode commands:
 
 ```bash
-# Build app (-skipMacroValidation avoids unapproved SwiftSyntax macro prompts for swift-serialization-simd)
+# Build app (approve SIMDSerializationMacros once in Xcode)
 xcodebuild -project ATProtoDrive.xcodeproj \
   -scheme ATProtoDrive \
   -destination 'platform=macOS' \
-  -skipMacroValidation build
+  build
 
 # Run the offline Public Files regression suites
 xcodebuild test -project ATProtoDrive.xcodeproj \
@@ -90,6 +85,33 @@ xcodebuild test -project ATProtoDrive.xcodeproj \
   -only-testing:ATProtoDriveTests/PublicFilesNavigationRaceTests
 ```
 
+### Release Archive and Signing Verification
+
+`Release` builds enable Hardened Runtime (`ENABLE_HARDENED_RUNTIME = YES`), disable SwiftUI previews (`ENABLE_PREVIEWS = NO`), and sign `ATProtoDrive`, `ATProtoDriveFileProvider`, and `ATProtoDriveSyncAgent` with `Developer ID Application` and secure timestamps (`--timestamp`). Archive and export using the checked-in `ExportOptions.plist` template:
+
+```bash
+# Archive Release build
+xcodebuild archive \
+  -project ATProtoDrive.xcodeproj \
+  -scheme ATProtoDrive \
+  -configuration Release \
+  -destination 'generic/platform=macOS' \
+  -archivePath .build/ATProtoDrive.xcarchive \
+  CTL_AGENT="$CTL_AGENT"
+
+# Export Developer ID signed .app bundle
+xcodebuild -exportArchive \
+  -archivePath .build/ATProtoDrive.xcarchive \
+  -exportOptionsPlist ExportOptions.plist \
+  -exportPath .build/export
+
+# Verify deep signature, Developer ID authority, secure timestamp, and Hardened Runtime (0x10000(runtime))
+codesign --verify --deep --strict --verbose=2 .build/export/ATProtoDrive.app
+codesign -dvv .build/export/ATProtoDrive.app
+codesign -dvv .build/export/ATProtoDrive.app/Contents/PlugIns/ATProtoDriveFileProvider.appex
+codesign -dvv .build/export/ATProtoDrive.app/Contents/Helpers/ATProtoDriveSyncAgent.app
+```
+
 The live public enumeration smoke test is opt-in: prefix the test command with `TEST_RUNNER_ATPROTODRIVE_LIVE_PUBLIC_SMOKE=1`. It only resolves `bsky.app` and lists up to five public blob identifiers. The full test suite isolates persisted accounts in temporary defaults. The live sign-in test requires a signed test host and an explicit `TEST_RUNNER_ATPROTODRIVE_RUN_LIVE_OAUTH=1` opt-in.
 
 ---
@@ -102,6 +124,8 @@ ATProtoDrive uses OAuth 2.0 with DPoP for all account sessions:
 - **Dual Client Metadata:**
   - Confidential Client Metadata: `https://atprotodrive.catbird.blue/oauth-client-metadata.json`
   - Public Client Metadata: `https://atprotodrive.catbird.blue/public-client-metadata.json`
+
+- **Permissions:** The app asks for Space access and `blob:application/octet-stream`, which lets My Drive upload large files. Both metadata documents must list the full scope from `DriveSharedAuthClient.scope` before a build that asks for it ships. Accounts connected earlier need **Reconnect Account** once.
 
 ### Why Two Metadata Documents Exist
 Some personal data servers require native apps to use client authentication method `none`. The two metadata documents let ATProtoDrive negotiate that choice with each account’s server.

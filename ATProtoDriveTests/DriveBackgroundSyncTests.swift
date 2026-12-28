@@ -1,5 +1,8 @@
+import AppKit
+import Darwin
 import FileProvider
 import Foundation
+import Petrel
 import Testing
 import UniformTypeIdentifiers
 @testable import ATProtoDrive
@@ -31,10 +34,79 @@ private final class SyncTestTemplate: NSObject, NSFileProviderItem, @unchecked S
     }
 }
 
+private struct UncheckedTestBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
 private actor DomainSignalCounter {
     private(set) var domains: [String] = []
     func record(_ rawID: String) {
         domains.append(rawID)
+    }
+}
+
+/// Finder on one Mac, and the same v3 drive opened on another.
+private struct V3Finder {
+    let dir: DriveTestDirectory
+    let host = DriveV3FakeHost()
+    let desk: DriveV3Desk
+    let other: DriveV3Storage
+    let replica: DriveReplica
+    let state: DriveDomainStateStore
+    let config: DriveSharedConfigStore
+    let engine: DriveFileProviderEngine
+    private let id: String
+
+    init(_ owner: String) async throws {
+        dir = try DriveTestDirectory()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        other = try DriveV3Desk(host, in: dir.root).storage()
+        _ = try await other.create(recoveryCode: code)
+        desk = try DriveV3Desk(host, in: dir.root, code: code)
+        replica = DriveReplica(root: dir.root.appending(path: "Offline"), account: owner)
+        config = DriveSharedConfigStore(root: dir.root.appending(path: "SyncState"))
+        id = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        state = DriveDomainStateStore(domainID: id, root: config.root)
+        engine = DriveFileProviderEngine(
+            domainID: id, displayName: "My Drive",
+            backend: .cloud(
+                accountDID: owner, replica: replica, remoteProvider: { [desk, host] in try Self.storage(desk, host) },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: owner, locksRoot: dir.root.appending(path: "Locks"))
+            ),
+            stateStore: state, configStore: config
+        )
+    }
+
+    /// Opened anew every time, as the extension and the helper do.
+    private static func storage(_ desk: DriveV3Desk, _ host: DriveV3FakeHost) throws -> DriveV3Storage {
+        try DriveV3Storage(
+            store: desk.mac.store(DriveV3PacedHost(host, policy: .stop)), vaultStore: desk.mac.vaults,
+            journal: DriveV3Journal(file: desk.journalFile),
+            known: DriveV3StateFile(url: desk.stateFile, space: DriveV3Mac.space)
+        )
+    }
+
+    func storage() throws -> DriveV3Storage { try Self.storage(desk, host) }
+
+    var status: DriveDomainSyncStatus? { config.loadStatus(for: id) }
+
+    func name(_ id: UUID) -> NSFileProviderItemIdentifier { NSFileProviderItemIdentifier(id.uuidString.lowercased()) }
+
+    /// Saved on the other Mac.
+    func add(_ name: String, _ bytes: Data) async -> UUID? {
+        try? await DriveFiles.importItems([dir.file(name, bytes: bytes)], into: nil, catalog: other.load(), storage: other).selection.first
+    }
+
+    func open(_ id: UUID) async throws -> Data {
+        try await Data(contentsOf: engine.fetchContents(for: name(id), destinationDirectory: dir.root.appending(path: "Opened")).url)
+    }
+
+    func write(_ id: UUID, _ file: String, _ bytes: Data) async throws {
+        _ = try await engine.modifyItem(
+            template: .init(SyncTestTemplate(id: name(id).rawValue, name: file)), changedFields: .contents,
+            contents: dir.file("edited-\(UUID().uuidString)", bytes: bytes)
+        )
+        await engine.waitForBackgroundSync()
     }
 }
 
@@ -55,7 +127,7 @@ struct DriveBackgroundSyncTests {
             storage: server
         )
         let remoteID = try #require(uploaded.selection.first)
-        let remoteBlockKey = try #require(uploaded.catalog.items[remoteID]?.current?.blocks.first)
+        let remoteBlockKey = try #require(uploaded.catalog.items[remoteID]?.current?.blocks?.first)
 
         let offlineRoot = dir.root.appendingPathComponent("Offline")
         let stateRoot = dir.root.appendingPathComponent("SyncState")
@@ -171,6 +243,213 @@ struct DriveBackgroundSyncTests {
         let savedShared = try #require(savedLocal.items.values.first { $0.name == "shared.txt" }?.current)
         #expect(try await DriveFiles.read(savedShared, from: preservedLib, maximum: 64) == Data("local Finder edit".utf8))
         _ = phoneID
+    }
+
+    private func runner(in dir: DriveTestDirectory, _ storage: any DriveStorage) async throws -> DriveBackgroundSyncRunner {
+        try await runner(in: dir) { _ in storage }
+    }
+
+    private func runner(
+        in dir: DriveTestDirectory, _ storage: @escaping @Sendable (String) async throws -> any DriveStorage
+    ) async throws -> DriveBackgroundSyncRunner {
+        let configStore = DriveSharedConfigStore(root: dir.root.appending(path: "SyncState"))
+        try await configStore.saveAccounts([DrivePersistedAccountRecord(id: owner, handle: "owner.test", authMode: "publicOAuth")])
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [owner], accountHandles: [owner: "owner.test"], localDriveEnabled: false,
+            backgroundSyncEnabled: true, showMenuBarExtra: true, syncPaused: false, pollIntervalSeconds: 60
+        ))
+        return DriveBackgroundSyncRunner(
+            configStore: configStore, offlineRoot: dir.root.appending(path: "Offline"),
+            locksRoot: dir.root.appending(path: "Locks"), storageFactory: storage, signalDomain: { _ in }
+        )
+    }
+
+    @Test func theHelperKeepsTheEdit() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let host = DriveV3FakeHost()
+        let storage = try DriveV3Desk(host, in: dir.root).storage()
+        _ = try await storage.create(recoveryCode: DriveSpaceCipher.generateRecoveryCode())
+        let runner = try await runner(in: dir, storage)
+        #expect(await runner.syncAll().map(\.state) == [.upToDate])
+
+        let replica = DriveReplica(root: dir.root.appending(path: "Offline"), account: owner)
+        let bytes = Data(repeating: 7, count: 3_000_000)
+        let edited = try await DriveFiles.importItems(
+            [try dir.file("Large.bin", bytes: bytes)], into: nil, catalog: replica.load(), storage: replica
+        )
+        await host.allowUploads(false)
+        let refused = try #require(await runner.syncAll().first)
+        #expect(refused.state == .authRequired && refused.pendingChangesCount == 1)
+        #expect(refused.lastError == DriveError.uploadPermissionMissing.localizedDescription)
+        #expect(try await replica.snapshot()?.catalog == edited.catalog)
+        #expect(await host.stored(.item).isEmpty)
+
+        // Reconnected.
+        await host.allowUploads(true)
+        let sent = try #require(await runner.syncAll().first)
+        #expect(sent.state == .upToDate && sent.pendingChangesCount == 0)
+        #expect(await host.stored(.item).count == 1)
+    }
+
+    @Test func openingAFileOnDemand() async throws {
+        let finder = try await V3Finder(owner)
+        defer { finder.dir.cleanUp() }
+        let bytes = Data((0..<900_000).map { UInt8(truncatingIfNeeded: $0 &* 31 >> 7) })
+        let id = try #require(await finder.add("Photo.bin", bytes))
+        try await finder.engine.ensureInitialized()
+        let version = try #require(await finder.replica.snapshot()?.catalog.items[id]?.current)
+        #expect(await !finder.replica.contains(version))
+
+        #expect(try await finder.open(id) == bytes)
+        #expect(await finder.replica.contains(version))
+        #expect(await finder.host.requests.contains("download"))
+        await finder.host.clearRequests()
+        #expect(try await finder.open(id) == bytes)
+        #expect(await finder.host.requests.isEmpty)
+    }
+
+    @Test func savingTheSameBytesAddsNoVersion() async throws {
+        let finder = try await V3Finder(owner)
+        defer { finder.dir.cleanUp() }
+        let bytes = Data(repeating: 9, count: 500_000)
+        let id = try #require(await finder.add("Notes.bin", bytes))
+        try await finder.engine.ensureInitialized()
+        _ = try await finder.open(id)
+
+        try await finder.write(id, "Notes.bin", bytes)
+        #expect(try await finder.replica.snapshot()?.catalog.items[id]?.versions.count == 1)
+        try await finder.write(id, "Notes.bin", bytes + [1])
+        #expect(try await finder.replica.snapshot()?.catalog.items[id]?.versions.count == 2)
+        #expect(try await finder.other.load().items[id]?.versions.count == 2)
+    }
+
+    @Test func aPermanentDeletionLeavesFinder() async throws {
+        let finder = try await V3Finder(owner)
+        defer { finder.dir.cleanUp() }
+        let shown = try #require(await finder.add("Shown.txt", Data("shown".utf8)))
+        let hidden = try #require(await finder.add("Hidden.txt", Data("hidden".utf8)))
+        try await finder.engine.ensureInitialized()
+        let anchor = try await finder.engine.currentSyncAnchor()
+        try await finder.engine.deleteItem(identifier: finder.name(hidden))
+        await finder.engine.waitForBackgroundSync()
+        #expect(await finder.state.hiddenTrashIDs() == [hidden])
+
+        let before = try await finder.other.load()
+        var draft = before
+        try draft.trash([shown])
+        try draft.deletePermanently([shown, hidden])
+        _ = try await finder.other.save(draft, replacing: before)
+        #expect(try await finder.engine.syncWithRemote())
+
+        let changes = try await finder.engine.enumerateChanges(container: .workingSet, from: anchor)
+        #expect(Set(changes.deleted) == [finder.name(shown), finder.name(hidden)])
+        #expect(changes.updated.isEmpty)
+        #expect(await finder.state.hiddenTrashIDs().isEmpty)
+    }
+
+    @Test func finderDeleteStillMeansTrash() async throws {
+        let finder = try await V3Finder(owner)
+        defer { finder.dir.cleanUp() }
+        let id = try #require(await finder.add("Keep.txt", Data("keep".utf8)))
+        try await finder.engine.ensureInitialized()
+        // Once to move it to the Trash, once to empty the Trash.
+        try await finder.engine.deleteItem(identifier: finder.name(id))
+        await finder.engine.waitForBackgroundSync()
+        try await finder.engine.deleteItem(identifier: finder.name(id))
+        await finder.engine.waitForBackgroundSync()
+        let item = try #require(try await finder.other.load().items[id])
+        #expect(item.trashedAt != nil && item.current != nil)
+    }
+
+    @Test func anIdleCheckReadsNoList() async throws {
+        let finder = try await V3Finder(owner)
+        defer { finder.dir.cleanUp() }
+        _ = await finder.add("One.txt", Data("one".utf8))
+        try await finder.engine.ensureInitialized()
+        await finder.host.clearRequests()
+        // Cached storage skips re-reading the vault while still checking the AEAD-sealed v3 head without reading the item list.
+        #expect(try await !finder.engine.syncWithRemote())
+        let requests = await finder.host.requests
+        #expect(requests == ["list head"])
+    }
+
+    @Test func aLimitStopsRequestsUntilItEnds() async throws {
+        let finder = try await V3Finder(owner)
+        defer { finder.dir.cleanUp() }
+        let runner = try await runner(in: finder.dir) { [finder] _ in try finder.storage() }
+        #expect(await runner.syncAll().map(\.state) == [.upToDate])
+        #expect(await runner.nextPollInterval(after: runner.syncAll()) == 60)
+        _ = try await DriveFiles.text("mine", named: "Mine.txt", parent: nil, catalog: finder.replica.load(), storage: finder.replica)
+
+        await finder.host.limit("apply", headers: ["retry-after": "600"])
+        let start = Date()
+        let limited = await runner.syncAll()
+        let resumes = try #require(limited.first?.resumesAt)
+        #expect(limited.map(\.state) == [.limited] && limited.first?.pendingChangesCount == 1)
+        #expect(abs(resumes.timeIntervalSince(start) - 600) < 30)
+        #expect(await runner.nextPollInterval(after: limited, now: resumes - 500) == 500)
+        #expect(await runner.nextPollInterval(after: limited, now: resumes - 20) == 20)
+
+        await finder.host.clearRequests()
+        #expect(await runner.syncAll().map(\.state) == [.limited])
+        _ = try await finder.engine.enumerateItems(container: .rootContainer)
+        #expect(await finder.host.requests.isEmpty)
+
+        // Sync Now tries at once.
+        let sent = await runner.syncAll(force: true)
+        #expect(sent.map(\.state) == [.upToDate] && sent.first?.resumesAt == nil)
+        #expect(try await finder.other.load().items.count == 1)
+    }
+
+    @Test func syncingResumesWhenTheLimitEnds() async throws {
+        let finder = try await V3Finder(owner)
+        defer { finder.dir.cleanUp() }
+        try await finder.engine.ensureInitialized()
+        var status = try #require(finder.status)
+        status.state = .limited
+        status.resumesAt = Date() - 1
+        try finder.config.saveStatus(status)
+        await finder.host.clearRequests()
+        _ = try await finder.engine.syncWithRemote()
+        #expect(await !finder.host.requests.isEmpty)
+        #expect(finder.status?.state == .upToDate)
+    }
+
+    @Test func openingAFileMayReachTheLimit() async throws {
+        let finder = try await V3Finder(owner)
+        defer { finder.dir.cleanUp() }
+        let id = try #require(await finder.add("Later.bin", Data(repeating: 3, count: 400_000)))
+        try await finder.engine.ensureInitialized()
+        await finder.host.limit("download", headers: ["retry-after": "600"])
+        await #expect(throws: NSFileProviderError(.serverUnreachable)) { try await finder.open(id) }
+        #expect(finder.status?.state == .limited)
+        await finder.host.clearRequests()
+        _ = try await finder.engine.syncWithRemote()
+        #expect(await finder.host.requests.isEmpty)
+        // Asking again for a file is worth a try.
+        #expect(try await finder.open(id).count == 400_000)
+    }
+
+    @Test func anOldStatusFileStillLoads() throws {
+        let status = DriveDomainSyncStatus(domainID: "a", accountDID: owner, displayName: "My Drive", resumesAt: Date())
+        var fields = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(status)) as? [String: Any])
+        #expect(fields.removeValue(forKey: "resumesAt") != nil)
+        let old = try JSONDecoder().decode(DriveDomainSyncStatus.self, from: JSONSerialization.data(withJSONObject: fields))
+        #expect(old.resumesAt == nil && old.displayName == "My Drive")
+    }
+
+    @Test func olderDrivesNeedNothing() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        // Today's format keeps contents in records, so it never uploads a blob.
+        let server = DriveTestSpace().drive()
+        let runner = try await runner(in: dir, server)
+        #expect(await runner.syncAll().map(\.state) == [.upToDate])
+        let replica = DriveReplica(root: dir.root.appending(path: "Offline"), account: owner)
+        _ = try await DriveFiles.text("mine", named: "Mine.txt", parent: nil, catalog: replica.load(), storage: replica)
+        #expect(await runner.syncAll().map(\.state) == [.upToDate])
+        #expect(try await server.load().items.count == 1)
     }
 
     @Test func crossProcessLockSerializesConcurrentTasks() async throws {
@@ -321,5 +600,957 @@ struct DriveBackgroundSyncTests {
         #expect(changed == false)
         #expect(await counter.headCount >= 1)
         #expect(await counter.getCount == getsAfterInit)
+    }
+
+    // MARK: - Parallel Fetch, Auth Cache & Coalesced Background Sync Tests
+
+    private actor AsyncGate {
+        private var isOpen = true
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func close() { isOpen = false }
+
+        func open() {
+            isOpen = true
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending {
+                waiter.resume()
+            }
+        }
+
+        func wait() async {
+            if isOpen { return }
+            await withCheckedContinuation { continuation in
+                if isOpen {
+                    continuation.resume()
+                } else {
+                    waiters.append(continuation)
+                }
+            }
+        }
+    }
+
+    private actor InstrumentedRemoteStorage: DriveBlockStorage {
+        let backing: any DriveBlockStorage
+        let gate: AsyncGate?
+        let getDelay: Duration
+        let lockProbeURL: URL?
+
+        private(set) var activeGets = 0
+        private(set) var maxConcurrentGets = 0
+        private(set) var totalGets = 0
+        private(set) var totalLoads = 0
+        private(set) var totalCommits = 0
+        private(set) var lockWasHeldDuringGet = false
+        private var failNextGetError: Error?
+        private var corruptKey: String?
+
+        init(
+            backing: any DriveBlockStorage,
+            gate: AsyncGate? = nil,
+            getDelay: Duration = .zero,
+            lockProbeURL: URL? = nil
+        ) {
+            self.backing = backing
+            self.gate = gate
+            self.getDelay = getDelay
+            self.lockProbeURL = lockProbeURL
+        }
+
+        func setFailNextGet(_ error: Error?) { failNextGetError = error }
+        func setCorruptKey(_ key: String?) { corruptKey = key }
+
+        private func probeLockNotHeld() {
+            guard let lockProbeURL else { return }
+            let fd = open(lockProbeURL.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else { return }
+            defer { close(fd) }
+            if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                flock(fd, LOCK_UN)
+            } else {
+                lockWasHeldDuringGet = true
+            }
+        }
+
+        func load() async throws -> DriveCatalog {
+            totalLoads += 1
+            if let gate { await gate.wait() }
+            try Task.checkCancellation()
+            return try await backing.load()
+        }
+
+        func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                    progress: @escaping DriveProgress) async throws -> DriveCatalog {
+            totalCommits += 1
+            if let gate { await gate.wait() }
+            try Task.checkCancellation()
+            return try await backing.commit(catalog, replacing: before, from: source, progress: progress)
+        }
+
+        func holds(_ key: String) async -> Bool { await backing.holds(key) }
+
+        func put(_ data: Data, key: String) async throws {
+            if let gate { await gate.wait() }
+            try Task.checkCancellation()
+            try await backing.put(data, key: key)
+        }
+
+        func get(_ key: String) async throws -> Data {
+            if let error = failNextGetError {
+                failNextGetError = nil
+                throw error
+            }
+            totalGets += 1
+            probeLockNotHeld()
+            activeGets += 1
+            maxConcurrentGets = max(maxConcurrentGets, activeGets)
+            defer { activeGets -= 1 }
+            if let gate { await gate.wait() }
+            if getDelay > .zero {
+                try await Task.sleep(for: getDelay)
+            }
+            try Task.checkCancellation()
+            var data = try await backing.get(key)
+            if corruptKey == key, !data.isEmpty {
+                data[0] ^= 0xFF
+            }
+            return data
+        }
+    }
+
+    private func makeTestPNG(width: Int = 200, height: Int = 120, shade: UInt8 = 160) throws -> Data {
+        let rep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        rep.bitmapData?.update(repeating: shade, count: rep.bytesPerPlane)
+        return try #require(rep.representation(using: .png, properties: [:]))
+    }
+
+    @Test func parallelFetchContentsAssemblesBlocksCachesAndCancelsPromptly() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let backing = DriveTestSpace().drive()
+        let blockCount = 8
+        let trailingBytes = 1234
+        var payload = Data(capacity: blockCount * DriveFormat.blockSize + trailingBytes)
+        for idx in 0..<blockCount {
+            payload.append(Data(repeating: UInt8((idx * 29 + 7) & 0xFF), count: DriveFormat.blockSize))
+        }
+        payload.append(Data(repeating: 0xEE, count: trailingBytes))
+
+        let uploaded = try await DriveFiles.importItems(
+            [try dir.file("large-parallel.bin", bytes: payload)],
+            into: nil,
+            catalog: DriveCatalog(),
+            storage: backing
+        )
+        let itemID = try #require(uploaded.selection.first)
+        let firstBlockKey = try #require(uploaded.catalog.items[itemID]?.current?.blocks?.first)
+
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+        let lockURL = DriveCrossProcessLock.authLockURL(forAccountDID: owner, locksRoot: locksRoot)
+        let instrumented = InstrumentedRemoteStorage(
+            backing: backing,
+            getDelay: .milliseconds(30),
+            lockProbeURL: lockURL
+        )
+
+        let replica = DriveReplica(root: offlineRoot, account: owner)
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - parallel.test",
+            backend: .cloud(
+                accountDID: owner,
+                replica: replica,
+                remoteProvider: { instrumented },
+                remoteLockURL: lockURL
+            ),
+            stateStore: stateStore,
+            configStore: configStore
+        )
+
+        try await engine.ensureInitialized()
+        let fetchDir = dir.root.appendingPathComponent("ParallelOut")
+        let progress = Progress()
+        let fetched = try await engine.fetchContents(
+            for: NSFileProviderItemIdentifier(itemID.uuidString.lowercased()),
+            destinationDirectory: fetchDir,
+            progress: progress
+        )
+
+        #expect(try Data(contentsOf: fetched.url) == payload)
+        #expect(progress.completedUnitCount == progress.totalUnitCount)
+        #expect(await instrumented.maxConcurrentGets >= 2)
+        #expect(await instrumented.maxConcurrentGets <= DriveFileProviderEngine.maxConcurrentBlockDownloads)
+        #expect(await instrumented.lockWasHeldDuringGet == false)
+        // Blocks are cached locally after parallel fetch
+        let cachedFirst = try await replica.localDisk().get(firstBlockKey)
+        #expect(cachedFirst.count == DriveFormat.blockSize)
+
+        // SHA-256 verification rejects corrupted remote block
+        let corruptReplica = DriveReplica(root: dir.root.appendingPathComponent("OfflineCorrupt"), account: owner)
+        let corruptRemote = InstrumentedRemoteStorage(backing: backing)
+        await corruptRemote.setCorruptKey(firstBlockKey)
+        let corruptEngine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - corrupt.test",
+            backend: .cloud(
+                accountDID: owner,
+                replica: corruptReplica,
+                remoteProvider: { corruptRemote },
+                remoteLockURL: lockURL
+            ),
+            stateStore: DriveDomainStateStore(domainID: domainID, root: dir.root.appendingPathComponent("CorruptState")),
+            configStore: configStore
+        )
+        try await corruptEngine.ensureInitialized()
+        await #expect(throws: Error.self) {
+            _ = try await corruptEngine.fetchContents(
+                for: NSFileProviderItemIdentifier(itemID.uuidString.lowercased()),
+                destinationDirectory: dir.root.appendingPathComponent("CorruptOut")
+            )
+        }
+
+        // Progress cancellation aborts in-flight fetch promptly
+        let cancelReplica = DriveReplica(root: dir.root.appendingPathComponent("OfflineCancel"), account: owner)
+        let slowRemote = InstrumentedRemoteStorage(backing: backing, getDelay: .seconds(5))
+        let cancelEngine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - cancel.test",
+            backend: .cloud(
+                accountDID: owner,
+                replica: cancelReplica,
+                remoteProvider: { slowRemote },
+                remoteLockURL: lockURL
+            ),
+            stateStore: DriveDomainStateStore(domainID: domainID, root: dir.root.appendingPathComponent("CancelState")),
+            configStore: configStore
+        )
+        try await cancelEngine.ensureInitialized()
+        let cancelProgress = Progress()
+        let cancelProgressBox = UncheckedTestBox(value: cancelProgress)
+        let cancelOutDir = dir.root.appendingPathComponent("CancelOut")
+        let start = ContinuousClock.now
+        let fetchTask = Task {
+            try await cancelEngine.fetchContents(
+                for: NSFileProviderItemIdentifier(itemID.uuidString.lowercased()),
+                destinationDirectory: cancelOutDir,
+                progress: cancelProgressBox.value
+            )
+        }
+        cancelProgress.cancellationHandler = { fetchTask.cancel() }
+        try await Task.sleep(for: .milliseconds(40))
+        cancelProgress.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await fetchTask.value
+        }
+        #expect(ContinuousClock.now - start < .seconds(2))
+    }
+
+    @Test func concurrentFetchContentsAndBoundedThumbnailsAvoidCrossProcessLock() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let backing = DriveTestSpace().drive()
+        var catalog = DriveCatalog()
+
+        let filePayload = Data(repeating: 0x7C, count: 4 * DriveFormat.blockSize + 99)
+        let fileImport = try await DriveFiles.importItems(
+            [try dir.file("movie.bin", bytes: filePayload)],
+            into: nil,
+            catalog: catalog,
+            storage: backing
+        )
+        catalog = fileImport.catalog
+        let movieID = try #require(fileImport.selection.first)
+
+        var imageIDs: [NSFileProviderItemIdentifier] = []
+        for idx in 0..<6 {
+            let png = try makeTestPNG(shade: UInt8(100 + idx * 20))
+            let imported = try await DriveFiles.importItems(
+                [try dir.file("img-\(idx).png", bytes: png)],
+                into: nil,
+                catalog: catalog,
+                storage: backing
+            )
+            catalog = imported.catalog
+            let id = try #require(imported.selection.first)
+            imageIDs.append(NSFileProviderItemIdentifier(id.uuidString.lowercased()))
+        }
+
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+        let lockURL = DriveCrossProcessLock.authLockURL(forAccountDID: owner, locksRoot: locksRoot)
+        let remote = InstrumentedRemoteStorage(backing: backing, getDelay: .milliseconds(25), lockProbeURL: lockURL)
+        let replica = DriveReplica(root: offlineRoot, account: owner)
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - thumbs.test",
+            backend: .cloud(
+                accountDID: owner,
+                replica: replica,
+                remoteProvider: { remote },
+                remoteLockURL: lockURL
+            ),
+            stateStore: stateStore,
+            configStore: configStore
+        )
+        try await engine.ensureInitialized()
+
+        actor ThumbRecorder {
+            var results: [NSFileProviderItemIdentifier: Data] = [:]
+            func record(_ id: NSFileProviderItemIdentifier, _ data: Data?) {
+                if let data { results[id] = data }
+            }
+        }
+        let thumbRecorder = ThumbRecorder()
+
+        async let fetchedFile = engine.fetchContents(
+            for: NSFileProviderItemIdentifier(movieID.uuidString.lowercased()),
+            destinationDirectory: dir.root.appendingPathComponent("FetchOut")
+        )
+        async let thumbsDone: Void = engine.fetchThumbnails(
+            for: imageIDs,
+            requestedSize: CGSize(width: 128, height: 128),
+            maxConcurrency: 3
+        ) { id, data, _ in
+            Task { await thumbRecorder.record(id, data) }
+        }
+
+        let fileResult = try await fetchedFile
+        await thumbsDone
+        try await Task.sleep(for: .milliseconds(50))
+
+        #expect(try Data(contentsOf: fileResult.url) == filePayload)
+        #expect(await thumbRecorder.results.count == 6)
+        #expect(await remote.maxConcurrentGets >= 2)
+        #expect(await remote.lockWasHeldDuringGet == false)
+    }
+
+    @Test func authClientCacheReusesClientsAndCoordinatesRebuildAfterAuthError() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let lockURL = dir.root.appendingPathComponent("Locks/oauth.lock")
+        let cache = DriveAuthClientCache<String>()
+
+        actor FactoryCounter {
+            var count = 0
+            func next() -> String {
+                count += 1
+                return "client-\(count)"
+            }
+        }
+        let factoryCounter = FactoryCounter()
+
+        let first = try await cache.getOrCreate(for: owner, lockURL: lockURL) {
+            await factoryCounter.next()
+        }
+        let second = try await cache.getOrCreate(for: owner, lockURL: lockURL) {
+            await factoryCounter.next()
+        }
+        #expect(first == "client-1")
+        #expect(second == "client-1")
+        #expect(await factoryCounter.count == 1)
+
+        // Auth error invalidates and rebuilds under the cross-process auth lock
+        actor AttemptTracker {
+            var attempts = 0
+            func record() -> Int {
+                attempts += 1
+                return attempts
+            }
+        }
+        let tracker = AttemptTracker()
+        let recovered: String = try await cache.withValue(
+            for: owner,
+            lockURL: lockURL,
+            factory: { await factoryCounter.next() },
+            operation: { client in
+                let attempt = await tracker.record()
+                if attempt == 1 {
+                    throw DriveSyncAuthError.authenticationRequired
+                }
+                return client
+            }
+        )
+        #expect(recovered == "client-2")
+        #expect(await factoryCounter.count == 2)
+
+        // Engine also reuses cached remote storage across syncs + fetches and rebuilds on auth error
+        let backing = DriveTestSpace().drive()
+        let payload = Data("cached auth client payload".utf8)
+        let uploaded = try await DriveFiles.importItems(
+            [try dir.file("auth-test.txt", bytes: payload)],
+            into: nil,
+            catalog: DriveCatalog(),
+            storage: backing
+        )
+        let itemID = try #require(uploaded.selection.first)
+
+        let remote = InstrumentedRemoteStorage(backing: backing)
+        actor ProviderCounter {
+            var calls = 0
+            func bump() -> Int {
+                calls += 1
+                return calls
+            }
+        }
+        let providerCounter = ProviderCounter()
+        let replica = DriveReplica(root: dir.root.appendingPathComponent("Offline"), account: owner)
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - auth.test",
+            backend: .cloud(
+                accountDID: owner,
+                replica: replica,
+                remoteProvider: {
+                    _ = await providerCounter.bump()
+                    return remote
+                },
+                remoteLockURL: lockURL
+            ),
+            stateStore: DriveDomainStateStore(domainID: domainID, root: stateRoot),
+            configStore: configStore
+        )
+
+        try await engine.ensureInitialized()
+        _ = try await engine.syncWithRemote(force: false)
+        #expect(await providerCounter.calls == 1)
+
+        // Inject one auth error on block fetch: engine rebuilds remote once under auth lock and succeeds
+        await remote.setFailNextGet(DriveSyncAuthError.authenticationRequired)
+        let fetched = try await engine.fetchContents(
+            for: NSFileProviderItemIdentifier(itemID.uuidString.lowercased()),
+            destinationDirectory: dir.root.appendingPathComponent("AuthFetchOut")
+        )
+        #expect(try Data(contentsOf: fetched.url) == payload)
+        #expect(await providerCounter.calls == 2)
+    }
+
+    @Test func finderMutationsAndEnumerationsReturnImmediatelyAndCoalesceBackgroundSync() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let backing = DriveTestSpace().drive()
+        _ = try await DriveFiles.text("initial", named: "seed.txt", parent: nil, catalog: DriveCatalog(), storage: backing)
+
+        let gate = AsyncGate()
+        let remote = InstrumentedRemoteStorage(backing: backing, gate: gate)
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+        let replica = DriveReplica(root: offlineRoot, account: owner)
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+
+        actor NotifyTracker {
+            var workingSetSignals = 0
+            func record(_ signalWorkingSet: Bool) {
+                if signalWorkingSet { workingSetSignals += 1 }
+            }
+        }
+        let notifyTracker = NotifyTracker()
+
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - asyncsync.test",
+            backend: .cloud(
+                accountDID: owner,
+                replica: replica,
+                remoteProvider: { remote },
+                remoteLockURL: DriveCrossProcessLock.authLockURL(forAccountDID: owner, locksRoot: locksRoot)
+            ),
+            stateStore: stateStore,
+            configStore: configStore,
+            onNotifyChange: { _, signalWorkingSet in
+                Task { await notifyTracker.record(signalWorkingSet) }
+            }
+        )
+
+        try await engine.ensureInitialized()
+        let loadsAfterInit = await remote.totalLoads
+
+        // Block remote network completely: Finder RPCs must still return immediately from local replica
+        await gate.close()
+
+        let anchor0 = try await engine.currentSyncAnchor()
+        let file1URL = try dir.file("one.txt", bytes: Data("one".utf8))
+        let created1 = try await engine.createItem(
+            basedOn: SyncTestTemplate(name: "one.txt", size: 3),
+            fields: [.filename, .contents],
+            contents: file1URL
+        )
+        let file2URL = try dir.file("two.txt", bytes: Data("two".utf8))
+        let created2 = try await engine.createItem(
+            basedOn: SyncTestTemplate(name: "two.txt", size: 3),
+            fields: [.filename, .contents],
+            contents: file2URL
+        )
+        _ = try await engine.modifyItem(
+            SyncTestTemplate(id: created1.itemIdentifier.rawValue, name: "one-renamed.txt", size: 3),
+            baseVersion: created1.itemVersion,
+            changedFields: [.filename],
+            contents: nil
+        )
+        try await engine.deleteItem(identifier: created2.itemIdentifier, baseVersion: created2.itemVersion, options: [])
+
+        // Enumerations also return immediately without awaiting blocked remote
+        let listed = try await engine.enumerateItems(container: .rootContainer)
+        #expect(listed.items.contains { $0.filename == "one-renamed.txt" })
+        let diff = try await engine.enumerateChanges(container: .workingSet, from: anchor0)
+        #expect(!diff.updated.isEmpty)
+
+        // Pending uploads are tracked locally before remote unblocks
+        #expect(!(try await replica.pendingItemIDs().isEmpty))
+
+        // Unblock remote and await the coalesced background sync
+        await gate.open()
+        await engine.waitForBackgroundSync()
+        try await Task.sleep(for: .milliseconds(30))
+
+        // Coalescing avoided running 6 separate syncs; remote now has the pushed edits
+        let extraLoads = await remote.totalLoads - loadsAfterInit
+        #expect(extraLoads >= 1 && extraLoads <= 2)
+        #expect(try await replica.pendingItemIDs().isEmpty)
+        let remoteCatalog = try await backing.load()
+        #expect(remoteCatalog.items.values.contains { $0.name == "one-renamed.txt" && $0.trashedAt == nil })
+        #expect(await notifyTracker.workingSetSignals >= 1)
+
+        // Manual syncNow remains synchronous and reports remote state directly
+        _ = try await DriveFiles.text("remote-added", named: "remote.txt", parent: nil, catalog: remoteCatalog, storage: backing)
+        try await engine.performAction(identifier: DriveCustomActionID.syncNow, itemIDs: [])
+        let afterManual = try await engine.enumerateItems(container: .rootContainer)
+        #expect(afterManual.items.contains { $0.filename == "remote.txt" })
+    }
+
+    @Test func unchangedCommitRevSkipsListRecordsAndAdvancesViaListRepoOps() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        actor Telemetry {
+            var commitRev = "3kq2w7hxyzs2a"
+            var opsBySince: [String: Set<String>] = [:]
+            var listScans = 0
+            var commitRevChecks = 0
+            var repoOpsChecks = 0
+            func recordListScan() { listScans += 1 }
+            func recordCommitRevCheck() { commitRevChecks += 1 }
+            func recordRepoOpsCheck() { repoOpsChecks += 1 }
+            func advance(to newRev: String, from oldRev: String, revisionKeys: Set<String>) {
+                commitRev = newRev
+                opsBySince[oldRev] = revisionKeys
+            }
+        }
+
+        let telemetry = Telemetry()
+        let backing = DriveTestSpace()
+        let writer = backing.drive()
+        let rev1 = try await DriveFiles.text("v1", named: "doc.txt", parent: nil, catalog: DriveCatalog(), storage: writer)
+
+        let trackedSpace = SpaceDriveStorage(
+            access: .personal,
+            wire: .init(
+                policy: { .personal },
+                latest: {
+                    await telemetry.recordListScan()
+                    return try await writer.wire.latest()
+                },
+                read: { collection, key in
+                    try await writer.wire.read(collection, key)
+                },
+                create: { collection, key, record in
+                    try await writer.wire.create(collection, key, record)
+                },
+                latestRevisionNumber: {
+                    await telemetry.recordListScan()
+                    return try await writer.latestRevision()
+                },
+                latestCommitRev: {
+                    await telemetry.recordCommitRevCheck()
+                    return await telemetry.commitRev
+                },
+                listRepoOps: { since in
+                    await telemetry.recordRepoOpsCheck()
+                    return await telemetry.opsBySince[since]
+                }
+            )
+        )
+
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+        let replica = DriveReplica(root: offlineRoot, account: owner)
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - commitrev.test",
+            backend: .cloud(
+                accountDID: owner,
+                replica: replica,
+                remoteProvider: { trackedSpace },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: owner, locksRoot: locksRoot)
+            ),
+            stateStore: stateStore,
+            configStore: configStore
+        )
+
+        try await engine.ensureInitialized()
+        #expect(try await replica.remoteCheckpoint() == DriveRemoteCommitCheckpoint(commitRev: "3kq2w7hxyzs2a", revision: 1))
+        let scansAfterInit = await telemetry.listScans
+        let commitChecksAfterInit = await telemetry.commitRevChecks
+
+        // Idle poll with unchanged commitRev performs zero listRecords scans and zero listRepoOps calls.
+        let idleChanged = try await engine.syncWithRemote(force: false)
+        #expect(idleChanged == false)
+        #expect(await telemetry.listScans == scansAfterInit)
+        #expect(await telemetry.repoOpsChecks == 0)
+        #expect(await telemetry.commitRevChecks == commitChecksAfterInit + 1)
+
+        // Remote edit advances commitRev: discovered via listRepoOps with zero listRecords scans.
+        _ = try await DriveFiles.text("v2", named: "remote.txt", parent: nil, catalog: rev1.catalog, storage: writer)
+        await telemetry.advance(
+            to: "3kq2w7hxyzs2b",
+            from: "3kq2w7hxyzs2a",
+            revisionKeys: [SpaceDriveStorage.revisionKey(2)]
+        )
+        let activeChanged = try await engine.syncWithRemote(force: false)
+        #expect(activeChanged == true)
+        #expect(await telemetry.listScans == scansAfterInit)
+        #expect(await telemetry.repoOpsChecks == 1)
+        #expect(try await replica.remoteCheckpoint() == DriveRemoteCommitCheckpoint(commitRev: "3kq2w7hxyzs2b", revision: 2))
+        let syncedCatalog = try await replica.load()
+        #expect(syncedCatalog.items.values.contains(where: { $0.name == "remote.txt" }))
+    }
+
+    @Test func syncWithRemoteAndLocalEditsDiscoversRemoteHeadOnce() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        actor HeadScanCounter {
+            var scans = 0
+            func record() { scans += 1 }
+            func reset() { scans = 0 }
+        }
+
+        let counter = HeadScanCounter()
+        let backing = DriveTestSpace()
+        let writer = backing.drive()
+        let seed = try await DriveFiles.text("seed", named: "base.txt", parent: nil, catalog: DriveCatalog(), storage: writer)
+
+        let countedSpace = SpaceDriveStorage(
+            access: .personal,
+            wire: .init(
+                policy: { .personal },
+                latest: {
+                    await counter.record()
+                    return try await writer.wire.latest()
+                },
+                read: { collection, key in
+                    try await writer.wire.read(collection, key)
+                },
+                create: { collection, key, record in
+                    try await writer.wire.create(collection, key, record)
+                },
+                latestRevisionNumber: {
+                    await counter.record()
+                    return try await writer.latestRevision()
+                }
+            )
+        )
+
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+        let replica = DriveReplica(root: offlineRoot, account: owner)
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - singlehead.test",
+            backend: .cloud(
+                accountDID: owner,
+                replica: replica,
+                remoteProvider: { countedSpace },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: owner, locksRoot: locksRoot)
+            ),
+            stateStore: stateStore,
+            configStore: configStore
+        )
+
+        try await engine.ensureInitialized()
+
+        // Create both a local pending edit and an independent remote update.
+        let localSnap = try #require(try await replica.snapshot())
+        _ = try await DriveFiles.text("local", named: "local.txt", parent: nil, catalog: localSnap.catalog, storage: replica)
+        _ = try await DriveFiles.text("remote", named: "remote.txt", parent: nil, catalog: seed.catalog, storage: writer)
+
+        await counter.reset()
+        let changed = try await engine.syncWithRemote(force: false)
+        #expect(changed == true)
+        #expect(await counter.scans == 1)
+
+        let merged = try await replica.load()
+        #expect(merged.items.values.contains(where: { $0.name == "local.txt" }))
+        #expect(merged.items.values.contains(where: { $0.name == "remote.txt" }))
+    }
+
+    @Test func syncAllPollsAccountsConcurrentlyWithoutBlockingOnSlowAccount() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let slowDID = "did:plc:account1aaaaaaaaaaaaaaaa"
+        let fastDID = "did:plc:account2bbbbbbbbbbbbbbbb"
+        let failingDID = "did:plc:account3cccccccccccccccc"
+
+        let slowSpace = DriveTestSpace().drive()
+        let fastSpace = DriveTestSpace().drive()
+        _ = try await DriveFiles.text("slow", named: "slow.txt", parent: nil, catalog: DriveCatalog(), storage: slowSpace)
+        _ = try await DriveFiles.text("fast", named: "fast.txt", parent: nil, catalog: DriveCatalog(), storage: fastSpace)
+
+        actor ConcurrencyCoordinator {
+            var fastCompleted = false
+            var slowSawFastComplete = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+
+            func markFastComplete() {
+                fastCompleted = true
+                let pending = waiters
+                waiters.removeAll()
+                for waiter in pending {
+                    waiter.resume()
+                }
+            }
+
+            func waitForFastOrTimeout() async {
+                if fastCompleted {
+                    slowSawFastComplete = true
+                    return
+                }
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        await withCheckedContinuation { continuation in
+                            Task { await self.addWaiter(continuation) }
+                        }
+                    }
+                    group.addTask {
+                        try? await Task.sleep(for: .seconds(3))
+                    }
+                    await group.next()
+                    group.cancelAll()
+                    await self.releaseWaiters()
+                }
+                slowSawFastComplete = fastCompleted
+            }
+
+            private func addWaiter(_ continuation: CheckedContinuation<Void, Never>) {
+                if fastCompleted {
+                    continuation.resume()
+                } else {
+                    waiters.append(continuation)
+                }
+            }
+
+            private func releaseWaiters() {
+                let pending = waiters
+                waiters.removeAll()
+                for waiter in pending {
+                    waiter.resume()
+                }
+            }
+        }
+
+        let coordinator = ConcurrencyCoordinator()
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+
+        try await configStore.saveAccounts([
+            DrivePersistedAccountRecord(id: slowDID, handle: "slow.test", authMode: "publicOAuth"),
+            DrivePersistedAccountRecord(id: fastDID, handle: "fast.test", authMode: "publicOAuth"),
+            DrivePersistedAccountRecord(id: failingDID, handle: "fail.test", authMode: "publicOAuth")
+        ])
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [failingDID, fastDID, slowDID],
+            accountHandles: [
+                slowDID: "slow.test",
+                fastDID: "fast.test",
+                failingDID: "fail.test"
+            ],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: false,
+            pollIntervalSeconds: 60
+        ))
+
+        let fastDomainID = DriveDomainDescriptor.domainRawID(forAccountDID: fastDID)
+        let runner = DriveBackgroundSyncRunner(
+            configStore: configStore,
+            offlineRoot: offlineRoot,
+            locksRoot: locksRoot,
+            storageFactory: { did in
+                switch did {
+                case slowDID:
+                    await coordinator.waitForFastOrTimeout()
+                    return slowSpace
+                case fastDID:
+                    return fastSpace
+                default:
+                    throw DriveError.unsupportedServer
+                }
+            },
+            signalDomain: { domain in
+                if domain.identifier.rawValue == fastDomainID {
+                    await coordinator.markFastComplete()
+                }
+            }
+        )
+
+        let statuses = await runner.syncAll(force: false)
+        #expect(await coordinator.slowSawFastComplete == true)
+        #expect(statuses.map(\.accountDID) == [slowDID, fastDID, failingDID])
+        #expect(statuses[0].state == .upToDate)
+        #expect(statuses[1].state == .upToDate)
+        #expect(statuses[2].state == .error)
+    }
+
+    @Test func perDomainPauseSkipsPausedAccountWhileOtherAccountSyncs() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let accountA = "did:plc:accountA000000000000000"
+        let accountB = "did:plc:accountB000000000000000"
+        let serverA = DriveTestSpace().drive()
+        let serverB = DriveTestSpace().drive()
+
+        _ = try await DriveFiles.text("initial A", named: "a.txt", parent: nil, catalog: DriveCatalog(), storage: serverA)
+        _ = try await DriveFiles.text("initial B", named: "b.txt", parent: nil, catalog: DriveCatalog(), storage: serverB)
+
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+
+        try await configStore.saveAccounts([
+            DrivePersistedAccountRecord(id: accountA, handle: "alice.test", authMode: "publicOAuth"),
+            DrivePersistedAccountRecord(id: accountB, handle: "bob.test", authMode: "publicOAuth")
+        ])
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [accountA, accountB],
+            accountHandles: [accountA: "alice.test", accountB: "bob.test"],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: false,
+            pollIntervalSeconds: 60,
+            pausedAccountDIDs: [accountA]
+        ))
+
+        let runner = DriveBackgroundSyncRunner(
+            configStore: configStore,
+            offlineRoot: offlineRoot,
+            locksRoot: locksRoot,
+            storageFactory: { did in
+                did == accountA ? serverA : serverB
+            },
+            signalDomain: { _ in }
+        )
+
+        let statuses = await runner.syncAll(force: false)
+        #expect(statuses.count == 2)
+        let statusA = try #require(statuses.first { $0.accountDID == accountA })
+        let statusB = try #require(statuses.first { $0.accountDID == accountB })
+        #expect(statusA.state == .paused)
+        #expect(statusB.state == .upToDate)
+
+        // Legacy config JSON without pausedAccountDIDs decodes cleanly with empty set
+        let legacyJSON = Data("""
+        {"enabledAccountDIDs":["\(accountA)"],"accountHandles":{},"localDriveEnabled":false,"backgroundSyncEnabled":true,"showMenuBarExtra":true,"syncPaused":false,"pollIntervalSeconds":60}
+        """.utf8)
+        let decoded = try JSONDecoder().decode(DriveFinderConfig.self, from: legacyJSON)
+        #expect(decoded.pausedAccountDIDs.isEmpty)
+        #expect(!decoded.isPaused(accountDID: accountA))
+    }
+
+    @Test func domainSyncStatusCapsSerializedTransferItemsToBound() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let configStore = DriveSharedConfigStore(root: dir.root.appendingPathComponent("SyncState"))
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+
+        let manyItems: [DriveDomainTransferItem] = (0..<40).map { (index: Int) -> DriveDomainTransferItem in
+            let itemState: DriveTransferItemState = index == 0 ? .transferring : .pending
+            let byteSize = Int64(1024 * (index + 1))
+            return DriveDomainTransferItem(
+                itemID: UUID(),
+                filename: "File-\(index).bin",
+                relativePath: "Projects/File-\(index).bin",
+                direction: .upload,
+                byteSize: byteSize,
+                state: itemState,
+                errorMessage: nil
+            )
+        }
+
+        let status = DriveDomainSyncStatus(
+            domainID: domainID,
+            accountDID: owner,
+            displayName: "My Drive - owner.test",
+            state: .syncing,
+            pendingChangesCount: 40,
+            transferItems: manyItems
+        )
+        #expect(status.transferItems.count == DriveDomainSyncStatus.maxSerializedTransferItems)
+
+        try configStore.saveStatus(status)
+        let loaded = try #require(configStore.loadStatus(for: domainID))
+        #expect(loaded.transferItems.count == DriveDomainSyncStatus.maxSerializedTransferItems)
+        #expect(loaded.transferItems.first?.filename == "File-0.bin")
+        #expect(loaded.transferItems.first?.relativePath == "Projects/File-0.bin")
+        #expect(loaded.transferItems.first?.direction == .upload)
+        #expect(loaded.transferItems.first?.byteSize == 1024)
+        #expect(loaded.transferItems.first?.state == .transferring)
+
+        // Legacy status JSON without transferItems decodes cleanly with empty array
+        let legacyStatusJSON = Data("""
+        {"domainID":"\(domainID)","accountDID":"\(owner)","displayName":"My Drive - owner.test","state":"upToDate","pendingChangesCount":0,"updatedAt":0}
+        """.utf8)
+        let decodedStatus = try JSONDecoder().decode(DriveDomainSyncStatus.self, from: legacyStatusJSON)
+        #expect(decodedStatus.transferItems.isEmpty)
     }
 }
