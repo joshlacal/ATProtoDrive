@@ -63,7 +63,7 @@ public struct RecordDocumentStudio: View {
     public let backend: RecordStudioBackend
     public let backTitle: String
     public var onSaved: (@MainActor (RecordStudioSaveResult) async -> Void)?
-    public var onClose: () -> Void
+    public var onClose: @MainActor @Sendable () -> Void
 
     @State private var showingBlobImporter = false
     @State private var activeBlobFieldPath: String = "blob"
@@ -87,7 +87,7 @@ public struct RecordDocumentStudio: View {
         backend: RecordStudioBackend,
         backTitle: String,
         onSaved: (@MainActor (RecordStudioSaveResult) async -> Void)? = nil,
-        onClose: @escaping () -> Void
+        onClose: @escaping @MainActor @Sendable () -> Void
     ) {
         self.session = session
         self.backend = backend

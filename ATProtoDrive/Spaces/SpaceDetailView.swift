@@ -1204,7 +1204,7 @@ public struct SpaceDetailView: View {
                         }
                         if account != nil {
                             Button {
-                                showingCreateRecordSheet = true
+                                createStudioSession = .forCreating()
                             } label: {
                                 Label("Create First Record", systemImage: "plus.circle")
                             }
