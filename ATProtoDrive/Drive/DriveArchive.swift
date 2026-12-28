@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Petrel
 import DriveCore
@@ -65,16 +66,130 @@ enum DriveArchive {
     }
 
     private enum Contents {
-        case drive(DriveCatalog, LabyrinthFrames.Position)
+        case drive(DriveCatalog)
         case repository(BackupManifest, Data, VerifiedCARSnapshot)
 
         func summary(identity: Data) -> Summary {
             switch self {
-            case .drive(let catalog, _):
+            case .drive(let catalog):
                 Summary(kind: .drive, count: catalog.items.count, bytes: catalog.byteCount, catalog: catalog, identity: identity)
             case .repository(let manifest, _, _):
                 Summary(kind: .repository, count: manifest.recordCount, bytes: manifest.carByteCount, catalog: nil, identity: identity)
             }
+        }
+    }
+
+    private struct OpenedArchive {
+        var reader: LabyrinthFrames.Reader
+        let kind: Kind
+        let index: Data
+        let identity: Data
+    }
+
+    private static func openAndReadIndex(
+        _ file: FileHandle,
+        code: String,
+        expected: Data? = nil
+    ) throws -> OpenedArchive {
+        var reader = try LabyrinthFrames.Reader(file: file, code: code)
+        let header = try reader.read(.descriptor)
+        guard let info = try? JSONDecoder().decode(Descriptor.self, from: header),
+              (1...DriveFormat.maximumIndexBytes).contains(info.indexLength) else { throw DriveError.invalidArchive }
+        let index = try reader.readChunks(.index, count: info.indexLength)
+        // Bind confirmation to this backup and its authenticated content list.
+        let identity = reader.header + Data(DriveFormat.digest(header + index).utf8)
+        if let expected, identity != expected { throw DriveError.fileChanged }
+        return OpenedArchive(reader: reader, kind: info.kind, index: index, identity: identity)
+    }
+
+    private static func pwriteAll(_ data: Data, to fd: Int32, at offset: Int64) throws {
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.pwrite(fd, base.advanced(by: written), raw.count - written, off_t(offset) + off_t(written))
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    throw DriveError.cannotWrite
+                }
+                if n == 0 { throw DriveError.cannotWrite }
+                written += n
+            }
+        }
+    }
+
+    private static func writePrivateStagedBlock(_ data: Data, to url: URL) throws {
+        let fd = open(url.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw DriveError.cannotWrite }
+        defer { close(fd) }
+        try pwriteAll(data, to: fd, at: 0)
+    }
+
+    /// Bounded open-file-descriptor pool for single-pass scatter writes into staged files.
+    private final class StagedFilePool {
+        private var paths: [String] = []
+        private var remaining: [Int] = []
+        private var openFDs: [Int: Int32] = [:]
+        private var openOrder: [Int] = []
+        private let maxOpen: Int
+
+        init(maxOpen: Int = 32) {
+            self.maxOpen = max(1, maxOpen)
+        }
+
+        deinit {
+            closeAll()
+        }
+
+        func createFile(at url: URL, blockCount: Int) throws -> Int {
+            let index = paths.count
+            let fd = open(url.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else { throw DriveError.cannotWrite }
+            paths.append(url.path)
+            remaining.append(blockCount)
+            if blockCount == 0 {
+                close(fd)
+            } else if openFDs.count < maxOpen {
+                openFDs[index] = fd
+                openOrder.append(index)
+            } else {
+                close(fd)
+            }
+            return index
+        }
+
+        func writeBlock(_ data: Data, fileIndex: Int, offset: Int64) throws {
+            let fd: Int32
+            if let existing = openFDs[fileIndex] {
+                fd = existing
+            } else {
+                while openFDs.count >= maxOpen, !openOrder.isEmpty {
+                    let evicted = openOrder.removeFirst()
+                    if let evictedFD = openFDs.removeValue(forKey: evicted) {
+                        close(evictedFD)
+                    }
+                }
+                let reopened = open(paths[fileIndex], O_WRONLY | O_NOFOLLOW)
+                guard reopened >= 0 else { throw DriveError.cannotWrite }
+                openFDs[fileIndex] = reopened
+                openOrder.append(fileIndex)
+                fd = reopened
+            }
+            try pwriteAll(data, to: fd, at: offset)
+            if remaining[fileIndex] > 0 {
+                remaining[fileIndex] -= 1
+                if remaining[fileIndex] == 0, let doneFD = openFDs.removeValue(forKey: fileIndex) {
+                    close(doneFD)
+                }
+            }
+        }
+
+        func closeAll() {
+            for fd in openFDs.values {
+                close(fd)
+            }
+            openFDs.removeAll()
+            openOrder.removeAll()
         }
     }
 
@@ -172,26 +287,67 @@ enum DriveArchive {
                         repositories: URL, service: BackupService = BackupService(), verified: Summary? = nil,
                         selection: Set<UUID>? = nil, phase: PhaseHandler = { _ in },
                         progress: DriveProgress = { _, _ in }) async throws -> Result {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         await phase(.verifying)
-        let (contents, identity) = try await read(url, code: code, service: service, expected: verified?.identity, progress: progress)
-        try Task.checkCancellation()
-        await phase(.restoring)
-        switch contents {
-        case .drive(let recovered, _):
+        let file = try DiskDriveStorage.openRegularFile(url)
+        defer { try? file.close() }
+        var opened = try openAndReadIndex(file, code: code, expected: verified?.identity)
+        switch opened.kind {
+        case .drive:
+            let recovered = try DriveCatalog.decode(opened.index)
             var current = try await disk.load()
             let subset = try selection.map { try recovered.recoverySelection($0) } ?? recovered
             let added = try current.append(subset, into: nil)
             let keys = Set(try subset.blocks().keys)
             _ = try current.encoded()
-            // No plaintext reaches local storage until the whole backup has authenticated.
-            // During pass two we also re-check the index and every content hash.
-            _ = try await read(url, code: code, service: service, destination: disk, selectedKeys: keys,
-                               expected: identity, progress: progress)
+
+            // Stage verified blocks in a private 0o700 directory during the single streaming pass;
+            // no plaintext reaches local storage until every frame and the terminator authenticate.
+            let stage = try scratchDirectory()
+            defer { try? FileManager.default.removeItem(at: stage) }
+            let blocks = try recovered.blocks().values.sorted { $0.key < $1.key }
+            let total = blocks.reduce(Int64(0)) { $0 + Int64($1.size) }
+            var done: Int64 = 0
+            progress(0, total)
+            for block in blocks {
+                let key = block.key
+                let data = try opened.reader.read(.content, expected: block.size)
+                guard DriveFormat.digest(data) == key else { throw DriveError.invalidBlock }
+                if keys.contains(key) {
+                    try writePrivateStagedBlock(data, to: stage.appendingPathComponent(key))
+                }
+                done += Int64(data.count)
+                progress(done, total)
+            }
+            try opened.reader.finish()
+            try Task.checkCancellation()
+
+            await phase(.restoring)
+            for key in keys.sorted() {
+                try Task.checkCancellation()
+                let data = try DiskDriveStorage.readBounded(
+                    stage.appendingPathComponent(key),
+                    maximum: DriveFormat.blockSize
+                )
+                try await disk.put(data, key: key)
+            }
             let restored = try current.nextRevision()
             try await disk.commit(restored, replacing: current.revision, waitForLock: nil)
             return .drive(DriveChange(restored, added))
-        case .repository(let manifest, let payload, let snapshot):
-            guard selection == nil else { throw DriveError.invalidArchive }
+        case .repository:
+            guard selection == nil,
+                  let manifest = try? BackupCoding.makeDecoder().decode(BackupManifest.self, from: opened.index),
+                  manifest.carByteCount > 0, manifest.carByteCount <= BackupService.defaultMaximumPublicCARBytes else {
+                throw DriveError.invalidArchive
+            }
+            progress(0, manifest.carByteCount)
+            let payload = try opened.reader.readChunks(.content, count: Int(manifest.carByteCount))
+            try opened.reader.finish()
+            let snapshot = try verifyRepository(manifest, payload: payload, service: service)
+            progress(manifest.carByteCount, manifest.carByteCount)
+            try Task.checkCancellation()
+            await phase(.restoring)
             let package = try service.writePackageAtomically(
                 carData: payload, snapshot: snapshot, accessClassification: manifest.accessClassification,
                 did: manifest.did, handle: manifest.handle, pdsURL: manifest.pdsURL, spaceURI: manifest.spaceURI,
@@ -201,19 +357,24 @@ enum DriveArchive {
         }
     }
 
-    /// A Finder extraction reads only current, non-trashed versions. Recheck
-    /// the entire archive before writing. Each seek is authenticated at the
-    /// original frame number, then checked against the catalog's content hash.
+    /// A Finder extraction reads only current, non-trashed versions in a single sequential
+    /// pass. Blocks are staged in a private 0o700 directory and published atomically only
+    /// after every frame, content hash, and the end marker authenticate.
     static func extract(_ url: URL, code: String, verified: Summary, selection: Set<UUID>? = nil,
                         to directory: URL, phase: PhaseHandler = { _ in },
                         progress: DriveProgress = { _, _ in }) async throws -> URL {
         guard verified.kind == .drive else { throw DriveError.invalidArchive }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let dirScoped = directory.startAccessingSecurityScopedResource()
+        defer { if dirScoped { directory.stopAccessingSecurityScopedResource() } }
+
         await phase(.verifying)
-        let (contents, identity) = try await read(url, code: code, service: BackupService(), expected: verified.identity,
-                                                  progress: progress)
-        guard case .drive(let catalog, let start) = contents else { throw DriveError.invalidArchive }
+        let file = try DiskDriveStorage.openRegularFile(url)
+        defer { try? file.close() }
+        var opened = try openAndReadIndex(file, code: code, expected: verified.identity)
+        guard opened.kind == .drive else { throw DriveError.invalidArchive }
+        let catalog = try DriveCatalog.decode(opened.index)
         if let selection {
             for id in selection {
                 guard let item = catalog.items[id], !catalog.isTrashed(item) else { throw DriveError.missing }
@@ -222,53 +383,141 @@ enum DriveArchive {
         let selected = try selection.map { try catalog.recoverySelection($0) } ?? catalog
         let roots = Set(selected.items.values.filter { $0.parent == nil && $0.trashedAt == nil }.map(\.id))
         let current = try selected.projection(of: roots)
-        let file = try DiskDriveStorage.openRegularFile(url)
-        defer { try? file.close() }
-        let reader = try LabyrinthFrames.Reader(file: file, code: code)
-        guard identity.starts(with: reader.header) else { throw DriveError.fileChanged }
-        let source = try ArchivedBlocks(reader: reader, start: start, catalog: catalog)
+        try current.validate()
+        guard !current.items.isEmpty else { throw DriveError.noSelection }
+        let budget = try current.validateExpansion(
+            maximumExpandedBytes: DriveFormat.maximumExpandedBytes,
+            expansionBaselineBytes: DriveFormat.expansionBaselineBytes,
+            maximumExpansionFactor: DriveFormat.maximumExpansionFactor
+        )
+        let (requiredSpace, spaceOverflow) = budget.expandedBytes.addingReportingOverflow(DriveFormat.exportFreeSpaceHeadroomBytes)
+        guard !spaceOverflow else { throw DriveError.expansionLimitExceeded }
+        let available = try DriveFiles.availableVolumeCapacity(at: directory)
+        guard available >= requiredSpace else {
+            throw DriveError.insufficientDiskSpace(required: requiredSpace, available: available)
+        }
+
+        let manager = FileManager.default
+        let stage = directory.appendingPathComponent(".ATProtoDrive-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: stage) }
+
+        var paths: [UUID: URL] = [:]
+        var targets: [String: [(fileIndex: Int, offset: Int64)]] = [:]
+        let pool = StagedFilePool()
+        defer { pool.closeAll() }
+        let ordered = current.items.values.map { ($0, current.ancestors(of: $0).count) }.sorted { $0.1 < $1.1 }
+        for (item, _) in ordered {
+            try Task.checkCancellation()
+            guard !current.isTrashed(item) else { throw DriveError.invalidData }
+            let itemURL = (item.parent.flatMap { paths[$0] } ?? stage).appendingPathComponent(item.name, isDirectory: item.isFolder)
+            paths[item.id] = itemURL
+            if item.isFolder {
+                try manager.createDirectory(at: itemURL, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            } else if let version = item.current {
+                try version.validate()
+                let blockKeys = version.blocks ?? []
+                try version.validate(list: blockKeys)
+                let fileIndex = try pool.createFile(at: itemURL, blockCount: blockKeys.count)
+                for (blockIndex, key) in blockKeys.enumerated() {
+                    let offset = Int64(blockIndex) * Int64(DriveFormat.blockSize)
+                    targets[key, default: []].append((fileIndex: fileIndex, offset: offset))
+                }
+            }
+        }
+
+        let allBlocks = try catalog.blocks().values.sorted { $0.key < $1.key }
+        let total = allBlocks.reduce(Int64(0)) { $0 + Int64($1.size) }
+        var done: Int64 = 0
+        var writtenBytes: Int64 = 0
+        progress(0, total)
+        for block in allBlocks {
+            let data = try opened.reader.read(.content, expected: block.size)
+            guard DriveFormat.digest(data) == block.key else { throw DriveError.invalidBlock }
+            if let fileTargets = targets[block.key] {
+                for target in fileTargets {
+                    let (nextWritten, overflow) = writtenBytes.addingReportingOverflow(Int64(data.count))
+                    guard !overflow, nextWritten <= budget.expandedBytes, nextWritten <= DriveFormat.maximumExpandedBytes else {
+                        throw DriveError.expansionLimitExceeded
+                    }
+                    try pool.writeBlock(data, fileIndex: target.fileIndex, offset: target.offset)
+                    writtenBytes = nextWritten
+                }
+            }
+            done += Int64(data.count)
+            progress(done, total)
+        }
+        try opened.reader.finish()
+        pool.closeAll()
+        try Task.checkCancellation()
+
         await phase(.extracting)
-        progress(0, current.byteCount)
-        return try await DriveFiles.export(current, from: source, to: directory, progress: progress)
+        // Set folder dates last so adding a child does not reset them.
+        for (item, _) in ordered.reversed() {
+            try Task.checkCancellation()
+            guard let outputURL = paths[item.id] else { throw DriveError.invalidLocation }
+            try manager.setAttributes([.modificationDate: item.current?.date ?? item.modified], ofItemAtPath: outputURL.path)
+        }
+        let rootItems = current.items.values.filter { $0.parent == nil }
+        let name = rootItems.count == 1 ? rootItems[0].name : "Drive files"
+        let existing = Set(try manager.contentsOfDirectory(atPath: directory.path).map(DriveFormat.nameKey))
+        let output = directory.appendingPathComponent(try DriveCatalog.uniqueName(name, excluding: existing))
+        let ready = rootItems.count == 1 ? paths[rootItems[0].id] ?? stage : stage
+        try manager.moveItem(at: ready, to: output)
+        return output
     }
 
     /// Decrypts a single verified archive file's current version into a private `0o700`
-    /// scratch directory for Quick Look preview. The caller owns cleanup of `directory`.
+    /// scratch directory for Quick Look preview in one streaming pass. The caller owns cleanup of `directory`.
     static func extractPreviewFile(_ url: URL, code: String, verified: Summary, itemID: UUID,
                                    progress: DriveProgress = { _, _ in }) async throws -> (directory: URL, file: URL) {
         guard verified.kind == .drive else { throw DriveError.invalidArchive }
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        let (contents, identity) = try await read(url, code: code, service: BackupService(),
-                                                  expected: verified.identity, progress: progress)
-        guard case .drive(let catalog, let start) = contents,
-              let item = catalog.items[itemID], !item.isFolder, let version = item.current else {
+        let file = try DiskDriveStorage.openRegularFile(url)
+        defer { try? file.close() }
+        var opened = try openAndReadIndex(file, code: code, expected: verified.identity)
+        guard opened.kind == .drive else { throw DriveError.invalidArchive }
+        let catalog = try DriveCatalog.decode(opened.index)
+        guard let item = catalog.items[itemID], !item.isFolder, let version = item.current else {
             throw DriveError.missing
         }
         guard version.size <= DriveFormat.maximumQuickLookBytes else { throw DriveError.previewTooLarge }
         try version.validate()
-        let file = try DiskDriveStorage.openRegularFile(url)
-        defer { try? file.close() }
-        let reader = try LabyrinthFrames.Reader(file: file, code: code)
-        guard identity.starts(with: reader.header) else { throw DriveError.fileChanged }
-        let source = try ArchivedBlocks(reader: reader, start: start, catalog: catalog)
+        let blockKeys = version.blocks ?? []
+        try version.validate(list: blockKeys)
+        var offsetsByKey: [String: [Int64]] = [:]
+        for (blockIndex, key) in blockKeys.enumerated() {
+            offsetsByKey[key, default: []].append(Int64(blockIndex) * Int64(DriveFormat.blockSize))
+        }
+
         let directory = try scratchDirectory()
         do {
             let outputURL = directory.appendingPathComponent(item.name)
             let fd = open(outputURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
             guard fd >= 0 else { throw DriveError.cannotWrite }
-            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            defer { try? handle.close() }
+            var fdOpen = true
+            defer { if fdOpen { close(fd) } }
+
+            let allBlocks = try catalog.blocks().values.sorted { $0.key < $1.key }
+            let total = allBlocks.reduce(Int64(0)) { $0 + Int64($1.size) }
             var done: Int64 = 0
-            progress(0, version.size)
-            for block in try await source.parts(of: version) {
+            progress(0, total)
+            for block in allBlocks {
                 try Task.checkCancellation()
-                let data = try await source.verified(block)
-                try handle.write(contentsOf: data)
+                let data = try opened.reader.read(.content, expected: block.size)
+                guard DriveFormat.digest(data) == block.key else { throw DriveError.invalidBlock }
+                if let offsets = offsetsByKey[block.key] {
+                    for offset in offsets {
+                        try pwriteAll(data, to: fd, at: offset)
+                    }
+                }
                 done += Int64(data.count)
-                progress(done, version.size)
+                progress(done, total)
             }
-            try handle.close()
+            try opened.reader.finish()
+            close(fd)
+            fdOpen = false
             try? FileManager.default.setAttributes([.modificationDate: version.date], ofItemAtPath: outputURL.path)
             return (directory: directory, file: outputURL)
         } catch {
@@ -277,72 +526,41 @@ enum DriveArchive {
         }
     }
 
-    private actor ArchivedBlocks: DriveReadable {
-        private var reader: LabyrinthFrames.Reader
-        private let entries: [String: (LabyrinthFrames.Position, Int)]
-
-        init(reader: LabyrinthFrames.Reader, start: LabyrinthFrames.Position, catalog: DriveCatalog) throws {
-            self.reader = reader
-            var next = start
-            var entries = [String: (LabyrinthFrames.Position, Int)]()
-            for block in try catalog.blocks().values.sorted(by: { $0.key < $1.key }) {
-                entries[block.key] = (next, block.size)
-                next = next.after(contentSize: block.size)
-            }
-            self.entries = entries
-        }
-
-        func get(_ block: DriveBlock) throws -> Data {
-            guard let (position, size) = entries[block.key] else { throw DriveError.invalidBlock }
-            return try reader.readContent(at: position, size: size)
-        }
-    }
-
     private static func read(_ url: URL, code: String, service: BackupService,
-                             destination: DiskDriveStorage? = nil, selectedKeys: Set<String> = [], expected: Data? = nil,
+                             expected: Data? = nil,
                              progress: DriveProgress = { _, _ in }) async throws -> (Contents, Data) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let file = try DiskDriveStorage.openRegularFile(url)
         defer { try? file.close() }
-        var reader = try LabyrinthFrames.Reader(file: file, code: code)
-        let header = try reader.read(.descriptor)
-        guard let info = try? JSONDecoder().decode(Descriptor.self, from: header),
-              (1...DriveFormat.maximumIndexBytes).contains(info.indexLength) else { throw DriveError.invalidArchive }
-        let index = try reader.readChunks(.index, count: info.indexLength)
-        // Bind confirmation to this backup and its authenticated content list.
-        let identity = reader.header + Data(DriveFormat.digest(header + index).utf8)
-        if let expected, identity != expected { throw DriveError.fileChanged }
-        switch info.kind {
+        var opened = try openAndReadIndex(file, code: code, expected: expected)
+        switch opened.kind {
         case .drive:
-            let catalog = try DriveCatalog.decode(index)
-            let contentStart = try reader.position()
+            let catalog = try DriveCatalog.decode(opened.index)
             let blocks = try catalog.blocks().values.sorted { $0.key < $1.key }
             let total = blocks.reduce(Int64(0)) { $0 + Int64($1.size) }
             var done: Int64 = 0
             progress(0, total)
             for block in blocks {
                 let key = block.key
-                let data = try reader.read(.content, expected: block.size)
+                let data = try opened.reader.read(.content, expected: block.size)
                 guard DriveFormat.digest(data) == key else { throw DriveError.invalidBlock }
-                if let destination, selectedKeys.contains(key) { try await destination.put(data, key: key) }
                 done += Int64(data.count)
                 progress(done, total)
             }
-            try reader.finish()
-            return (.drive(catalog, contentStart), identity)
+            try opened.reader.finish()
+            return (.drive(catalog), opened.identity)
         case .repository:
-            guard destination == nil,
-                  let manifest = try? BackupCoding.makeDecoder().decode(BackupManifest.self, from: index),
+            guard let manifest = try? BackupCoding.makeDecoder().decode(BackupManifest.self, from: opened.index),
                   manifest.carByteCount > 0, manifest.carByteCount <= BackupService.defaultMaximumPublicCARBytes else {
                 throw DriveError.invalidArchive
             }
             progress(0, manifest.carByteCount)
-            let bytes = try reader.readChunks(.content, count: Int(manifest.carByteCount))
-            try reader.finish()
+            let bytes = try opened.reader.readChunks(.content, count: Int(manifest.carByteCount))
+            try opened.reader.finish()
             let snapshot = try verifyRepository(manifest, payload: bytes, service: service)
             progress(manifest.carByteCount, manifest.carByteCount)
-            return (.repository(manifest, bytes, snapshot), identity)
+            return (.repository(manifest, bytes, snapshot), opened.identity)
         }
     }
 

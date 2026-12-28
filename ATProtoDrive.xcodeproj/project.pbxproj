@@ -71,7 +71,11 @@
 		B1000000000000000000002E /* LoadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001E /* LoadState.swift */; };
 		B1000000000000000000002F /* BrowserFailure.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001F /* BrowserFailure.swift */; };
 		B10000000000000000000041 /* DIDDocumentPDSResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000031 /* DIDDocumentPDSResolver.swift */; };
+		E90000000000000000000021 /* ATProtoIdentifierResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000011 /* ATProtoIdentifierResolver.swift */; };
+		E90000000000000000000022 /* OmniPaletteModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000012 /* OmniPaletteModel.swift */; };
+		E90000000000000000000023 /* OmniLocationPaletteView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000013 /* OmniLocationPaletteView.swift */; };
 		B10000000000000000000049 /* AnonymousHTTPTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000039 /* AnonymousHTTPTransport.swift */; };
+		B1000000000000000000004A /* PublicATProtoClientPool.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000003A /* PublicATProtoClientPool.swift */; };
 		B10000000000000000000042 /* PublicRepositoryTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000032 /* PublicRepositoryTypes.swift */; };
 		B10000000000000000000043 /* PublicRepositoryService.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000033 /* PublicRepositoryService.swift */; };
 		B10000000000000000000044 /* PublicRepositoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000034 /* PublicRepositoryStore.swift */; };
@@ -85,6 +89,7 @@
 		B10000000000000000000064 /* PublicRepositoryServiceTestDouble.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000054 /* PublicRepositoryServiceTestDouble.swift */; };
 		B10000000000000000000065 /* PublicRecordStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000055 /* PublicRecordStoreTests.swift */; };
 		B10000000000000000000066 /* DriveSidebarTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000056 /* DriveSidebarTests.swift */; };
+		E90000000000000000000024 /* OmniPaletteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000014 /* OmniPaletteTests.swift */; };
 		B10000000000000000000067 /* RecentRepositoryStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000057 /* RecentRepositoryStoreTests.swift */; };
 		B10000000000000000000068 /* PublicBrowserPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000058 /* PublicBrowserPresentationTests.swift */; };
 		B10000000000000000000069 /* PublicBrowserFixtureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000059 /* PublicBrowserFixtureTests.swift */; };
@@ -117,6 +122,7 @@
 		D10000000000000000000056 /* BackupTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000016 /* BackupTypes.swift */; };
 		D10000000000000000000057 /* BackupsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000017 /* BackupsView.swift */; };
 		D10000000000000000000058 /* LocalBackupBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000018 /* LocalBackupBrowserView.swift */; };
+		D10000000000000000000069 /* BackupSnapshotDiff.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000068 /* BackupSnapshotDiff.swift */; };
 		D10000000000000000000059 /* BlobPayloadService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000019 /* BlobPayloadService.swift */; };
 		D1000000000000000000005A /* PrivateAppStateService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000001A /* PrivateAppStateService.swift */; };
 		D1000000000000000000005B /* PrivateAppStateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000001B /* PrivateAppStateView.swift */; };
@@ -365,7 +371,11 @@
 		B1000000000000000000001E /* LoadState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoadState.swift; sourceTree = "<group>"; };
 		B1000000000000000000001F /* BrowserFailure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserFailure.swift; sourceTree = "<group>"; };
 		B10000000000000000000031 /* DIDDocumentPDSResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DIDDocumentPDSResolver.swift; sourceTree = "<group>"; };
+		E90000000000000000000011 /* ATProtoIdentifierResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ATProtoIdentifierResolver.swift; sourceTree = "<group>"; };
+		E90000000000000000000012 /* OmniPaletteModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniPaletteModel.swift; sourceTree = "<group>"; };
+		E90000000000000000000013 /* OmniLocationPaletteView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniLocationPaletteView.swift; sourceTree = "<group>"; };
 		B10000000000000000000039 /* AnonymousHTTPTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AnonymousHTTPTransport.swift; sourceTree = "<group>"; };
+		B1000000000000000000003A /* PublicATProtoClientPool.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicATProtoClientPool.swift; sourceTree = "<group>"; };
 		B10000000000000000000032 /* PublicRepositoryTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRepositoryTypes.swift; sourceTree = "<group>"; };
 		B10000000000000000000033 /* PublicRepositoryService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRepositoryService.swift; sourceTree = "<group>"; };
 		B10000000000000000000034 /* PublicRepositoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRepositoryStore.swift; sourceTree = "<group>"; };
@@ -379,6 +389,7 @@
 		B10000000000000000000054 /* PublicRepositoryServiceTestDouble.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRepositoryServiceTestDouble.swift; sourceTree = "<group>"; };
 		B10000000000000000000055 /* PublicRecordStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRecordStoreTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000056 /* DriveSidebarTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveSidebarTests.swift; sourceTree = "<group>"; };
+		E90000000000000000000014 /* OmniPaletteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniPaletteTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000057 /* RecentRepositoryStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecentRepositoryStoreTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000058 /* PublicBrowserPresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicBrowserPresentationTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000059 /* PublicBrowserFixtureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicBrowserFixtureTests.swift; sourceTree = "<group>"; };
@@ -411,6 +422,7 @@
 		D10000000000000000000016 /* BackupTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupTypes.swift; sourceTree = "<group>"; };
 		D10000000000000000000017 /* BackupsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupsView.swift; sourceTree = "<group>"; };
 		D10000000000000000000018 /* LocalBackupBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalBackupBrowserView.swift; sourceTree = "<group>"; };
+		D10000000000000000000068 /* BackupSnapshotDiff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupSnapshotDiff.swift; sourceTree = "<group>"; };
 		D10000000000000000000019 /* BlobPayloadService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlobPayloadService.swift; sourceTree = "<group>"; };
 		D1000000000000000000001A /* PrivateAppStateService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivateAppStateService.swift; sourceTree = "<group>"; };
 		D1000000000000000000001B /* PrivateAppStateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivateAppStateView.swift; sourceTree = "<group>"; };
@@ -696,6 +708,7 @@
 				B10000000000000000000054 /* PublicRepositoryServiceTestDouble.swift */,
 				B10000000000000000000055 /* PublicRecordStoreTests.swift */,
 				B10000000000000000000056 /* DriveSidebarTests.swift */,
+				E90000000000000000000014 /* OmniPaletteTests.swift */,
 				B10000000000000000000057 /* RecentRepositoryStoreTests.swift */,
 				B10000000000000000000058 /* PublicBrowserPresentationTests.swift */,
 				B10000000000000000000059 /* PublicBrowserFixtureTests.swift */,
@@ -747,6 +760,8 @@
 				B10000000000000000000015 /* RecentRepositoryStore.swift */,
 				B10000000000000000000016 /* SearchQuery.swift */,
 				B10000000000000000000017 /* MainWindowView.swift */,
+				E90000000000000000000012 /* OmniPaletteModel.swift */,
+				E90000000000000000000013 /* OmniLocationPaletteView.swift */,
 				B10000000000000000000018 /* DriveSidebarView.swift */,
 				B10000000000000000000019 /* ContentBrowserView.swift */,
 				B1000000000000000000001A /* BrowserCommands.swift */,
@@ -772,7 +787,9 @@
 			isa = PBXGroup;
 			children = (
 				B10000000000000000000031 /* DIDDocumentPDSResolver.swift */,
+				E90000000000000000000011 /* ATProtoIdentifierResolver.swift */,
 				B10000000000000000000039 /* AnonymousHTTPTransport.swift */,
+				B1000000000000000000003A /* PublicATProtoClientPool.swift */,
 			);
 			path = Resolution;
 			sourceTree = "<group>";
@@ -839,6 +856,7 @@
 				D10000000000000000000015 /* BackupStore.swift */,
 				D10000000000000000000016 /* BackupTypes.swift */,
 				D10000000000000000000017 /* BackupsView.swift */,
+				D10000000000000000000068 /* BackupSnapshotDiff.swift */,
 				D10000000000000000000018 /* LocalBackupBrowserView.swift */,
 			);
 			path = Backups;
@@ -1269,7 +1287,11 @@
 				B1000000000000000000002E /* LoadState.swift in Sources */,
 				B1000000000000000000002F /* BrowserFailure.swift in Sources */,
 				B10000000000000000000041 /* DIDDocumentPDSResolver.swift in Sources */,
+				E90000000000000000000021 /* ATProtoIdentifierResolver.swift in Sources */,
+				E90000000000000000000022 /* OmniPaletteModel.swift in Sources */,
+				E90000000000000000000023 /* OmniLocationPaletteView.swift in Sources */,
 				B10000000000000000000049 /* AnonymousHTTPTransport.swift in Sources */,
+				B1000000000000000000004A /* PublicATProtoClientPool.swift in Sources */,
 				B10000000000000000000042 /* PublicRepositoryTypes.swift in Sources */,
 				B10000000000000000000043 /* PublicRepositoryService.swift in Sources */,
 				B10000000000000000000044 /* PublicRepositoryStore.swift in Sources */,
@@ -1287,6 +1309,7 @@
 				D10000000000000000000055 /* BackupStore.swift in Sources */,
 				D10000000000000000000056 /* BackupTypes.swift in Sources */,
 				D10000000000000000000057 /* BackupsView.swift in Sources */,
+				D10000000000000000000069 /* BackupSnapshotDiff.swift in Sources */,
 				D10000000000000000000058 /* LocalBackupBrowserView.swift in Sources */,
 				D10000000000000000000059 /* BlobPayloadService.swift in Sources */,
 				D1000000000000000000005A /* PrivateAppStateService.swift in Sources */,
@@ -1362,6 +1385,7 @@
 				B10000000000000000000064 /* PublicRepositoryServiceTestDouble.swift in Sources */,
 				B10000000000000000000065 /* PublicRecordStoreTests.swift in Sources */,
 				B10000000000000000000066 /* DriveSidebarTests.swift in Sources */,
+				E90000000000000000000024 /* OmniPaletteTests.swift in Sources */,
 				B10000000000000000000067 /* RecentRepositoryStoreTests.swift in Sources */,
 				B10000000000000000000068 /* PublicBrowserPresentationTests.swift in Sources */,
 				B10000000000000000000069 /* PublicBrowserFixtureTests.swift in Sources */,
