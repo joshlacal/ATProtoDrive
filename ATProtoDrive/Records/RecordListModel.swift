@@ -591,7 +591,7 @@ public enum RecordMenuDescriptors {
                 action: { RecordCopyAction.copySpaceRef(space, pasteboard: pasteboard) }
             )
         ]
-        if let onDelete = onDelete, space.isOwnAuthority {
+        if let onDelete = onDelete, space.isOwnAuthority, !space.isDriveBackingSpace {
             items.append(
                 ContextMenuItem(
                     id: "deleteSpace",

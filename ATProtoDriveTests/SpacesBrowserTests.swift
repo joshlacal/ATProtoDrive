@@ -393,4 +393,50 @@ struct SpacesBrowserTests {
 
         #expect(RecordInspectorFieldParser.parseFields(from: "not-json").isEmpty)
     }
+
+    @MainActor
+    @Test("SpaceListModel.deleteSpace refuses Drive backing Spaces without invoking network transport")
+    func testDeleteSpaceRefusesDriveBackingSpaces() async throws {
+        let account = await makeTestAccount(id: "did:plc:alice123")
+        let librarySpace = try SpaceItem(
+            uriString: "at:space/did:plc:alice123/\(SpaceDriveStorage.personalType)/self",
+            accountDID: account.id
+        )
+        let shareSpace = try SpaceItem(
+            uriString: "at:space/did:plc:alice123/\(SpaceDriveStorage.shareType)/shared-1",
+            accountDID: account.id
+        )
+
+        actor CallFlag {
+            var called = false
+            func mark() { called = true }
+        }
+        let transportCalled = CallFlag()
+        let model = SpaceListModel(spaces: [librarySpace, shareSpace])
+
+        await #expect(throws: SpaceDeletionError.protectedDriveSpace(SpaceDriveStorage.personalType)) {
+            try await model.deleteSpace(
+                space: librarySpace,
+                account: account,
+                transport: { _ in
+                    await transportCalled.mark()
+                    return 200
+                }
+            )
+        }
+
+        await #expect(throws: SpaceDeletionError.protectedDriveSpace(SpaceDriveStorage.shareType)) {
+            try await model.deleteSpace(
+                space: shareSpace,
+                account: account,
+                transport: { _ in
+                    await transportCalled.mark()
+                    return 200
+                }
+            )
+        }
+
+        #expect(await transportCalled.called == false)
+        #expect(model.spaces.count == 2)
+    }
 }

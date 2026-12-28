@@ -9,6 +9,7 @@ public struct MainWindowView: View {
     @Bindable var session: BrowserSession
     let publicRepositoryStore: PublicRepositoryStore
     let recentRepositoryStore: RecentRepositoryStore
+    @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
 
     public init(
         session: BrowserSession,
@@ -41,6 +42,9 @@ public struct MainWindowView: View {
             }
         }
         .focusedSceneValue(\.browserSession, session)
+        .onChange(of: showDeveloperTools) { _, isEnabled in
+            session.reconcileDeveloperToolsVisibility(showDeveloperTools: isEnabled)
+        }
         .sheet(isPresented: $bindableSession.isLocationPickerPresented) {
             BrowserLocationPicker(session: session, recentRepositoryStore: recentRepositoryStore)
         }
@@ -215,12 +219,14 @@ private struct BrowserLocationPicker: View {
     let session: BrowserSession
     let recentRepositoryStore: RecentRepositoryStore
     @Environment(AccountStore.self) private var accountStore
+    @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
 
     var body: some View {
         let accounts = accountStore.accounts.map { SidebarAccountSummary(did: $0.id, handle: $0.handle) }
         let locations = DriveSidebarProjection.rows(
             accounts: accounts,
-            openedRepositories: session.openedPublicRepositories + recentRepositoryStore.entries
+            openedRepositories: session.openedPublicRepositories + recentRepositoryStore.entries,
+            showDeveloperTools: showDeveloperTools || session.forceDeveloperTools
         )
         BrowserLocationList(rows: locations, current: session.selectedSource) { source in
             session.isLocationPickerPresented = false

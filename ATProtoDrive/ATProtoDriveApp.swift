@@ -30,11 +30,18 @@ private struct BrowserSceneRoot: View {
         isFixtureMode: Bool = false
     ) {
         #if DEBUG
-        let startInSpaces = ProcessInfo.processInfo.environment["ATPROTODRIVE_INITIAL_DESTINATION"] == "spaces"
+        let env = ProcessInfo.processInfo.environment
+        let startInSpaces = env["ATPROTODRIVE_INITIAL_DESTINATION"] == "spaces"
+        let isPublicBrowserFixture = env["ATPROTODRIVE_FIXTURE_MODE"] == "public-browser"
+        let forceDeveloperTools = startInSpaces || isPublicBrowserFixture
         #else
         let startInSpaces = false
+        let forceDeveloperTools = false
         #endif
-        _session = State(initialValue: BrowserSession(selectedSource: startInSpaces || isFixtureMode ? nil : .global(.localDrive)))
+        _session = State(initialValue: BrowserSession(
+            selectedSource: startInSpaces || isFixtureMode ? nil : .global(.localDrive),
+            forceDeveloperTools: forceDeveloperTools
+        ))
         _publicRepositoryStore = State(initialValue: PublicRepositoryStore(
             service: publicRepositoryService,
             blobService: publicBlobService
@@ -269,5 +276,27 @@ struct ATProtoDriveApp: App {
                 .environment(accountStore)
         }
         .menuBarExtraStyle(.window)
+
+        Settings {
+            ATProtoDriveSettingsView()
+        }
+    }
+}
+
+private struct ATProtoDriveSettingsView: View {
+    @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Show Developer Tools", isOn: $showDeveloperTools)
+            } footer: {
+                Text("Reveals AT Protocol inspection tools (Public Records, Public Files, Spaces, Private App State, Team Drives, Opened & Recent repositories, and direct URI actions) in the sidebar and menus.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 440, height: 150)
     }
 }

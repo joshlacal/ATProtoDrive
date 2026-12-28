@@ -65,7 +65,12 @@ public final class BrowserSession {
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
+    public let forceDeveloperTools: Bool
     var isLocationPickerPresented = false
+    var isAddAccountSheetPresented = false
+    var isOpenPublicRepositorySheetPresented = false
+    var isOpenSpaceSheetPresented = false
+    var pendingOpenSpaceURI: String?
     var activeDriveDropTarget: DriveSidebarDropTarget?
     public var isInspectorPresented: Bool {
         didSet {
@@ -178,6 +183,7 @@ public final class BrowserSession {
         history: [BrowserPath] = [],
         historyIndex: Int? = nil,
         openedPublicRepositories: [OpenedRepositorySummary] = [],
+        forceDeveloperTools: Bool = false,
         isInspectorPresented: Bool = false,
         columnVisibility: NavigationSplitViewVisibility = .all,
         sort: BrowserSort = BrowserSort(),
@@ -193,6 +199,7 @@ public final class BrowserSession {
         self.history = root.map { [$0] } ?? history
         self.historyIndex = root == nil ? historyIndex : 0
         self.openedPublicRepositories = openedPublicRepositories
+        self.forceDeveloperTools = forceDeveloperTools
         self.isInspectorPresented = isInspectorPresented
         self.columnVisibility = columnVisibility
         self.sort = sort
@@ -407,6 +414,38 @@ public final class BrowserSession {
         openedPublicRepositories.insert(summary, at: 0)
         if openedPublicRepositories.count > 10 {
             openedPublicRepositories = Array(openedPublicRepositories.prefix(10))
+        }
+    }
+
+    public func reconcileDeveloperToolsVisibility(showDeveloperTools: Bool) {
+        guard !showDeveloperTools, !forceDeveloperTools else { return }
+        isOpenPublicRepositorySheetPresented = false
+        isOpenSpaceSheetPresented = false
+
+        if let current = selectedSource, current.isDeveloperToolDestination {
+            let fallback: BrowserSource
+            if case .account(let did, _) = current {
+                fallback = .account(did: did, destination: .drive)
+            } else {
+                fallback = .global(.localDrive)
+            }
+            selectSource(fallback)
+        } else {
+            let filteredHistory = history.filter { !$0.source.isDeveloperToolDestination }
+            if filteredHistory.count != history.count {
+                fileVisits.removeAll()
+                if let current = path, let newIndex = filteredHistory.lastIndex(of: current) {
+                    history = filteredHistory
+                    historyIndex = newIndex
+                } else if let root = Self.driveRoot(selectedSource) {
+                    path = root
+                    history = [root]
+                    historyIndex = 0
+                } else {
+                    history = []
+                    historyIndex = nil
+                }
+            }
         }
     }
 }

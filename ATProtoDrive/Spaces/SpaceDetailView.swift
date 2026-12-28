@@ -204,6 +204,7 @@ public struct SpaceDetailView: View {
             isPresented: $showingDeleteSpaceConfirmation
         ) {
             Button("Delete Space", role: .destructive) {
+                guard !space.isDriveBackingSpace else { return }
                 if let account {
                     Task {
                         do {
@@ -269,8 +270,18 @@ public struct SpaceDetailView: View {
                     .foregroundStyle(space.isOwnAuthority ? Color.cyan.gradient : Color.indigo.gradient)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(space.skey)
-                        .font(.title2.bold())
+                    HStack(spacing: 8) {
+                        Text(space.skey)
+                            .font(.title2.bold())
+                        if space.isDriveBackingSpace {
+                            Label("Protected Drive Space", systemImage: "lock.shield")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(.quaternary.opacity(0.8), in: Capsule())
+                        }
+                    }
                     Text("\(space.spaceType) · \(space.isOwnAuthority ? "Owned Space" : "Shared Space")")
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -314,6 +325,7 @@ public struct SpaceDetailView: View {
                         items: RecordMenuDescriptors.spaceRowMenu(
                             for: space,
                             onDelete: {
+                                guard !space.isDriveBackingSpace else { return }
                                 showingDeleteSpaceConfirmation = true
                             }
                         )

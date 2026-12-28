@@ -870,6 +870,32 @@ struct RecordListModelPipelineTests {
         #expect(sharedMenu.count == 1)
         #expect(sharedMenu[0].title == "Copy Space Ref")
 
+        // 2b. Owned Drive backing Spaces must omit Delete Space…
+        let personalDriveSpace = try SpaceItem(
+            uriString: "at:space/did:plc:space1/\(SpaceDriveStorage.personalType)/self",
+            accountDID: "did:plc:space1"
+        )
+        let shareDriveSpace = try SpaceItem(
+            uriString: "at:space/did:plc:space1/\(SpaceDriveStorage.shareType)/shared-1",
+            accountDID: "did:plc:space1"
+        )
+        let personalMenu = RecordMenuDescriptors.spaceRowMenu(
+            for: personalDriveSpace,
+            pasteboard: pasteboard,
+            onDelete: { didCallDeleteSpace = true }
+        )
+        let shareMenu = RecordMenuDescriptors.spaceRowMenu(
+            for: shareDriveSpace,
+            pasteboard: pasteboard,
+            onDelete: { didCallDeleteSpace = true }
+        )
+        #expect(personalMenu.count == 1)
+        #expect(personalMenu[0].title == "Copy Space Ref")
+        #expect(!personalMenu.contains { $0.id == "deleteSpace" })
+        #expect(shareMenu.count == 1)
+        #expect(shareMenu[0].title == "Copy Space Ref")
+        #expect(!shareMenu.contains { $0.id == "deleteSpace" })
+
         // 3. Inspector menus
         let record = RecordRow(
             uri: "at:space/did:plc:space1/com.atproto.feed/main/did:plc:alice/app.bsky.feed.post/3l3vbfz",

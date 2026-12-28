@@ -26,6 +26,28 @@ struct SpaceListModelTests {
         #expect(item.spaceType == "com.example.drive")
         #expect(item.skey == "main")
         #expect(item.isOwnAuthority == true)
+        #expect(item.isDriveBackingSpace == false)
+    }
+
+    @Test("SpaceItem.isDriveBackingSpace flags Drive library and share Space types")
+    func testIsDriveBackingSpaceClassification() throws {
+        let ownDID = "did:plc:alice123"
+        let librarySpace = try SpaceItem(
+            uriString: "at:space/\(ownDID)/\(SpaceDriveStorage.personalType)/self",
+            accountDID: ownDID
+        )
+        let shareSpace = try SpaceItem(
+            uriString: "at:space/\(ownDID)/\(SpaceDriveStorage.shareType)/share-1",
+            accountDID: ownDID
+        )
+        let customSpace = try SpaceItem(
+            uriString: "at:space/\(ownDID)/com.example.notes/journal",
+            accountDID: ownDID
+        )
+
+        #expect(librarySpace.isDriveBackingSpace == true)
+        #expect(shareSpace.isDriveBackingSpace == true)
+        #expect(customSpace.isDriveBackingSpace == false)
     }
 
     @Test("SpaceItem mapping flags foreign authority when account DID does not match")

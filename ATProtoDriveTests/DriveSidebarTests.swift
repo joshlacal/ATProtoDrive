@@ -5,29 +5,68 @@ import SwiftUI
 
 @Suite("Drive sidebar")
 struct DriveSidebarTests {
-    @Test("public repository utility remains available with no accounts")
+    @Test("default sidebar omits utility placeholder rows and shows On My Mac library rows")
     func noAccountUtilities() {
-        let rows = DriveSidebarProjection.rows(accounts: [], openedRepositories: [])
-        #expect(rows.contains { $0.source == .global(.openPublicRepository) })
-        #expect(rows.contains { $0.source == .global(.addAccount) })
+        let defaultRows = DriveSidebarProjection.rows(accounts: [], openedRepositories: [])
+        #expect(defaultRows.count == 6)
+        #expect(defaultRows.allSatisfy { $0.section == .library })
+        #expect(!defaultRows.contains { $0.section == .utilities })
+        #expect(!defaultRows.contains { $0.source == .global(.openPublicRepository) })
+        #expect(!defaultRows.contains { $0.source == .global(.openSpace) })
+        #expect(!defaultRows.contains { $0.source == .global(.addAccount) })
+        #expect(defaultRows.contains { $0.source == .global(.localActivity) })
     }
 
-    @Test("each account has all eleven stable product destinations")
+    @Test("default sidebar renders 10 or fewer rows for one account and hides developer destinations")
+    func defaultAccountDestinations() {
+        let did = ResolvedRepository.fixture.did
+        let recent = OpenedRepositorySummary(
+            did: "did:plc:public123",
+            handle: "public.test",
+            pdsURL: ResolvedRepository.fixture.pdsURL,
+            sourceAccountDID: nil,
+            lastOpenedAt: .distantPast
+        )
+        let rows = DriveSidebarProjection.rows(
+            accounts: [.init(did: did, handle: "alice.test")],
+            openedRepositories: [recent],
+            showDeveloperTools: false
+        )
+        #expect(rows.count <= 10)
+        #expect(rows.count == 10)
+
+        let accountRows = rows.filter { $0.accountDID == did }
+        #expect(accountRows.compactMap(\.accountDestination) == [.drive, .sharedDrive, .backups, .serverAndAccount])
+        #expect(!rows.contains { $0.accountDestination == .publicRecords })
+        #expect(!rows.contains { $0.accountDestination == .publicBlobs })
+        #expect(!rows.contains { $0.accountDestination == .spaces })
+        #expect(!rows.contains { $0.accountDestination == .privateAppState })
+        #expect(!rows.contains { $0.accountDestination == .overview })
+        #expect(!rows.contains { $0.accountDestination == .activity })
+        #expect(!rows.contains { $0.section == .openedAndRecent })
+        #expect(!rows.contains { $0.section == .utilities })
+    }
+
+    @Test("developer tools mode reveals protocol destinations while consolidating account activity")
     func accountDestinations() {
         let did = ResolvedRepository.fixture.did
         let rows = DriveSidebarProjection.rows(
             accounts: [.init(did: did, handle: "alice.test")],
-            openedRepositories: []
+            openedRepositories: [],
+            showDeveloperTools: true
         )
         let accountRows = rows.filter { $0.accountDID == did }
-        #expect(Set(accountRows.compactMap(\.accountDestination)) == Set(AccountDestination.allCases))
-        #expect(accountRows.count == 11)
+        let expectedDestinations = Set(AccountDestination.allCases).subtracting([.activity])
+        #expect(Set(accountRows.compactMap(\.accountDestination)) == expectedDestinations)
+        #expect(accountRows.count == 10)
+        #expect(!accountRows.contains { $0.accountDestination == .activity })
+        #expect(rows.contains { $0.source == .global(.localActivity) })
         let teamRow = accountRows.first { $0.accountDestination == .teamDrives }
         #expect(teamRow?.title == "Team Drives")
         #expect(teamRow?.symbolName == "person.3")
     }
 
-    @Test("opened repositories have a visible recent row")
+    @Test("opened repositories have a visible recent row only when developer tools are enabled")
     func openedRepositoryRow() {
         let recent = OpenedRepositorySummary(
             did: ResolvedRepository.fixture.did,
@@ -36,7 +75,10 @@ struct DriveSidebarTests {
             sourceAccountDID: nil,
             lastOpenedAt: .distantPast
         )
-        let rows = DriveSidebarProjection.rows(accounts: [], openedRepositories: [recent])
+        let hiddenRows = DriveSidebarProjection.rows(accounts: [], openedRepositories: [recent], showDeveloperTools: false)
+        #expect(!hiddenRows.contains { $0.section == .openedAndRecent })
+
+        let rows = DriveSidebarProjection.rows(accounts: [], openedRepositories: [recent], showDeveloperTools: true)
         let row = rows.first { $0.source == .openedPublicRepository(did: recent.did) }
         #expect(row?.section == .openedAndRecent)
         #expect(row?.title == "alice.test")
@@ -127,8 +169,8 @@ struct DriveSidebarTests {
         )
         await sharedRecentStore.remember(persistedSummary)
 
-        let rows1 = DriveSidebarProjection.rows(accounts: [], openedRepositories: sharedRecentStore.entries)
-        let rows2 = DriveSidebarProjection.rows(accounts: [], openedRepositories: sharedRecentStore.entries)
+        let rows1 = DriveSidebarProjection.rows(accounts: [], openedRepositories: sharedRecentStore.entries, showDeveloperTools: true)
+        let rows2 = DriveSidebarProjection.rows(accounts: [], openedRepositories: sharedRecentStore.entries, showDeveloperTools: true)
         #expect(rows1.contains { $0.source == .openedPublicRepository(did: "did:plc:shared") })
         #expect(rows2.contains { $0.source == .openedPublicRepository(did: "did:plc:shared") })
     }
@@ -141,7 +183,7 @@ extension DriveSidebarTests {
         let bob = SidebarAccountSummary(did: "did:plc:two", handle: "bob.example")
         let recent = OpenedRepositorySummary(did: "did:plc:three", handle: "alicia.example",
                                              pdsURL: ResolvedRepository.fixture.pdsURL)
-        let rows = DriveSidebarProjection.rows(accounts: [alice, bob], openedRepositories: [recent, recent])
+        let rows = DriveSidebarProjection.rows(accounts: [alice, bob], openedRepositories: [recent, recent], showDeveloperTools: true)
         func sources(_ query: String) -> [BrowserSource] {
             DriveSidebarProjection.matching(rows, query: query).map(\.source)
         }
@@ -176,5 +218,39 @@ extension DriveSidebarTests {
         #expect(session.isInspectorPresented)
         session.goToLocation(.openedPublicRepository(did: "did:plc:two"))
         #expect(session.supportsInspector)
+    }
+
+    @MainActor
+    @Test("Disabling developer tools falls back from developer destinations and clears stale history")
+    func developerToolsDisableFallback() {
+        let did = "did:plc:alice"
+        let session = BrowserSession(selectedSource: .account(did: did, destination: .spaces))
+        session.navigate(to: BrowserPath(source: .account(did: did, destination: .spaces)))
+        session.isOpenPublicRepositorySheetPresented = true
+        session.isOpenSpaceSheetPresented = true
+
+        session.reconcileDeveloperToolsVisibility(showDeveloperTools: false)
+        #expect(session.selectedSource == .account(did: did, destination: .drive))
+        #expect(session.canGoBack == false)
+        #expect(session.canGoForward == false)
+        #expect(session.isOpenPublicRepositorySheetPresented == false)
+        #expect(session.isOpenSpaceSheetPresented == false)
+
+        session.selectSource(.account(did: did, destination: .privateAppState))
+        session.reconcileDeveloperToolsVisibility(showDeveloperTools: false)
+        #expect(session.selectedSource == .account(did: did, destination: .drive))
+
+        session.selectSource(.openedPublicRepository(did: "did:plc:bob"))
+        session.navigate(to: BrowserPath(source: .openedPublicRepository(did: "did:plc:bob")))
+        session.reconcileDeveloperToolsVisibility(showDeveloperTools: false)
+        #expect(session.selectedSource == .global(.localDrive))
+        #expect(session.canGoBack == false)
+
+        let forcedSession = BrowserSession(
+            selectedSource: .account(did: did, destination: .spaces),
+            forceDeveloperTools: true
+        )
+        forcedSession.reconcileDeveloperToolsVisibility(showDeveloperTools: false)
+        #expect(forcedSession.selectedSource == .account(did: did, destination: .spaces))
     }
 }

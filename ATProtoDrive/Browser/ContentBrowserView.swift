@@ -128,9 +128,6 @@ public struct ContentBrowserView: View {
         rootDirectory: FileManager.default.temporaryDirectory
             .appendingPathComponent("ATProtoDrive-PreviewBackups", isDirectory: true)
     )
-    @State private var showingAddAccountSheet = false
-    @State private var showingOpenRepoSheet = false
-    @State private var pendingOpenSpaceURI: String?
     @Environment(DriveLibrary.self) private var driveLibrary
     @State private var spacesRefreshToken: Int = 0
     @State private var overviewRefreshToken: Int = 0
@@ -243,7 +240,7 @@ public struct ContentBrowserView: View {
                     case .spaces:
                         SpacesBrowserView(
                             accountDID: did,
-                            pendingOpenSpaceURI: $pendingOpenSpaceURI,
+                            pendingOpenSpaceURI: $session.pendingOpenSpaceURI,
                             refreshToken: spacesRefreshToken,
                             session: session
                         )
@@ -315,37 +312,23 @@ public struct ContentBrowserView: View {
                     case .localActivity:
                         ActivityView(transferQueue: activeTransferQueue)
                     case .openPublicRepository:
-                        ContentUnavailableView {
-                            Label("Open Public Repository", systemImage: "globe")
-                        } description: {
-                            Text("Enter a handle or DID to browse any public ATProto repository.")
-                        } actions: {
-                            Button("Open Repository…") {
-                                showingOpenRepoSheet = true
+                        Color.clear
+                            .onAppear {
+                                session.isOpenPublicRepositorySheetPresented = true
+                                session.selectSource(.global(.localDrive))
                             }
-                            .buttonStyle(.borderedProminent)
-                        }
                     case .openSpace:
-                        OpenSpaceDestinationView(
-                            onOpened: { accountDID, openedSpace in
-                                pendingOpenSpaceURI = openedSpace.ref.uriString()
-                                session.selectSource(.account(did: accountDID, destination: .spaces))
-                            },
-                            onAddAccount: {
-                                showingAddAccountSheet = true
+                        Color.clear
+                            .onAppear {
+                                session.isOpenSpaceSheetPresented = true
+                                session.selectSource(.global(.localDrive))
                             }
-                        )
                     case .addAccount:
-                        ContentUnavailableView {
-                            Label("Add Account", systemImage: "person.badge.plus")
-                        } description: {
-                            Text("Sign in with your ATProto account to manage Spaces and records.")
-                        } actions: {
-                            Button("Add Account…") {
-                                showingAddAccountSheet = true
+                        Color.clear
+                            .onAppear {
+                                session.isAddAccountSheetPresented = true
+                                session.selectSource(.global(.localDrive))
                             }
-                            .buttonStyle(.borderedProminent)
-                        }
                     }
                 }
             } else {
@@ -397,16 +380,30 @@ public struct ContentBrowserView: View {
                 .disabled(!session.supportsInspector)
             }
         }
-        .sheet(isPresented: $showingAddAccountSheet) {
+        .sheet(isPresented: $session.isAddAccountSheetPresented) {
             AddAccountView()
                 .environment(accountStore)
         }
-        .sheet(isPresented: $showingOpenRepoSheet) {
+        .sheet(isPresented: $session.isOpenPublicRepositorySheetPresented) {
             OpenPublicRepositorySheet(
                 session: session,
                 store: publicRepositoryStore,
                 recentRepositoryStore: recentRepositoryStore
             )
+        }
+        .sheet(isPresented: $session.isOpenSpaceSheetPresented) {
+            OpenSpaceByURISheet(
+                onOpened: { accountDID, openedSpace in
+                    session.isOpenSpaceSheetPresented = false
+                    session.pendingOpenSpaceURI = openedSpace.ref.uriString()
+                    session.selectSource(.account(did: accountDID, destination: .spaces))
+                },
+                onAddAccount: {
+                    session.isOpenSpaceSheetPresented = false
+                    session.isAddAccountSheetPresented = true
+                }
+            )
+            .environment(accountStore)
         }
     }
 
@@ -482,5 +479,32 @@ public struct ContentBrowserView: View {
                 )
             }
         }
+    }
+}
+
+private struct OpenSpaceByURISheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let onOpened: (_ accountDID: String, _ space: SpaceItem) -> Void
+    let onAddAccount: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("Open Space by URI")
+                    .font(.headline)
+                Spacer()
+                Button("Cancel", role: .cancel) {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+            }
+            .padding()
+            Divider()
+            OpenSpaceDestinationView(
+                onOpened: onOpened,
+                onAddAccount: onAddAccount
+            )
+        }
+        .frame(minWidth: 520, idealWidth: 560, minHeight: 360, idealHeight: 400)
     }
 }

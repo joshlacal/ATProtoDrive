@@ -33,6 +33,7 @@ extension FocusedValues {
 }
 
 public struct BrowserCommands: Commands {
+    @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
     @FocusedValue(\.driveTextDraft) private var editor
     @FocusedValue(\.folderBrowser) private var folderBrowser
     @FocusedValue(\.browserRefreshAction) private var focusedRefreshAction
@@ -54,6 +55,25 @@ public struct BrowserCommands: Commands {
 
     public var body: some Commands {
         SidebarCommands()
+        CommandGroup(after: .newItem) {
+            Divider()
+            Button("Add Account…") {
+                session?.isAddAccountSheetPresented = true
+            }
+            .disabled(editor != nil || session == nil)
+
+            if showDeveloperTools {
+                Button("Open Public Repository…") {
+                    session?.isOpenPublicRepositorySheetPresented = true
+                }
+                .disabled(editor != nil || session == nil)
+
+                Button("Open Space by URI…") {
+                    session?.isOpenSpaceSheetPresented = true
+                }
+                .disabled(editor != nil || session == nil)
+            }
+        }
         CommandMenu("Go") {
             Button("Enclosing Folder") {
                 guard let window = NSApp.keyWindow, window.sheetParent == nil, window.attachedSheet == nil,
@@ -87,8 +107,7 @@ public struct BrowserCommands: Commands {
             }
 
             Divider()
-            ForEach(DriveSidebarProjection.rows(accounts: [], openedRepositories: [])) { row in
-                if row.source == .global(.openPublicRepository) { Divider() }
+            ForEach(DriveSidebarProjection.rows(accounts: [], openedRepositories: [], showDeveloperTools: showDeveloperTools)) { row in
                 Button(row.title, systemImage: row.symbolName) {
                     session?.goToLocation(row.source)
                 }
@@ -121,6 +140,10 @@ public struct BrowserCommands: Commands {
             }
             .keyboardShortcut("i", modifiers: [.option, .command])
             .disabled(editor != nil || session?.supportsInspector != true)
+
+            Divider()
+
+            Toggle("Show Developer Tools", isOn: $showDeveloperTools)
         }
 
         CommandGroup(after: .pasteboard) {

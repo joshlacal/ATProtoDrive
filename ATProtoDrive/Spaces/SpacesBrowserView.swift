@@ -143,6 +143,7 @@ public struct SpacesBrowserView: View {
                 presenting: spaceToDelete
             ) { space in
                 Button("Delete \"\(space.skey)\"", role: .destructive) {
+                    guard !space.isDriveBackingSpace else { return }
                     Task {
                         do {
                             try await model.deleteSpace(space: space, account: account)
@@ -443,6 +444,7 @@ public struct SpacesBrowserView: View {
                                     items: RecordMenuDescriptors.spaceRowMenu(
                                         for: space,
                                         onDelete: {
+                                            guard !space.isDriveBackingSpace else { return }
                                             spaceToDelete = space
                                         }
                                     )
@@ -488,6 +490,14 @@ private struct SpaceListRow: View {
                         .font(.body.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
+                    if space.isDriveBackingSpace {
+                        Label("Protected Drive Space", systemImage: "lock.shield")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.quaternary.opacity(0.8), in: Capsule())
+                    }
                     if !space.isOwnAuthority {
                         Text("Shared")
                             .font(.caption)

@@ -1,5 +1,9 @@
 import Foundation
 
+public enum BrowserPreferences {
+    public static let showDeveloperToolsKey = "ATProtoDrive.showDeveloperTools"
+}
+
 public enum AccountDestination: String, CaseIterable, Hashable, Sendable, Codable {
     case drive, sharedDrive, teamDrives, overview, publicRecords, publicBlobs, spaces
     case privateAppState, backups, activity, serverAndAccount
@@ -25,6 +29,27 @@ public enum BrowserSource: Hashable, Sendable, Codable {
         case .account(_, .drive), .account(_, .sharedDrive), .account(_, .teamDrives), .global(.localDrive), .global(.localRecent),
              .global(.localStarred), .global(.localTrash): true
         default: false
+        }
+    }
+
+    public var isDeveloperToolDestination: Bool {
+        switch self {
+        case .openedPublicRepository:
+            return true
+        case .account(_, let destination):
+            switch destination {
+            case .drive, .sharedDrive, .backups, .serverAndAccount:
+                return false
+            case .teamDrives, .overview, .publicRecords, .publicBlobs, .spaces, .privateAppState, .activity:
+                return true
+            }
+        case .global(let destination):
+            switch destination {
+            case .openPublicRepository, .openSpace:
+                return true
+            case .localDrive, .localRecent, .localStarred, .localTrash, .recovery, .localActivity, .addAccount:
+                return false
+            }
         }
     }
 

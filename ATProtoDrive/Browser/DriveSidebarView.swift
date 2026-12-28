@@ -84,7 +84,8 @@ public enum DriveSidebarProjection {
 
     public static func rows(
         accounts: [SidebarAccountSummary],
-        openedRepositories: [OpenedRepositorySummary]
+        openedRepositories: [OpenedRepositorySummary],
+        showDeveloperTools: Bool = false
     ) -> [DriveSidebarRow] {
         var result: [DriveSidebarRow] = []
 
@@ -97,52 +98,34 @@ public enum DriveSidebarProjection {
         result.append(DriveSidebarRow(source: .global(.localActivity), title: "Activity", symbolName: "arrow.up.arrow.down", section: .library))
 
         // Account sections
+        let accountDestinations: [AccountDestination] = showDeveloperTools
+            ? AccountDestination.allCases.filter { $0 != .activity }
+            : [.drive, .sharedDrive, .backups, .serverAndAccount]
+
         for account in accounts {
             let section = DriveSidebarSection.account(account.did)
-            for destination in AccountDestination.allCases {
+            for destination in accountDestinations {
                 let row = rowForAccountDestination(destination, account: account, section: section)
                 result.append(row)
             }
         }
 
-        // Opened & Recent section
-        var seenDIDs = Set<String>()
-        for repo in openedRepositories {
-            if seenDIDs.insert(repo.did).inserted {
-                let title = (repo.handle?.isEmpty == false) ? repo.handle! : repo.did
-                result.append(DriveSidebarRow(
-                    source: .openedPublicRepository(did: repo.did),
-                    title: title,
-                    subtitle: repo.did,
-                    symbolName: "externaldrive.connected.to.line.below",
-                    section: .openedAndRecent
-                ))
+        // Opened & Recent section (Developer Tools only)
+        if showDeveloperTools {
+            var seenDIDs = Set<String>()
+            for repo in openedRepositories {
+                if seenDIDs.insert(repo.did).inserted {
+                    let title = (repo.handle?.isEmpty == false) ? repo.handle! : repo.did
+                    result.append(DriveSidebarRow(
+                        source: .openedPublicRepository(did: repo.did),
+                        title: title,
+                        subtitle: repo.did,
+                        symbolName: "externaldrive.connected.to.line.below",
+                        section: .openedAndRecent
+                    ))
+                }
             }
         }
-
-        // Utilities / Global section
-        let utilSection = DriveSidebarSection.utilities
-        result.append(DriveSidebarRow(
-            source: .global(.openPublicRepository),
-            title: "Open Public Repository…",
-            subtitle: nil,
-            symbolName: "globe",
-            section: utilSection
-        ))
-        result.append(DriveSidebarRow(
-            source: .global(.openSpace),
-            title: "Open Space by URI…",
-            subtitle: nil,
-            symbolName: "square.and.arrow.down",
-            section: utilSection
-        ))
-        result.append(DriveSidebarRow(
-            source: .global(.addAccount),
-            title: "Add Account…",
-            subtitle: nil,
-            symbolName: "person.badge.plus",
-            section: utilSection
-        ))
 
         return result
     }
@@ -192,10 +175,15 @@ public struct DriveSidebarView: View {
     @Bindable var session: BrowserSession
     let recentRepositoryStore: RecentRepositoryStore
     @Environment(AccountStore.self) private var accountStore
+    @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
 
     public init(session: BrowserSession, recentRepositoryStore: RecentRepositoryStore) {
         self.session = session
         self.recentRepositoryStore = recentRepositoryStore
+    }
+
+    private var effectiveShowDeveloperTools: Bool {
+        showDeveloperTools || session.forceDeveloperTools
     }
 
     private var accountSummaries: [SidebarAccountSummary] {
@@ -207,7 +195,8 @@ public struct DriveSidebarView: View {
     private var rows: [DriveSidebarRow] {
         DriveSidebarProjection.rows(
             accounts: accountSummaries,
-            openedRepositories: session.openedPublicRepositories + recentRepositoryStore.entries
+            openedRepositories: session.openedPublicRepositories + recentRepositoryStore.entries,
+            showDeveloperTools: effectiveShowDeveloperTools
         )
     }
 
@@ -248,38 +237,61 @@ public struct DriveSidebarView: View {
                     }
                 }
             }
-
-            let utilityRows = rows.filter { $0.section == .utilities }
-            if !utilityRows.isEmpty {
-                Section(header: Text("Utilities")) {
-                    ForEach(utilityRows) { row in
-                        rowView(for: row)
-                    }
-                }
-            }
         }
         .listStyle(.sidebar)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 Divider()
-                Button {
-                    session.isLocationPickerPresented = true
-                } label: {
-                    HStack(spacing: 8) {
-                        Label("Go to Location…", systemImage: "arrow.right.circle")
-                        Spacer(minLength: 4)
-                        Text("⌘K").foregroundStyle(.secondary).accessibilityHidden(true)
+                VStack(spacing: 2) {
+                    sidebarActionButton(title: "Add Account…", systemImage: "person.badge.plus") {
+                        session.isAddAccountSheetPresented = true
                     }
-                    .padding(.horizontal, 8)
-                    .frame(minHeight: 32)
-                    .contentShape(Rectangle())
+                    if effectiveShowDeveloperTools {
+                        sidebarActionButton(title: "Open Public Repository…", systemImage: "globe") {
+                            session.isOpenPublicRepositorySheetPresented = true
+                        }
+                        sidebarActionButton(title: "Open Space by URI…", systemImage: "square.and.arrow.down") {
+                            session.isOpenSpaceSheetPresented = true
+                        }
+                    }
+                    Button {
+                        session.isLocationPickerPresented = true
+                    } label: {
+                        HStack(spacing: 8) {
+                            Label("Go to Location…", systemImage: "arrow.right.circle")
+                            Spacer(minLength: 4)
+                            Text("⌘K").foregroundStyle(.secondary).accessibilityHidden(true)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(minHeight: 28)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Go to Location (⌘K)")
                 }
-                .buttonStyle(.borderless)
                 .padding(8)
-                .help("Go to Location (⌘K)")
             }
             .background(.bar)
         }
+    }
+
+    @ViewBuilder
+    private func sidebarActionButton(
+        title: String,
+        systemImage: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Label(title, systemImage: systemImage)
+                Spacer(minLength: 4)
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
+        .help(title)
     }
 
     @ViewBuilder
