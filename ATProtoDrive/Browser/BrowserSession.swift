@@ -67,6 +67,18 @@ public final class BrowserSession {
     public var openedPublicRepositories: [OpenedRepositorySummary]
     var isLocationPickerPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
+    var activeDriveLens: DriveWorkspaceLens?
+    var requestedDriveLens: DriveWorkspaceLens?
+    private(set) var requestedDriveLensToken = 0
+
+    func requestDriveLens(_ lens: DriveWorkspaceLens, for accountDID: String) {
+        let driveSource = BrowserSource.account(did: accountDID, destination: .drive)
+        if selectedSource != driveSource {
+            goToLocation(driveSource)
+        }
+        requestedDriveLens = lens
+        requestedDriveLensToken &+= 1
+    }
     public var isInspectorPresented: Bool {
         didSet {
             if !isInspectorPresented {

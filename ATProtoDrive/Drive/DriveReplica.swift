@@ -361,6 +361,171 @@ actor DriveReplica: DriveBlockStorage {
         version.blocks == nil ? list(of: version) != nil : await disk.contains(version)
     }
 
+    /// Returns the IDs of non-trashed items in `catalog` whose current contents are available locally.
+    /// Folders are considered pinned when all non-trashed descendant files (if any) are cached locally.
+    func offlineItemAvailability(for catalog: DriveCatalog) async -> Set<UUID> {
+        guard (try? state()) != nil else { return [] }
+        var cachedFiles = Set<UUID>()
+        var allNonTrashedFiles: [DriveItem] = []
+        for item in catalog.items.values where !catalog.isTrashed(item) && !item.isFolder {
+            allNonTrashedFiles.append(item)
+            if let current = item.current {
+                let isAvailable = current.size == 0 ? true : await contains(current)
+                if isAvailable {
+                    cachedFiles.insert(item.id)
+                }
+            } else {
+                cachedFiles.insert(item.id)
+            }
+        }
+        var pinned = cachedFiles
+        for item in catalog.items.values where !catalog.isTrashed(item) && item.isFolder {
+            let descendants = allNonTrashedFiles.filter { file in
+                catalog.ancestors(of: file).contains(where: { $0.id == item.id })
+            }
+            if descendants.allSatisfy({ cachedFiles.contains($0.id) }) {
+                pinned.insert(item.id)
+            }
+        }
+        return pinned
+    }
+
+    /// Downloads and caches the current version of `item` (or all non-trashed descendant files for a folder) locally.
+    func pinItem(_ item: DriveItem, in catalog: DriveCatalog, from remote: any DriveStorage,
+                 progress: @escaping DriveProgress = { _, _ in }) async throws {
+        let fd = try await lock(wait: .seconds(10))
+        defer { close(fd) }
+        guard let current = try state() else { throw DriveError.offline }
+        let targets: [DriveItem]
+        if item.isFolder {
+            targets = catalog.items.values.filter { candidate in
+                !candidate.isFolder && !catalog.isTrashed(candidate) &&
+                catalog.ancestors(of: candidate).contains(where: { $0.id == item.id })
+            }
+        } else {
+            targets = [item]
+        }
+        let versions = targets.compactMap(\.current).filter { $0.size > 0 }
+        let total = versions.reduce(Int64(0)) { $0 + $1.size }
+        var done: Int64 = 0
+        for version in versions {
+            try Task.checkCancellation()
+            if current.space != nil {
+                try await keep(version, from: remote) { added in
+                    done += added
+                    progress(done, total)
+                }
+            } else {
+                let parts = try await remote.parts(of: version)
+                for part in parts {
+                    try Task.checkCancellation()
+                    if await !disk.claim(part.key) {
+                        try await disk.put(remote.verified(part), key: part.key)
+                    }
+                    done += Int64(part.size)
+                    progress(done, total)
+                }
+            }
+        }
+    }
+
+    /// Removes locally cached blocks for `item` (or descendant files if folder) when already synced to a v3 Space.
+    /// Refuses to evict items with unsynced local edits so local changes are never lost.
+    /// Preserves shared version or `copyOf` list references, validates all remaining lists before deleting anything,
+    /// and scopes block deletion to the evicted versions while honoring the staging grace period.
+    func evictItem(_ item: DriveItem, in catalog: DriveCatalog, now: Date = Date()) async throws -> Int64 {
+        let fd = try await lock(wait: .seconds(10))
+        defer { close(fd) }
+        guard let current = try state(), current.space != nil else { throw DriveError.pendingChanges }
+        let pending = try pendingItemIDs()
+        let liveCatalog = current.snapshot.catalog
+        let targets: [DriveItem]
+        if item.isFolder {
+            let candidateIDs = Set(
+                catalog.items.values.filter { candidate in
+                    !candidate.isFolder && !catalog.isTrashed(candidate) &&
+                    catalog.ancestors(of: candidate).contains(where: { $0.id == item.id })
+                }.map(\.id)
+            ).union(
+                liveCatalog.items.values.filter { candidate in
+                    !candidate.isFolder && !liveCatalog.isTrashed(candidate) &&
+                    liveCatalog.ancestors(of: candidate).contains(where: { $0.id == item.id })
+                }.map(\.id)
+            )
+            targets = candidateIDs.compactMap { liveCatalog.items[$0] ?? catalog.items[$0] }
+        } else if let liveItem = liveCatalog.items[item.id] {
+            targets = [liveItem]
+        } else {
+            targets = [item]
+        }
+        if pending.contains(item.id) || targets.contains(where: { pending.contains($0.id) }) {
+            throw DriveError.pendingChanges
+        }
+        guard FileManager.default.fileExists(atPath: lists.path) else { return 0 }
+
+        let selectedVersions = targets.compactMap(\.current).filter { $0.size > 0 }
+        guard !selectedVersions.isEmpty else { return 0 }
+
+        let targetIDs = Set(targets.map(\.id))
+        let selectedVersionIDs = Set(selectedVersions.map(\.id))
+        func isSelectedCurrentVersion(_ version: DriveVersion, of candidate: DriveItem) -> Bool {
+            targetIDs.contains(candidate.id)
+                && candidate.current?.id == version.id
+                && selectedVersionIDs.contains(version.id)
+        }
+
+        // Preserve any list still referenced directly or via `copyOf` by another item, pending duplicate, or older version.
+        var retainedListIDs = Set<UUID>()
+        for sourceCatalog in [current.base, current.edits].compactMap({ $0 }) {
+            for candidate in sourceCatalog.items.values {
+                for version in candidate.versions where !isSelectedCurrentVersion(version, of: candidate) {
+                    retainedListIDs.insert(version.id)
+                    if let copyOf = version.copyOf {
+                        retainedListIDs.insert(copyOf)
+                    }
+                }
+            }
+        }
+
+        let candidateListIDs = Set(selectedVersions.flatMap { [$0.id, $0.copyOf].compactMap { $0 } })
+        let removableListIDs = candidateListIDs.subtracting(retainedListIDs)
+        guard !removableListIDs.isEmpty else { return 0 }
+        let removableListNames = Set(removableListIDs.map { "\($0.uuidString).json" })
+
+        var neededBlocks = Set<String>()
+        var candidateBlocks = Set<String>()
+        var removableFiles: [URL] = []
+
+        for name in try FileManager.default.contentsOfDirectory(atPath: lists.path) where name.hasSuffix(".json") {
+            let file = lists.appending(path: name)
+            if removableListNames.contains(name) {
+                removableFiles.append(file)
+                if let bytes = try? DiskDriveStorage.readBounded(file, maximum: DriveFormat.maximumIndexBytes),
+                   let blockList = try? JSONDecoder().decode([String].self, from: bytes),
+                   blockList.allSatisfy(DriveFormat.isDigest) {
+                    candidateBlocks.formUnion(blockList)
+                }
+                continue
+            }
+            // Without every remaining list, nobody knows which blocks are still needed.
+            guard let bytes = try? DiskDriveStorage.readBounded(file, maximum: DriveFormat.maximumIndexBytes),
+                  let blockList = try? JSONDecoder().decode([String].self, from: bytes),
+                  blockList.allSatisfy(DriveFormat.isDigest) else { return 0 }
+            neededBlocks.formUnion(blockList)
+        }
+
+        guard !removableFiles.isEmpty else { return 0 }
+
+        // Lists go first, because having one means having its blocks.
+        for file in removableFiles {
+            try FileManager.default.removeItem(at: file)
+        }
+        // Finder stores blocks before it saves the file that uses them; preserve the staging grace period
+        // and only consider blocks referenced by the evicted lists.
+        let date = now - Self.day
+        return try await disk.removeBlocks(candidateBlocks, except: neededBlocks, storedBefore: date)
+    }
+
     /// Records that this Mac has every block of a version.
     func remember(_ blocks: [String], of version: DriveVersion) async throws {
         try version.validate(list: blocks)
