@@ -1591,6 +1591,70 @@ struct DriveBackgroundSyncTests {
         #expect(decodedStatus.transferItems.isEmpty)
     }
 
+    @Test func pausedSyncWithRemoteUsesCombinedReplicaReadWithoutRedundantDecodes() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let server = DriveTestSpace().drive()
+        let uploaded = try await DriveFiles.text("hello", named: "Doc.txt", parent: nil, catalog: DriveCatalog(), storage: server)
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+
+        let writer = DriveReplica(root: offlineRoot, account: owner)
+        _ = try await writer.sync(with: server, owner: owner, enable: true)
+
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        try await configStore.saveAccounts([DrivePersistedAccountRecord(id: owner, handle: "owner.test", authMode: "publicOAuth")])
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [owner],
+            accountHandles: [owner: "owner.test"],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: true,
+            pollIntervalSeconds: 60
+        ))
+
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let replica = DriveReplica(root: offlineRoot, account: owner)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - owner.test",
+            backend: .cloud(
+                accountDID: owner,
+                replica: replica,
+                remoteProvider: { server },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: owner, locksRoot: locksRoot)
+            ),
+            stateStore: stateStore,
+            configStore: configStore
+        )
+
+        #expect(try await engine.syncWithRemote(force: false) == false)
+        #expect(try await engine.syncWithRemote(force: false) == false)
+        #expect(await replica.stateDecodeCount == 1)
+
+        let status = try #require(configStore.loadStatus(for: domainID))
+        #expect(status.state == .paused)
+        #expect(status.remoteRevision == uploaded.catalog.revision)
+        #expect(status.pendingChangesCount == 0)
+
+        let runner = DriveBackgroundSyncRunner(
+            configStore: configStore,
+            offlineRoot: offlineRoot,
+            locksRoot: locksRoot,
+            storageFactory: { _ in server },
+            signalDomain: { _ in }
+        )
+        let statuses = await runner.syncAll(force: false)
+        let pausedStatus = try #require(statuses.first { $0.accountDID == owner })
+        #expect(pausedStatus.state == .paused)
+        #expect(pausedStatus.remoteRevision == uploaded.catalog.revision)
+        #expect(pausedStatus.pendingChangesCount == 0)
+    }
+
     @MainActor
     @Test func finderControllerMarksDisconnectedPersonalAndTeamDrivesAuthRequired() async throws {
         let dir = try DriveTestDirectory()
