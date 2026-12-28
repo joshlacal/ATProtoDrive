@@ -357,7 +357,7 @@ struct DriveV3StorageTests {
         var draft = empty
         _ = try draft.createFolder(named: "Folder", parent: nil)
         let saved = try await storage.save(draft, replacing: empty)
-        #expect(await storage.storedRecoveryCode() == code)
+        #expect(try await storage.storedRecoveryCode() == code)
         #expect(try await storage.isEncrypted())
         try await storage.lockLocally()
         #expect(!FileManager.default.fileExists(atPath: desk.stateFile.path))

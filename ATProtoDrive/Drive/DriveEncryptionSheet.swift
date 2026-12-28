@@ -83,12 +83,12 @@ struct DriveEncryptionSheet: View {
         .interactiveDismissDisabled(model.busy != nil)
         .task {
             descriptor = try? await model.spaceStorage?.encryptionDescriptor()
-            hasStoredKeychainCode = await model.storedRecoveryCode() != nil
+            await refreshStoredKeychainStatus()
         }
         .onChange(of: model.isEncrypted) { _, encrypted in
             if encrypted {
                 clearPendingUpgradeBuffers()
-                Task { hasStoredKeychainCode = await model.storedRecoveryCode() != nil }
+                Task { await refreshStoredKeychainStatus() }
             }
         }
         .onDisappear {
@@ -123,6 +123,15 @@ struct DriveEncryptionSheet: View {
             } else {
                 Text("This removes the recovery code from this Mac’s Keychain and permanently deletes the local offline copy, cached previews, and Finder cache from this Mac. Background Finder sync pauses until you enter your 40-character Labyrinth recovery code again. Your encrypted files stay on the server.")
             }
+        }
+    }
+
+    private func refreshStoredKeychainStatus() async {
+        do {
+            hasStoredKeychainCode = try await model.storedRecoveryCode() != nil
+        } catch {
+            hasStoredKeychainCode = false
+            model.problem = DriveBrowser.describe(error)
         }
     }
 
@@ -237,10 +246,17 @@ struct DriveEncryptionSheet: View {
         } else {
             HStack(spacing: 10) {
                 Button("Reveal Recovery Code", systemImage: "key") {
-                    Task { revealedCode = await model.storedRecoveryCode() }
-                    showingVerify = false
-                    verifyCode.clear()
-                    verificationStatus = nil
+                    Task {
+                        do {
+                            model.problem = nil
+                            revealedCode = try await model.storedRecoveryCode()
+                            showingVerify = false
+                            verifyCode.clear()
+                            verificationStatus = nil
+                        } catch {
+                            model.problem = DriveBrowser.describe(error)
+                        }
+                    }
                 }
                 Button(
                     showingVerify ? "Hide Verify" : "Verify Saved Code",
