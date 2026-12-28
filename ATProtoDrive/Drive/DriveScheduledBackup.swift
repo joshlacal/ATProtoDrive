@@ -533,7 +533,7 @@ actor DriveScheduledBackupRunner {
             $0.lastError = aggregatedError
         }
         if !created.isEmpty || !pruned.isEmpty {
-            DriveDistributedSignals.post(DriveDistributedSignals.driveDidChange)
+            DriveSignalLedger(root: configStore.root).record(.driveDidChange, scope: .global)
         }
 
         return DriveScheduledBackupRunOutcome(

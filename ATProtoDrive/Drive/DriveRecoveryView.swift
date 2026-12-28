@@ -542,7 +542,7 @@ struct DriveRecoveryView: View {
             do {
                 let updated = try await sharedConfigStore.updateScheduledBackupConfig(mutate)
                 scheduleConfig = updated
-                DriveDistributedSignals.post(DriveDistributedSignals.configDidChange)
+                DriveSignalLedger(root: sharedConfigStore.root).record(.configDidChange, scope: .global)
             } catch {
                 problem = DriveBrowser.describe(error)
             }
