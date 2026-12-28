@@ -50,13 +50,16 @@ final class InMemoryDriveV3MarkStore: DriveV3MarkStore, @unchecked Sendable {
 }
 
 /// One verified copy of the file list.
-struct DriveV3State: Equatable, Sendable {
+struct DriveV3State: Codable, Equatable, Sendable {
     var sequence: Int
     /// Where the server's change log stood when this was read. It may be older than the state, never newer.
     var rev: String?
     var entries: [UUID: DriveV3Entry]
     /// Each item's record key and the SHA-256 of its `sealed` bytes.
     var hashes: [String: Data]
+    var history = DriveV3History()
+
+    var mark: DriveV3Mark { DriveV3Mark(sequence: sequence, digest: DriveV3Codec.stateDigest(hashes)) }
 }
 
 actor DriveV3Store {
@@ -99,6 +102,11 @@ actor DriveV3Store {
     func unlock(recoveryCode: String) async throws {
         let keys = try await storedVault().open(space: space, recoveryCode: recoveryCode)
         try remember(keys, code: recoveryCode)
+    }
+
+    func lock() {
+        unlocked = nil
+        openedParts = []
     }
 
     private func remember(_ keys: DriveV3Keys, code: String) throws {
@@ -219,11 +227,35 @@ actor DriveV3Store {
                 continue
             }
             state.sequence = head.sequence
+            state.history = head.history
             state.rev = rev
             try marks.advance(to: DriveV3Mark(sequence: head.sequence, digest: head.digest), for: space)
             return state
         }
         throw failure
+    }
+
+    /// The server's copy, checked against its own head but not against what this Mac has seen.
+    /// Throws `.conflict` when it isn't older than that.
+    func olderState() async throws -> DriveV3State {
+        let keys = try await keys()
+        for _ in 0...Self.attempts {
+            let rev = try await host.latestRev()
+            guard let head = try await currentHead(keys), var state = try await items(from: nil, keys), matches(state, head) else { continue }
+            state.sequence = head.sequence
+            state.history = head.history
+            state.rev = rev
+            _ = try mark(ahead: state)
+            return state
+        }
+        throw DriveError.invalidData
+    }
+
+    /// What this Mac has seen, if the server is behind it.
+    func mark(ahead state: DriveV3State) throws -> DriveV3Mark {
+        guard let mark = try marks.mark(for: space), state.sequence < mark.sequence
+            || (state.sequence == mark.sequence && DriveV3Codec.stateDigest(state.hashes) != mark.digest) else { throw DriveError.conflict }
+        return mark
     }
 
     /// The single current head, or nil when there isn't exactly one.

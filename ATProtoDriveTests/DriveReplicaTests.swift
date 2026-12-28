@@ -88,11 +88,11 @@ struct DriveReplicaTests {
         let versions = try #require(edit.catalog.items[id]?.versions)
         let hash = DriveFormat.digest(Data(owner.utf8))
         let blocks = harness.root.appendingPathComponent(hash).appendingPathComponent("Objects")
-        let old = blocks.appendingPathComponent(try #require(versions.first?.blocks.first))
-        let pending = blocks.appendingPathComponent(try #require(versions.last?.blocks.first))
+        let old = blocks.appendingPathComponent(try #require(versions.first?.blocks?.first))
+        let pending = blocks.appendingPathComponent(try #require(versions.last?.blocks?.first))
         try Data("damaged!".utf8).write(to: old)
         let before = try await mac.snapshot()
-        await #expect(throws: DriveError.invalidBlock) { try await mac.get(versions[0].blocks[0]) }
+        await #expect(throws: DriveError.invalidBlock) { try await mac.get(try #require(versions[0].blocks?[0])) }
         #expect(try await mac.verifyOfflineFiles(with: server, owner: owner) == 1)
         #expect(try await mac.verifyOfflineFiles(with: server, owner: owner) == 0)
         #expect(try await mac.snapshot()?.status == before?.status)
@@ -408,7 +408,7 @@ struct DriveReplicaTests {
         defer { folder.cleanUp() }
         let remote = DriveTestSpace().drive()
         let change = try await DriveFiles.text("secret", named: "Private.txt", parent: nil, catalog: DriveCatalog(), storage: remote)
-        let blockKey = try #require(change.catalog.items.values.first?.current?.blocks.first)
+        let blockKey = try #require(change.catalog.items.values.first?.current?.blocks?.first)
 
         let replica = DriveReplica(root: folder.root, account: owner)
         _ = try await replica.sync(with: remote, owner: owner, enable: true)
@@ -482,11 +482,11 @@ private actor AsyncSignal {
     }
 }
 
-private struct GatedDriveStorage: DriveStorage {
-    let base: any DriveStorage
+private struct GatedDriveStorage: DriveBlockStorage {
+    let base: any DriveBlockStorage
     let onLoad: @Sendable () async -> Void
 
-    init(wrapping base: any DriveStorage, onLoad: @escaping @Sendable () async -> Void) {
+    init(wrapping base: any DriveBlockStorage, onLoad: @escaping @Sendable () async -> Void) {
         self.base = base
         self.onLoad = onLoad
     }
@@ -498,7 +498,9 @@ private struct GatedDriveStorage: DriveStorage {
 
     func get(_ key: String) async throws -> Data { try await base.get(key) }
     func put(_ data: Data, key: String) async throws { try await base.put(data, key: key) }
-    func commit(_ catalog: DriveCatalog, replacing revision: Int) async throws {
-        try await base.commit(catalog, replacing: revision)
+    func holds(_ key: String) async -> Bool { await base.holds(key) }
+    func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                progress: @escaping DriveProgress) async throws -> DriveCatalog {
+        try await base.commit(catalog, replacing: before, from: source, progress: progress)
     }
 }
