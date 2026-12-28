@@ -338,11 +338,13 @@ struct DriveV3CommitTests {
     }
 
     @Test func incrementalItemSyncReadsConcurrentlyAndPropagatesCancellation() async throws {
-        let (author, store, initial) = try await created()
-        let base = try await store.sync(from: initial)
+        let (author, store, _) = try await created()
+        let base = try await store.sync(from: nil)
+        #expect(base.rev != nil)
         let added = (0..<8).map { DriveV3Author.folder("Folder-\($0)") }
         try await author.put(added)
 
+        await host.clearRequests()
         await host.resetReadStats()
         await host.requireReadOverlap(2)
         await host.setReadDelay(.milliseconds(20))
@@ -351,6 +353,7 @@ struct DriveV3CommitTests {
         for folder in added {
             #expect(synced.entries[folder.id] == .item(folder))
         }
+        #expect(await host.requests.contains("changes"))
         #expect(await host.mostReadsAtOnce > 1)
         #expect(await host.mostReadsAtOnce <= DriveBlockRunner.defaultMaxConcurrency)
 
