@@ -129,6 +129,10 @@ public final class AccountStore {
     private let userDefaults: UserDefaults
     private let now: @Sendable () -> Date
     private let vaultStore: (any DriveVaultKeyStore)?
+    @ObservationIgnored private var mutationSequence: UInt64 = 0
+    @ObservationIgnored private var accountMutationVersion: [String: UInt64] = [:]
+    @ObservationIgnored private var activeRestoreGeneration: UInt64 = 0
+    @ObservationIgnored private var pendingRestoreAccounts: [PersistedAccount] = []
 
     public private(set) var accounts: [Account] = []
     public private(set) var reconnectRequiredAccounts: [ReconnectRequiredAccount] = []
@@ -567,16 +571,26 @@ public final class AccountStore {
             authMode: pending.authMode
         )
 
-        reconnectRequiredAccounts.removeAll { $0.id == did }
-        accounts.removeAll { $0.id == did }
-        accounts.append(account)
-        if activeAccountID == nil {
-            activeAccountID = did
-        }
-
-        savePersistedAccounts()
+        applyAuthenticatedAccount(account)
         oauthAttemptState = .succeeded(accountDID: did)
         await onAccountAuthenticated?(did)
+    }
+
+    private func recordAccountMutation(for did: String) {
+        mutationSequence &+= 1
+        accountMutationVersion[did] = mutationSequence
+    }
+
+    private func applyAuthenticatedAccount(_ account: Account) {
+        recordAccountMutation(for: account.id)
+        pendingRestoreAccounts.removeAll { $0.id == account.id }
+        reconnectRequiredAccounts.removeAll { $0.id == account.id }
+        accounts.removeAll { $0.id == account.id }
+        accounts.append(account)
+        if activeAccountID == nil {
+            activeAccountID = account.id
+        }
+        savePersistedAccounts()
     }
 
     enum RestoreAccountOutcome: Sendable {
@@ -648,15 +662,39 @@ public final class AccountStore {
             return
         }
 
-        var restored: [Account] = []
-        var needsReconnect: [ReconnectRequiredAccount] = []
+        var seenIDs = Set<String>()
+        let uniquePersistedList = persistedList.filter { seenIDs.insert($0.id).inserted }
 
-        for item in persistedList {
-            switch await restorer(item) {
+        activeRestoreGeneration &+= 1
+        let restoreGeneration = activeRestoreGeneration
+        let snapshotStartVersion = mutationSequence
+        pendingRestoreAccounts = uniquePersistedList
+
+        for item in uniquePersistedList {
+            let outcome = await restorer(item)
+
+            guard activeRestoreGeneration == restoreGeneration else {
+                return
+            }
+
+            pendingRestoreAccounts.removeAll { $0.id == item.id }
+
+            if (accountMutationVersion[item.id] ?? 0) > snapshotStartVersion {
+                continue
+            }
+
+            switch outcome {
             case .restored(let account):
-                restored.append(account)
+                if (accountMutationVersion[account.id] ?? 0) > snapshotStartVersion {
+                    continue
+                }
+                reconnectRequiredAccounts.removeAll { $0.id == item.id || $0.id == account.id }
+                accounts.removeAll { $0.id == item.id || $0.id == account.id }
+                accounts.append(account)
             case .reconnectRequired(let reason):
-                needsReconnect.append(
+                accounts.removeAll { $0.id == item.id }
+                reconnectRequiredAccounts.removeAll { $0.id == item.id }
+                reconnectRequiredAccounts.append(
                     ReconnectRequiredAccount(
                         id: item.id,
                         handle: item.handle,
@@ -665,10 +703,17 @@ public final class AccountStore {
                     )
                 )
             }
+
+            if activeAccountID == nil || !accounts.contains(where: { $0.id == activeAccountID }) {
+                activeAccountID = accounts.first?.id
+            }
         }
 
-        accounts = restored
-        reconnectRequiredAccounts = needsReconnect
+        guard activeRestoreGeneration == restoreGeneration else {
+            return
+        }
+
+        pendingRestoreAccounts.removeAll()
         if activeAccountID == nil || !accounts.contains(where: { $0.id == activeAccountID }) {
             activeAccountID = accounts.first?.id
         }
@@ -685,6 +730,8 @@ public final class AccountStore {
     }
 
     public func remove(_ id: String) async {
+        recordAccountMutation(for: id)
+        pendingRestoreAccounts.removeAll { $0.id == id }
         pendingLogins = pendingLogins.filter { $0.value.did != id }
         let removedSpaceURIs = spaceURIs(for: id)
         if let account = accounts.first(where: { $0.id == id }) {
@@ -695,6 +742,8 @@ public final class AccountStore {
             }
             try? await account.client.logout()
         }
+        recordAccountMutation(for: id)
+        pendingRestoreAccounts.removeAll { $0.id == id }
         accounts.removeAll { $0.id == id }
         reconnectRequiredAccounts.removeAll { $0.id == id }
         spaceModels.removeValue(forKey: id)
@@ -706,7 +755,7 @@ public final class AccountStore {
         }
         userDefaults.removeObject(forKey: SpaceListModel.customSpacesKey(for: id))
         if let resolvedVaultStore = resolvedVaultStoreForRemoval() {
-            if accounts.isEmpty && reconnectRequiredAccounts.isEmpty {
+            if accounts.isEmpty && reconnectRequiredAccounts.isEmpty && pendingRestoreAccounts.isEmpty {
                 try? resolvedVaultStore.removeAllRecoveryCodes()
             } else {
                 var remainingSpaceURIs = Set<String>()
@@ -714,6 +763,9 @@ public final class AccountStore {
                     remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
                 }
                 for remaining in reconnectRequiredAccounts {
+                    remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
+                }
+                for remaining in pendingRestoreAccounts {
                     remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
                 }
                 let exclusiveSpaceURIs = removedSpaceURIs.subtracting(remainingSpaceURIs)
@@ -768,6 +820,9 @@ public final class AccountStore {
         for reconnectAccount in reconnectRequiredAccounts where seen.insert(reconnectAccount.id).inserted {
             list.append(PersistedAccount(id: reconnectAccount.id, handle: reconnectAccount.handle, authMode: reconnectAccount.authMode))
         }
+        for pendingAccount in pendingRestoreAccounts where seen.insert(pendingAccount.id).inserted {
+            list.append(pendingAccount)
+        }
         if let data = try? JSONEncoder().encode(list) {
             userDefaults.set(data, forKey: Self.userDefaultsKey)
         }
@@ -817,14 +872,37 @@ public final class AccountStore {
     }
 
     func addAccountForTesting(_ account: Account) {
+        recordAccountMutation(for: account.id)
+        pendingRestoreAccounts.removeAll { $0.id == account.id }
+        reconnectRequiredAccounts.removeAll { $0.id == account.id }
+        accounts.removeAll { $0.id == account.id }
         accounts.append(account)
     }
 
+    func applyAuthenticatedAccountForTesting(_ account: Account) {
+        applyAuthenticatedAccount(account)
+        oauthAttemptState = .succeeded(accountDID: account.id)
+    }
+
     func setAccountsForTesting(_ list: [Account]) {
+        for existing in accounts {
+            recordAccountMutation(for: existing.id)
+        }
+        for account in list {
+            recordAccountMutation(for: account.id)
+            pendingRestoreAccounts.removeAll { $0.id == account.id }
+        }
         accounts = list
     }
 
     func setReconnectRequiredAccountsForTesting(_ list: [ReconnectRequiredAccount]) {
+        for existing in reconnectRequiredAccounts {
+            recordAccountMutation(for: existing.id)
+        }
+        for account in list {
+            recordAccountMutation(for: account.id)
+            pendingRestoreAccounts.removeAll { $0.id == account.id }
+        }
         reconnectRequiredAccounts = list
     }
 

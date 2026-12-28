@@ -653,4 +653,155 @@ struct AccountStoreTests {
         let updatedAccounts = try JSONDecoder().decode([AccountStore.PersistedAccount].self, from: updatedData)
         #expect(updatedAccounts.map(\.id) == ["did:plc:bob"])
     }
+
+    @MainActor
+    @Test("delayed launch restore ignores stale outcomes and preserves newer reconnect, addition, and removal")
+    func testDelayedRestorePreservesConcurrentReconnectAdditionAndRemoval() async throws {
+        actor RestoreGate {
+            private var entered = false
+            private var enteredContinuation: CheckedContinuation<Void, Never>?
+            private var released = false
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+            func arriveAndWait() async {
+                entered = true
+                enteredContinuation?.resume()
+                enteredContinuation = nil
+                if !released {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        releaseContinuation = continuation
+                    }
+                }
+            }
+
+            func waitUntilArrived() async {
+                if !entered {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        enteredContinuation = continuation
+                    }
+                }
+            }
+
+            func release() {
+                released = true
+                releaseContinuation?.resume()
+                releaseContinuation = nil
+            }
+        }
+
+        let suiteName = "AccountStoreTests.delayedRestore.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let userDefaultsKey = "blue.catbird.atprotodrive.accounts"
+        let persisted = [
+            AccountStore.PersistedAccount(id: "did:plc:eve", handle: "eve.bsky.social", authMode: .cab),
+            AccountStore.PersistedAccount(id: "did:plc:alice", handle: "alice.bsky.social", authMode: .cab),
+            AccountStore.PersistedAccount(id: "did:plc:bob", handle: "bob.bsky.social", authMode: .publicOAuth),
+            AccountStore.PersistedAccount(id: "did:plc:dave", handle: "dave.bsky.social", authMode: .cab),
+        ]
+        defaults.set(try JSONEncoder().encode(persisted), forKey: userDefaultsKey)
+
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: dummyClient))
+        let creds = SpaceCredentialManager(client: dummyClient, resolver: resolver)
+
+        let store = AccountStore(userDefaults: defaults)
+        let gate = RestoreGate()
+
+        let restoreTask = Task { @MainActor in
+            await store.restoreForTesting { item in
+                switch item.id {
+                case "did:plc:eve":
+                    // Fails before the delayed account suspends; Eve will then be reconnected mid-restore.
+                    return .reconnectRequired(reason: "Initial restore failure")
+                case "did:plc:alice":
+                    await gate.arriveAndWait()
+                    // Stale failure arriving after Alice has already reconnected.
+                    return .reconnectRequired(reason: "Stale launch restore failure")
+                case "did:plc:bob":
+                    // Stale restore arriving after Bob was removed mid-restore.
+                    return .restored(
+                        AccountStore.Account(
+                            id: item.id,
+                            handle: item.handle,
+                            client: dummyClient,
+                            credentials: creds,
+                            authMode: item.authMode
+                        )
+                    )
+                default:
+                    // Unmodified account still records its restore outcome.
+                    return .reconnectRequired(reason: "Keychain session expired")
+                }
+            }
+        }
+
+        await gate.waitUntilArrived()
+
+        // Eve already failed earlier in the restore and is visible as reconnect-required before being reconnected.
+        #expect(store.reconnectRequiredAccount(for: "did:plc:eve") != nil)
+
+        // 1. Reconnect Alice while launch restore is still awaiting Alice's stale result.
+        let reconnectedAlice = AccountStore.Account(
+            id: "did:plc:alice",
+            handle: "alice.reconnected.bsky.social",
+            client: dummyClient,
+            credentials: creds,
+            authMode: .cab
+        )
+        store.applyAuthenticatedAccountForTesting(reconnectedAlice)
+
+        // 2. Reconnect Eve after Eve failed earlier in the same restore pass.
+        let reconnectedEve = AccountStore.Account(
+            id: "did:plc:eve",
+            handle: "eve.reconnected.bsky.social",
+            client: dummyClient,
+            credentials: creds,
+            authMode: .cab
+        )
+        store.applyAuthenticatedAccountForTesting(reconnectedEve)
+
+        // 3. Add a brand-new account (Carol) while launch restore is still in flight.
+        let addedCarol = AccountStore.Account(
+            id: "did:plc:carol",
+            handle: "carol.bsky.social",
+            client: dummyClient,
+            credentials: creds,
+            authMode: .publicOAuth
+        )
+        store.applyAuthenticatedAccountForTesting(addedCarol)
+
+        // 4. Remove Bob before Bob's stale restore result arrives.
+        await store.remove("did:plc:bob")
+
+        await gate.release()
+        await restoreTask.value
+
+        // Newer reconnects for Alice and Eve survive; neither is overwritten by stale failures.
+        #expect(store.account(for: "did:plc:alice")?.handle == "alice.reconnected.bsky.social")
+        #expect(store.reconnectRequiredAccount(for: "did:plc:alice") == nil)
+        #expect(store.account(for: "did:plc:eve")?.handle == "eve.reconnected.bsky.social")
+        #expect(store.reconnectRequiredAccount(for: "did:plc:eve") == nil)
+
+        // Newly added Carol survives in memory and persistence.
+        #expect(store.account(for: "did:plc:carol")?.handle == "carol.bsky.social")
+
+        // Removed Bob is not resurrected by the stale restore result.
+        #expect(store.account(for: "did:plc:bob") == nil)
+        #expect(store.reconnectRequiredAccount(for: "did:plc:bob") == nil)
+
+        // Unmodified Dave's restore result is still applied.
+        #expect(store.reconnectRequiredAccounts.map(\.id) == ["did:plc:dave"])
+        #expect(store.reconnectRequiredAccount(for: "did:plc:dave")?.reason == "Keychain session expired")
+        #expect(store.accounts.map(\.id) == ["did:plc:alice", "did:plc:eve", "did:plc:carol"])
+        #expect(store.activeAccountID == "did:plc:alice")
+
+        // Persisted accounts retain Alice, Eve, Carol, and Dave, and exclude removed Bob.
+        let savedData = try #require(defaults.data(forKey: userDefaultsKey))
+        let savedAccounts = try JSONDecoder().decode([AccountStore.PersistedAccount].self, from: savedData)
+        #expect(Set(savedAccounts.map(\.id)) == Set(["did:plc:alice", "did:plc:eve", "did:plc:carol", "did:plc:dave"]))
+        #expect(savedAccounts.first(where: { $0.id == "did:plc:alice" })?.handle == "alice.reconnected.bsky.social")
+        #expect(savedAccounts.first(where: { $0.id == "did:plc:eve" })?.handle == "eve.reconnected.bsky.social")
+    }
 }
