@@ -682,6 +682,14 @@ public final class RecordListModel {
     public private(set) var error: String?
     public private(set) var errorState: ErrorState?
     private var loadGeneration: Int = 0
+    private var mutationVersion: Int = 0
+    private var activeLoadGeneration: Int?
+    private var pendingLoadMutations: [PendingLoadMutation] = []
+
+    private enum PendingLoadMutation {
+        case upsert(RecordRow)
+        case remove(uri: String, collection: String, rkey: String)
+    }
 
     public var sortOrder: [KeyPathComparator<RecordRow>] = [
         KeyPathComparator(\.collection, order: .forward),
@@ -722,21 +730,75 @@ public final class RecordListModel {
         rows.sort(using: sortOrder)
     }
 
-    private func upsertRow(_ row: RecordRow) {
-        if let existingIndex = rows.firstIndex(where: {
-            $0.uri == row.uri || ($0.collection == row.collection && $0.rkey == row.rkey)
-        }) {
-            rows[existingIndex] = row
-        } else {
-            rows.append(row)
+    private static func applyMutation(_ mutation: PendingLoadMutation, to rows: inout [RecordRow]) {
+        switch mutation {
+        case .upsert(let row):
+            if let existingIndex = rows.firstIndex(where: {
+                $0.uri == row.uri || ($0.collection == row.collection && $0.rkey == row.rkey)
+            }) {
+                rows[existingIndex] = row
+            } else {
+                rows.append(row)
+            }
+        case .remove(let uri, let collection, let rkey):
+            rows.removeAll {
+                $0.uri == uri || ($0.collection == collection && $0.rkey == rkey)
+            }
         }
-        applySorting()
     }
 
-    private func removeRow(space: SpaceRef, repoDID: String, collection: String, rkey: String) {
-        let targetURI = Self.makeRecordURI(space: space, repoDID: repoDID, collection: collection, rkey: rkey)
-        rows.removeAll {
-            $0.uri == targetURI || ($0.collection == collection && $0.rkey == rkey)
+    @discardableResult
+    private func applyIncrementalMutation(_ mutation: PendingLoadMutation) -> Int {
+        mutationVersion &+= 1
+        let version = mutationVersion
+        Self.applyMutation(mutation, to: &rows)
+        if case .upsert = mutation {
+            applySorting()
+        }
+        if activeLoadGeneration != nil {
+            pendingLoadMutations.append(mutation)
+        }
+        commit = nil
+        error = nil
+        errorState = nil
+        return version
+    }
+
+    private func refreshLatestCommit(
+        space: SpaceItem,
+        repo: RepoEntry,
+        account: AccountStore.Account,
+        expectedVersion: Int,
+        hasInjectedTransport: Bool,
+        clientGetLatestCommit: (@Sendable () async throws -> (responseCode: Int, output: ComAtprotoSpaceGetLatestCommit.Output?))?
+    ) async {
+        guard clientGetLatestCommit != nil || !hasInjectedTransport else {
+            return
+        }
+        let getCommitClosure: @Sendable () async throws -> (responseCode: Int, output: ComAtprotoSpaceGetLatestCommit.Output?) = clientGetLatestCommit ?? {
+            let repoDIDObj = try DID(didString: repo.did)
+            let (responseCode, output) = try await account.client.com.atproto.space.getLatestCommit(
+                input: ComAtprotoSpaceGetLatestCommit.Parameters(
+                    space: space.ref,
+                    repo: repoDIDObj
+                )
+            )
+            return (responseCode, output)
+        }
+
+        do {
+            let (responseCode, commitOutput) = try await getCommitClosure()
+            guard !Task.isCancelled, mutationVersion == expectedVersion else { return }
+            guard (200...299).contains(responseCode), let commitObj = commitOutput?.commit else {
+                self.commit = nil
+                return
+            }
+            let hashStr = commitObj.data.data.base64EncodedString()
+            self.commit = (rev: commitObj.rev.description, hash: hashStr)
+        } catch {
+            if !Task.isCancelled, mutationVersion == expectedVersion {
+                self.commit = nil
+            }
         }
     }
     // MARK: - Validation & Write Pipelines
@@ -1542,7 +1604,10 @@ public final class RecordListModel {
         onInvalidateSpace: (@Sendable (SpaceRef) async -> Void)? = nil
     ) async {
         loadGeneration &+= 1
+        mutationVersion &+= 1
         let generation = loadGeneration
+        activeLoadGeneration = generation
+        pendingLoadMutations = []
         isLoading = true
         error = nil
         errorState = nil
@@ -1551,6 +1616,8 @@ public final class RecordListModel {
         defer {
             if loadGeneration == generation {
                 isLoading = false
+                activeLoadGeneration = nil
+                pendingLoadMutations = []
             }
         }
 
@@ -1592,10 +1659,22 @@ public final class RecordListModel {
 
             guard !Task.isCancelled, loadGeneration == generation else { return }
 
-            self.rows = mappedRows
-            self.commit = fetchedCommit
-            if self.sortOrder != initialSortOrder {
-                self.applySorting()
+            let mutationsDuringLoad = pendingLoadMutations
+            pendingLoadMutations = []
+
+            if mutationsDuringLoad.isEmpty {
+                self.rows = mappedRows
+                self.commit = fetchedCommit
+                if self.sortOrder != initialSortOrder {
+                    self.applySorting()
+                }
+            } else {
+                var reconciledRows = mappedRows
+                for mutation in mutationsDuringLoad {
+                    Self.applyMutation(mutation, to: &reconciledRows)
+                }
+                reconciledRows.sort(using: self.sortOrder)
+                self.rows = reconciledRows
             }
             self.error = nil
             self.errorState = nil
@@ -1603,6 +1682,9 @@ public final class RecordListModel {
             return
         } catch {
             if (error as? URLError)?.code == .cancelled || Task.isCancelled || loadGeneration != generation {
+                return
+            }
+            if !pendingLoadMutations.isEmpty {
                 return
             }
             let classified = Self.classifyError(error)
@@ -1715,9 +1797,15 @@ public final class RecordListModel {
                 cid: resolvedCID,
                 value: input.record
             )
-            upsertRow(row)
-            error = nil
-            errorState = nil
+            let version = applyIncrementalMutation(.upsert(row))
+            await refreshLatestCommit(
+                space: space,
+                repo: repo,
+                account: account,
+                expectedVersion: version,
+                hasInjectedTransport: transport != nil,
+                clientGetLatestCommit: clientGetLatestCommit
+            )
         } else {
             await load(
                 space: space,
@@ -1776,9 +1864,15 @@ public final class RecordListModel {
                 cid: resolvedCID,
                 value: input.record
             )
-            upsertRow(row)
-            error = nil
-            errorState = nil
+            let version = applyIncrementalMutation(.upsert(row))
+            await refreshLatestCommit(
+                space: space,
+                repo: repo,
+                account: account,
+                expectedVersion: version,
+                hasInjectedTransport: transport != nil,
+                clientGetLatestCommit: clientGetLatestCommit
+            )
         } else {
             await load(
                 space: space,
@@ -1818,14 +1912,25 @@ public final class RecordListModel {
         guard let output else {
             throw ATProtoXRPCError(error: "EmptyResponse", message: "No response body", statusCode: responseCode)
         }
-        removeRow(
+        let resolvedCollection = input.collection.description
+        let resolvedRKey = input.rkey.description
+        let targetURI = Self.makeRecordURI(
             space: space.ref,
             repoDID: repo.did,
-            collection: input.collection.description,
-            rkey: input.rkey.description
+            collection: resolvedCollection,
+            rkey: resolvedRKey
         )
-        error = nil
-        errorState = nil
+        let version = applyIncrementalMutation(
+            .remove(uri: targetURI, collection: resolvedCollection, rkey: resolvedRKey)
+        )
+        await refreshLatestCommit(
+            space: space,
+            repo: repo,
+            account: account,
+            expectedVersion: version,
+            hasInjectedTransport: transport != nil,
+            clientGetLatestCommit: clientGetLatestCommit
+        )
         return output
     }
 

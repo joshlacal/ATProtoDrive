@@ -8,6 +8,42 @@ import Petrel
 import Testing
 @testable import ATProtoDrive
 
+private actor RecordLoadGate {
+    private var loadStarted = false
+    private var released = false
+    private var startedWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func markLoadStartedAndWaitForRelease() async {
+        loadStarted = true
+        let waiters = startedWaiters
+        startedWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+        guard !released else { return }
+        await withCheckedContinuation { continuation in
+            releaseWaiters.append(continuation)
+        }
+    }
+
+    func waitUntilLoadStarted() async {
+        guard !loadStarted else { return }
+        await withCheckedContinuation { continuation in
+            startedWaiters.append(continuation)
+        }
+    }
+
+    func release() {
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+}
+
 @Suite("RecordListModel and RecordRow Tests")
 struct RecordListModelTests {
 
@@ -456,13 +492,21 @@ struct RecordListModelTests {
             cid: cid2,
             value: try RecordListModel.validateRecordJSON("{\"subject\":\"Like Z\"}", collection: "app.bsky.feed.like")
         )
-        let signedCommit = ComAtprotoSpaceDefs.Commit(
-            ver: 1,
-            repo: try DID(didString: accountDID),
-            space: spaceItem.ref,
-            rev: try TID(tidString: "3l3vbfz2zsk22"),
-            data: Bytes(data: Data([1, 2, 3]))
-        )
+        let commitRev1 = "3l3vbfz2zsk22"
+        let commitRev2 = "3l3vbfz2zsk23"
+        let commitRev3 = "3l3vbfz2zsk24"
+        let commitRev4 = "3l3vbfz2zsk25"
+        let commitRevs = [commitRev1, commitRev2, commitRev3, commitRev4]
+        let repoDIDObj = try DID(didString: accountDID)
+        let commits: [ComAtprotoSpaceDefs.Commit] = try commitRevs.enumerated().map { index, rev in
+            ComAtprotoSpaceDefs.Commit(
+                ver: 1,
+                repo: repoDIDObj,
+                space: spaceItem.ref,
+                rev: try TID(tidString: rev),
+                data: Bytes(data: Data([UInt8(index + 1), 2, 3]))
+            )
+        }
 
         let listTracker = TestCallTracker()
         let commitTracker = TestCallTracker()
@@ -471,8 +515,10 @@ struct RecordListModelTests {
             return (200, ComAtprotoSpaceListRecords.Output(cursor: nil, records: [initialPostB, initialLikeZ]))
         }
         let getCommit: @Sendable () async throws -> (responseCode: Int, output: ComAtprotoSpaceGetLatestCommit.Output?) = {
+            let callIndex = await commitTracker.count
             await commitTracker.record(cursor: nil)
-            return (200, ComAtprotoSpaceGetLatestCommit.Output(commit: signedCommit))
+            let commit = commits[min(callIndex, commits.count - 1)]
+            return (200, ComAtprotoSpaceGetLatestCommit.Output(commit: commit))
         }
 
         await model.load(
@@ -486,10 +532,11 @@ struct RecordListModelTests {
             "app.bsky.feed.like/z",
             "app.bsky.feed.post/b"
         ])
+        #expect(model.commit?.rev == commitRev1)
         #expect(await listTracker.count == 1)
         #expect(await commitTracker.count == 1)
 
-        // Create inserts in sorted position without reloading
+        // Create inserts in sorted position without re-listing, and refreshes commit
         let createdURI = try ATProtocolURI(uriString: "at://\(accountDID)/app.bsky.feed.post/a")
         _ = try await model.createRecord(
             space: spaceItem,
@@ -509,10 +556,11 @@ struct RecordListModelTests {
         ])
         #expect(model.rows[1].cid == cid2.description)
         #expect(model.rows[1].json.contains("Post A"))
+        #expect(model.commit?.rev == commitRev2)
         #expect(await listTracker.count == 1)
-        #expect(await commitTracker.count == 1)
+        #expect(await commitTracker.count == 2)
 
-        // Put replaces row in place and preserves sorted order without reloading
+        // Put replaces row in place and preserves sorted order without re-listing, and refreshes commit
         _ = try await model.putRecord(
             space: spaceItem,
             repo: repo,
@@ -531,10 +579,11 @@ struct RecordListModelTests {
         ])
         #expect(model.rows[1].cid == cid3.description)
         #expect(model.rows[1].json.contains("Post A Updated"))
+        #expect(model.commit?.rev == commitRev3)
         #expect(await listTracker.count == 1)
-        #expect(await commitTracker.count == 1)
+        #expect(await commitTracker.count == 3)
 
-        // Delete removes target row without reloading
+        // Delete removes target row without re-listing, and refreshes commit
         _ = try await model.deleteRecord(
             space: spaceItem,
             repo: repo,
@@ -549,8 +598,151 @@ struct RecordListModelTests {
             "app.bsky.feed.like/z",
             "app.bsky.feed.post/a"
         ])
+        #expect(model.commit?.rev == commitRev4)
         #expect(await listTracker.count == 1)
-        #expect(await commitTracker.count == 1)
+        #expect(await commitTracker.count == 4)
+
+        // If commit refresh fails during an incremental mutation, stale commit is invalidated to nil
+        _ = try await model.deleteRecord(
+            space: spaceItem,
+            repo: repo,
+            collection: "app.bsky.feed.like",
+            rkey: "z",
+            account: account,
+            transport: { _ in (200, ComAtprotoSpaceDeleteRecord.Output()) },
+            clientListRecords: listRecords,
+            clientGetLatestCommit: { (500, nil) }
+        )
+        #expect(model.rows.map { "\($0.collection)/\($0.rkey)" } == [
+            "app.bsky.feed.post/a"
+        ])
+        #expect(model.commit == nil)
+        #expect(await listTracker.count == 1)
+    }
+
+    @MainActor
+    @Test("Pre-mutation load returning after successful writes preserves mutations and does not restore stale commit")
+    func testPreMutationLoadReturningAfterWritesPreservesMutationsAndCommit() async throws {
+        let accountDID = "did:plc:alice123"
+        let client = await ATProtoClient(baseURL: URL(string: "https://example.com")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let creds = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(id: accountDID, handle: "alice.test", client: client, credentials: creds, authMode: .cab)
+
+        let spaceItem = try SpaceItem(
+            uriString: "at:space/\(accountDID)/space.swan.drive/self",
+            accountDID: accountDID
+        )
+        let repo = RepoEntry(did: accountDID, rev: "rev1", hash: "hash1")
+        let model = RecordListModel()
+
+        let cid1 = try CIDString(cidString: "bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a")
+        let cid2 = try CIDString(cidString: "bafyreif7h6gxlc6kpxthfclr3vkqffn4yixoqmmqr7m2kq4xfacgjnlvhm")
+        let cid3 = try CIDString(cidString: "bafyreid7qjxf7f4pszgnjj6x7v7dcxpehbxvqfxvlazmnhp26g5qbgzxqe")
+
+        let stalePostB = ComAtprotoSpaceListRecords.Record(
+            collection: try NSID(nsidString: "app.bsky.feed.post"),
+            rkey: try RecordKey(keyString: "b"),
+            cid: cid1,
+            value: try RecordListModel.validateRecordJSON("{\"text\":\"Post B Stale\"}", collection: "app.bsky.feed.post")
+        )
+        let staleLikeZ = ComAtprotoSpaceListRecords.Record(
+            collection: try NSID(nsidString: "app.bsky.feed.like"),
+            rkey: try RecordKey(keyString: "z"),
+            cid: cid2,
+            value: try RecordListModel.validateRecordJSON("{\"subject\":\"Like Z Stale\"}", collection: "app.bsky.feed.like")
+        )
+
+        let repoDIDObj = try DID(didString: accountDID)
+        let staleCommit = ComAtprotoSpaceDefs.Commit(
+            ver: 1,
+            repo: repoDIDObj,
+            space: spaceItem.ref,
+            rev: try TID(tidString: "3l3vbfz2zsk22"),
+            data: Bytes(data: Data([1, 1, 1]))
+        )
+        let postWriteCommit = ComAtprotoSpaceDefs.Commit(
+            ver: 1,
+            repo: repoDIDObj,
+            space: spaceItem.ref,
+            rev: try TID(tidString: "3l3vbfz2zsk25"),
+            data: Bytes(data: Data([5, 5, 5]))
+        )
+
+        let gate = RecordLoadGate()
+        let listTracker = TestCallTracker()
+        let listRecords: @Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoSpaceListRecords.Output?) = { cursor in
+            await listTracker.record(cursor: cursor)
+            await gate.markLoadStartedAndWaitForRelease()
+            return (200, ComAtprotoSpaceListRecords.Output(cursor: nil, records: [stalePostB, staleLikeZ]))
+        }
+
+        // Start a pre-mutation load that suspends until released
+        let inFlightLoad = Task {
+            await model.load(
+                space: spaceItem,
+                repo: repo,
+                account: account,
+                clientListRecords: listRecords,
+                clientGetLatestCommit: { (200, ComAtprotoSpaceGetLatestCommit.Output(commit: staleCommit)) }
+            )
+        }
+        await gate.waitUntilLoadStarted()
+
+        // Perform create, update, and delete while the pre-mutation load is still in flight
+        let createdURI = try ATProtocolURI(uriString: "at://\(accountDID)/app.bsky.feed.post/a")
+        let updatedURI = try ATProtocolURI(uriString: "at://\(accountDID)/app.bsky.feed.post/b")
+
+        _ = try await model.createRecord(
+            space: spaceItem,
+            repo: repo,
+            collection: "app.bsky.feed.post",
+            rkey: "a",
+            jsonText: "{\"text\":\"Post A Created\"}",
+            account: account,
+            transport: { _ in (200, ComAtprotoSpaceCreateRecord.Output(uri: createdURI, cid: cid2)) },
+            clientListRecords: listRecords,
+            clientGetLatestCommit: { (200, ComAtprotoSpaceGetLatestCommit.Output(commit: postWriteCommit)) }
+        )
+
+        _ = try await model.putRecord(
+            space: spaceItem,
+            repo: repo,
+            collection: "app.bsky.feed.post",
+            rkey: "b",
+            jsonText: "{\"text\":\"Post B Updated\"}",
+            account: account,
+            transport: { _ in (200, ComAtprotoSpacePutRecord.Output(uri: updatedURI, cid: cid3)) },
+            clientListRecords: listRecords,
+            clientGetLatestCommit: { (200, ComAtprotoSpaceGetLatestCommit.Output(commit: postWriteCommit)) }
+        )
+
+        _ = try await model.deleteRecord(
+            space: spaceItem,
+            repo: repo,
+            collection: "app.bsky.feed.like",
+            rkey: "z",
+            account: account,
+            transport: { _ in (200, ComAtprotoSpaceDeleteRecord.Output()) },
+            clientListRecords: listRecords,
+            clientGetLatestCommit: { (200, ComAtprotoSpaceGetLatestCommit.Output(commit: postWriteCommit)) }
+        )
+
+        // Now allow the pre-mutation load to complete after all writes have succeeded
+        await gate.release()
+        await inFlightLoad.value
+
+        #expect(model.isLoading == false)
+        #expect(await listTracker.count == 1)
+        #expect(model.rows.map { "\($0.collection)/\($0.rkey)" } == [
+            "app.bsky.feed.post/a",
+            "app.bsky.feed.post/b"
+        ])
+        #expect(model.rows[0].cid == cid2.description)
+        #expect(model.rows[0].json.contains("Post A Created"))
+        #expect(model.rows[1].cid == cid3.description)
+        #expect(model.rows[1].json.contains("Post B Updated"))
+        #expect(model.commit?.rev == "3l3vbfz2zsk25")
     }
 
     @MainActor

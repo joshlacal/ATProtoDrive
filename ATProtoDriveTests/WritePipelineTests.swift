@@ -796,7 +796,7 @@ struct WritePipelineTests {
         let finalCommitCount = await commitTracker.callCount
         #expect(createCount == 1)
         #expect(finalListCount == 1)
-        #expect(finalCommitCount == 1)
+        #expect(finalCommitCount == 2)
         #expect(model.rows.count == 1)
         #expect(model.rows.first?.rkey == "post1")
         #expect(model.commit?.rev == "3l3vbfz2zsk22")
@@ -878,7 +878,7 @@ struct WritePipelineTests {
         let finalCommitCount = await commitTracker.callCount
         #expect(putCount == 1)
         #expect(finalListCount == 1)
-        #expect(finalCommitCount == 1)
+        #expect(finalCommitCount == 2)
         #expect(model.rows.count == 1)
         #expect(model.rows.first?.json.contains("Updated Post") == true)
     }
@@ -947,7 +947,7 @@ struct WritePipelineTests {
         let finalCommitCount = await commitTracker.callCount
         #expect(deleteCount == 1)
         #expect(finalListCount == 1)
-        #expect(finalCommitCount == 1)
+        #expect(finalCommitCount == 2)
         #expect(model.rows.isEmpty)
     }
 
