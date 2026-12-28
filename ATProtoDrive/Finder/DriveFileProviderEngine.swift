@@ -395,7 +395,7 @@ actor DriveFileProviderEngine {
         let snapshot = try await loadLocalSnapshot()
         let hiddenIDs = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
         guard let item = snapshot.catalog.items[uuid],
-              !(await stateStore.isHidden(item: item, hiddenIDs: hiddenIDs, in: snapshot.catalog))
+              !stateStore.isHidden(item: item, hiddenIDs: hiddenIDs, in: snapshot.catalog)
         else {
             throw NSFileProviderError(.noSuchItem)
         }
@@ -414,22 +414,20 @@ actor DriveFileProviderEngine {
         catalog: DriveCatalog,
         pendingIDs: Set<UUID>,
         conflictItemIDs: Set<UUID>,
+        badgedConflictIDs: Set<UUID>? = nil,
         hiddenIDs: Set<UUID>
-    ) async -> [UUID: DriveItemStamp] {
-        let badgedConflictIDs = DriveFileProviderItem.conflictBadgedIDs(in: catalog, conflictItemIDs: conflictItemIDs)
+    ) -> [UUID: DriveItemStamp] {
+        let resolvedBadgedIDs = badgedConflictIDs ?? DriveFileProviderItem.conflictBadgedIDs(in: catalog, conflictItemIDs: conflictItemIDs)
         var stamps: [UUID: DriveItemStamp] = [:]
         stamps.reserveCapacity(catalog.items.count)
         for item in catalog.items.values {
-            let hidden = await stateStore.isHidden(item: item, hiddenIDs: hiddenIDs, in: catalog)
-            if hidden { continue }
-            let fpItem = DriveFileProviderItem(
+            if stateStore.isHidden(item: item, hiddenIDs: hiddenIDs, in: catalog) { continue }
+            stamps[item.id] = DriveFileProviderItem.makeStamp(
                 item: item,
                 catalog: catalog,
                 isPendingUpload: pendingIDs.contains(item.id),
-                badgedConflictIDs: badgedConflictIDs,
-                hiddenIDs: hiddenIDs
+                badgedConflictIDs: resolvedBadgedIDs
             )
-            stamps[item.id] = fpItem.stamp
         }
         return stamps
     }
@@ -444,6 +442,29 @@ actor DriveFileProviderEngine {
             return !stamp.isHidden && stamp.parentRawID == NSFileProviderItemIdentifier.trashContainer.rawValue
         default:
             return !stamp.isHidden && stamp.parentRawID == container.rawValue
+        }
+    }
+
+    private func matchesContainer(
+        item: DriveItem,
+        catalog: DriveCatalog,
+        hiddenIDs: Set<UUID>,
+        container: NSFileProviderItemIdentifier
+    ) -> Bool {
+        if stateStore.isHidden(item: item, hiddenIDs: hiddenIDs, in: catalog) {
+            return false
+        }
+        let parentRawID = DriveFileProviderItem.parentItemIdentifier(for: item).rawValue
+        switch container {
+        case .workingSet:
+            return true
+        case .rootContainer:
+            let isTrashed = item.trashedAt != nil || catalog.ancestors(of: item).contains { $0.trashedAt != nil }
+            return !isTrashed && parentRawID == NSFileProviderItemIdentifier.rootContainer.rawValue
+        case .trashContainer:
+            return parentRawID == NSFileProviderItemIdentifier.trashContainer.rawValue
+        default:
+            return parentRawID == container.rawValue
         }
     }
 
@@ -470,25 +491,48 @@ actor DriveFileProviderEngine {
             guard let folderUUID = UUID(uuidString: container.rawValue),
                   let folder = snapshot.catalog.items[folderUUID],
                   folder.isFolder,
-                  !(await stateStore.isHidden(item: folder, hiddenIDs: hiddenIDs, in: snapshot.catalog))
+                  !stateStore.isHidden(item: folder, hiddenIDs: hiddenIDs, in: snapshot.catalog)
             else {
                 throw NSFileProviderError(.noSuchItem)
             }
         }
 
         let badgedConflictIDs = DriveFileProviderItem.conflictBadgedIDs(in: snapshot.catalog, conflictItemIDs: snapshot.conflictItemIDs)
-        let stamps = await buildStamps(
-            catalog: snapshot.catalog,
-            pendingIDs: snapshot.pendingIDs,
-            conflictItemIDs: snapshot.conflictItemIDs,
-            hiddenIDs: hiddenIDs
-        )
         let anchor = await stateStore.currentAnchor(generation: snapshot.catalog.revision)
-        try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, stateVersion: anchor.stateVersion, items: stamps)
+        let shouldRecordSnapshot: Bool
+        if pageOffset <= 0 {
+            shouldRecordSnapshot = true
+        } else {
+            let hasExistingSnapshot = await stateStore.hasSnapshot(
+                forGeneration: snapshot.catalog.revision,
+                stateVersion: anchor.stateVersion
+            )
+            shouldRecordSnapshot = !hasExistingSnapshot
+        }
+        let stamps: [UUID: DriveItemStamp]?
+        if shouldRecordSnapshot {
+            let built = buildStamps(
+                catalog: snapshot.catalog,
+                pendingIDs: snapshot.pendingIDs,
+                conflictItemIDs: snapshot.conflictItemIDs,
+                badgedConflictIDs: badgedConflictIDs,
+                hiddenIDs: hiddenIDs
+            )
+            try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, stateVersion: anchor.stateVersion, items: built)
+            stamps = built
+        } else {
+            stamps = nil
+        }
 
         var entries: [(depth: Int, item: DriveItem)] = []
         for item in snapshot.catalog.items.values {
-            guard let stamp = stamps[item.id], matchesContainer(stamp, container: container) else { continue }
+            let matches: Bool
+            if let stamps {
+                matches = stamps[item.id].map { matchesContainer($0, container: container) } ?? false
+            } else {
+                matches = matchesContainer(item: item, catalog: snapshot.catalog, hiddenIDs: hiddenIDs, container: container)
+            }
+            guard matches else { continue }
             let depth = item.trashedAt != nil ? 0 : snapshot.catalog.ancestors(of: item).count
             entries.append((depth, item))
         }
@@ -504,13 +548,17 @@ actor DriveFileProviderEngine {
             : []
         let nextOffset: Int? = (safeOffset + slice.count) < entries.count ? (safeOffset + slice.count) : nil
 
+        let childCounts: [UUID: Int] = slice.contains(where: { $0.item.isFolder })
+            ? DriveFileProviderItem.directChildCounts(in: snapshot.catalog, hiddenIDs: hiddenIDs)
+            : [:]
         let items: [NSFileProviderItem] = slice.map { pair in
             DriveFileProviderItem(
                 item: pair.item,
                 catalog: snapshot.catalog,
                 isPendingUpload: snapshot.pendingIDs.contains(pair.item.id),
                 badgedConflictIDs: badgedConflictIDs,
-                hiddenIDs: hiddenIDs
+                hiddenIDs: hiddenIDs,
+                childItemCount: pair.item.isFolder ? (childCounts[pair.item.id] ?? 0) : nil
             )
         }
         return EnumerationPage(items: items, nextOffset: nextOffset, syncAnchor: anchor)
@@ -520,7 +568,7 @@ actor DriveFileProviderEngine {
         let snapshot = try await loadLocalSnapshot()
         _ = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
         let hiddenIDs = await stateStore.hiddenTrashIDs()
-        let stamps = await buildStamps(
+        let stamps = buildStamps(
             catalog: snapshot.catalog,
             pendingIDs: snapshot.pendingIDs,
             conflictItemIDs: snapshot.conflictItemIDs,
@@ -549,10 +597,11 @@ actor DriveFileProviderEngine {
         }
 
         let badgedConflictIDs = DriveFileProviderItem.conflictBadgedIDs(in: snapshot.catalog, conflictItemIDs: snapshot.conflictItemIDs)
-        let currentStamps = await buildStamps(
+        let currentStamps = buildStamps(
             catalog: snapshot.catalog,
             pendingIDs: snapshot.pendingIDs,
             conflictItemIDs: snapshot.conflictItemIDs,
+            badgedConflictIDs: badgedConflictIDs,
             hiddenIDs: hiddenIDs
         )
         try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, stateVersion: nextAnchor.stateVersion, items: currentStamps)
@@ -585,13 +634,17 @@ actor DriveFileProviderEngine {
         }
         deleted.sort { $0.rawValue < $1.rawValue }
 
+        let childCounts: [UUID: Int] = updatedEntries.contains(where: { $0.item.isFolder })
+            ? DriveFileProviderItem.directChildCounts(in: snapshot.catalog, hiddenIDs: hiddenIDs)
+            : [:]
         let updatedItems: [NSFileProviderItem] = updatedEntries.map { pair in
             DriveFileProviderItem(
                 item: pair.item,
                 catalog: snapshot.catalog,
                 isPendingUpload: snapshot.pendingIDs.contains(pair.item.id),
                 badgedConflictIDs: badgedConflictIDs,
-                hiddenIDs: hiddenIDs
+                hiddenIDs: hiddenIDs,
+                childItemCount: pair.item.isFolder ? (childCounts[pair.item.id] ?? 0) : nil
             )
         }
         return ChangeSet(updated: updatedItems, deleted: deleted, nextAnchor: nextAnchor)
@@ -613,7 +666,7 @@ actor DriveFileProviderEngine {
         guard let item = snapshot.catalog.items[uuid],
               !item.isFolder,
               let version = item.current,
-              !(await stateStore.isHidden(item: item, hiddenIDs: hiddenIDs, in: snapshot.catalog))
+              !stateStore.isHidden(item: item, hiddenIDs: hiddenIDs, in: snapshot.catalog)
         else {
             throw NSFileProviderError(.noSuchItem)
         }
