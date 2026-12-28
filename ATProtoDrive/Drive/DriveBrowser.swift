@@ -978,6 +978,23 @@ final class DriveBrowser {
         if let error = error as? URLError { return error.localizedDescription }
         if let error = error as? BackupError { return error.localizedDescription }
         if let error = error as? SpaceAdminError { return error.localizedDescription }
+
+        let detail = ((error as? any LocalizedError)?.errorDescription ?? error.localizedDescription)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = detail.lowercased()
+        if lower.contains("atproto_kem") || lower.contains("kem key") || lower.contains("kem") {
+            return detail.isEmpty
+                ? "My Drive requires an #atproto_kem key in your account’s DID document."
+                : "My Drive requires an #atproto_kem key in your account’s DID document. (\(detail))"
+        }
+        if lower.contains("atproto_space_host") || lower.contains("space_host") || lower.contains("space host") {
+            return detail.isEmpty
+                ? "My Drive requires an #atproto_space_host service in your account’s DID document."
+                : "My Drive requires an #atproto_space_host service in your account’s DID document. (\(detail))"
+        }
+        if !detail.isEmpty {
+            return "\(DriveError.unsupportedServer.localizedDescription) (\(detail))"
+        }
         return DriveError.unsupportedServer.localizedDescription
     }
 
