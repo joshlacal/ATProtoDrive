@@ -374,6 +374,7 @@ final class DriveBrowser {
     private(set) var mutatingItemIDs: Set<UUID> = []
     private(set) var hasCatalogWideMutation = false
     private(set) var isSavingDocument = false
+    @ObservationIgnored private var activeMutation: PendingCatalogMutation?
     @ObservationIgnored private var pendingMutations: [PendingCatalogMutation] = []
     @ObservationIgnored private var mutationRunner: Task<Void, Never>?
 
@@ -974,15 +975,21 @@ final class DriveBrowser {
             }
         }
         pendingMutations.append(work)
+        if activeMutationLabel == nil {
+            activeMutationLabel = label
+        }
         refreshMutationState()
         guard mutationRunner == nil else { return }
         mutationRunner = Task { [weak self] in
             guard let self else { return }
             while !self.pendingMutations.isEmpty {
                 let next = self.pendingMutations.removeFirst()
+                self.activeMutation = next
                 self.activeMutationLabel = next.label
-                self.refreshMutationState(current: next)
+                self.refreshMutationState()
                 await next.operation()
+                self.activeMutation = nil
+                self.refreshMutationState()
                 if self.syncAfterWrite && !self.isSyncing {
                     self.syncAfterWrite = false
                     if !self.catalogLevelOfflineConflict && !Task.isCancelled {
@@ -990,9 +997,9 @@ final class DriveBrowser {
                     }
                 }
             }
+            self.activeMutation = nil
             self.activeMutationLabel = nil
-            self.mutatingItemIDs = []
-            self.hasCatalogWideMutation = false
+            self.refreshMutationState()
             self.mutationRunner = nil
             if self.pendingReload && self.dialog == nil && self.comparison == nil && !self.hasActiveEditorStage {
                 await self.load(synchronize: false)
@@ -1000,9 +1007,9 @@ final class DriveBrowser {
         }
     }
 
-    private func refreshMutationState(current: PendingCatalogMutation? = nil) {
-        var ids = current?.affectedIDs ?? []
-        var wide = current?.catalogWide ?? false
+    private func refreshMutationState() {
+        var ids = activeMutation?.affectedIDs ?? []
+        var wide = activeMutation?.catalogWide ?? false
         for queued in pendingMutations {
             ids.formUnion(queued.affectedIDs)
             if queued.catalogWide { wide = true }
@@ -1479,6 +1486,22 @@ final class DriveBrowser {
         undoManager?.removeAllActions(withTarget: self)
     }
 
+    private func canStartUndoReplay(delta: DriveCatalogDelta, reversing: Bool) -> Bool {
+        guard !readOnly, loaded, !hasModalOperation else {
+            expectedUndoRevision = nil
+            return false
+        }
+        if activeMutation == nil && pendingMutations.isEmpty {
+            guard expectedUndoRevision == catalog.revision,
+                  delta.canApply(reversing: reversing, onto: catalog) else {
+                expectedUndoRevision = nil
+                problem = DriveError.conflict.localizedDescription
+                return false
+            }
+        }
+        return true
+    }
+
     private func registerUndo(
         actionName: String,
         delta: DriveCatalogDelta,
@@ -1488,8 +1511,12 @@ final class DriveBrowser {
     ) {
         guard let undoManager, !delta.isEmpty else { return }
         undoManager.registerUndo(withTarget: self) { target in
+            guard target.canStartUndoReplay(delta: delta, reversing: reversing) else {
+                return
+            }
             // Register the inverse synchronously while UndoManager.isUndoing / isRedoing is active
             // so AppKit places it on the opposite stack before the async catalog save completes.
+            // If the queued replay is later refused or fails to save, `resetUndoState()` clears it.
             target.registerUndo(
                 actionName: actionName,
                 delta: delta,
@@ -1513,7 +1540,10 @@ final class DriveBrowser {
         reversing: Bool,
         targetSelection: Set<UUID>
     ) {
-        guard !readOnly, loaded, !hasModalOperation else { return }
+        guard !readOnly, loaded, !hasModalOperation else {
+            resetUndoState()
+            return
+        }
         let target = storage
         let verb = reversing ? "Undoing \(actionName)" : "Redoing \(actionName)"
         enqueueMutation(verb, affectedIDs: delta.affectedIDs) {
@@ -1524,12 +1554,17 @@ final class DriveBrowser {
                 self.problem = DriveError.conflict.localizedDescription
                 return
             }
-            var draft = current
-            try draft.apply(delta, reversing: reversing)
-            let saved = try await target.save(draft, replacing: current)
-            self.expectedUndoRevision = saved.revision
-            self.apply(DriveChange(saved, targetSelection))
-            self.notice = reversing ? "Undid \(actionName)" : "Redid \(actionName)"
+            do {
+                var draft = current
+                try draft.apply(delta, reversing: reversing)
+                let saved = try await target.save(draft, replacing: current)
+                self.expectedUndoRevision = saved.revision
+                self.apply(DriveChange(saved, targetSelection))
+                self.notice = reversing ? "Undid \(actionName)" : "Redid \(actionName)"
+            } catch {
+                self.resetUndoState()
+                throw error
+            }
         }
     }
 

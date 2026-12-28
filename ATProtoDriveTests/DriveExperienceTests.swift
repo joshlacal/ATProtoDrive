@@ -1838,12 +1838,193 @@ extension DriveExperienceTests {
         await browser.refreshIfNeeded()
         #expect(browser.catalog.items[brief.id]?.name == "External.txt")
 
-        // Undo must not clobber the newer external state.
+        // Undo must not clobber the newer external state or leave a phantom Redo entry.
         if undoManager.canUndo {
             undoManager.undo()
             try await waitForMutations()
         }
         #expect(browser.catalog.items[brief.id]?.name == "External.txt")
+        #expect(browser.problem == DriveError.conflict.localizedDescription)
+        #expect(!undoManager.canRedo)
+    }
+
+    @MainActor @Test func queuedMutationPreservesActiveMutationStateWhileFirstAwaitsStorage() async throws {
+        actor PausedSave: DriveStorage {
+            let disk: DiskDriveStorage
+            private var shouldPause = true
+            private var gate: CheckedContinuation<Void, Never>?
+            var waiting: Bool { gate != nil }
+
+            init(_ disk: DiskDriveStorage) { self.disk = disk }
+
+            func pauseNextCommit() { shouldPause = true }
+            func resume() { gate?.resume(); gate = nil }
+
+            func load() async throws -> DriveCatalog { try await disk.load() }
+            func get(_ block: DriveBlock) async throws -> Data { try await disk.get(block) }
+            func commit(
+                _ catalog: DriveCatalog,
+                replacing before: DriveCatalog,
+                from source: any DriveReadable,
+                progress: @escaping DriveProgress
+            ) async throws -> DriveCatalog {
+                if shouldPause {
+                    shouldPause = false
+                    await withCheckedContinuation { gate = $0 }
+                }
+                return try await disk.commit(catalog, replacing: before, from: source, progress: progress)
+            }
+        }
+
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let storage = PausedSave(library.disk)
+        let browser = DriveBrowser(storage: storage, library: library, queue: .inMemory())
+        await browser.load(synchronize: false)
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let readingList = try #require(browser.visible.first { $0.name == "Reading list.md" })
+        let originalReadingStar = readingList.starred
+
+        func waitUntilPaused() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !(await storage.waiting) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let paused = await storage.waiting
+            try #require(paused)
+        }
+
+        func waitForMutations() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while browser.activeMutationLabel != nil && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+
+        // 1. Active item-scoped mutation paused while a second item-scoped mutation is enqueued.
+        browser.rename(brief.id, to: "Project brief paused.txt")
+        try await waitUntilPaused()
+        #expect(browser.mutatingItemIDs == [brief.id])
+        #expect(browser.isMutating(brief.id))
+        #expect(!browser.isMutating(readingList.id))
+
+        browser.toggleStar(for: readingList)
+        #expect(browser.mutatingItemIDs == [brief.id, readingList.id])
+        #expect(browser.isMutating(brief.id))
+        #expect(browser.isMutating(readingList.id))
+
+        await storage.resume()
+        try await waitForMutations()
+        #expect(browser.catalog.items[brief.id]?.name == "Project brief paused.txt")
+        #expect(browser.catalog.items[readingList.id]?.starred == !originalReadingStar)
+        #expect(browser.mutatingItemIDs.isEmpty)
+        #expect(!browser.hasCatalogWideMutation)
+
+        // 2. Active catalog-wide mutation paused while a non-catalog-wide mutation is enqueued.
+        await storage.pauseNextCommit()
+        let updatedBrief = try #require(browser.catalog.items[brief.id])
+        let updatedReadingList = try #require(browser.catalog.items[readingList.id])
+        browser.update("Catalog-wide pass", affectedIDs: [updatedBrief.id], catalogWide: true) { catalog in
+            try catalog.star([updatedBrief.id], value: !updatedBrief.starred)
+            return [updatedBrief.id]
+        }
+        try await waitUntilPaused()
+        #expect(browser.hasCatalogWideMutation)
+        #expect(browser.mutatingItemIDs == [updatedBrief.id])
+
+        browser.toggleStar(for: updatedReadingList)
+        #expect(browser.hasCatalogWideMutation)
+        #expect(browser.mutatingItemIDs == [updatedBrief.id, updatedReadingList.id])
+        #expect(browser.isMutating(updatedBrief.id))
+        #expect(browser.isMutating(updatedReadingList.id))
+
+        await storage.resume()
+        try await waitForMutations()
+        #expect(browser.catalog.items[updatedBrief.id]?.starred == !updatedBrief.starred)
+        #expect(browser.catalog.items[updatedReadingList.id]?.starred == !updatedReadingList.starred)
+        #expect(browser.mutatingItemIDs.isEmpty)
+        #expect(!browser.hasCatalogWideMutation)
+    }
+
+    @MainActor @Test func undoReplayRefusalAndSaveFailureDoNotLeaveRedoEntry() async throws {
+        actor FailingSaveStorage: DriveStorage {
+            let disk: DiskDriveStorage
+            private var nextCommitError: (any Error)?
+
+            init(_ disk: DiskDriveStorage) { self.disk = disk }
+
+            func failNextCommit(with error: any Error) { nextCommitError = error }
+
+            func load() async throws -> DriveCatalog { try await disk.load() }
+            func get(_ block: DriveBlock) async throws -> Data { try await disk.get(block) }
+            func commit(
+                _ catalog: DriveCatalog,
+                replacing before: DriveCatalog,
+                from source: any DriveReadable,
+                progress: @escaping DriveProgress
+            ) async throws -> DriveCatalog {
+                if let error = nextCommitError {
+                    nextCommitError = nil
+                    throw error
+                }
+                return try await disk.commit(catalog, replacing: before, from: source, progress: progress)
+            }
+        }
+
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let storage = FailingSaveStorage(library.disk)
+        let browser = DriveBrowser(storage: storage, library: library, queue: .inMemory())
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        browser.undoManager = undoManager
+        await browser.load(synchronize: false)
+
+        func waitForMutations() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while browser.activeMutationLabel != nil && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+
+        // 1. Replay refused synchronously while a modal operation is active must not leave a Redo entry.
+        undoManager.beginUndoGrouping()
+        browser.rename(brief.id, to: "Renamed.txt")
+        try await waitForMutations()
+        undoManager.endUndoGrouping()
+        #expect(browser.catalog.items[brief.id]?.name == "Renamed.txt")
+        #expect(undoManager.canUndo)
+        #expect(!undoManager.canRedo)
+
+        browser.busy = "Unlocking"
+        undoManager.undo()
+        #expect(!undoManager.canRedo)
+        #expect(browser.catalog.items[brief.id]?.name == "Renamed.txt")
+        browser.busy = nil
+
+        // 2. Replay whose async storage save throws must clear the Redo entry.
+        undoManager.beginUndoGrouping()
+        browser.rename(brief.id, to: "Renamed Again.txt")
+        try await waitForMutations()
+        undoManager.endUndoGrouping()
+        #expect(browser.catalog.items[brief.id]?.name == "Renamed Again.txt")
+        #expect(undoManager.canUndo)
+        #expect(!undoManager.canRedo)
+
+        await storage.failNextCommit(with: DriveError.cannotWrite)
+        undoManager.undo()
+        try await waitForMutations()
+        #expect(browser.catalog.items[brief.id]?.name == "Renamed Again.txt")
+        #expect(browser.problem == DriveError.cannotWrite.localizedDescription)
+        #expect(!undoManager.canRedo)
+        #expect(!undoManager.canUndo)
     }
 
     @MainActor @Test func pasteCopiesIntoTargetFolderAndClipboardRoundTrip() async throws {
