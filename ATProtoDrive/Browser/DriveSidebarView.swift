@@ -220,7 +220,16 @@ public struct DriveSidebarView: View {
             set: { newSource in
                 guard newSource != session.selectedSource else { return }
                 if let newSource {
-                    session.goToLocation(newSource)
+                    switch newSource {
+                    case .global(.openPublicRepository):
+                        session.presentOmniPalette(intent: .openPublicRepository)
+                    case .global(.openSpace):
+                        session.presentOmniPalette(intent: .openSpace)
+                    case .global(.addAccount):
+                        session.presentOmniPalette(intent: .addAccount)
+                    default:
+                        session.goToLocation(newSource)
+                    }
                 } else {
                     session.selectSource(nil)
                 }
@@ -238,6 +247,9 @@ public struct DriveSidebarView: View {
                 Section {
                     ForEach(accountRows) { row in
                         rowView(for: row)
+                        if row.accountDestination == .sharedDrive {
+                            syncAndVaultRow(for: account)
+                        }
                     }
                 } header: {
                     if account.needsReconnect {
@@ -283,7 +295,7 @@ public struct DriveSidebarView: View {
                         }
                     }
                     Button {
-                        session.isLocationPickerPresented = true
+                        session.presentOmniPalette()
                     } label: {
                         HStack(spacing: 8) {
                             Label("Go to Location…", systemImage: "arrow.right.circle")
@@ -326,6 +338,35 @@ public struct DriveSidebarView: View {
     private func rowView(for row: DriveSidebarRow) -> some View {
         DriveSidebarRowView(row: row, dropTarget: session.activeDriveDropTarget)
             .tag(row.source)
+    }
+
+    private func syncAndVaultRow(for account: SidebarAccountSummary) -> some View {
+        let isActive = session.selectedSource == .account(did: account.did, destination: .drive)
+            && (session.activeDriveLens == .offlineSync || session.activeDriveLens == .vault)
+        return Button {
+            session.requestDriveLens(.offlineSync, for: account.did)
+        } label: {
+            Label {
+                Text("Sync & Vault")
+                    .fontWeight(isActive ? .semibold : .regular)
+                    .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+                    .lineLimit(1)
+            } icon: {
+                Image(systemName: "lock.shield.fill")
+                    .foregroundStyle(isActive ? Color.indigo : Color.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 3)
+            .padding(.horizontal, 6)
+            .background(
+                isActive ? Color.accentColor.opacity(0.16) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Manage offline sync and Labyrinth encryption vault for \(account.handle.isEmpty ? account.did : account.handle)")
+        .accessibilityAddTraits(isActive ? [.isSelected] : [])
     }
 }
 
