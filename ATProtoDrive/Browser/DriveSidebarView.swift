@@ -327,12 +327,12 @@ private struct DriveSidebarRowView: View {
         .padding(.vertical, 2)
         .padding(.horizontal, 4)
         .background(
-            isDropHighlighted ? Color.driveAccentBlue.opacity(0.14) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 6)
+            isDropHighlighted ? DriveTheme.selectionFill : Color.clear,
+            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(isDropHighlighted ? Color.driveAccentBlue : Color.clear, lineWidth: 1.5)
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                .strokeBorder(isDropHighlighted ? DriveTheme.systemAccent : Color.clear, lineWidth: 1.5)
         )
         .help(row.subtitle ?? row.title)
         .dropDestination(for: DriveDrag.self) { payloads, _ in

@@ -808,7 +808,11 @@ public struct LocalBackupBrowserView: View {
                     .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                 }
 
-                GroupBox("Snapshot Metadata") {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Snapshot Metadata")
+                        .font(.headline)
                     VStack(alignment: .leading, spacing: 6) {
                         manifestRow("Origin", value: package.manifest.originLabel)
                         manifestRow("DID", value: package.manifest.did, monospaced: true)
@@ -835,8 +839,10 @@ public struct LocalBackupBrowserView: View {
                         }
                         manifestRow("Verification", value: package.manifest.verificationSummary)
                     }
-                    .padding(6)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Divider()
 
                 HStack(spacing: 8) {
                     Button {
