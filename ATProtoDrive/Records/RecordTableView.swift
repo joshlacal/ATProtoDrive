@@ -63,6 +63,18 @@ public struct RecordTableView: View {
         }
     }
 
+    private func activateStudioSession(_ newSession: RecordStudioSession?) {
+        if let previous = studioSession, previous !== newSession {
+            session?.unregisterActiveStudio(previous)
+        }
+        studioSession = newSession
+        if let newSession {
+            session?.registerActiveStudio(newSession) {
+                self.activateStudioSession(nil)
+            }
+        }
+    }
+
     public var body: some View {
         Group {
             if let studioSession, let account {
@@ -79,7 +91,7 @@ public struct RecordTableView: View {
                         syncInspectorSelection()
                     },
                     onClose: {
-                        self.studioSession = nil
+                        self.activateStudioSession(nil)
                     }
                 )
             } else {
@@ -103,7 +115,7 @@ public struct RecordTableView: View {
                             } actions: {
                                 if account != nil && isOwnRepo {
                                     Button {
-                                        self.studioSession = .forCreating()
+                                        self.activateStudioSession(.forCreating())
                                     } label: {
                                         Label("New Record", systemImage: "plus")
                                     }
@@ -143,7 +155,7 @@ public struct RecordTableView: View {
                                     syncInspectorSelection(openDrawer: true)
                                     if isOwnRepo, account != nil,
                                        let row = model.rows.first(where: { $0.id == targetID }) {
-                                        self.studioSession = .forEditing(record: row)
+                                        self.activateStudioSession(.forEditing(record: row))
                                     }
                                 }
                             }
@@ -167,6 +179,9 @@ public struct RecordTableView: View {
             syncInspectorSelection()
         }
         .onDisappear {
+            if let studioSession {
+                session?.unregisterActiveStudio(studioSession)
+            }
             session?.inspectedSpaceRecord = nil
         }
         .refreshable {
@@ -179,7 +194,7 @@ public struct RecordTableView: View {
             guard studioSession == nil, isOwnRepo, account != nil, let selectedRecord else {
                 return .ignored
             }
-            studioSession = .forEditing(record: selectedRecord)
+            activateStudioSession(.forEditing(record: selectedRecord))
             return .handled
         }
         .confirmationDialog(
@@ -248,7 +263,7 @@ public struct RecordTableView: View {
 
             if isOwnRepo {
                 Button {
-                    studioSession = .forCreating()
+                    activateStudioSession(.forCreating())
                 } label: {
                     Label("New", systemImage: "plus")
                 }
@@ -259,7 +274,7 @@ public struct RecordTableView: View {
 
                 Button {
                     if let selectedRecord {
-                        studioSession = .forEditing(record: selectedRecord)
+                        activateStudioSession(.forEditing(record: selectedRecord))
                     }
                 } label: {
                     Label("Edit", systemImage: "pencil")
@@ -312,7 +327,7 @@ public struct RecordTableView: View {
             } actions: {
                 if account != nil && isOwnRepo {
                     Button {
-                        studioSession = .forCreating()
+                        activateStudioSession(.forCreating())
                     } label: {
                         Label("Create First Record", systemImage: "plus")
                     }
@@ -377,7 +392,7 @@ public struct RecordTableView: View {
         if let targetID = selectedIDs.first, let row = model.rows.first(where: { $0.id == targetID }) {
             if isOwnRepo && account != nil {
                 Button {
-                    studioSession = .forEditing(record: row)
+                    activateStudioSession(.forEditing(record: row))
                 } label: {
                     Label("Edit Record", systemImage: "pencil")
                 }

@@ -323,18 +323,23 @@ public struct RecordDocumentStudio: View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.circle")
                 .foregroundStyle(.orange)
-            Text("You have unsaved changes in this record draft. Discard your edits and close?")
-                .font(.callout)
-                .foregroundStyle(.primary)
+            Text(
+                session.pendingTransition?.prompt
+                    ?? "You have unsaved changes in this record draft. Discard your edits and close?"
+            )
+            .font(.callout)
+            .foregroundStyle(.primary)
             Spacer(minLength: 8)
             Button("Keep Editing") {
-                session.pendingCloseConfirmation = false
+                session.cancelPendingTransition()
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            Button("Discard Changes", role: .destructive) {
-                session.pendingCloseConfirmation = false
-                onClose()
+            Button(
+                session.pendingTransition?.confirmTitle ?? "Discard Changes",
+                role: .destructive
+            ) {
+                session.confirmPendingTransition()
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)

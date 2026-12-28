@@ -317,6 +317,19 @@ public struct PublicRepositoryView: View {
         return owningAccount
     }
 
+    private func setInlineCreateContext(_ newContext: InlineCreateContext?) {
+        if let previous = inlineCreateContext?.studioSession,
+           previous !== newContext?.studioSession {
+            session.unregisterActiveStudio(previous)
+        }
+        inlineCreateContext = newContext
+        if let newStudio = newContext?.studioSession {
+            session.registerActiveStudio(newStudio) {
+                self.setInlineCreateContext(nil)
+            }
+        }
+    }
+
     public var body: some View {
         BrowserTableShell(state: store.state, retry: {
             Task { await store.refresh() }
@@ -342,7 +355,7 @@ public struct PublicRepositoryView: View {
                         }
                     },
                     onClose: {
-                        inlineCreateContext = nil
+                        setInlineCreateContext(nil)
                     }
                 )
             } else {
@@ -354,11 +367,11 @@ public struct PublicRepositoryView: View {
                     ) {
                         if canWrite {
                             Button {
-                                inlineCreateContext = InlineCreateContext(
+                                setInlineCreateContext(InlineCreateContext(
                                     repository: description.repository,
                                     defaultCollection: nil,
                                     studioSession: .forCreating(defaultCollection: nil)
-                                )
+                                ))
                             } label: {
                                 Label("New Record", systemImage: "plus")
                             }
@@ -421,11 +434,11 @@ public struct PublicRepositoryView: View {
                             }
                             if canWrite {
                                 Button("New Record in \(row.title)") {
-                                    inlineCreateContext = InlineCreateContext(
+                                    setInlineCreateContext(InlineCreateContext(
                                         repository: description.repository,
                                         defaultCollection: row.nsid,
                                         studioSession: .forCreating(defaultCollection: row.nsid)
-                                    )
+                                    ))
                                 }
                             }
                             Button("Copy NSID") {
@@ -448,6 +461,11 @@ public struct PublicRepositoryView: View {
                         }
                     }
                 }
+            }
+        }
+        .onDisappear {
+            if let activeStudio = inlineCreateContext?.studioSession {
+                session.unregisterActiveStudio(activeStudio)
             }
         }
     }

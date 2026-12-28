@@ -105,39 +105,56 @@ private struct FileReferenceInspector: View {
                 store: store,
                 session: session,
                 onOpenCollection: { locator in
-                    stack.popToRoot()
-                    Task {
-                        guard session.currentRepositoryScope == locator.scope else { return }
-                        let opened = await PublicRepositoryOpenCoordinator.openCollection(
-                            locator.collection, store: store, session: session
-                        )
-                        if opened, store.record(for: .record(locator)) != nil {
-                            session.replaceSelection(with: [.record(locator)])
+                    session.requestStudioNavigation(
+                        prompt: "You have unsaved changes in this record draft. Discard your edits and open \(locator.collection)?",
+                        confirmTitle: "Discard & Leave"
+                    ) {
+                        stack.popToRoot()
+                        Task {
+                            guard session.currentRepositoryScope == locator.scope else { return }
+                            let opened = await PublicRepositoryOpenCoordinator.openCollection(
+                                locator.collection, store: store, session: session
+                            )
+                            if opened, store.record(for: .record(locator)) != nil {
+                                session.replaceSelection(with: [.record(locator)])
+                            }
                         }
                     }
                 },
                 onOpenInStudio: { locator in
-                    stack.popToRoot()
-                    Task {
-                        guard session.currentRepositoryScope == locator.scope else { return }
-                        let opened = await PublicRepositoryOpenCoordinator.openCollection(
-                            locator.collection, store: store, session: session
-                        )
-                        if opened {
-                            session.replaceSelection(with: [.record(locator)])
-                            session.pendingStudioRecord = locator
+                    let isSameRecord = session.activeStudioSession?.recordURI == locator.uri
+                    let prompt = isSameRecord
+                        ? "You have unsaved changes in this record draft. Discard your edits and reload \(locator.rkey)?"
+                        : "You have unsaved changes in this record draft. Discard your edits and switch to \(locator.rkey)?"
+                    let confirmTitle = isSameRecord ? "Discard & Reload" : "Discard & Switch"
+                    session.requestStudioNavigation(prompt: prompt, confirmTitle: confirmTitle) {
+                        stack.popToRoot()
+                        Task {
+                            guard session.currentRepositoryScope == locator.scope else { return }
+                            let opened = await PublicRepositoryOpenCoordinator.openCollection(
+                                locator.collection, store: store, session: session
+                            )
+                            if opened {
+                                session.replaceSelection(with: [.record(locator)])
+                                session.pendingStudioRecord = locator
+                            }
                         }
                     }
                 },
                 onOpenBlob: { cid, scope in
-                    stack.popToRoot()
-                    Task {
-                        await PublicRepositoryOpenCoordinator.openBlob(
-                            cid: cid,
-                            in: scope,
-                            store: store,
-                            session: session
-                        )
+                    session.requestStudioNavigation(
+                        prompt: "You have unsaved changes in this record draft. Discard your edits and open this blob?",
+                        confirmTitle: "Discard & Leave"
+                    ) {
+                        stack.popToRoot()
+                        Task {
+                            await PublicRepositoryOpenCoordinator.openBlob(
+                                cid: cid,
+                                in: scope,
+                                store: store,
+                                session: session
+                            )
+                        }
                     }
                 }
             )
@@ -173,39 +190,56 @@ private struct RecordReferenceInspector: View {
                 store: store,
                 session: session,
                 onOpenCollection: { locator in
-                    stack.popToRoot()
-                    Task {
-                        guard session.currentRepositoryScope == locator.scope else { return }
-                        let opened = await PublicRepositoryOpenCoordinator.openCollection(
-                            locator.collection, store: store, session: session
-                        )
-                        if opened, store.record(for: .record(locator)) != nil {
-                            session.replaceSelection(with: [.record(locator)])
+                    session.requestStudioNavigation(
+                        prompt: "You have unsaved changes in this record draft. Discard your edits and open \(locator.collection)?",
+                        confirmTitle: "Discard & Leave"
+                    ) {
+                        stack.popToRoot()
+                        Task {
+                            guard session.currentRepositoryScope == locator.scope else { return }
+                            let opened = await PublicRepositoryOpenCoordinator.openCollection(
+                                locator.collection, store: store, session: session
+                            )
+                            if opened, store.record(for: .record(locator)) != nil {
+                                session.replaceSelection(with: [.record(locator)])
+                            }
                         }
                     }
                 },
                 onOpenInStudio: { locator in
-                    stack.popToRoot()
-                    Task {
-                        guard session.currentRepositoryScope == locator.scope else { return }
-                        let opened = await PublicRepositoryOpenCoordinator.openCollection(
-                            locator.collection, store: store, session: session
-                        )
-                        if opened {
-                            session.replaceSelection(with: [.record(locator)])
-                            session.pendingStudioRecord = locator
+                    let isSameRecord = session.activeStudioSession?.recordURI == locator.uri
+                    let prompt = isSameRecord
+                        ? "You have unsaved changes in this record draft. Discard your edits and reload \(locator.rkey)?"
+                        : "You have unsaved changes in this record draft. Discard your edits and switch to \(locator.rkey)?"
+                    let confirmTitle = isSameRecord ? "Discard & Reload" : "Discard & Switch"
+                    session.requestStudioNavigation(prompt: prompt, confirmTitle: confirmTitle) {
+                        stack.popToRoot()
+                        Task {
+                            guard session.currentRepositoryScope == locator.scope else { return }
+                            let opened = await PublicRepositoryOpenCoordinator.openCollection(
+                                locator.collection, store: store, session: session
+                            )
+                            if opened {
+                                session.replaceSelection(with: [.record(locator)])
+                                session.pendingStudioRecord = locator
+                            }
                         }
                     }
                 },
                 onOpenBlob: { cid, scope in
-                    stack.popToRoot()
-                    Task {
-                        await PublicRepositoryOpenCoordinator.openBlob(
-                            cid: cid,
-                            in: scope,
-                            store: store,
-                            session: session
-                        )
+                    session.requestStudioNavigation(
+                        prompt: "You have unsaved changes in this record draft. Discard your edits and open this blob?",
+                        confirmTitle: "Discard & Leave"
+                    ) {
+                        stack.popToRoot()
+                        Task {
+                            await PublicRepositoryOpenCoordinator.openBlob(
+                                cid: cid,
+                                in: scope,
+                                store: store,
+                                session: session
+                            )
+                        }
                     }
                 }
             )
@@ -216,13 +250,18 @@ private struct RecordReferenceInspector: View {
                 referenceScanComplete: referenceScanComplete,
                 onOpenBlob: { cid in
                     guard let scope = session.currentRepositoryScope else { return }
-                    Task {
-                        await PublicRepositoryOpenCoordinator.openBlob(
-                            cid: cid,
-                            in: scope,
-                            store: store,
-                            session: session
-                        )
+                    session.requestStudioNavigation(
+                        prompt: "You have unsaved changes in this record draft. Discard your edits and open this blob?",
+                        confirmTitle: "Discard & Leave"
+                    ) {
+                        Task {
+                            await PublicRepositoryOpenCoordinator.openBlob(
+                                cid: cid,
+                                in: scope,
+                                store: store,
+                                session: session
+                            )
+                        }
                     }
                 },
                 onOpenATURI: { uri in

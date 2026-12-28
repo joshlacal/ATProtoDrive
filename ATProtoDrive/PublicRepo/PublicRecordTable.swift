@@ -191,6 +191,53 @@ public enum PublicRecordPresentation {
     ) -> Bool {
         PublicRecordMutationService.canMutate(repositoryDID: repository.did, with: owningAccount)
     }
+
+    /// Resolves a pending inspector studio handoff for the current collection without
+    /// discarding unsaved edits in an already-open inline studio session.
+    ///
+    /// - Returns: `true` if a matching pending record was consumed (either opening it
+    ///   immediately or routing the switch through the active session's unsaved-changes
+    ///   decision), or `false` if no matching pending record was available.
+    @MainActor
+    @discardableResult
+    public static func handlePendingStudioRecord(
+        session: BrowserSession,
+        repositoryScope: RepositoryScope,
+        collection: String,
+        rows: [RecordRow],
+        canWrite: Bool,
+        currentStudio: RecordStudioSession?,
+        onOpenSession: @escaping @MainActor (RecordStudioSession) -> Void
+    ) -> Bool {
+        guard canWrite,
+              let pending = session.pendingStudioRecord,
+              pending.scope == repositoryScope,
+              pending.collection == collection,
+              let row = rows.first(where: { $0.uri == pending.uri }) else {
+            return false
+        }
+
+        session.pendingStudioRecord = nil
+
+        guard let currentStudio else {
+            onOpenSession(.forEditing(record: row))
+            return true
+        }
+
+        let isSameRecord = currentStudio.recordURI == row.uri
+        let prompt = isSameRecord
+            ? "You have unsaved changes in this record draft. Discard your edits and reload \(row.rkey)?"
+            : "You have unsaved changes in this record draft. Discard your edits and switch to \(row.rkey)?"
+        let confirmTitle = isSameRecord ? "Discard & Reload" : "Discard & Switch"
+
+        currentStudio.requestTransition(
+            prompt: prompt,
+            confirmTitle: confirmTitle
+        ) {
+            onOpenSession(.forEditing(record: row))
+        }
+        return true
+    }
 }
 
 public extension Array where Element == PublicRecordItem {
@@ -357,7 +404,7 @@ public struct PublicRecordTable: View {
                         await store.refresh()
                     },
                     onClose: {
-                        self.studioSession = nil
+                        self.activateStudioSession(nil)
                     }
                 )
             } else {
@@ -403,6 +450,11 @@ public struct PublicRecordTable: View {
             searchInput = session.searchQuery.text
             openPendingStudioRecordIfMatching()
         }
+        .onDisappear {
+            if let studioSession {
+                session.unregisterActiveStudio(studioSession)
+            }
+        }
         .onChange(of: searchInput) { _, newValue in
             handleSearchInputChange(newValue)
         }
@@ -423,7 +475,7 @@ public struct PublicRecordTable: View {
             guard studioSession == nil, writableAccount != nil, let selected = singleSelectedRecord else {
                 return .ignored
             }
-            studioSession = .forEditing(record: selected)
+            activateStudioSession(.forEditing(record: selected))
             return .handled
         }
         .confirmationDialog(
@@ -492,7 +544,7 @@ public struct PublicRecordTable: View {
             if writableAccount != nil {
                 if let selected = singleSelectedRecord {
                     Button {
-                        studioSession = .forEditing(record: selected)
+                        activateStudioSession(.forEditing(record: selected))
                     } label: {
                         Label("Edit", systemImage: "pencil")
                     }
@@ -511,7 +563,7 @@ public struct PublicRecordTable: View {
                 }
 
                 Button {
-                    studioSession = .forCreating(defaultCollection: store.collection)
+                    activateStudioSession(.forCreating(defaultCollection: store.collection))
                 } label: {
                     Label("New Record", systemImage: "plus")
                 }
@@ -585,16 +637,29 @@ public struct PublicRecordTable: View {
         }
     }
 
-    private func openPendingStudioRecordIfMatching() {
-        guard writableAccount != nil,
-              let pending = session.pendingStudioRecord,
-              pending.scope == store.repository.scope,
-              pending.collection == store.collection,
-              let row = store.rows.first(where: { $0.uri == pending.uri }) else {
-            return
+    private func activateStudioSession(_ newSession: RecordStudioSession?) {
+        if let previous = studioSession, previous !== newSession {
+            session.unregisterActiveStudio(previous)
         }
-        session.pendingStudioRecord = nil
-        studioSession = .forEditing(record: row)
+        studioSession = newSession
+        if let newSession {
+            session.registerActiveStudio(newSession) {
+                self.activateStudioSession(nil)
+            }
+        }
+    }
+
+    private func openPendingStudioRecordIfMatching() {
+        PublicRecordPresentation.handlePendingStudioRecord(
+            session: session,
+            repositoryScope: store.repository.scope,
+            collection: store.collection,
+            rows: store.rows,
+            canWrite: writableAccount != nil,
+            currentStudio: studioSession
+        ) { newSession in
+            self.activateStudioSession(newSession)
+        }
     }
 
     private func handleRowsRefresh(_ newRows: [RecordRow]) {
@@ -626,7 +691,7 @@ public struct PublicRecordTable: View {
             } actions: {
                 if writableAccount != nil {
                     Button {
-                        studioSession = .forCreating(defaultCollection: store.collection)
+                        activateStudioSession(.forCreating(defaultCollection: store.collection))
                     } label: {
                         Label("New Record", systemImage: "plus")
                     }
@@ -753,7 +818,7 @@ public struct PublicRecordTable: View {
                     if writableAccount != nil {
                         Divider()
                         Button {
-                            studioSession = .forEditing(record: item.record)
+                            activateStudioSession(.forEditing(record: item.record))
                         } label: {
                             Label("Edit Record", systemImage: "pencil")
                         }
@@ -771,7 +836,7 @@ public struct PublicRecordTable: View {
                       let item = sorted.first(where: { $0.id == selectedID }) else {
                     return
                 }
-                studioSession = .forEditing(record: item.record)
+                activateStudioSession(.forEditing(record: item.record))
             }
             if isFiltering || (page != .end && page != .stale) {
                 Divider()

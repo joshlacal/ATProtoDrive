@@ -630,6 +630,26 @@ public enum RecordStudioDiffEngine {
     }
 }
 
+// MARK: - Pending Studio Transition
+
+/// Represents an exit, record switch, or navigation action awaiting the user's
+/// decision on unsaved edits in the active inline studio draft.
+public struct RecordStudioPendingTransition {
+    public let prompt: String
+    public let confirmTitle: String
+    public let action: @MainActor () -> Void
+
+    public init(
+        prompt: String,
+        confirmTitle: String,
+        action: @escaping @MainActor () -> Void
+    ) {
+        self.prompt = prompt
+        self.confirmTitle = confirmTitle
+        self.action = action
+    }
+}
+
 // MARK: - Observable Studio Session
 
 @MainActor
@@ -646,11 +666,15 @@ public final class RecordStudioSession {
     public var workingJSON: String
     public private(set) var fields: [RecordStudioField]
     public private(set) var validationError: String?
-    public var pendingCloseConfirmation: Bool = false
+    public private(set) var pendingTransition: RecordStudioPendingTransition?
     public var isSubmitting: Bool = false
     public var isUploadingBlob: Bool = false
     public var conflictMessage: String?
     public var apiError: String?
+
+    public var pendingCloseConfirmation: Bool {
+        pendingTransition != nil
+    }
 
     @ObservationIgnored private var blobFilenames: [String: String] = [:]
 
@@ -734,6 +758,7 @@ public final class RecordStudioSession {
                 blobFilenames: blobFilenames
             )
         }
+        pendingTransition = nil
         revalidate()
     }
 
@@ -748,7 +773,7 @@ public final class RecordStudioSession {
             collection: collection,
             blobFilenames: blobFilenames
         )
-        pendingCloseConfirmation = false
+        pendingTransition = nil
         revalidate()
     }
 
@@ -767,7 +792,7 @@ public final class RecordStudioSession {
             collection: collection,
             blobFilenames: blobFilenames
         )
-        pendingCloseConfirmation = false
+        pendingTransition = nil
         revalidate()
     }
 
@@ -783,7 +808,7 @@ public final class RecordStudioSession {
             collection: collection,
             blobFilenames: blobFilenames
         )
-        pendingCloseConfirmation = false
+        pendingTransition = nil
         revalidate()
     }
 
@@ -794,13 +819,13 @@ public final class RecordStudioSession {
             collection: collection,
             blobFilenames: blobFilenames
         )
-        pendingCloseConfirmation = false
+        pendingTransition = nil
         revalidate()
     }
 
     public func updateRawJSON(_ newJSON: String) {
         workingJSON = newJSON
-        pendingCloseConfirmation = false
+        pendingTransition = nil
         revalidate()
         if validationError == nil {
             fields = RecordStudioDocumentSync.extractFields(
@@ -832,7 +857,7 @@ public final class RecordStudioSession {
         )
         conflictMessage = nil
         apiError = nil
-        pendingCloseConfirmation = false
+        pendingTransition = nil
         revalidate()
     }
 
@@ -856,19 +881,54 @@ public final class RecordStudioSession {
         )
         conflictMessage = nil
         apiError = nil
-        pendingCloseConfirmation = false
+        pendingTransition = nil
         revalidate()
+    }
+
+    /// Routes any action that would close, reload, switch records, or navigate out of the
+    /// inline studio through the unsaved-changes decision. When the draft is clean, executes
+    /// `action` immediately; when dirty, preserves the draft and prompts inline confirmation.
+    @discardableResult
+    public func requestTransition(
+        prompt: String = "You have unsaved changes in this record draft. Discard your edits and close?",
+        confirmTitle: String = "Discard Changes",
+        perform action: @escaping @MainActor () -> Void
+    ) -> Bool {
+        if isDirty {
+            pendingTransition = RecordStudioPendingTransition(
+                prompt: prompt,
+                confirmTitle: confirmTitle,
+                action: action
+            )
+            return false
+        } else {
+            pendingTransition = nil
+            action()
+            return true
+        }
     }
 
     /// Requests closing the studio. If unsaved edits exist, prompts an inline confirmation strip
     /// instead of discarding the draft immediately.
-    public func requestClose(onClose: () -> Void) {
-        if isDirty {
-            pendingCloseConfirmation = true
-        } else {
-            pendingCloseConfirmation = false
-            onClose()
-        }
+    public func requestClose(onClose: @escaping @MainActor () -> Void) {
+        requestTransition(
+            prompt: "You have unsaved changes in this record draft. Discard your edits and close?",
+            confirmTitle: "Discard Changes",
+            perform: onClose
+        )
+    }
+
+    /// Cancels a pending close/switch/navigation confirmation, preserving the current draft.
+    public func cancelPendingTransition() {
+        pendingTransition = nil
+    }
+
+    /// Confirms a pending close/switch/navigation confirmation, discarding unsaved edits and
+    /// performing the deferred action.
+    public func confirmPendingTransition() {
+        guard let transition = pendingTransition else { return }
+        pendingTransition = nil
+        transition.action()
     }
 
     public func revalidate() {
