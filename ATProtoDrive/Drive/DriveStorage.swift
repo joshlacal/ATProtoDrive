@@ -4,26 +4,108 @@ import Foundation
 /// Read-only block sources also include Finder selections. Their paths stay in
 /// memory while a backup is made and never become part of a file catalog.
 protocol DriveReadable: Sendable {
-    func get(_ key: String) async throws -> Data
-}
-
-/// Writers put immutable, hash-addressed blocks first. A conditional catalog write is
-/// the only operation that makes new files visible to readers.
-protocol DriveStorage: DriveReadable {
-    func load() async throws -> DriveCatalog
-    func commit(_ catalog: DriveCatalog, replacing revision: Int) async throws
-    func put(_ data: Data, key: String) async throws
+    func blocks(of version: DriveVersion) async throws -> [String]
+    func get(_ block: DriveBlock) async throws -> Data
 }
 
 typealias DriveProgress = @Sendable (_ completed: Int64, _ total: Int64?) -> Void
 
+/// New contents are stored before the catalog that refers to them. A conditional
+/// catalog write is the only operation that makes new files visible to readers.
+protocol DriveStorage: DriveReadable {
+    /// The Space address of a v3 drive, otherwise nil.
+    var v3Space: String? { get }
+    func load() async throws -> DriveCatalog
+    /// Stores the contents of versions that `before` lacks, reading them from `source`, then the catalog.
+    /// Returns exactly what the next `load()` returns.
+    func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                progress: @escaping DriveProgress) async throws -> DriveCatalog
+}
+
 extension DriveStorage {
-    func save(_ changes: DriveCatalog) async throws -> DriveCatalog {
+    var v3Space: String? { nil }
+
+    func save(_ draft: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable = DriveNoContents(),
+              progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveCatalog {
         try Task.checkCancellation()
-        let snapshot = try changes.nextRevision()
-        try await commit(snapshot, replacing: changes.revision)
-        return snapshot
+        return try await commit(draft.atRevision(before.revision).nextRevision(), replacing: before, from: source, progress: progress)
     }
+}
+
+extension DriveReadable {
+    func blocks(of version: DriveVersion) async throws -> [String] {
+        guard let blocks = version.blocks else { throw DriveError.invalidBlock }
+        return blocks
+    }
+
+    func verified(_ block: DriveBlock) async throws -> Data {
+        try Task.checkCancellation()
+        guard DriveFormat.isDigest(block.key), (1...DriveFormat.blockSize).contains(block.size) else { throw DriveError.invalidBlock }
+        let bytes = try await get(block)
+        guard bytes.count == block.size, DriveFormat.digest(bytes) == block.key else { throw DriveError.invalidBlock }
+        return bytes
+    }
+
+    /// The parts of one version in order. The list is checked against the version's size.
+    func parts(of version: DriveVersion) async throws -> [DriveBlock] {
+        try version.validate()
+        let list = try await blocks(of: version)
+        try version.validate(list: list)
+        return list.enumerated().map { version.block($1, at: $0) }
+    }
+
+    /// Every list filled in, for formats that store them.
+    func listed(_ catalog: DriveCatalog) async throws -> DriveCatalog {
+        var lists: [UUID: [String]] = [:]
+        for item in catalog.items.values {
+            for version in item.versions where version.blocks == nil && lists[version.id] == nil {
+                lists[version.id] = try await parts(of: version).map(\.key)
+            }
+        }
+        return catalog.mapVersions {
+            DriveVersion(id: $0.id, date: $0.date, size: $0.size, blocks: $0.blocks ?? lists[$0.id])
+        }
+    }
+}
+
+/// For changes that add no contents, such as a rename.
+struct DriveNoContents: DriveReadable {
+    func get(_ block: DriveBlock) async throws -> Data { throw DriveError.invalidBlock }
+}
+
+/// A small file that is already in memory.
+struct DriveMemoryBlocks: DriveReadable {
+    let keys: [String]
+    private let bytes: [String: Data]
+
+    init(_ data: Data) {
+        var keys: [String] = [], bytes: [String: Data] = [:]
+        for offset in stride(from: 0, to: data.count, by: DriveFormat.blockSize) {
+            let part = data.subdata(in: offset..<min(offset + DriveFormat.blockSize, data.count))
+            let key = DriveFormat.digest(part)
+            keys.append(key)
+            bytes[key] = part
+        }
+        self.keys = keys
+        self.bytes = bytes
+    }
+
+    func get(_ block: DriveBlock) async throws -> Data {
+        guard let data = bytes[block.key] else { throw DriveError.invalidBlock }
+        return data
+    }
+}
+
+/// Storage that keeps hash-addressed blocks: the local library, offline copies and format 1 and 2 drives.
+protocol DriveBlockStorage: DriveStorage {
+    func put(_ data: Data, key: String) async throws
+    func get(_ key: String) async throws -> Data
+    /// False only when this storage can cheaply tell that a block it should have is missing or damaged.
+    func holds(_ key: String) async -> Bool
+}
+
+extension DriveBlockStorage {
+    func get(_ block: DriveBlock) async throws -> Data { try await get(block.key) }
 
     func store(_ bytes: Data) async throws -> String {
         try Task.checkCancellation()
@@ -32,19 +114,113 @@ extension DriveStorage {
         try await put(bytes, key: key)
         return key
     }
-}
 
-extension DriveReadable {
-    func verified(_ key: String, size: Int) async throws -> Data {
+    /// Stores the blocks that `catalog` needs and `before` doesn't list.
+    func storeContents(of catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                       progress: DriveProgress) async throws {
+        _ = try catalog.encoded()
+        let existing = try before.blocks()
+        let known = Set(before.items.values.flatMap { $0.versions.map(\.id) })
+        // One version after another, so a source that seals versions separately opens each once.
+        let blocks = try catalog.blocks().values.sorted {
+            $0.version.id == $1.version.id ? $0.index < $1.index : $0.version.id.uuidString < $1.version.id.uuidString
+        }
+        let new = blocks.filter { existing[$0.key] == nil }
+        let total = new.reduce(Int64(0)) { $0 + Int64($1.size) }
+        var done: Int64 = 0
+        if total > 0 { progress(0, total) }
+        try await DriveBlockRunner.run(
+            new,
+            operation: { block in
+                let bytes = try await source.verified(block)
+                try Task.checkCancellation()
+                try await self.put(bytes, key: block.key)
+                return Int64(block.size)
+            },
+            onComplete: { size in
+                done += size
+                progress(done, total)
+            }
+        )
+        // Adding a file again repairs its stored contents, if the source still has them.
+        for version in catalog.items.values.flatMap(\.versions) where !known.contains(version.id) {
+            for (i, key) in (version.blocks ?? []).enumerated() where existing[key] != nil {
+                guard await !holds(key), let bytes = try? await source.verified(version.block(key, at: i)) else { continue }
+                try await put(bytes, key: key)
+            }
+        }
         try Task.checkCancellation()
-        guard DriveFormat.isDigest(key), (1...DriveFormat.blockSize).contains(size) else { throw DriveError.invalidBlock }
-        let bytes = try await get(key)
-        guard bytes.count == size, DriveFormat.digest(bytes) == key else { throw DriveError.invalidBlock }
-        return bytes
     }
 }
 
-actor DiskDriveStorage: DriveStorage {
+/// Shared helper for creating backup-excluded private directories (`0o700`) and
+/// atomically writing backup-excluded private files (`0o600`).
+public enum PrivateFileStorage {
+    public static let directoryPermissions = 0o700
+    public static let filePermissions = 0o600
+
+    /// Marks an existing file or directory as excluded from Time Machine and cloud backups.
+    public static func excludeFromBackup(_ url: URL) throws {
+        var target = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try target.setResourceValues(values)
+    }
+
+    /// Creates (if needed) and hardens a private directory with `0o700` POSIX permissions
+    /// and `isExcludedFromBackup = true`.
+    public static func createPrivateDirectory(
+        at directory: URL,
+        withIntermediateDirectories: Bool = true
+    ) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(
+            at: directory,
+            withIntermediateDirectories: withIntermediateDirectories,
+            attributes: [.posixPermissions: directoryPermissions]
+        )
+        try fm.setAttributes([.posixPermissions: directoryPermissions], ofItemAtPath: directory.path)
+        try excludeFromBackup(directory)
+    }
+
+    /// Atomically writes `data` to `destination` by staging a `0o600`, backup-excluded
+    /// temporary file in the same directory and renaming it into place.
+    public static func writePrivateFile(
+        _ data: Data,
+        to destination: URL,
+        hardenDirectory: Bool = true
+    ) throws {
+        let folder = destination.deletingLastPathComponent()
+        let fm = FileManager.default
+        if hardenDirectory {
+            try createPrivateDirectory(at: folder, withIntermediateDirectories: true)
+        } else {
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let stage = folder.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).tmp", isDirectory: false)
+        guard fm.createFile(
+            atPath: stage.path,
+            contents: data,
+            attributes: [.posixPermissions: filePermissions]
+        ) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        do {
+            try fm.setAttributes([.posixPermissions: filePermissions], ofItemAtPath: stage.path)
+            try excludeFromBackup(stage)
+        } catch {
+            try? fm.removeItem(at: stage)
+            throw error
+        }
+        guard rename(stage.path, destination.path) == 0 else {
+            let err = errno
+            unlink(stage.path)
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+    }
+}
+
+actor DiskDriveStorage: DriveBlockStorage {
     let root: URL
 
     init(root: URL) { self.root = root }
@@ -57,8 +233,7 @@ actor DiskDriveStorage: DriveStorage {
     private var objects: URL { root.appendingPathComponent("Objects", isDirectory: true) }
 
     static func makePrivateDirectory(_ directory: URL) throws {
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
+        try PrivateFileStorage.createPrivateDirectory(at: directory)
     }
 
     static func openRegularFile(_ url: URL) throws -> FileHandle {
@@ -84,6 +259,14 @@ actor DiskDriveStorage: DriveStorage {
     func load() throws -> DriveCatalog {
         guard FileManager.default.fileExists(atPath: index.path) else { return DriveCatalog() }
         return try DriveCatalog.decode(Self.readBounded(index, maximum: DriveFormat.maximumIndexBytes))
+    }
+
+    func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                progress: @escaping DriveProgress) async throws -> DriveCatalog {
+        guard try load().revision == before.revision else { throw DriveError.conflict }
+        try await storeContents(of: catalog, replacing: before, from: source, progress: progress)
+        try commit(catalog, replacing: before.revision)
+        return catalog
     }
 
     func commit(_ catalog: DriveCatalog, replacing revision: Int) throws {
@@ -122,7 +305,7 @@ actor DiskDriveStorage: DriveStorage {
     private func writeLocked(bytes: Data, catalog: DriveCatalog, replacing revision: Int) throws {
         guard try load().revision == revision, catalog.revision == revision + 1 else { throw DriveError.conflict }
         try Task.checkCancellation()
-        try bytes.write(to: index, options: .atomic)
+        try PrivateFileStorage.writePrivateFile(bytes, to: index, hardenDirectory: false)
     }
 
     func put(_ data: Data, key: String) throws {
@@ -130,9 +313,8 @@ actor DiskDriveStorage: DriveStorage {
             throw DriveError.invalidBlock
         }
         let url = objects.appendingPathComponent(key)
-        if let existing = try? Self.readBounded(url, maximum: DriveFormat.blockSize), existing == data { return }
-        try Self.makePrivateDirectory(objects)
-        try data.write(to: url, options: .atomic)
+        if let existing = try? Self.readBounded(url, maximum: DriveFormat.blockSize), existing == data, renew(url) { return }
+        try PrivateFileStorage.writePrivateFile(data, to: url)
     }
 
     func get(_ key: String) throws -> Data {
@@ -142,24 +324,69 @@ actor DiskDriveStorage: DriveStorage {
         return bytes
     }
 
+    func holds(_ key: String) -> Bool { (try? get(key)) != nil }
+
+    /// As if the block had just been stored, so `removeBlocks` leaves it for whoever is about to use it.
+    func claim(_ key: String) -> Bool { holds(key) && renew(objects.appendingPathComponent(key)) }
+
+    private func renew(_ url: URL) -> Bool {
+        (try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)) != nil
+    }
+
+    /// Removes blocks last stored before `date`. Returns how many bytes that freed.
+    func removeBlocks(except needed: Set<String>, storedBefore date: Date) throws -> Int64 {
+        guard FileManager.default.fileExists(atPath: objects.path) else { return 0 }
+        func modified(_ url: URL) -> Date? {
+            (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+        }
+        let prefix = ".removing-"
+        var freed: Int64 = 0
+        for name in try FileManager.default.contentsOfDirectory(atPath: objects.path) {
+            try Task.checkCancellation()
+            let url = objects.appendingPathComponent(name)
+            if name.hasPrefix(prefix) {
+                // Left by an interruption.
+                if let age = modified(url), age < date { try? FileManager.default.removeItem(at: url) }
+                continue
+            }
+            guard DriveFormat.isDigest(name), !needed.contains(name), let age = modified(url), age < date else { continue }
+            // Another process may store the same block right now. Once it is set aside, that process either has made
+            // it new, which shows here, or finds nothing and writes it again.
+            let aside = objects.appendingPathComponent(prefix + name)
+            guard rename(url.path, aside.path) == 0 else { continue }
+            if let age = modified(aside), age >= date {
+                if renamex_np(aside.path, url.path, UInt32(RENAME_EXCL)) != 0 { try? FileManager.default.removeItem(at: aside) }
+                continue
+            }
+            let size = (try? FileManager.default.attributesOfItem(atPath: aside.path))?[.size] as? Int64 ?? 0
+            try FileManager.default.removeItem(at: aside)
+            freed += size
+        }
+        return freed
+    }
+
     func contains(_ version: DriveVersion) -> Bool {
-        version.blocks.allSatisfy { DriveFormat.isDigest($0) && FileManager.default.fileExists(atPath: objects.appendingPathComponent($0).path) }
+        guard let blocks = version.blocks else { return false }
+        return blocks.allSatisfy { DriveFormat.isDigest($0) && FileManager.default.fileExists(atPath: objects.appendingPathComponent($0).path) }
     }
 }
 
 struct DriveHybridReadable: DriveReadable {
-    let local: DiskDriveStorage
+    let local: any DriveBlockStorage
     let remote: any DriveStorage
 
-    func get(_ key: String) async throws -> Data {
+    func blocks(of version: DriveVersion) async throws -> [String] {
+        if let list = try? await local.blocks(of: version) { return list }
+        return try await remote.blocks(of: version)
+    }
+
+    func get(_ block: DriveBlock) async throws -> Data {
         try Task.checkCancellation()
-        guard DriveFormat.isDigest(key) else { throw DriveError.invalidBlock }
-        if let cached = try? await local.get(key), DriveFormat.digest(cached) == key {
-            return cached
-        }
-        let fetched = try await remote.get(key)
-        guard DriveFormat.digest(fetched) == key else { throw DriveError.invalidBlock }
-        try? await local.put(fetched, key: key)
+        guard DriveFormat.isDigest(block.key) else { throw DriveError.invalidBlock }
+        if let cached = try? await local.get(block.key) { return cached }
+        let fetched = try await remote.get(block)
+        guard DriveFormat.digest(fetched) == block.key else { throw DriveError.invalidBlock }
+        try? await local.put(fetched, key: block.key)
         return fetched
     }
 }
@@ -249,23 +476,173 @@ struct DriveChange: Sendable {
     }
 }
 
-enum DriveCopy {
-    static func transfer(_ subset: DriveCatalog, from source: any DriveStorage,
-                         to target: any DriveStorage, catalog: DriveCatalog, parent: UUID?,
-                         progress: DriveProgress = { _, _ in }) async throws -> DriveChange {
-        var result = catalog
-        let selection = try result.append(subset, into: parent)
-        _ = try result.encoded()
-        let sizes = try subset.blockSizes()
-        let total = Int64(sizes.values.reduce(0, +))
-        var done: Int64 = 0
-        for (key, size) in sizes {
-            let data = try await source.verified(key, size: size)
-            try Task.checkCancellation()
-            try await target.put(data, key: key)
-            done += Int64(size)
-            progress(done, total)
+struct DriveBlockEntry: Sendable {
+    let key: String
+    let size: Int
+}
+
+enum DriveBlockRunner {
+    static let defaultMaxConcurrency = 4
+
+    private struct IndexedOutput<Output: Sendable>: Sendable {
+        let index: Int
+        let value: Output
+    }
+
+    /// Runs `operation` over `items` with at most `maxConcurrency` tasks in flight.
+    /// `onComplete` runs sequentially on the caller's task as each item finishes,
+    /// keeping progress updates monotonic and race-free.
+    static func run<Item: Sendable, Result: Sendable>(
+        _ items: [Item],
+        maxConcurrency: Int = defaultMaxConcurrency,
+        operation: @escaping @Sendable (Item) async throws -> Result,
+        onComplete: (Result) throws -> Void = { _ in }
+    ) async throws {
+        try Task.checkCancellation()
+        guard !items.isEmpty else { return }
+        let limit = max(1, min(maxConcurrency, items.count))
+        try await withThrowingTaskGroup(of: Result.self) { group in
+            var nextIndex = 0
+            func scheduleNext() throws {
+                try Task.checkCancellation()
+                guard nextIndex < items.count else { return }
+                let item = items[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    try Task.checkCancellation()
+                    return try await operation(item)
+                }
+            }
+
+            do {
+                for _ in 0..<limit {
+                    try scheduleNext()
+                }
+                while let result = try await group.next() {
+                    try Task.checkCancellation()
+                    try onComplete(result)
+                    try scheduleNext()
+                }
+            } catch {
+                group.cancelAll()
+                throw error
+            }
         }
-        return DriveChange(try await target.save(result), selection)
+    }
+
+    /// Runs `operation` over `items` with at most `maxConcurrency` tasks in flight and
+    /// at most `maxConcurrency` buffered results in memory at any time.
+    /// `consume` runs sequentially in exact index order `0..<items.count`.
+    static func forEachOrdered<Item: Sendable, Output: Sendable>(
+        _ items: [Item],
+        maxConcurrency: Int = defaultMaxConcurrency,
+        operation: @escaping @Sendable (Int, Item) async throws -> Output,
+        consume: (Int, Output) throws -> Void
+    ) async throws {
+        try Task.checkCancellation()
+        guard !items.isEmpty else { return }
+        let limit = max(1, min(maxConcurrency, items.count))
+        try await withThrowingTaskGroup(of: IndexedOutput<Output>.self) { group in
+            var nextToSchedule = 0
+            var nextToConsume = 0
+            var inFlight = 0
+            var pending: [Int: Output] = [:]
+
+            func fillWindow() throws {
+                while nextToSchedule < items.count && (inFlight + pending.count) < limit {
+                    try Task.checkCancellation()
+                    let index = nextToSchedule
+                    let item = items[index]
+                    nextToSchedule += 1
+                    inFlight += 1
+                    group.addTask {
+                        try Task.checkCancellation()
+                        return IndexedOutput(index: index, value: try await operation(index, item))
+                    }
+                }
+            }
+
+            do {
+                try fillWindow()
+                while let completed = try await group.next() {
+                    inFlight -= 1
+                    try Task.checkCancellation()
+                    if completed.index == nextToConsume {
+                        try consume(completed.index, completed.value)
+                        nextToConsume += 1
+                        while let buffered = pending.removeValue(forKey: nextToConsume) {
+                            try Task.checkCancellation()
+                            try consume(nextToConsume, buffered)
+                            nextToConsume += 1
+                        }
+                    } else {
+                        pending[completed.index] = completed.value
+                    }
+                    try fillWindow()
+                }
+            } catch {
+                group.cancelAll()
+                throw error
+            }
+        }
+    }
+
+    /// Pulls items lazily from `nextItem` and runs `operation` with at most `maxConcurrency`
+    /// tasks in flight, keeping peak in-memory buffering bounded by `maxConcurrency`.
+    /// `nextItem` and `onComplete` run sequentially on the caller's task.
+    static func runStreaming<Item: Sendable, Result: Sendable>(
+        maxConcurrency: Int = defaultMaxConcurrency,
+        nextItem: () throws -> Item?,
+        operation: @escaping @Sendable (Item) async throws -> Result,
+        onComplete: (Result) throws -> Void = { _ in }
+    ) async throws {
+        try Task.checkCancellation()
+        let limit = max(1, maxConcurrency)
+        try await withThrowingTaskGroup(of: Result.self) { group in
+            var inFlight = 0
+            var exhausted = false
+
+            func fillWindow() throws {
+                while !exhausted && inFlight < limit {
+                    try Task.checkCancellation()
+                    guard let item = try nextItem() else {
+                        exhausted = true
+                        return
+                    }
+                    inFlight += 1
+                    group.addTask {
+                        try Task.checkCancellation()
+                        return try await operation(item)
+                    }
+                }
+            }
+
+            do {
+                try fillWindow()
+                while let result = try await group.next() {
+                    inFlight -= 1
+                    try Task.checkCancellation()
+                    try onComplete(result)
+                    try fillWindow()
+                }
+            } catch {
+                group.cancelAll()
+                throw error
+            }
+        }
+    }
+}
+
+enum DriveCopy {
+    static func transfer(_ subset: DriveCatalog, from source: any DriveReadable,
+                         to target: any DriveStorage, catalog: DriveCatalog, parent: UUID?,
+                         maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
+                         progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveChange {
+        var result = catalog
+        // The target may store lists that the source keeps to itself.
+        _ = maxConcurrency
+        let selection = try await result.append(source.listed(subset), into: parent)
+        let saved = try await target.save(result, replacing: catalog, from: source, progress: progress)
+        return DriveChange(saved, selection)
     }
 }

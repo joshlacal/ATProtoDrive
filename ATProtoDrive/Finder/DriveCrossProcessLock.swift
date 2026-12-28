@@ -2,9 +2,10 @@ import Darwin
 import Foundation
 
 /// Advisory cross-process file lock built on `flock(2)` with async backoff.
-/// Serializes per-account remote ATProto/OAuth operations across the main app,
-/// the File Provider extension, and the background sync agent so two processes
-/// never race single-use OAuth refresh tokens.
+/// Serializes per-account OAuth token refresh and session-critical auth operations
+/// across the main app, the File Provider extension, and the background sync agent
+/// so two processes never race single-use OAuth refresh tokens, without blocking
+/// concurrent bulk block transfers.
 enum DriveCrossProcessLock {
     static func withLock<T: Sendable>(
         isolation: isolated (any Actor)? = #isolation,
@@ -31,6 +32,21 @@ enum DriveCrossProcessLock {
         defer { flock(fd, LOCK_UN) }
 
         return try await body()
+    }
+
+    /// Acquires the per-account cross-process lock specifically for OAuth token
+    /// refresh and session-critical auth operations.
+    static func withAuthLock<T: Sendable>(
+        isolation: isolated (any Actor)? = #isolation,
+        at url: URL,
+        timeout: Duration = .seconds(15),
+        body: () async throws -> T
+    ) async throws -> T {
+        try await withLock(isolation: isolation, at: url, timeout: timeout, body: body)
+    }
+
+    static func authLockURL(forAccountDID did: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {
+        remoteLockURL(forAccountDID: did, locksRoot: locksRoot)
     }
 
     static func remoteLockURL(forAccountDID did: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {

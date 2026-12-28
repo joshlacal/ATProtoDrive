@@ -108,7 +108,7 @@ struct DriveLibraryTests {
         let catalog = try await folder.disk.load()
         #expect(catalog == imported.catalog)
         #expect(catalog.items.count == 5)
-        #expect(try catalog.blockSizes().count == 2)
+        #expect(try catalog.blocks().count == 2)
         let output = try await DriveFiles.export(catalog.projection(of: imported.selection), from: disk, to: folder.root)
         #expect(output.lastPathComponent == "Project (2)")
         #expect(try Data(contentsOf: output.appendingPathComponent("Images/Cover.bin")) == payload)
@@ -156,7 +156,7 @@ struct DriveLibraryTests {
         defer { folder.cleanUp() }
         let disk = folder.disk
         let saved = try await DriveFiles.text("original", named: "all.txt", parent: nil, catalog: DriveCatalog(), storage: disk)
-        let key = try #require(saved.catalog.items.values.first?.current?.blocks.first)
+        let key = try #require(saved.catalog.items.values.first?.current?.blocks?.first)
         try Data("tampered".utf8).write(to: await disk.root.appendingPathComponent("Objects/\(key)"))
         await #expect(throws: DriveError.invalidBlock) {
             try await DriveFiles.export(saved.catalog, from: disk, to: folder.root)
@@ -276,5 +276,94 @@ struct DriveLibraryTests {
         #expect(shared.items.count == 2)
         #expect(shared.items.values.allSatisfy { $0.name.utf8.count <= 255 && $0.parent == nil })
         #expect(shared.items.values.contains { $0.name.hasSuffix(" (2).png") })
+    }
+
+    @Test func exportRejectsAmplificationBombBeforeCreatingOutput() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let destination = folder.root.appendingPathComponent("Export", isDirectory: true)
+        try DiskDriveStorage.makePrivateDirectory(destination)
+        let block = Data(repeating: 0x42, count: DriveFormat.blockSize)
+        let key = try await folder.disk.store(block)
+        let refs = 200
+        let expanded = Int64(refs) * Int64(DriveFormat.blockSize)
+        var catalog = DriveCatalog()
+        let item = DriveItem(
+            name: "bomb.bin",
+            kind: .file,
+            versions: [DriveVersion(size: expanded, blocks: Array(repeating: key, count: refs))]
+        )
+        try catalog.insert(item)
+        #expect(throws: DriveError.expansionLimitExceeded) { try catalog.validate() }
+        await #expect(throws: DriveError.expansionLimitExceeded) {
+            try await DriveFiles.export(catalog, from: folder.disk, to: destination)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
+    }
+
+    @Test func exportRejectsCatalogExceedingHardExpandedByteCeiling() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let destination = folder.root.appendingPathComponent("Export", isDirectory: true)
+        try DiskDriveStorage.makePrivateDirectory(destination)
+        let count = Int(DriveFormat.maximumExpandedBytes / Int64(DriveFormat.blockSize)) + 1
+        let blocks = (0..<count).map { index -> String in
+            let hex = String(index, radix: 16)
+            return String(repeating: "0", count: 64 - hex.count) + hex
+        }
+        let expanded = Int64(count) * Int64(DriveFormat.blockSize)
+        var catalog = DriveCatalog()
+        let item = DriveItem(
+            name: "huge.bin",
+            kind: .file,
+            versions: [DriveVersion(size: expanded, blocks: blocks)]
+        )
+        try catalog.insert(item)
+        #expect(throws: DriveError.expansionLimitExceeded) { try catalog.validate() }
+        await #expect(throws: DriveError.expansionLimitExceeded) {
+            try await DriveFiles.export(catalog, from: folder.disk, to: destination)
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
+    }
+
+    @Test func exportAllowsSmallRepeatedBlocksUnderBaselineFloor() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let destination = folder.root.appendingPathComponent("Export", isDirectory: true)
+        try DiskDriveStorage.makePrivateDirectory(destination)
+        let block = Data(repeating: 0x11, count: DriveFormat.blockSize)
+        let key = try await folder.disk.store(block)
+        let refs = 20
+        let expanded = Int64(refs) * Int64(DriveFormat.blockSize)
+        #expect(expanded < DriveFormat.expansionBaselineBytes)
+        var catalog = DriveCatalog()
+        let item = DriveItem(
+            name: "padded.bin",
+            kind: .file,
+            versions: [DriveVersion(size: expanded, blocks: Array(repeating: key, count: refs))]
+        )
+        try catalog.insert(item)
+        let output = try await DriveFiles.export(catalog, from: folder.disk, to: destination)
+        let attributes = try FileManager.default.attributesOfItem(atPath: output.path)
+        #expect((attributes[.size] as? NSNumber)?.int64Value == expanded)
+    }
+
+    @Test func exportPreflightFreeSpaceCheckRejectsBeforeCreatingStagingDirectory() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let destination = folder.root.appendingPathComponent("Export", isDirectory: true)
+        try DiskDriveStorage.makePrivateDirectory(destination)
+        let saved = try await DriveFiles.text("hello", named: "note.txt", parent: nil, catalog: DriveCatalog(), storage: folder.disk)
+        let required = Int64(5) + DriveFormat.exportFreeSpaceHeadroomBytes
+        let available = required - 1
+        await #expect(throws: DriveError.insufficientDiskSpace(required: required, available: available)) {
+            try await DriveFiles.export(
+                saved.catalog,
+                from: folder.disk,
+                to: destination,
+                availableSpace: { _ in available }
+            )
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
     }
 }

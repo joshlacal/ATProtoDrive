@@ -2,57 +2,168 @@ import Foundation
 import Petrel
 
 /// One uploaded part that no record refers to yet.
-struct DriveV3Upload: Codable, Equatable, Sendable {
+struct DriveV3Upload: Equatable, Sendable {
     let version: UUID
     let firstBlock: Int
     /// 32 bytes per block, in order.
     let hashes: Data
     let key: Data
     let blob: Blob
+    let createdAt: Date
+
+    init(
+        version: UUID,
+        firstBlock: Int,
+        hashes: Data,
+        key: Data,
+        blob: Blob,
+        createdAt: Date = Date()
+    ) {
+        self.version = version
+        self.firstBlock = firstBlock
+        self.hashes = hashes
+        self.key = key
+        self.blob = blob
+        self.createdAt = createdAt
+    }
 }
 
-/// Remembers uploaded parts, so an interrupted upload resumes after a restart. The file holds part keys.
+/// Remembers uploaded parts, so an interrupted upload resumes after a restart.
+/// Part encryption keys are AEAD-wrapped under the Space's `DriveV3Keys` journal subkey,
+/// and entries expire automatically after `ttl`.
 /// Only one process may use a journal file.
 actor DriveV3Journal {
-    private let file: URL
-    private var uploads: [DriveV3Upload]
+    static let defaultTTL: TimeInterval = 24 * 60 * 60
+    private static let schemaVersion = 2
 
-    init(file: URL) throws {
+    private struct SealedUpload: Codable, Equatable, Sendable {
+        let schema: Int
+        let version: UUID
+        let firstBlock: Int
+        let hashes: Data
+        let sealedKey: Data
+        let blob: Blob
+        let createdAt: Date
+    }
+    private let file: URL
+    private let ttl: TimeInterval
+    private let now: @Sendable () -> Date
+    private var entries: [SealedUpload]
+
+    init(
+        file: URL,
+        ttl: TimeInterval = defaultTTL,
+        now: @escaping @Sendable () -> Date = Date.init
+    ) throws {
         self.file = file
+        self.ttl = ttl
+        self.now = now
+        var loaded: [SealedUpload]
         do {
             let data = try Data(contentsOf: file)
-            // A damaged journal only costs uploading again.
-            uploads = (try? JSONDecoder().decode([DriveV3Upload].self, from: data)) ?? []
+            // A damaged or legacy plaintext journal only costs uploading again.
+            let decoded = (try? JSONDecoder().decode([SealedUpload].self, from: data)) ?? []
+            loaded = decoded.filter { $0.schema == Self.schemaVersion }
         } catch CocoaError.fileReadNoSuchFile {
-            uploads = []
+            loaded = []
+        }
+        let pruned = Self.prune(&loaded, ttl: ttl, now: now())
+        self.entries = loaded
+        if pruned {
+            try? Self.write(loaded, to: file)
         }
     }
 
-    func uploads(for version: UUID) -> [DriveV3Upload] { uploads.filter { $0.version == version } }
+    func uploads(for version: UUID, keys: DriveV3Keys) -> [DriveV3Upload] {
+        if Self.prune(&entries, ttl: ttl, now: now()) {
+            try? Self.write(entries, to: file)
+        }
+        return entries.compactMap { entry in
+            guard entry.version == version,
+                  let key = try? keys.openJournal(entry.sealedKey, version: entry.version),
+                  key.count == 32 else {
+                return nil
+            }
+            return DriveV3Upload(
+                version: entry.version,
+                firstBlock: entry.firstBlock,
+                hashes: entry.hashes,
+                key: key,
+                blob: entry.blob,
+                createdAt: entry.createdAt
+            )
+        }
+    }
 
-    func add(_ upload: DriveV3Upload) throws {
-        uploads.append(upload)
-        try write()
+    /// For any version, because importing the same file again gives it new IDs.
+    func recent(now: Date? = nil, keys: DriveV3Keys) -> [DriveV3Upload] {
+        let current = now ?? self.now()
+        if Self.prune(&entries, ttl: ttl, now: current) {
+            try? Self.write(entries, to: file)
+        }
+        return entries.compactMap { entry in
+            guard let key = try? keys.openJournal(entry.sealedKey, version: entry.version),
+                  key.count == 32 else {
+                return nil
+            }
+            return DriveV3Upload(
+                version: entry.version,
+                firstBlock: entry.firstBlock,
+                hashes: entry.hashes,
+                key: key,
+                blob: entry.blob,
+                createdAt: entry.createdAt
+            )
+        }
+    }
+
+    func add(_ upload: DriveV3Upload, keys: DriveV3Keys) throws {
+        _ = Self.prune(&entries, ttl: ttl, now: now())
+        let sealedKey = try keys.sealJournal(upload.key, version: upload.version)
+        entries.append(
+            SealedUpload(
+                schema: Self.schemaVersion,
+                version: upload.version,
+                firstBlock: upload.firstBlock,
+                hashes: upload.hashes,
+                sealedKey: sealedKey,
+                blob: upload.blob,
+                createdAt: upload.createdAt
+            )
+        )
+        try Self.write(entries, to: file)
     }
 
     func finish(_ version: UUID) throws {
-        guard uploads.contains(where: { $0.version == version }) else { return }
-        uploads.removeAll { $0.version == version }
-        try write()
+        let pruned = Self.prune(&entries, ttl: ttl, now: now())
+        let hadVersion = entries.contains { $0.version == version }
+        guard pruned || hadVersion else { return }
+        entries.removeAll { $0.version == version }
+        try Self.write(entries, to: file)
     }
 
-    private func write() throws {
-        let folder = file.deletingLastPathComponent()
-        try FileManager.default.createDirectory(
-            at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]
-        )
-        let stage = folder.appending(path: ".\(file.lastPathComponent).\(UUID().uuidString)")
-        guard try FileManager.default.createFile(
-            atPath: stage.path, contents: JSONEncoder().encode(uploads), attributes: [.posixPermissions: 0o600]
-        ) else { throw DriveError.cannotWrite }
-        guard rename(stage.path, file.path) == 0 else {
-            unlink(stage.path)
-            throw DriveError.cannotWrite
+    /// Removes journal entries whose unwrapped part key is in `partKeys`, and forgets expired entries.
+    func finish(keys partKeys: Set<Data>, v3Keys: DriveV3Keys) throws {
+        let pruned = Self.prune(&entries, ttl: ttl, now: now())
+        let beforeCount = entries.count
+        if !partKeys.isEmpty {
+            entries.removeAll { entry in
+                guard let key = try? v3Keys.openJournal(entry.sealedKey, version: entry.version) else { return false }
+                return partKeys.contains(key)
+            }
         }
+        guard pruned || entries.count < beforeCount else { return }
+        try Self.write(entries, to: file)
+    }
+
+    private static func prune(_ entries: inout [SealedUpload], ttl: TimeInterval, now: Date) -> Bool {
+        let before = entries.count
+        entries.removeAll { now.timeIntervalSince($0.createdAt) >= ttl }
+        return entries.count != before
+    }
+
+    private static func write(_ entries: [SealedUpload], to file: URL) throws {
+        let encoded = try JSONEncoder().encode(entries)
+        try PrivateFileStorage.writePrivateFile(encoded, to: file)
     }
 }

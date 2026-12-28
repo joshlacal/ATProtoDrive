@@ -10,9 +10,9 @@ import unicodedata
 PUBLIC_CODE = b"20LC ZD9E E37Z W3DN TV6M E8H6 TKNT D46N C9P1 2TJQ\n"
 
 
-def sample_from(artifacts):
+def samples_from(artifacts):
     if artifacts.is_file():
-        return artifacts
+        return [artifacts]
     matches = [
         attachment["exportedFileName"]
         for test in json.loads((artifacts / "manifest.json").read_text())
@@ -20,13 +20,13 @@ def sample_from(artifacts):
         for attachment in test["attachments"]
         if attachment["suggestedHumanReadableName"].startswith("Public standalone recovery fixture")
     ]
-    if len(matches) != 1 or Path(matches[0]).name != matches[0]:
-        raise ValueError("Expected one standalone recovery attachment exported by xcresulttool")
-    return artifacts / matches[0]
+    # One from a library on this Mac and one from a storage v3 drive.
+    if len(matches) != 2 or any(Path(name).name != name for name in matches):
+        raise ValueError("Expected two standalone recovery attachments exported by xcresulttool")
+    return [artifacts / name for name in matches]
 
 
-def main(executable, artifacts):
-    archive = sample_from(artifacts)
+def check(executable, archive):
 
     def run(*args, code=PUBLIC_CODE, success=True):
         result = subprocess.run(
@@ -78,4 +78,5 @@ def main(executable, artifacts):
 if __name__ == "__main__":
     if len(sys.argv) != 3 or not __debug__:
         raise SystemExit("Use python3 script/test_recovery.py ATD_RECOVER EXPORTED_ATTACHMENTS_OR_PUBLIC_SAMPLE without -O")
-    main(Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve())
+    for sample in samples_from(Path(sys.argv[2]).resolve()):
+        check(Path(sys.argv[1]).resolve(), sample)

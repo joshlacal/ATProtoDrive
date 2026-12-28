@@ -77,6 +77,7 @@ struct DriveInspector: View {
     let layout: DriveInspectorLayout
     let openFolder: (DriveItem) -> Void
     let reveal: (DriveItem) -> Void
+    @State private var showMovePopover = false
 
     var body: some View {
         ScrollView {
@@ -138,7 +139,14 @@ struct DriveInspector: View {
     @ViewBuilder private var selectionActions: some View {
         if model.query.section == .trash {
             if !model.readOnly {
-                Button("Restore Selection", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
+                VStack(alignment: .leading, spacing: 10) {
+                    Button("Restore Selection", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
+                    if model.canDelete, !model.selection.isEmpty {
+                        Button("Delete Permanently…", systemImage: "trash", role: .destructive) {
+                            model.deletion = .items(model.selection)
+                        }
+                    }
+                }
             }
         } else {
             VStack(alignment: .leading, spacing: 10) {
@@ -149,7 +157,12 @@ struct DriveInspector: View {
                             model.prepareGroup(model.selection)
                         }
                     }
-                    Button("Move to…", systemImage: "folder") { model.dialog = .move }
+                    Button("Move to…", systemImage: "folder") { showMovePopover = true }
+                        .popover(isPresented: $showMovePopover, arrowEdge: .leading) {
+                            DriveMoveTreePopover(model: model, selection: model.selection) {
+                                showMovePopover = false
+                            }
+                        }
                     Button(model.selectedAreStarred ? "Remove from Starred" : "Add to Starred",
                            systemImage: model.selectedAreStarred ? "star.slash" : "star") { model.toggleStars() }
                 }
@@ -224,7 +237,14 @@ struct DriveItemDetails: View {
         if !trash {
             actions(showCurrent: placement == .belowPreview)
         } else if !model.readOnly {
-            Button("Restore", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
+            VStack(alignment: .leading, spacing: 10) {
+                Button("Restore", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
+                if model.canDelete {
+                    Button("Delete Permanently…", systemImage: "trash", role: .destructive) {
+                        model.deletion = .items([item.id])
+                    }
+                }
+            }
         }
         Divider()
         VStack(spacing: 10) {

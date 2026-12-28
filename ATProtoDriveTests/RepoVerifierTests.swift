@@ -252,8 +252,8 @@ struct RepoVerifierTests {
 
         let elapsedTime = ContinuousClock.now - startTime
         // 3,000 distinct insertions + 3,000 distinct lookups + 3,000 distinct consumptions
-        // In linear time this takes ~0.05s; quadratic would take >10s and fail this bound
-        #expect(elapsedTime < .milliseconds(500))
+        // In linear time this takes about 0.3 s, or 1 s while other tests run. Quadratic would take over 10 s.
+        #expect(elapsedTime < .seconds(5))
     }
 
     @Test("InMemorySpaceRecoveryIndex uses DAG-CBOR path order and consumes shared-CID paths individually")
@@ -500,6 +500,227 @@ struct RepoVerifierTests {
         #expect(foreignCountAfterForeign == 1)
         #expect(pdsCountAfterForeign == 1)
         #expect(foreignReport.outcome == VerificationReport.Outcome.verified(recordCount: 2))
+    }
+
+    // MARK: - Strict #atproto Key Extraction & ATProto v3 Commit Verification
+
+    @Test("RepoVerifier.extractAtprotoSigningKey requires exact #atproto match and matching DID document id")
+    func testExtractAtprotoSigningKeyStrictSelection() throws {
+        let p256Key = try P256.Signing.PrivateKey(rawRepresentation: TestCARFixtureHelper.privateKeyRaw)
+        let p256Multikey = "z" + Base58BTCEncoder.encode(Data([0x80, 0x24]) + p256Key.publicKey.compressedRepresentation)
+
+        let secpKey = try K256Keypair(rawRepresentation: TestCARFixtureHelper.secp256k1PrivateRaw)
+        let secpMultikey = "did:key:z" + Base58BTCEncoder.encode(Data([0xe7, 0x01]) + secpKey.publicKey.compressedRepresentation)
+
+        // 1. Exact #atproto (P-256) succeeds
+        let docP256 = DIDDocument(
+            context: ["https://www.w3.org/ns/did/v1"],
+            id: TestCARFixtureHelper.authorDID,
+            alsoKnownAs: [],
+            verificationMethod: [
+                VerificationMethod(
+                    id: "\(TestCARFixtureHelper.authorDID)#atproto",
+                    type: "Multikey",
+                    controller: TestCARFixtureHelper.authorDID,
+                    publicKeyMultibase: p256Multikey
+                )
+            ],
+            service: []
+        )
+        let resolvedP256 = try RepoVerifier.extractAtprotoSigningKey(from: docP256, expectedDID: TestCARFixtureHelper.authorDID)
+        #expect(resolvedP256.signingKey == .p256(p256Key.publicKey))
+        #expect(resolvedP256.publicKeyMultibase == p256Multikey)
+
+        // 2. Relative #atproto with did:key: prefix (secp256k1) succeeds
+        let docSecp = DIDDocument(
+            context: ["https://www.w3.org/ns/did/v1"],
+            id: TestCARFixtureHelper.authorDID,
+            alsoKnownAs: [],
+            verificationMethod: [
+                VerificationMethod(
+                    id: "#atproto",
+                    type: "Multikey",
+                    controller: TestCARFixtureHelper.authorDID,
+                    publicKeyMultibase: secpMultikey
+                )
+            ],
+            service: []
+        )
+        let resolvedSecp = try RepoVerifier.extractAtprotoSigningKey(from: docSecp, expectedDID: TestCARFixtureHelper.authorDID)
+        #expect(resolvedSecp.signingKey == .secp256k1PublicKey(secpKey.publicKey.compressedRepresentation))
+        #expect(!resolvedSecp.publicKeyMultibase.hasPrefix("did:key:"))
+
+        // 3. Document with only #atproto_space MUST fail for public #atproto key extraction
+        let docSpaceOnly = DIDDocument(
+            context: ["https://www.w3.org/ns/did/v1"],
+            id: TestCARFixtureHelper.authorDID,
+            alsoKnownAs: [],
+            verificationMethod: [
+                VerificationMethod(
+                    id: "\(TestCARFixtureHelper.authorDID)#atproto_space",
+                    type: "Multikey",
+                    controller: TestCARFixtureHelper.authorDID,
+                    publicKeyMultibase: p256Multikey
+                )
+            ],
+            service: []
+        )
+        #expect(throws: RepoVerifierError.missingAtprotoVerificationMethod(TestCARFixtureHelper.authorDID)) {
+            try RepoVerifier.extractAtprotoSigningKey(from: docSpaceOnly, expectedDID: TestCARFixtureHelper.authorDID)
+        }
+
+        // 4. DID document with mismatched id MUST fail
+        #expect(throws: RepoVerifierError.didDocumentMismatch(expected: "did:plc:other", actual: TestCARFixtureHelper.authorDID)) {
+            try RepoVerifier.extractAtprotoSigningKey(from: docP256, expectedDID: "did:plc:other")
+        }
+    }
+
+    @Test("RepoVerifier verifies valid P-256 and secp256k1 ATProto v3 commits and rejects tampered, wrong-key, wrong-version, and high-S signatures")
+    func testVerifyPublicV3CommitSignatures() throws {
+        let did = TestCARFixtureHelper.authorDID
+        let rev = TestCARFixtureHelper.revision
+        let dataCID = CID.fromDAGCBOR(Data([0xa1, 0x61, 0x65, 0x80]))
+        let prevCID = CID.fromDAGCBOR(Data([0xa1, 0x61, 0x61, 0x01]))
+
+        let p256Private = try P256.Signing.PrivateKey(rawRepresentation: TestCARFixtureHelper.privateKeyRaw)
+        let p256AuthorKey = AuthorSigningKey.p256(p256Private.publicKey)
+
+        // 1. Valid P-256 commit with prev: NSNull()
+        let unsignedWithNullPrev = RepoVerifier.encodeUnsignedV3Commit(
+            did: did,
+            data: dataCID,
+            rev: rev,
+            prev: nil,
+            includeNullPrev: true
+        )
+        let p256Sig = try P256WireSignature.sign(unsignedWithNullPrev, using: p256Private)
+        let validP256Commit: [String: Any] = [
+            "did": did,
+            "version": 3,
+            "data": dataCID,
+            "rev": rev,
+            "prev": NSNull(),
+            "sig": p256Sig,
+        ]
+        let verifiedP256 = try RepoVerifier.verifyPublicV3Commit(
+            validP256Commit,
+            expectedDID: did,
+            signingKey: p256AuthorKey
+        )
+        #expect(verifiedP256.did == did)
+        #expect(verifiedP256.rev == rev)
+        #expect(verifiedP256.dataCID == dataCID)
+
+        // 2. Valid P-256 commit with prev: CID
+        let unsignedWithPrevCID = RepoVerifier.encodeUnsignedV3Commit(
+            did: did,
+            data: dataCID,
+            rev: rev,
+            prev: prevCID,
+            includeNullPrev: false
+        )
+        let prevSig = try P256WireSignature.sign(unsignedWithPrevCID, using: p256Private)
+        let validPrevCommit: [String: Any] = [
+            "did": did,
+            "version": 3,
+            "data": dataCID,
+            "rev": rev,
+            "prev": prevCID,
+            "sig": prevSig,
+        ]
+        _ = try RepoVerifier.verifyPublicV3Commit(validPrevCommit, expectedDID: did, signingKey: p256AuthorKey)
+
+        // 3. Valid secp256k1 commit
+        let secpPrivate = try K256Keypair(rawRepresentation: TestCARFixtureHelper.secp256k1PrivateRaw)
+        let secpAuthorKey = AuthorSigningKey.secp256k1PublicKey(secpPrivate.publicKey.compressedRepresentation)
+        let secpSig = try secpPrivate.sign(unsignedWithNullPrev)
+        let validSecpCommit: [String: Any] = [
+            "did": did,
+            "version": 3,
+            "data": dataCID,
+            "rev": rev,
+            "prev": NSNull(),
+            "sig": secpSig,
+        ]
+        let verifiedSecp = try RepoVerifier.verifyPublicV3Commit(
+            validSecpCommit,
+            expectedDID: did,
+            signingKey: secpAuthorKey
+        )
+        #expect(verifiedSecp.rev == rev)
+
+        // 4. Tampered signature fails
+        var tamperedSig = p256Sig
+        tamperedSig[0] ^= 0xff
+        var tamperedCommit = validP256Commit
+        tamperedCommit["sig"] = tamperedSig
+        #expect(throws: RepoVerifierError.invalidCommitSignature) {
+            try RepoVerifier.verifyPublicV3Commit(tamperedCommit, expectedDID: did, signingKey: p256AuthorKey)
+        }
+
+        // 5. Wrong signing key fails
+        let wrongKey = AuthorSigningKey.p256(P256.Signing.PrivateKey().publicKey)
+        #expect(throws: RepoVerifierError.invalidCommitSignature) {
+            try RepoVerifier.verifyPublicV3Commit(validP256Commit, expectedDID: did, signingKey: wrongKey)
+        }
+
+        // 6. Missing sig fails
+        var unsignedCommit = validP256Commit
+        unsignedCommit.removeValue(forKey: "sig")
+        #expect(throws: RepoVerifierError.self) {
+            try RepoVerifier.verifyPublicV3Commit(unsignedCommit, expectedDID: did, signingKey: p256AuthorKey)
+        }
+
+        // 7. Wrong version fails (version == 2 or Bool)
+        var wrongVersionCommit = validP256Commit
+        wrongVersionCommit["version"] = 2
+        #expect(throws: RepoVerifierError.self) {
+            try RepoVerifier.verifyPublicV3Commit(wrongVersionCommit, expectedDID: did, signingKey: p256AuthorKey)
+        }
+
+        // 8. Non-canonical high-S secp256k1 signature (s' = n - s) is rejected
+        let secpOrderN: [UInt8] = [
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
+            0xba, 0xae, 0xdc, 0xe6, 0xaf, 0x48, 0xa0, 0x3b,
+            0xbf, 0xd2, 0x5e, 0x8c, 0xd0, 0x36, 0x41, 0x41,
+        ]
+        let highSSecpSig = Data(secpSig.prefix(32)) + subtractBigEndian(secpOrderN, Array(secpSig.suffix(32)))
+        var highSSecpCommit = validSecpCommit
+        highSSecpCommit["sig"] = highSSecpSig
+        #expect(throws: RepoVerifierError.invalidCommitSignature) {
+            try RepoVerifier.verifyPublicV3Commit(highSSecpCommit, expectedDID: did, signingKey: secpAuthorKey)
+        }
+
+        // 9. Non-canonical high-S P-256 signature (s' = n - s) is rejected
+        let p256OrderN: [UInt8] = [
+            0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xbc, 0xe6, 0xfa, 0xad, 0xa7, 0x17, 0x9e, 0x84,
+            0xf3, 0xb9, 0xca, 0xc2, 0xfc, 0x63, 0x25, 0x51,
+        ]
+        let highSP256Sig = Data(p256Sig.prefix(32)) + subtractBigEndian(p256OrderN, Array(p256Sig.suffix(32)))
+        var highSP256Commit = validP256Commit
+        highSP256Commit["sig"] = highSP256Sig
+        #expect(throws: RepoVerifierError.invalidCommitSignature) {
+            try RepoVerifier.verifyPublicV3Commit(highSP256Commit, expectedDID: did, signingKey: p256AuthorKey)
+        }
+    }
+
+    private func subtractBigEndian(_ a: [UInt8], _ b: [UInt8]) -> Data {
+        var result = [UInt8](repeating: 0, count: a.count)
+        var borrow = 0
+        for i in stride(from: a.count - 1, through: 0, by: -1) {
+            let diff = Int(a[i]) - Int(b[i]) - borrow
+            if diff < 0 {
+                result[i] = UInt8(diff + 256)
+                borrow = 1
+            } else {
+                result[i] = UInt8(diff)
+                borrow = 0
+            }
+        }
+        return Data(result)
     }
 }
 
