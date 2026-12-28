@@ -75,13 +75,14 @@ struct DriveUsage: Equatable, Sendable {
     private(set) var fileCount = 0
     private(set) var previousCount = 0
     private(set) var trashCount = 0
-    private(set) var distinctBytes: Int64 = 0
+    /// Nil when the drive keeps its block lists to itself.
+    private(set) var distinctBytes: Int64?
     private(set) var currentItems: [DriveUsageEntry] = []
     private(set) var previousItems: [DriveUsageEntry] = []
     private(set) var trashItems: [DriveUsageEntry] = []
 
     var total: Int64 { currentBytes + previousBytes + trashBytes }
-    var sharedBytes: Int64 { total - distinctBytes }
+    var sharedBytes: Int64? { distinctBytes.map { total - $0 } }
     var largest: [DriveItem] { currentItems.map(\.item) }
 
     func bytes(for category: DriveUsageCategory) -> Int64 {
@@ -152,7 +153,7 @@ struct DriveUsage: Equatable, Sendable {
         result.currentItems = currentEntries.sorted(by: rank)
         result.previousItems = previousEntries.sorted(by: rank)
         result.trashItems = trashEntries.sorted(by: rank)
-        result.distinctBytes = try catalog.blockSizes().values.reduce(0) { $0 + Int64($1) }
+        if catalog.isListed { result.distinctBytes = try catalog.blocks().values.reduce(0) { $0 + Int64($1.size) } }
         return result
     }
 }
@@ -199,6 +200,7 @@ struct DriveStorageLensView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onExitCommand { close() }
+        .confirmsDeletion(model)
         .confirmationDialog("Empty Trash?", isPresented: $confirmEmptyTrash, titleVisibility: .visible) {
             Button("Empty Trash", role: .destructive) { model.emptyTrash() }
             Button("Cancel", role: .cancel) {}
@@ -235,6 +237,19 @@ struct DriveStorageLensView: View {
             }
 
             Spacer(minLength: 12)
+
+            if model.canDelete {
+                Menu("Remove Old Versions") {
+                    ForEach([30, 90, 365], id: \.self) { days in
+                        let old = model.versions(olderThan: days)
+                        Button("Older than \(DriveDeletion.age(days)): \(DriveDeletion.versions(old.count, old.bytes))") {
+                            model.deletion = .versions(days: days, old)
+                        }
+                        .disabled(old.count == 0)
+                    }
+                }
+                .fixedSize()
+            }
 
             VStack(alignment: .trailing, spacing: 2) {
                 HStack(spacing: 8) {
@@ -403,13 +418,15 @@ struct DriveStorageLensView: View {
 
     private var deduplicationNote: some View {
         HStack(spacing: 6) {
-            Text("Unique content · \(DriveUsage.formatSize(usage.distinctBytes))")
-                .fontWeight(.medium)
-                .monospacedDigit()
-            if usage.sharedBytes > 0 {
+            if let distinct = usage.distinctBytes {
+                Text("Unique content · \(DriveUsage.formatSize(distinct))")
+                    .fontWeight(.medium)
+                    .monospacedDigit()
+            }
+            if let shared = usage.sharedBytes, shared > 0 {
                 Text("·")
                     .foregroundStyle(.tertiary)
-                Text("Repeated data counted once · \(DriveUsage.formatSize(usage.sharedBytes))")
+                Text("Repeated data counted once · \(DriveUsage.formatSize(shared))")
                     .monospacedDigit()
             }
             Spacer(minLength: 8)

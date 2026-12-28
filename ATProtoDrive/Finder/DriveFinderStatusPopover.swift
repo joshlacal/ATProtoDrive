@@ -67,7 +67,7 @@ struct DriveFinderStatusPopover: View {
                     Divider()
                     Text(error)
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(effectiveState == .limited ? Color.secondary : Color.red)
                         .textSelection(.enabled)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
@@ -402,7 +402,7 @@ struct DriveFinderStatusPopover: View {
         switch state {
         case .upToDate: .green
         case .syncing, .pendingUpload: .accentColor
-        case .offline, .paused: .secondary
+        case .offline, .limited, .paused: .secondary
         case .conflict, .vaultLocked, .authRequired: .orange
         case .error: .red
         }

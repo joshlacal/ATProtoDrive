@@ -159,7 +159,11 @@ extension DriveWorkspace {
         } isTargeted: { dropTarget = $0 }
         .focusedValue(\.driveOpen, openSelection)
         .onDeleteCommand {
-            guard !searching, !model.readOnly, !model.selection.isEmpty, model.query.section != .trash else { return }
+            guard !searching, !model.readOnly, !model.selection.isEmpty else { return }
+            guard model.query.section != .trash else {
+                if model.canDelete, model.busy == nil { model.deletion = .items(model.selection) }
+                return
+            }
             model.trashOrRestore()
         }
         .onKeyPress(.space) {
@@ -440,7 +444,7 @@ extension DriveWorkspace {
                     ProgressView(value: Double(job.bytesCompleted), total: Double(total)).frame(width: 100)
                     Text(ByteCountFormatter.string(fromByteCount: job.bytesCompleted, countStyle: .file))
                 } else { ProgressView().controlSize(.small) }
-                Text(busy + "…")
+                Text(model.waitingLabel ?? busy + "…")
                 Button("Cancel") { model.cancel() }.buttonStyle(.link)
             } else {
                 if !compactControls || model.selection.isEmpty {
@@ -594,6 +598,7 @@ private struct DriveFinderStatusButton: View {
             pendingCount > 0 ? "Pending · \(pendingCount)" : "Pending"
         case .syncing:
             pendingCount > 0 ? "Syncing · \(pendingCount) pending" : "Syncing"
+        case .limited: "Waiting for server"
         case .paused: "Sync paused"
         case .offline: "Offline"
         case .error: "Sync error"
@@ -606,7 +611,7 @@ private struct DriveFinderStatusButton: View {
         case .conflict, .vaultLocked, .authRequired: .orange
         case .error: .red
         case .syncing, .pendingUpload: .accentColor
-        case .upToDate, .offline, .paused, .none: .secondary
+        case .upToDate, .offline, .limited, .paused, .none: .secondary
         }
     }
 }

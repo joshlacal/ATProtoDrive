@@ -61,6 +61,10 @@ public final class AccountStore {
             self.credentials = credentials
             self.authMode = authMode
         }
+
+        func canUpload() async -> Bool {
+            DriveSharedAuthClient.canUpload(await client.getGrantedScopes(for: id))
+        }
     }
 
     struct PersistedAccount: Codable {
@@ -81,7 +85,7 @@ public final class AccountStore {
     nonisolated public static let publicClientId = "https://atprotodrive.catbird.blue/public-client-metadata.json"
     nonisolated public static let cabBackendURL = URL(string: "https://atprotodrive.catbird.blue")!
     nonisolated public static let redirectUri = "blue.catbird.atprotodrive:/callback"
-    nonisolated public static let scope = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete"
+    nonisolated public static let scope = DriveSharedAuthClient.scope
 
     private static let userDefaultsKey = "blue.catbird.atprotodrive.accounts"
     private let userDefaults: UserDefaults
@@ -105,6 +109,13 @@ public final class AccountStore {
     public func account(for did: String) -> Account? {
         accounts.first(where: { $0.id == did })
     }
+
+    /// False for an account that signed in before Drive asked to upload. Reconnecting adds the permission.
+    func canUpload(_ did: String) async -> Bool {
+        guard let account = account(for: did) else { return false }
+        return await account.canUpload()
+    }
+
     /// Resolves the specific owning account for a given space item.
     /// If the owning account is not present in `accounts`, returns `nil` (never falls back to another account).
     nonisolated public static func resolveDetailAccount(for space: SpaceItem, in accounts: [Account]) -> Account? {
@@ -366,9 +377,7 @@ public final class AccountStore {
         }
         userDefaults.removeObject(forKey: SpaceListModel.customSpacesKey(for: id))
         if userDefaults === UserDefaults.standard && !DriveSharedContainer.isTestingOrFixtureEnvironment() {
-            if let ref = try? SpaceRef(spaceDID: id, spaceType: SpaceDriveStorage.personalType, skey: "self") {
-                try? KeychainDriveVaultKeyStore().removeRecoveryCode(for: ref.uriString())
-            }
+            DriveLocator.forgetCodes(for: id, in: KeychainDriveVaultKeyStore())
         }
         savePersistedAccounts()
         await onAccountRemoved?(id)

@@ -254,7 +254,7 @@ struct DriveSpaceTests {
             func reset() { lock.withLock { values.removeAll() } }
         }
 
-        actor TrackedStorage: DriveStorage {
+        actor TrackedStorage: DriveBlockStorage {
             private let inner: SpaceDriveStorage
             private var delayByKey: [String: Duration] = [:]
             private var defaultDelay: Duration = .milliseconds(25)
@@ -270,8 +270,12 @@ struct DriveSpaceTests {
             func stats() -> (peakGets: Int, peakPuts: Int) { (peakGets, peakPuts) }
 
             func load() async throws -> DriveCatalog { try await inner.load() }
-            func commit(_ catalog: DriveCatalog, replacing revision: Int) async throws {
-                try await inner.commit(catalog, replacing: revision)
+            func holds(_ key: String) async -> Bool { await inner.holds(key) }
+            func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                        progress: @escaping DriveProgress) async throws -> DriveCatalog {
+                try await storeContents(of: catalog, replacing: before, from: source, progress: progress)
+                try await inner.commit(catalog, replacing: before.revision)
+                return catalog
             }
 
             func put(_ data: Data, key: String) async throws {
@@ -397,7 +401,7 @@ struct DriveSpaceTests {
     }
 
     @Test func cancellingActiveMultiBlockTransferStopsQueuedBlocksAndPropagatesCancellation() async throws {
-        actor GatedStorage: DriveStorage {
+        actor GatedStorage: DriveBlockStorage {
             private let inner: SpaceDriveStorage
             private var started = 0
             private var waitContinuation: CheckedContinuation<Void, Never>?
@@ -418,8 +422,12 @@ struct DriveSpaceTests {
             func startedCount() -> Int { started }
 
             func load() async throws -> DriveCatalog { try await inner.load() }
-            func commit(_ catalog: DriveCatalog, replacing revision: Int) async throws {
-                try await inner.commit(catalog, replacing: revision)
+            func holds(_ key: String) async -> Bool { await inner.holds(key) }
+            func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                        progress: @escaping DriveProgress) async throws -> DriveCatalog {
+                try await storeContents(of: catalog, replacing: before, from: source, progress: progress)
+                try await inner.commit(catalog, replacing: before.revision)
+                return catalog
             }
             func get(_ key: String) async throws -> Data { try await inner.get(key) }
 
