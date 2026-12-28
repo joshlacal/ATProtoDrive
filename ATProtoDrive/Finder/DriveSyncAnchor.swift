@@ -180,6 +180,10 @@ actor DriveDomainStateStore {
         return snapshots.first(where: { $0.generation == generation })?.items
     }
 
+    func hasSnapshot(forGeneration generation: Int, stateVersion: Int) -> Bool {
+        reloadFromDisk().snapshots.contains { $0.generation == generation && $0.stateVersion == stateVersion }
+    }
+
     func hideInFinderTrash(id: UUID, trashedAt: Date) throws {
         var state = reloadFromDisk()
         if state.finderHiddenTrash[id] == trashedAt { return }
@@ -221,7 +225,8 @@ actor DriveDomainStateStore {
         return Set(state.finderHiddenTrash.keys)
     }
 
-    func isHidden(item: DriveItem, hiddenIDs: Set<UUID>, in catalog: DriveCatalog) -> Bool {
+    nonisolated func isHidden(item: DriveItem, hiddenIDs: Set<UUID>, in catalog: DriveCatalog) -> Bool {
+        guard !hiddenIDs.isEmpty else { return false }
         if hiddenIDs.contains(item.id) { return true }
         return catalog.ancestors(of: item).contains { hiddenIDs.contains($0.id) }
     }

@@ -44,6 +44,8 @@ public final class BlobInventoryStore {
     private let recordService: any PublicRepositoryServing
     private let index = BlobReferenceIndex()
     private let pageLimit: Int
+    private let maxConcurrentCollections: Int
+    private let referenceProgressInterval: Duration
     private var completedCursors = Set<String>()
     private var retryCursor: String?
     private var generation = 0
@@ -56,13 +58,17 @@ public final class BlobInventoryStore {
         repository: ResolvedRepository,
         blobService: any PublicBlobServing,
         recordService: any PublicRepositoryServing,
-        pageLimit: Int = 1_000
+        pageLimit: Int = 1_000,
+        maxConcurrentCollections: Int = PublicRecordInventoryScanner.defaultMaxConcurrentCollections,
+        referenceProgressInterval: Duration = PublicRecordInventoryScanner.defaultProgressInterval
     ) {
         precondition((1 ... 1_000).contains(pageLimit))
         self.repository = repository
         self.blobService = blobService
         self.recordService = recordService
         self.pageLimit = pageLimit
+        self.maxConcurrentCollections = max(1, maxConcurrentCollections)
+        self.referenceProgressInterval = referenceProgressInterval
     }
 
     public func reload() async {
@@ -129,14 +135,21 @@ public final class BlobInventoryStore {
         isScanningReferences = true
         referenceFailure = nil
         referenceProgress = .init()
-        let scanner = PublicRecordInventoryScanner(service: recordService)
+        let scanner = PublicRecordInventoryScanner(
+            service: recordService,
+            maxConcurrentCollections: maxConcurrentCollections,
+            progressInterval: referenceProgressInterval
+        )
         let task = Task { [repository, index] in
             do {
                 _ = try await scanner.scan(repository: repository, index: index) { progress in
                     await MainActor.run {
                         guard self.generation == requestGeneration,
-                              self.scanGeneration == requestScanGeneration else { return }
-                        self.referenceProgress = progress
+                              self.scanGeneration == requestScanGeneration,
+                              !Task.isCancelled else { return }
+                        if self.referenceProgress != progress {
+                            self.referenceProgress = progress
+                        }
                     }
                 }
                 let occurrences = await index.references(in: repository.scope)

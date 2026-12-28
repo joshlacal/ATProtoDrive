@@ -31,7 +31,42 @@ enum DriveMarkdownLinkPolicy {
     }
 }
 
+enum DriveRenderedMarkdownBlock: Equatable, Sendable {
+    case heading(level: Int, text: AttributedString)
+    case paragraph(AttributedString)
+    case bulletList([AttributedString])
+    case orderedList([AttributedString])
+    case codeBlock(language: String?, code: String)
+    case blockquote(AttributedString)
+    case thematicBreak
+}
+
 enum DriveMarkdownParser {
+    static func parseRendered(_ source: String) -> [DriveRenderedMarkdownBlock] {
+        render(parse(source))
+    }
+
+    static func render(_ blocks: [DriveMarkdownBlock]) -> [DriveRenderedMarkdownBlock] {
+        blocks.map { block in
+            switch block {
+            case .heading(let level, let text):
+                .heading(level: level, text: inlineMarkdown(text))
+            case .paragraph(let text):
+                .paragraph(inlineMarkdown(text))
+            case .bulletList(let items):
+                .bulletList(items.map(inlineMarkdown))
+            case .orderedList(let items):
+                .orderedList(items.map(inlineMarkdown))
+            case .codeBlock(let language, let code):
+                .codeBlock(language: language, code: code)
+            case .blockquote(let text):
+                .blockquote(inlineMarkdown(text))
+            case .thematicBreak:
+                .thematicBreak
+            }
+        }
+    }
+
     static func inlineAttributedString(_ raw: String) -> AttributedString? {
         guard var attributed = try? AttributedString(
             markdown: raw,
@@ -49,6 +84,10 @@ enum DriveMarkdownParser {
             attributed[range].link = nil
         }
         return attributed
+    }
+
+    private static func inlineMarkdown(_ raw: String) -> AttributedString {
+        inlineAttributedString(raw) ?? AttributedString(raw)
     }
 
     static func parse(_ source: String) -> [DriveMarkdownBlock] {
@@ -199,6 +238,15 @@ enum DriveJSONNodeKind: Sendable, Equatable {
     case null
 }
 
+struct DriveJSONVisibleRow: Identifiable, Sendable, Equatable {
+    let node: DriveJSONNode
+    let depth: Int
+    let isExpandable: Bool
+    let isExpanded: Bool
+
+    var id: String { node.id }
+}
+
 struct DriveJSONNode: Identifiable, Sendable, Equatable {
     let id: String
     let key: String?
@@ -212,10 +260,44 @@ struct DriveJSONNode: Identifiable, Sendable, Equatable {
             return nil
         }
     }
+
+    func flattenedVisible(expanded: Set<String>) -> [DriveJSONVisibleRow] {
+        var rows: [DriveJSONVisibleRow] = []
+        func visit(_ node: DriveJSONNode, depth: Int) {
+            let children = node.children
+            let isExpandable = !(children?.isEmpty ?? true)
+            let isExpanded = isExpandable && expanded.contains(node.id)
+            rows.append(DriveJSONVisibleRow(
+                node: node,
+                depth: depth,
+                isExpandable: isExpandable,
+                isExpanded: isExpanded
+            ))
+            if isExpanded, let children {
+                for child in children {
+                    visit(child, depth: depth + 1)
+                }
+            }
+        }
+        visit(self, depth: 0)
+        return rows
+    }
+}
+
+enum DriveJSONPreviewMode: String, Hashable, Sendable, CaseIterable, Identifiable {
+    case tree = "Tree"
+    case formatted = "Formatted"
+    var id: Self { self }
 }
 
 enum DriveJSONPreviewResult: Sendable, Equatable {
     case valid(prettyText: String, root: DriveJSONNode)
+    case invalid(message: String)
+}
+
+enum DriveJSONModePreviewResult: Sendable, Equatable {
+    case tree(DriveJSONNode)
+    case formatted(String)
     case invalid(message: String)
 }
 
@@ -230,18 +312,48 @@ enum DriveJSONFormatter {
         }
         do {
             let object = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
-            let prettyData: Data
-            if JSONSerialization.isValidJSONObject(object) {
-                prettyData = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
-            } else {
-                prettyData = data
-            }
-            let pretty = String(decoding: prettyData, as: UTF8.self)
+            let pretty = try formatPretty(object: object, fallbackData: data)
             let root = buildNode(from: object, key: nil, path: "$")
             return .valid(prettyText: pretty, root: root)
         } catch {
             return .invalid(message: error.localizedDescription)
         }
+    }
+
+    static func parse(_ source: String, mode: DriveJSONPreviewMode) -> DriveJSONModePreviewResult {
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return .invalid(message: "Empty JSON document")
+        }
+        guard let data = source.data(using: .utf8) else {
+            return .invalid(message: "Invalid UTF-8 text")
+        }
+        do {
+            let object = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+            switch mode {
+            case .tree:
+                let root = buildNode(from: object, key: nil, path: "$")
+                return .tree(root)
+            case .formatted:
+                let pretty = try formatPretty(object: object, fallbackData: data)
+                return .formatted(pretty)
+            }
+        } catch {
+            return .invalid(message: error.localizedDescription)
+        }
+    }
+
+    private static func formatPretty(object: Any, fallbackData: Data) throws -> String {
+        let prettyData: Data
+        if JSONSerialization.isValidJSONObject(object) {
+            prettyData = try JSONSerialization.data(
+                withJSONObject: object,
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            )
+        } else {
+            prettyData = fallbackData
+        }
+        return String(decoding: prettyData, as: UTF8.self)
     }
 
     private static func buildNode(from value: Any, key: String?, path: String) -> DriveJSONNode {
@@ -275,12 +387,13 @@ enum DriveJSONFormatter {
 
 private enum DriveStudioDiffState: Equatable {
     case clean
+    case loading
     case ready(insertions: Int, removals: Int, rows: [DriveTextChanges.Row], changedBlocks: [Int], whitespaceOnly: Bool, hasSpacingEdits: Bool)
     case tooComplex
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         switch (lhs, rhs) {
-        case (.clean, .clean), (.tooComplex, .tooComplex):
+        case (.clean, .clean), (.loading, .loading), (.tooComplex, .tooComplex):
             return true
         case (.ready(let li, let lr, let lrows, _, _, _), .ready(let ri, let rr, let rrows, _, _, _)):
             return li == ri && lr == rr && lrows.count == rrows.count
@@ -306,6 +419,7 @@ struct DriveDocumentStudio: View {
     @State private var viewport = DriveFindViewport.Target()
     @State private var names = DriveNameLookup()
     @State private var diffState: DriveStudioDiffState = .clean
+    @State private var lastDiffShown = false
     @FocusState private var focus: Field?
 
     private enum Field { case name, body, find }
@@ -320,11 +434,6 @@ struct DriveDocumentStudio: View {
 
     private var isJSON: Bool {
         fileExtension == "json"
-    }
-
-    private var lineCount: Int {
-        guard !draft.text.isEmpty else { return 1 }
-        return draft.text.reduce(1) { $0 + ($1 == "\n" ? 1 : 0) }
     }
 
     init(model: DriveBrowser, draft: DriveTextDraft, isExpanded: Binding<Bool>, onClose: @escaping () -> Void) {
@@ -420,16 +529,28 @@ struct DriveDocumentStudio: View {
                 find(backwards: action == .previous)
             }
         }
-        .task(id: DiffTaskKey(original: draft.original, current: draft.text)) {
-            guard draft.item != nil else {
+        .task(id: DiffTaskKey(
+            draftID: ObjectIdentifier(draft),
+            textRevision: draft.textRevision,
+            savedRevision: draft.savedRevision,
+            showingDiff: showingDiff
+        )) {
+            guard showingDiff else {
+                lastDiffShown = false
                 diffState = .clean
                 return
             }
-            if draft.text.utf8.elementsEqual(draft.original.utf8) {
+            let openedDiff = !lastDiffShown
+            lastDiffShown = true
+            guard draft.item != nil, draft.hasTextChanges else {
                 diffState = .clean
                 return
             }
-            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            if openedDiff {
+                diffState = .loading
+            } else {
+                do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            }
             let previous = draft.original
             let current = draft.text
             let computed = await Task.detached(priority: .utility) { () -> DriveStudioDiffState in
@@ -455,8 +576,10 @@ struct DriveDocumentStudio: View {
     }
 
     private struct DiffTaskKey: Equatable {
-        let original: String
-        let current: String
+        let draftID: ObjectIdentifier
+        let textRevision: Int
+        let savedRevision: Int
+        let showingDiff: Bool
     }
 
     // MARK: - Header
@@ -670,7 +793,8 @@ struct DriveDocumentStudio: View {
                         .frame(width: 1)
                         .accessibilityHidden(true)
                     DriveDocumentPreviewPane(
-                        text: draft.text,
+                        draft: draft,
+                        textRevision: draft.textRevision,
                         fileExtension: fileExtension,
                         isMarkdown: isMarkdown,
                         isJSON: isJSON
@@ -679,7 +803,8 @@ struct DriveDocumentStudio: View {
                 }
             case .preview:
                 DriveDocumentPreviewPane(
-                    text: draft.text,
+                    draft: draft,
+                    textRevision: draft.textRevision,
                     fileExtension: fileExtension,
                     isMarkdown: isMarkdown,
                     isJSON: isJSON
@@ -719,7 +844,7 @@ struct DriveDocumentStudio: View {
             Text("\(draft.text.utf8.count.formatted()) bytes · UTF-8")
                 .monospacedDigit()
             Text("·")
-            Text(lineCount == 1 ? "1 line" : "\(lineCount.formatted()) lines")
+            Text(draft.lineCount == 1 ? "1 line" : "\(draft.lineCount.formatted()) lines")
                 .monospacedDigit()
             if let item = draft.item {
                 Text("·")
@@ -735,10 +860,18 @@ struct DriveDocumentStudio: View {
                     ProgressView().controlSize(.mini)
                     Text(busy + "…")
                 }
+            } else if !showingDiff {
+                if draft.item == nil {
+                    Text("Unsaved draft")
+                } else {
+                    Text(draft.changed ? "Modified from saved version" : "No changes from saved version")
+                }
             } else {
                 switch diffState {
                 case .clean:
                     Text(draft.item == nil ? "Unsaved draft" : "No changes from saved version")
+                case .loading:
+                    Text("Comparing changes…")
                 case .tooComplex:
                     Text(draft.changed ? "Modified (diff unavailable)" : "No changes from saved version")
                 case .ready(let insertions, let removals, _, _, _, _):
@@ -786,6 +919,10 @@ private struct DriveInlineDiffView: View {
                 systemImage: "equal.circle",
                 description: Text("Edit the document to compare line-by-line changes against the last saved version.")
             )
+        case .loading:
+            ProgressView("Comparing changes…")
+                .controlSize(.small)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .tooComplex:
             ContentUnavailableView(
                 "Too much text to diff inline",
@@ -854,40 +991,57 @@ private struct DriveInlineDiffView: View {
 // MARK: - Rendered Preview Pane (Markdown, JSON, Plain Text)
 
 private struct DriveDocumentPreviewPane: View {
-    let text: String
+    let draft: DriveTextDraft
+    let textRevision: Int
     let fileExtension: String
     let isMarkdown: Bool
     let isJSON: Bool
 
-    @State private var markdownBlocks: [DriveMarkdownBlock] = []
-    @State private var jsonResult: DriveJSONPreviewResult?
-    @State private var jsonTreeMode = true
+    @State private var markdownBlocks: [DriveRenderedMarkdownBlock] = []
+    @State private var lastMarkdownKey: PreviewRevisionKey?
+    @State private var jsonMode: DriveJSONPreviewMode = .tree
+    @State private var jsonResult: DriveJSONModePreviewResult?
+    @State private var lastJSONKey: PreviewRevisionKey?
+    @State private var expandedJSONNodes: Set<String> = ["$"]
+    @State private var plainText: String?
+    @State private var lastPlainTextKey: PreviewRevisionKey?
+
+    private struct PreviewRevisionKey: Equatable {
+        let draftID: ObjectIdentifier
+        let revision: Int
+    }
+
+    private struct JSONTaskKey: Equatable {
+        let draftID: ObjectIdentifier
+        let revision: Int
+        let mode: DriveJSONPreviewMode
+    }
+
+    private var revisionKey: PreviewRevisionKey {
+        PreviewRevisionKey(draftID: ObjectIdentifier(draft), revision: textRevision)
+    }
 
     var body: some View {
         Group {
             if isMarkdown {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(Array(markdownBlocks.enumerated()), id: \.offset) { _, block in
-                            markdownBlockView(block)
+                DriveMarkdownPreviewBody(blocks: markdownBlocks)
+                    .task(id: revisionKey) {
+                        let key = revisionKey
+                        let shouldDebounce = lastMarkdownKey?.draftID == key.draftID && lastMarkdownKey != nil
+                        if lastMarkdownKey?.draftID != key.draftID {
+                            markdownBlocks = []
                         }
+                        if shouldDebounce {
+                            do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                        }
+                        let source = draft.text
+                        let parsed = await Task.detached(priority: .userInitiated) {
+                            DriveMarkdownParser.parseRendered(source)
+                        }.value
+                        guard !Task.isCancelled else { return }
+                        lastMarkdownKey = key
+                        markdownBlocks = parsed
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 24)
-                    .padding(.vertical, 20)
-                }
-                .environment(\.openURL, OpenURLAction { url in
-                    DriveMarkdownLinkPolicy.isAllowed(url) ? .systemAction : .discarded
-                })
-                .task(id: text) {
-                    let source = text
-                    do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
-                    let parsed = await Task.detached(priority: .userInitiated) {
-                        DriveMarkdownParser.parse(source)
-                    }.value
-                    guard !Task.isCancelled else { return }
-                    markdownBlocks = parsed
-                }
             } else if isJSON {
                 VStack(spacing: 0) {
                     HStack {
@@ -895,9 +1049,9 @@ private struct DriveDocumentPreviewPane: View {
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer(minLength: 0)
-                        Picker("JSON display", selection: $jsonTreeMode) {
-                            Text("Tree").tag(true)
-                            Text("Formatted").tag(false)
+                        Picker("JSON display", selection: $jsonMode) {
+                            Text("Tree").tag(DriveJSONPreviewMode.tree)
+                            Text("Formatted").tag(DriveJSONPreviewMode.formatted)
                         }
                         .pickerStyle(.segmented)
                         .labelsHidden()
@@ -908,68 +1062,94 @@ private struct DriveDocumentPreviewPane: View {
                     .padding(.vertical, 6)
                     .background(.quaternary.opacity(0.18))
                     Divider()
-                    ScrollView {
-                        switch jsonResult {
-                        case .none:
-                            ProgressView()
-                                .controlSize(.small)
-                                .padding(24)
-                        case .invalid(let message):
-                            VStack(alignment: .leading, spacing: 8) {
-                                Label("Invalid JSON", systemImage: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
-                                    .font(.headline)
-                                Text(message)
-                                    .font(.callout.monospaced())
-                                    .foregroundStyle(.secondary)
-                                    .textSelection(.enabled)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(20)
-                        case .valid(let prettyText, let root):
-                            if jsonTreeMode {
-                                DriveJSONTreeRow(node: root, initiallyExpanded: true)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(16)
-                            } else {
-                                Text(verbatim: prettyText)
-                                    .font(.system(.callout, design: .monospaced))
-                                    .textSelection(.enabled)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(16)
-                            }
-                        }
-                    }
+                    DriveJSONPreviewBody(
+                        mode: jsonMode,
+                        result: jsonResult,
+                        expanded: $expandedJSONNodes
+                    )
                 }
-                .task(id: text) {
-                    let source = text
-                    do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                .task(id: JSONTaskKey(draftID: ObjectIdentifier(draft), revision: textRevision, mode: jsonMode)) {
+                    let key = PreviewRevisionKey(draftID: ObjectIdentifier(draft), revision: textRevision)
+                    let mode = jsonMode
+                    let switchedDraft = lastJSONKey?.draftID != key.draftID
+                    let shouldDebounce = !switchedDraft && lastJSONKey != nil && lastJSONKey?.revision != key.revision
+                    if switchedDraft {
+                        jsonResult = nil
+                        expandedJSONNodes = ["$"]
+                    }
+                    if shouldDebounce {
+                        do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                    }
+                    let source = draft.text
                     let parsed = await Task.detached(priority: .userInitiated) {
-                        DriveJSONFormatter.parse(source)
+                        DriveJSONFormatter.parse(source, mode: mode)
                     }.value
                     guard !Task.isCancelled else { return }
+                    lastJSONKey = key
                     jsonResult = parsed
                 }
             } else {
-                ScrollView {
-                    Text(verbatim: text.isEmpty ? "Empty document" : text)
-                        .font(fileExtension == "txt" ? .body : .system(.callout, design: .monospaced))
-                        .foregroundStyle(text.isEmpty ? .secondary : .primary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(20)
+                DrivePlainTextPreviewBody(
+                    text: plainText ?? "",
+                    fileExtension: fileExtension
+                )
+                .task(id: revisionKey) {
+                    let key = revisionKey
+                    let shouldDebounce = lastPlainTextKey?.draftID == key.draftID && lastPlainTextKey != nil
+                    if shouldDebounce {
+                        do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                    }
+                    guard !Task.isCancelled else { return }
+                    lastPlainTextKey = key
+                    plainText = draft.text
                 }
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
     }
+}
+
+private struct DrivePlainTextPreviewBody: View {
+    let text: String
+    let fileExtension: String
+
+    var body: some View {
+        ScrollView {
+            Text(verbatim: text.isEmpty ? "Empty document" : text)
+                .font(fileExtension == "txt" ? .body : .system(.callout, design: .monospaced))
+                .foregroundStyle(text.isEmpty ? .secondary : .primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(20)
+        }
+    }
+}
+
+private struct DriveMarkdownPreviewBody: View {
+    let blocks: [DriveRenderedMarkdownBlock]
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 12) {
+                ForEach(blocks.indices, id: \.self) { index in
+                    markdownBlockView(blocks[index])
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 24)
+            .padding(.vertical, 20)
+        }
+        .environment(\.openURL, OpenURLAction { url in
+            DriveMarkdownLinkPolicy.isAllowed(url) ? .systemAction : .discarded
+        })
+    }
 
     @ViewBuilder
-    private func markdownBlockView(_ block: DriveMarkdownBlock) -> some View {
+    private func markdownBlockView(_ block: DriveRenderedMarkdownBlock) -> some View {
         switch block {
         case .heading(let level, let content):
             VStack(alignment: .leading, spacing: 6) {
-                inlineMarkdown(content)
+                Text(content)
                     .font(headingFont(for: level))
                     .fontWeight(.semibold)
                     .foregroundStyle(.primary)
@@ -980,18 +1160,18 @@ private struct DriveDocumentPreviewPane: View {
             .padding(.top, level == 1 ? 2 : 6)
 
         case .paragraph(let content):
-            inlineMarkdown(content)
+            Text(content)
                 .font(.body)
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
 
         case .bulletList(let items):
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(items.enumerated()), id: \.offset) { _, entry in
+                ForEach(items.indices, id: \.self) { index in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("•")
                             .foregroundStyle(.secondary)
-                        inlineMarkdown(entry)
+                        Text(items[index])
                             .font(.body)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
@@ -1002,12 +1182,12 @@ private struct DriveDocumentPreviewPane: View {
 
         case .orderedList(let items):
             VStack(alignment: .leading, spacing: 6) {
-                ForEach(Array(items.enumerated()), id: \.offset) { offset, entry in
+                ForEach(items.indices, id: \.self) { index in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("\(offset + 1).")
+                        Text("\(index + 1).")
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
-                        inlineMarkdown(entry)
+                        Text(items[index])
                             .font(.body)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
@@ -1039,7 +1219,7 @@ private struct DriveDocumentPreviewPane: View {
                 Rectangle()
                     .fill(.separator)
                     .frame(width: 3)
-                inlineMarkdown(content)
+                Text(content)
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
@@ -1060,67 +1240,90 @@ private struct DriveDocumentPreviewPane: View {
         default: .subheadline.weight(.semibold)
         }
     }
+}
 
-    private func inlineMarkdown(_ raw: String) -> Text {
-        if let attributed = DriveMarkdownParser.inlineAttributedString(raw) {
-            return Text(attributed)
+private struct DriveJSONPreviewBody: View {
+    let mode: DriveJSONPreviewMode
+    let result: DriveJSONModePreviewResult?
+    @Binding var expanded: Set<String>
+
+    var body: some View {
+        ScrollView {
+            switch (mode, result) {
+            case (_, .invalid(let message)):
+                VStack(alignment: .leading, spacing: 8) {
+                    Label("Invalid JSON", systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.headline)
+                    Text(message)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(20)
+            case (.tree, .tree(let root)):
+                DriveJSONTreeView(root: root, expanded: $expanded)
+            case (.formatted, .formatted(let prettyText)):
+                Text(verbatim: prettyText)
+                    .font(.system(.callout, design: .monospaced))
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+            default:
+                ProgressView()
+                    .controlSize(.small)
+                    .padding(24)
+            }
         }
-        return Text(verbatim: raw)
     }
 }
 
-private struct DriveJSONTreeRow: View {
-    let node: DriveJSONNode
-    @State private var expanded: Bool
-
-    init(node: DriveJSONNode, initiallyExpanded: Bool = false) {
-        self.node = node
-        _expanded = State(initialValue: initiallyExpanded)
-    }
+private struct DriveJSONTreeView: View {
+    let root: DriveJSONNode
+    @Binding var expanded: Set<String>
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            switch node.kind {
+        let rows = root.flattenedVisible(expanded: expanded)
+        LazyVStack(alignment: .leading, spacing: 3) {
+            ForEach(rows) { row in
+                DriveJSONVisibleRowView(row: row) {
+                    if expanded.contains(row.id) {
+                        expanded.remove(row.id)
+                    } else {
+                        expanded.insert(row.id)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(16)
+    }
+}
+
+private struct DriveJSONVisibleRowView: View {
+    let row: DriveJSONVisibleRow
+    let onToggle: () -> Void
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            if row.isExpandable {
+                Button(action: onToggle) {
+                    Image(systemName: row.isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 14, height: 16)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Spacer().frame(width: 14)
+            }
+
+            switch row.node.kind {
             case .object(let children):
-                DisclosureGroup(isExpanded: $expanded) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(children) { child in
-                            DriveJSONTreeRow(node: child)
-                        }
-                    }
-                    .padding(.leading, 14)
-                } label: {
-                    HStack(spacing: 6) {
-                        if let key = node.key {
-                            Text(verbatim: key)
-                                .foregroundStyle(.primary)
-                        }
-                        Text("{\(children.count)}")
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
-                    .font(.system(.callout, design: .monospaced))
-                }
+                containerLabel(badge: "{\(children.count)}")
             case .array(let children):
-                DisclosureGroup(isExpanded: $expanded) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        ForEach(children) { child in
-                            DriveJSONTreeRow(node: child)
-                        }
-                    }
-                    .padding(.leading, 14)
-                } label: {
-                    HStack(spacing: 6) {
-                        if let key = node.key {
-                            Text(verbatim: key)
-                                .foregroundStyle(.primary)
-                        }
-                        Text("[\(children.count)]")
-                            .foregroundStyle(.secondary)
-                            .monospacedDigit()
-                    }
-                    .font(.system(.callout, design: .monospaced))
-                }
+                containerLabel(badge: "[\(children.count)]")
             case .string(let value):
                 leafRow(value: "\"\(value)\"", color: .cyan)
             case .number(let value):
@@ -1131,11 +1334,35 @@ private struct DriveJSONTreeRow: View {
                 leafRow(value: "null", color: .secondary)
             }
         }
+        .padding(.leading, CGFloat(row.depth) * 14)
+    }
+
+    @ViewBuilder
+    private func containerLabel(badge: String) -> some View {
+        let label = HStack(spacing: 6) {
+            if let key = row.node.key {
+                Text(verbatim: key)
+                    .foregroundStyle(.primary)
+            }
+            Text(badge)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+        .font(.system(.callout, design: .monospaced))
+
+        if row.isExpandable {
+            Button(action: onToggle) {
+                label
+            }
+            .buttonStyle(.plain)
+        } else {
+            label
+        }
     }
 
     private func leafRow(value: String, color: Color) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            if let key = node.key {
+            if let key = row.node.key {
                 Text(verbatim: "\(key):")
                     .foregroundStyle(.secondary)
             }
