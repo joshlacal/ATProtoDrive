@@ -1,7 +1,9 @@
 import AppKit
+import CoreFoundation
 import Darwin
 import FileProvider
 import Foundation
+import os
 import Petrel
 import Testing
 import UniformTypeIdentifiers
@@ -1589,5 +1591,424 @@ struct DriveBackgroundSyncTests {
         """.utf8)
         let decodedStatus = try JSONDecoder().decode(DriveDomainSyncStatus.self, from: legacyStatusJSON)
         #expect(decodedStatus.transferItems.isEmpty)
+    }
+
+    @Test func pausedSyncWithRemoteUsesCombinedReplicaReadWithoutRedundantDecodes() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let server = DriveTestSpace().drive()
+        let uploaded = try await DriveFiles.text("hello", named: "Doc.txt", parent: nil, catalog: DriveCatalog(), storage: server)
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+
+        let writer = DriveReplica(root: offlineRoot, account: owner)
+        _ = try await writer.sync(with: server, owner: owner, enable: true)
+
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        try await configStore.saveAccounts([DrivePersistedAccountRecord(id: owner, handle: "owner.test", authMode: "publicOAuth")])
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [owner],
+            accountHandles: [owner: "owner.test"],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: true,
+            pollIntervalSeconds: 60
+        ))
+
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let replica = DriveReplica(root: offlineRoot, account: owner)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - owner.test",
+            backend: .cloud(
+                accountDID: owner,
+                replica: replica,
+                remoteProvider: { server },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: owner, locksRoot: locksRoot)
+            ),
+            stateStore: stateStore,
+            configStore: configStore
+        )
+
+        #expect(try await engine.syncWithRemote(force: false) == false)
+        #expect(try await engine.syncWithRemote(force: false) == false)
+        #expect(await replica.stateDecodeCount == 1)
+
+        let status = try #require(configStore.loadStatus(for: domainID))
+        #expect(status.state == .paused)
+        #expect(status.remoteRevision == uploaded.catalog.revision)
+        #expect(status.pendingChangesCount == 0)
+
+        let runner = DriveBackgroundSyncRunner(
+            configStore: configStore,
+            offlineRoot: offlineRoot,
+            locksRoot: locksRoot,
+            storageFactory: { _ in server },
+            signalDomain: { _ in }
+        )
+        let statuses = await runner.syncAll(force: false)
+        let pausedStatus = try #require(statuses.first { $0.accountDID == owner })
+        #expect(pausedStatus.state == .paused)
+        #expect(pausedStatus.remoteRevision == uploaded.catalog.revision)
+        #expect(pausedStatus.pendingChangesCount == 0)
+    }
+
+    // MARK: - App Group Generation Signaling Tests
+
+    private final class RecordedSignalEntries: Sendable {
+        private let entries = OSAllocatedUnfairLock(initialState: [DriveSignalEntry]())
+
+        func append(_ entry: DriveSignalEntry) {
+            entries.withLock { $0.append(entry) }
+        }
+
+        func snapshot() -> [DriveSignalEntry] {
+            entries.withLock { $0 }
+        }
+    }
+
+    private func waitUntil(
+        timeout: Duration = .seconds(5),
+        pollInterval: Duration = .milliseconds(10),
+        condition: () async -> Bool
+    ) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while clock.now < deadline {
+            if await condition() {
+                return true
+            }
+            try? await Task.sleep(for: pollInterval)
+        }
+        return await condition()
+    }
+
+    private actor RecordedInvalidations {
+        private(set) var targets: [String?] = []
+        func record(_ did: String?) {
+            targets.append(did)
+        }
+        func snapshot() -> [String?] {
+            targets
+        }
+    }
+
+    private actor RecordedCoalescedBatches {
+        private(set) var batches: [Set<DriveSignalScope>] = []
+        func record(_ batch: Set<DriveSignalScope>) {
+            batches.append(batch)
+        }
+        func snapshot() -> [Set<DriveSignalScope>] {
+            batches
+        }
+    }
+
+    @Test func signalLedgerMonotonicGenerationsPermissionsAndBoundedHistory() throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let stateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
+        let ledger = DriveSignalLedger(root: stateRoot, useDarwinWakeup: false)
+        #expect(ledger.loadState() == nil)
+
+        let domainA = DriveDomainDescriptor.domainRawID(forAccountDID: "did:plc:signalA00000000000000")
+        let first = try #require(ledger.record(.driveDidChange, scope: .domain(domainA)))
+        let second = try #require(ledger.record(.driveDidChange, scope: .domain(domainA)))
+        let authFirst = try #require(ledger.record(.authResolved, scope: .domain(domainA)))
+
+        #expect(first.generation == 1)
+        #expect(second.generation == 2)
+        #expect(authFirst.generation == 1)
+
+        // Verify 0700 directory and 0600 file permissions
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: stateRoot.path)
+        let dirMode = (dirAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        #expect((dirMode & 0o777) == 0o700)
+
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: ledger.ledgerURL.path)
+        let fileMode = (fileAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        #expect((fileMode & 0o777) == 0o600)
+
+        // Burst beyond maxRecentEventsPerKind stays strictly bounded while preserving monotonic counter
+        for i in 0..<(DriveSignalLedger.maxRecentEventsPerKind + 15) {
+            _ = ledger.record(.driveDidChange, scope: .domain("domain-\(i)"))
+        }
+        let state = try #require(ledger.loadState())
+        let expectedGen = UInt64(2 + DriveSignalLedger.maxRecentEventsPerKind + 15)
+        #expect(state.generation(for: .driveDidChange) == expectedGen)
+        #expect((state.recentEvents[.driveDidChange]?.count ?? 0) == DriveSignalLedger.maxRecentEventsPerKind)
+        let rawSize = try Data(contentsOf: ledger.ledgerURL).count
+        #expect(rawSize <= DriveSignalLedger.maxFileBytes)
+    }
+
+    @Test func signalObserverSuppressesDuplicateStaleAndSpoofedDarwinWakeups() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let stateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
+        let ledger = DriveSignalLedger(root: stateRoot, useDarwinWakeup: true)
+        let domainA = DriveDomainDescriptor.domainRawID(forAccountDID: "did:plc:spoofA000000000000000")
+
+        // Seed baseline generation 1 before observer attaches
+        _ = ledger.record(.syncRequested, scope: .domain(domainA))
+
+        let received = RecordedSignalEntries()
+        let token = ledger.observe(kinds: [.syncRequested, .authResolved], domainID: domainA) { entry in
+            received.append(entry)
+        }
+        defer { token.invalidate() }
+
+        // Spoofed Darwin notifications and repeated polls with unchanged ledger must trigger ZERO handlers
+        for _ in 0..<5 {
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                CFNotificationName(DriveSignalLedger.darwinWakeupNotificationName as CFString),
+                nil,
+                nil,
+                true
+            )
+            token.pollNow()
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(received.snapshot().isEmpty)
+
+        // Recording a genuine increment triggers the handler exactly once
+        let recorded = try #require(ledger.record(.syncRequested, scope: .domain(domainA)))
+        #expect(recorded.generation == 2)
+        token.pollNow()
+        token.pollNow()
+
+        let delivered = await waitUntil(timeout: .seconds(5)) {
+            received.snapshot().count >= 1
+        }
+        #expect(delivered)
+
+        // Brief post-delivery settle check confirming no duplicate delivery fires
+        try await Task.sleep(for: .milliseconds(50))
+        let entries = received.snapshot()
+        #expect(entries.count == 1)
+        #expect(entries.first?.generation == 2)
+        #expect(entries.first?.kind == .syncRequested)
+        #expect(entries.first?.scope == .domain(domainA))
+    }
+
+    @Test func signalObserverRoutesDomainScopedAndGlobalSignalsAccurately() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let stateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
+        let ledger = DriveSignalLedger(root: stateRoot, useDarwinWakeup: false)
+        let domainA = DriveDomainDescriptor.domainRawID(forAccountDID: "did:plc:routeA000000000000000")
+        let domainB = DriveDomainDescriptor.domainRawID(forAccountDID: "did:plc:routeB000000000000000")
+
+        let receivedA = RecordedSignalEntries()
+        let receivedB = RecordedSignalEntries()
+
+        let tokenA = ledger.observe(kinds: [.driveDidChange, .syncRequested], domainID: domainA) { entry in
+            receivedA.append(entry)
+        }
+        let tokenB = ledger.observe(kinds: [.driveDidChange, .syncRequested], domainID: domainB) { entry in
+            receivedB.append(entry)
+        }
+        defer {
+            tokenA.invalidate()
+            tokenB.invalidate()
+        }
+
+        // Back-to-back domain-scoped writes must route only to their respective observers
+        _ = ledger.record(.driveDidChange, scope: .domain(domainA))
+        _ = ledger.record(.driveDidChange, scope: .domain(domainB))
+        // Explicit global signal routes to both observers
+        _ = ledger.record(.syncRequested, scope: .global)
+
+        tokenA.pollNow()
+        tokenB.pollNow()
+
+        let delivered = await waitUntil(timeout: .seconds(5)) {
+            receivedA.snapshot().count >= 2 && receivedB.snapshot().count >= 2
+        }
+        #expect(delivered)
+
+        // Brief post-delivery settle check confirming no extra or cross-domain signals arrive
+        try await Task.sleep(for: .milliseconds(50))
+        let entriesA = receivedA.snapshot()
+        let entriesB = receivedB.snapshot()
+        #expect(entriesA.count == 2)
+        #expect(Set(entriesA.map(\.scope)) == [.domain(domainA), .global])
+        #expect(entriesB.count == 2)
+        #expect(Set(entriesB.map(\.scope)) == [.domain(domainB), .global])
+    }
+
+    @Test func signalLedgerRecoversFromCorruptedEmptyAndOversizedFiles() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let stateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
+        let ledger = DriveSignalLedger(root: stateRoot, useDarwinWakeup: false)
+        let domainA = DriveDomainDescriptor.domainRawID(forAccountDID: "did:plc:recoverA00000000000000")
+
+        // Initial valid write
+        let initial = try #require(ledger.record(.configDidChange, scope: .domain(domainA)))
+        #expect(initial.generation == 1)
+
+        let received = RecordedSignalEntries()
+        let token = ledger.observe(kinds: [.configDidChange], domainID: domainA) { entry in
+            received.append(entry)
+        }
+        defer { token.invalidate() }
+
+        // Corrupt with invalid JSON
+        try Data("{not-valid-json".utf8).write(to: ledger.ledgerURL, options: .atomic)
+        #expect(ledger.loadState() == nil)
+        token.pollNow()
+
+        // Empty file
+        try Data().write(to: ledger.ledgerURL, options: .atomic)
+        #expect(ledger.loadState() == nil)
+
+        // Oversized file (> maxFileBytes)
+        try Data(repeating: 0x41, count: DriveSignalLedger.maxFileBytes + 128).write(to: ledger.ledgerURL, options: .atomic)
+        #expect(ledger.loadState() == nil)
+
+        // Subsequent record recovers cleanly with a fresh epoch and generation 1, and observer delivers it
+        let recovered = try #require(ledger.record(.configDidChange, scope: .domain(domainA)))
+        #expect(recovered.generation == 1)
+        token.pollNow()
+
+        let delivered = await waitUntil(timeout: .seconds(5)) {
+            received.snapshot().count >= 1
+        }
+        #expect(delivered)
+
+        try await Task.sleep(for: .milliseconds(50))
+        let entries = received.snapshot()
+        #expect(entries.count == 1)
+        #expect(entries.first?.generation == 1)
+        #expect(entries.first?.kind == .configDidChange)
+    }
+
+    @Test func signalCoalescerDebouncesRapidBurstsIntoSingleBatch() async throws {
+        let recorded = RecordedCoalescedBatches()
+        let coalescer = DriveSignalCoalescer<DriveSignalScope>(delay: .milliseconds(80)) { batch in
+            await recorded.record(batch)
+        }
+
+        let domainA = DriveDomainDescriptor.domainRawID(forAccountDID: "did:plc:burstA000000000000000")
+        let domainB = DriveDomainDescriptor.domainRawID(forAccountDID: "did:plc:burstB000000000000000")
+
+        for _ in 0..<20 {
+            await coalescer.submit(.domain(domainA))
+        }
+        await coalescer.submit(.domain(domainB))
+
+        let delivered = await waitUntil(timeout: .seconds(5)) {
+            await recorded.snapshot().count >= 1
+        }
+        #expect(delivered)
+
+        // Brief post-delivery settle check confirming no duplicate second batch fires
+        try await Task.sleep(for: .milliseconds(150))
+        let batches = await recorded.snapshot()
+        #expect(batches.count == 1)
+        #expect(batches.first == [.domain(domainA), .domain(domainB)])
+    }
+
+    @Test func backgroundSyncRunnerScopesAuthResolvedInvalidationAndPreservesBackoff() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let accountA = "did:plc:authA00000000000000000"
+        let accountB = "did:plc:authB00000000000000000"
+        let teamSpaceURI = "at://\(accountB)/blue.catbird.space.drive/team-1"
+        let domainA = DriveDomainDescriptor.domainRawID(forAccountDID: accountA)
+        let teamDomainB = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: teamSpaceURI)
+
+        let stateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        try await configStore.saveAccounts([
+            DrivePersistedAccountRecord(id: accountA, handle: "alice.test", authMode: "publicOAuth"),
+            DrivePersistedAccountRecord(id: accountB, handle: "bob.test", authMode: "publicOAuth"),
+        ])
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [accountA, accountB],
+            accountHandles: [accountA: "alice.test", accountB: "bob.test"],
+            enabledTeamDrives: [
+                DrivePersistedTeamDriveRecord(
+                    spaceURI: teamSpaceURI,
+                    groupDID: "did:plc:group00000000000000000",
+                    accountDID: accountB,
+                    displayName: "Team"
+                )
+            ],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: false,
+            pollIntervalSeconds: 60
+        ))
+
+        let invalidations = RecordedInvalidations()
+        let runner = DriveBackgroundSyncRunner(
+            configStore: configStore,
+            signalLedger: DriveSignalLedger(root: stateRoot, useDarwinWakeup: false),
+            offlineRoot: dir.root.appendingPathComponent("Offline"),
+            locksRoot: dir.root.appendingPathComponent("Locks"),
+            storageFactory: { _ in throw DriveError.offline },
+            signalDomain: { _ in },
+            invalidateAuthCache: { did in
+                await invalidations.record(did)
+            }
+        )
+
+        // Domain-scoped authResolved invalidates ONLY the affected personal account
+        await runner.handleVerifiedSignal(DriveSignalEntry(
+            generation: 1,
+            kind: .authResolved,
+            scope: .domain(domainA),
+            timestamp: Date()
+        ))
+        // Team domain authResolved invalidates ONLY the owning account
+        await runner.handleVerifiedSignal(DriveSignalEntry(
+            generation: 2,
+            kind: .authResolved,
+            scope: .domain(teamDomainB),
+            timestamp: Date()
+        ))
+        // Unknown domain ID must NOT fall back to global invalidation
+        await runner.handleVerifiedSignal(DriveSignalEntry(
+            generation: 3,
+            kind: .authResolved,
+            scope: .domain("account-unknown"),
+            timestamp: Date()
+        ))
+        // Explicit global authResolved invalidates all cached accounts
+        await runner.handleVerifiedSignal(DriveSignalEntry(
+            generation: 4,
+            kind: .authResolved,
+            scope: .global,
+            timestamp: Date()
+        ))
+
+        let recorded = await invalidations.snapshot()
+        #expect(recorded == [accountA, accountB, nil])
+
+        // Transient failure builds backoff, and unrelated driveDidChange does not disturb it
+        _ = await runner.syncAll(force: false)
+        _ = await runner.syncAll(force: false)
+        let backoffBefore = await runner.nextPollInterval(after: [])
+        #expect(backoffBefore > 60)
+
+        await runner.handleVerifiedSignal(DriveSignalEntry(
+            generation: 1,
+            kind: .driveDidChange,
+            scope: .domain(domainA),
+            timestamp: Date()
+        ))
+        let backoffAfter = await runner.nextPollInterval(after: [])
+        #expect(backoffAfter == backoffBefore)
     }
 }
