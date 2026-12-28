@@ -40,6 +40,7 @@ public struct DriveV3Item: Codable, Hashable, Identifiable, Sendable {
     public var starred: Bool
     public var trashedAt: Date?
     public var versions: [DriveV3Version]
+    public var sharedMount: DriveSharedMount? = nil
 
     public init(
         id: UUID,
@@ -50,7 +51,8 @@ public struct DriveV3Item: Codable, Hashable, Identifiable, Sendable {
         modified: Date,
         starred: Bool,
         trashedAt: Date?,
-        versions: [DriveV3Version]
+        versions: [DriveV3Version],
+        sharedMount: DriveSharedMount? = nil
     ) {
         self.id = id
         self.parent = parent
@@ -61,6 +63,7 @@ public struct DriveV3Item: Codable, Hashable, Identifiable, Sendable {
         self.starred = starred
         self.trashedAt = trashedAt
         self.versions = versions
+        self.sharedMount = sharedMount
     }
 }
 
@@ -298,11 +301,13 @@ public enum DriveV3Codec {
 
     public static func headKey(_ sequence: Int) -> String { String(format: "%012ld", sequence) }
 
-    /// Covers every item, so a server can't quietly leave one out.
-    public static func stateDigest(_ hashes: [String: Data]) -> Data {
+    /// Covers every item (and any `pin` / `folderKey` records when present), so a server can't quietly leave one out.
+    public static func stateDigest(_ hashes: [String: Data], extra: [String: Data] = [:]) -> Data {
+        var combined = hashes
+        for (key, hash) in extra { combined[key] = hash }
         var hasher = SHA256()
         hasher.update(data: Data("blue.catbird.drive.v3|state".utf8))
-        for (key, hash) in hashes.sorted(by: { $0.key < $1.key }) {
+        for (key, hash) in combined.sorted(by: { $0.key < $1.key }) {
             hasher.update(data: Data(key.utf8))
             hasher.update(data: hash)
         }
@@ -386,6 +391,7 @@ public enum DriveV3Codec {
         let starred: Bool
         let trashedAt: Milliseconds?
         let versions: [Version]
+        let sharedMount: DriveSharedMount?
 
         init(_ item: DriveV3Item) {
             id = item.id
@@ -399,6 +405,7 @@ public enum DriveV3Codec {
             versions = item.versions.map {
                 Version(id: $0.id, date: Milliseconds(date: $0.date), size: $0.size, content: $0.content)
             }
+            sharedMount = item.sharedMount
         }
 
         var item: DriveV3Item {
@@ -407,7 +414,8 @@ public enum DriveV3Codec {
                 starred: starred, trashedAt: trashedAt?.date,
                 versions: versions.map {
                     DriveV3Version(id: $0.id, date: $0.date.date, size: $0.size, content: $0.content)
-                }
+                },
+                sharedMount: sharedMount
             )
         }
     }

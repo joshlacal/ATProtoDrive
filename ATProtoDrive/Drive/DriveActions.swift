@@ -120,6 +120,19 @@ extension DriveWorkspace {
                 }
             }
             if !model.readOnly && !accounts.accounts.isEmpty {
+                if let single, single.isFolder, model.account != nil {
+                    if single.isSharedFolder {
+                        Button("Manage Shared Folder…", systemImage: "person.2") {
+                            model.selection = ids
+                            model.dialog = .manageSharedFolder(single)
+                        }
+                    } else {
+                        Button("Share Folder…", systemImage: "folder.badge.person.crop") {
+                            model.selection = ids
+                            model.dialog = .shareFolder(single)
+                        }
+                    }
+                }
                 Button("Share a Copy…", systemImage: "person.badge.plus") { model.selection = ids; model.dialog = .share }
             }
             Divider()

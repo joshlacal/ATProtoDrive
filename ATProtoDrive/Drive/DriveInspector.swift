@@ -328,7 +328,7 @@ struct DriveItemDetails: View {
                     Text(item.name).font(.headline).textSelection(.enabled)
                         .lineLimit(3).truncationMode(.middle).help(item.name)
                 }
-                Text(item.typeLabel).foregroundStyle(.secondary).lineLimit(2)
+                Text(model.catalogIndex.typeLabel(for: item)).foregroundStyle(.secondary).lineLimit(2)
             }
             Spacer(minLength: 0)
             if !model.readOnly && !trash {
@@ -385,10 +385,9 @@ struct DriveItemDetails: View {
         Divider()
         VStack(spacing: 10) {
             if item.isFolder {
-                let children = model.catalog.items.values.filter { $0.parent == item.id && $0.trashedAt == nil }
-                let summary = DriveInspectorSummary(children)
-                DriveInfoRow("Files", summary.files.formatted())
-                DriveInfoRow("Folders", summary.folders.formatted())
+                let counts = model.catalogIndex.counts(in: item.id)
+                DriveInfoRow("Files", counts.files.formatted())
+                DriveInfoRow("Folders", counts.folders.formatted())
             } else {
                 DriveInfoRow("Current size", item.displaySize)
                 if !model.readOnly && !trash {
@@ -415,11 +414,60 @@ struct DriveItemDetails: View {
             DriveInfoRow("Modified", item.modified.formatted(date: .abbreviated, time: .omitted))
         }
         Divider()
+        sharingAndEncryptionSection
+        Divider()
         VStack(alignment: .leading, spacing: 6) {
             Text("Location").foregroundStyle(.secondary)
             ancestorBreadcrumbs
             if !trash && model.query.showsLocation {
                 Button("Show in Folder", systemImage: "folder") { reveal(item) }.buttonStyle(.link)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var sharingAndEncryptionSection: some View {
+        let mount = item.sharedMount
+        let isServerReadableLegacyShare = model.readOnly && model.teamDrive == nil && mount == nil
+        let isItemEncrypted = if let mount {
+            mount.isEncrypted
+        } else {
+            !isServerReadableLegacyShare && model.isEncrypted
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Sharing & Privacy").foregroundStyle(.secondary)
+            if let mount {
+                DriveInfoRow("Sharing", "Shared · \(mount.memberCount) \(mount.memberCount == 1 ? "person" : "people")")
+                DriveInfoRow("Your role", mount.role.label)
+            } else if isServerReadableLegacyShare {
+                DriveInfoRow("Sharing", "Shared copy (read only)")
+            } else {
+                DriveInfoRow("Sharing", "Not shared")
+            }
+
+            HStack(spacing: 6) {
+                Label(
+                    isItemEncrypted ? "Labyrinth E2EE" : "Server-readable (unencrypted)",
+                    systemImage: isItemEncrypted ? "lock.shield.fill" : "exclamationmark.triangle.fill"
+                )
+                .font(.callout)
+                .foregroundStyle(isItemEncrypted ? Color.green : Color.orange)
+                Spacer(minLength: 0)
+            }
+
+            if !model.readOnly && model.account != nil {
+                if item.isSharedFolder {
+                    Button("Manage Access…", systemImage: "person.2") {
+                        model.dialog = .manageSharedFolder(item)
+                    }
+                    .buttonStyle(.link)
+                } else if item.isFolder {
+                    Button("Share Folder…", systemImage: "folder.badge.person.crop") {
+                        model.dialog = .shareFolder(item)
+                    }
+                    .buttonStyle(.link)
+                }
             }
         }
     }
@@ -458,8 +506,8 @@ struct DriveItemDetails: View {
 
     @ViewBuilder
     private var ancestorBreadcrumbs: some View {
-        let ancestors = model.catalog.ancestors(of: item)
         if let openAncestor {
+            let ancestors = model.catalogIndex.ancestors(of: item)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
                     Button(title) {
@@ -480,7 +528,8 @@ struct DriveItemDetails: View {
                 }
             }
         } else {
-            Text(([title] + ancestors.map(\.name)).joined(separator: "  ›  "))
+            let parentPath = model.catalogIndex.parentLocationPath(for: item)
+            Text(parentPath.isEmpty ? title : "\(title)  ›  \(parentPath)")
                 .textSelection(.enabled)
         }
     }
