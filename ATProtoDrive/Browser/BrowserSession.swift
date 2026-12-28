@@ -71,6 +71,7 @@ public final class BrowserSession {
     public var pendingOpenSpaceURI: String?
     public var omniPaletteIntent: OmniPaletteIntent = .general
     var isLocationPickerPresented = false
+    public var isAddAccountSheetPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
     var activeDriveLens: DriveWorkspaceLens?
     var requestedDriveLens: DriveWorkspaceLens?
@@ -282,6 +283,10 @@ public final class BrowserSession {
     /// Keep local folder history across jumps, but never revive an account
     /// or a public repository from another source's navigation stack.
     func goToLocation(_ source: BrowserSource) {
+        if source == .global(.addAccount) {
+            isAddAccountSheetPresented = true
+            return
+        }
         if source.legacyMigration != nil {
             selectSource(source)
             return
