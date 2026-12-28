@@ -1323,6 +1323,308 @@ public struct BackupService: Sendable {
         }
     }
 
+    // MARK: - Snapshot Diffing, Live Comparison & Selective Export
+
+    /// Computes an offline diff between two local `.atprotodrivebackup` packages with zero network calls.
+    public func diffSnapshots(
+        baselinePackageURL: URL,
+        targetPackageURL: URL
+    ) throws -> BackupSnapshotDiff {
+        let baselineRecords = try loadRecords(at: baselinePackageURL)
+        let targetRecords = try loadRecords(at: targetPackageURL)
+        return BackupSnapshotDiff.compute(baseline: baselineRecords, target: targetRecords)
+    }
+
+    /// Fetches live records for a public repository or permissioned Space so a local snapshot
+    /// can be compared against current remote state. Degrades with a descriptive error when offline.
+    public func fetchLiveRecords(
+        for manifest: BackupManifest,
+        account: AccountStore.Account?
+    ) async throws -> [BackupRecordEntry] {
+        if manifest.isSpaceBackup {
+            guard let account else {
+                throw BackupError.verificationFailed(
+                    "Connect an account with access to this Space to compare against Live Space."
+                )
+            }
+            guard let rawSpaceURI = manifest.spaceURI, !rawSpaceURI.isEmpty else {
+                throw BackupError.invalidIdentifier("Missing Space URI in snapshot manifest.")
+            }
+            let spaceRef: SpaceRef
+            do {
+                spaceRef = try SpaceRef(uriString: LegacySpaceURI.normalized(rawSpaceURI))
+            } catch {
+                throw BackupError.invalidIdentifier(rawSpaceURI)
+            }
+            let trimmedRepoDID = manifest.did.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parsedRepoDID: DID
+            do {
+                parsedRepoDID = try DID(didString: trimmedRepoDID)
+            } catch {
+                throw BackupError.invalidIdentifier(trimmedRepoDID)
+            }
+
+            let archiveData: Data
+            if trimmedRepoDID == account.id {
+                let (responseCode, maybeData) = try await operations.fetchOwnSpaceRepo(account, spaceRef, parsedRepoDID)
+                guard (200 ... 299).contains(responseCode) else {
+                    let message = maybeData.flatMap { ATProtoErrorParser.parseGeneric(data: $0, statusCode: responseCode)?.errorDescription }
+                    throw BackupError.httpError(
+                        endpoint: "com.atproto.space.getRepo",
+                        statusCode: responseCode,
+                        message: message
+                    )
+                }
+                guard let data = maybeData, !data.isEmpty else {
+                    throw BackupError.emptyResponse(endpoint: "com.atproto.space.getRepo")
+                }
+                archiveData = data
+            } else {
+                let pdsHost = try await operations.resolveSpaceWriterPDS(account, trimmedRepoDID)
+                guard let requestURL = SpaceDetailModel.makeGetRepoURL(
+                    pdsHost: pdsHost,
+                    space: spaceRef,
+                    repoDID: trimmedRepoDID
+                ) else {
+                    throw BackupError.invalidIdentifier(trimmedRepoDID)
+                }
+                let (responseCode, data) = try await operations.fetchForeignSpaceRepo(account, requestURL, spaceRef)
+                guard (200 ... 299).contains(responseCode) else {
+                    let message = ATProtoErrorParser.parseGeneric(data: data, statusCode: responseCode)?.errorDescription
+                        ?? String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    throw BackupError.httpError(
+                        endpoint: "com.atproto.space.getRepo",
+                        statusCode: responseCode,
+                        message: message
+                    )
+                }
+                guard !data.isEmpty else {
+                    throw BackupError.emptyResponse(endpoint: "com.atproto.space.getRepo")
+                }
+                archiveData = data
+            }
+
+            let snapshot = try operations.verifySpaceArchive(archiveData, spaceRef, trimmedRepoDID)
+            return snapshot.records
+        } else {
+            let carData = try await operations.fetchPublicRepoCAR(manifest.pdsURL, manifest.did, nil)
+            let snapshot = try operations.verifyPublicCAR(carData, manifest.did)
+            return snapshot.records
+        }
+    }
+
+    private struct SelectiveExportManifest: Codable {
+        let exportedAt: Date
+        let sourceBackupID: UUID?
+        let sourceDID: String?
+        let sourceCommitRev: String?
+        let recordCount: Int
+        let blobReferenceCount: Int
+        let records: [ExportedRecordSummary]
+
+        struct ExportedRecordSummary: Codable {
+            let collection: String
+            let rkey: String
+            let cid: String
+            let relativePath: String
+            let blobCount: Int
+        }
+    }
+
+    private struct ExportedBlobReferenceEntry: Codable {
+        let recordID: String
+        let collection: String
+        let rkey: String
+        let cid: String
+        let mimeType: String?
+        let declaredSize: Int64?
+        let jsonPointer: String
+    }
+
+    /// Exports only the chosen records (and any referenced blob descriptors) to a structured folder
+    /// without mutating or copying the full `.atprotodrivebackup` package.
+    @discardableResult
+    public func exportSelectedRecords(
+        _ records: [BackupRecordEntry],
+        from sourcePackageURL: URL,
+        to destinationURL: URL
+    ) throws -> BackupSelectiveExportSummary {
+        try Self.validateRealDirectory(sourcePackageURL)
+        guard !records.isEmpty else {
+            throw BackupError.exportFailed("Select at least one record to export.")
+        }
+
+        let sourceManifest = try? loadManifest(at: sourcePackageURL)
+        let fm = FileManager.default
+
+        let didAccessDest = destinationURL.startAccessingSecurityScopedResource()
+        let parentURL = destinationURL.deletingLastPathComponent()
+        let didAccessParent = parentURL.startAccessingSecurityScopedResource()
+        defer {
+            if didAccessDest { destinationURL.stopAccessingSecurityScopedResource() }
+            if didAccessParent { parentURL.stopAccessingSecurityScopedResource() }
+        }
+
+        let stagingURL = parentURL.appendingPathComponent(
+            ".selective-export-\(UUID().uuidString)",
+            isDirectory: true
+        )
+
+        do {
+            try fm.createDirectory(at: parentURL, withIntermediateDirectories: true)
+            try fm.createDirectory(
+                at: stagingURL,
+                withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } catch {
+            throw BackupError.exportFailed("Unable to prepare selective export directory: \(error.localizedDescription)")
+        }
+
+        do {
+            var totalBytes: Int64 = 0
+            var exportedSummaries: [SelectiveExportManifest.ExportedRecordSummary] = []
+            var blobEntries: [ExportedBlobReferenceEntry] = []
+
+            let sortedRecords = records.sorted { ($0.collection, $0.rkey) < ($1.collection, $1.rkey) }
+            for record in sortedRecords {
+                let collectionDirName = Self.sanitizeFilenameComponent(record.collection)
+                let rkeyFileName = "\(Self.sanitizeFilenameComponent(record.rkey)).json"
+                let collectionDir = stagingURL.appendingPathComponent(collectionDirName, isDirectory: true)
+                try fm.createDirectory(at: collectionDir, withIntermediateDirectories: true)
+
+                let recordURL = collectionDir.appendingPathComponent(rkeyFileName, isDirectory: false)
+                let jsonData = Data(record.prettyJSON.utf8)
+                try jsonData.write(to: recordURL, options: .atomic)
+                totalBytes += Int64(jsonData.count)
+
+                let blobs = BackupBlobReferenceExtractor.extract(from: record.prettyJSON)
+                for blob in blobs {
+                    blobEntries.append(ExportedBlobReferenceEntry(
+                        recordID: record.id,
+                        collection: record.collection,
+                        rkey: record.rkey,
+                        cid: blob.cid,
+                        mimeType: blob.mimeType,
+                        declaredSize: blob.declaredSize,
+                        jsonPointer: blob.jsonPointer
+                    ))
+                }
+
+                exportedSummaries.append(.init(
+                    collection: record.collection,
+                    rkey: record.rkey,
+                    cid: record.cid,
+                    relativePath: "\(collectionDirName)/\(rkeyFileName)",
+                    blobCount: blobs.count
+                ))
+            }
+
+            let encoder = BackupCoding.makeEncoder()
+            if !blobEntries.isEmpty {
+                let blobsData = try encoder.encode(blobEntries)
+                let blobsURL = stagingURL.appendingPathComponent("blobs-manifest.json", isDirectory: false)
+                try blobsData.write(to: blobsURL, options: .atomic)
+                totalBytes += Int64(blobsData.count)
+            }
+
+            let exportManifest = SelectiveExportManifest(
+                exportedAt: Date(),
+                sourceBackupID: sourceManifest?.backupID,
+                sourceDID: sourceManifest?.did,
+                sourceCommitRev: sourceManifest?.commitRev,
+                recordCount: sortedRecords.count,
+                blobReferenceCount: blobEntries.count,
+                records: exportedSummaries
+            )
+            let manifestData = try encoder.encode(exportManifest)
+            let manifestURL = stagingURL.appendingPathComponent("export-manifest.json", isDirectory: false)
+            try manifestData.write(to: manifestURL, options: .atomic)
+            totalBytes += Int64(manifestData.count)
+
+            if fm.fileExists(atPath: destinationURL.path) {
+                var trashedExisting: NSURL?
+                try fm.trashItem(at: destinationURL, resultingItemURL: &trashedExisting)
+            }
+            try fm.moveItem(at: stagingURL, to: destinationURL)
+
+            return BackupSelectiveExportSummary(
+                destinationURL: destinationURL,
+                exportedRecordCount: sortedRecords.count,
+                exportedBlobReferenceCount: blobEntries.count,
+                totalBytesWritten: totalBytes
+            )
+        } catch let backupError as BackupError {
+            try? fm.removeItem(at: stagingURL)
+            throw backupError
+        } catch {
+            try? fm.removeItem(at: stagingURL)
+            throw BackupError.exportFailed(error.localizedDescription)
+        }
+    }
+
+    /// Writes a temporary file or directory for SwiftUI `.draggable` Finder drag-out.
+    public static func stageDragExport(
+        records: [BackupRecordEntry],
+        suggestedName: String? = nil
+    ) throws -> URL {
+        guard !records.isEmpty else {
+            throw BackupError.exportFailed("No records available to drag.")
+        }
+        let fm = FileManager.default
+        let stagingRoot = fm.temporaryDirectory
+            .appendingPathComponent("ATProtoDrive-DragExport-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
+
+        if records.count == 1, let only = records.first {
+            let filename = suggestedName?.isEmpty == false
+                ? suggestedName!
+                : "\(sanitizeFilenameComponent(only.collection))-\(sanitizeFilenameComponent(only.rkey)).json"
+            let fileURL = stagingRoot.appendingPathComponent(filename, isDirectory: false)
+            try writeDragPayload(records: records, to: fileURL)
+            return fileURL
+        } else {
+            let folderName = suggestedName?.isEmpty == false
+                ? sanitizeFilenameComponent(suggestedName!)
+                : "backup-export-\(records.count)-records"
+            let folderURL = stagingRoot.appendingPathComponent(folderName, isDirectory: true)
+            try writeDragPayload(records: records, to: folderURL)
+            return folderURL
+        }
+    }
+
+    /// Writes either a single JSON record file or a structured multi-record folder to `destinationURL`.
+    public static func writeDragPayload(
+        records: [BackupRecordEntry],
+        to destinationURL: URL
+    ) throws {
+        guard !records.isEmpty else {
+            throw BackupError.exportFailed("No records available to export.")
+        }
+        let fm = FileManager.default
+        if records.count == 1, let only = records.first {
+            try fm.createDirectory(
+                at: destinationURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try Data(only.prettyJSON.utf8).write(to: destinationURL, options: .atomic)
+        } else {
+            try fm.createDirectory(at: destinationURL, withIntermediateDirectories: true)
+            for record in records.sorted(by: { ($0.collection, $0.rkey) < ($1.collection, $1.rkey) }) {
+                let collectionDir = destinationURL.appendingPathComponent(
+                    sanitizeFilenameComponent(record.collection),
+                    isDirectory: true
+                )
+                try fm.createDirectory(at: collectionDir, withIntermediateDirectories: true)
+                let fileURL = collectionDir.appendingPathComponent(
+                    "\(sanitizeFilenameComponent(record.rkey)).json",
+                    isDirectory: false
+                )
+                try Data(record.prettyJSON.utf8).write(to: fileURL, options: .atomic)
+            }
+        }
+    }
+
     // MARK: - Formatting & Filename Helpers
 
     public static func sanitizeFilenameComponent(_ raw: String) -> String {

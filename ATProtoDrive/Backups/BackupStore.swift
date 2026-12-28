@@ -8,6 +8,7 @@ import Foundation
 import Observation
 import OSLog
 import Petrel
+import UniformTypeIdentifiers
 
 private let backupStoreLogger = Logger(subsystem: "blue.catbird.atprotodrive", category: "Backups")
 
@@ -274,6 +275,100 @@ public final class BackupStore {
             return nil
         }
         return try export(package: package, to: targetURL)
+    }
+
+    // MARK: - Snapshot Timeline, Diffing & Selective Export
+
+    /// Returns all local snapshots for the same account or Space ordered chronologically (`createdAt` ascending).
+    public func timelinePackages(matching package: BackupPackageSummary) -> [BackupPackageSummary] {
+        let matching = packages.filter { candidate in
+            if package.manifest.isSpaceBackup {
+                guard candidate.manifest.isSpaceBackup else { return false }
+                let lhsSpace = package.manifest.spaceURI.map(LegacySpaceURI.normalized)
+                let rhsSpace = candidate.manifest.spaceURI.map(LegacySpaceURI.normalized)
+                return lhsSpace == rhsSpace && candidate.manifest.did == package.manifest.did
+            } else {
+                return !candidate.manifest.isSpaceBackup && candidate.manifest.did == package.manifest.did
+            }
+        }
+        var combined = matching
+        if !combined.contains(where: { $0.id == package.id }) {
+            combined.append(package)
+        }
+        return combined.sorted { lhs, rhs in
+            if lhs.manifest.createdAt != rhs.manifest.createdAt {
+                return lhs.manifest.createdAt < rhs.manifest.createdAt
+            }
+            return lhs.packageURL.lastPathComponent < rhs.packageURL.lastPathComponent
+        }
+    }
+
+    /// Computes a 100% offline diff between two local snapshots.
+    public func computeDiff(
+        baseline: BackupPackageSummary,
+        target: BackupPackageSummary
+    ) throws -> BackupSnapshotDiff {
+        try service.diffSnapshots(
+            baselinePackageURL: baseline.packageURL,
+            targetPackageURL: target.packageURL
+        )
+    }
+
+    /// Fetches live records for the target repository or Space for live comparison.
+    public func fetchLiveRecords(
+        for package: BackupPackageSummary,
+        account: AccountStore.Account?
+    ) async throws -> [BackupRecordEntry] {
+        try await service.fetchLiveRecords(for: package.manifest, account: account)
+    }
+
+    /// Exports only the selected records (and referenced blob metadata) to `destinationURL`.
+    @discardableResult
+    public func exportSelectedRecords(
+        _ records: [BackupRecordEntry],
+        from package: BackupPackageSummary,
+        to destinationURL: URL
+    ) throws -> BackupSelectiveExportSummary {
+        try service.exportSelectedRecords(
+            records,
+            from: package.packageURL,
+            to: destinationURL
+        )
+    }
+
+    /// Prompts via `NSSavePanel` and writes only the selected records to a chosen folder.
+    @discardableResult
+    public func exportSelectedRecordsToFolder(
+        _ records: [BackupRecordEntry],
+        from package: BackupPackageSummary
+    ) throws -> BackupSelectiveExportSummary? {
+        guard !records.isEmpty else {
+            throw BackupError.exportFailed("Select at least one record to export.")
+        }
+        let savePanel = NSSavePanel()
+        savePanel.title = "Export Selected Records"
+        savePanel.message = "Choose a destination folder for the \(records.count) selected \(records.count == 1 ? "record" : "records"). The original .atprotodrivebackup package remains untouched."
+        let baseTarget = BackupService.sanitizeFilenameComponent(package.manifest.displayTarget)
+        savePanel.nameFieldStringValue = "\(baseTarget)-selected-\(records.count)"
+        savePanel.canCreateDirectories = true
+        savePanel.isExtensionHidden = false
+
+        guard savePanel.runModal() == .OK, let targetURL = savePanel.url else {
+            return nil
+        }
+        return try exportSelectedRecords(records, from: package, to: targetURL)
+    }
+
+    /// Creates an AppKit `NSFilePromiseProvider` for Finder drag-out of selected records.
+    public func makeFilePromiseProvider(
+        for records: [BackupRecordEntry],
+        suggestedName: String? = nil
+    ) -> NSFilePromiseProvider {
+        let delegate = BackupExportFilePromiseDelegate(records: records, suggestedName: suggestedName)
+        let fileType = records.count == 1 ? UTType.json.identifier : UTType.folder.identifier
+        let provider = NSFilePromiseProvider(fileType: fileType, delegate: delegate)
+        provider.userInfo = delegate
+        return provider
     }
 
     public func clearError() {

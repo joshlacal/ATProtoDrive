@@ -1202,4 +1202,234 @@ struct BackupServiceTests {
         #expect(expandable.contains("$.facets[0].index"))
         #expect(!expandable.contains("$.text"))
     }
+
+    @Test("BackupSnapshotDiff classifies added, modified, removed, and unchanged records accurately")
+    func snapshotDiffClassifiesRecordsAndFilters() throws {
+        let baseline: [BackupRecordEntry] = [
+            BackupRecordEntry(
+                collection: "app.bsky.actor.profile",
+                rkey: "self",
+                cid: "bafyreia111",
+                prettyJSON: #"{"displayName":"Alice"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "keep1",
+                cid: "bafyreik111",
+                prettyJSON: #"{"text":"Unchanged"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "edit1",
+                cid: "bafyreie111",
+                prettyJSON: #"{"text":"Before"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "drop1",
+                cid: "bafyreid111",
+                prettyJSON: #"{"text":"Removed"}"#
+            ),
+        ]
+
+        let target: [BackupRecordEntry] = [
+            BackupRecordEntry(
+                collection: "app.bsky.actor.profile",
+                rkey: "self",
+                cid: "bafyreia111",
+                prettyJSON: #"{"displayName":"Alice"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "keep1",
+                cid: "bafyreik111",
+                prettyJSON: #"{"text":"Unchanged"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "edit1",
+                cid: "bafyreie222",
+                prettyJSON: #"{"text":"After"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "add1",
+                cid: "bafyreia999",
+                prettyJSON: #"{"text":"Added"}"#
+            ),
+        ]
+
+        let diff = BackupSnapshotDiff.compute(baseline: baseline, target: target)
+        #expect(diff.totalCount == 5)
+        #expect(diff.addedCount == 1)
+        #expect(diff.modifiedCount == 1)
+        #expect(diff.removedCount == 1)
+        #expect(diff.unchangedCount == 2)
+        #expect(diff.changedCount == 3)
+
+        let changed = diff.filtered(collection: nil, deltaFilter: .changed, query: "")
+        #expect(Set(changed.map(\.rkey)) == ["edit1", "add1", "drop1"])
+
+        let addedOnly = diff.filtered(collection: "app.bsky.feed.post", deltaFilter: .added, query: "")
+        #expect(addedOnly.map(\.rkey) == ["add1"])
+
+        let removedOnly = diff.filtered(collection: nil, deltaFilter: .removed, query: "Removed")
+        #expect(removedOnly.map(\.rkey) == ["drop1"])
+        #expect(removedOnly.first?.displayRecord.cid == "bafyreid111")
+    }
+
+    @Test("BackupJSONDiffEngine computes field-level unified diff lines")
+    func jsonUnifiedDiffHighlightsChanges() {
+        let oldJSON = """
+        {
+          "$type": "app.bsky.feed.post",
+          "text": "Original notes",
+          "reply": null
+        }
+        """
+        let newJSON = """
+        {
+          "$type": "app.bsky.feed.post",
+          "text": "Updated notes",
+          "langs": ["en"]
+        }
+        """
+
+        let lines = BackupJSONDiffEngine.unifiedDiff(baselineJSON: oldJSON, targetJSON: newJSON)
+        #expect(lines.contains(where: { $0.kind == .modified && $0.text.contains("Updated notes") }))
+        #expect(lines.contains(where: { $0.kind == .added && $0.text.contains("\"langs\"") }))
+        #expect(lines.contains(where: { $0.kind == .removed && $0.text.contains("\"reply\"") }))
+        #expect(lines.contains(where: { $0.kind == .context && $0.text.contains("\"$type\"") }))
+    }
+
+    @Test("BackupBlobReferenceExtractor extracts referenced ATProto blobs and sizes")
+    func blobReferenceExtractionFindsBlobs() {
+        let json = """
+        {
+          "$type": "app.bsky.feed.post",
+          "embed": {
+            "$type": "app.bsky.embed.images",
+            "images": [
+              {
+                "alt": "Photo",
+                "image": {
+                  "$type": "blob",
+                  "ref": { "$link": "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku" },
+                  "mimeType": "image/jpeg",
+                  "size": 42000
+                }
+              }
+            ]
+          }
+        }
+        """
+        let blobs = BackupBlobReferenceExtractor.extract(from: json)
+        #expect(blobs.count == 1)
+        #expect(blobs.first?.cid == "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku")
+        #expect(blobs.first?.mimeType == "image/jpeg")
+        #expect(blobs.first?.declaredSize == 42000)
+        #expect(blobs.first?.jsonPointer == "/embed/images/0/image")
+    }
+
+    @Test("BackupSelectionCoordinator cascades tri-state checkbox transitions accurately")
+    func triStateSelectionCoordinatorTransitions() {
+        let members = ["app.bsky.feed.post/1", "app.bsky.feed.post/2", "app.bsky.feed.post/3"]
+        var checked = Set<String>()
+
+        #expect(BackupSelectionCoordinator.selectionState(for: members, checkedIDs: checked) == .off)
+
+        BackupSelectionCoordinator.toggleRecord("app.bsky.feed.post/1", in: &checked)
+        #expect(BackupSelectionCoordinator.selectionState(for: members, checkedIDs: checked) == .mixed)
+
+        // Toggling a mixed group selects all members
+        BackupSelectionCoordinator.toggleGroup(memberIDs: members, in: &checked)
+        #expect(BackupSelectionCoordinator.selectionState(for: members, checkedIDs: checked) == .on)
+        #expect(checked.count == 3)
+
+        // Toggling a fully selected group clears all members
+        BackupSelectionCoordinator.toggleGroup(memberIDs: members, in: &checked)
+        #expect(BackupSelectionCoordinator.selectionState(for: members, checkedIDs: checked) == .off)
+        #expect(checked.isEmpty)
+    }
+
+    @Test("Selective export writes only chosen JSON records and leaves source package untouched")
+    @MainActor
+    func selectiveExportAndOfflineDiff() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveSelectiveRoot")
+        let exportDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveSelectiveOut")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture1 = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID, rev: "3l3vbfz2zsk22")
+        let fixture2 = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID, rev: "3l3vbfz2zsk99")
+
+        let service1 = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture1.carData },
+            resolveAtprotoSigningKey: { _ in fixture1.resolvedSigningKey }
+        ))
+        let service2 = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture2.carData },
+            resolveAtprotoSigningKey: { _ in fixture2.resolvedSigningKey }
+        ))
+
+        let snapA = try await service1.createPublicBackup(
+            did: Self.aliceDID,
+            handle: "alice.bsky.social",
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+        let snapB = try await service2.createPublicBackup(
+            did: Self.aliceDID,
+            handle: "alice.bsky.social",
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+
+        // Offline store whose network transport throws proves diff & selective export require zero network calls
+        let offlineService = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in
+                throw BackupError.verificationFailed("Network must not be called for offline diff/export")
+            },
+            resolveAtprotoSigningKey: { _ in fixture2.resolvedSigningKey }
+        ))
+        let store = BackupStore(rootDirectory: rootDir, service: offlineService)
+        store.reload()
+
+        let timeline = store.timelinePackages(matching: snapB)
+        #expect(timeline.count == 2)
+        #expect(timeline.first?.manifest.createdAt ?? .distantFuture <= timeline.last?.manifest.createdAt ?? .distantPast)
+
+        let diff = try store.computeDiff(baseline: snapA, target: snapB)
+        #expect(diff.totalCount == 2)
+        #expect(diff.changedCount == 0)
+
+        let loadedRecords = try store.loadRecords(for: snapB)
+        let postOnly = try #require(loadedRecords.first(where: { $0.collection == "app.bsky.feed.post" }))
+
+        let selectiveDest = exportDir.appendingPathComponent("posts-only-export", isDirectory: true)
+        let exportSummary = try store.exportSelectedRecords([postOnly], from: snapB, to: selectiveDest)
+        #expect(exportSummary.exportedRecordCount == 1)
+        #expect(exportSummary.totalBytesWritten > 0)
+
+        let exportedPostURL = selectiveDest
+            .appendingPathComponent("app.bsky.feed.post", isDirectory: true)
+            .appendingPathComponent("3kpost1.json", isDirectory: false)
+        #expect(FileManager.default.fileExists(atPath: exportedPostURL.path))
+        #expect(FileManager.default.fileExists(atPath: selectiveDest.appendingPathComponent("export-manifest.json").path))
+        // Full CAR must NOT be copied into selective export
+        #expect(!FileManager.default.fileExists(atPath: selectiveDest.appendingPathComponent("repo.car").path))
+
+        // Drag staging writes a single valid JSON file for 1 record
+        let stagedSingleURL = try BackupService.stageDragExport(records: [postOnly])
+        defer { try? FileManager.default.removeItem(at: stagedSingleURL.deletingLastPathComponent()) }
+        #expect(stagedSingleURL.pathExtension == "json")
+        #expect(try String(contentsOf: stagedSingleURL, encoding: .utf8).contains("Offline backup verification post"))
+
+        // Source package remains intact and cryptographically verified
+        let verifyAfter = try await offlineService.verifyPackage(at: snapB.packageURL, policy: .offlineStructuralOnly)
+        #expect(verifyAfter.isValid == true)
+    }
 }

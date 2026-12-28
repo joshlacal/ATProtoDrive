@@ -120,6 +120,7 @@
 		D10000000000000000000056 /* BackupTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000016 /* BackupTypes.swift */; };
 		D10000000000000000000057 /* BackupsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000017 /* BackupsView.swift */; };
 		D10000000000000000000058 /* LocalBackupBrowserView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000018 /* LocalBackupBrowserView.swift */; };
+		D10000000000000000000069 /* BackupSnapshotDiff.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000068 /* BackupSnapshotDiff.swift */; };
 		D10000000000000000000059 /* BlobPayloadService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000019 /* BlobPayloadService.swift */; };
 		D1000000000000000000005A /* PrivateAppStateService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000001A /* PrivateAppStateService.swift */; };
 		D1000000000000000000005B /* PrivateAppStateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000001B /* PrivateAppStateView.swift */; };
@@ -484,6 +485,7 @@
 		D10000000000000000000016 /* BackupTypes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupTypes.swift; sourceTree = "<group>"; };
 		D10000000000000000000017 /* BackupsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupsView.swift; sourceTree = "<group>"; };
 		D10000000000000000000018 /* LocalBackupBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalBackupBrowserView.swift; sourceTree = "<group>"; };
+		D10000000000000000000068 /* BackupSnapshotDiff.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupSnapshotDiff.swift; sourceTree = "<group>"; };
 		D10000000000000000000019 /* BlobPayloadService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlobPayloadService.swift; sourceTree = "<group>"; };
 		D1000000000000000000001A /* PrivateAppStateService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivateAppStateService.swift; sourceTree = "<group>"; };
 		D1000000000000000000001B /* PrivateAppStateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivateAppStateView.swift; sourceTree = "<group>"; };
@@ -935,6 +937,7 @@
 				D10000000000000000000015 /* BackupStore.swift */,
 				D10000000000000000000016 /* BackupTypes.swift */,
 				D10000000000000000000017 /* BackupsView.swift */,
+				D10000000000000000000068 /* BackupSnapshotDiff.swift */,
 				D10000000000000000000018 /* LocalBackupBrowserView.swift */,
 			);
 			path = Backups;
@@ -1428,6 +1431,7 @@
 				D10000000000000000000055 /* BackupStore.swift in Sources */,
 				D10000000000000000000056 /* BackupTypes.swift in Sources */,
 				D10000000000000000000057 /* BackupsView.swift in Sources */,
+				D10000000000000000000069 /* BackupSnapshotDiff.swift in Sources */,
 				D10000000000000000000058 /* LocalBackupBrowserView.swift in Sources */,
 				D10000000000000000000059 /* BlobPayloadService.swift in Sources */,
 				D1000000000000000000005A /* PrivateAppStateService.swift in Sources */,
