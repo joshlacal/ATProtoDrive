@@ -20,6 +20,17 @@ enum DriveMarkdownBlock: Equatable, Sendable {
     case thematicBreak
 }
 
+enum DriveMarkdownLinkPolicy {
+    static let allowedSchemes: Set<String> = ["https", "http", "mailto"]
+
+    static func isAllowed(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else {
+            return false
+        }
+        return allowedSchemes.contains(scheme)
+    }
+}
+
 enum DriveRenderedMarkdownBlock: Equatable, Sendable {
     case heading(level: Int, text: AttributedString)
     case paragraph(AttributedString)
@@ -56,14 +67,27 @@ enum DriveMarkdownParser {
         }
     }
 
-    private static func inlineMarkdown(_ raw: String) -> AttributedString {
-        if let attributed = try? AttributedString(
+    static func inlineAttributedString(_ raw: String) -> AttributedString? {
+        guard var attributed = try? AttributedString(
             markdown: raw,
             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
-            return attributed
+        ) else {
+            return nil
         }
-        return AttributedString(raw)
+        let disallowedRanges = attributed.runs[\.link].compactMap { url, range -> Range<AttributedString.Index>? in
+            guard let url, !DriveMarkdownLinkPolicy.isAllowed(url) else {
+                return nil
+            }
+            return range
+        }
+        for range in disallowedRanges {
+            attributed[range].link = nil
+        }
+        return attributed
+    }
+
+    private static func inlineMarkdown(_ raw: String) -> AttributedString {
+        inlineAttributedString(raw) ?? AttributedString(raw)
     }
 
     static func parse(_ source: String) -> [DriveMarkdownBlock] {
@@ -1115,6 +1139,9 @@ private struct DriveMarkdownPreviewBody: View {
             .padding(.horizontal, 24)
             .padding(.vertical, 20)
         }
+        .environment(\.openURL, OpenURLAction { url in
+            DriveMarkdownLinkPolicy.isAllowed(url) ? .systemAction : .discarded
+        })
     }
 
     @ViewBuilder

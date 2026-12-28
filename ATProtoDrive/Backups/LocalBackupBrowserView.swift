@@ -115,6 +115,45 @@ public struct LocalBackupBrowserView: View {
     public let service: BackupService
     public let onBack: (() -> Void)?
 
+    public struct CollectionEntry: Identifiable, Hashable, Sendable {
+        public let nsid: String
+        public let count: Int
+
+        public var id: String { nsid }
+
+        public init(nsid: String, count: Int) {
+            self.nsid = nsid
+            self.count = count
+        }
+    }
+
+    public struct RecordSortDescriptor: Hashable, Sendable {
+        public enum Column: Hashable, Sendable {
+            case collection
+            case rkey
+            case cid
+        }
+
+        public let column: Column
+        public let ascending: Bool
+
+        public init(column: Column, ascending: Bool = true) {
+            self.column = column
+            self.ascending = ascending
+        }
+    }
+
+    private struct LoadRequest: Hashable {
+        let packageID: UUID
+        let attempt: Int
+    }
+
+    private struct DerivedRecordsSnapshot: Sendable {
+        let collections: [CollectionEntry]
+        let byID: [BackupRecordEntry.ID: BackupRecordEntry]
+        let filtered: [BackupRecordEntry]
+    }
+
     private enum CollectionSelection: Hashable {
         case all
         case collection(String)
@@ -140,7 +179,14 @@ public struct LocalBackupBrowserView: View {
     }
 
     @State private var records: [BackupRecordEntry] = []
+    @State private var recordsByID: [BackupRecordEntry.ID: BackupRecordEntry] = [:]
+    @State private var cachedCollectionEntries: [CollectionEntry] = []
+    @State private var cachedFilteredRecords: [BackupRecordEntry] = []
+    @State private var isLoadingRecords: Bool = false
     @State private var loadError: String?
+    @State private var reloadAttempt: Int = 0
+    @State private var filterTask: Task<Void, Never>?
+    @State private var filterGeneration: UInt64 = 0
     @State private var selectedCollectionFilter: CollectionSelection = .all
     @State private var selectedRecordID: BackupRecordEntry.ID?
     @State private var inspectorTab: InspectorTab = .manifest
@@ -186,21 +232,88 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
-    private var collectionEntries: [(nsid: String, count: Int)] {
+    nonisolated public static func buildCollectionEntries(
+        from records: [BackupRecordEntry]
+    ) -> [CollectionEntry] {
         Dictionary(grouping: records, by: \.collection)
-            .map { (nsid: $0.key, count: $0.value.count) }
+            .map { CollectionEntry(nsid: $0.key, count: $0.value.count) }
             .sorted { $0.nsid < $1.nsid }
     }
 
-    private var filteredRecords: [BackupRecordEntry] {
-        Self.filterRecords(records, collection: selectedCollectionFilter.collectionNSID, query: searchText)
-            .sorted(using: sortOrder)
+    nonisolated public static func buildRecordsByID(
+        from records: [BackupRecordEntry]
+    ) -> [BackupRecordEntry.ID: BackupRecordEntry] {
+        var lookup: [BackupRecordEntry.ID: BackupRecordEntry] = [:]
+        lookup.reserveCapacity(records.count)
+        for record in records where lookup[record.id] == nil {
+            lookup[record.id] = record
+        }
+        return lookup
+    }
+
+    nonisolated public static func sortDescriptors(
+        from comparators: [KeyPathComparator<BackupRecordEntry>]
+    ) -> [RecordSortDescriptor] {
+        comparators.compactMap { comparator in
+            let ascending = comparator.order == .forward
+            if comparator.keyPath == \BackupRecordEntry.collection {
+                return RecordSortDescriptor(column: .collection, ascending: ascending)
+            } else if comparator.keyPath == \BackupRecordEntry.rkey {
+                return RecordSortDescriptor(column: .rkey, ascending: ascending)
+            } else if comparator.keyPath == \BackupRecordEntry.cid {
+                return RecordSortDescriptor(column: .cid, ascending: ascending)
+            }
+            return nil
+        }
+    }
+
+    nonisolated public static func sortComparators(
+        for descriptors: [RecordSortDescriptor]
+    ) -> [KeyPathComparator<BackupRecordEntry>] {
+        descriptors.map { descriptor in
+            let order: SortOrder = descriptor.ascending ? .forward : .reverse
+            switch descriptor.column {
+            case .collection:
+                return KeyPathComparator(\.collection, order: order)
+            case .rkey:
+                return KeyPathComparator(\.rkey, order: order)
+            case .cid:
+                return KeyPathComparator(\.cid, order: order)
+            }
+        }
+    }
+
+    nonisolated public static func filterAndSortRecords(
+        _ records: [BackupRecordEntry],
+        collection: String?,
+        query: String,
+        sortDescriptors: [RecordSortDescriptor]
+    ) -> [BackupRecordEntry] {
+        let filtered = filterRecords(records, collection: collection, query: query)
+        let comparators = sortComparators(for: sortDescriptors)
+        guard !comparators.isEmpty else { return filtered }
+        return filtered.sorted(using: comparators)
+    }
+
+    nonisolated private static func runOffMainActor<T: Sendable>(
+        priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let task = Task.detached(priority: priority) {
+            try Task.checkCancellation()
+            return try operation()
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     private var selectedRecord: BackupRecordEntry? {
         guard let selectedRecordID else { return nil }
-        return filteredRecords.first(where: { $0.id == selectedRecordID })
-            ?? records.first(where: { $0.id == selectedRecordID })
+        return recordsByID[selectedRecordID]
     }
 
     private var activeVerificationReport: BackupVerificationReport? {
@@ -218,7 +331,7 @@ public struct LocalBackupBrowserView: View {
                 } description: {
                     Text(loadError)
                 } actions: {
-                    Button("Retry") { loadOfflineRecords() }
+                    Button("Retry") { reloadAttempt += 1 }
                         .buttonStyle(.bordered)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -236,25 +349,28 @@ public struct LocalBackupBrowserView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear {
-            loadOfflineRecords()
+        .task(id: LoadRequest(packageID: package.id, attempt: reloadAttempt)) {
+            await loadOfflineRecords(for: package)
         }
-        .onChange(of: package.id) { _, _ in
-            selectedCollectionFilter = .all
-            selectedRecordID = nil
-            inspectorTab = .manifest
-            expandedJSONNodes = []
-            searchText = ""
-            verificationReport = nil
-            verificationError = nil
-            loadOfflineRecords()
+        .onChange(of: selectedCollectionFilter) { _, _ in
+            scheduleFilterUpdate(debounced: false)
+        }
+        .onChange(of: searchText) { _, newValue in
+            scheduleFilterUpdate(debounced: !newValue.isEmpty)
+        }
+        .onChange(of: sortOrder) { _, _ in
+            scheduleFilterUpdate(debounced: false)
         }
         .onChange(of: selectedRecordID) { _, newID in
-            if let newID, let record = records.first(where: { $0.id == newID }) {
+            if let newID, let record = recordsByID[newID] {
                 inspectorTab = .record
                 let parsed = BackupJSONTreeNode.parse(jsonString: record.prettyJSON)
                 expandedJSONNodes = Set(parsed.filter(\.isContainer).map(\.id))
             }
+        }
+        .onDisappear {
+            filterTask?.cancel()
+            filterTask = nil
         }
     }
 
@@ -279,7 +395,7 @@ public struct LocalBackupBrowserView: View {
                 HStack(spacing: 5) {
                     Text(package.manifest.shortOriginBadge)
                     Text("·")
-                    Text("\(filteredRecords.count == records.count ? "\(records.count)" : "\(filteredRecords.count)/\(records.count)") \(records.count == 1 ? "record" : "records")")
+                    Text("\(cachedFilteredRecords.count == records.count ? "\(records.count)" : "\(cachedFilteredRecords.count)/\(records.count)") \(records.count == 1 ? "record" : "records")")
                     Text("·")
                     Text(ByteCountFormatter.string(fromByteCount: package.manifest.carByteCount, countStyle: .file))
                     if let rev = package.manifest.commitRev, !rev.isEmpty {
@@ -437,9 +553,9 @@ public struct LocalBackupBrowserView: View {
             }
             .tag(CollectionSelection.all)
 
-            if !collectionEntries.isEmpty {
+            if !cachedCollectionEntries.isEmpty {
                 Section("Collections") {
-                    ForEach(collectionEntries, id: \.nsid) { item in
+                    ForEach(cachedCollectionEntries) { item in
                         HStack(spacing: 6) {
                             Image(systemName: "folder")
                                 .foregroundStyle(.secondary)
@@ -474,16 +590,24 @@ public struct LocalBackupBrowserView: View {
 
     private var recordsTablePane: some View {
         Group {
-            if records.isEmpty {
+            if isLoadingRecords && records.isEmpty {
+                VStack(spacing: 8) {
+                    ProgressView()
+                    Text("Loading records…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if records.isEmpty {
                 ContentUnavailableView(
                     "No Records in Backup",
                     systemImage: "doc.text",
                     description: Text("This verified backup snapshot contains zero records.")
                 )
-            } else if filteredRecords.isEmpty {
+            } else if cachedFilteredRecords.isEmpty {
                 ContentUnavailableView.search(text: searchText)
             } else {
-                Table(filteredRecords, selection: $selectedRecordID, sortOrder: $sortOrder) {
+                Table(cachedFilteredRecords, selection: $selectedRecordID, sortOrder: $sortOrder) {
                     TableColumn("Collection", value: \.collection) { entry in
                         Text(entry.collection)
                             .font(.system(.body, design: .monospaced))
@@ -509,7 +633,7 @@ public struct LocalBackupBrowserView: View {
                 }
                 .contextMenu(forSelectionType: BackupRecordEntry.ID.self) { selection in
                     if let id = selection.first,
-                       let entry = filteredRecords.first(where: { $0.id == id }) {
+                       let entry = recordsByID[id] {
                         Button("Copy Record Path") {
                             copyToPasteboard(entry.id, label: "Copied path")
                         }
@@ -873,17 +997,120 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
-    private func loadOfflineRecords() {
+    private func loadOfflineRecords(for targetPackage: BackupPackageSummary) async {
+        filterTask?.cancel()
+        filterTask = nil
+        filterGeneration &+= 1
+
+        selectedCollectionFilter = .all
+        selectedRecordID = nil
+        inspectorTab = .manifest
+        expandedJSONNodes = []
+        searchText = ""
+        verificationReport = nil
+        verificationError = nil
+        records = []
+        recordsByID = [:]
+        cachedCollectionEntries = []
+        cachedFilteredRecords = []
+        loadError = nil
+        isLoadingRecords = true
+
+        let initialSortDescriptors = Self.sortDescriptors(from: sortOrder)
+        let store = backupStore
+        let localService = service
+        let packageURL = targetPackage.packageURL
+
         do {
-            if let backupStore {
-                records = try backupStore.loadRecords(for: package)
+            let loaded: [BackupRecordEntry]
+            if let store {
+                loaded = try await store.loadRecords(for: targetPackage)
             } else {
-                records = try service.loadRecords(at: package.packageURL)
+                loaded = try await Self.runOffMainActor {
+                    try localService.loadRecords(at: packageURL)
+                }
             }
+            try Task.checkCancellation()
+
+            let derived = try await Self.runOffMainActor {
+                DerivedRecordsSnapshot(
+                    collections: Self.buildCollectionEntries(from: loaded),
+                    byID: Self.buildRecordsByID(from: loaded),
+                    filtered: Self.filterAndSortRecords(
+                        loaded,
+                        collection: nil,
+                        query: "",
+                        sortDescriptors: initialSortDescriptors
+                    )
+                )
+            }
+            guard !Task.isCancelled else { return }
+
+            filterTask?.cancel()
+            filterTask = nil
+            filterGeneration &+= 1
+
+            records = loaded
+            recordsByID = derived.byID
+            cachedCollectionEntries = derived.collections
+            cachedFilteredRecords = derived.filtered
             loadError = nil
+            isLoadingRecords = false
+
+            let currentDescriptors = Self.sortDescriptors(from: sortOrder)
+            if selectedCollectionFilter != .all || !searchText.isEmpty || currentDescriptors != initialSortDescriptors {
+                scheduleFilterUpdate(debounced: false)
+            }
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             records = []
+            recordsByID = [:]
+            cachedCollectionEntries = []
+            cachedFilteredRecords = []
             loadError = error.localizedDescription
+            isLoadingRecords = false
+        }
+    }
+
+    private func scheduleFilterUpdate(debounced: Bool) {
+        filterTask?.cancel()
+        filterGeneration &+= 1
+        let generation = filterGeneration
+
+        let currentRecords = records
+        guard !currentRecords.isEmpty else {
+            cachedFilteredRecords = []
+            return
+        }
+
+        let collection = selectedCollectionFilter.collectionNSID
+        let query = searchText
+        let descriptors = Self.sortDescriptors(from: sortOrder)
+
+        filterTask = Task {
+            if debounced {
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            guard !Task.isCancelled else { return }
+
+            do {
+                let filtered = try await Self.runOffMainActor {
+                    Self.filterAndSortRecords(
+                        currentRecords,
+                        collection: collection,
+                        query: query,
+                        sortDescriptors: descriptors
+                    )
+                }
+                guard !Task.isCancelled, generation == filterGeneration else { return }
+                cachedFilteredRecords = filtered
+            } catch is CancellationError {
+                return
+            } catch {
+                return
+            }
         }
     }
 
