@@ -382,18 +382,38 @@ enum LabyrinthRecoveryCardExporter {
         guard panel.runModal() == .OK, let url = panel.url else {
             return false
         }
+        do {
+            try writeCard(
+                code: code,
+                accountHandle: accountHandle,
+                spaceURI: spaceURI,
+                archiveFilename: archiveFilename,
+                to: url
+            )
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    nonisolated static func writeCard(
+        code: LabyrinthRecoveryCode,
+        accountHandle: String? = nil,
+        spaceURI: String? = nil,
+        archiveFilename: String? = nil,
+        to url: URL
+    ) throws {
         let text = LabyrinthRecoveryCode.formatRecoveryCardText(
             code: code,
             accountHandle: accountHandle,
             spaceURI: spaceURI,
             archiveFilename: archiveFilename
         )
-        do {
-            try Data(text.utf8).write(to: url, options: .atomic)
-            return true
-        } catch {
-            return false
-        }
+        try PrivateFileStorage.writePrivateFile(
+            Data(text.utf8),
+            to: url,
+            hardenDirectory: false
+        )
     }
 
     nonisolated static func defaultFilename(
