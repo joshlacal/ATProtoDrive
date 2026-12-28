@@ -165,7 +165,7 @@ struct DriveSharedPetrelHost: DriveSharedSpaceHost {
         let params = ComAtprotoSpaceGetBlob.Parameters(
             space: space,
             repo: try DID(didString: repo),
-            cid: CIDString(cidString: cid)
+            cid: try CIDString(cidString: cid)
         )
         let (status, output) = try await account.client.com.atproto.space.getBlob(input: params)
         guard (200...299).contains(status), let bytes = output?.data else { throw DriveError.invalidBlock }
@@ -600,17 +600,20 @@ struct DriveShareFolderSheet: View {
         defer { busyMessage = nil }
         do {
             let keys = try await v3.store.keys()
+            var workingPinStore = pinStore
             for recipient in recipients where recipient.keyChangedWarning && recipient.confirmedKeyChange {
-                _ = try pinStore.confirmChangedKey(for: recipient.did, newKey: recipient.publicKey, keys: keys)
+                _ = try workingPinStore.confirmChangedKey(for: recipient.did, newKey: recipient.publicKey, keys: keys)
             }
+            pinStore = workingPinStore
             let service = DriveSharedFolderService(host: DriveSharedPetrelHost(account: account))
             let result = try await service.createSharedFolder(
                 ownerDID: account.id,
                 ownerHandle: account.handle,
                 driveKeys: keys,
                 recipients: recipients.map { ($0.did, $0.handle, $0.role) },
-                pinStore: &pinStore
+                pinStore: &workingPinStore
             )
+            pinStore = workingPinStore
             createdAddress = result.space.uriString()
         } catch is CancellationError {}
         catch DriveError.vaultLocked {

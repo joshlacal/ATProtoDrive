@@ -26,7 +26,7 @@ final class DriveSharedFolderTests: XCTestCase {
         func seedBlob(_ data: Data) -> Blob {
             let cid = CID.fromBlob(data)
             blobs[cid.string] = data
-            return Blob(ref: IPLDLink(cid: cid), mimeType: "application/octet-stream", size: data.count)
+            return Blob(ref: ATProtoLink(cid: cid), mimeType: "application/octet-stream", size: data.count)
         }
 
         func setOnApply(_ action: (@Sendable () async throws -> Void)?) {
@@ -506,9 +506,10 @@ final class DriveSharedFolderTests: XCTestCase {
             ownerDID: "did:plc:alice",
             ownerIdentity: aliceID
         )
+        let sealedKey2 = try key2Record.toRecord()
         await host.setOnApply {
             try await host.applyWrites(
-                [.create(.folderKey, key: DriveV3Keys.folderKeyRecordKey(version: 2), key2Record.toRecord())],
+                [.create(.folderKey, key: sealedKey2.key, sealedKey2.record)],
                 in: created.space,
                 repo: "did:plc:alice"
             )
@@ -519,29 +520,44 @@ final class DriveSharedFolderTests: XCTestCase {
             created: Date(), modified: Date(), starred: false, trashedAt: nil, versions: []
         )
         let writeResult = try await service.commitWithKeyCheck(
-            space: created.space,
-            ownerDID: "did:plc:alice",
-            ownerPublicKey: aliceID.publicKey,
-            writerDID: "did:plc:bob",
-            writerIdentity: bobID,
             items: [item],
-            contents: []
+            in: created.space,
+            authorDID: "did:plc:bob",
+            authorIdentity: bobID,
+            ownerDID: "did:plc:alice",
+            ownerPublicKey: aliceID.publicKey
         )
         XCTAssertEqual(writeResult.committedKeyVersion, 2)
         XCTAssertTrue(writeResult.resealedAfterRotation)
 
         // Signed head verification and omitted folder key detection
-        let signedHead = try DriveSharedHead.sign(
+        let v3Head = DriveV3Head(sequence: 1, count: 1, digest: Data(repeating: 0x33, count: 32), commit: UUID())
+        let signedHead = try DriveSharedHead.create(
+            head: v3Head,
             authorDID: "did:plc:bob",
-            sequence: 1,
             keyVersion: 2,
-            digest: Data(repeating: 0x33, count: 32),
+            spaceURI: created.space.uriString(),
             identity: bobID
         )
-        XCTAssertTrue(signedHead.verify(with: bobID.publicKey))
-        XCTAssertFalse(signedHead.verify(with: aliceID.publicKey))
-        XCTAssertThrowsError(try DriveSharedHead.detectOmittedFolderKey(observedHeads: [signedHead], newestVisibleKeyVersion: 1)) { error in
-            XCTAssertEqual(error as? DriveError, .omittedFolderKey(expectedVersion: 2, seenVersion: 1))
+        XCTAssertTrue(try signedHead.verify(
+            spaceURI: created.space.uriString(),
+            authorPublicKey: bobID.publicKey,
+            memberList: created.memberList,
+            ownerLatestKeyVersion: 2
+        ))
+        XCTAssertFalse(try signedHead.verify(
+            spaceURI: created.space.uriString(),
+            authorPublicKey: aliceID.publicKey,
+            memberList: created.memberList,
+            ownerLatestKeyVersion: 2
+        ))
+        XCTAssertThrowsError(try signedHead.verify(
+            spaceURI: created.space.uriString(),
+            authorPublicKey: bobID.publicKey,
+            memberList: created.memberList,
+            ownerLatestKeyVersion: 1
+        )) { error in
+            XCTAssertEqual(error as? DriveError, .folderKeyOmitted)
         }
     }
 
