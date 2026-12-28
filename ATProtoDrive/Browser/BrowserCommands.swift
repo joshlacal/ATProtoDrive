@@ -72,25 +72,34 @@ public struct BrowserCommands: Commands {
             .disabled(driveOpen == nil)
 
             Button("Go to Location…") {
-                session?.isLocationPickerPresented = true
+                session?.presentOmniPalette()
             }
             .keyboardShortcut("k", modifiers: .command)
             .disabled(editor != nil || session == nil || session?.isLocationPickerPresented == true)
 
             // In an editor, ⇧⌘G is the standard Find Previous shortcut.
             if editor == nil {
-                Button("Go to Folder…") {
-                    folderBrowser?.dialog = .goToFolder
+                Button("Open Location…") {
+                    session?.presentOmniPalette()
                 }
                 .keyboardShortcut("g", modifiers: [.command, .shift])
-                .disabled(folderBrowser == nil || session?.isLocationPickerPresented == true)
+                .disabled(session == nil || session?.isLocationPickerPresented == true)
             }
 
             Divider()
             ForEach(DriveSidebarProjection.rows(accounts: [], openedRepositories: [])) { row in
                 if row.source == .global(.openPublicRepository) { Divider() }
                 Button(row.title, systemImage: row.symbolName) {
-                    session?.goToLocation(row.source)
+                    switch row.source {
+                    case .global(.openPublicRepository):
+                        session?.presentOmniPalette(intent: .openPublicRepository)
+                    case .global(.openSpace):
+                        session?.presentOmniPalette(intent: .openSpace)
+                    case .global(.addAccount):
+                        session?.presentOmniPalette(intent: .addAccount)
+                    default:
+                        session?.goToLocation(row.source)
+                    }
                 }
                 .disabled(editor != nil || session == nil || session?.isLocationPickerPresented == true)
             }

@@ -128,6 +128,22 @@ struct DriveDialogView: View {
                 DriveDocumentEditor(model: model, draft: DriveTextDraft(item: item, value: value))
             case .share:
                 DriveShareSheet(model: model)
+            case .shareFolder(let item):
+                DriveShareFolderSheet(model: model, folder: item)
+            case .manageSharedFolder(let item):
+                DriveManageSharedFolderSheet(model: model, folder: item)
+            case .sharingIdentitySetup:
+                DriveSharingIdentitySetupView(model: model)
+            case .safetyNumber(let did, let handle, let localKey, let remoteKey):
+                DriveSafetyNumberSheet(
+                    localDID: model.account?.id ?? "",
+                    localKey: localKey,
+                    remoteDID: did,
+                    remoteHandle: handle,
+                    remoteKey: remoteKey
+                ) {
+                    model.dialog = nil
+                }
             case .repair:
                 DriveRepairView(model: model, isSheet: true)
             default:
@@ -641,6 +657,28 @@ struct DriveDocumentEditor: View {
     }
 }
 
+/// Pure guardrail logic preventing silent plaintext downgrades when sharing a static copy
+/// from an end-to-end encrypted My Drive.
+enum DriveShareGuardrail {
+    static func requiresPlaintextConfirmation(isEncrypted: Bool) -> Bool {
+        isEncrypted
+    }
+
+    static func canSubmit(
+        isEncrypted: Bool,
+        confirmedPlaintextDowngrade: Bool,
+        isBusy: Bool,
+        hasRecipients: Bool,
+        hasAccount: Bool
+    ) -> Bool {
+        guard !isBusy, hasRecipients, hasAccount else { return false }
+        if requiresPlaintextConfirmation(isEncrypted: isEncrypted) {
+            return confirmedPlaintextDowngrade
+        }
+        return true
+    }
+}
+
 struct DriveShareSheet: View {
     @Bindable var model: DriveBrowser
     @Environment(AccountStore.self) private var accounts
@@ -652,6 +690,7 @@ struct DriveShareSheet: View {
     @State private var address: String?
     @State private var shareLink: String?
     @State private var copiedLink = false
+    @State private var confirmedPlaintextDowngrade = false
 
     private var account: AccountStore.Account? {
         model.account ?? accounts.account(for: sender)
@@ -660,6 +699,20 @@ struct DriveShareSheet: View {
     private var selectionLabel: String {
         if let item = model.selected { return "“\(item.name)”" }
         return "\(model.selection.count) selected items"
+    }
+
+    private var requiresDowngradeConfirmation: Bool {
+        DriveShareGuardrail.requiresPlaintextConfirmation(isEncrypted: model.isEncrypted)
+    }
+
+    private var canSubmit: Bool {
+        DriveShareGuardrail.canSubmit(
+            isEncrypted: model.isEncrypted,
+            confirmedPlaintextDowngrade: confirmedPlaintextDowngrade,
+            isBusy: model.busy != nil,
+            hasRecipients: !identifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            hasAccount: account != nil
+        )
     }
 
     var body: some View {
@@ -693,6 +746,40 @@ struct DriveShareSheet: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
                         Text(selectionLabel).font(.headline).lineLimit(2).truncationMode(.middle)
+                        if requiresDowngradeConfirmation {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                        .font(.title3)
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("Unencrypted Copy Warning")
+                                            .font(.headline)
+                                            .foregroundStyle(.orange)
+                                        Text("Your My Drive is end-to-end encrypted with Labyrinth, but Share a Copy uploads an unencrypted snapshot to a separate Space. File names and contents in this copy can be read by its hosting server.")
+                                            .font(.callout)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                        Text("To keep file names and contents end-to-end encrypted, use Share Folder… instead.")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                                Toggle(isOn: $confirmedPlaintextDowngrade) {
+                                    Text("I understand that the hosting server can read this copy.")
+                                        .font(.callout.weight(.medium))
+                                }
+                                .toggleStyle(.checkbox)
+                                .disabled(model.busy != nil)
+                            }
+                            .padding(12)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .strokeBorder(Color.orange.opacity(0.45), lineWidth: 1)
+                            )
+                        }
                         Text("Readers get the current files, including folder contents. Future changes, earlier versions and Trash stay private. The server can read this copy.")
                             .fixedSize(horizontal: false, vertical: true)
                         if model.account == nil {
@@ -765,11 +852,11 @@ struct DriveShareSheet: View {
                     }.keyboardShortcut(.cancelAction)
                     Button(resolved == nil ? "Find Accounts" : "Grant Read Access") { submit() }
                         .keyboardShortcut(.defaultAction)
-                        .disabled(model.busy != nil || identifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || account == nil)
+                        .disabled(!canSubmit)
                 }
             }
         }
-        .padding(22).frame(width: 540, height: address == nil ? 480 : 320)
+        .padding(22).frame(width: 540, height: address == nil ? (requiresDowngradeConfirmation ? 600 : 480) : 320)
         .interactiveDismissDisabled(model.busy != nil)
     }
 
