@@ -117,6 +117,54 @@ public struct LocalBackupBrowserView: View {
 
     @Environment(AccountStore.self) private var accountStore: AccountStore?
 
+    public struct CollectionEntry: Identifiable, Hashable, Sendable {
+        public let nsid: String
+        public let count: Int
+
+        public var id: String { nsid }
+
+        public init(nsid: String, count: Int) {
+            self.nsid = nsid
+            self.count = count
+        }
+    }
+
+    public struct RecordSortDescriptor: Hashable, Sendable {
+        public enum Column: Hashable, Sendable {
+            case collection
+            case rkey
+            case cid
+        }
+
+        public let column: Column
+        public let ascending: Bool
+
+        public init(column: Column, ascending: Bool = true) {
+            self.column = column
+            self.ascending = ascending
+        }
+    }
+
+    private struct LoadRequest: Hashable {
+        let packageID: UUID
+        let attempt: Int
+    }
+
+    private struct CollectionGroup: Identifiable, Sendable {
+        let nsid: String
+        let entries: [BackupRecordDiffEntry]
+        let blobCount: Int
+
+        var id: String { nsid }
+    }
+
+    private struct DerivedDiffSnapshot: Sendable {
+        let diff: BackupSnapshotDiff
+        let entriesByID: [BackupRecordEntry.ID: BackupRecordDiffEntry]
+        let collectionGroups: [CollectionGroup]
+        let filtered: [BackupRecordDiffEntry]
+    }
+
     private enum CollectionFilter: Hashable {
         case all
         case collection(String)
@@ -139,7 +187,7 @@ public struct LocalBackupBrowserView: View {
         var id: String { rawValue }
     }
 
-    private enum SortColumn: Hashable {
+    private enum SortColumn: Hashable, Sendable {
         case collection
         case rkey
         case cid
@@ -158,9 +206,19 @@ public struct LocalBackupBrowserView: View {
     @State private var baselineRecords: [BackupRecordEntry]? = nil
     @State private var liveRecords: [BackupRecordEntry]? = nil
     @State private var comparisonState: ComparisonState = .singleSnapshot
+    @State private var activeSnapshotDiff: BackupSnapshotDiff = .singleSnapshot([])
+    @State private var entriesByID: [BackupRecordEntry.ID: BackupRecordDiffEntry] = [:]
+    @State private var collectionGroups: [CollectionGroup] = []
+    @State private var filteredEntries: [BackupRecordDiffEntry] = []
+    @State private var isLoadingRecords: Bool = false
     @State private var isLoadingLive: Bool = false
     @State private var liveComparisonError: String? = nil
     @State private var loadError: String? = nil
+    @State private var reloadAttempt: Int = 0
+    @State private var filterTask: Task<Void, Never>? = nil
+    @State private var filterGeneration: UInt64 = 0
+    @State private var baselineLoadTask: Task<Void, Never>? = nil
+    @State private var liveLoadTask: Task<Void, Never>? = nil
 
     // Filtering, sorting & selection state
     @State private var selectedCollectionFilter: CollectionFilter = .all
@@ -213,50 +271,119 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
-    // MARK: - Derived Data
+    nonisolated public static func buildCollectionEntries(
+        from records: [BackupRecordEntry]
+    ) -> [CollectionEntry] {
+        Dictionary(grouping: records, by: \.collection)
+            .map { CollectionEntry(nsid: $0.key, count: $0.value.count) }
+            .sorted { $0.nsid < $1.nsid }
+    }
 
-    private var timelinePackages: [BackupPackageSummary] {
-        if let backupStore {
-            return backupStore.timelinePackages(matching: activePackage)
+    nonisolated public static func buildRecordsByID(
+        from records: [BackupRecordEntry]
+    ) -> [BackupRecordEntry.ID: BackupRecordEntry] {
+        var lookup: [BackupRecordEntry.ID: BackupRecordEntry] = [:]
+        lookup.reserveCapacity(records.count)
+        for record in records where lookup[record.id] == nil {
+            lookup[record.id] = record
         }
-        return [activePackage]
+        return lookup
     }
 
-    private var isComparing: Bool {
-        comparisonState != .singleSnapshot
-    }
-
-    private var activeSnapshotDiff: BackupSnapshotDiff {
-        switch comparisonState {
-        case .singleSnapshot:
-            return BackupSnapshotDiff.singleSnapshot(targetRecords)
-        case .localSnapshot:
-            if let baselineRecords {
-                return BackupSnapshotDiff.compute(baseline: baselineRecords, target: targetRecords)
+    nonisolated public static func sortDescriptors(
+        from comparators: [KeyPathComparator<BackupRecordEntry>]
+    ) -> [RecordSortDescriptor] {
+        comparators.compactMap { comparator in
+            let ascending = comparator.order == .forward
+            if comparator.keyPath == \BackupRecordEntry.collection {
+                return RecordSortDescriptor(column: .collection, ascending: ascending)
+            } else if comparator.keyPath == \BackupRecordEntry.rkey {
+                return RecordSortDescriptor(column: .rkey, ascending: ascending)
+            } else if comparator.keyPath == \BackupRecordEntry.cid {
+                return RecordSortDescriptor(column: .cid, ascending: ascending)
             }
-            return BackupSnapshotDiff.singleSnapshot(targetRecords)
-        case .liveRemote:
-            if let liveRecords {
-                return BackupSnapshotDiff.compute(baseline: targetRecords, target: liveRecords)
-            }
-            return BackupSnapshotDiff.singleSnapshot(targetRecords)
+            return nil
         }
     }
 
-    private var collectionGroups: [(nsid: String, entries: [BackupRecordDiffEntry], blobCount: Int)] {
-        let grouped = Dictionary(grouping: activeSnapshotDiff.entries, by: \.collection)
+    nonisolated public static func sortComparators(
+        for descriptors: [RecordSortDescriptor]
+    ) -> [KeyPathComparator<BackupRecordEntry>] {
+        descriptors.map { descriptor in
+            let order: SortOrder = descriptor.ascending ? .forward : .reverse
+            switch descriptor.column {
+            case .collection:
+                return KeyPathComparator(\.collection, order: order)
+            case .rkey:
+                return KeyPathComparator(\.rkey, order: order)
+            case .cid:
+                return KeyPathComparator(\.cid, order: order)
+            }
+        }
+    }
+
+    nonisolated public static func filterAndSortRecords(
+        _ records: [BackupRecordEntry],
+        collection: String?,
+        query: String,
+        sortDescriptors: [RecordSortDescriptor]
+    ) -> [BackupRecordEntry] {
+        let filtered = filterRecords(records, collection: collection, query: query)
+        let comparators = sortComparators(for: sortDescriptors)
+        guard !comparators.isEmpty else { return filtered }
+        return filtered.sorted(using: comparators)
+    }
+
+    nonisolated private static func runOffMainActor<T: Sendable>(
+        priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let task = Task.detached(priority: priority) {
+            try Task.checkCancellation()
+            return try operation()
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    nonisolated private static func buildCollectionGroups(
+        from diff: BackupSnapshotDiff
+    ) -> [CollectionGroup] {
+        let grouped = Dictionary(grouping: diff.entries, by: \.collection)
         return grouped.keys.sorted().map { nsid in
             let entries = grouped[nsid] ?? []
             let blobCount = entries.reduce(0) { $0 + $1.referencedBlobs.count }
-            return (nsid: nsid, entries: entries, blobCount: blobCount)
+            return CollectionGroup(nsid: nsid, entries: entries, blobCount: blobCount)
         }
     }
 
-    private var filteredEntries: [BackupRecordDiffEntry] {
-        let base = activeSnapshotDiff.filtered(
-            collection: selectedCollectionFilter.collectionNSID,
-            deltaFilter: isComparing ? diffFilter : .all,
-            query: searchText
+    nonisolated private static func buildEntriesByID(
+        from diff: BackupSnapshotDiff
+    ) -> [BackupRecordEntry.ID: BackupRecordDiffEntry] {
+        var lookup: [BackupRecordEntry.ID: BackupRecordDiffEntry] = [:]
+        lookup.reserveCapacity(diff.entries.count)
+        for entry in diff.entries where lookup[entry.id] == nil {
+            lookup[entry.id] = entry
+        }
+        return lookup
+    }
+
+    nonisolated private static func filterAndSortDiffEntries(
+        _ diff: BackupSnapshotDiff,
+        collection: String?,
+        deltaFilter: BackupDiffFilter,
+        query: String,
+        sortColumn: SortColumn,
+        sortAscending: Bool
+    ) -> [BackupRecordDiffEntry] {
+        let base = diff.filtered(
+            collection: collection,
+            deltaFilter: deltaFilter,
+            query: query
         )
         return base.sorted { lhs, rhs in
             let ordered: Bool
@@ -278,10 +405,45 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
+    nonisolated private static func buildDerivedDiffSnapshot(
+        diff: BackupSnapshotDiff,
+        collection: String?,
+        deltaFilter: BackupDiffFilter,
+        query: String,
+        sortColumn: SortColumn,
+        sortAscending: Bool
+    ) -> DerivedDiffSnapshot {
+        DerivedDiffSnapshot(
+            diff: diff,
+            entriesByID: buildEntriesByID(from: diff),
+            collectionGroups: buildCollectionGroups(from: diff),
+            filtered: filterAndSortDiffEntries(
+                diff,
+                collection: collection,
+                deltaFilter: deltaFilter,
+                query: query,
+                sortColumn: sortColumn,
+                sortAscending: sortAscending
+            )
+        )
+    }
+
+    // MARK: - Derived Data
+
+    private var timelinePackages: [BackupPackageSummary] {
+        if let backupStore {
+            return backupStore.timelinePackages(matching: activePackage)
+        }
+        return [activePackage]
+    }
+
+    private var isComparing: Bool {
+        comparisonState != .singleSnapshot
+    }
+
     private var focusedEntry: BackupRecordDiffEntry? {
         guard let focusedRecordID else { return nil }
-        return filteredEntries.first(where: { $0.id == focusedRecordID })
-            ?? activeSnapshotDiff.entries.first(where: { $0.id == focusedRecordID })
+        return entriesByID[focusedRecordID]
     }
 
     private var checkedEntries: [BackupRecordDiffEntry] {
@@ -333,7 +495,7 @@ public struct LocalBackupBrowserView: View {
                 } description: {
                     Text(loadError)
                 } actions: {
-                    Button("Retry") { initializeSnapshotView(for: activePackage) }
+                    Button("Retry") { reloadAttempt += 1 }
                         .buttonStyle(.bordered)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -354,17 +516,37 @@ public struct LocalBackupBrowserView: View {
             bottomStatusBar
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear {
-            initializeSnapshotView(for: package)
+        .task(id: LoadRequest(packageID: package.id, attempt: reloadAttempt)) {
+            await initializeSnapshotView(for: package)
         }
-        .onChange(of: package.id) { _, _ in
-            initializeSnapshotView(for: package)
+        .onChange(of: selectedCollectionFilter) { _, _ in
+            scheduleFilterUpdate(debounced: false)
+        }
+        .onChange(of: diffFilter) { _, _ in
+            scheduleFilterUpdate(debounced: false)
+        }
+        .onChange(of: searchText) { _, newValue in
+            scheduleFilterUpdate(debounced: !newValue.isEmpty)
+        }
+        .onChange(of: sortColumn) { _, _ in
+            scheduleFilterUpdate(debounced: false)
+        }
+        .onChange(of: sortAscending) { _, _ in
+            scheduleFilterUpdate(debounced: false)
         }
         .onChange(of: focusedRecordID) { _, newID in
-            if let newID, let entry = activeSnapshotDiff.entries.first(where: { $0.id == newID }) {
+            if let newID, let entry = entriesByID[newID] {
                 let parsed = BackupJSONTreeNode.parse(jsonString: entry.prettyJSON)
                 expandedJSONNodes = Set(parsed.filter(\.isContainer).map(\.id))
             }
+        }
+        .onDisappear {
+            filterTask?.cancel()
+            filterTask = nil
+            baselineLoadTask?.cancel()
+            baselineLoadTask = nil
+            liveLoadTask?.cancel()
+            liveLoadTask = nil
         }
         .alert(
             "Export Failed",
@@ -968,7 +1150,7 @@ public struct LocalBackupBrowserView: View {
                 LazyVStack(alignment: .leading, spacing: 2) {
                     allCollectionsSidebarRow
 
-                    ForEach(collectionGroups, id: \.nsid) { group in
+                    ForEach(collectionGroups) { group in
                         collectionSidebarRow(group)
                     }
                 }
@@ -1023,7 +1205,7 @@ public struct LocalBackupBrowserView: View {
     }
 
     private func collectionSidebarRow(
-        _ group: (nsid: String, entries: [BackupRecordDiffEntry], blobCount: Int)
+        _ group: CollectionGroup
     ) -> some View {
         let memberIDs = group.entries.map(\.id)
         let state = BackupSelectionCoordinator.selectionState(for: memberIDs, checkedIDs: checkedRecordIDs)
@@ -1094,7 +1276,15 @@ public struct LocalBackupBrowserView: View {
 
     private var recordsTablePane: some View {
         Group {
-            if activeSnapshotDiff.entries.isEmpty {
+            if isLoadingRecords && activeSnapshotDiff.entries.isEmpty {
+                VStack(spacing: 8) {
+                    ProgressView()
+                    Text("Loading records…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if activeSnapshotDiff.entries.isEmpty {
                 ContentUnavailableView(
                     "No Records in Snapshot",
                     systemImage: "doc.text",
@@ -1733,7 +1923,7 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
-    private func deltaSortRank(_ status: BackupRecordDeltaStatus) -> Int {
+    nonisolated private static func deltaSortRank(_ status: BackupRecordDeltaStatus) -> Int {
         switch status {
         case .modified: return 0
         case .added: return 1
@@ -1788,7 +1978,15 @@ public struct LocalBackupBrowserView: View {
 
     // MARK: - Actions & Data Loading
 
-    private func initializeSnapshotView(for initialPackage: BackupPackageSummary) {
+    private func initializeSnapshotView(for initialPackage: BackupPackageSummary) async {
+        filterTask?.cancel()
+        filterTask = nil
+        baselineLoadTask?.cancel()
+        baselineLoadTask = nil
+        liveLoadTask?.cancel()
+        liveLoadTask = nil
+        filterGeneration &+= 1
+
         activePackage = initialPackage
         selectedCollectionFilter = .all
         checkedRecordIDs = []
@@ -1797,37 +1995,196 @@ public struct LocalBackupBrowserView: View {
         searchText = ""
         verificationReport = nil
         verificationError = nil
+        targetRecords = []
+        baselineRecords = nil
         liveRecords = nil
+        comparisonState = .singleSnapshot
+        activeSnapshotDiff = .singleSnapshot([])
+        entriesByID = [:]
+        collectionGroups = []
+        filteredEntries = []
         liveComparisonError = nil
+        loadError = nil
+        isLoadingRecords = true
+
+        let initialSortColumn = sortColumn
+        let initialSortAscending = sortAscending
 
         do {
-            targetRecords = try loadRecords(for: initialPackage)
+            let loadedTarget = try await loadRecords(for: initialPackage)
+            try Task.checkCancellation()
+
+            // Automatically activate comparison with the previous chronological snapshot when available.
+            let previous = previousTimelineSnapshot(before: initialPackage)
+            var loadedBaseline: [BackupRecordEntry]? = nil
+            if let previous {
+                loadedBaseline = try? await loadRecords(for: previous)
+                try Task.checkCancellation()
+            }
+
+            let nextComparisonState: ComparisonState
+            let nextDiffFilter: BackupDiffFilter
+            let nextInspectorMode: InspectorMode
+            if let previous, loadedBaseline != nil {
+                nextComparisonState = .localSnapshot(baselineID: previous.id)
+                nextDiffFilter = .changed
+                nextInspectorMode = .diff
+            } else {
+                nextComparisonState = .singleSnapshot
+                nextDiffFilter = .all
+                nextInspectorMode = .tree
+            }
+
+            let capturedBaseline = loadedBaseline
+            let derived = try await Self.runOffMainActor {
+                let diff: BackupSnapshotDiff
+                if let capturedBaseline {
+                    diff = BackupSnapshotDiff.compute(baseline: capturedBaseline, target: loadedTarget)
+                } else {
+                    diff = BackupSnapshotDiff.singleSnapshot(loadedTarget)
+                }
+                let effectiveDeltaFilter: BackupDiffFilter = (capturedBaseline != nil) ? nextDiffFilter : .all
+                return Self.buildDerivedDiffSnapshot(
+                    diff: diff,
+                    collection: nil,
+                    deltaFilter: effectiveDeltaFilter,
+                    query: "",
+                    sortColumn: initialSortColumn,
+                    sortAscending: initialSortAscending
+                )
+            }
+            guard !Task.isCancelled else { return }
+
+            filterTask?.cancel()
+            filterTask = nil
+            filterGeneration &+= 1
+
+            targetRecords = loadedTarget
+            baselineRecords = loadedBaseline
+            comparisonState = nextComparisonState
+            diffFilter = nextDiffFilter
+            inspectorMode = nextInspectorMode
+            activeSnapshotDiff = derived.diff
+            entriesByID = derived.entriesByID
+            collectionGroups = derived.collectionGroups
+            filteredEntries = derived.filtered
             loadError = nil
+            isLoadingRecords = false
+
+            if let first = derived.filtered.first ?? derived.diff.entries.first {
+                focusedRecordID = first.id
+            }
+
+            if selectedCollectionFilter != .all
+                || !searchText.isEmpty
+                || sortColumn != initialSortColumn
+                || sortAscending != initialSortAscending
+            {
+                scheduleFilterUpdate(debounced: false)
+            }
+        } catch is CancellationError {
+            return
         } catch {
+            guard !Task.isCancelled else { return }
             targetRecords = []
             baselineRecords = nil
             comparisonState = .singleSnapshot
+            activeSnapshotDiff = .singleSnapshot([])
+            entriesByID = [:]
+            collectionGroups = []
+            filteredEntries = []
             loadError = error.localizedDescription
+            isLoadingRecords = false
+        }
+    }
+
+    private func scheduleFilterUpdate(debounced: Bool) {
+        filterTask?.cancel()
+        filterGeneration &+= 1
+        let generation = filterGeneration
+
+        let currentDiff = activeSnapshotDiff
+        guard !currentDiff.entries.isEmpty else {
+            filteredEntries = []
             return
         }
 
-        // Automatically activate comparison with the previous chronological snapshot when available.
-        if let previous = previousTimelineSnapshot(before: initialPackage),
-           let prevRecords = try? loadRecords(for: previous)
-        {
-            baselineRecords = prevRecords
-            comparisonState = .localSnapshot(baselineID: previous.id)
-            diffFilter = .changed
-            inspectorMode = .diff
-        } else {
-            baselineRecords = nil
-            comparisonState = .singleSnapshot
-            diffFilter = .all
-            inspectorMode = .tree
-        }
+        let collection = selectedCollectionFilter.collectionNSID
+        let effectiveDeltaFilter: BackupDiffFilter = isComparing ? diffFilter : .all
+        let query = searchText
+        let currentSortColumn = sortColumn
+        let currentSortAscending = sortAscending
 
-        if let first = filteredEntries.first ?? activeSnapshotDiff.entries.first {
-            focusedRecordID = first.id
+        filterTask = Task {
+            if debounced {
+                try? await Task.sleep(for: .milliseconds(120))
+            }
+            guard !Task.isCancelled else { return }
+
+            do {
+                let filtered = try await Self.runOffMainActor {
+                    Self.filterAndSortDiffEntries(
+                        currentDiff,
+                        collection: collection,
+                        deltaFilter: effectiveDeltaFilter,
+                        query: query,
+                        sortColumn: currentSortColumn,
+                        sortAscending: currentSortAscending
+                    )
+                }
+                guard !Task.isCancelled, generation == filterGeneration else { return }
+                filteredEntries = filtered
+            } catch is CancellationError {
+                return
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func resetToSingleSnapshot() {
+        baselineLoadTask?.cancel()
+        baselineLoadTask = nil
+        liveLoadTask?.cancel()
+        liveLoadTask = nil
+        filterTask?.cancel()
+        filterTask = nil
+        filterGeneration &+= 1
+
+        comparisonState = .singleSnapshot
+        baselineRecords = nil
+        diffFilter = .all
+        if inspectorMode == .diff { inspectorMode = .tree }
+
+        let currentTarget = targetRecords
+        let collection = selectedCollectionFilter.collectionNSID
+        let query = searchText
+        let currentSortColumn = sortColumn
+        let currentSortAscending = sortAscending
+
+        baselineLoadTask = Task {
+            do {
+                let derived = try await Self.runOffMainActor {
+                    let diff = BackupSnapshotDiff.singleSnapshot(currentTarget)
+                    return Self.buildDerivedDiffSnapshot(
+                        diff: diff,
+                        collection: collection,
+                        deltaFilter: .all,
+                        query: query,
+                        sortColumn: currentSortColumn,
+                        sortAscending: currentSortAscending
+                    )
+                }
+                guard !Task.isCancelled else { return }
+                activeSnapshotDiff = derived.diff
+                entriesByID = derived.entriesByID
+                collectionGroups = derived.collectionGroups
+                filteredEntries = derived.filtered
+            } catch is CancellationError {
+                return
+            } catch {
+                return
+            }
         }
     }
 
@@ -1845,54 +2202,104 @@ public struct LocalBackupBrowserView: View {
         if snapshot.id == activePackage.id {
             // Clicking the active snapshot clears live comparison or exits comparison mode.
             if comparisonState != .singleSnapshot {
-                comparisonState = .singleSnapshot
-                baselineRecords = nil
-                diffFilter = .all
-                if inspectorMode == .diff { inspectorMode = .tree }
+                resetToSingleSnapshot()
             }
             return
         }
 
         if case .localSnapshot(let currentBaselineID) = comparisonState, currentBaselineID == snapshot.id {
             // Clicking the active baseline again toggles back to single snapshot view.
-            comparisonState = .singleSnapshot
-            baselineRecords = nil
-            diffFilter = .all
-            if inspectorMode == .diff { inspectorMode = .tree }
+            resetToSingleSnapshot()
             return
         }
 
-        do {
-            let loadedBaseline = try loadRecords(for: snapshot)
-            baselineRecords = loadedBaseline
-            comparisonState = .localSnapshot(baselineID: snapshot.id)
-            if diffFilter == .all && activeSnapshotDiff.changedCount > 0 {
-                diffFilter = .changed
+        baselineLoadTask?.cancel()
+        baselineLoadTask = nil
+        liveLoadTask?.cancel()
+        liveLoadTask = nil
+        filterTask?.cancel()
+        filterTask = nil
+        filterGeneration &+= 1
+
+        let currentTarget = targetRecords
+        let currentCollection = selectedCollectionFilter.collectionNSID
+        let currentDiffFilter = diffFilter
+        let currentQuery = searchText
+        let currentSortColumn = sortColumn
+        let currentSortAscending = sortAscending
+
+        baselineLoadTask = Task {
+            do {
+                let loadedBaseline = try await loadRecords(for: snapshot)
+                try Task.checkCancellation()
+
+                let computedDiff = try await Self.runOffMainActor {
+                    BackupSnapshotDiff.compute(baseline: loadedBaseline, target: currentTarget)
+                }
+                try Task.checkCancellation()
+
+                let nextDiffFilter: BackupDiffFilter = (currentDiffFilter == .all && computedDiff.changedCount > 0)
+                    ? .changed
+                    : currentDiffFilter
+
+                let derived = try await Self.runOffMainActor {
+                    Self.buildDerivedDiffSnapshot(
+                        diff: computedDiff,
+                        collection: currentCollection,
+                        deltaFilter: nextDiffFilter,
+                        query: currentQuery,
+                        sortColumn: currentSortColumn,
+                        sortAscending: currentSortAscending
+                    )
+                }
+                guard !Task.isCancelled else { return }
+
+                baselineRecords = loadedBaseline
+                comparisonState = .localSnapshot(baselineID: snapshot.id)
+                diffFilter = nextDiffFilter
+                inspectorMode = .diff
+                activeSnapshotDiff = derived.diff
+                entriesByID = derived.entriesByID
+                collectionGroups = derived.collectionGroups
+                filteredEntries = derived.filtered
+                if let first = derived.filtered.first ?? derived.diff.entries.first {
+                    focusedRecordID = first.id
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                liveComparisonError = "Unable to load comparison snapshot: \(error.localizedDescription)"
             }
-            inspectorMode = .diff
-            if let first = filteredEntries.first ?? activeSnapshotDiff.entries.first {
-                focusedRecordID = first.id
-            }
-        } catch {
-            liveComparisonError = "Unable to load comparison snapshot: \(error.localizedDescription)"
         }
     }
 
     private func toggleLiveComparison() {
         if comparisonState == .liveRemote {
-            comparisonState = .singleSnapshot
             liveComparisonError = nil
-            diffFilter = .all
-            if inspectorMode == .diff { inspectorMode = .tree }
+            resetToSingleSnapshot()
             return
         }
+
+        baselineLoadTask?.cancel()
+        baselineLoadTask = nil
+        liveLoadTask?.cancel()
+        liveLoadTask = nil
+        filterTask?.cancel()
+        filterTask = nil
+        filterGeneration &+= 1
 
         isLoadingLive = true
         liveComparisonError = nil
         let targetPkg = activePackage
         let account = activeAccountForLiveSpace
+        let currentTarget = targetRecords
+        let currentCollection = selectedCollectionFilter.collectionNSID
+        let currentQuery = searchText
+        let currentSortColumn = sortColumn
+        let currentSortAscending = sortAscending
 
-        Task {
+        liveLoadTask = Task {
             defer { isLoadingLive = false }
             do {
                 let fetched: [BackupRecordEntry]
@@ -1901,28 +2308,55 @@ public struct LocalBackupBrowserView: View {
                 } else {
                     fetched = try await service.fetchLiveRecords(for: targetPkg.manifest, account: account)
                 }
+                try Task.checkCancellation()
+
+                let computedDiff = try await Self.runOffMainActor {
+                    BackupSnapshotDiff.compute(baseline: currentTarget, target: fetched)
+                }
+                try Task.checkCancellation()
+
+                let nextDiffFilter: BackupDiffFilter = computedDiff.changedCount > 0 ? .changed : .all
+                let derived = try await Self.runOffMainActor {
+                    Self.buildDerivedDiffSnapshot(
+                        diff: computedDiff,
+                        collection: currentCollection,
+                        deltaFilter: nextDiffFilter,
+                        query: currentQuery,
+                        sortColumn: currentSortColumn,
+                        sortAscending: currentSortAscending
+                    )
+                }
+                guard !Task.isCancelled else { return }
+
                 liveRecords = fetched
                 comparisonState = .liveRemote
-                if activeSnapshotDiff.changedCount > 0 {
-                    diffFilter = .changed
-                } else {
-                    diffFilter = .all
-                }
+                diffFilter = nextDiffFilter
                 inspectorMode = .diff
-                if let first = filteredEntries.first ?? activeSnapshotDiff.entries.first {
+                activeSnapshotDiff = derived.diff
+                entriesByID = derived.entriesByID
+                collectionGroups = derived.collectionGroups
+                filteredEntries = derived.filtered
+                if let first = derived.filtered.first ?? derived.diff.entries.first {
                     focusedRecordID = first.id
                 }
+            } catch is CancellationError {
+                return
             } catch {
+                guard !Task.isCancelled else { return }
                 liveComparisonError = "\(liveAnchorTitle) unavailable offline: \(error.localizedDescription)"
             }
         }
     }
 
-    private func loadRecords(for pkg: BackupPackageSummary) throws -> [BackupRecordEntry] {
+    private func loadRecords(for pkg: BackupPackageSummary) async throws -> [BackupRecordEntry] {
         if let backupStore {
-            return try backupStore.loadRecords(for: pkg)
+            return try await backupStore.loadRecords(for: pkg)
         }
-        return try service.loadRecords(at: pkg.packageURL)
+        let localService = service
+        let packageURL = pkg.packageURL
+        return try await Self.runOffMainActor {
+            try localService.loadRecords(at: packageURL)
+        }
     }
 
     private func exportCheckedRecords() {
@@ -1957,19 +2391,28 @@ public struct LocalBackupBrowserView: View {
     }
 
     private func exportWholePackage() {
-        do {
-            if let backupStore {
-                _ = try backupStore.exportToFolder(package: activePackage)
-            } else {
-                let savePanel = NSSavePanel()
-                savePanel.title = "Export Backup Package"
-                savePanel.nameFieldStringValue = activePackage.packageURL.lastPathComponent
-                savePanel.canCreateDirectories = true
-                guard savePanel.runModal() == .OK, let targetURL = savePanel.url else { return }
-                _ = try service.copyPackage(from: activePackage.packageURL, to: targetURL)
+        let targetPkg = activePackage
+        let store = backupStore
+        let localService = service
+        Task {
+            do {
+                if let store {
+                    _ = try await store.exportToFolder(package: targetPkg)
+                } else {
+                    let savePanel = NSSavePanel()
+                    savePanel.title = "Export Backup Package"
+                    savePanel.nameFieldStringValue = targetPkg.packageURL.lastPathComponent
+                    savePanel.canCreateDirectories = true
+                    guard savePanel.runModal() == .OK, let targetURL = savePanel.url else { return }
+                    _ = try await Self.runOffMainActor {
+                        try localService.copyPackage(from: targetPkg.packageURL, to: targetURL)
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                exportError = error.localizedDescription
             }
-        } catch {
-            exportError = error.localizedDescription
         }
     }
 

@@ -73,32 +73,122 @@ final class DriveFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderI
         return badged
     }
 
+    private struct StampMetadata {
+        let parentItemIdentifier: NSFileProviderItemIdentifier
+        let contentModificationDate: Date
+        let isItemTrashed: Bool
+        let contentVersion: Data
+        let metadataVersion: Data
+    }
+
+    static func parentItemIdentifier(for item: DriveItem) -> NSFileProviderItemIdentifier {
+        if item.trashedAt != nil {
+            return .trashContainer
+        } else if let parent = item.parent {
+            return NSFileProviderItemIdentifier(parent.uuidString.lowercased())
+        } else {
+            return .rootContainer
+        }
+    }
+
+    private static func makeStampMetadata(
+        item: DriveItem,
+        catalog: DriveCatalog,
+        isPendingUpload: Bool,
+        hasConflict: Bool
+    ) -> StampMetadata {
+        let parentItemIdentifier = parentItemIdentifier(for: item)
+        let modDate = item.current?.date ?? item.modified
+        let isItemTrashed = item.trashedAt != nil || catalog.ancestors(of: item).contains { $0.trashedAt != nil }
+
+        let contentVersion: Data
+        if item.isFolder {
+            contentVersion = Data("folder".utf8)
+        } else if let ver = item.current {
+            contentVersion = Data("\(ver.id.uuidString.lowercased()):\(ver.size):\(ver.blockCount)".utf8)
+        } else {
+            contentVersion = Data("empty".utf8)
+        }
+
+        let modMillis = Int64((modDate.timeIntervalSinceReferenceDate * 1000.0).rounded())
+        let metaPayload = "\(item.name)|\(parentItemIdentifier.rawValue)|\(modMillis)|\(item.starred)|\(item.trashedAt != nil)|\(isPendingUpload)|\(hasConflict)"
+        let metadataVersion = Data(SHA256.hash(data: Data(metaPayload.utf8)))
+
+        return StampMetadata(
+            parentItemIdentifier: parentItemIdentifier,
+            contentModificationDate: modDate,
+            isItemTrashed: isItemTrashed,
+            contentVersion: contentVersion,
+            metadataVersion: metadataVersion
+        )
+    }
+
+    static func makeStamp(
+        item: DriveItem,
+        catalog: DriveCatalog,
+        isPendingUpload: Bool,
+        conflictItemIDs: Set<UUID> = [],
+        badgedConflictIDs: Set<UUID>? = nil
+    ) -> DriveItemStamp {
+        let resolvedBadgedIDs = badgedConflictIDs ?? Self.conflictBadgedIDs(in: catalog, conflictItemIDs: conflictItemIDs)
+        let hasConflict = resolvedBadgedIDs.contains(item.id)
+        let metadata = makeStampMetadata(
+            item: item,
+            catalog: catalog,
+            isPendingUpload: isPendingUpload,
+            hasConflict: hasConflict
+        )
+        return DriveItemStamp(
+            parentRawID: metadata.parentItemIdentifier.rawValue,
+            name: item.name,
+            contentVersion: metadata.contentVersion,
+            metadataVersion: metadata.metadataVersion,
+            isTrashed: metadata.isItemTrashed,
+            isFolder: item.isFolder,
+            isHidden: false
+        )
+    }
+
+    static func directChildCounts(in catalog: DriveCatalog, hiddenIDs: Set<UUID>) -> [UUID: Int] {
+        var counts: [UUID: Int] = [:]
+        for child in catalog.items.values {
+            guard let parentID = child.parent,
+                  !hiddenIDs.contains(child.id),
+                  let parent = catalog.items[parentID],
+                  parent.isFolder
+            else { continue }
+            if parent.trashedAt == nil && child.trashedAt != nil { continue }
+            counts[parentID, default: 0] += 1
+        }
+        return counts
+    }
+
     init(
         item: DriveItem,
         catalog: DriveCatalog,
         isPendingUpload: Bool,
         conflictItemIDs: Set<UUID> = [],
         badgedConflictIDs: Set<UUID>? = nil,
-        hiddenIDs: Set<UUID> = []
+        hiddenIDs: Set<UUID> = [],
+        childItemCount: Int? = nil
     ) {
         let resolvedBadgedIDs = badgedConflictIDs ?? Self.conflictBadgedIDs(in: catalog, conflictItemIDs: conflictItemIDs)
         let hasConflict = resolvedBadgedIDs.contains(item.id)
+        let metadata = Self.makeStampMetadata(
+            item: item,
+            catalog: catalog,
+            isPendingUpload: isPendingUpload,
+            hasConflict: hasConflict
+        )
         self.driveItemID = item.id
         self.itemIdentifier = NSFileProviderItemIdentifier(item.id.uuidString.lowercased())
-
-        if item.trashedAt != nil {
-            self.parentItemIdentifier = .trashContainer
-        } else if let parent = item.parent {
-            self.parentItemIdentifier = NSFileProviderItemIdentifier(parent.uuidString.lowercased())
-        } else {
-            self.parentItemIdentifier = .rootContainer
-        }
+        self.parentItemIdentifier = metadata.parentItemIdentifier
 
         self.filename = item.name
         if item.isFolder {
             self.contentType = .folder
             self.documentSize = nil
-            let directChildren = catalog.items.values.filter { child in
+            let directChildren = childItemCount ?? catalog.items.values.filter { child in
                 guard child.parent == item.id else { return false }
                 if item.trashedAt == nil && child.trashedAt != nil { return false }
                 if hiddenIDs.contains(child.id) { return false }
@@ -117,25 +207,14 @@ final class DriveFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderI
         }
 
         self.creationDate = item.created
-        let modDate = item.current?.date ?? item.modified
-        self.contentModificationDate = modDate
-        self.isItemTrashed = item.trashedAt != nil || catalog.ancestors(of: item).contains { $0.trashedAt != nil }
+        self.contentModificationDate = metadata.contentModificationDate
+        self.isItemTrashed = metadata.isItemTrashed
         self.isUploaded = !isPendingUpload
         self.isUploading = false
-
-        let contentVer: Data
-        if item.isFolder {
-            contentVer = Data("folder".utf8)
-        } else if let ver = item.current {
-            contentVer = Data("\(ver.id.uuidString.lowercased()):\(ver.size):\(ver.blockCount)".utf8)
-        } else {
-            contentVer = Data("empty".utf8)
-        }
-
-        let modMillis = Int64((modDate.timeIntervalSinceReferenceDate * 1000.0).rounded())
-        let metaPayload = "\(item.name)|\(self.parentItemIdentifier.rawValue)|\(modMillis)|\(item.starred)|\(item.trashedAt != nil)|\(isPendingUpload)|\(hasConflict)"
-        let metaHash = Data(SHA256.hash(data: Data(metaPayload.utf8)))
-        self.itemVersion = NSFileProviderItemVersion(contentVersion: contentVer, metadataVersion: metaHash)
+        self.itemVersion = NSFileProviderItemVersion(
+            contentVersion: metadata.contentVersion,
+            metadataVersion: metadata.metadataVersion
+        )
 
         if item.trashedAt != nil {
             self.capabilities = [.allowsReading, .allowsReparenting, .allowsRenaming, .allowsDeleting]
