@@ -37,8 +37,13 @@ struct DriveMerge: Sendable {
             let copyID = Self.id(edit)
             guard remote.items[copyID] == nil else { continue }
             var copy = DriveItem(id: copyID, parent: item.parent, name: item.name, kind: item.kind, date: item.created,
-                                 versions: item.versions.filter(hasContents).map {
-                DriveVersion(id: Self.id("\(edit) \($0.id)"), date: $0.date, size: $0.size, blocks: $0.blocks, copyOf: $0.id)
+                                 versions: item.versions.filter(hasContents).map { version in
+                // A restore may share its source's list, or have a list of its own after an interrupted sync.
+                let source = version.copyOf.flatMap { id in
+                    hasContents(DriveVersion(id: id, size: version.size, blocks: nil)) ? id : nil
+                }
+                return DriveVersion(id: Self.id("\(edit) \(version.id)"), date: version.date, size: version.size,
+                                    blocks: version.blocks, copyOf: source ?? version.id)
             })
             copy.modified = item.modified
             copy.starred = item.starred
