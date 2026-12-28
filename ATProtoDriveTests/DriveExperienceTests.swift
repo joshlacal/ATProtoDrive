@@ -2082,14 +2082,14 @@ extension DriveExperienceTests {
         let outDir = directory.root.appendingPathComponent("PromiseOut", isDirectory: true)
         try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
 
-        let fileSubset = try catalog.selection([brief.id])
+        let fileSubset = try catalog.projection(of: [brief.id])
         let fileDest = outDir.appendingPathComponent("Project brief.txt")
         try await DriveFiles.exportPromise(fileSubset, from: library.disk, to: fileDest)
         #expect(FileManager.default.fileExists(atPath: fileDest.path))
         let exportedData = try Data(contentsOf: fileDest)
         #expect(!exportedData.isEmpty)
 
-        let folderSubset = try catalog.selection([design.id])
+        let folderSubset = try catalog.projection(of: [design.id])
         let folderDest = outDir.appendingPathComponent("Design", isDirectory: true)
         try await DriveFiles.exportPromise(folderSubset, from: library.disk, to: folderDest)
         var isDir: ObjCBool = false

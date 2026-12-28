@@ -183,9 +183,10 @@ private final class DriveDragMonitor {
     private func installMonitorIfNeeded() {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
-            MainActor.assumeIsolated {
-                self?.handle(event) ?? event
+            let consumed = MainActor.assumeIsolated {
+                self?.handle(event) ?? false
             }
+            return consumed ? nil : event
         }
     }
 
@@ -203,7 +204,7 @@ private final class DriveDragMonitor {
         mouseDownPoint = .zero
     }
 
-    private func handle(_ event: NSEvent) -> NSEvent? {
+    private func handle(_ event: NSEvent) -> Bool {
         switch event.type {
         case .leftMouseDown:
             clearPending()
@@ -212,7 +213,7 @@ private final class DriveDragMonitor {
                   window.sheetParent == nil,
                   window.attachedSheet == nil,
                   !(window.firstResponder is NSTextView) else {
-                return event
+                return false
             }
             for host in hosts.allObjects {
                 guard host.window === window,
@@ -226,24 +227,24 @@ private final class DriveDragMonitor {
                     break
                 }
             }
-            return event
+            return false
 
         case .leftMouseDragged:
             guard let host = pendingHost, let downEvent = mouseDownEvent else {
-                return event
+                return false
             }
             let distance = hypot(event.locationInWindow.x - mouseDownPoint.x, event.locationInWindow.y - mouseDownPoint.y)
-            guard distance >= 4 else { return event }
+            guard distance >= 4 else { return false }
             clearPending()
-            guard host.window === event.window, host.canBeginDrag else { return event }
-            return host.beginDragSession(with: downEvent) ? nil : event
+            guard host.window === event.window, host.canBeginDrag else { return false }
+            return host.beginDragSession(with: downEvent)
 
         case .leftMouseUp:
             clearPending()
-            return event
+            return false
 
         default:
-            return event
+            return false
         }
     }
 }
@@ -296,7 +297,7 @@ private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
 
         var draggingItems: [NSDraggingItem] = []
         for (index, dragItem) in dragItems.enumerated() {
-            guard let subset = try? model.catalog.selection([dragItem.id]) else { continue }
+            guard let subset = try? model.catalog.projection(of: [dragItem.id]) else { continue }
             let delegate = DriveFilePromiseDelegate(
                 item: dragItem,
                 subset: subset,
@@ -610,22 +611,30 @@ extension DriveWorkspace {
     var itemsArea: some View {
         let items = model.visible
         let openSelection = searching ? nil : DriveOpenAction(model: model, session: session, open: open)
-        let fileCommands: DriveFileCommands? = (searching || model.inlineRename != nil || model.dialog != nil || model.comparison != nil || model.activeLens != nil || model.preview != nil || session.isLocationPickerPresented)
-            ? nil
-            : DriveFileCommands(
-                duplicate: (!model.readOnly && model.query.section != .trash && !model.selection.isEmpty && !model.hasModalOperation)
-                    ? { model.duplicate() }
-                    : nil,
-                getInfo: (!model.selection.isEmpty)
-                    ? { session.isInspectorPresented = true }
-                    : nil,
-                copy: (!model.readOnly && model.query.section != .trash && !model.selection.isEmpty)
-                    ? { model.copySelectionToPasteboard() }
-                    : nil,
-                paste: (model.canAdd && model.canPasteFromPasteboard())
-                    ? { model.pasteFromPasteboard() }
-                    : nil
+        let fileCommands: DriveFileCommands?
+        if searching || model.inlineRename != nil || model.dialog != nil || model.comparison != nil
+            || model.activeLens != nil || model.preview != nil || session.isLocationPickerPresented {
+            fileCommands = nil
+        } else {
+            let duplicateAction: (@MainActor () -> Void)? = (!model.readOnly && model.query.section != .trash && !model.selection.isEmpty && !model.hasModalOperation)
+                ? { model.duplicate() }
+                : nil
+            let getInfoAction: (@MainActor () -> Void)? = !model.selection.isEmpty
+                ? { session.isInspectorPresented = true }
+                : nil
+            let copyAction: (@MainActor () -> Void)? = (!model.readOnly && model.query.section != .trash && !model.selection.isEmpty)
+                ? { _ = model.copySelectionToPasteboard() }
+                : nil
+            let pasteAction: (@MainActor () -> Void)? = (model.canAdd && model.canPasteFromPasteboard())
+                ? { _ = model.pasteFromPasteboard() }
+                : nil
+            fileCommands = DriveFileCommands(
+                duplicate: duplicateAction,
+                getInfo: getInfoAction,
+                copy: copyAction,
+                paste: pasteAction
             )
+        }
         return Group {
             if items.isEmpty { emptyView }
             else if grid { tiles(items) }
