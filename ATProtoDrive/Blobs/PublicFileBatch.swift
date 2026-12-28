@@ -73,12 +73,15 @@ struct PublicFileBatch: Sendable {
                 // Only use the CID as a filename after canonical CID verification.
                 let name = file.suggestedFilename
                 try DriveFormat.validate(name: name)
-                let fd = openat(folder, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-                guard fd >= 0 else { throw DriveError.cannotWrite }
+                try await actions.service.writeQuarantinedStagedFile(
+                    payload.data,
+                    named: name,
+                    inStageFD: folder,
+                    parentFD: parent,
+                    stageName: stage,
+                    stageDirectoryURL: directory.appendingPathComponent(stage, isDirectory: true)
+                )
                 staged.append(name)
-                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-                try handle.write(contentsOf: payload.data)
-                try handle.close()
                 completed += payload.verification.byteCount
             } catch {
                 try Task.checkCancellation()

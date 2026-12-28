@@ -117,6 +117,9 @@ public actor DriveDomainStateStore {
     private let maxClientIDs = 4096
     private static let maxFileBytes = 32 * 1024 * 1024
     private var cached: PersistedState?
+    private var cachedFingerprint: FileStatFingerprint?
+    public private(set) var diskDecodeCount = 0
+    public private(set) var diskWriteCount = 0
 
     public init(domainID: String, root: URL = DriveSharedContainer.syncStateRootURL()) {
         let safe = DriveFormat.digest(Data(domainID.utf8))
@@ -124,23 +127,27 @@ public actor DriveDomainStateStore {
             .appendingPathComponent("\(safe).json")
     }
 
-    private func loadState() -> PersistedState {
-        if let cached { return cached }
-        guard let data = try? DiskDriveStorage.readBounded(url, maximum: Self.maxFileBytes),
+    private func reloadFromDisk() -> PersistedState {
+        guard let fingerprint = FileStatFingerprint.capture(at: url) else {
+            cached = nil
+            cachedFingerprint = nil
+            return PersistedState()
+        }
+        if let cached, cachedFingerprint == fingerprint {
+            return cached
+        }
+        guard let (data, readFingerprint) = try? DiskDriveStorage.readBoundedWithFingerprint(url, maximum: Self.maxFileBytes),
               let decoded = try? JSONDecoder().decode(PersistedState.self, from: data),
               decoded.schema == 1
         else {
-            let fresh = PersistedState()
-            cached = fresh
-            return fresh
+            cached = nil
+            cachedFingerprint = nil
+            return PersistedState()
         }
+        diskDecodeCount += 1
         cached = decoded
+        cachedFingerprint = readFingerprint
         return decoded
-    }
-
-    private func reloadFromDisk() -> PersistedState {
-        cached = nil
-        return loadState()
     }
 
     private func saveState(_ state: PersistedState) throws {
@@ -151,7 +158,14 @@ public actor DriveDomainStateStore {
         guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
         try data.write(to: url, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-        cached = state
+        diskWriteCount += 1
+        if let fingerprint = FileStatFingerprint.capture(at: url) {
+            cached = state
+            cachedFingerprint = fingerprint
+        } else {
+            cached = nil
+            cachedFingerprint = nil
+        }
     }
 
     public func currentAnchor(generation: Int) -> DriveSyncAnchor {
@@ -185,8 +199,16 @@ public actor DriveDomainStateStore {
     public func recordSnapshot(generation: Int, stateVersion: Int? = nil, items: [UUID: DriveItemStamp]) throws {
         var state = reloadFromDisk()
         let effectiveStateVersion = stateVersion ?? state.stateVersion
+        let incoming = DriveCatalogGenerationSnapshot(
+            generation: generation,
+            stateVersion: effectiveStateVersion,
+            items: items
+        )
+        if state.snapshots.last == incoming {
+            return
+        }
         state.snapshots.removeAll { $0.generation == generation && ($0.stateVersion == effectiveStateVersion || $0.stateVersion == nil) }
-        state.snapshots.append(DriveCatalogGenerationSnapshot(generation: generation, stateVersion: effectiveStateVersion, items: items))
+        state.snapshots.append(incoming)
         if state.snapshots.count > maxSnapshots {
             state.snapshots.removeFirst(state.snapshots.count - maxSnapshots)
         }
@@ -277,6 +299,7 @@ public actor DriveDomainStateStore {
     /// generation snapshots) from disk and clears the in-memory cache.
     public func clear() throws {
         cached = nil
+        cachedFingerprint = nil
         if FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
         }

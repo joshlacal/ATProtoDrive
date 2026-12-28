@@ -47,6 +47,28 @@ public actor DriveReplica: DriveBlockStorage {
         }
     }
 
+    public struct ReadState: Sendable {
+        public let snapshot: Snapshot
+        public let pendingItemIDs: Set<UUID>
+        public let baseRevision: Int
+        public let syncMode: SyncMode
+        public let remoteCheckpoint: DriveRemoteCommitCheckpoint?
+
+        public init(
+            snapshot: Snapshot,
+            pendingItemIDs: Set<UUID>,
+            baseRevision: Int,
+            syncMode: SyncMode,
+            remoteCheckpoint: DriveRemoteCommitCheckpoint?
+        ) {
+            self.snapshot = snapshot
+            self.pendingItemIDs = pendingItemIDs
+            self.baseRevision = baseRevision
+            self.syncMode = syncMode
+            self.remoteCheckpoint = remoteCheckpoint
+        }
+    }
+
     /// What a sync set out to save. It may have been stored even if the sync never heard so.
     private struct Sent: Codable, Sendable {
         var items: [UUID: DriveItem]
@@ -141,6 +163,8 @@ public actor DriveReplica: DriveBlockStorage {
     private var freedFile: URL { root.appending(path: "freed") }
     private static let day: TimeInterval = 24 * 60 * 60
     private static let maxBytes = 3 * DriveFormat.maximumIndexBytes + 65536
+    private var cachedState: (fingerprint: FileStatFingerprint, state: State)?
+    public private(set) var stateDecodeCount = 0
 
     public init(root: URL, account: String) {
         self.ownerKey = account
@@ -189,8 +213,34 @@ public actor DriveReplica: DriveBlockStorage {
     }
 
     private func state() throws -> State? {
-        guard FileManager.default.fileExists(atPath: metadata.path) else { return nil }
-        let bytes = try DiskDriveStorage.readBounded(metadata, maximum: Self.maxBytes)
+        guard let fingerprint = FileStatFingerprint.capture(at: metadata) else {
+            cachedState = nil
+            guard FileManager.default.fileExists(atPath: metadata.path) else { return nil }
+            let bytes = try DiskDriveStorage.readBounded(metadata, maximum: Self.maxBytes)
+            return try decodeAndValidateState(from: bytes)
+        }
+        if let cached = cachedState, cached.fingerprint == fingerprint {
+            return cached.state
+        }
+        let readResult: (data: Data, fingerprint: FileStatFingerprint)
+        do {
+            readResult = try DiskDriveStorage.readBoundedWithFingerprint(metadata, maximum: Self.maxBytes)
+        } catch {
+            cachedState = nil
+            throw error
+        }
+        do {
+            let saved = try decodeAndValidateState(from: readResult.data)
+            cachedState = (readResult.fingerprint, saved)
+            return saved
+        } catch {
+            cachedState = nil
+            throw error
+        }
+    }
+
+    private func decodeAndValidateState(from bytes: Data) throws -> State {
+        stateDecodeCount += 1
         guard var saved = try? JSONDecoder().decode(State.self, from: bytes),
               saved.isValid, saved.owner == account, (1...999_999_999_999).contains(saved.generation),
               saved.edits == nil || saved.edits?.revision == saved.generation else { throw DriveError.invalidData }
@@ -205,7 +255,44 @@ public actor DriveReplica: DriveBlockStorage {
         let data = try encoder.encode(value)
         guard data.count <= Self.maxBytes else { throw DriveError.tooLarge }
         try Task.checkCancellation()
-        try PrivateFileStorage.writePrivateFile(data, to: metadata)
+        do {
+            try PrivateFileStorage.writePrivateFile(data, to: metadata)
+        } catch {
+            cachedState = nil
+            throw error
+        }
+        var cachedValue = value
+        if cachedValue.space != nil {
+            cachedValue.edits = try cachedValue.edits?.resolvingCopySources()
+        }
+        if let fingerprint = FileStatFingerprint.capture(at: metadata) {
+            cachedState = (fingerprint, cachedValue)
+        } else {
+            cachedState = nil
+        }
+    }
+
+    private static func pendingItemIDs(in current: State) -> Set<UUID> {
+        guard let edits = current.edits else { return [] }
+        var ids = Set<UUID>()
+        for (id, item) in edits.items where current.base.items[id] != item {
+            ids.insert(id)
+        }
+        for id in current.base.items.keys where edits.items[id] == nil {
+            ids.insert(id)
+        }
+        return ids
+    }
+
+    public func readState() throws -> ReadState? {
+        guard let current = try state() else { return nil }
+        return ReadState(
+            snapshot: current.snapshot,
+            pendingItemIDs: Self.pendingItemIDs(in: current),
+            baseRevision: current.base.revision,
+            syncMode: current.effectiveMode,
+            remoteCheckpoint: current.remoteCheckpoint
+        )
     }
 
     public func snapshot() throws -> Snapshot? { try state()?.snapshot }
@@ -239,15 +326,8 @@ public actor DriveReplica: DriveBlockStorage {
     }
 
     public func pendingItemIDs() throws -> Set<UUID> {
-        guard let current = try state(), let edits = current.edits else { return [] }
-        var ids = Set<UUID>()
-        for (id, item) in edits.items where current.base.items[id] != item {
-            ids.insert(id)
-        }
-        for id in current.base.items.keys where edits.items[id] == nil {
-            ids.insert(id)
-        }
-        return ids
+        guard let current = try state() else { return [] }
+        return Self.pendingItemIDs(in: current)
     }
 
     public func localDisk() -> DiskDriveStorage { disk }
@@ -369,7 +449,8 @@ public actor DriveReplica: DriveBlockStorage {
         }
         var catalog = catalog
         if before.space == nil {
-            _ = try catalog.encoded()
+            guard catalog.isListed else { throw DriveError.invalidData }
+            try catalog.validate()
         } else {
             try catalog.validate()
             catalog = try catalog.resolvingCopySources()
@@ -813,7 +894,8 @@ public actor DriveReplica: DriveBlockStorage {
                           conflicts: [DriveConflictItem] = [],
                           remote: any DriveStorage, mode: SyncMode, downloadAllBlocks: Bool,
                           progress: @escaping DriveProgress) async throws -> Snapshot {
-        _ = try merged.encoded()
+        guard merged.isListed else { throw DriveError.invalidData }
+        try merged.validate()
         let blocks = try merged.blocks()
         let remoteKeys = Set(try latest.blocks().keys)
         let onDisk = try (before?.edits ?? before?.base)?.blocks() ?? [:]
@@ -1065,6 +1147,7 @@ public actor DriveReplica: DriveBlockStorage {
         defer { close(fd) }
         guard let current = try state() else { throw DriveError.offline }
         guard current.edits == nil && current.activeConflicts.isEmpty else { throw DriveError.pendingChanges }
+        cachedState = nil
         try FileManager.default.trashItem(at: root, resultingItemURL: nil)
     }
 
@@ -1086,6 +1169,7 @@ public actor DriveReplica: DriveBlockStorage {
             throw DriveError.pendingChanges
         }
         try await beforeRemove?()
+        cachedState = nil
         if FileManager.default.fileExists(atPath: root.path) {
             try FileManager.default.removeItem(at: root)
         }

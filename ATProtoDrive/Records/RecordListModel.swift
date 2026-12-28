@@ -174,7 +174,18 @@ public enum BlobFileHelper {
         guard isSafeSingleComponent(cid) else {
             throw BlobFileHelperError.invalidFilenameComponent(cid)
         }
-        let filename = suggestedFilename(cid: cid, mimeType: mimeType)
+        let normalizedMIME = BlobPayloadService.normalizedMIMEType(mimeType)
+        guard let normalizedMIME, BlobPayloadService.isSafePreviewFormat(mimeType: normalizedMIME) else {
+            throw BlobPayloadError.activeFormatDownloadOnly(mimeType: normalizedMIME ?? "unknown")
+        }
+
+        let filename: String
+        if let ext = BlobPayloadService.safePreviewFileExtension(forMIMEType: normalizedMIME),
+           isSafeExtension(ext) {
+            filename = "\(cid).\(ext)"
+        } else {
+            filename = cid
+        }
         guard !filename.isEmpty,
               filename != ".",
               filename != "..",
@@ -185,7 +196,24 @@ public enum BlobFileHelper {
             throw BlobFileHelperError.invalidFilenameComponent(filename)
         }
 
-        let canonicalDirectory = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let inputCanonicalDirectory = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let standardizedPath = normalizedDirectoryPath(inputCanonicalDirectory)
+        let defaultTempPath = normalizedDirectoryPath(
+            FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        )
+        let isSharedTemp = standardizedPath == "/tmp"
+            || standardizedPath == "/private/tmp"
+            || standardizedPath == defaultTempPath
+
+        let targetDirectory: URL
+        if isSharedTemp {
+            targetDirectory = BlobPayloadService.defaultPreviewRootDirectory
+            try PrivateFileStorage.createPrivateDirectory(at: targetDirectory, withIntermediateDirectories: true)
+        } else {
+            targetDirectory = inputCanonicalDirectory
+        }
+
+        let canonicalDirectory = targetDirectory.standardizedFileURL.resolvingSymlinksInPath()
         let candidateURL = canonicalDirectory.appendingPathComponent(filename, isDirectory: false)
         if (try? FileManager.default.destinationOfSymbolicLink(atPath: candidateURL.path)) != nil {
             throw BlobFileHelperError.destinationOutsideDirectory(candidateURL.path)
@@ -199,26 +227,20 @@ public enum BlobFileHelper {
             throw BlobFileHelperError.destinationOutsideDirectory(canonicalFileURL.path)
         }
 
-        let standardizedPath = normalizedDirectoryPath(canonicalDirectory)
-        let defaultTempPath = normalizedDirectoryPath(
-            FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath()
-        )
-        let isSharedTemp = standardizedPath == "/tmp"
-            || standardizedPath == "/private/tmp"
-            || standardizedPath == defaultTempPath
-        try PrivateFileStorage.writePrivateFile(data, to: canonicalFileURL, hardenDirectory: !isSharedTemp)
+        try PrivateFileStorage.writePrivateFile(data, to: canonicalFileURL, hardenDirectory: true)
+        do {
+            try BlobPayloadService.applyQuarantineAttribute(to: canonicalFileURL)
+        } catch {
+            try? FileManager.default.removeItem(at: canonicalFileURL)
+            throw error
+        }
         return canonicalFileURL
     }
 
-    /// Atomically writes blob data to a user-selected target URL while properly managing security-scoped resource access.
+    /// Atomically writes blob data to a user-selected target URL while properly managing
+    /// security-scoped resource access and enforcing fail-closed `com.apple.quarantine`.
     public static func saveBlobData(_ data: Data, to targetURL: URL) throws {
-        let didStartAccessing = targetURL.startAccessingSecurityScopedResource()
-        defer {
-            if didStartAccessing {
-                targetURL.stopAccessingSecurityScopedResource()
-            }
-        }
-        try data.write(to: targetURL, options: .atomic)
+        try BlobPayloadService.writeVerifiedDataAtomically(data, to: targetURL)
     }
 }
 
@@ -552,7 +574,8 @@ public enum RecordMenuDescriptors {
         onDownload: (@MainActor @Sendable () -> Void)? = nil,
         onQuickLook: (@MainActor @Sendable () -> Void)? = nil
     ) -> [ContextMenuItem] {
-        [
+        let isDownloadOnly = BlobPayloadService.isKnownDownloadOnlyFormat(mimeType: blob.mimeType)
+        return [
             ContextMenuItem(
                 id: "downloadBlob",
                 title: "Download…",
@@ -564,7 +587,7 @@ public enum RecordMenuDescriptors {
                 id: "quickLookBlob",
                 title: "Quick Look",
                 systemImage: "eye",
-                isEnabled: hasAccount,
+                isEnabled: hasAccount && !isDownloadOnly,
                 action: { onQuickLook?() }
             ),
             ContextMenuItem(
@@ -1297,26 +1320,40 @@ public final class RecordListModel {
         return components.url
     }
 
-    /// Pure pipeline helper that decides and executes the own-vs-foreign repo path for blob retrieval:
+    /// Verified blob payload and normalized HTTP `Content-Type` metadata (when returned by the PDS).
+    public struct RecordBlobResult: Equatable, Sendable {
+        public let data: Data
+        public let contentType: String?
+        public let verification: BlobVerificationResult
+
+        public init(data: Data, contentType: String?, verification: BlobVerificationResult) {
+            self.data = data
+            self.contentType = contentType
+            self.verification = verification
+        }
+    }
+
+    /// Pure pipeline helper that decides and executes the own-vs-foreign repo path for blob retrieval,
+    /// propagating verified HTTP `Content-Type` metadata when available from the PDS response:
     /// - Validates `cid` as a canonical raw CIDv1 SHA-256 before performing any network fetch
     /// - Own repo: uses `clientGetBlob`
     /// - Foreign repo: uses `resolveDIDToPDS` + MAC-verified `credentialGet`
     /// - Verifies returned bytes against `cid` via `BlobPayloadService.verify`
-    nonisolated public static func getBlobPipeline(
+    nonisolated public static func getBlobWithMetadataPipeline(
         space: SpaceItem,
         repo: RepoEntry,
         cid: String,
         accountDID: String,
-        clientGetBlob: @Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?),
+        clientGetBlob: @Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?, contentType: String?),
         resolveDIDToPDS: @Sendable (_ did: String) async throws -> URL,
-        credentialGet: @Sendable (_ url: URL, _ space: SpaceRef) async throws -> (responseCode: Int, data: Data)
-    ) async throws -> Data {
+        credentialGet: @Sendable (_ url: URL, _ space: SpaceRef) async throws -> (responseCode: Int, data: Data, contentType: String?)
+    ) async throws -> RecordBlobResult {
         _ = try BlobPayloadService.extractRawSHA256Digest(from: cid)
 
         let isOwnRepo = (repo.did == accountDID)
 
         if isOwnRepo {
-            let (responseCode, data) = try await clientGetBlob(cid)
+            let (responseCode, data, contentType) = try await clientGetBlob(cid)
             guard (200...299).contains(responseCode) else {
                 if let data = data, let genericError = ATProtoErrorParser.parseGeneric(data: data, statusCode: responseCode) {
                     throw genericError
@@ -1334,8 +1371,12 @@ public final class RecordListModel {
                     statusCode: responseCode
                 )
             }
-            _ = try BlobPayloadService.verify(data: data, expectedCID: cid)
-            return data
+            let verification = try BlobPayloadService.verify(data: data, expectedCID: cid)
+            return RecordBlobResult(
+                data: data,
+                contentType: BlobPayloadService.normalizedMIMEType(contentType),
+                verification: verification
+            )
         } else {
             let pdsURL = try await resolveDIDToPDS(repo.did)
             guard let blobURL = makeGetBlobURL(
@@ -1346,7 +1387,7 @@ public final class RecordListModel {
             ) else {
                 throw SpaceHostResolutionError.invalidDID(repo.did)
             }
-            let (responseCode, data) = try await credentialGet(blobURL, space.ref)
+            let (responseCode, data, contentType) = try await credentialGet(blobURL, space.ref)
             guard (200...299).contains(responseCode) else {
                 if let genericError = ATProtoErrorParser.parseGeneric(data: data, statusCode: responseCode) {
                     throw genericError
@@ -1357,9 +1398,45 @@ public final class RecordListModel {
                     statusCode: responseCode
                 )
             }
-            _ = try BlobPayloadService.verify(data: data, expectedCID: cid)
-            return data
+            let verification = try BlobPayloadService.verify(data: data, expectedCID: cid)
+            return RecordBlobResult(
+                data: data,
+                contentType: BlobPayloadService.normalizedMIMEType(contentType),
+                verification: verification
+            )
         }
+    }
+
+    /// Pure pipeline helper that decides and executes the own-vs-foreign repo path for blob retrieval:
+    /// - Validates `cid` as a canonical raw CIDv1 SHA-256 before performing any network fetch
+    /// - Own repo: uses `clientGetBlob`
+    /// - Foreign repo: uses `resolveDIDToPDS` + MAC-verified `credentialGet`
+    /// - Verifies returned bytes against `cid` via `BlobPayloadService.verify`
+    nonisolated public static func getBlobPipeline(
+        space: SpaceItem,
+        repo: RepoEntry,
+        cid: String,
+        accountDID: String,
+        clientGetBlob: @Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?),
+        resolveDIDToPDS: @Sendable (_ did: String) async throws -> URL,
+        credentialGet: @Sendable (_ url: URL, _ space: SpaceRef) async throws -> (responseCode: Int, data: Data)
+    ) async throws -> Data {
+        let result = try await getBlobWithMetadataPipeline(
+            space: space,
+            repo: repo,
+            cid: cid,
+            accountDID: accountDID,
+            clientGetBlob: { blobCID in
+                let (code, data) = try await clientGetBlob(blobCID)
+                return (code, data, nil)
+            },
+            resolveDIDToPDS: resolveDIDToPDS,
+            credentialGet: { url, spaceRef in
+                let (code, data) = try await credentialGet(url, spaceRef)
+                return (code, data, nil)
+            }
+        )
+        return result.data
     }
 
 
@@ -1955,14 +2032,14 @@ public final class RecordListModel {
     /// raised limits while bounding one in-memory download.
     nonisolated static let spaceBlobLimit = SpaceSTAR.defaultMaximumArchiveBytes
 
-    public func getBlob(
+    public func getBlobWithMetadata(
         space: SpaceItem,
         repo: RepoEntry,
         cid: String,
         account: AccountStore.Account,
-        clientGetBlob: (@Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?))? = nil
-    ) async throws -> Data {
-        let executeClientGetBlob: @Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?) = clientGetBlob ?? { blobCID in
+        clientGetBlob: (@Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?, contentType: String?))? = nil
+    ) async throws -> RecordBlobResult {
+        let executeClientGetBlob: @Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?, contentType: String?) = clientGetBlob ?? { blobCID in
             let repoDIDObj = try DID(didString: repo.did)
             let cidObj = CIDString(try CID.parse(blobCID))
             let limits = NetworkResponseLimits(maximumWireBytes: Self.spaceBlobLimit, maximumDecodedBytes: Self.spaceBlobLimit)
@@ -1975,10 +2052,10 @@ public final class RecordListModel {
                     )
                 )
             }
-            return (responseCode, output?.data)
+            return (responseCode, output?.data, nil)
         }
 
-        return try await Self.getBlobPipeline(
+        return try await Self.getBlobWithMetadataPipeline(
             space: space,
             repo: repo,
             cid: cid,
@@ -1993,8 +2070,38 @@ public final class RecordListModel {
                     space: spaceRef,
                     maximumBlobBytes: Self.spaceBlobLimit
                 )
-                return (response.statusCode, data)
+                return (
+                    response.statusCode,
+                    data,
+                    response.value(forHTTPHeaderField: "Content-Type")
+                )
             }
         )
+    }
+
+    public func getBlob(
+        space: SpaceItem,
+        repo: RepoEntry,
+        cid: String,
+        account: AccountStore.Account,
+        clientGetBlob: (@Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?))? = nil
+    ) async throws -> Data {
+        let wrappedClientGetBlob: (@Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?, contentType: String?))?
+        if let handler = clientGetBlob {
+            wrappedClientGetBlob = { @Sendable (blobCID: String) async throws -> (responseCode: Int, data: Data?, contentType: String?) in
+                let (code, data) = try await handler(blobCID)
+                return (responseCode: code, data: data, contentType: nil)
+            }
+        } else {
+            wrappedClientGetBlob = nil
+        }
+        let result = try await getBlobWithMetadata(
+            space: space,
+            repo: repo,
+            cid: cid,
+            account: account,
+            clientGetBlob: wrappedClientGetBlob
+        )
+        return result.data
     }
 }
