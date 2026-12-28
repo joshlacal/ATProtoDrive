@@ -524,4 +524,133 @@ struct AccountStoreTests {
             #expect(try markStore.mark(for: uri)?.sequence == 2)
         }
     }
+
+    @Test("normalizeHandle trims whitespace and strips leading @ characters")
+    func testNormalizeHandle() {
+        #expect(AccountStore.normalizeHandle("alice.bsky.social") == "alice.bsky.social")
+        #expect(AccountStore.normalizeHandle("@alice.bsky.social") == "alice.bsky.social")
+        #expect(AccountStore.normalizeHandle("  @@alice.bsky.social  \n") == "alice.bsky.social")
+        #expect(AccountStore.normalizeHandle("  did:plc:abc123  ") == "did:plc:abc123")
+        #expect(AccountStore.normalizeHandle(" @ ") == "")
+    }
+
+    @MainActor
+    @Test("handleCallback records observable OAuth attempt failure for browser cancellation, server error, and expired state")
+    func testOAuthAttemptStateRecordsCallbackFailuresAndCancellationCleanup() async throws {
+        let store = AccountStore()
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+
+        // 1. Browser access_denied callback clears pending login and records failure in oauthAttemptState
+        let cancelState = "cancel_callback_state"
+        store.registerPendingLoginForTesting(
+            state: cancelState,
+            client: dummyClient,
+            did: "did:plc:alice",
+            handle: "alice.bsky.social",
+            authMode: .cab
+        )
+        let cancelURL = URL(string: "blue.catbird.atprotodrive:/callback?error=access_denied&state=\(cancelState)")!
+        await #expect(throws: DriveOAuthError.userCancelled) {
+            try await store.handleCallback(cancelURL)
+        }
+        #expect(!store.hasPendingLogin(for: cancelState))
+        if case .failed(let targetDID, let message) = store.oauthAttemptState {
+            #expect(targetDID == "did:plc:alice")
+            #expect(!message.isEmpty)
+        } else {
+            Issue.record("Expected failed oauthAttemptState after access_denied callback")
+        }
+
+        // 2. Server error callback records error description
+        let errorState = "server_error_state"
+        store.registerPendingLoginForTesting(
+            state: errorState,
+            client: dummyClient,
+            did: "did:plc:bob",
+            handle: "bob.bsky.social",
+            authMode: .publicOAuth
+        )
+        let serverErrorURL = URL(string: "blue.catbird.atprotodrive:/callback?error=server_error&error_description=Temporary%20outage&state=\(errorState)")!
+        await #expect(throws: DriveOAuthError.authorizationError(code: "server_error", description: "Temporary outage")) {
+            try await store.handleCallback(serverErrorURL)
+        }
+        if case .failed(let targetDID, let message) = store.oauthAttemptState {
+            #expect(targetDID == "did:plc:bob")
+            #expect(message.contains("Temporary outage"))
+        } else {
+            Issue.record("Expected failed oauthAttemptState after server_error callback")
+        }
+
+        // 3. Canceling active OAuth attempt removes pending login token and resets state to .idle
+        let activeState = "active_attempt_state"
+        let authURL = URL(string: "https://bsky.social/oauth/authorize?state=\(activeState)")!
+        store.registerPendingLoginForTesting(
+            state: activeState,
+            client: dummyClient,
+            did: "did:plc:carol",
+            handle: "carol.bsky.social",
+            authMode: .cab
+        )
+        store.setOAuthAttemptStateForTesting(
+            .awaitingCallback(targetDID: "did:plc:carol", startedAt: Date(), authorizationURL: authURL, state: activeState)
+        )
+        #expect(store.isAwaitingOAuth(for: "did:plc:carol"))
+        store.cancelActiveOAuthAttempt()
+        #expect(!store.hasPendingLogin(for: activeState))
+        #expect(store.oauthAttemptState == .idle)
+    }
+
+    @MainActor
+    @Test("launch restore failure preserves persisted accounts in UserDefaults as reconnect-required entries")
+    func testRestoreFailurePreservesPersistedAccountsAsReconnectRequired() async throws {
+        let suiteName = "AccountStoreTests.restoreReconnectRequired.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let userDefaultsKey = "blue.catbird.atprotodrive.accounts"
+        let persisted = [
+            AccountStore.PersistedAccount(id: "did:plc:alice", handle: "alice.bsky.social", authMode: .cab),
+            AccountStore.PersistedAccount(id: "did:plc:bob", handle: "bob.bsky.social", authMode: .publicOAuth)
+        ]
+        defaults.set(try JSONEncoder().encode(persisted), forKey: userDefaultsKey)
+
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: dummyClient))
+        let creds = SpaceCredentialManager(client: dummyClient, resolver: resolver)
+
+        let store = AccountStore(userDefaults: defaults)
+        await store.restoreForTesting { item in
+            if item.id == "did:plc:alice" {
+                return .reconnectRequired(reason: "Keychain session expired")
+            }
+            return .restored(
+                AccountStore.Account(
+                    id: item.id,
+                    handle: item.handle,
+                    client: dummyClient,
+                    credentials: creds,
+                    authMode: item.authMode
+                )
+            )
+        }
+
+        // Bob is restored as active; Alice is preserved as reconnect-required (not dropped).
+        #expect(store.accounts.map(\.id) == ["did:plc:bob"])
+        #expect(store.reconnectRequiredAccounts.count == 1)
+        #expect(store.reconnectRequiredAccounts.first?.id == "did:plc:alice")
+        #expect(store.reconnectRequiredAccounts.first?.handle == "alice.bsky.social")
+        #expect(store.reconnectRequiredAccounts.first?.reason == "Keychain session expired")
+
+        // UserDefaults still contains both accounts so transient restore failures never delete saved accounts.
+        let savedData = try #require(defaults.data(forKey: userDefaultsKey))
+        let savedAccounts = try JSONDecoder().decode([AccountStore.PersistedAccount].self, from: savedData)
+        #expect(Set(savedAccounts.map(\.id)) == Set(["did:plc:alice", "did:plc:bob"]))
+
+        // Removing the reconnect-required account cleans it up from both memory and UserDefaults.
+        await store.remove("did:plc:alice")
+        #expect(store.reconnectRequiredAccounts.isEmpty)
+        let updatedData = try #require(defaults.data(forKey: userDefaultsKey))
+        let updatedAccounts = try JSONDecoder().decode([AccountStore.PersistedAccount].self, from: updatedData)
+        #expect(updatedAccounts.map(\.id) == ["did:plc:bob"])
+    }
 }
