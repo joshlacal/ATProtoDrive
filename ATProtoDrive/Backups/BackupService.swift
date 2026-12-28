@@ -32,33 +32,66 @@ public struct BackupService: Sendable {
         public static let `default` = FileLimits()
     }
 
+    public struct StreamedFileDigest: Equatable, Sendable {
+        public let byteCount: Int64
+        public let sha256Hex: String
+
+        public init(byteCount: Int64, sha256Hex: String) {
+            self.byteCount = byteCount
+            self.sha256Hex = sha256Hex
+        }
+    }
+
     public struct Operations: Sendable {
         public typealias ProgressHandler = @Sendable (_ bytesCompleted: Int64, _ totalBytes: Int64?) -> Void
 
-        /// Unauthenticated GET <pdsURL>/xrpc/com.atproto.sync.getRepo?did=<did>
+        /// Unauthenticated GET <pdsURL>/xrpc/com.atproto.sync.getRepo?did=<did> returning in-memory `Data`.
         public let fetchPublicRepoCAR: @Sendable (
             _ pdsURL: URL,
             _ did: String,
             _ progress: ProgressHandler?
         ) async throws -> Data
 
+        /// Unauthenticated streaming GET <pdsURL>/xrpc/com.atproto.sync.getRepo?did=<did> directly to a staging file on disk.
+        public let downloadPublicRepoCAR: @Sendable (
+            _ pdsURL: URL,
+            _ did: String,
+            _ destinationURL: URL,
+            _ progress: ProgressHandler?
+        ) async throws -> DownloadedPublicCARFile
+
         /// Resolves the author's DID document and extracts the `#atproto` signing key.
         public let resolveAtprotoSigningKey: @Sendable (
             _ did: String
         ) async throws -> RepoVerifier.ResolvedAtprotoSigningKey
 
-        /// Parses and structurally verifies a public ATProto CAR v1 export offline (without signature verification).
+        /// Parses and structurally verifies a public ATProto CAR v1 export offline (without signature verification),
+        /// extracting pretty-printed JSON records.
         public let verifyPublicCAR: @Sendable (
             _ data: Data,
             _ expectedDID: String
         ) throws -> VerifiedCARSnapshot
 
-        /// Parses and cryptographically verifies a public ATProto CAR v1 export including its ATProto v3 root commit signature.
+        /// Parses and cryptographically verifies a public ATProto CAR v1 export including its ATProto v3 root commit
+        /// signature, extracting pretty-printed JSON records.
         public let verifySignedPublicCAR: @Sendable (
             _ data: Data,
             _ expectedDID: String,
             _ signingKey: RepoVerifier.ResolvedAtprotoSigningKey
         ) throws -> VerifiedCARSnapshot
+
+        /// Lightweight offline structural verification of a public ATProto CAR v1 export without formatting record JSON.
+        public let verifyPublicCARMetadata: @Sendable (
+            _ data: Data,
+            _ expectedDID: String
+        ) throws -> VerifiedArchiveMetadata
+
+        /// Lightweight cryptographic verification of a public ATProto CAR v1 export without formatting record JSON.
+        public let verifySignedPublicCARMetadata: @Sendable (
+            _ data: Data,
+            _ expectedDID: String,
+            _ signingKey: RepoVerifier.ResolvedAtprotoSigningKey
+        ) throws -> VerifiedArchiveMetadata
 
         /// Authenticated owner fetch for a Space repository via `com.atproto.space.getRepo`.
         public let fetchOwnSpaceRepo: @Sendable (
@@ -80,19 +113,32 @@ public struct BackupService: Sendable {
             _ space: SpaceRef
         ) async throws -> (responseCode: Int, data: Data)
 
-        /// Verifies a Space STAR repository archive via `SpaceSTAR.verify`.
+        /// Verifies a Space STAR repository archive via `SpaceSTAR.verify` and extracts pretty-printed JSON records.
         public let verifySpaceArchive: @Sendable (
             _ data: Data,
             _ space: SpaceRef,
             _ repoDID: String
         ) throws -> VerifiedCARSnapshot
 
+        /// Lightweight verification of a Space STAR repository archive via `SpaceSTAR.verify` without formatting record JSON.
+        public let verifySpaceArchiveMetadata: @Sendable (
+            _ data: Data,
+            _ space: SpaceRef,
+            _ repoDID: String
+        ) throws -> VerifiedArchiveMetadata
+
         public init(
-            fetchPublicRepoCAR: @escaping @Sendable (
+            fetchPublicRepoCAR: (@Sendable (
                 _ pdsURL: URL,
                 _ did: String,
                 _ progress: ProgressHandler?
-            ) async throws -> Data = BackupService.liveFetchPublicRepoCAR,
+            ) async throws -> Data)? = nil,
+            downloadPublicRepoCAR: (@Sendable (
+                _ pdsURL: URL,
+                _ did: String,
+                _ destinationURL: URL,
+                _ progress: ProgressHandler?
+            ) async throws -> DownloadedPublicCARFile)? = nil,
             resolveAtprotoSigningKey: @escaping @Sendable (
                 _ did: String
             ) async throws -> RepoVerifier.ResolvedAtprotoSigningKey = BackupService.liveResolveAtprotoSigningKey,
@@ -105,6 +151,15 @@ public struct BackupService: Sendable {
                 _ expectedDID: String,
                 _ signingKey: RepoVerifier.ResolvedAtprotoSigningKey
             ) throws -> VerifiedCARSnapshot = BackupService.verifySignedPublicCAR,
+            verifyPublicCARMetadata: @escaping @Sendable (
+                _ data: Data,
+                _ expectedDID: String
+            ) throws -> VerifiedArchiveMetadata = BackupService.verifyPublicCARMetadata,
+            verifySignedPublicCARMetadata: @escaping @Sendable (
+                _ data: Data,
+                _ expectedDID: String,
+                _ signingKey: RepoVerifier.ResolvedAtprotoSigningKey
+            ) throws -> VerifiedArchiveMetadata = BackupService.verifySignedPublicCARMetadata,
             fetchOwnSpaceRepo: @escaping @Sendable (
                 _ account: AccountStore.Account,
                 _ space: SpaceRef,
@@ -123,16 +178,40 @@ public struct BackupService: Sendable {
                 _ data: Data,
                 _ space: SpaceRef,
                 _ repoDID: String
-            ) throws -> VerifiedCARSnapshot = BackupService.verifySpaceSTAR
+            ) throws -> VerifiedCARSnapshot = BackupService.verifySpaceSTAR,
+            verifySpaceArchiveMetadata: @escaping @Sendable (
+                _ data: Data,
+                _ space: SpaceRef,
+                _ repoDID: String
+            ) throws -> VerifiedArchiveMetadata = BackupService.verifySpaceSTARMetadata
         ) {
-            self.fetchPublicRepoCAR = fetchPublicRepoCAR
+            self.fetchPublicRepoCAR = fetchPublicRepoCAR ?? BackupService.liveFetchPublicRepoCAR
+            if let downloadPublicRepoCAR {
+                self.downloadPublicRepoCAR = downloadPublicRepoCAR
+            } else if let customFetch = fetchPublicRepoCAR {
+                self.downloadPublicRepoCAR = { pdsURL, did, destinationURL, progress in
+                    let data = try await customFetch(pdsURL, did, progress)
+                    try BackupService.writeStagedDownloadFile(data, to: destinationURL)
+                    let sha256 = BackupCoding.sha256Hex(of: data)
+                    return DownloadedPublicCARFile(
+                        fileURL: destinationURL,
+                        byteCount: Int64(data.count),
+                        sha256Hex: sha256
+                    )
+                }
+            } else {
+                self.downloadPublicRepoCAR = BackupService.liveDownloadPublicRepoCAR
+            }
             self.resolveAtprotoSigningKey = resolveAtprotoSigningKey
             self.verifyPublicCAR = verifyPublicCAR
             self.verifySignedPublicCAR = verifySignedPublicCAR
+            self.verifyPublicCARMetadata = verifyPublicCARMetadata
+            self.verifySignedPublicCARMetadata = verifySignedPublicCARMetadata
             self.fetchOwnSpaceRepo = fetchOwnSpaceRepo
             self.resolveSpaceWriterPDS = resolveSpaceWriterPDS
             self.fetchForeignSpaceRepo = fetchForeignSpaceRepo
             self.verifySpaceArchive = verifySpaceArchive
+            self.verifySpaceArchiveMetadata = verifySpaceArchiveMetadata
         }
 
         public static let live = Operations()
@@ -227,6 +306,100 @@ public struct BackupService: Sendable {
         return data
     }
 
+    /// Strictly unauthenticated streaming download of `com.atproto.sync.getRepo` directly to `destinationURL`
+    /// while computing the SHA-256 digest incrementally and enforcing `maxBytes`.
+    /// NEVER attaches OAuth tokens, DPoP proofs, or cookies.
+    /// Automatically deletes `destinationURL` on cancellation, size-limit errors, HTTP errors, or empty responses.
+    public static func liveDownloadPublicRepoCAR(
+        pdsURL: URL,
+        did: String,
+        destinationURL: URL,
+        progress: Operations.ProgressHandler?
+    ) async throws -> DownloadedPublicCARFile {
+        try await liveDownloadPublicRepoCAR(
+            pdsURL: pdsURL,
+            did: did,
+            destinationURL: destinationURL,
+            maxBytes: defaultMaximumPublicCARBytes,
+            allowLocalhostDevelopment: false,
+            dnsResolver: AnonymousHTTPTransport.systemResolveIPAddresses,
+            sessionConfiguration: nil,
+            progress: progress
+        )
+    }
+
+    /// Parameterized streaming download of `com.atproto.sync.getRepo` to disk (unit-testable with custom limits/transport).
+    public static func liveDownloadPublicRepoCAR(
+        pdsURL: URL,
+        did: String,
+        destinationURL: URL,
+        maxBytes: Int = defaultMaximumPublicCARBytes,
+        allowLocalhostDevelopment: Bool = false,
+        dnsResolver: @escaping HostIPAddressResolver = AnonymousHTTPTransport.systemResolveIPAddresses,
+        sessionConfiguration: URLSessionConfiguration? = nil,
+        progress: Operations.ProgressHandler?
+    ) async throws -> DownloadedPublicCARFile {
+        let url = try makePublicGetRepoURL(
+            pdsURL: pdsURL,
+            did: did,
+            allowLocalhostDevelopment: allowLocalhostDevelopment
+        )
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.httpShouldHandleCookies = false
+        request.timeoutInterval = 180
+        request.setValue("application/vnd.ipld.car", forHTTPHeaderField: "Accept")
+
+        let response: AnonymousHTTPFileResponse
+        do {
+            response = try await AnonymousHTTPTransport.downloadToFile(
+                request: request,
+                destinationURL: destinationURL,
+                maxBytes: maxBytes,
+                allowLocalhostDevelopment: allowLocalhostDevelopment,
+                dnsResolver: dnsResolver,
+                sessionConfiguration: sessionConfiguration,
+                onProgress: progress
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch AnonymousHTTPTransportError.responseTooLarge(let limit) {
+            throw BackupError.archiveTooLarge(maxBytes: limit)
+        } catch AnonymousHTTPTransportError.nonHTTPResponse {
+            throw BackupError.emptyResponse(endpoint: "com.atproto.sync.getRepo")
+        } catch let transportError as AnonymousHTTPTransportError {
+            throw BackupError.invalidURL(transportError.localizedDescription)
+        } catch {
+            throw error
+        }
+
+        let statusCode = response.statusCode
+        guard (200 ... 299).contains(statusCode) else {
+            let errorSnippet = (try? readBoundedRegularFilePrefix(
+                response.fileURL,
+                maximumBytes: 65_536,
+                label: response.fileURL.lastPathComponent
+            )) ?? Data()
+            try? FileManager.default.removeItem(at: response.fileURL)
+            let message = ATProtoErrorParser.parseGeneric(data: errorSnippet, statusCode: statusCode)?.errorDescription
+                ?? String(data: errorSnippet, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw BackupError.httpError(
+                endpoint: "com.atproto.sync.getRepo",
+                statusCode: statusCode,
+                message: message
+            )
+        }
+        guard response.byteCount > 0 else {
+            try? FileManager.default.removeItem(at: response.fileURL)
+            throw BackupError.emptyResponse(endpoint: "com.atproto.sync.getRepo")
+        }
+        return DownloadedPublicCARFile(
+            fileURL: response.fileURL,
+            byteCount: response.byteCount,
+            sha256Hex: response.sha256Hex
+        )
+    }
+
     public static func liveFetchOwnSpaceRepo(
         account: AccountStore.Account,
         space: SpaceRef,
@@ -304,11 +477,39 @@ public struct BackupService: Sendable {
         )
     }
 
-    private static func parseAndVerifyPublicCAR(
+    /// Lightweight offline structural verification of a public CAR v1 archive:
+    /// validates CARv1 framing/CIDs, root commit metadata, MST integrity, and record block presence
+    /// without decoding or formatting record payloads to pretty-printed JSON.
+    public static func verifyPublicCARMetadata(
+        data: Data,
+        expectedDID: String
+    ) throws -> VerifiedArchiveMetadata {
+        try parseAndVerifyPublicCARMetadata(
+            data: data,
+            expectedDID: expectedDID,
+            signingKey: nil
+        )
+    }
+
+    /// Lightweight cryptographic verification of a public CAR v1 archive including its ATProto v3 root commit
+    /// signature, without decoding or formatting record payloads to pretty-printed JSON.
+    public static func verifySignedPublicCARMetadata(
+        data: Data,
+        expectedDID: String,
+        signingKey: RepoVerifier.ResolvedAtprotoSigningKey
+    ) throws -> VerifiedArchiveMetadata {
+        try parseAndVerifyPublicCARMetadata(
+            data: data,
+            expectedDID: expectedDID,
+            signingKey: signingKey
+        )
+    }
+
+    private static func validatePublicCARCommit(
         data: Data,
         expectedDID: String,
         signingKey: RepoVerifier.ResolvedAtprotoSigningKey?
-    ) throws -> VerifiedCARSnapshot {
+    ) throws -> (reader: CARReader, commitCID: CID, commitRev: String?) {
         let reader: CARReader
         do {
             reader = try CARReader(data: data)
@@ -361,11 +562,26 @@ public struct BackupService: Sendable {
             commitRev = commitBlock["rev"] as? String
         }
 
+        return (reader, commitCID, commitRev)
+    }
+
+    private static func parseAndVerifyPublicCAR(
+        data: Data,
+        expectedDID: String,
+        signingKey: RepoVerifier.ResolvedAtprotoSigningKey?
+    ) throws -> VerifiedCARSnapshot {
+        let (reader, commitCID, commitRev) = try validatePublicCARCommit(
+            data: data,
+            expectedDID: expectedDID,
+            signingKey: signingKey
+        )
+
         let traverser = MSTTraverser(reader: reader)
         var records: [BackupRecordEntry] = []
 
         do {
             try traverser.walkRepository(commitCID: commitCID) { path, recordCID in
+                try Task.checkCancellation()
                 let parts = path.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
                 guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else {
                     throw BackupError.verificationFailed("Invalid MST record path '\(path)'.")
@@ -384,6 +600,8 @@ public struct BackupService: Sendable {
                     prettyJSON: prettyJSON
                 ))
             }
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let backupError as BackupError {
             throw backupError
         } catch {
@@ -418,6 +636,71 @@ public struct BackupService: Sendable {
         }
     }
 
+    private static func parseAndVerifyPublicCARMetadata(
+        data: Data,
+        expectedDID: String,
+        signingKey: RepoVerifier.ResolvedAtprotoSigningKey?
+    ) throws -> VerifiedArchiveMetadata {
+        try Task.checkCancellation()
+        let (reader, commitCID, commitRev) = try validatePublicCARCommit(
+            data: data,
+            expectedDID: expectedDID,
+            signingKey: signingKey
+        )
+
+        let traverser = MSTTraverser(reader: reader)
+        var recordCount = 0
+        var collectionCounts: [String: Int] = [:]
+
+        do {
+            try traverser.walkRepository(commitCID: commitCID) { path, recordCID in
+                try Task.checkCancellation()
+                let parts = path.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+                guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else {
+                    throw BackupError.verificationFailed("Invalid MST record path '\(path)'.")
+                }
+                let collection = String(parts[0])
+                _ = try reader.rawBlockData(for: recordCID.bytes)
+                recordCount += 1
+                collectionCounts[collection, default: 0] += 1
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let backupError as BackupError {
+            throw backupError
+        } catch {
+            throw BackupError.verificationFailed("MST traversal failed: \(error.localizedDescription)")
+        }
+
+        let blockCount = reader.rawBlockIndex.count
+        let revNote = commitRev.map { ", rev \($0)" } ?? ""
+
+        if let signingKey {
+            let keyPrefix = String(signingKey.publicKeyMultibase.prefix(16))
+            let summary = "Cryptographically verified CAR v1 (commit \(commitCID.string)\(revNote), \(recordCount) records, \(blockCount) CID-verified blocks, #atproto key \(keyPrefix)…)"
+            return VerifiedArchiveMetadata(
+                commitRev: commitRev,
+                commitCID: commitCID.string,
+                recordCount: recordCount,
+                collectionCounts: collectionCounts,
+                verificationSummary: summary,
+                verificationTier: .cryptographicallyVerified,
+                verifiedSigningKeyMultibase: signingKey.publicKeyMultibase
+            )
+        } else {
+            let summary = "Structurally verified CAR v1 offline (commit \(commitCID.string)\(revNote), \(recordCount) records, \(blockCount) CID-verified blocks; commit signature not verified online)"
+            return VerifiedArchiveMetadata(
+                commitRev: commitRev,
+                commitCID: commitCID.string,
+                recordCount: recordCount,
+                collectionCounts: collectionCounts,
+                verificationSummary: summary,
+                verificationTier: .structurallyVerifiedOffline,
+                verifiedSigningKeyMultibase: nil
+            )
+        }
+    }
+
     /// Verifies a Space STAR archive using `SpaceSTAR.verify(archive:space:repo:)` and extracts all records.
     public static func verifySpaceSTAR(
         data: Data,
@@ -435,6 +718,7 @@ public struct BackupService: Sendable {
         records.reserveCapacity(verified.records.count)
 
         for record in verified.records {
+            try Task.checkCancellation()
             let parts = record.path.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
             guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else {
                 throw BackupError.verificationFailed("Invalid Space record path '\(record.path)'.")
@@ -469,9 +753,50 @@ public struct BackupService: Sendable {
         )
     }
 
+    /// Lightweight verification of a Space STAR archive using `SpaceSTAR.verify(archive:space:repo:)`
+    /// without decoding or formatting record payloads to pretty-printed JSON.
+    public static func verifySpaceSTARMetadata(
+        data: Data,
+        space: SpaceRef,
+        repoDID: String
+    ) throws -> VerifiedArchiveMetadata {
+        try Task.checkCancellation()
+        let verified: VerifiedSpaceRepository
+        do {
+            verified = try SpaceSTAR.verify(archive: data, space: space, repo: repoDID)
+        } catch {
+            throw BackupError.verificationFailed("Space STAR verification failed: \(error.localizedDescription)")
+        }
+
+        var recordCount = 0
+        var collectionCounts: [String: Int] = [:]
+
+        for record in verified.records {
+            try Task.checkCancellation()
+            let parts = record.path.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else {
+                throw BackupError.verificationFailed("Invalid Space record path '\(record.path)'.")
+            }
+            let collection = String(parts[0])
+            recordCount += 1
+            collectionCounts[collection, default: 0] += 1
+        }
+
+        let digestPrefix = verified.data.prefix(8).map { String(format: "%02x", $0) }.joined()
+        let summary = "Verified Space STAR archive (rev \(verified.revision), \(recordCount) records, set digest \(digestPrefix)…)"
+        return VerifiedArchiveMetadata(
+            commitRev: verified.revision,
+            commitCID: nil,
+            recordCount: recordCount,
+            collectionCounts: collectionCounts,
+            verificationSummary: summary
+        )
+    }
+
     // MARK: - Backup Creation
 
     /// Creates a verified `.atprotodrivebackup` package for a public repository using anonymous `com.atproto.sync.getRepo`.
+    /// Streams the CAR download directly to a temporary staging file on disk and moves it into the published package.
     public func createPublicBackup(
         did: String,
         handle: String? = nil,
@@ -484,8 +809,32 @@ public struct BackupService: Sendable {
             throw BackupError.invalidIdentifier(did)
         }
 
+        let fm = FileManager.default
+        do {
+            try fm.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+        } catch {
+            throw BackupError.stagingFailed("Unable to create backups directory: \(error.localizedDescription)")
+        }
+
+        let stagedDownloadURL = rootDirectory.appendingPathComponent(
+            ".download-\(UUID().uuidString).car.tmp",
+            isDirectory: false
+        )
+        var stagedFileToCleanup: URL?
+        defer {
+            if let stagedFileToCleanup {
+                try? fm.removeItem(at: stagedFileToCleanup)
+            }
+        }
+
         progressHandler?(0, nil)
-        let carData = try await operations.fetchPublicRepoCAR(pdsURL, trimmedDID, progressHandler)
+        let downloaded = try await operations.downloadPublicRepoCAR(
+            pdsURL,
+            trimmedDID,
+            stagedDownloadURL,
+            progressHandler
+        )
+        stagedFileToCleanup = downloaded.fileURL
         try Task.checkCancellation()
 
         let resolvedSigningKey: RepoVerifier.ResolvedAtprotoSigningKey
@@ -502,7 +851,14 @@ public struct BackupService: Sendable {
         }
         try Task.checkCancellation()
 
-        let snapshot = try operations.verifySignedPublicCAR(carData, trimmedDID, resolvedSigningKey)
+        let snapshot: VerifiedCARSnapshot = try {
+            let mappedCARData = try Self.mapBoundedRegularFile(
+                downloaded.fileURL,
+                maximumBytes: fileLimits.maximumArchiveBytes,
+                label: BackupManifest.defaultCARFilename
+            )
+            return try operations.verifySignedPublicCAR(mappedCARData, trimmedDID, resolvedSigningKey)
+        }()
         guard snapshot.verificationTier == .cryptographicallyVerified else {
             throw BackupError.verificationFailed("Public backup requires cryptographic ATProto v3 commit signature verification.")
         }
@@ -512,7 +868,9 @@ public struct BackupService: Sendable {
         let cleanHandle = (normalizedHandle?.isEmpty == false) ? normalizedHandle : nil
 
         let summary = try writePackageAtomically(
-            carData: carData,
+            stagedCARFileURL: downloaded.fileURL,
+            carByteCount: downloaded.byteCount,
+            carSHA256: downloaded.sha256Hex,
             snapshot: snapshot,
             accessClassification: .publicRepository(did: trimmedDID),
             did: trimmedDID,
@@ -522,7 +880,8 @@ public struct BackupService: Sendable {
             sanitizedBaseName: Self.sanitizeFilenameComponent(cleanHandle ?? trimmedDID),
             rootDirectory: rootDirectory
         )
-        progressHandler?(Int64(carData.count), Int64(carData.count))
+        stagedFileToCleanup = nil
+        progressHandler?(downloaded.byteCount, downloaded.byteCount)
         return summary
     }
 
@@ -778,6 +1137,132 @@ public struct BackupService: Sendable {
         }
     }
 
+    /// Publishes a `.atprotodrivebackup` package atomically by moving an already-staged CAR file
+    /// into the staging package directory instead of holding the full archive in RAM and rewriting it.
+    func writePackageAtomically(
+        stagedCARFileURL: URL,
+        carByteCount: Int64,
+        carSHA256: String,
+        snapshot: VerifiedCARSnapshot,
+        accessClassification: AccessClassification,
+        did: String,
+        handle: String?,
+        pdsURL: URL,
+        spaceURI: String?,
+        sanitizedBaseName: String,
+        rootDirectory: URL
+    ) throws -> BackupPackageSummary {
+        let fm = FileManager.default
+        let isPrivate = accessClassification.requiresPrivateStorage
+        do {
+            if isPrivate {
+                try PrivateFileStorage.createPrivateDirectory(at: rootDirectory, withIntermediateDirectories: true)
+            } else {
+                try fm.createDirectory(at: rootDirectory, withIntermediateDirectories: true)
+            }
+        } catch {
+            throw BackupError.stagingFailed("Unable to create backups directory: \(error.localizedDescription)")
+        }
+
+        let backupID = UUID()
+        let createdAt = Date()
+        let stagingURL = rootDirectory.appendingPathComponent(
+            ".staging-\(backupID.uuidString)",
+            isDirectory: true
+        )
+
+        do {
+            if isPrivate {
+                try PrivateFileStorage.createPrivateDirectory(at: stagingURL, withIntermediateDirectories: false)
+            } else {
+                try fm.createDirectory(at: stagingURL, withIntermediateDirectories: false)
+            }
+        } catch {
+            throw BackupError.stagingFailed("Unable to create staging directory: \(error.localizedDescription)")
+        }
+
+        do {
+            let carFilename = BackupManifest.defaultCARFilename
+            let carURL = stagingURL.appendingPathComponent(carFilename, isDirectory: false)
+            try fm.moveItem(at: stagedCARFileURL, to: carURL)
+            if isPrivate {
+                try fm.setAttributes([.posixPermissions: PrivateFileStorage.filePermissions], ofItemAtPath: carURL.path)
+                try PrivateFileStorage.excludeFromBackup(carURL)
+            }
+
+            let encoder = BackupCoding.makeEncoder()
+
+            let recordsIndexData = try encoder.encode(snapshot.records)
+            let recordsIndexURL = stagingURL.appendingPathComponent(
+                BackupManifest.recordsIndexFilename,
+                isDirectory: false
+            )
+            if isPrivate {
+                try PrivateFileStorage.writePrivateFile(recordsIndexData, to: recordsIndexURL, hardenDirectory: false)
+            } else {
+                try recordsIndexData.write(to: recordsIndexURL, options: .atomic)
+            }
+
+            let collectionCounts = Dictionary(grouping: snapshot.records, by: \.collection)
+                .mapValues(\.count)
+
+            let isCryptographicallyVerified = snapshot.verificationTier == .cryptographicallyVerified
+            let manifest = BackupManifest(
+                schemaVersion: BackupManifest.currentSchemaVersion,
+                backupID: backupID,
+                createdAt: createdAt,
+                accessClassification: accessClassification,
+                did: did,
+                handle: handle,
+                pdsURL: pdsURL,
+                spaceURI: spaceURI,
+                commitRev: snapshot.commitRev,
+                commitCID: snapshot.commitCID,
+                carFilename: carFilename,
+                carSHA256: carSHA256,
+                carByteCount: carByteCount,
+                recordCount: snapshot.records.count,
+                collectionCounts: collectionCounts,
+                verified: isCryptographicallyVerified,
+                verificationSummary: snapshot.verificationSummary,
+                verificationTier: snapshot.verificationTier,
+                verifiedSigningKeyMultibase: snapshot.verifiedSigningKeyMultibase
+            )
+
+            let manifestData = try encoder.encode(manifest)
+            let manifestURL = stagingURL.appendingPathComponent(
+                BackupManifest.manifestFilename,
+                isDirectory: false
+            )
+            if isPrivate {
+                try PrivateFileStorage.writePrivateFile(manifestData, to: manifestURL, hardenDirectory: false)
+            } else {
+                try manifestData.write(to: manifestURL, options: .atomic)
+            }
+
+            let timestamp = Self.formatPackageTimestamp(createdAt)
+            var candidateName = "\(sanitizedBaseName)-\(timestamp).\(BackupManifest.packageExtension)"
+            var finalURL = rootDirectory.appendingPathComponent(candidateName, isDirectory: true)
+            if fm.fileExists(atPath: finalURL.path) {
+                let shortID = String(backupID.uuidString.prefix(8)).lowercased()
+                candidateName = "\(sanitizedBaseName)-\(timestamp)-\(shortID).\(BackupManifest.packageExtension)"
+                finalURL = rootDirectory.appendingPathComponent(candidateName, isDirectory: true)
+            }
+
+            do {
+                try fm.moveItem(at: stagingURL, to: finalURL)
+            } catch {
+                throw BackupError.moveFailed(error.localizedDescription)
+            }
+
+            return BackupPackageSummary(id: manifest.backupID, packageURL: finalURL, manifest: manifest)
+        } catch {
+            // Remove ONLY the unpublished staging directory on failure.
+            try? fm.removeItem(at: stagingURL)
+            throw error
+        }
+    }
+
     // MARK: - Hardened O_NOFOLLOW Bounded Local File I/O
 
     static func isValidArchiveFilename(_ filename: String) -> Bool {
@@ -875,6 +1360,118 @@ public struct BackupService: Sendable {
             }
         }
         return buffer
+    }
+
+    /// Writes `data` to a new staging file using `O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW` with mode `0o600`.
+    static func writeStagedDownloadFile(_ data: Data, to destinationURL: URL) throws {
+        guard destinationURL.isFileURL else {
+            throw BackupError.stagingFailed("Staging download path must be a local file URL.")
+        }
+        let fd = open(destinationURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw BackupError.stagingFailed("Unable to create staged download file (errno \(errno)).")
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        do {
+            if !data.isEmpty {
+                try handle.write(contentsOf: data)
+            }
+            try handle.close()
+        } catch {
+            try? handle.close()
+            try? FileManager.default.removeItem(at: destinationURL)
+            throw BackupError.stagingFailed("Unable to write staged download file: \(error.localizedDescription)")
+        }
+    }
+
+    /// Reads up to `maximumBytes` from the beginning of a regular file without failing if the file is larger.
+    static func readBoundedRegularFilePrefix(_ url: URL, maximumBytes: Int, label: String? = nil) throws -> Data {
+        guard maximumBytes > 0 else { return Data() }
+        let handle = try openRegularFile(url, label: label)
+        defer { try? handle.close() }
+        return try handle.read(upToCount: maximumBytes) ?? Data()
+    }
+
+    /// Streams a regular file via `O_NOFOLLOW` in bounded chunks to compute its exact byte count and SHA-256 digest
+    /// without loading the entire file into RAM, yielding cooperatively and checking cancellation per chunk.
+    static func hashBoundedRegularFile(
+        _ url: URL,
+        maximumBytes: Int,
+        chunkSize: Int = 1_048_576,
+        label: String? = nil
+    ) async throws -> StreamedFileDigest {
+        try Task.checkCancellation()
+        let name = label ?? url.lastPathComponent
+        guard maximumBytes >= 0 else {
+            throw BackupError.archiveTooLarge(maxBytes: 0)
+        }
+        let handle = try openRegularFile(url, label: name)
+        defer { try? handle.close() }
+
+        var info = stat()
+        if fstat(handle.fileDescriptor, &info) == 0, info.st_size > Int64(maximumBytes) {
+            throw BackupError.archiveTooLarge(maxBytes: maximumBytes)
+        }
+
+        let effectiveChunkSize = max(1, chunkSize)
+        var hasher = SHA256()
+        var totalBytes: Int64 = 0
+        while true {
+            try Task.checkCancellation()
+            let remainingAllowance = Int64(maximumBytes) + 1 - totalBytes
+            guard remainingAllowance > 0 else {
+                throw BackupError.archiveTooLarge(maxBytes: maximumBytes)
+            }
+            let readCount = Int(min(Int64(effectiveChunkSize), remainingAllowance))
+            let chunk = try handle.read(upToCount: readCount) ?? Data()
+            if chunk.isEmpty {
+                break
+            }
+            totalBytes += Int64(chunk.count)
+            if totalBytes > Int64(maximumBytes) {
+                throw BackupError.archiveTooLarge(maxBytes: maximumBytes)
+            }
+            hasher.update(data: chunk)
+            await Task.yield()
+        }
+
+        try Task.checkCancellation()
+        let digest = hasher.finalize()
+        let sha256Hex = digest.map { String(format: "%02x", $0) }.joined()
+        return StreamedFileDigest(byteCount: totalBytes, sha256Hex: sha256Hex)
+    }
+
+    /// Memory-maps an `O_NOFOLLOW`-validated regular file read-only (`MAP_PRIVATE`) without buffering a heap copy,
+    /// falling back to `readBoundedRegularFile` if `mmap` is unavailable for the file.
+    static func mapBoundedRegularFile(_ url: URL, maximumBytes: Int, label: String? = nil) throws -> Data {
+        let name = label ?? url.lastPathComponent
+        guard maximumBytes >= 0 else {
+            throw BackupError.archiveTooLarge(maxBytes: 0)
+        }
+        let handle = try openRegularFile(url, label: name)
+        defer { try? handle.close() }
+
+        var info = stat()
+        guard fstat(handle.fileDescriptor, &info) == 0 else {
+            throw BackupError.invalidPackageLayout("Unable to stat '\(name)' (errno \(errno)).")
+        }
+        if info.st_size > Int64(maximumBytes) {
+            throw BackupError.archiveTooLarge(maxBytes: maximumBytes)
+        }
+        if info.st_size == 0 {
+            return Data()
+        }
+        guard info.st_size > 0, let fileSize = Int(exactly: info.st_size) else {
+            throw BackupError.archiveTooLarge(maxBytes: maximumBytes)
+        }
+
+        let mapped = mmap(nil, fileSize, PROT_READ, MAP_PRIVATE, handle.fileDescriptor, 0)
+        if let pointer = mapped, pointer != MAP_FAILED {
+            return Data(bytesNoCopy: pointer, count: fileSize, deallocator: .custom { ptr, length in
+                _ = munmap(ptr, length)
+            })
+        }
+        return try readBoundedRegularFile(url, maximumBytes: maximumBytes, label: name)
     }
 
     static func copyBoundedRegularFile(
@@ -988,24 +1585,76 @@ public struct BackupService: Sendable {
         return try BackupCoding.makeDecoder().decode([BackupRecordEntry].self, from: data)
     }
 
+    private struct IndexValidationEntry: Decodable {
+        let collection: String
+
+        enum CodingKeys: String, CodingKey {
+            case collection
+            case rkey
+            case cid
+            case prettyJSON
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.collection = try container.decode(String.self, forKey: .collection)
+            _ = try container.decode(String.self, forKey: .rkey)
+            _ = try container.decode(String.self, forKey: .cid)
+            _ = try container.decode(String.self, forKey: .prettyJSON)
+        }
+    }
+
+    private func validateRecordsIndex(
+        at packageURL: URL
+    ) async throws -> (recordCount: Int, collectionCounts: [String: Int]) {
+        try Task.checkCancellation()
+        try Self.validateRealDirectory(packageURL)
+        let indexURL = packageURL.appendingPathComponent(BackupManifest.recordsIndexFilename, isDirectory: false)
+        let data = try Self.mapBoundedRegularFile(
+            indexURL,
+            maximumBytes: fileLimits.maximumRecordsIndexBytes,
+            label: BackupManifest.recordsIndexFilename
+        )
+        try Task.checkCancellation()
+        await Task.yield()
+
+        let entries = try BackupCoding.makeDecoder().decode([IndexValidationEntry].self, from: data)
+        var collectionCounts: [String: Int] = [:]
+        for (index, entry) in entries.enumerated() {
+            if index & 0xFF == 0 {
+                try Task.checkCancellation()
+                if index > 0 {
+                    await Task.yield()
+                }
+            }
+            collectionCounts[entry.collection, default: 0] += 1
+        }
+        try Task.checkCancellation()
+        return (entries.count, collectionCounts)
+    }
+
     /// Independently verifies a `.atprotodrivebackup` package:
     /// - Validates package root is a real directory (not a symlink) and reads all files via `O_NOFOLLOW` bounded descriptors.
     /// - Validates `manifest.json` decoding, `schemaVersion`, and safe relative archive filename.
-    /// - Recomputes SHA-256 of `repo.car` and verifies exact match against `manifest.carSHA256` and `carByteCount`.
+    /// - Streams `repo.car` in chunks to recompute byte count and SHA-256 against `manifest.carSHA256` and `carByteCount`.
     /// - For public repositories:
-    ///   - `.onlineCryptographic` (default): resolves the author's `#atproto` key online and verifies the ATProto v3 root commit signature + CARv1/MST.
-    ///   - `.offlineStructuralOnly`: verifies CARv1 CIDs and MST without network access and reports `.structurallyVerifiedOffline`.
-    /// - For Space STAR archives: verifies via `SpaceSTAR.verify`.
+    ///   - `.onlineCryptographic` (default): resolves the author's `#atproto` key online and verifies the ATProto v3 root commit signature + CARv1/MST without formatting pretty JSON.
+    ///   - `.offlineStructuralOnly`: verifies CARv1 CIDs and MST without network access or pretty JSON formatting and reports `.structurallyVerifiedOffline`.
+    /// - For Space STAR archives: verifies via `SpaceSTAR.verify` without formatting pretty JSON.
     /// - Validates `records-index.json` decoding, record count, and collection counts.
+    /// - Cooperatively yields and checks `Task.checkCancellation()` across all stages.
     public func verifyPackage(
         at packageURL: URL,
         policy: BackupVerificationPolicy = .onlineCryptographic
     ) async throws -> BackupVerificationReport {
+        try Task.checkCancellation()
         try Self.validateRealDirectory(packageURL)
 
         let manifest: BackupManifest
         do {
             manifest = try loadManifest(at: packageURL)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             return BackupVerificationReport(
                 isValid: false,
@@ -1017,6 +1666,9 @@ public struct BackupService: Sendable {
                 issues: ["Failed to read or decode manifest.json: \(error.localizedDescription)"]
             )
         }
+
+        try Task.checkCancellation()
+        await Task.yield()
 
         var issues: [String] = []
         var notices: [String] = []
@@ -1047,135 +1699,171 @@ public struct BackupService: Sendable {
             issues.append("Manifest recordCount is negative.")
         }
 
-        // Verify repo.car byte count, SHA-256, and cryptographic/structural archive contents
+        // Stage 1: Verify repo.car byte count and SHA-256 via chunked disk reads
         var carSHA256Matches = false
-        var carData: Data?
+        var archiveFileReadable = false
+        let carURL = packageURL.appendingPathComponent(manifest.carFilename, isDirectory: false)
+        let archiveByteLimit = manifest.isSpaceBackup
+            ? min(fileLimits.maximumArchiveBytes, SpaceSTAR.defaultMaximumArchiveBytes)
+            : fileLimits.maximumArchiveBytes
+
         if validArchiveFilename {
-            let carURL = packageURL.appendingPathComponent(manifest.carFilename, isDirectory: false)
-            let archiveByteLimit = manifest.isSpaceBackup
-                ? min(fileLimits.maximumArchiveBytes, SpaceSTAR.defaultMaximumArchiveBytes)
-                : fileLimits.maximumArchiveBytes
             do {
-                let loaded = try Self.readBoundedRegularFile(
+                let digest = try await Self.hashBoundedRegularFile(
                     carURL,
                     maximumBytes: archiveByteLimit,
                     label: manifest.carFilename
                 )
-                carData = loaded
-                if Int64(loaded.count) != manifest.carByteCount {
+                archiveFileReadable = true
+                if digest.byteCount != manifest.carByteCount {
                     issues.append(
-                        "Archive byte count mismatch: expected \(manifest.carByteCount), found \(loaded.count)."
+                        "Archive byte count mismatch: expected \(manifest.carByteCount), found \(digest.byteCount)."
                     )
                 }
-                let computedSHA256 = BackupCoding.sha256Hex(of: loaded)
-                if computedSHA256.lowercased() == manifest.carSHA256.lowercased() {
+                if digest.sha256Hex.lowercased() == manifest.carSHA256.lowercased() {
                     carSHA256Matches = true
                 } else {
                     issues.append(
-                        "SHA-256 digest mismatch for \(manifest.carFilename): expected \(manifest.carSHA256), computed \(computedSHA256)."
+                        "SHA-256 digest mismatch for \(manifest.carFilename): expected \(manifest.carSHA256), computed \(digest.sha256Hex)."
                     )
                 }
+            } catch is CancellationError {
+                throw CancellationError()
             } catch {
                 issues.append("Failed to read archive '\(manifest.carFilename)': \(error.localizedDescription)")
             }
         }
 
-        // Re-verify archive cryptographic/structural contents
-        if let carData {
-            switch manifest.accessClassification.unwrappedOriginal {
-            case .publicRepository(let expectedDID):
-                switch policy {
-                case .onlineCryptographic:
-                    do {
-                        let resolvedKey = try await operations.resolveAtprotoSigningKey(expectedDID)
-                        let snapshot = try operations.verifySignedPublicCAR(carData, expectedDID, resolvedKey)
-                        guard snapshot.verificationTier == .cryptographicallyVerified else {
-                            issues.append("Public CAR signature verification did not achieve cryptographic verification.")
-                            break
-                        }
-                        verifiedSigningKeyMultibase = snapshot.verifiedSigningKeyMultibase ?? resolvedKey.publicKeyMultibase
-                        if snapshot.records.count != manifest.recordCount {
-                            issues.append(
-                                "CAR record count (\(snapshot.records.count)) does not match manifest recordCount (\(manifest.recordCount))."
-                            )
-                        }
-                        if let expectedCommitCID = manifest.commitCID, snapshot.commitCID != expectedCommitCID {
-                            issues.append(
-                                "CAR commit CID mismatch: expected \(expectedCommitCID), found \(snapshot.commitCID ?? "none")."
-                            )
-                        }
-                    } catch {
-                        issues.append("Public CAR cryptographic verification failed: \(error.localizedDescription)")
-                    }
+        try Task.checkCancellation()
+        await Task.yield()
 
-                case .offlineStructuralOnly:
-                    achievedTier = .structurallyVerifiedOffline
-                    notices.append(
-                        "Structurally intact (offline — commit signature not verified online)."
-                    )
-                    if let recordedKey = manifest.verifiedSigningKeyMultibase, !recordedKey.isEmpty {
+        // Stage 2: Re-verify archive cryptographic/structural contents without formatting record JSON
+        if archiveFileReadable {
+            let mappedArchiveData: Data?
+            do {
+                mappedArchiveData = try Self.mapBoundedRegularFile(
+                    carURL,
+                    maximumBytes: archiveByteLimit,
+                    label: manifest.carFilename
+                )
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                issues.append("Failed to read archive '\(manifest.carFilename)': \(error.localizedDescription)")
+                mappedArchiveData = nil
+            }
+
+            try Task.checkCancellation()
+
+            if let carData = mappedArchiveData {
+                switch manifest.accessClassification.unwrappedOriginal {
+                case .publicRepository(let expectedDID):
+                    switch policy {
+                    case .onlineCryptographic:
+                        do {
+                            let resolvedKey = try await operations.resolveAtprotoSigningKey(expectedDID)
+                            try Task.checkCancellation()
+                            await Task.yield()
+                            let metadata = try operations.verifySignedPublicCARMetadata(carData, expectedDID, resolvedKey)
+                            guard metadata.verificationTier == .cryptographicallyVerified else {
+                                issues.append("Public CAR signature verification did not achieve cryptographic verification.")
+                                break
+                            }
+                            verifiedSigningKeyMultibase = metadata.verifiedSigningKeyMultibase ?? resolvedKey.publicKeyMultibase
+                            if metadata.recordCount != manifest.recordCount {
+                                issues.append(
+                                    "CAR record count (\(metadata.recordCount)) does not match manifest recordCount (\(manifest.recordCount))."
+                                )
+                            }
+                            if let expectedCommitCID = manifest.commitCID, metadata.commitCID != expectedCommitCID {
+                                issues.append(
+                                    "CAR commit CID mismatch: expected \(expectedCommitCID), found \(metadata.commitCID ?? "none")."
+                                )
+                            }
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            issues.append("Public CAR cryptographic verification failed: \(error.localizedDescription)")
+                        }
+
+                    case .offlineStructuralOnly:
+                        achievedTier = .structurallyVerifiedOffline
                         notices.append(
-                            "Manifest recorded #atproto signing key \(recordedKey.prefix(16))… at creation time; live key validation was skipped."
+                            "Structurally intact (offline — commit signature not verified online)."
                         )
+                        if let recordedKey = manifest.verifiedSigningKeyMultibase, !recordedKey.isEmpty {
+                            notices.append(
+                                "Manifest recorded #atproto signing key \(recordedKey.prefix(16))… at creation time; live key validation was skipped."
+                            )
+                        }
+                        do {
+                            let metadata = try operations.verifyPublicCARMetadata(carData, expectedDID)
+                            if metadata.recordCount != manifest.recordCount {
+                                issues.append(
+                                    "CAR record count (\(metadata.recordCount)) does not match manifest recordCount (\(manifest.recordCount))."
+                                )
+                            }
+                            if let expectedCommitCID = manifest.commitCID, metadata.commitCID != expectedCommitCID {
+                                issues.append(
+                                    "CAR commit CID mismatch: expected \(expectedCommitCID), found \(metadata.commitCID ?? "none")."
+                                )
+                            }
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            issues.append("Public CAR structural verification failed: \(error.localizedDescription)")
+                        }
                     }
+
+                case .permissionedSpace(let spaceURI, let writerDID):
                     do {
-                        let snapshot = try operations.verifyPublicCAR(carData, expectedDID)
-                        if snapshot.records.count != manifest.recordCount {
+                        let spaceRef = try SpaceRef(uriString: spaceURI)
+                        let metadata = try operations.verifySpaceArchiveMetadata(carData, spaceRef, writerDID)
+                        if metadata.recordCount != manifest.recordCount {
                             issues.append(
-                                "CAR record count (\(snapshot.records.count)) does not match manifest recordCount (\(manifest.recordCount))."
+                                "Space archive record count (\(metadata.recordCount)) does not match manifest recordCount (\(manifest.recordCount))."
                             )
                         }
-                        if let expectedCommitCID = manifest.commitCID, snapshot.commitCID != expectedCommitCID {
+                        if let expectedRev = manifest.commitRev, metadata.commitRev != expectedRev {
                             issues.append(
-                                "CAR commit CID mismatch: expected \(expectedCommitCID), found \(snapshot.commitCID ?? "none")."
+                                "Space archive revision mismatch: expected \(expectedRev), found \(metadata.commitRev ?? "none")."
                             )
                         }
+                    } catch is CancellationError {
+                        throw CancellationError()
                     } catch {
-                        issues.append("Public CAR structural verification failed: \(error.localizedDescription)")
+                        issues.append("Space STAR verification failed: \(error.localizedDescription)")
                     }
-                }
 
-            case .permissionedSpace(let spaceURI, let writerDID):
-                do {
-                    let spaceRef = try SpaceRef(uriString: spaceURI)
-                    let snapshot = try operations.verifySpaceArchive(carData, spaceRef, writerDID)
-                    if snapshot.records.count != manifest.recordCount {
-                        issues.append(
-                            "Space archive record count (\(snapshot.records.count)) does not match manifest recordCount (\(manifest.recordCount))."
-                        )
-                    }
-                    if let expectedRev = manifest.commitRev, snapshot.commitRev != expectedRev {
-                        issues.append(
-                            "Space archive revision mismatch: expected \(expectedRev), found \(snapshot.commitRev ?? "none")."
-                        )
-                    }
-                } catch {
-                    issues.append("Space STAR verification failed: \(error.localizedDescription)")
+                case .privateAppState, .localBackup:
+                    break
                 }
-
-            case .privateAppState, .localBackup:
-                break
             }
         }
 
-        // Validate records-index.json
+        try Task.checkCancellation()
+        await Task.yield()
+
+        // Stage 3: Validate records-index.json
         var verifiedRecordCount = manifest.recordCount
         do {
-            let records = try loadRecords(at: packageURL)
-            verifiedRecordCount = records.count
-            if records.count != manifest.recordCount {
+            let indexSummary = try await validateRecordsIndex(at: packageURL)
+            verifiedRecordCount = indexSummary.recordCount
+            if indexSummary.recordCount != manifest.recordCount {
                 issues.append(
-                    "records-index.json contains \(records.count) records, expected \(manifest.recordCount)."
+                    "records-index.json contains \(indexSummary.recordCount) records, expected \(manifest.recordCount)."
                 )
             }
-            let actualCollectionCounts = Dictionary(grouping: records, by: \.collection)
-                .mapValues(\.count)
-            if actualCollectionCounts != manifest.collectionCounts {
+            if indexSummary.collectionCounts != manifest.collectionCounts {
                 issues.append("Collection counts in records-index.json do not match manifest.collectionCounts.")
             }
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             issues.append("Failed to validate records-index.json: \(error.localizedDescription)")
         }
+
+        try Task.checkCancellation()
 
         let isValid = manifestValid && carSHA256Matches && issues.isEmpty
         let finalTier: BackupVerificationTier = isValid ? achievedTier : .failed

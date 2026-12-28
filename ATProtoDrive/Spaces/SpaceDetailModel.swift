@@ -509,6 +509,62 @@ public final class SpaceDetailModel {
         return (repos, members)
     }
 
+    nonisolated private static func policyAllowsMembers(_ policy: SpacePolicySummary?) -> Bool {
+        switch policy {
+        case .personal, .managed, .group:
+            return false
+        case .memberList, .other, nil:
+            return true
+        }
+    }
+
+    nonisolated private static func fetchPolicySummary(
+        space: SpaceItem,
+        account: AccountStore.Account,
+        getSpaceTransport: (@Sendable () async throws -> (responseCode: Int, output: ComAtprotoSpaceGetSpace.Output?))?
+    ) async -> SpacePolicySummary? {
+        let fetchPolicy: @Sendable () async throws -> (responseCode: Int, output: ComAtprotoSpaceGetSpace.Output?) =
+            getSpaceTransport ?? {
+                let (responseCode, data) = try await account.client.com.atproto.space.getSpace(
+                    input: ComAtprotoSpaceGetSpace.Parameters(space: space.ref)
+                )
+                return (responseCode: responseCode, output: data)
+            }
+        do {
+            let (code, output) = try await fetchPolicy()
+            if (200...299).contains(code), let output {
+                return Self.summarizePolicy(output.policy)
+            }
+            spaceDetailLogger.info("getSpace returned status=\(code, privacy: .public) hasOutput=\(output != nil, privacy: .public) for \(space.spaceType, privacy: .public)/\(space.skey, privacy: .public)")
+            return nil
+        } catch is CancellationError {
+            return nil
+        } catch {
+            if (error as? URLError)?.code == .cancelled {
+                return nil
+            }
+            spaceDetailLogger.info("getSpace failed for \(space.spaceType, privacy: .public)/\(space.skey, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    nonisolated private static func fetchMemberEntries(
+        space: SpaceItem,
+        account: AccountStore.Account,
+        listMembersTransport: (@Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoMemberspaceListMembers.Output?))?
+    ) async throws -> [SpaceMemberEntry] {
+        if let listMembersTransport = listMembersTransport {
+            return try await Self.fetchAllMemberEntries(fetchPage: listMembersTransport)
+        } else {
+            return try await Self.fetchAllMemberEntries { cursor in
+                let (responseCode, output) = try await account.client.com.atproto.memberspace.listMembers(
+                    input: ComAtprotoMemberspaceListMembers.Parameters(space: space.ref, cursor: cursor)
+                )
+                return (responseCode, output)
+            }
+        }
+    }
+
     // MARK: - Load Action
 
     public func load(
@@ -535,32 +591,6 @@ public final class SpaceDetailModel {
         }
 
         let shouldFetchPolicy = space.isOwnAuthority && (getSpaceTransport != nil || fetchRepos == nil)
-        async let policyTask: SpacePolicySummary? = {
-            guard shouldFetchPolicy else { return nil }
-            let fetchPolicy: @Sendable () async throws -> (responseCode: Int, output: ComAtprotoSpaceGetSpace.Output?) =
-                getSpaceTransport ?? {
-                    let (responseCode, data) = try await account.client.com.atproto.space.getSpace(
-                        input: ComAtprotoSpaceGetSpace.Parameters(space: space.ref)
-                    )
-                    return (responseCode: responseCode, output: data)
-                }
-            do {
-                let (code, output) = try await fetchPolicy()
-                if (200...299).contains(code), let output {
-                    return Self.summarizePolicy(output.policy)
-                }
-                spaceDetailLogger.info("getSpace returned status=\(code, privacy: .public) hasOutput=\(output != nil, privacy: .public) for \(space.spaceType, privacy: .public)/\(space.skey, privacy: .public)")
-                return nil
-            } catch is CancellationError {
-                return nil
-            } catch {
-                if (error as? URLError)?.code == .cancelled {
-                    return nil
-                }
-                spaceDetailLogger.info("getSpace failed for \(space.spaceType, privacy: .public)/\(space.skey, privacy: .public): \(error.localizedDescription, privacy: .public)")
-                return nil
-            }
-        }()
 
         let reposFetchClosure: @Sendable () async throws -> [RepoEntry] = fetchRepos ?? {
             let resolver = authorityResolver ?? SpaceHostResolver(didResolver: ClientDIDResolver(client: account.client))
@@ -576,49 +606,69 @@ public final class SpaceDetailModel {
         }
 
         let memberEntriesFetchClosure: @Sendable () async throws -> [SpaceMemberEntry] = {
-            if let listMembersTransport = listMembersTransport {
-                return try await Self.fetchAllMemberEntries(fetchPage: listMembersTransport)
-            } else {
-                return try await Self.fetchAllMemberEntries { cursor in
-                    let (responseCode, output) = try await account.client.com.atproto.memberspace.listMembers(
-                        input: ComAtprotoMemberspaceListMembers.Parameters(space: space.ref, cursor: cursor)
-                    )
-                    return (responseCode, output)
-                }
-            }
+            try await Self.fetchMemberEntries(
+                space: space,
+                account: account,
+                listMembersTransport: listMembersTransport
+            )
         }
 
-        do {
-            let fetchedRepos = try await reposFetchClosure()
-            let fetchedPolicy = await policyTask
-            guard !Task.isCancelled, loadGeneration == generation else { return }
-
-            let policyAllowsMembers: Bool
-            switch fetchedPolicy {
-            case .personal, .managed, .group:
-                policyAllowsMembers = false
-            case .memberList, .other, nil:
-                policyAllowsMembers = true
+        async let reposTask: [RepoEntry] = reposFetchClosure()
+        async let policyAndMembersTask: (policy: SpacePolicySummary?, memberEntries: Result<[SpaceMemberEntry]?, any Error>) = {
+            let fetchedPolicy: SpacePolicySummary?
+            if shouldFetchPolicy {
+                fetchedPolicy = await Self.fetchPolicySummary(
+                    space: space,
+                    account: account,
+                    getSpaceTransport: getSpaceTransport
+                )
+            } else {
+                fetchedPolicy = nil
             }
 
-            let fetchedMemberEntries: [SpaceMemberEntry]?
-            if Self.shouldFetchMembers(space: space) && policyAllowsMembers {
-                do {
-                    fetchedMemberEntries = try await memberEntriesFetchClosure()
-                } catch is CancellationError {
-                    return
-                } catch {
-                    if (error as? URLError)?.code == .cancelled || Task.isCancelled {
-                        return
-                    }
-                    if Self.isMemberListNotReadableError(error) {
-                        fetchedMemberEntries = nil
-                    } else {
-                        throw error
-                    }
+            guard !Task.isCancelled else {
+                return (fetchedPolicy, .failure(CancellationError()))
+            }
+
+            guard Self.shouldFetchMembers(space: space) && Self.policyAllowsMembers(fetchedPolicy) else {
+                return (fetchedPolicy, .success(nil))
+            }
+
+            do {
+                let entries = try await memberEntriesFetchClosure()
+                return (fetchedPolicy, .success(entries))
+            } catch is CancellationError {
+                return (fetchedPolicy, .failure(CancellationError()))
+            } catch {
+                if (error as? URLError)?.code == .cancelled || Task.isCancelled {
+                    return (fetchedPolicy, .failure(CancellationError()))
                 }
-            } else {
-                fetchedMemberEntries = nil
+                if Self.isMemberListNotReadableError(error) {
+                    return (fetchedPolicy, .success(nil))
+                }
+                return (fetchedPolicy, .failure(error))
+            }
+        }()
+
+        var didAwaitPolicyAndMembers = false
+        var resolvedPolicy: SpacePolicySummary?
+
+        do {
+            let fetchedRepos = try await reposTask
+            let (fetchedPolicy, membersResult) = await policyAndMembersTask
+            didAwaitPolicyAndMembers = true
+            resolvedPolicy = fetchedPolicy
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+
+            let fetchedMemberEntries: [SpaceMemberEntry]?
+            switch membersResult {
+            case .success(let entries):
+                fetchedMemberEntries = entries
+            case .failure(let memberError):
+                if memberError is CancellationError || (memberError as? URLError)?.code == .cancelled || Task.isCancelled {
+                    return
+                }
+                throw memberError
             }
 
             guard !Task.isCancelled, loadGeneration == generation else { return }
@@ -632,10 +682,17 @@ public final class SpaceDetailModel {
             let memberCount = fetchedMemberEntries?.count ?? -1
             spaceDetailLogger.info("Loaded space \(space.spaceType, privacy: .public)/\(space.skey, privacy: .public): policy=\(policyLabel, privacy: .public) writers=\(fetchedRepos.count, privacy: .public) members=\(memberCount, privacy: .public)")
         } catch is CancellationError {
-            _ = await policyTask
+            if !didAwaitPolicyAndMembers {
+                _ = await policyAndMembersTask
+            }
             return
         } catch {
-            let fetchedPolicy = await policyTask
+            let fetchedPolicy: SpacePolicySummary?
+            if didAwaitPolicyAndMembers {
+                fetchedPolicy = resolvedPolicy
+            } else {
+                fetchedPolicy = (await policyAndMembersTask).policy
+            }
             if (error as? URLError)?.code == .cancelled || Task.isCancelled || loadGeneration != generation {
                 return
             }
@@ -801,17 +858,16 @@ public final class SpaceDetailModel {
             self.members = nil
         }
 
-        if transport == nil || fetchRepos != nil || listMembersTransport != nil || getSpaceTransport != nil {
-            await load(
+        if transport == nil || listMembersTransport != nil || getSpaceTransport != nil {
+            await refreshPolicyAndMembers(
                 space: space,
                 account: account,
-                fetchRepos: fetchRepos,
+                fallbackPolicy: normalizedSummary,
+                shouldFetchPolicy: getSpaceTransport != nil || transport == nil,
+                shouldFetchMembersList: listMembersTransport != nil || transport == nil,
                 listMembersTransport: listMembersTransport,
                 getSpaceTransport: getSpaceTransport
             )
-            if self.policySummary == nil {
-                self.policySummary = normalizedSummary
-            }
         }
     }
 
@@ -868,14 +924,93 @@ public final class SpaceDetailModel {
             self.members = [normalizedDID]
         }
 
-        if transport == nil || fetchRepos != nil || listMembersTransport != nil || getSpaceTransport != nil {
-            await load(
+        if transport == nil || listMembersTransport != nil {
+            await refreshMembers(
                 space: space,
                 account: account,
-                fetchRepos: fetchRepos,
-                listMembersTransport: listMembersTransport,
+                listMembersTransport: listMembersTransport
+            )
+        }
+    }
+
+    private func refreshPolicyAndMembers(
+        space: SpaceItem,
+        account: AccountStore.Account,
+        fallbackPolicy: SpacePolicySummary,
+        shouldFetchPolicy: Bool,
+        shouldFetchMembersList: Bool,
+        listMembersTransport: (@Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoMemberspaceListMembers.Output?))?,
+        getSpaceTransport: (@Sendable () async throws -> (responseCode: Int, output: ComAtprotoSpaceGetSpace.Output?))?
+    ) async {
+        let generation = loadGeneration
+        let effectivePolicy: SpacePolicySummary
+        if shouldFetchPolicy && space.isOwnAuthority {
+            let fetchedPolicy = await Self.fetchPolicySummary(
+                space: space,
+                account: account,
                 getSpaceTransport: getSpaceTransport
             )
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+            effectivePolicy = fetchedPolicy ?? fallbackPolicy
+        } else {
+            effectivePolicy = fallbackPolicy
+        }
+        self.policySummary = effectivePolicy
+
+        if !Self.policyAllowsMembers(effectivePolicy) {
+            self.memberEntries = nil
+            self.members = nil
+            self.error = nil
+            self.errorState = nil
+            return
+        }
+
+        if shouldFetchMembersList && Self.shouldFetchMembers(space: space) {
+            await refreshMembers(
+                space: space,
+                account: account,
+                listMembersTransport: listMembersTransport
+            )
+        }
+    }
+
+    private func refreshMembers(
+        space: SpaceItem,
+        account: AccountStore.Account,
+        listMembersTransport: (@Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoMemberspaceListMembers.Output?))?
+    ) async {
+        guard Self.shouldFetchMembers(space: space) && Self.policyAllowsMembers(self.policySummary) else {
+            return
+        }
+        let generation = loadGeneration
+        do {
+            let fetchedMemberEntries = try await Self.fetchMemberEntries(
+                space: space,
+                account: account,
+                listMembersTransport: listMembersTransport
+            )
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+            self.memberEntries = fetchedMemberEntries
+            self.members = fetchedMemberEntries.map(\.did)
+            self.error = nil
+            self.errorState = nil
+        } catch is CancellationError {
+            return
+        } catch {
+            if (error as? URLError)?.code == .cancelled || Task.isCancelled || loadGeneration != generation {
+                return
+            }
+            if Self.isMemberListNotReadableError(error) {
+                self.memberEntries = nil
+                self.members = nil
+            } else {
+                let classified = Self.classifyError(error)
+                self.errorState = classified
+                self.error = classified.message
+                if case .tombstone = classified {
+                    await account.credentials.invalidate(space.ref)
+                }
+            }
         }
     }
 
@@ -938,12 +1073,29 @@ public final class SpaceDetailModel {
         guard (200...299).contains(responseCode) else {
             throw ATProtoXRPCError(error: "AddMemberFailed", message: "Failed with HTTP \(responseCode)", statusCode: responseCode)
         }
-        await load(
-            space: space,
-            account: account,
-            fetchRepos: fetchRepos,
-            listMembersTransport: listMembersTransport
-        )
+
+        let addedDID = did.description
+        let addedEntry = SpaceMemberEntry(did: addedDID, read: true, write: true)
+        if var entries = self.memberEntries {
+            if let existingIndex = entries.firstIndex(where: { $0.did == addedDID }) {
+                entries[existingIndex] = addedEntry
+            } else {
+                entries.append(addedEntry)
+            }
+            self.memberEntries = entries
+            self.members = entries.map(\.did)
+        } else {
+            self.memberEntries = [addedEntry]
+            self.members = [addedDID]
+        }
+
+        if transport == nil || listMembersTransport != nil {
+            await refreshMembers(
+                space: space,
+                account: account,
+                listMembersTransport: listMembersTransport
+            )
+        }
     }
 
     /// Removes a member from the space and reloads members.
@@ -964,12 +1116,24 @@ public final class SpaceDetailModel {
         guard (200...299).contains(responseCode) else {
             throw ATProtoXRPCError(error: "RemoveMemberFailed", message: "Failed with HTTP \(responseCode)", statusCode: responseCode)
         }
-        await load(
-            space: space,
-            account: account,
-            fetchRepos: fetchRepos,
-            listMembersTransport: listMembersTransport
-        )
+
+        let removedDID = didVal.description
+        if var entries = self.memberEntries {
+            entries.removeAll { $0.did == removedDID }
+            self.memberEntries = entries
+            self.members = entries.map(\.did)
+        } else if var memberDIDs = self.members {
+            memberDIDs.removeAll { $0 == removedDID }
+            self.members = memberDIDs
+        }
+
+        if transport == nil || listMembersTransport != nil {
+            await refreshMembers(
+                space: space,
+                account: account,
+                listMembersTransport: listMembersTransport
+            )
+        }
     }
 
     // MARK: - Verify Repo Pipeline

@@ -7,6 +7,7 @@ import Foundation
 @testable import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 actor TestCallTracker {
     private(set) var count: Int = 0
@@ -1033,6 +1034,227 @@ struct SpaceDetailModelTests {
         #expect(message.contains("500"))
         #expect(message.contains("Internal Server Error Occurred"))
         #expect(detailModel.error == message)
+    }
+
+    // MARK: - Concurrency & Scoped Mutation Refresh Tests
+
+    private actor OverlapBarrier {
+        private var reposStarted = false
+        private var membersStarted = false
+        private var reposContinuation: CheckedContinuation<Bool, Never>?
+
+        func waitForMembersAfterReposStarts() async -> Bool {
+            reposStarted = true
+            if membersStarted {
+                return true
+            }
+            return await withCheckedContinuation { continuation in
+                reposContinuation = continuation
+            }
+        }
+
+        func markMembersStarted() -> Bool {
+            membersStarted = true
+            let overlapped = reposStarted
+            if let continuation = reposContinuation {
+                reposContinuation = nil
+                continuation.resume(returning: overlapped)
+            }
+            return overlapped
+        }
+    }
+
+    @MainActor
+    @Test("load starts member fetch as soon as policy resolves, overlapping writer pagination")
+    func testLoadOverlapsWriterPaginationAndMemberFetch() async throws {
+        let accountDID = "did:plc:alice123"
+        let client = await ATProtoClient(baseURL: URL(string: "https://example.com")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let creds = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(id: accountDID, handle: "alice.test", client: client, credentials: creds, authMode: .cab)
+
+        let spaceItem = try SpaceItem(
+            uriString: "at:space/\(accountDID)/space.swan.drive/team",
+            accountDID: accountDID
+        )
+        let expectedRepo = RepoEntry(did: accountDID, rev: "3l3vbfz2zsk22", hash: "hash123")
+        let memberAlice = ComAtprotoMemberspaceDefs.Member(did: try DID(didString: accountDID), read: true, write: true)
+
+        let barrier = OverlapBarrier()
+        let model = SpaceDetailModel()
+
+        await model.load(
+            space: spaceItem,
+            account: account,
+            fetchRepos: {
+                let overlapped = await barrier.waitForMembersAfterReposStarts()
+                #expect(overlapped)
+                return [expectedRepo]
+            },
+            listMembersTransport: { _ in
+                _ = await barrier.markMembersStarted()
+                return (200, ComAtprotoMemberspaceListMembers.Output(cursor: nil, members: [memberAlice]))
+            },
+            getSpaceTransport: {
+                return (
+                    200,
+                    ComAtprotoSpaceGetSpace.Output(
+                        space: spaceItem.ref,
+                        policy: .comAtprotoMemberspacePolicy(ComAtprotoMemberspacePolicy(publicRead: false, publicWrite: false))
+                    )
+                )
+            }
+        )
+
+        #expect(model.repos == [expectedRepo])
+        #expect(model.members == [accountDID])
+        #expect(model.policySummary == .memberList(
+            publicRead: false,
+            publicWrite: false,
+            allowedApps: [],
+            publishPolicy: false,
+            publishMembers: false
+        ))
+        #expect(model.error == nil)
+    }
+
+    @MainActor
+    @Test("updateSpacePolicy, updateMemberPermissions, addMember, and removeMember do not repeat writer pagination")
+    func testPolicyAndMemberMutationsSkipWriterPagination() async throws {
+        let accountDID = "did:plc:alice123"
+        let bobDID = "did:plc:bob456"
+        let client = await ATProtoClient(baseURL: URL(string: "https://example.com")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let creds = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(id: accountDID, handle: "alice.test", client: client, credentials: creds, authMode: .cab)
+
+        let spaceItem = try SpaceItem(
+            uriString: "at:space/\(accountDID)/space.swan.drive/team",
+            accountDID: accountDID
+        )
+        let expectedRepo = RepoEntry(did: accountDID, rev: "3l3vbfz2zsk22", hash: "hash123")
+        let reposTracker = TestCallTracker()
+        let membersTracker = TestCallTracker()
+
+        let aliceMember = ComAtprotoMemberspaceDefs.Member(did: try DID(didString: accountDID), read: true, write: true)
+        let bobReadWrite = ComAtprotoMemberspaceDefs.Member(did: try DID(didString: bobDID), read: true, write: true)
+        let bobReadOnly = ComAtprotoMemberspaceDefs.Member(did: try DID(didString: bobDID), read: true, write: false)
+
+        let model = SpaceDetailModel()
+        await model.load(
+            space: spaceItem,
+            account: account,
+            fetchRepos: {
+                await reposTracker.record(cursor: nil)
+                return [expectedRepo]
+            },
+            listMembersTransport: { cursor in
+                await membersTracker.record(cursor: cursor)
+                return (200, ComAtprotoMemberspaceListMembers.Output(cursor: nil, members: [aliceMember]))
+            },
+            getSpaceTransport: {
+                return (
+                    200,
+                    ComAtprotoSpaceGetSpace.Output(
+                        space: spaceItem.ref,
+                        policy: .comAtprotoMemberspacePolicy(ComAtprotoMemberspacePolicy(publicRead: false, publicWrite: false))
+                    )
+                )
+            }
+        )
+        #expect(await reposTracker.count == 1)
+        #expect(model.repos == [expectedRepo])
+
+        let failIfReposCalled: @Sendable () async throws -> [RepoEntry] = {
+            await reposTracker.record(cursor: "unexpected")
+            return []
+        }
+
+        // 1. updateSpacePolicy
+        try await model.updateSpacePolicy(
+            space: spaceItem,
+            policy: .memberList(publicRead: true, publicWrite: false, allowedApps: [], publishPolicy: true, publishMembers: false),
+            account: account,
+            transport: { _ in 200 },
+            fetchRepos: failIfReposCalled,
+            listMembersTransport: { cursor in
+                await membersTracker.record(cursor: cursor)
+                return (200, ComAtprotoMemberspaceListMembers.Output(cursor: nil, members: [aliceMember]))
+            },
+            getSpaceTransport: {
+                return (
+                    200,
+                    ComAtprotoSpaceGetSpace.Output(
+                        space: spaceItem.ref,
+                        policy: .comAtprotoMemberspacePolicy(
+                            ComAtprotoMemberspacePolicy(publicRead: true, publicWrite: false, publishPolicy: true, publishMembers: false)
+                        )
+                    )
+                )
+            }
+        )
+        #expect(await reposTracker.count == 1)
+        #expect(model.repos == [expectedRepo])
+        #expect(model.policySummary == .memberList(
+            publicRead: true,
+            publicWrite: false,
+            allowedApps: [],
+            publishPolicy: true,
+            publishMembers: false
+        ))
+
+        // 2. addMember
+        try await model.addMember(
+            identifier: bobDID,
+            space: spaceItem,
+            account: account,
+            transport: { _ in 200 },
+            fetchRepos: failIfReposCalled,
+            listMembersTransport: { cursor in
+                await membersTracker.record(cursor: cursor)
+                return (200, ComAtprotoMemberspaceListMembers.Output(cursor: nil, members: [aliceMember, bobReadWrite]))
+            }
+        )
+        #expect(await reposTracker.count == 1)
+        #expect(model.repos == [expectedRepo])
+        #expect(model.members == [accountDID, bobDID])
+
+        // 3. updateMemberPermissions
+        try await model.updateMemberPermissions(
+            did: bobDID,
+            read: true,
+            write: false,
+            space: spaceItem,
+            account: account,
+            transport: { _ in 200 },
+            fetchRepos: failIfReposCalled,
+            listMembersTransport: { cursor in
+                await membersTracker.record(cursor: cursor)
+                return (200, ComAtprotoMemberspaceListMembers.Output(cursor: nil, members: [aliceMember, bobReadOnly]))
+            }
+        )
+        #expect(await reposTracker.count == 1)
+        #expect(model.repos == [expectedRepo])
+        #expect(model.memberEntries == [
+            SpaceMemberEntry(did: accountDID, read: true, write: true),
+            SpaceMemberEntry(did: bobDID, read: true, write: false)
+        ])
+
+        // 4. removeMember
+        try await model.removeMember(
+            did: bobDID,
+            space: spaceItem,
+            account: account,
+            transport: { _ in 200 },
+            fetchRepos: failIfReposCalled,
+            listMembersTransport: { cursor in
+                await membersTracker.record(cursor: cursor)
+                return (200, ComAtprotoMemberspaceListMembers.Output(cursor: nil, members: [aliceMember]))
+            }
+        )
+        #expect(await reposTracker.count == 1)
+        #expect(model.repos == [expectedRepo])
+        #expect(model.members == [accountDID])
     }
 
 }
