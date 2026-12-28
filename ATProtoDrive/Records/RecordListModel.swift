@@ -173,7 +173,18 @@ public enum BlobFileHelper {
         guard isSafeSingleComponent(cid) else {
             throw BlobFileHelperError.invalidFilenameComponent(cid)
         }
-        let filename = suggestedFilename(cid: cid, mimeType: mimeType)
+        let normalizedMIME = BlobPayloadService.normalizedMIMEType(mimeType)
+        guard let normalizedMIME, BlobPayloadService.isSafePreviewFormat(mimeType: normalizedMIME) else {
+            throw BlobPayloadError.activeFormatDownloadOnly(mimeType: normalizedMIME ?? "unknown")
+        }
+
+        let filename: String
+        if let ext = BlobPayloadService.safePreviewFileExtension(forMIMEType: normalizedMIME),
+           isSafeExtension(ext) {
+            filename = "\(cid).\(ext)"
+        } else {
+            filename = cid
+        }
         guard !filename.isEmpty,
               filename != ".",
               filename != "..",
@@ -184,7 +195,24 @@ public enum BlobFileHelper {
             throw BlobFileHelperError.invalidFilenameComponent(filename)
         }
 
-        let canonicalDirectory = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let inputCanonicalDirectory = directory.standardizedFileURL.resolvingSymlinksInPath()
+        let standardizedPath = normalizedDirectoryPath(inputCanonicalDirectory)
+        let defaultTempPath = normalizedDirectoryPath(
+            FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath()
+        )
+        let isSharedTemp = standardizedPath == "/tmp"
+            || standardizedPath == "/private/tmp"
+            || standardizedPath == defaultTempPath
+
+        let targetDirectory: URL
+        if isSharedTemp {
+            targetDirectory = BlobPayloadService.defaultPreviewRootDirectory
+            try PrivateFileStorage.createPrivateDirectory(at: targetDirectory, withIntermediateDirectories: true)
+        } else {
+            targetDirectory = inputCanonicalDirectory
+        }
+
+        let canonicalDirectory = targetDirectory.standardizedFileURL.resolvingSymlinksInPath()
         let candidateURL = canonicalDirectory.appendingPathComponent(filename, isDirectory: false)
         if (try? FileManager.default.destinationOfSymbolicLink(atPath: candidateURL.path)) != nil {
             throw BlobFileHelperError.destinationOutsideDirectory(candidateURL.path)
@@ -198,26 +226,20 @@ public enum BlobFileHelper {
             throw BlobFileHelperError.destinationOutsideDirectory(canonicalFileURL.path)
         }
 
-        let standardizedPath = normalizedDirectoryPath(canonicalDirectory)
-        let defaultTempPath = normalizedDirectoryPath(
-            FileManager.default.temporaryDirectory.standardizedFileURL.resolvingSymlinksInPath()
-        )
-        let isSharedTemp = standardizedPath == "/tmp"
-            || standardizedPath == "/private/tmp"
-            || standardizedPath == defaultTempPath
-        try PrivateFileStorage.writePrivateFile(data, to: canonicalFileURL, hardenDirectory: !isSharedTemp)
+        try PrivateFileStorage.writePrivateFile(data, to: canonicalFileURL, hardenDirectory: true)
+        do {
+            try BlobPayloadService.applyQuarantineAttribute(to: canonicalFileURL)
+        } catch {
+            try? FileManager.default.removeItem(at: canonicalFileURL)
+            throw error
+        }
         return canonicalFileURL
     }
 
-    /// Atomically writes blob data to a user-selected target URL while properly managing security-scoped resource access.
+    /// Atomically writes blob data to a user-selected target URL while properly managing
+    /// security-scoped resource access and enforcing fail-closed `com.apple.quarantine`.
     public static func saveBlobData(_ data: Data, to targetURL: URL) throws {
-        let didStartAccessing = targetURL.startAccessingSecurityScopedResource()
-        defer {
-            if didStartAccessing {
-                targetURL.stopAccessingSecurityScopedResource()
-            }
-        }
-        try data.write(to: targetURL, options: .atomic)
+        try BlobPayloadService.writeVerifiedDataAtomically(data, to: targetURL)
     }
 }
 
@@ -551,7 +573,8 @@ public enum RecordMenuDescriptors {
         onDownload: (@MainActor @Sendable () -> Void)? = nil,
         onQuickLook: (@MainActor @Sendable () -> Void)? = nil
     ) -> [ContextMenuItem] {
-        [
+        let isDownloadOnly = BlobPayloadService.isKnownDownloadOnlyFormat(mimeType: blob.mimeType)
+        return [
             ContextMenuItem(
                 id: "downloadBlob",
                 title: "Download…",
@@ -563,7 +586,7 @@ public enum RecordMenuDescriptors {
                 id: "quickLookBlob",
                 title: "Quick Look",
                 systemImage: "eye",
-                isEnabled: hasAccount,
+                isEnabled: hasAccount && !isDownloadOnly,
                 action: { onQuickLook?() }
             ),
             ContextMenuItem(
@@ -682,6 +705,14 @@ public final class RecordListModel {
     public private(set) var error: String?
     public private(set) var errorState: ErrorState?
     private var loadGeneration: Int = 0
+    private var mutationVersion: Int = 0
+    private var activeLoadGeneration: Int?
+    private var pendingLoadMutations: [PendingLoadMutation] = []
+
+    private enum PendingLoadMutation {
+        case upsert(RecordRow)
+        case remove(uri: String, collection: String, rkey: String)
+    }
 
     public var sortOrder: [KeyPathComparator<RecordRow>] = [
         KeyPathComparator(\.collection, order: .forward),
@@ -714,8 +745,84 @@ public final class RecordListModel {
         }
     }
 
+    private struct SortOrderBox: @unchecked Sendable {
+        let comparators: [KeyPathComparator<RecordRow>]
+    }
+
     private func applySorting() {
         rows.sort(using: sortOrder)
+    }
+
+    private static func applyMutation(_ mutation: PendingLoadMutation, to rows: inout [RecordRow]) {
+        switch mutation {
+        case .upsert(let row):
+            if let existingIndex = rows.firstIndex(where: {
+                $0.uri == row.uri || ($0.collection == row.collection && $0.rkey == row.rkey)
+            }) {
+                rows[existingIndex] = row
+            } else {
+                rows.append(row)
+            }
+        case .remove(let uri, let collection, let rkey):
+            rows.removeAll {
+                $0.uri == uri || ($0.collection == collection && $0.rkey == rkey)
+            }
+        }
+    }
+
+    @discardableResult
+    private func applyIncrementalMutation(_ mutation: PendingLoadMutation) -> Int {
+        mutationVersion &+= 1
+        let version = mutationVersion
+        Self.applyMutation(mutation, to: &rows)
+        if case .upsert = mutation {
+            applySorting()
+        }
+        if activeLoadGeneration != nil {
+            pendingLoadMutations.append(mutation)
+        }
+        commit = nil
+        error = nil
+        errorState = nil
+        return version
+    }
+
+    private func refreshLatestCommit(
+        space: SpaceItem,
+        repo: RepoEntry,
+        account: AccountStore.Account,
+        expectedVersion: Int,
+        hasInjectedTransport: Bool,
+        clientGetLatestCommit: (@Sendable () async throws -> (responseCode: Int, output: ComAtprotoSpaceGetLatestCommit.Output?))?
+    ) async {
+        guard clientGetLatestCommit != nil || !hasInjectedTransport else {
+            return
+        }
+        let getCommitClosure: @Sendable () async throws -> (responseCode: Int, output: ComAtprotoSpaceGetLatestCommit.Output?) = clientGetLatestCommit ?? {
+            let repoDIDObj = try DID(didString: repo.did)
+            let (responseCode, output) = try await account.client.com.atproto.space.getLatestCommit(
+                input: ComAtprotoSpaceGetLatestCommit.Parameters(
+                    space: space.ref,
+                    repo: repoDIDObj
+                )
+            )
+            return (responseCode, output)
+        }
+
+        do {
+            let (responseCode, commitOutput) = try await getCommitClosure()
+            guard !Task.isCancelled, mutationVersion == expectedVersion else { return }
+            guard (200...299).contains(responseCode), let commitObj = commitOutput?.commit else {
+                self.commit = nil
+                return
+            }
+            let hashStr = commitObj.data.data.base64EncodedString()
+            self.commit = (rev: commitObj.rev.description, hash: hashStr)
+        } catch {
+            if !Task.isCancelled, mutationVersion == expectedVersion {
+                self.commit = nil
+            }
+        }
     }
     // MARK: - Validation & Write Pipelines
 
@@ -881,9 +988,7 @@ public final class RecordListModel {
 
     /// Formats a `Blob` into standard pretty-printed ATProto JSON.
     nonisolated public static func formatBlobRefJSON(blob: Blob) -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        if let data = try? encoder.encode(blob), let string = String(data: data, encoding: .utf8) {
+        if let data = try? prettyJSONEncoder.encode(blob), let string = String(data: data, encoding: .utf8) {
             return string
         }
         if let link = blob.ref?.cid.description {
@@ -937,12 +1042,16 @@ public final class RecordListModel {
 
     // MARK: - Pure Static Helpers
 
+    private nonisolated(unsafe) static let prettyJSONEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return encoder
+    }()
+
     /// Formats an `ATProtocolUnknown` into a pretty-printed JSON string.
     nonisolated public static func formatPrettyJSON(from container: ATProtocolUnknown?) -> String {
         guard let container = container else { return "{}" }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        if let data = try? encoder.encode(container),
+        if let data = try? prettyJSONEncoder.encode(container),
            let string = String(data: data, encoding: .utf8) {
             return string
         }
@@ -951,6 +1060,14 @@ public final class RecordListModel {
 
     /// Extracts rich `BlobRefEntry` structures from a container where `$type` or type indicates blob.
     nonisolated public static func extractBlobEntries(from container: ATProtocolUnknown?) -> [BlobRefEntry] {
+        extractBlobEntries(from: container, toData: { try $0.toData() }, onJSONFallback: nil)
+    }
+
+    nonisolated internal static func extractBlobEntries(
+        from container: ATProtocolUnknown?,
+        toData: (ATProtocolUnknown) throws -> ATProtoData,
+        onJSONFallback: (() -> Void)?
+    ) -> [BlobRefEntry] {
         guard let container = container else { return [] }
         var entries: [BlobRefEntry] = []
 
@@ -996,12 +1113,15 @@ public final class RecordListModel {
             }
         }
 
-        if let data = try? container.toData() { traverse(data) }
-
-        if entries.isEmpty,
-           let encoder = try? JSONEncoder().encode(container),
-           let jsonObject = try? JSONSerialization.jsonObject(with: encoder) {
-            entries = extractBlobEntriesFromJSONObject(jsonObject)
+        do {
+            let data = try toData(container)
+            traverse(data)
+        } catch {
+            onJSONFallback?()
+            if let encoded = try? prettyJSONEncoder.encode(container),
+               let jsonObject = try? JSONSerialization.jsonObject(with: encoded) {
+                entries = extractBlobEntriesFromJSONObject(jsonObject)
+            }
         }
 
         // Deduplicate entries by CID while preserving first encountered metadata
@@ -1066,28 +1186,46 @@ public final class RecordListModel {
         return "\(space.uriString())/\(repoDID)/\(collection)/\(rkey)"
     }
 
+    nonisolated private static func makeRecordRow(
+        space: SpaceRef,
+        repoDID: String,
+        collection: String,
+        rkey: String,
+        cid: String,
+        value: ATProtocolUnknown?
+    ) -> RecordRow {
+        let uri = makeRecordURI(
+            space: space,
+            repoDID: repoDID,
+            collection: collection,
+            rkey: rkey
+        )
+        let json = formatPrettyJSON(from: value)
+        let blobEntries = extractBlobEntries(from: value)
+
+        return RecordRow(
+            uri: uri,
+            collection: collection,
+            rkey: rkey,
+            cid: cid,
+            json: json,
+            blobEntries: blobEntries
+        )
+    }
+
     /// Maps a `ComAtprotoSpaceListRecords.Record` to a UI `RecordRow`.
     nonisolated public static func mapRecordRow(
         from record: ComAtprotoSpaceListRecords.Record,
         space: SpaceRef,
         repoDID: String
     ) -> RecordRow {
-        let uri = makeRecordURI(
+        makeRecordRow(
             space: space,
             repoDID: repoDID,
             collection: record.collection.description,
-            rkey: record.rkey.description
-        )
-        let json = formatPrettyJSON(from: record.value)
-        let blobEntries = extractBlobEntries(from: record.value)
-
-        return RecordRow(
-            uri: uri,
-            collection: record.collection.description,
             rkey: record.rkey.description,
             cid: record.cid.description,
-            json: json,
-            blobEntries: blobEntries
+            value: record.value
         )
     }
 
@@ -1181,26 +1319,40 @@ public final class RecordListModel {
         return components.url
     }
 
-    /// Pure pipeline helper that decides and executes the own-vs-foreign repo path for blob retrieval:
+    /// Verified blob payload and normalized HTTP `Content-Type` metadata (when returned by the PDS).
+    public struct RecordBlobResult: Equatable, Sendable {
+        public let data: Data
+        public let contentType: String?
+        public let verification: BlobVerificationResult
+
+        public init(data: Data, contentType: String?, verification: BlobVerificationResult) {
+            self.data = data
+            self.contentType = contentType
+            self.verification = verification
+        }
+    }
+
+    /// Pure pipeline helper that decides and executes the own-vs-foreign repo path for blob retrieval,
+    /// propagating verified HTTP `Content-Type` metadata when available from the PDS response:
     /// - Validates `cid` as a canonical raw CIDv1 SHA-256 before performing any network fetch
     /// - Own repo: uses `clientGetBlob`
     /// - Foreign repo: uses `resolveDIDToPDS` + MAC-verified `credentialGet`
     /// - Verifies returned bytes against `cid` via `BlobPayloadService.verify`
-    nonisolated public static func getBlobPipeline(
+    nonisolated public static func getBlobWithMetadataPipeline(
         space: SpaceItem,
         repo: RepoEntry,
         cid: String,
         accountDID: String,
-        clientGetBlob: @Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?),
+        clientGetBlob: @Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?, contentType: String?),
         resolveDIDToPDS: @Sendable (_ did: String) async throws -> URL,
-        credentialGet: @Sendable (_ url: URL, _ space: SpaceRef) async throws -> (responseCode: Int, data: Data)
-    ) async throws -> Data {
+        credentialGet: @Sendable (_ url: URL, _ space: SpaceRef) async throws -> (responseCode: Int, data: Data, contentType: String?)
+    ) async throws -> RecordBlobResult {
         _ = try BlobPayloadService.extractRawSHA256Digest(from: cid)
 
         let isOwnRepo = (repo.did == accountDID)
 
         if isOwnRepo {
-            let (responseCode, data) = try await clientGetBlob(cid)
+            let (responseCode, data, contentType) = try await clientGetBlob(cid)
             guard (200...299).contains(responseCode) else {
                 if let data = data, let genericError = ATProtoErrorParser.parseGeneric(data: data, statusCode: responseCode) {
                     throw genericError
@@ -1218,8 +1370,12 @@ public final class RecordListModel {
                     statusCode: responseCode
                 )
             }
-            _ = try BlobPayloadService.verify(data: data, expectedCID: cid)
-            return data
+            let verification = try BlobPayloadService.verify(data: data, expectedCID: cid)
+            return RecordBlobResult(
+                data: data,
+                contentType: BlobPayloadService.normalizedMIMEType(contentType),
+                verification: verification
+            )
         } else {
             let pdsURL = try await resolveDIDToPDS(repo.did)
             guard let blobURL = makeGetBlobURL(
@@ -1230,7 +1386,7 @@ public final class RecordListModel {
             ) else {
                 throw SpaceHostResolutionError.invalidDID(repo.did)
             }
-            let (responseCode, data) = try await credentialGet(blobURL, space.ref)
+            let (responseCode, data, contentType) = try await credentialGet(blobURL, space.ref)
             guard (200...299).contains(responseCode) else {
                 if let genericError = ATProtoErrorParser.parseGeneric(data: data, statusCode: responseCode) {
                     throw genericError
@@ -1241,9 +1397,45 @@ public final class RecordListModel {
                     statusCode: responseCode
                 )
             }
-            _ = try BlobPayloadService.verify(data: data, expectedCID: cid)
-            return data
+            let verification = try BlobPayloadService.verify(data: data, expectedCID: cid)
+            return RecordBlobResult(
+                data: data,
+                contentType: BlobPayloadService.normalizedMIMEType(contentType),
+                verification: verification
+            )
         }
+    }
+
+    /// Pure pipeline helper that decides and executes the own-vs-foreign repo path for blob retrieval:
+    /// - Validates `cid` as a canonical raw CIDv1 SHA-256 before performing any network fetch
+    /// - Own repo: uses `clientGetBlob`
+    /// - Foreign repo: uses `resolveDIDToPDS` + MAC-verified `credentialGet`
+    /// - Verifies returned bytes against `cid` via `BlobPayloadService.verify`
+    nonisolated public static func getBlobPipeline(
+        space: SpaceItem,
+        repo: RepoEntry,
+        cid: String,
+        accountDID: String,
+        clientGetBlob: @Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?),
+        resolveDIDToPDS: @Sendable (_ did: String) async throws -> URL,
+        credentialGet: @Sendable (_ url: URL, _ space: SpaceRef) async throws -> (responseCode: Int, data: Data)
+    ) async throws -> Data {
+        let result = try await getBlobWithMetadataPipeline(
+            space: space,
+            repo: repo,
+            cid: cid,
+            accountDID: accountDID,
+            clientGetBlob: { blobCID in
+                let (code, data) = try await clientGetBlob(blobCID)
+                return (code, data, nil)
+            },
+            resolveDIDToPDS: resolveDIDToPDS,
+            credentialGet: { url, spaceRef in
+                let (code, data) = try await credentialGet(url, spaceRef)
+                return (code, data, nil)
+            }
+        )
+        return result.data
     }
 
 
@@ -1489,7 +1681,10 @@ public final class RecordListModel {
         onInvalidateSpace: (@Sendable (SpaceRef) async -> Void)? = nil
     ) async {
         loadGeneration &+= 1
+        mutationVersion &+= 1
         let generation = loadGeneration
+        activeLoadGeneration = generation
+        pendingLoadMutations = []
         isLoading = true
         error = nil
         errorState = nil
@@ -1498,6 +1693,8 @@ public final class RecordListModel {
         defer {
             if loadGeneration == generation {
                 isLoading = false
+                activeLoadGeneration = nil
+                pendingLoadMutations = []
             }
         }
 
@@ -1514,19 +1711,57 @@ public final class RecordListModel {
 
             guard !Task.isCancelled, loadGeneration == generation else { return }
 
-            let mappedRows = fetchedRecords.map {
-                Self.mapRecordRow(from: $0, space: space.ref, repoDID: repo.did)
+            let spaceRef = space.ref
+            let repoDID = repo.did
+            let initialSortOrder = self.sortOrder
+            let sortBox = SortOrderBox(comparators: initialSortOrder)
+
+            let mappingTask = Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                var mapped: [RecordRow] = []
+                mapped.reserveCapacity(fetchedRecords.count)
+                for record in fetchedRecords {
+                    try Task.checkCancellation()
+                    mapped.append(Self.mapRecordRow(from: record, space: spaceRef, repoDID: repoDID))
+                }
+                try Task.checkCancellation()
+                mapped.sort(using: sortBox.comparators)
+                return mapped
+            }
+            let mappedRows = try await withTaskCancellationHandler {
+                try await mappingTask.value
+            } onCancel: {
+                mappingTask.cancel()
             }
 
-            self.rows = mappedRows
-            self.commit = fetchedCommit
-            self.applySorting()
+            guard !Task.isCancelled, loadGeneration == generation else { return }
+
+            let mutationsDuringLoad = pendingLoadMutations
+            pendingLoadMutations = []
+
+            if mutationsDuringLoad.isEmpty {
+                self.rows = mappedRows
+                self.commit = fetchedCommit
+                if self.sortOrder != initialSortOrder {
+                    self.applySorting()
+                }
+            } else {
+                var reconciledRows = mappedRows
+                for mutation in mutationsDuringLoad {
+                    Self.applyMutation(mutation, to: &reconciledRows)
+                }
+                reconciledRows.sort(using: self.sortOrder)
+                self.rows = reconciledRows
+            }
             self.error = nil
             self.errorState = nil
         } catch is CancellationError {
             return
         } catch {
             if (error as? URLError)?.code == .cancelled || Task.isCancelled || loadGeneration != generation {
+                return
+            }
+            if !pendingLoadMutations.isEmpty {
                 return
             }
             let classified = Self.classifyError(error)
@@ -1620,13 +1855,43 @@ public final class RecordListModel {
         guard let output else {
             throw ATProtoXRPCError(error: "EmptyResponse", message: "No response body", statusCode: responseCode)
         }
-        await load(
-            space: space,
-            repo: repo,
-            account: account,
-            clientListRecords: clientListRecords,
-            clientGetLatestCommit: clientGetLatestCommit
-        )
+        let resolvedRKey: String?
+        if let serverRKey = output.uri.recordKey, !serverRKey.isEmpty {
+            resolvedRKey = serverRKey
+        } else if let requestedRKey = input.rkey?.description, !requestedRKey.isEmpty {
+            resolvedRKey = requestedRKey
+        } else {
+            resolvedRKey = nil
+        }
+        let resolvedCollection = input.collection.description
+        let resolvedCID = output.cid.description
+        if let resolvedRKey, !resolvedCollection.isEmpty, !resolvedCID.isEmpty {
+            let row = Self.makeRecordRow(
+                space: space.ref,
+                repoDID: repo.did,
+                collection: resolvedCollection,
+                rkey: resolvedRKey,
+                cid: resolvedCID,
+                value: input.record
+            )
+            let version = applyIncrementalMutation(.upsert(row))
+            await refreshLatestCommit(
+                space: space,
+                repo: repo,
+                account: account,
+                expectedVersion: version,
+                hasInjectedTransport: transport != nil,
+                clientGetLatestCommit: clientGetLatestCommit
+            )
+        } else {
+            await load(
+                space: space,
+                repo: repo,
+                account: account,
+                clientListRecords: clientListRecords,
+                clientGetLatestCommit: clientGetLatestCommit
+            )
+        }
         return output
     }
 
@@ -1659,13 +1924,41 @@ public final class RecordListModel {
         guard let output else {
             throw ATProtoXRPCError(error: "EmptyResponse", message: "No response body", statusCode: responseCode)
         }
-        await load(
-            space: space,
-            repo: repo,
-            account: account,
-            clientListRecords: clientListRecords,
-            clientGetLatestCommit: clientGetLatestCommit
-        )
+        let resolvedRKey: String
+        if let serverRKey = output.uri.recordKey, !serverRKey.isEmpty {
+            resolvedRKey = serverRKey
+        } else {
+            resolvedRKey = input.rkey.description
+        }
+        let resolvedCollection = input.collection.description
+        let resolvedCID = output.cid.description
+        if !resolvedRKey.isEmpty, !resolvedCollection.isEmpty, !resolvedCID.isEmpty {
+            let row = Self.makeRecordRow(
+                space: space.ref,
+                repoDID: repo.did,
+                collection: resolvedCollection,
+                rkey: resolvedRKey,
+                cid: resolvedCID,
+                value: input.record
+            )
+            let version = applyIncrementalMutation(.upsert(row))
+            await refreshLatestCommit(
+                space: space,
+                repo: repo,
+                account: account,
+                expectedVersion: version,
+                hasInjectedTransport: transport != nil,
+                clientGetLatestCommit: clientGetLatestCommit
+            )
+        } else {
+            await load(
+                space: space,
+                repo: repo,
+                account: account,
+                clientListRecords: clientListRecords,
+                clientGetLatestCommit: clientGetLatestCommit
+            )
+        }
         return output
     }
 
@@ -1696,11 +1989,23 @@ public final class RecordListModel {
         guard let output else {
             throw ATProtoXRPCError(error: "EmptyResponse", message: "No response body", statusCode: responseCode)
         }
-        await load(
+        let resolvedCollection = input.collection.description
+        let resolvedRKey = input.rkey.description
+        let targetURI = Self.makeRecordURI(
+            space: space.ref,
+            repoDID: repo.did,
+            collection: resolvedCollection,
+            rkey: resolvedRKey
+        )
+        let version = applyIncrementalMutation(
+            .remove(uri: targetURI, collection: resolvedCollection, rkey: resolvedRKey)
+        )
+        await refreshLatestCommit(
             space: space,
             repo: repo,
             account: account,
-            clientListRecords: clientListRecords,
+            expectedVersion: version,
+            hasInjectedTransport: transport != nil,
             clientGetLatestCommit: clientGetLatestCommit
         )
         return output
@@ -1726,14 +2031,14 @@ public final class RecordListModel {
     /// raised limits while bounding one in-memory download.
     nonisolated static let spaceBlobLimit = SpaceSTAR.defaultMaximumArchiveBytes
 
-    public func getBlob(
+    public func getBlobWithMetadata(
         space: SpaceItem,
         repo: RepoEntry,
         cid: String,
         account: AccountStore.Account,
-        clientGetBlob: (@Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?))? = nil
-    ) async throws -> Data {
-        let executeClientGetBlob: @Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?) = clientGetBlob ?? { blobCID in
+        clientGetBlob: (@Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?, contentType: String?))? = nil
+    ) async throws -> RecordBlobResult {
+        let executeClientGetBlob: @Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?, contentType: String?) = clientGetBlob ?? { blobCID in
             let repoDIDObj = try DID(didString: repo.did)
             let cidObj = CIDString(try CID.parse(blobCID))
             let limits = NetworkResponseLimits(maximumWireBytes: Self.spaceBlobLimit, maximumDecodedBytes: Self.spaceBlobLimit)
@@ -1746,10 +2051,10 @@ public final class RecordListModel {
                     )
                 )
             }
-            return (responseCode, output?.data)
+            return (responseCode, output?.data, nil)
         }
 
-        return try await Self.getBlobPipeline(
+        return try await Self.getBlobWithMetadataPipeline(
             space: space,
             repo: repo,
             cid: cid,
@@ -1764,8 +2069,38 @@ public final class RecordListModel {
                     space: spaceRef,
                     maximumBlobBytes: Self.spaceBlobLimit
                 )
-                return (response.statusCode, data)
+                return (
+                    response.statusCode,
+                    data,
+                    response.value(forHTTPHeaderField: "Content-Type")
+                )
             }
         )
+    }
+
+    public func getBlob(
+        space: SpaceItem,
+        repo: RepoEntry,
+        cid: String,
+        account: AccountStore.Account,
+        clientGetBlob: (@Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?))? = nil
+    ) async throws -> Data {
+        let wrappedClientGetBlob: (@Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?, contentType: String?))?
+        if let handler = clientGetBlob {
+            wrappedClientGetBlob = { @Sendable (blobCID: String) async throws -> (responseCode: Int, data: Data?, contentType: String?) in
+                let (code, data) = try await handler(blobCID)
+                return (responseCode: code, data: data, contentType: nil)
+            }
+        } else {
+            wrappedClientGetBlob = nil
+        }
+        let result = try await getBlobWithMetadata(
+            space: space,
+            repo: repo,
+            cid: cid,
+            account: account,
+            clientGetBlob: wrappedClientGetBlob
+        )
+        return result.data
     }
 }

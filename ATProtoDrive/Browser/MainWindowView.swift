@@ -222,7 +222,12 @@ private struct BrowserLocationPicker: View {
     @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
 
     var body: some View {
-        let accounts = accountStore.accounts.map { SidebarAccountSummary(did: $0.id, handle: $0.handle) }
+        let connected = accountStore.accounts.map { SidebarAccountSummary(did: $0.id, handle: $0.handle) }
+        let connectedIDs = Set(connected.map(\.did))
+        let reconnectRequired = accountStore.reconnectRequiredAccounts
+            .filter { !connectedIDs.contains($0.id) }
+            .map { SidebarAccountSummary(did: $0.id, handle: $0.handle, needsReconnect: true) }
+        let accounts = connected + reconnectRequired
         let locations = DriveSidebarProjection.rows(
             accounts: accounts,
             openedRepositories: session.openedPublicRepositories + recentRepositoryStore.entries,
