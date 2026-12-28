@@ -60,7 +60,7 @@ struct DriveEncryptionSheet: View {
                 upgradeView
             }
 
-            if let error = model.problem {
+            if let error = model.sheetProblem {
                 Text(error)
                     .font(.callout)
                     .foregroundStyle(.red)
@@ -135,7 +135,7 @@ struct DriveEncryptionSheet: View {
             hasStoredKeychainCode = try await model.storedRecoveryCode() != nil
         } catch {
             hasStoredKeychainCode = false
-            model.problem = DriveBrowser.describe(error)
+            model.recordError(DriveBrowser.describe(error), in: .sheet)
         }
     }
 
@@ -265,13 +265,13 @@ struct DriveEncryptionSheet: View {
                 Button("Reveal Recovery Code", systemImage: "key") {
                     Task {
                         do {
-                            model.problem = nil
+                            model.clearError(for: .sheet)
                             revealedCode = try await model.storedRecoveryCode()
                             showingVerify = false
                             verifyCode.clear()
                             verificationStatus = nil
                         } catch {
-                            model.problem = DriveBrowser.describe(error)
+                            model.recordError(DriveBrowser.describe(error), in: .sheet)
                         }
                     }
                 }
@@ -385,7 +385,7 @@ struct DriveEncryptionSheet: View {
                     guard let parsed = LabyrinthRecoveryCode.parse(raw),
                           let challenge = LabyrinthRecoveryVerificationChallenge(code: parsed)
                     else {
-                        model.problem = DriveBrowser.describe(DriveError.invalidCode)
+                        model.recordError(DriveBrowser.describe(DriveError.invalidCode), in: .sheet)
                         return
                     }
                     pendingCode = parsed
@@ -394,7 +394,7 @@ struct DriveEncryptionSheet: View {
                     pendingSecondAnswer = ""
                     pendingHasRecordedCard = false
                 } catch {
-                    model.problem = DriveBrowser.describe(error)
+                    model.recordError(DriveBrowser.describe(error), in: .sheet)
                 }
             }
             .buttonStyle(.borderedProminent)

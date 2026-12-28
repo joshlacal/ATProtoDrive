@@ -42,7 +42,7 @@ struct DriveComparisonCanvas: View {
         VStack(spacing: 0) {
             headerBar
             hairlineHorizontal
-            if let problem = model.problem {
+            if let problem = model.sheetProblem {
                 inlineBanner(problem, tint: .red, symbol: "exclamationmark.triangle.fill")
                 hairlineHorizontal
             }
@@ -768,7 +768,7 @@ struct DriveComparisonCanvas: View {
             Image(systemName: symbol).foregroundStyle(tint)
             Text(message).font(.callout).textSelection(.enabled)
             Spacer()
-            Button("Dismiss", systemImage: "xmark") { model.problem = nil }
+            Button("Dismiss", systemImage: "xmark") { model.clearError(for: .sheet) }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.plain)
         }

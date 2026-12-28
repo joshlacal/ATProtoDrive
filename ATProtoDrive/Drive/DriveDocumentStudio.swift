@@ -476,7 +476,7 @@ struct DriveDocumentStudio: View {
                 Divider()
             }
 
-            if let problem = draft.validation ?? model.problem {
+            if let problem = draft.validation ?? model.studioProblem {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
@@ -486,12 +486,19 @@ struct DriveDocumentStudio: View {
                         .textSelection(.enabled)
                         .lineLimit(2)
                     Spacer(minLength: 0)
-                    if !model.readOnly && model.problem != nil && draft.item != nil {
+                    if !model.readOnly && model.studioSaveFailed && draft.item != nil {
                         Button("Save as Copy") {
                             model.saveTextCopy(draft.text, name: draft.name)
                         }
                         .controlSize(.small)
                         .disabled(draft.validation != nil || model.busy != nil)
+                    }
+                    if draft.validation == nil && model.studioProblem != nil {
+                        Button("Dismiss", systemImage: "xmark") {
+                            model.clearError(for: .studio(saveFailure: false))
+                        }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -609,7 +616,7 @@ struct DriveDocumentStudio: View {
                     .focused($focus, equals: .name)
                     .accessibilityLabel("Document name")
                     .task(id: nameInput) {
-                        await names.update(nameInput, catalog: model.catalog, folder: model.query.folder)
+                        await names.update(nameInput, catalog: model.catalog, folder: draft.targetFolder)
                     }
                     .onSubmit { focus = .body }
             }
@@ -676,22 +683,13 @@ struct DriveDocumentStudio: View {
 
             if !model.readOnly && draft.item != nil && draft.changed {
                 Button("Revert") {
-                    draft.revert()
-                    model.problem = nil
+                    model.requestRevertDraft()
                 }
                 .controlSize(.small)
                 .help("Discard unsaved edits and revert to the last saved version")
             }
 
             if !model.readOnly {
-                if model.problem != nil && draft.item != nil {
-                    Button("Save as Copy") {
-                        model.saveTextCopy(draft.text, name: draft.name)
-                    }
-                    .controlSize(.small)
-                    .disabled(draft.validation != nil)
-                }
-
                 Button(draft.item == nil ? "Create" : "Save Version") {
                     model.saveText(draft.text, name: draft.filename, id: draft.item?.id)
                 }

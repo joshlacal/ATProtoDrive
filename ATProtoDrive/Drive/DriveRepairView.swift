@@ -21,7 +21,7 @@ struct DriveRepairView: View {
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            if let error = model.problem { Text(error).foregroundStyle(.red).textSelection(.enabled).lineLimit(4) }
+            if let error = model.sheetProblem { Text(error).foregroundStyle(.red).textSelection(.enabled).lineLimit(4) }
             HStack {
                 if let busy = model.busyLabel ?? model.busy { ProgressView(busy).controlSize(.small) }
                 Spacer()

@@ -116,7 +116,7 @@ struct DriveOfflineSheet: View {
                 .font(.callout)
                 .foregroundStyle(.red)
         }
-        if let problem = model.problem {
+        if let problem = model.sheetProblem {
             Text(problem)
                 .font(.callout)
                 .foregroundStyle(.red)

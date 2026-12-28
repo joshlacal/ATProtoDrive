@@ -54,11 +54,28 @@ extension DriveWorkspace {
 
     func open(_ item: DriveItem) {
         guard model.query.section != .trash, model.busy == nil else { return }
+        if model.stage?.isDirty == true {
+            if model.stage?.itemID == item.id { return }
+            model.pendingTransition = .openItem(item)
+            return
+        }
+        Self.openConfirmed(item, model: model, session: session)
+    }
+
+    static func openConfirmed(_ item: DriveItem, model: DriveBrowser, session: BrowserSession) {
+        guard model.query.section != .trash, model.busy == nil else { return }
         model.selection = [item.id]
-        if item.isFolder { navigate(item.id) }
-        else if item.fileExtension == DriveArchive.fileExtension { model.dialog = .openBackup(item) }
-        else if item.canEditText { model.edit(item) }
-        else { model.openInlinePreview(for: item) }
+        if item.isFolder {
+            model.closeStage()
+            applyWorkspaceNavigate(item.id, model: model, session: session)
+        } else if item.fileExtension == DriveArchive.fileExtension {
+            model.closeStage()
+            model.dialog = .openBackup(item)
+        } else if item.canEditText {
+            model.performEdit(item)
+        } else {
+            model.performOpenInlinePreview(for: item)
+        }
     }
 
     @ViewBuilder var addActions: some View {
@@ -92,10 +109,10 @@ extension DriveWorkspace {
                             model.dialog = .openBackup(single)
                         }
                     } else {
-                        Button("Quick Look", systemImage: "eye") { model.selection = ids; model.quickLook(single) }
+                        Button("Quick Look", systemImage: "eye") { model.requestQuickLook(single) }
                     }
                     if single.canEditText && !model.readOnly {
-                        Button("Edit Text…", systemImage: "square.and.pencil") { model.selection = ids; model.edit(single) }
+                        Button("Edit Text…", systemImage: "square.and.pencil") { model.requestEdit(single) }
                     }
                     if !model.readOnly {
                         Button("Add Version…", systemImage: "arrow.up.doc") { model.selection = ids; chooseFiles(replacing: single.id) }

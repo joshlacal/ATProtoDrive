@@ -138,7 +138,7 @@ struct DriveQuickPreviewStage: View {
             ContentUnavailableView {
                 Label("Preview unavailable", systemImage: "eye.slash")
             } description: {
-                Text(model.problem ?? "This file could not be rendered inline.")
+                Text(model.previewProblem ?? "This file could not be rendered inline.")
             } actions: {
                 Button("Try Again") {
                     model.openInlinePreview(for: item)

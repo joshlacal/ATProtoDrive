@@ -67,6 +67,19 @@ public final class BrowserSession {
     public var openedPublicRepositories: [OpenedRepositorySummary]
     var isLocationPickerPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
+    var confirmSourceChange: (@MainActor (BrowserSource?) -> Bool)?
+    @ObservationIgnored private var confirmSourceChangeOwner: UUID?
+
+    func registerSourceChangeGuard(ownerID: UUID, handler: @escaping @MainActor (BrowserSource?) -> Bool) {
+        confirmSourceChangeOwner = ownerID
+        confirmSourceChange = handler
+    }
+
+    func unregisterSourceChangeGuard(ownerID: UUID) {
+        guard confirmSourceChangeOwner == ownerID else { return }
+        confirmSourceChangeOwner = nil
+        confirmSourceChange = nil
+    }
     public var isInspectorPresented: Bool {
         didSet {
             if !isInspectorPresented {
@@ -228,7 +241,12 @@ public final class BrowserSession {
     func goToLocation(_ source: BrowserSource) {
         if let current = selectedSource, current.isDrive, source.isDrive,
            (current == source || (current.isLocalDrive && source.isLocalDrive)) {
-            navigate(to: BrowserPath(source: source))
+            let targetPath = BrowserPath(source: source)
+            guard path != targetPath else { return }
+            if let confirmSourceChange, !confirmSourceChange(source) {
+                return
+            }
+            navigate(to: targetPath)
         } else {
             selectSource(source)
         }
@@ -275,6 +293,9 @@ public final class BrowserSession {
 
     public func selectSource(_ source: BrowserSource?) {
         guard selectedSource != source else { return }
+        if let confirmSourceChange, !confirmSourceChange(source) {
+            return
+        }
         publicFilePreview.dismiss()
         clearInspectorChecks()
         inspectedSpaceRecord = nil
