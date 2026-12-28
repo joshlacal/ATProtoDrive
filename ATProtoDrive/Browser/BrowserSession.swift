@@ -33,21 +33,81 @@ struct DriveSidebarDropTarget {
     let source: BrowserSource
     let readOnly: Bool
     let inTrash: Bool
+    let isBusy: Bool
+    let isLoaded: Bool
     let accountDID: String?
-    let handleInternalDrop: @MainActor (BrowserSource, Set<UUID>) -> Bool
+    let handleDragDrop: @MainActor (BrowserSource, DriveDrag) -> Bool
     let handleFileDrop: @MainActor (BrowserSource, [URL]) -> Bool
 
+    init(
+        windowID: UUID,
+        source: BrowserSource,
+        readOnly: Bool,
+        inTrash: Bool,
+        isBusy: Bool = false,
+        isLoaded: Bool = true,
+        accountDID: String?,
+        handleDragDrop: @escaping @MainActor (BrowserSource, DriveDrag) -> Bool,
+        handleFileDrop: @escaping @MainActor (BrowserSource, [URL]) -> Bool
+    ) {
+        self.windowID = windowID
+        self.source = source
+        self.readOnly = readOnly
+        self.inTrash = inTrash
+        self.isBusy = isBusy
+        self.isLoaded = isLoaded
+        self.accountDID = accountDID
+        self.handleDragDrop = handleDragDrop
+        self.handleFileDrop = handleFileDrop
+    }
+
+    init(
+        windowID: UUID,
+        source: BrowserSource,
+        readOnly: Bool,
+        inTrash: Bool,
+        isBusy: Bool = false,
+        isLoaded: Bool = true,
+        accountDID: String?,
+        handleInternalDrop: @escaping @MainActor (BrowserSource, Set<UUID>) -> Bool,
+        handleFileDrop: @escaping @MainActor (BrowserSource, [URL]) -> Bool
+    ) {
+        self.init(
+            windowID: windowID,
+            source: source,
+            readOnly: readOnly,
+            inTrash: inTrash,
+            isBusy: isBusy,
+            isLoaded: isLoaded,
+            accountDID: accountDID,
+            handleDragDrop: { destination, payload in
+                handleInternalDrop(destination, payload.ids)
+            },
+            handleFileDrop: handleFileDrop
+        )
+    }
+
+    var canMutate: Bool {
+        !readOnly && !inTrash && isLoaded && !isBusy
+    }
+
     func acceptsInternalDrop(on target: BrowserSource) -> Bool {
-        guard !readOnly, !inTrash else { return false }
+        guard canMutate else { return false }
         if let accountDID {
+            if source == .account(did: accountDID, destination: .teamDrives) {
+                return target == .account(did: accountDID, destination: .teamDrives)
+            }
             return target == .account(did: accountDID, destination: .drive)
         }
         return target == .global(.localDrive) || target == .global(.localStarred) || target == .global(.localTrash)
     }
 
     func acceptsFileDrop(on target: BrowserSource) -> Bool {
-        guard !readOnly, !inTrash else { return false }
+        guard canMutate else { return false }
         if let accountDID {
+            if source == .account(did: accountDID, destination: .teamDrives) {
+                return target == .account(did: accountDID, destination: .teamDrives)
+            }
             return target == .account(did: accountDID, destination: .drive)
         }
         return target == .global(.localDrive) || target == .global(.localStarred)

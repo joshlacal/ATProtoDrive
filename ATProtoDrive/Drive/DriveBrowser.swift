@@ -225,6 +225,16 @@ final class DriveBrowser {
     var spaceStorage: SpaceDriveStorage? { source as? SpaceDriveStorage }
     var teamStorage: TeamDriveStorage? { source as? TeamDriveStorage }
     var libraryKey: String? { teamDrive.map { TeamDriveMetadata.replicaKey(for: $0.spaceURI) } ?? account?.id }
+    /// Canonical identity for distinguishing same-drive moves from cross-drive copies across windows.
+    var driveIdentity: String {
+        if readOnly {
+            return "readonly:\(windowID.uuidString)"
+        }
+        if let libraryKey {
+            return libraryKey
+        }
+        return "local:\(library.disk.root.standardizedFileURL.path)"
+    }
     private var newerItems = 0
     /// The server has an older copy than this Mac has seen.
     private(set) var rolledBack = false
@@ -366,6 +376,15 @@ final class DriveBrowser {
     var selected: DriveItem? { selection.count == 1 ? selection.first.flatMap { catalog.items[$0] } : nil }
     var canAdd: Bool { !readOnly && query.section == .files && query.term.isEmpty && loaded && busy == nil }
     var canMutateActiveItems: Bool { !readOnly && query.section != .trash && loaded && busy == nil }
+    var dropState: DriveDropState {
+        DriveDropState(
+            readOnly: readOnly,
+            section: query.section,
+            searchTerm: query.term,
+            loaded: loaded,
+            isBusy: busy != nil
+        )
+    }
     var progress: TransferJobRecord? { job.flatMap { queue.job(id: $0) } }
     var waitingLabel: String? { library.waits(account?.id).map { "Waiting for your server until \(DriveError.time($0))" } }
     var busyLabel: String? { busy.map { waitingLabel ?? $0 } }
@@ -1210,8 +1229,7 @@ final class DriveBrowser {
     }
 
     func moveItems(_ ids: Set<UUID>, into destination: UUID?) {
-        guard canMutateActiveItems, !ids.isEmpty else { return }
-        if let destination, ids.contains(destination) { return }
+        guard canMutateActiveItems, DriveDropPolicy.canMoveItems(ids, into: destination, in: catalog) else { return }
         update("Moving files") { catalog in
             try catalog.move(ids, into: destination)
             return []
@@ -1436,6 +1454,45 @@ final class DriveBrowser {
             }
             self.library.changed(destination?.id)
             self.notice = destination.map { "Copied to My Drive · \($0.handle)" } ?? "Available in On My Mac"
+        }
+    }
+
+    func copyItems(
+        _ ids: Set<UUID>,
+        from sourceSnapshot: DriveCatalog,
+        source: any DriveReadable,
+        sourceAccounts: Set<String> = [],
+        into folder: UUID?,
+        starCopied: Bool = false
+    ) {
+        guard canMutateActiveItems, !ids.isEmpty else { return }
+        let destinationSnapshot = catalog
+        let target = storage
+        let involved = accounts.union(sourceAccounts)
+        let pending = (ResultKind.added, interaction)
+        let title: String
+        if let teamDrive {
+            title = "Copying to \(teamDrive.displayTitle)"
+        } else if account != nil {
+            title = "Copying to My Drive"
+        } else {
+            title = "Copying to On My Mac"
+        }
+        run(title) {
+            let subset = try sourceSnapshot.projection(of: ids, currentOnly: false)
+            var result = try await self.queue.driveOperation(title, accounts: involved, onStart: { self.job = $0 }) { report in
+                try await DriveCopy.transfer(subset, from: source, to: target,
+                                             catalog: destinationSnapshot, parent: folder, progress: report)
+            }
+            if starCopied && !result.selection.isEmpty {
+                var starredCatalog = result.catalog
+                try starredCatalog.star(result.selection, value: true)
+                let saved = try await target.save(starredCatalog, replacing: result.catalog)
+                result = DriveChange(saved, result.selection)
+            }
+            self.apply(result, reveal: pending)
+            guard self.hiddenResult == nil else { return }
+            self.notice = "Copied \(result.selection.count) \(result.selection.count == 1 ? "item" : "items")"
         }
     }
 

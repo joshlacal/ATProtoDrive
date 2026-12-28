@@ -337,9 +337,8 @@ private struct DriveSidebarRowView: View {
         .help(row.subtitle ?? row.title)
         .dropDestination(for: DriveDrag.self) { payloads, _ in
             guard let dropTarget, acceptsInternal,
-                  let payload = payloads.first,
-                  payload.windowID == dropTarget.windowID else { return false }
-            return dropTarget.handleInternalDrop(row.source, payload.ids)
+                  let payload = payloads.first else { return false }
+            return dropTarget.handleDragDrop(row.source, payload)
         } isTargeted: { targeted in
             isInternalTargeted = targeted && acceptsInternal
         }

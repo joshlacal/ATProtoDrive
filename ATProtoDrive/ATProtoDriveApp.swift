@@ -236,6 +236,11 @@ struct ATProtoDriveApp: App {
             .environment(driveLibrary)
             .environment(finderController)
             .task {
+                if !DriveSharedContainer.isTestingEnvironment() {
+                    Task.detached(priority: .utility) {
+                        DriveDragExporter.cleanupStaleExports()
+                    }
+                }
                 if !isFixtureMode && !DriveSharedContainer.isTestingEnvironment() {
                     accountStore.onAccountRemoved = { [weak finderController] did in
                         await finderController?.handleAccountRemoved(did: did)

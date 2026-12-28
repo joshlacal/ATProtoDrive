@@ -2,12 +2,331 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct DriveDrag: Codable, Transferable {
+struct DriveDropState: Equatable, Sendable {
+    let readOnly: Bool
+    let section: DriveSection
+    let searchTerm: String
+    let loaded: Bool
+    let isBusy: Bool
+
+    var canAddToCurrentCanvas: Bool {
+        !readOnly && section == .files && searchTerm.isEmpty && loaded && !isBusy
+    }
+
+    var canMutateActiveItems: Bool {
+        !readOnly && section != .trash && loaded && !isBusy
+    }
+
+    var canDragOut: Bool {
+        section != .trash && loaded
+    }
+}
+
+enum DriveDropPolicy {
+    static func canDragOut(_ state: DriveDropState) -> Bool {
+        state.canDragOut
+    }
+
+    static func canAcceptInternalDrop(_ state: DriveDropState, isFolder: Bool) -> Bool {
+        isFolder && state.canMutateActiveItems
+    }
+
+    static func canHighlightFolderURLDrop(_ state: DriveDropState, isFolder: Bool) -> Bool {
+        isFolder && state.canMutateActiveItems
+    }
+
+    static func canAcceptFolderURLDrop(_ state: DriveDropState, isFolder: Bool) -> Bool {
+        isFolder && state.canMutateActiveItems
+    }
+
+    static func canAcceptRowURLDrop(_ state: DriveDropState, isFolder: Bool) -> Bool {
+        isFolder ? state.canMutateActiveItems : state.canAddToCurrentCanvas
+    }
+
+    static func canAcceptCanvasURLDrop(_ state: DriveDropState) -> Bool {
+        state.canAddToCurrentCanvas
+    }
+
+    static func canDropOnBreadcrumb(_ state: DriveDropState, targetFolder: UUID?, currentFolder: UUID?) -> Bool {
+        guard state.canMutateActiveItems, state.section == .files else { return false }
+        return targetFolder != nil || currentFolder != nil || !state.searchTerm.isEmpty
+    }
+
+    static func canMoveItems(_ ids: Set<UUID>, into destination: UUID?, in catalog: DriveCatalog) -> Bool {
+        guard !ids.isEmpty else { return false }
+        if let destination {
+            guard let folder = catalog.items[destination], folder.isFolder, !catalog.isTrashed(folder) else {
+                return false
+            }
+            if ids.contains(destination) || catalog.ancestors(of: folder).contains(where: { ids.contains($0.id) }) {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+struct DriveDragSession: Sendable {
     let windowID: UUID
+    let libraryKey: String?
+    let driveIdentity: String
     let ids: Set<UUID>
+    let snapshot: DriveCatalog
+    let storage: any DriveReadable
+    let sourceAccounts: Set<String>
+    let createdAt: Date
+    let onError: (@Sendable (any Error) -> Void)?
+}
+
+final class DriveDragCoordinator: @unchecked Sendable {
+    static let shared = DriveDragCoordinator()
+
+    private let lock = NSLock()
+    private var sessions: [UUID: DriveDragSession] = [:]
+    private let maxSessionCount = 16
+    private let sessionTTL: TimeInterval = 900
+
+    init() {}
+
+    func register(
+        windowID: UUID,
+        libraryKey: String?,
+        driveIdentity: String,
+        ids: Set<UUID>,
+        snapshot: DriveCatalog,
+        storage: any DriveReadable,
+        sourceAccounts: Set<String> = [],
+        now: Date = Date(),
+        onError: (@Sendable (any Error) -> Void)? = nil
+    ) -> DriveDrag {
+        let token = UUID()
+        let session = DriveDragSession(
+            windowID: windowID,
+            libraryKey: libraryKey,
+            driveIdentity: driveIdentity,
+            ids: ids,
+            snapshot: snapshot,
+            storage: storage,
+            sourceAccounts: sourceAccounts,
+            createdAt: now,
+            onError: onError
+        )
+        lock.lock()
+        defer { lock.unlock() }
+        pruneLocked(now: now)
+        sessions[token] = session
+        return DriveDrag(
+            windowID: windowID,
+            libraryKey: libraryKey,
+            driveIdentity: driveIdentity,
+            ids: ids,
+            token: token
+        )
+    }
+
+    @MainActor
+    func makeDrag(from model: DriveBrowser, itemID: UUID) -> DriveDrag {
+        let ids: Set<UUID> = model.selection.contains(itemID) ? model.selection : [itemID]
+        return register(
+            windowID: model.windowID,
+            libraryKey: model.libraryKey,
+            driveIdentity: model.driveIdentity,
+            ids: ids,
+            snapshot: model.catalog,
+            storage: model.storage,
+            sourceAccounts: model.accounts,
+            onError: { [weak model] error in
+                Task { @MainActor in
+                    model?.problem = DriveBrowser.describe(error)
+                }
+            }
+        )
+    }
+
+    func session(for token: UUID) -> DriveDragSession? {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions[token]
+    }
+
+    func removeSession(for token: UUID) {
+        lock.lock()
+        defer { lock.unlock() }
+        sessions.removeValue(forKey: token)
+    }
+
+    @MainActor
+    func resolveInternalDrop(
+        _ payload: DriveDrag,
+        into targetFolder: UUID?,
+        on destination: DriveBrowser,
+        starCopied: Bool = false
+    ) -> Bool {
+        guard destination.canMutateActiveItems, !payload.ids.isEmpty else { return false }
+        if let targetFolder {
+            guard let folder = destination.catalog.items[targetFolder],
+                  folder.isFolder,
+                  !destination.catalog.isTrashed(folder) else {
+                return false
+            }
+        }
+        if payload.driveIdentity == destination.driveIdentity {
+            guard DriveDropPolicy.canMoveItems(payload.ids, into: targetFolder, in: destination.catalog) else {
+                return false
+            }
+            destination.moveItems(payload.ids, into: targetFolder)
+            removeSession(for: payload.token)
+            return true
+        }
+        guard let session = session(for: payload.token) else { return false }
+        destination.copyItems(
+            payload.ids,
+            from: session.snapshot,
+            source: session.storage,
+            sourceAccounts: session.sourceAccounts,
+            into: targetFolder,
+            starCopied: starCopied
+        )
+        removeSession(for: payload.token)
+        return true
+    }
+
+    private func pruneLocked(now: Date) {
+        let cutoff = now.addingTimeInterval(-sessionTTL)
+        sessions = sessions.filter { $0.value.createdAt >= cutoff }
+        if sessions.count >= maxSessionCount {
+            let overflow = sessions.count - maxSessionCount + 1
+            let oldestKeys = sessions
+                .sorted { $0.value.createdAt < $1.value.createdAt }
+                .prefix(overflow)
+                .map(\.key)
+            for key in oldestKeys {
+                sessions.removeValue(forKey: key)
+            }
+        }
+    }
+}
+
+enum DriveDragExporter {
+    static var defaultExportRootDirectory: URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("ATProtoDrive", isDirectory: true)
+            .appendingPathComponent("DriveDragExports", isDirectory: true)
+    }
+
+    static func export(
+        drag: DriveDrag,
+        coordinator: DriveDragCoordinator = .shared,
+        rootDirectory: URL = defaultExportRootDirectory,
+        cleanupDelay: Duration? = .seconds(60)
+    ) async throws -> URL {
+        guard let session = coordinator.session(for: drag.token) else {
+            throw DriveError.missing
+        }
+        do {
+            let (exportDirectory, exportedURL) = try await exportItems(
+                drag.ids,
+                from: session.snapshot,
+                storage: session.storage,
+                rootDirectory: rootDirectory
+            )
+            if let cleanupDelay {
+                scheduleCleanup(of: exportDirectory, after: cleanupDelay)
+            }
+            return exportedURL
+        } catch {
+            session.onError?(error)
+            throw error
+        }
+    }
+
+    static func exportItems(
+        _ ids: Set<UUID>,
+        from snapshot: DriveCatalog,
+        storage: any DriveReadable,
+        rootDirectory: URL = defaultExportRootDirectory,
+        maximumExpandedBytes: Int64 = DriveFormat.maximumExpandedBytes,
+        expansionBaselineBytes: Int64 = DriveFormat.expansionBaselineBytes,
+        maximumExpansionFactor: Int64 = DriveFormat.maximumExpansionFactor,
+        freeSpaceHeadroomBytes: Int64 = DriveFormat.exportFreeSpaceHeadroomBytes,
+        availableSpace: @Sendable (URL) throws -> Int64 = DriveFiles.availableVolumeCapacity(at:)
+    ) async throws -> (exportDirectory: URL, exportedURL: URL) {
+        guard !ids.isEmpty else { throw DriveError.noSelection }
+        let subset = try snapshot.projection(of: ids)
+        let manager = FileManager.default
+        try manager.createDirectory(
+            at: rootDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: rootDirectory.path)
+        let exportDirectory = rootDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try manager.createDirectory(
+            at: exportDirectory,
+            withIntermediateDirectories: false,
+            attributes: [.posixPermissions: 0o700]
+        )
+        do {
+            let exportedURL = try await DriveFiles.export(
+                subset,
+                from: storage,
+                to: exportDirectory,
+                maximumExpandedBytes: maximumExpandedBytes,
+                expansionBaselineBytes: expansionBaselineBytes,
+                maximumExpansionFactor: maximumExpansionFactor,
+                freeSpaceHeadroomBytes: freeSpaceHeadroomBytes,
+                availableSpace: availableSpace
+            )
+            return (exportDirectory, exportedURL)
+        } catch {
+            try? manager.removeItem(at: exportDirectory)
+            throw error
+        }
+    }
+
+    static func scheduleCleanup(of exportDirectory: URL, after delay: Duration) {
+        Task.detached(priority: .utility) {
+            try? await Task.sleep(for: delay)
+            try? FileManager.default.removeItem(at: exportDirectory)
+        }
+    }
+
+    static func cleanupStaleExports(
+        in rootDirectory: URL = defaultExportRootDirectory,
+        olderThan age: TimeInterval = 0,
+        now: Date = Date()
+    ) {
+        let manager = FileManager.default
+        guard let entries = try? manager.contentsOfDirectory(
+            at: rootDirectory,
+            includingPropertiesForKeys: [.contentModificationDateKey, .creationDateKey],
+            options: []
+        ) else { return }
+        let cutoff = now.addingTimeInterval(-max(0, age))
+        for entry in entries {
+            if age > 0 {
+                let values = try? entry.resourceValues(forKeys: [.contentModificationDateKey, .creationDateKey])
+                let timestamp = values?.contentModificationDate ?? values?.creationDate ?? .distantPast
+                guard timestamp <= cutoff else { continue }
+            }
+            try? manager.removeItem(at: entry)
+        }
+    }
+}
+
+struct DriveDrag: Codable, Transferable, Sendable {
+    let windowID: UUID
+    let libraryKey: String?
+    let driveIdentity: String
+    let ids: Set<UUID>
+    let token: UUID
 
     static var transferRepresentation: some TransferRepresentation {
         CodableRepresentation(contentType: UTType(exportedAs: "blue.catbird.atprotodrive.move"))
+        FileRepresentation(exportedContentType: .data) { drag in
+            let url = try await DriveDragExporter.export(drag: drag)
+            return SentTransferredFile(url)
+        }
     }
 }
 
@@ -272,7 +591,7 @@ extension DriveWorkspace {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(.rect)
         .overlay {
-            if dropTarget && model.canAdd {
+            if dropTarget && DriveDropPolicy.canAcceptCanvasURLDrop(model.dropState) {
                 RoundedRectangle(cornerRadius: 12)
                     .fill(.tint.opacity(0.09))
                     .strokeBorder(.tint, style: StrokeStyle(lineWidth: 2, dash: [8]))
@@ -280,10 +599,13 @@ extension DriveWorkspace {
             }
         }
         .dropDestination(for: URL.self) { urls, _ in
-            guard model.canAdd, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+            guard DriveDropPolicy.canAcceptCanvasURLDrop(model.dropState),
+                  !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
             model.importFiles(urls)
             return true
-        } isTargeted: { dropTarget = $0 }
+        } isTargeted: { targeted in
+            dropTarget = targeted && DriveDropPolicy.canAcceptCanvasURLDrop(model.dropState)
+        }
         .focusedValue(\.driveOpen, openSelection)
         .onDeleteCommand {
             guard !searching, model.inlineRename == nil, !model.readOnly, !model.selection.isEmpty else { return }
@@ -560,6 +882,21 @@ extension DriveWorkspace {
     }
 }
 
+private struct DriveDraggableModifier: ViewModifier {
+    let model: DriveBrowser
+    let item: DriveItem
+    let isEnabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content.draggable(DriveDragCoordinator.shared.makeDrag(from: model, itemID: item.id))
+        } else {
+            content
+        }
+    }
+}
+
 private struct DriveDropTargetModifier: ViewModifier {
     let model: DriveBrowser
     let item: DriveItem
@@ -567,47 +904,54 @@ private struct DriveDropTargetModifier: ViewModifier {
     @State private var isInternalTargeted = false
     @State private var isURLTargeted = false
 
-    private var canDrop: Bool {
-        !model.readOnly && model.query.section != .trash
+    private var dropState: DriveDropState {
+        model.dropState
     }
 
     private var isFolderDropHighlighted: Bool {
-        canDrop && item.isFolder && (isInternalTargeted || isURLTargeted)
+        (isInternalTargeted && DriveDropPolicy.canAcceptInternalDrop(dropState, isFolder: item.isFolder))
+            || (isURLTargeted && DriveDropPolicy.canHighlightFolderURLDrop(dropState, isFolder: item.isFolder))
     }
 
     func body(content: Content) -> some View {
-        if !canDrop {
-            content
-        } else {
-            content
-                .overlay {
-                    if isFolderDropHighlighted {
-                        RoundedRectangle(cornerRadius: cornerRadius)
-                            .fill(Color.driveAccentBlue.opacity(0.12))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: cornerRadius)
-                                    .strokeBorder(Color.driveAccentBlue, lineWidth: 2)
-                            )
-                            .allowsHitTesting(false)
-                    }
+        content
+            .modifier(DriveDraggableModifier(
+                model: model,
+                item: item,
+                isEnabled: DriveDropPolicy.canDragOut(dropState)
+            ))
+            .overlay {
+                if isFolderDropHighlighted {
+                    RoundedRectangle(cornerRadius: cornerRadius)
+                        .fill(Color.driveAccentBlue.opacity(0.12))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: cornerRadius)
+                                .strokeBorder(Color.driveAccentBlue, lineWidth: 2)
+                        )
+                        .allowsHitTesting(false)
                 }
-                .dropDestination(for: URL.self) { urls, _ in
-                    guard model.canAdd, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
-                    model.importFiles(urls, into: item.isFolder ? item.id : nil)
+            }
+            .dropDestination(for: URL.self) { urls, _ in
+                guard !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+                if item.isFolder {
+                    guard DriveDropPolicy.canAcceptFolderURLDrop(dropState, isFolder: true) else { return false }
+                    model.importFiles(urls, intoFolder: item.id, allowFromAnySection: true)
                     return true
-                } isTargeted: { targeted in
-                    isURLTargeted = targeted && item.isFolder && model.canAdd
-                }
-                .draggable(DriveDrag(windowID: model.windowID, ids: model.selection.contains(item.id) ? model.selection : [item.id]))
-                .dropDestination(for: DriveDrag.self) { payloads, _ in
-                    guard item.isFolder, let payload = payloads.first, payload.windowID == model.windowID,
-                          !payload.ids.contains(item.id) else { return false }
-                    model.moveItems(payload.ids, into: item.id)
+                } else {
+                    guard DriveDropPolicy.canAcceptCanvasURLDrop(dropState) else { return false }
+                    model.importFiles(urls)
                     return true
-                } isTargeted: { targeted in
-                    isInternalTargeted = targeted && item.isFolder
                 }
-        }
+            } isTargeted: { targeted in
+                isURLTargeted = targeted && DriveDropPolicy.canHighlightFolderURLDrop(dropState, isFolder: item.isFolder)
+            }
+            .dropDestination(for: DriveDrag.self) { payloads, _ in
+                guard DriveDropPolicy.canAcceptInternalDrop(dropState, isFolder: item.isFolder),
+                      let payload = payloads.first else { return false }
+                return DriveDragCoordinator.shared.resolveInternalDrop(payload, into: item.id, on: model)
+            } isTargeted: { targeted in
+                isInternalTargeted = targeted && DriveDropPolicy.canAcceptInternalDrop(dropState, isFolder: item.isFolder)
+            }
     }
 }
 

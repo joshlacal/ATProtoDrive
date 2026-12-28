@@ -1672,4 +1672,382 @@ extension DriveExperienceTests {
         await readOnlyBrowser.load(synchronize: false)
         #expect(!readOnlyBrowser.canInlineRename(brief))
     }
+
+    @Test func dropPolicyCoversSectionsSearchReadOnlyLoadedAndBusyStates() throws {
+        let folderID = UUID()
+        let childFolderID = UUID()
+        let fileID = UUID()
+        var catalog = DriveCatalog()
+        try catalog.insert(DriveItem(id: folderID, parent: nil, name: "Projects", kind: .folder))
+        try catalog.insert(DriveItem(id: childFolderID, parent: folderID, name: "Q4", kind: .folder))
+        try catalog.insert(DriveItem(id: fileID, parent: nil, name: "Notes.txt", kind: .file))
+
+        let filesReady = DriveDropState(readOnly: false, section: .files, searchTerm: "", loaded: true, isBusy: false)
+        #expect(DriveDropPolicy.canDragOut(filesReady))
+        #expect(DriveDropPolicy.canAcceptInternalDrop(filesReady, isFolder: true))
+        #expect(!DriveDropPolicy.canAcceptInternalDrop(filesReady, isFolder: false))
+        #expect(DriveDropPolicy.canHighlightFolderURLDrop(filesReady, isFolder: true))
+        #expect(!DriveDropPolicy.canHighlightFolderURLDrop(filesReady, isFolder: false))
+        #expect(DriveDropPolicy.canAcceptRowURLDrop(filesReady, isFolder: true))
+        #expect(DriveDropPolicy.canAcceptRowURLDrop(filesReady, isFolder: false))
+        #expect(DriveDropPolicy.canAcceptCanvasURLDrop(filesReady))
+        #expect(!DriveDropPolicy.canDropOnBreadcrumb(filesReady, targetFolder: nil, currentFolder: nil))
+        #expect(DriveDropPolicy.canDropOnBreadcrumb(filesReady, targetFolder: nil, currentFolder: folderID))
+        #expect(DriveDropPolicy.canDropOnBreadcrumb(filesReady, targetFolder: folderID, currentFolder: childFolderID))
+
+        for state in [
+            DriveDropState(readOnly: false, section: .starred, searchTerm: "", loaded: true, isBusy: false),
+            DriveDropState(readOnly: false, section: .recent, searchTerm: "", loaded: true, isBusy: false),
+            DriveDropState(readOnly: false, section: .files, searchTerm: "project", loaded: true, isBusy: false),
+            DriveDropState(readOnly: false, section: .starred, searchTerm: "project", loaded: true, isBusy: false),
+        ] {
+            #expect(DriveDropPolicy.canDragOut(state))
+            #expect(DriveDropPolicy.canAcceptInternalDrop(state, isFolder: true))
+            #expect(DriveDropPolicy.canHighlightFolderURLDrop(state, isFolder: true))
+            #expect(DriveDropPolicy.canAcceptFolderURLDrop(state, isFolder: true))
+            #expect(DriveDropPolicy.canAcceptRowURLDrop(state, isFolder: true))
+            #expect(!DriveDropPolicy.canAcceptRowURLDrop(state, isFolder: false))
+            #expect(!DriveDropPolicy.canAcceptCanvasURLDrop(state))
+        }
+
+        let filesSearch = DriveDropState(readOnly: false, section: .files, searchTerm: "project", loaded: true, isBusy: false)
+        #expect(DriveDropPolicy.canDropOnBreadcrumb(filesSearch, targetFolder: nil, currentFolder: nil))
+
+        let trash = DriveDropState(readOnly: false, section: .trash, searchTerm: "", loaded: true, isBusy: false)
+        #expect(!DriveDropPolicy.canDragOut(trash))
+        #expect(!DriveDropPolicy.canAcceptInternalDrop(trash, isFolder: true))
+        #expect(!DriveDropPolicy.canHighlightFolderURLDrop(trash, isFolder: true))
+        #expect(!DriveDropPolicy.canAcceptCanvasURLDrop(trash))
+        #expect(!DriveDropPolicy.canDropOnBreadcrumb(trash, targetFolder: nil, currentFolder: folderID))
+
+        let readOnly = DriveDropState(readOnly: true, section: .files, searchTerm: "", loaded: true, isBusy: false)
+        #expect(DriveDropPolicy.canDragOut(readOnly))
+        #expect(!DriveDropPolicy.canAcceptInternalDrop(readOnly, isFolder: true))
+        #expect(!DriveDropPolicy.canHighlightFolderURLDrop(readOnly, isFolder: true))
+        #expect(!DriveDropPolicy.canAcceptCanvasURLDrop(readOnly))
+        #expect(!DriveDropPolicy.canDropOnBreadcrumb(readOnly, targetFolder: nil, currentFolder: folderID))
+
+        let unloaded = DriveDropState(readOnly: false, section: .files, searchTerm: "", loaded: false, isBusy: false)
+        #expect(!DriveDropPolicy.canDragOut(unloaded))
+        #expect(!DriveDropPolicy.canAcceptInternalDrop(unloaded, isFolder: true))
+        #expect(!DriveDropPolicy.canHighlightFolderURLDrop(unloaded, isFolder: true))
+        #expect(!DriveDropPolicy.canAcceptCanvasURLDrop(unloaded))
+        #expect(!DriveDropPolicy.canDropOnBreadcrumb(unloaded, targetFolder: folderID, currentFolder: childFolderID))
+
+        let busy = DriveDropState(readOnly: false, section: .files, searchTerm: "", loaded: true, isBusy: true)
+        #expect(DriveDropPolicy.canDragOut(busy))
+        #expect(!DriveDropPolicy.canAcceptInternalDrop(busy, isFolder: true))
+        #expect(!DriveDropPolicy.canHighlightFolderURLDrop(busy, isFolder: true))
+        #expect(!DriveDropPolicy.canAcceptFolderURLDrop(busy, isFolder: true))
+        #expect(!DriveDropPolicy.canAcceptCanvasURLDrop(busy))
+        #expect(!DriveDropPolicy.canDropOnBreadcrumb(busy, targetFolder: folderID, currentFolder: childFolderID))
+
+        // Descendant and self-move validation
+        #expect(!DriveDropPolicy.canMoveItems([], into: folderID, in: catalog))
+        #expect(!DriveDropPolicy.canMoveItems([folderID], into: folderID, in: catalog))
+        #expect(!DriveDropPolicy.canMoveItems([folderID], into: childFolderID, in: catalog))
+        #expect(!DriveDropPolicy.canMoveItems([fileID], into: fileID, in: catalog))
+        #expect(DriveDropPolicy.canMoveItems([fileID], into: folderID, in: catalog))
+        #expect(DriveDropPolicy.canMoveItems([fileID], into: childFolderID, in: catalog))
+        #expect(DriveDropPolicy.canMoveItems([childFolderID], into: nil, in: catalog))
+    }
+
+    @MainActor @Test func sidebarDropTargetRejectsBusyAndUnloadedStates() {
+        let busyTarget = DriveSidebarDropTarget(
+            windowID: UUID(),
+            source: .global(.localDrive),
+            readOnly: false,
+            inTrash: false,
+            isBusy: true,
+            isLoaded: true,
+            accountDID: nil,
+            handleInternalDrop: { _, _ in true },
+            handleFileDrop: { _, _ in true }
+        )
+        #expect(!busyTarget.acceptsInternalDrop(on: .global(.localDrive)))
+        #expect(!busyTarget.acceptsInternalDrop(on: .global(.localStarred)))
+        #expect(!busyTarget.acceptsInternalDrop(on: .global(.localTrash)))
+        #expect(!busyTarget.acceptsFileDrop(on: .global(.localDrive)))
+
+        let unloadedTarget = DriveSidebarDropTarget(
+            windowID: UUID(),
+            source: .global(.localDrive),
+            readOnly: false,
+            inTrash: false,
+            isBusy: false,
+            isLoaded: false,
+            accountDID: nil,
+            handleInternalDrop: { _, _ in true },
+            handleFileDrop: { _, _ in true }
+        )
+        #expect(!unloadedTarget.acceptsInternalDrop(on: .global(.localDrive)))
+        #expect(!unloadedTarget.acceptsFileDrop(on: .global(.localDrive)))
+
+        let teamTarget = DriveSidebarDropTarget(
+            windowID: UUID(),
+            source: .account(did: "did:plc:alice", destination: .teamDrives),
+            readOnly: false,
+            inTrash: false,
+            isBusy: false,
+            isLoaded: true,
+            accountDID: "did:plc:alice",
+            handleInternalDrop: { _, _ in true },
+            handleFileDrop: { _, _ in true }
+        )
+        #expect(teamTarget.acceptsInternalDrop(on: .account(did: "did:plc:alice", destination: .teamDrives)))
+        #expect(!teamTarget.acceptsInternalDrop(on: .account(did: "did:plc:alice", destination: .drive)))
+        #expect(teamTarget.acceptsFileDrop(on: .account(did: "did:plc:alice", destination: .teamDrives)))
+    }
+
+    @MainActor @Test func crossWindowSameDriveDragMovesItemsAndRejectsBusyOrCycle() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+
+        let windowA = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        let windowB = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await windowA.load(synchronize: false)
+        await windowB.load(synchronize: false)
+
+        let brief = try #require(windowA.visible.first { $0.name == "Project brief.txt" })
+        let design = try #require(windowB.visible.first { $0.name == "Design" })
+
+        let coordinator = DriveDragCoordinator()
+        let initialToken = library.token(nil)
+
+        // Busy destination rejects drop without mutating
+        windowB.busy = "Syncing"
+        let busyDrag = coordinator.makeDrag(from: windowA, itemID: brief.id)
+        #expect(!coordinator.resolveInternalDrop(busyDrag, into: design.id, on: windowB))
+        windowB.busy = nil
+
+        // Valid cross-window same-drive move succeeds
+        let moveDrag = coordinator.makeDrag(from: windowA, itemID: brief.id)
+        #expect(moveDrag.windowID != windowB.windowID)
+        #expect(moveDrag.driveIdentity == windowB.driveIdentity)
+        #expect(coordinator.resolveInternalDrop(moveDrag, into: design.id, on: windowB))
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while windowB.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(windowB.catalog.items[brief.id]?.parent == design.id)
+        #expect(library.token(nil) > initialToken)
+
+        await windowA.refreshIfNeeded()
+        #expect(windowA.catalog.items[brief.id]?.parent == design.id)
+
+        // Cycle check: create subfolder under Design, then reject moving Design into its descendant
+        var updated = windowB.catalog
+        let nestedID = try updated.createFolder(named: "Nested", parent: design.id)
+        _ = try await library.disk.save(updated, replacing: windowB.catalog)
+        await windowA.load(synchronize: false)
+        await windowB.load(synchronize: false)
+
+        let cycleDrag = coordinator.makeDrag(from: windowA, itemID: design.id)
+        #expect(!coordinator.resolveInternalDrop(cycleDrag, into: nestedID, on: windowB))
+        #expect(!coordinator.resolveInternalDrop(cycleDrag, into: design.id, on: windowB))
+    }
+
+    @MainActor @Test func crossWindowDifferentDriveDragCopiesWithVersionHistoryAndTransferJob() async throws {
+        let sourceDir = try DriveTestDirectory()
+        let destDir = try DriveTestDirectory()
+        defer {
+            sourceDir.cleanUp()
+            destDir.cleanUp()
+        }
+
+        let sourceLibrary = DriveLibrary(root: sourceDir.root)
+        let destLibrary = DriveLibrary(root: destDir.root)
+        try await DriveSample.seed(sourceLibrary.disk)
+        try await DriveSample.seed(destLibrary.disk)
+
+        // Add a second version to "Project brief.txt" in source drive
+        let sourceInitial = try await sourceLibrary.disk.load()
+        let brief = try #require(sourceInitial.items.values.first { $0.name == "Project brief.txt" })
+        let v2Text = "Updated version two content"
+        _ = try await DriveFiles.text(v2Text, named: brief.name, parent: brief.parent, catalog: sourceInitial, storage: sourceLibrary.disk, replacing: brief.id)
+
+        let sourceWindow = DriveBrowser(storage: sourceLibrary.disk, library: sourceLibrary, queue: .inMemory())
+        let readOnlySourceWindow = DriveBrowser(storage: sourceLibrary.disk, library: sourceLibrary, queue: .inMemory(), readOnly: true)
+        let destQueue = TransferQueue.inMemory()
+        let destWindow = DriveBrowser(storage: destLibrary.disk, library: destLibrary, queue: destQueue)
+        await sourceWindow.load(synchronize: false)
+        await readOnlySourceWindow.load(synchronize: false)
+        await destWindow.load(synchronize: false)
+
+        let destDesign = try #require(destWindow.visible.first { $0.name == "Design" })
+        let coordinator = DriveDragCoordinator()
+        let destTokenBefore = destLibrary.token(nil)
+
+        let drag = coordinator.makeDrag(from: sourceWindow, itemID: brief.id)
+        #expect(drag.driveIdentity != destWindow.driveIdentity)
+        #expect(coordinator.resolveInternalDrop(drag, into: destDesign.id, on: destWindow))
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while destWindow.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let copied = try #require(destWindow.catalog.items.values.first {
+            $0.parent == destDesign.id && $0.name == "Project brief.txt"
+        })
+        #expect(copied.versions.count == 2)
+        let copiedData = try await DriveFiles.read(try #require(copied.current), from: destLibrary.disk, maximum: 1024 * 1024)
+        #expect(String(data: copiedData, encoding: .utf8) == v2Text)
+        #expect(destLibrary.token(nil) > destTokenBefore)
+        #expect(!destQueue.jobs.isEmpty)
+
+        // Also verify dragging from a read-only shared drive copies into a writable drive
+        #expect(DriveDropPolicy.canDragOut(readOnlySourceWindow.dropState))
+        let readOnlyDrag = coordinator.makeDrag(from: readOnlySourceWindow, itemID: brief.id)
+        #expect(readOnlyDrag.driveIdentity != destWindow.driveIdentity)
+        #expect(coordinator.resolveInternalDrop(readOnlyDrag, into: destDesign.id, on: destWindow))
+        let deadline2 = ContinuousClock.now + .seconds(5)
+        while destWindow.busy != nil && ContinuousClock.now < deadline2 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let copiedCount = destWindow.catalog.items.values.filter {
+            $0.parent == destDesign.id && $0.name.hasPrefix("Project brief")
+        }.count
+        #expect(copiedCount == 2)
+    }
+
+    @MainActor @Test func finderFolderDropImportsInStarredRecentAndSearchViews() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+
+        // Star the "Design" folder so it appears in Starred view
+        var seeded = try await library.disk.load()
+        let design = try #require(seeded.items.values.first { $0.name == "Design" })
+        try seeded.star([design.id], value: true)
+        _ = try await library.disk.save(seeded, replacing: try await library.disk.load())
+
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load(synchronize: false)
+
+        let stagedDir = directory.root.appendingPathComponent("FinderDrops", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagedDir, withIntermediateDirectories: true)
+
+        let scenarios: [(section: DriveSection, search: String, filename: String)] = [
+            (.starred, "", "from-starred.txt"),
+            (.recent, "", "from-recent.txt"),
+            (.files, "Design", "from-search.txt"),
+        ]
+
+        for scenario in scenarios {
+            browser.query.section = scenario.section
+            browser.query.search = scenario.search
+            let state = browser.dropState
+            #expect(DriveDropPolicy.canHighlightFolderURLDrop(state, isFolder: true))
+            #expect(DriveDropPolicy.canAcceptFolderURLDrop(state, isFolder: true))
+            #expect(!DriveDropPolicy.canAcceptRowURLDrop(state, isFolder: false))
+            #expect(!DriveDropPolicy.canAcceptCanvasURLDrop(state))
+
+            let fileURL = stagedDir.appendingPathComponent(scenario.filename)
+            try Data("hello-\(scenario.filename)".utf8).write(to: fileURL)
+
+            browser.importFiles([fileURL], intoFolder: design.id, allowFromAnySection: true)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while browser.busy != nil && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(browser.catalog.items.values.contains { $0.parent == design.id && $0.name == scenario.filename })
+        }
+    }
+
+    @MainActor @Test func dragExporterMaterializesFilesFoldersMultiSelectionAndCleansUp() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory(), readOnly: true)
+        await browser.load(synchronize: false)
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+
+        let exportRoot = directory.root.appendingPathComponent("DragExports", isDirectory: true)
+        let coordinator = DriveDragCoordinator()
+
+        // 1. Single file export (from read-only drive) with 0o700 permissions
+        let singleDrag = coordinator.makeDrag(from: browser, itemID: brief.id)
+        let singleURL = try await DriveDragExporter.export(
+            drag: singleDrag,
+            coordinator: coordinator,
+            rootDirectory: exportRoot,
+            cleanupDelay: nil
+        )
+        #expect(singleURL.lastPathComponent == "Project brief.txt")
+        let exportedData = try Data(contentsOf: singleURL)
+        let expectedData = try await DriveFiles.read(try #require(brief.current), from: library.disk, maximum: 1024 * 1024)
+        #expect(exportedData == expectedData)
+        let exportDirAttributes = try FileManager.default.attributesOfItem(atPath: singleURL.deletingLastPathComponent().path)
+        let permissions = (exportDirAttributes[.posixPermissions] as? NSNumber)?.intValue
+        #expect(permissions == 0o700)
+
+        // 2. Folder export
+        let folderDrag = coordinator.makeDrag(from: browser, itemID: design.id)
+        let folderURL = try await DriveDragExporter.export(
+            drag: folderDrag,
+            coordinator: coordinator,
+            rootDirectory: exportRoot,
+            cleanupDelay: nil
+        )
+        #expect(folderURL.lastPathComponent == "Design")
+        var isDir: ObjCBool = false
+        #expect(FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDir) && isDir.boolValue)
+
+        // 3. Multi-item export ("Drive files" container)
+        browser.selection = [brief.id, design.id]
+        let multiDrag = coordinator.makeDrag(from: browser, itemID: brief.id)
+        let multiURL = try await DriveDragExporter.export(
+            drag: multiDrag,
+            coordinator: coordinator,
+            rootDirectory: exportRoot,
+            cleanupDelay: nil
+        )
+        #expect(multiURL.lastPathComponent == "Drive files")
+        #expect(FileManager.default.fileExists(atPath: multiURL.appendingPathComponent("Project brief.txt").path))
+        #expect(FileManager.default.fileExists(atPath: multiURL.appendingPathComponent("Design").path))
+
+        // 4. Expansion budget enforcement cleans up temp directory on failure
+        let beforeEntries = try FileManager.default.contentsOfDirectory(atPath: exportRoot.path).count
+        await #expect(throws: DriveError.expansionLimitExceeded) {
+            _ = try await DriveDragExporter.exportItems(
+                [brief.id],
+                from: browser.catalog,
+                storage: browser.storage,
+                rootDirectory: exportRoot,
+                maximumExpandedBytes: 1
+            )
+        }
+        let afterEntries = try FileManager.default.contentsOfDirectory(atPath: exportRoot.path).count
+        #expect(afterEntries == beforeEntries)
+
+        // 5. Launch-time stale cleanup removes all export directories
+        DriveDragExporter.cleanupStaleExports(in: exportRoot)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: exportRoot.path)
+        #expect(remaining.isEmpty)
+
+        // 6. Post-export scheduled cleanup removes export directory after delay
+        let autoCleanDrag = coordinator.makeDrag(from: browser, itemID: brief.id)
+        let autoCleanURL = try await DriveDragExporter.export(
+            drag: autoCleanDrag,
+            coordinator: coordinator,
+            rootDirectory: exportRoot,
+            cleanupDelay: .milliseconds(50)
+        )
+        let autoCleanDir = autoCleanURL.deletingLastPathComponent()
+        #expect(FileManager.default.fileExists(atPath: autoCleanDir.path))
+        let cleanupDeadline = ContinuousClock.now + .seconds(2)
+        while FileManager.default.fileExists(atPath: autoCleanDir.path) && ContinuousClock.now < cleanupDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(!FileManager.default.fileExists(atPath: autoCleanDir.path))
+    }
 }

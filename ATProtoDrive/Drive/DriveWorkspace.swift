@@ -194,6 +194,12 @@ struct DriveWorkspace: View {
             .onChange(of: model.query.section) { _, _ in
                 syncSidebarDropTarget()
             }
+            .onChange(of: model.busy) { _, _ in
+                syncSidebarDropTarget()
+            }
+            .onChange(of: model.canMutateActiveItems) { _, _ in
+                syncSidebarDropTarget()
+            }
             .onChange(of: session.selectedSource) { _, _ in
                 syncSidebarDropTarget()
             }
@@ -758,26 +764,35 @@ struct DriveWorkspace: View {
             source: source,
             readOnly: model.readOnly,
             inTrash: model.query.section == .trash,
+            isBusy: model.busy != nil,
+            isLoaded: model.loaded,
             accountDID: model.account?.id,
-            handleInternalDrop: { destination, ids in
-                guard model.canMutateActiveItems, !ids.isEmpty else { return false }
+            handleDragDrop: { destination, payload in
+                guard model.canMutateActiveItems, !payload.ids.isEmpty else { return false }
                 switch destination {
                 case .global(.localDrive):
-                    guard model.account == nil else { return false }
-                    model.moveItems(ids, into: nil)
-                    return true
+                    guard model.account == nil && model.teamDrive == nil else { return false }
+                    return DriveDragCoordinator.shared.resolveInternalDrop(payload, into: nil, on: model)
                 case .global(.localStarred):
-                    guard model.account == nil else { return false }
-                    model.setStarred(ids, value: true)
-                    return true
+                    guard model.account == nil && model.teamDrive == nil else { return false }
+                    if payload.driveIdentity == model.driveIdentity {
+                        model.setStarred(payload.ids, value: true)
+                        DriveDragCoordinator.shared.removeSession(for: payload.token)
+                        return true
+                    }
+                    return DriveDragCoordinator.shared.resolveInternalDrop(payload, into: nil, on: model, starCopied: true)
                 case .global(.localTrash):
-                    guard model.account == nil else { return false }
-                    model.trashItems(ids)
+                    guard model.account == nil && model.teamDrive == nil,
+                          payload.driveIdentity == model.driveIdentity else { return false }
+                    model.trashItems(payload.ids)
+                    DriveDragCoordinator.shared.removeSession(for: payload.token)
                     return true
                 case .account(let did, .drive):
-                    guard model.account?.id == did else { return false }
-                    model.moveItems(ids, into: nil)
-                    return true
+                    guard model.account?.id == did && model.teamDrive == nil else { return false }
+                    return DriveDragCoordinator.shared.resolveInternalDrop(payload, into: nil, on: model)
+                case .account(let did, .teamDrives):
+                    guard model.account?.id == did && model.teamDrive != nil else { return false }
+                    return DriveDragCoordinator.shared.resolveInternalDrop(payload, into: nil, on: model)
                 default:
                     return false
                 }
@@ -786,15 +801,19 @@ struct DriveWorkspace: View {
                 guard model.canMutateActiveItems, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
                 switch destination {
                 case .global(.localDrive):
-                    guard model.account == nil else { return false }
+                    guard model.account == nil && model.teamDrive == nil else { return false }
                     model.importFiles(urls, intoFolder: nil, allowFromAnySection: true)
                     return true
                 case .global(.localStarred):
-                    guard model.account == nil else { return false }
+                    guard model.account == nil && model.teamDrive == nil else { return false }
                     model.importFiles(urls, intoFolder: nil, starImported: true, allowFromAnySection: true)
                     return true
                 case .account(let did, .drive):
-                    guard model.account?.id == did else { return false }
+                    guard model.account?.id == did && model.teamDrive == nil else { return false }
+                    model.importFiles(urls, intoFolder: nil, allowFromAnySection: true)
+                    return true
+                case .account(let did, .teamDrives):
+                    guard model.account?.id == did && model.teamDrive != nil else { return false }
                     model.importFiles(urls, intoFolder: nil, allowFromAnySection: true)
                     return true
                 default:
@@ -1010,13 +1029,17 @@ struct DriveWorkspace: View {
     }
 
     private var breadcrumbs: some View {
-        let canDropOnAncestors = !model.readOnly && model.query.section == .files
+        let dropState = model.dropState
         return HStack(spacing: 6) {
             DriveBreadcrumbDropSegment(
                 title: model.readOnly ? "Shared copy" : location,
                 targetFolder: nil,
                 font: .headline,
-                isDropEnabled: canDropOnAncestors && (model.query.folder != nil || !model.query.term.isEmpty),
+                isDropEnabled: DriveDropPolicy.canDropOnBreadcrumb(
+                    dropState,
+                    targetFolder: nil,
+                    currentFolder: model.query.folder
+                ),
                 model: model
             ) {
                 followBreadcrumb(nil)
@@ -1040,7 +1063,11 @@ struct DriveWorkspace: View {
                         title: parent.name,
                         targetFolder: parent.id,
                         font: .body,
-                        isDropEnabled: canDropOnAncestors,
+                        isDropEnabled: DriveDropPolicy.canDropOnBreadcrumb(
+                            dropState,
+                            targetFolder: parent.id,
+                            currentFolder: model.query.folder
+                        ),
                         model: model
                     ) {
                         followBreadcrumb(parent.id)
@@ -1239,11 +1266,8 @@ private struct DriveBreadcrumbDropSegment: View {
                     .strokeBorder(isHighlighted ? Color.driveAccentBlue : Color.clear, lineWidth: 1.5)
             )
             .dropDestination(for: DriveDrag.self) { payloads, _ in
-                guard isDropEnabled, let payload = payloads.first,
-                      payload.windowID == model.windowID else { return false }
-                if let targetFolder, payload.ids.contains(targetFolder) { return false }
-                model.moveItems(payload.ids, into: targetFolder)
-                return true
+                guard isDropEnabled, let payload = payloads.first else { return false }
+                return DriveDragCoordinator.shared.resolveInternalDrop(payload, into: targetFolder, on: model)
             } isTargeted: { targeted in
                 isInternalTargeted = targeted && isDropEnabled
             }
