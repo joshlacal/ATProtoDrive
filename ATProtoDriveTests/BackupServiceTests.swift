@@ -1432,4 +1432,269 @@ struct BackupServiceTests {
         let verifyAfter = try await offlineService.verifyPackage(at: snapB.packageURL, policy: .offlineStructuralOnly)
         #expect(verifyAfter.isValid == true)
     }
+
+    @Test("Collision-safe naming preserves distinct bodies, files, and manifest paths across selective export and drag-out")
+    func testCollisionSafeExportAndDragOutPreservesAllRecords() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveCollisionRoot")
+        let exportDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveCollisionOut")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+        let snap = try await service.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+
+        let sharedPrefix64 = String(repeating: "k", count: 64)
+        let collidingRecords: [BackupRecordEntry] = [
+            // Trailing hyphen collapses under sanitizeFilenameComponent: "one" vs "one-"
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "one",
+                cid: "bafyreione1",
+                prettyJSON: #"{"text":"body-for-one"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "one-",
+                cid: "bafyreione2",
+                prettyJSON: #"{"text":"body-for-one-dash"}"#
+            ),
+            // Keys sharing the same first 64 characters
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: sharedPrefix64 + "alpha",
+                cid: "bafyreilong1",
+                prettyJSON: #"{"text":"body-for-long-alpha"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: sharedPrefix64 + "beta",
+                cid: "bafyreilong2",
+                prettyJSON: #"{"text":"body-for-long-beta"}"#
+            ),
+            // Case-only record key collision (unsafe on case-insensitive APFS/HFS+ without disambiguation)
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "CaseKey",
+                cid: "bafyreicase1",
+                prettyJSON: #"{"text":"body-for-upper-case-key"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "casekey",
+                cid: "bafyreicase2",
+                prettyJSON: #"{"text":"body-for-lower-case-key"}"#
+            ),
+            // Case-only collection collision
+            BackupRecordEntry(
+                collection: "com.example.Notes",
+                rkey: "note1",
+                cid: "bafyreinote1",
+                prettyJSON: #"{"text":"body-for-upper-collection"}"#
+            ),
+            BackupRecordEntry(
+                collection: "com.example.notes",
+                rkey: "note1",
+                cid: "bafyreinote2",
+                prettyJSON: #"{"text":"body-for-lower-collection"}"#
+            ),
+        ]
+
+        // Shared plan must be case-insensitively collision-free
+        let sharedPlan = BackupService.makeCollisionSafeExportPlan(for: collidingRecords)
+        #expect(sharedPlan.count == collidingRecords.count)
+        #expect(Set(sharedPlan.map { $0.relativePath.lowercased() }).count == collidingRecords.count)
+
+        // 1. Selective export: verify manifest paths, actual files on disk, and distinct bodies
+        let selectiveDest = exportDir.appendingPathComponent("collision-selective", isDirectory: true)
+        let summary = try service.exportSelectedRecords(
+            collidingRecords,
+            from: snap.packageURL,
+            to: selectiveDest
+        )
+        #expect(summary.exportedRecordCount == collidingRecords.count)
+
+        let manifestURL = selectiveDest.appendingPathComponent("export-manifest.json", isDirectory: false)
+        let manifestData = try Data(contentsOf: manifestURL)
+        let manifest = try BackupCoding.makeDecoder().decode(
+            BackupService.SelectiveExportManifest.self,
+            from: manifestData
+        )
+        #expect(manifest.recordCount == collidingRecords.count)
+        #expect(manifest.records.count == collidingRecords.count)
+        #expect(Set(manifest.records.map { $0.relativePath.lowercased() }).count == collidingRecords.count)
+
+        let fm = FileManager.default
+        let enumerator = try #require(fm.enumerator(at: selectiveDest, includingPropertiesForKeys: [.isRegularFileKey]))
+        var exportedRecordFiles: [URL] = []
+        for case let fileURL as URL in enumerator {
+            let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey])
+            guard values.isRegularFile == true else { continue }
+            if fileURL.lastPathComponent == "export-manifest.json" || fileURL.lastPathComponent == "blobs-manifest.json" {
+                continue
+            }
+            exportedRecordFiles.append(fileURL)
+        }
+        #expect(exportedRecordFiles.count == collidingRecords.count)
+
+        for record in collidingRecords {
+            let manifestEntry = try #require(
+                manifest.records.first(where: { $0.collection == record.collection && $0.rkey == record.rkey })
+            )
+            let plannedEntry = try #require(
+                sharedPlan.first(where: { $0.record.collection == record.collection && $0.record.rkey == record.rkey })
+            )
+            #expect(manifestEntry.relativePath == plannedEntry.relativePath)
+
+            let fileURL = selectiveDest.appendingPathComponent(manifestEntry.relativePath, isDirectory: false)
+            #expect(fm.fileExists(atPath: fileURL.path))
+            let body = try String(contentsOf: fileURL, encoding: .utf8)
+            #expect(body == record.prettyJSON)
+        }
+
+        // 2. Multi-record drag-out: uses the exact same collision-safe paths and preserves every body
+        let stagedDragFolder = try BackupService.stageDragExport(records: collidingRecords)
+        defer { try? fm.removeItem(at: stagedDragFolder.deletingLastPathComponent()) }
+
+        let dragEnumerator = try #require(fm.enumerator(at: stagedDragFolder, includingPropertiesForKeys: [.isRegularFileKey]))
+        var draggedFiles: [URL] = []
+        for case let fileURL as URL in dragEnumerator {
+            let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey])
+            if values.isRegularFile == true {
+                draggedFiles.append(fileURL)
+            }
+        }
+        #expect(draggedFiles.count == collidingRecords.count)
+
+        for item in sharedPlan {
+            let draggedFileURL = stagedDragFolder.appendingPathComponent(item.relativePath, isDirectory: false)
+            #expect(fm.fileExists(atPath: draggedFileURL.path))
+            let body = try String(contentsOf: draggedFileURL, encoding: .utf8)
+            #expect(body == item.record.prettyJSON)
+        }
+    }
+
+    @Test("Rejected destinations cannot replace, nest inside, or trash the source backup package")
+    func testSelectiveExportRejectsOverlappingDestinationAndPreservesSourcePackage() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveOverlapRoot")
+        let linkDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveOverlapLink")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: linkDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+        let snap = try await service.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+        let records = try service.loadRecords(at: snap.packageURL)
+        let postOnly = try #require(records.first)
+
+        // 1. Same path as source package
+        #expect(throws: BackupError.self) {
+            _ = try service.exportSelectedRecords([postOnly], from: snap.packageURL, to: snap.packageURL)
+        }
+
+        // 2. Destination nested inside source package
+        let nestedDest = snap.packageURL.appendingPathComponent("exported-records", isDirectory: true)
+        #expect(throws: BackupError.self) {
+            _ = try service.exportSelectedRecords([postOnly], from: snap.packageURL, to: nestedDest)
+        }
+
+        // 3. Destination is an ancestor directory containing source package
+        #expect(throws: BackupError.self) {
+            _ = try service.exportSelectedRecords([postOnly], from: snap.packageURL, to: rootDir)
+        }
+
+        // 4. Symlink destination pointing to source package
+        let symlinkDest = linkDir.appendingPathComponent("source-alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDest, withDestinationURL: snap.packageURL)
+        #expect(throws: BackupError.self) {
+            _ = try service.exportSelectedRecords([postOnly], from: snap.packageURL, to: symlinkDest)
+        }
+
+        // 5. Full package copy also rejects replacing the source package
+        #expect(throws: BackupError.self) {
+            _ = try service.copyPackage(from: snap.packageURL, to: snap.packageURL)
+        }
+
+        // Source package must remain completely intact and verifiable
+        #expect(FileManager.default.fileExists(atPath: snap.packageURL.appendingPathComponent(BackupManifest.manifestFilename).path))
+        #expect(FileManager.default.fileExists(atPath: snap.packageURL.appendingPathComponent(BackupManifest.recordsIndexFilename).path))
+        #expect(FileManager.default.fileExists(atPath: snap.packageURL.appendingPathComponent(snap.manifest.carFilename).path))
+        let report = try await service.verifyPackage(at: snap.packageURL, policy: .offlineStructuralOnly)
+        #expect(report.isValid == true)
+    }
+
+    @Test("Existing destination is preserved intact when staged export move fails")
+    func testSelectiveExportPreservesExistingDestinationWhenStagedMoveFails() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveMoveFailRoot")
+        let exportDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveMoveFailOut")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+        let snap = try await service.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+        let records = try service.loadRecords(at: snap.packageURL)
+        let postOnly = try #require(records.first)
+
+        // Prepare an existing destination with sentinel content
+        let existingDest = exportDir.appendingPathComponent("existing-export", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingDest, withIntermediateDirectories: true)
+        let sentinelURL = existingDest.appendingPathComponent("sentinel.txt", isDirectory: false)
+        try Data("preserve-existing-export".utf8).write(to: sentinelURL)
+
+        // Inject a failure during the staged move into destinationURL
+        #expect(throws: BackupError.self) {
+            _ = try service.exportSelectedRecords(
+                [postOnly],
+                from: snap.packageURL,
+                to: existingDest,
+                moveStagedItem: { _, _ in
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+            )
+        }
+
+        // Pre-existing destination and its contents must still be intact
+        #expect(FileManager.default.fileExists(atPath: existingDest.path))
+        #expect(FileManager.default.fileExists(atPath: sentinelURL.path))
+        #expect(try String(contentsOf: sentinelURL, encoding: .utf8) == "preserve-existing-export")
+
+        // No leftover staging or backup directories should remain in exportDir
+        let remainingEntries = try FileManager.default.contentsOfDirectory(
+            at: exportDir,
+            includingPropertiesForKeys: nil,
+            options: []
+        )
+        #expect(remainingEntries.map(\.lastPathComponent) == ["existing-export"])
+    }
 }

@@ -1218,6 +1218,7 @@ public struct BackupService: Sendable {
     @discardableResult
     public func copyPackage(from sourceURL: URL, to destinationURL: URL) throws -> URL {
         try Self.validateRealDirectory(sourceURL)
+        try Self.validateExportDestination(destinationURL, doesNotOverlap: sourceURL)
 
         let manifest: BackupManifest
         do {
@@ -1305,11 +1306,14 @@ public struct BackupService: Sendable {
                 )
             }
 
-            if fm.fileExists(atPath: destinationURL.path) {
-                var trashedExisting: NSURL?
-                try fm.trashItem(at: destinationURL, resultingItemURL: &trashedExisting)
-            }
-            try fm.moveItem(at: stagingURL, to: destinationURL)
+            try Self.commitStagedDirectory(
+                from: stagingURL,
+                to: destinationURL,
+                parentURL: parentURL,
+                moveStagedItem: { source, destination in
+                    try fm.moveItem(at: source, to: destination)
+                }
+            )
             return destinationURL
         } catch let backupError as BackupError {
             try? fm.removeItem(at: stagingURL)
@@ -1413,7 +1417,17 @@ public struct BackupService: Sendable {
         }
     }
 
-    private struct SelectiveExportManifest: Codable {
+    public struct ExportRecordPathPlan: Equatable, Sendable {
+        public let record: BackupRecordEntry
+        public let collectionDirectoryName: String
+        public let fileName: String
+
+        public var relativePath: String {
+            "\(collectionDirectoryName)/\(fileName)"
+        }
+    }
+
+    struct SelectiveExportManifest: Codable, Equatable, Sendable {
         let exportedAt: Date
         let sourceBackupID: UUID?
         let sourceDID: String?
@@ -1422,7 +1436,7 @@ public struct BackupService: Sendable {
         let blobReferenceCount: Int
         let records: [ExportedRecordSummary]
 
-        struct ExportedRecordSummary: Codable {
+        struct ExportedRecordSummary: Codable, Equatable, Sendable {
             let collection: String
             let rkey: String
             let cid: String
@@ -1441,6 +1455,275 @@ public struct BackupService: Sendable {
         let jsonPointer: String
     }
 
+    /// Computes deterministic, collision-safe relative paths for exporting records.
+    /// Shared by selective export and multi-record Finder drag-out, and safe on both
+    /// case-sensitive and case-insensitive volumes (APFS/HFS+).
+    public static func makeCollisionSafeExportPlan(
+        for records: [BackupRecordEntry]
+    ) -> [ExportRecordPathPlan] {
+        let sortedRecords = records.sorted { lhs, rhs in
+            if lhs.collection != rhs.collection { return lhs.collection < rhs.collection }
+            if lhs.rkey != rhs.rkey { return lhs.rkey < rhs.rkey }
+            if lhs.cid != rhs.cid { return lhs.cid < rhs.cid }
+            return lhs.prettyJSON < rhs.prettyJSON
+        }
+
+        // Reserve root-level manifest filenames so no collection directory can collide with them.
+        var usedCollectionDirsLowercased: Set<String> = [
+            "export-manifest.json",
+            "blobs-manifest.json",
+        ]
+        var collectionDirByRaw: [String: String] = [:]
+        var usedFileNamesByCollectionDirLowercased: [String: Set<String>] = [:]
+
+        var plan: [ExportRecordPathPlan] = []
+        plan.reserveCapacity(sortedRecords.count)
+
+        for record in sortedRecords {
+            let collectionDirName: String
+            if let existing = collectionDirByRaw[record.collection] {
+                collectionDirName = existing
+            } else {
+                let allocated = allocateCollisionSafeComponent(
+                    raw: record.collection,
+                    usedLowercased: &usedCollectionDirsLowercased
+                )
+                collectionDirByRaw[record.collection] = allocated
+                collectionDirName = allocated
+            }
+
+            let collectionKey = collectionDirName.lowercased()
+            var usedFileNames = usedFileNamesByCollectionDirLowercased[collectionKey] ?? []
+            let fileName = allocateCollisionSafeComponent(
+                raw: record.rkey,
+                fileExtension: "json",
+                usedLowercased: &usedFileNames
+            )
+            usedFileNamesByCollectionDirLowercased[collectionKey] = usedFileNames
+
+            plan.append(ExportRecordPathPlan(
+                record: record,
+                collectionDirectoryName: collectionDirName,
+                fileName: fileName
+            ))
+        }
+
+        return plan
+    }
+
+    private static func allocateCollisionSafeComponent(
+        raw: String,
+        fileExtension: String = "",
+        usedLowercased: inout Set<String>
+    ) -> String {
+        let sanitized = sanitizeFilenameComponent(raw)
+        let needsDisambiguation = sanitized != raw
+        let baseCandidate = needsDisambiguation
+            ? "\(sanitized)-\(shortSHA256Hex(raw))"
+            : sanitized
+
+        var stem = baseCandidate
+        var candidate = fileExtension.isEmpty ? stem : "\(stem).\(fileExtension)"
+        var collisionIndex = 2
+
+        while usedLowercased.contains(candidate.lowercased()) {
+            if !needsDisambiguation && collisionIndex == 2 {
+                stem = "\(sanitized)-\(shortSHA256Hex(raw))"
+                candidate = fileExtension.isEmpty ? stem : "\(stem).\(fileExtension)"
+                if !usedLowercased.contains(candidate.lowercased()) {
+                    break
+                }
+            }
+            stem = "\(baseCandidate)-\(collisionIndex)"
+            candidate = fileExtension.isEmpty ? stem : "\(stem).\(fileExtension)"
+            collisionIndex += 1
+        }
+
+        usedLowercased.insert(candidate.lowercased())
+        return candidate
+    }
+
+    private static func shortSHA256Hex(_ raw: String, byteCount: Int = 4) -> String {
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.prefix(byteCount).map { String(format: "%02x", $0) }.joined()
+    }
+
+    @discardableResult
+    private static func writePlannedRecords(
+        _ plan: [ExportRecordPathPlan],
+        into rootDirectory: URL
+    ) throws -> Int64 {
+        let fm = FileManager.default
+        var totalBytes: Int64 = 0
+        for item in plan {
+            let collectionDir = rootDirectory.appendingPathComponent(
+                item.collectionDirectoryName,
+                isDirectory: true
+            )
+            try fm.createDirectory(at: collectionDir, withIntermediateDirectories: true)
+            let recordURL = collectionDir.appendingPathComponent(item.fileName, isDirectory: false)
+            let jsonData = Data(item.record.prettyJSON.utf8)
+            try jsonData.write(to: recordURL, options: .withoutOverwriting)
+            totalBytes += Int64(jsonData.count)
+        }
+        return totalBytes
+    }
+
+    private static func canonicalizedDestinationURL(_ url: URL) -> URL {
+        let standardized = url.standardizedFileURL
+        let fm = FileManager.default
+        if fm.fileExists(atPath: standardized.path) {
+            return standardized.resolvingSymlinksInPath().standardizedFileURL
+        }
+        var missingComponents: [String] = []
+        var current = standardized
+        while !fm.fileExists(atPath: current.path) {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path {
+                return standardized
+            }
+            missingComponents.append(current.lastPathComponent)
+            current = parent
+        }
+        var resolved = current.resolvingSymlinksInPath().standardizedFileURL
+        for component in missingComponents.reversed() {
+            resolved.appendPathComponent(component)
+        }
+        return resolved.standardizedFileURL
+    }
+
+    /// Rejects export destinations that match, are contained inside, or contain the source package.
+    static func validateExportDestination(
+        _ destinationURL: URL,
+        doesNotOverlap sourcePackageURL: URL
+    ) throws {
+        guard destinationURL.isFileURL else {
+            throw BackupError.exportFailed("Export destination must be a local file URL.")
+        }
+
+        let canonicalSource = sourcePackageURL.resolvingSymlinksInPath().standardizedFileURL
+        let canonicalDest = canonicalizedDestinationURL(destinationURL)
+        let standardizedDest = destinationURL.standardizedFileURL
+
+        let isCaseInsensitiveVolume = !(
+            (try? canonicalSource.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]).volumeSupportsCaseSensitiveNames)
+                ?? true
+        )
+
+        func pathsOverlap(_ lhsPath: String, _ rhsPath: String) -> Bool {
+            let a = isCaseInsensitiveVolume ? lhsPath.lowercased() : lhsPath
+            let b = isCaseInsensitiveVolume ? rhsPath.lowercased() : rhsPath
+            let normA = a == "/" ? "/" : a.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let normB = b == "/" ? "/" : b.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if normA == normB { return true }
+            if normA == "/" || normB == "/" { return true }
+            if normB.hasPrefix(normA + "/") { return true }
+            if normA.hasPrefix(normB + "/") { return true }
+            return false
+        }
+
+        if pathsOverlap(canonicalSource.path, canonicalDest.path)
+            || pathsOverlap(canonicalSource.path, standardizedDest.path)
+        {
+            throw BackupError.exportFailed(
+                "Export destination cannot overwrite, contain, or be located inside the source backup package."
+            )
+        }
+
+        var sourceStat = stat()
+        guard stat(canonicalSource.path, &sourceStat) == 0 else {
+            throw BackupError.exportFailed("Unable to inspect source backup package.")
+        }
+
+        struct FileIdentity: Hashable {
+            let dev: dev_t
+            let ino: ino_t
+        }
+
+        let sourceID = FileIdentity(dev: sourceStat.st_dev, ino: sourceStat.st_ino)
+        var sourceAndAncestors: Set<FileIdentity> = [sourceID]
+        var cursor = canonicalSource
+        while true {
+            let parent = cursor.deletingLastPathComponent()
+            if parent.path == cursor.path { break }
+            var parentStat = stat()
+            if stat(parent.path, &parentStat) == 0 {
+                sourceAndAncestors.insert(FileIdentity(dev: parentStat.st_dev, ino: parentStat.st_ino))
+            }
+            cursor = parent
+        }
+
+        var destStat = stat()
+        if stat(destinationURL.path, &destStat) == 0 {
+            let destID = FileIdentity(dev: destStat.st_dev, ino: destStat.st_ino)
+            if sourceAndAncestors.contains(destID) {
+                throw BackupError.exportFailed(
+                    "Export destination cannot overwrite, contain, or be located inside the source backup package."
+                )
+            }
+        }
+
+        var destCursor = standardizedDest
+        while true {
+            let parent = destCursor.deletingLastPathComponent()
+            if parent.path == destCursor.path { break }
+            var parentStat = stat()
+            if stat(parent.path, &parentStat) == 0 {
+                let parentID = FileIdentity(dev: parentStat.st_dev, ino: parentStat.st_ino)
+                if parentID == sourceID {
+                    throw BackupError.exportFailed(
+                        "Export destination cannot be located inside the source backup package."
+                    )
+                }
+            }
+            destCursor = parent
+        }
+    }
+
+    /// Commits a staged export directory into `destinationURL` while preserving any pre-existing
+    /// destination if the staged move fails.
+    private static func commitStagedDirectory(
+        from stagingURL: URL,
+        to destinationURL: URL,
+        parentURL: URL,
+        moveStagedItem: (URL, URL) throws -> Void
+    ) throws {
+        let fm = FileManager.default
+        var existingStat = stat()
+        let destinationExists = lstat(destinationURL.path, &existingStat) == 0
+
+        var backupURL: URL?
+        if destinationExists {
+            let candidateBackupURL = parentURL.appendingPathComponent(
+                ".export-backup-\(UUID().uuidString)",
+                isDirectory: (existingStat.st_mode & S_IFMT) == S_IFDIR
+            )
+            try fm.moveItem(at: destinationURL, to: candidateBackupURL)
+            backupURL = candidateBackupURL
+        }
+
+        do {
+            try moveStagedItem(stagingURL, destinationURL)
+        } catch {
+            if let backupURL {
+                var checkStat = stat()
+                if lstat(destinationURL.path, &checkStat) != 0 {
+                    try? fm.moveItem(at: backupURL, to: destinationURL)
+                }
+            }
+            throw error
+        }
+
+        if let backupURL {
+            var trashedBackup: NSURL?
+            do {
+                try fm.trashItem(at: backupURL, resultingItemURL: &trashedBackup)
+            } catch {
+                try? fm.removeItem(at: backupURL)
+            }
+        }
+    }
+
     /// Exports only the chosen records (and any referenced blob descriptors) to a structured folder
     /// without mutating or copying the full `.atprotodrivebackup` package.
     @discardableResult
@@ -1449,10 +1732,28 @@ public struct BackupService: Sendable {
         from sourcePackageURL: URL,
         to destinationURL: URL
     ) throws -> BackupSelectiveExportSummary {
+        try exportSelectedRecords(
+            records,
+            from: sourcePackageURL,
+            to: destinationURL,
+            moveStagedItem: { source, destination in
+                try FileManager.default.moveItem(at: source, to: destination)
+            }
+        )
+    }
+
+    @discardableResult
+    func exportSelectedRecords(
+        _ records: [BackupRecordEntry],
+        from sourcePackageURL: URL,
+        to destinationURL: URL,
+        moveStagedItem: (URL, URL) throws -> Void
+    ) throws -> BackupSelectiveExportSummary {
         try Self.validateRealDirectory(sourcePackageURL)
         guard !records.isEmpty else {
             throw BackupError.exportFailed("Select at least one record to export.")
         }
+        try Self.validateExportDestination(destinationURL, doesNotOverlap: sourcePackageURL)
 
         let sourceManifest = try? loadManifest(at: sourcePackageURL)
         let fm = FileManager.default
@@ -1482,22 +1783,14 @@ public struct BackupService: Sendable {
         }
 
         do {
-            var totalBytes: Int64 = 0
+            let exportPlan = Self.makeCollisionSafeExportPlan(for: records)
+            var totalBytes = try Self.writePlannedRecords(exportPlan, into: stagingURL)
             var exportedSummaries: [SelectiveExportManifest.ExportedRecordSummary] = []
+            exportedSummaries.reserveCapacity(exportPlan.count)
             var blobEntries: [ExportedBlobReferenceEntry] = []
 
-            let sortedRecords = records.sorted { ($0.collection, $0.rkey) < ($1.collection, $1.rkey) }
-            for record in sortedRecords {
-                let collectionDirName = Self.sanitizeFilenameComponent(record.collection)
-                let rkeyFileName = "\(Self.sanitizeFilenameComponent(record.rkey)).json"
-                let collectionDir = stagingURL.appendingPathComponent(collectionDirName, isDirectory: true)
-                try fm.createDirectory(at: collectionDir, withIntermediateDirectories: true)
-
-                let recordURL = collectionDir.appendingPathComponent(rkeyFileName, isDirectory: false)
-                let jsonData = Data(record.prettyJSON.utf8)
-                try jsonData.write(to: recordURL, options: .atomic)
-                totalBytes += Int64(jsonData.count)
-
+            for item in exportPlan {
+                let record = item.record
                 let blobs = BackupBlobReferenceExtractor.extract(from: record.prettyJSON)
                 for blob in blobs {
                     blobEntries.append(ExportedBlobReferenceEntry(
@@ -1515,7 +1808,7 @@ public struct BackupService: Sendable {
                     collection: record.collection,
                     rkey: record.rkey,
                     cid: record.cid,
-                    relativePath: "\(collectionDirName)/\(rkeyFileName)",
+                    relativePath: item.relativePath,
                     blobCount: blobs.count
                 ))
             }
@@ -1524,7 +1817,7 @@ public struct BackupService: Sendable {
             if !blobEntries.isEmpty {
                 let blobsData = try encoder.encode(blobEntries)
                 let blobsURL = stagingURL.appendingPathComponent("blobs-manifest.json", isDirectory: false)
-                try blobsData.write(to: blobsURL, options: .atomic)
+                try blobsData.write(to: blobsURL, options: .withoutOverwriting)
                 totalBytes += Int64(blobsData.count)
             }
 
@@ -1533,24 +1826,25 @@ public struct BackupService: Sendable {
                 sourceBackupID: sourceManifest?.backupID,
                 sourceDID: sourceManifest?.did,
                 sourceCommitRev: sourceManifest?.commitRev,
-                recordCount: sortedRecords.count,
+                recordCount: exportPlan.count,
                 blobReferenceCount: blobEntries.count,
                 records: exportedSummaries
             )
             let manifestData = try encoder.encode(exportManifest)
             let manifestURL = stagingURL.appendingPathComponent("export-manifest.json", isDirectory: false)
-            try manifestData.write(to: manifestURL, options: .atomic)
+            try manifestData.write(to: manifestURL, options: .withoutOverwriting)
             totalBytes += Int64(manifestData.count)
 
-            if fm.fileExists(atPath: destinationURL.path) {
-                var trashedExisting: NSURL?
-                try fm.trashItem(at: destinationURL, resultingItemURL: &trashedExisting)
-            }
-            try fm.moveItem(at: stagingURL, to: destinationURL)
+            try Self.commitStagedDirectory(
+                from: stagingURL,
+                to: destinationURL,
+                parentURL: parentURL,
+                moveStagedItem: moveStagedItem
+            )
 
             return BackupSelectiveExportSummary(
                 destinationURL: destinationURL,
-                exportedRecordCount: sortedRecords.count,
+                exportedRecordCount: exportPlan.count,
                 exportedBlobReferenceCount: blobEntries.count,
                 totalBytesWritten: totalBytes
             )
@@ -1610,18 +1904,8 @@ public struct BackupService: Sendable {
             try Data(only.prettyJSON.utf8).write(to: destinationURL, options: .atomic)
         } else {
             try fm.createDirectory(at: destinationURL, withIntermediateDirectories: true)
-            for record in records.sorted(by: { ($0.collection, $0.rkey) < ($1.collection, $1.rkey) }) {
-                let collectionDir = destinationURL.appendingPathComponent(
-                    sanitizeFilenameComponent(record.collection),
-                    isDirectory: true
-                )
-                try fm.createDirectory(at: collectionDir, withIntermediateDirectories: true)
-                let fileURL = collectionDir.appendingPathComponent(
-                    "\(sanitizeFilenameComponent(record.rkey)).json",
-                    isDirectory: false
-                )
-                try Data(record.prettyJSON.utf8).write(to: fileURL, options: .atomic)
-            }
+            let exportPlan = makeCollisionSafeExportPlan(for: records)
+            _ = try writePlannedRecords(exportPlan, into: destinationURL)
         }
     }
 
