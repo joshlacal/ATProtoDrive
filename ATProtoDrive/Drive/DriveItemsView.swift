@@ -11,11 +11,6 @@ struct DriveDrag: Codable, Transferable {
     }
 }
 
-extension Color {
-    static let driveAccentBlue = Color(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0)
-    static let driveStarGold = Color(red: 1.0, green: 214.0 / 255.0, blue: 10.0 / 255.0)
-}
-
 enum DriveMarqueeSelection {
     static func rect(from start: CGPoint, to current: CGPoint) -> CGRect {
         CGRect(
@@ -69,7 +64,7 @@ struct DriveInlineNameField: View {
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 4))
             .overlay(
                 RoundedRectangle(cornerRadius: 4)
-                    .strokeBorder(Color.driveAccentBlue, lineWidth: 1.5)
+                    .strokeBorder(DriveTheme.systemAccent, lineWidth: 1.5)
             )
             .focused($isFocused)
             .onAppear {
@@ -120,7 +115,7 @@ struct DriveStarButton: View {
             Button(action: action) {
                 Image(systemName: starred ? "star.fill" : "star")
                     .font(font)
-                    .foregroundStyle(starred ? Color.driveStarGold : Color.secondary.opacity(isButtonHovered ? 0.9 : 0.55))
+                    .foregroundStyle(starred ? DriveTheme.starGold : Color.secondary.opacity(isButtonHovered ? 0.9 : 0.55))
                     .opacity(starred || showOutline ? 1 : 0)
                     .frame(width: 20, height: 20)
                     .contentShape(.rect)
@@ -132,7 +127,7 @@ struct DriveStarButton: View {
         } else if starred {
             Image(systemName: "star.fill")
                 .font(font)
-                .foregroundStyle(Color.driveStarGold)
+                .foregroundStyle(DriveTheme.starGold)
                 .accessibilityLabel("Starred")
         }
     }
@@ -295,7 +290,7 @@ extension DriveWorkspace {
         }
         .onKeyPress(.space) {
             guard !searching, model.inlineRename == nil, let item = model.selected, !item.isFolder, model.query.section != .trash else { return .ignored }
-            return model.quickLook(item) ? .handled : .ignored
+            return model.requestQuickLook(item) ? .handled : .ignored
         }
         .onKeyPress(.return) {
             guard !searching, model.inlineRename == nil else { return .ignored }
@@ -621,10 +616,10 @@ private struct DriveDropTargetModifier: ViewModifier {
                 .overlay {
                     if isFolderDropHighlighted {
                         RoundedRectangle(cornerRadius: cornerRadius)
-                            .fill(Color.driveAccentBlue.opacity(0.12))
+                            .fill(DriveTheme.dropTargetFill)
                             .overlay(
                                 RoundedRectangle(cornerRadius: cornerRadius)
-                                    .strokeBorder(Color.driveAccentBlue, lineWidth: 2)
+                                    .strokeBorder(DriveTheme.systemAccent, lineWidth: 2)
                             )
                             .allowsHitTesting(false)
                     }
@@ -770,8 +765,8 @@ private struct DriveGridTileView<ContextMenuContent: View>: View {
         }
         .frame(maxWidth: .infinity)
         .padding(12)
-        .background(selected ? Color.driveAccentBlue.opacity(0.14) : Color.secondary.opacity(0.06), in: .rect(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? Color.driveAccentBlue : Color.clear))
+        .background(selected ? DriveTheme.selectionFill : DriveTheme.subtleSurfaceFill, in: .rect(cornerRadius: DriveTheme.Radius.tile))
+        .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.tile).strokeBorder(selected ? DriveTheme.systemAccent : Color.clear))
         .contentShape(.rect)
         .onHover { isHovered = $0 }
         .onTapGesture(count: 2) {
@@ -869,10 +864,10 @@ private struct DriveGridCanvasView<ContextMenuContent: View>: View {
 
                         if let rect = marqueeRect {
                             Rectangle()
-                                .fill(Color.driveAccentBlue.opacity(0.16))
+                                .fill(DriveTheme.marqueeFill)
                                 .overlay(
                                     Rectangle()
-                                        .strokeBorder(Color.driveAccentBlue, lineWidth: 1)
+                                        .strokeBorder(DriveTheme.systemAccent, lineWidth: 1)
                                 )
                                 .frame(width: rect.width, height: rect.height)
                                 .offset(x: rect.minX, y: rect.minY)

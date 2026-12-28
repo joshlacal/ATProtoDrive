@@ -53,18 +53,13 @@ extension DriveWorkspace {
     }
 
     func open(_ item: DriveItem) {
-        guard model.query.section != .trash, model.busy == nil else { return }
-        model.selection = [item.id]
-        if item.isFolder { navigate(item.id) }
-        else if item.fileExtension == DriveArchive.fileExtension { model.dialog = .openBackup(item) }
-        else if item.canEditText { model.edit(item) }
-        else { model.openInlinePreview(for: item) }
+        model.requestRailOpen(item)
     }
 
     @ViewBuilder var addActions: some View {
         if model.canAdd {
             Button("New Folder…", systemImage: "folder.badge.plus") { model.dialog = .newFolder }
-            Button("New Text Document…", systemImage: "doc.badge.plus") { model.newTextDocument() }
+            Button("New Text Document…", systemImage: "doc.badge.plus") { model.requestNewTextDocument() }
             Button(model.account == nil ? "Import…" : "Upload…", systemImage: "arrow.up.doc") { chooseFiles() }
         }
     }
@@ -92,10 +87,10 @@ extension DriveWorkspace {
                             model.dialog = .openBackup(single)
                         }
                     } else {
-                        Button("Quick Look", systemImage: "eye") { model.selection = ids; model.quickLook(single) }
+                        Button("Quick Look", systemImage: "eye") { model.requestQuickLook(single) }
                     }
                     if single.canEditText && !model.readOnly {
-                        Button("Edit Text…", systemImage: "square.and.pencil") { model.selection = ids; model.edit(single) }
+                        Button("Edit Text…", systemImage: "square.and.pencil") { model.requestEdit(single) }
                     }
                     if !model.readOnly {
                         Button("Add Version…", systemImage: "arrow.up.doc") { model.selection = ids; chooseFiles(replacing: single.id) }
