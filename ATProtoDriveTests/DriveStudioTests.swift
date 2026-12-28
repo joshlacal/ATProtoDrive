@@ -106,31 +106,72 @@ struct DriveStudioTests {
         }
     }
 
-    @Test func parseRenderedSanitizesDisallowedLinksAcrossBlocks() {
+    @Test func parseRenderedSanitizesDisallowedLinksAcrossBlocks() async {
         let source = """
         # [Safe](https://example.com) and [Unsafe](file:///etc/passwd)
+
+        Read [Docs](http://example.org/docs), [Upper](HTTPS://EXAMPLE.NET/path), [Share](smb://server/share), and [Relative](docs/readme.md).
 
         - [Mail](mailto:team@example.com)
         - [Shortcut](shortcuts://run-shortcut?name=Exploit)
 
-        > [JS](javascript:alert(1))
+        1. [Web](https://example.com/step)
+        2. [Call](tel:+15551234567) and [Anchor](#top)
+
+        > [Contact](Mailto:security@example.com) or [JS](javascript:alert(1))
         """
-        let rendered = DriveMarkdownParser.parseRendered(source)
-        #expect(rendered.count == 3)
-        guard case .heading(_, let heading) = rendered[0],
-              case .bulletList(let bullets) = rendered[1],
-              case .blockquote(let quote) = rendered[2] else {
+        let rendered = await Task.detached(priority: .userInitiated) {
+            DriveMarkdownParser.parseRendered(source)
+        }.value
+
+        #expect(rendered.count == 5)
+        guard case .heading(let level, let heading) = rendered[0],
+              case .paragraph(let paragraph) = rendered[1],
+              case .bulletList(let bullets) = rendered[2],
+              case .orderedList(let ordered) = rendered[3],
+              case .blockquote(let quote) = rendered[4] else {
             Issue.record("Unexpected rendered block structure")
             return
         }
-        #expect(bullets.count == 2)
+
+        func extractedLinks(in attributed: AttributedString) -> [(label: String, destination: String)] {
+            attributed.runs[\.link].compactMap { url, range -> (label: String, destination: String)? in
+                guard let url else { return nil }
+                return (label: String(attributed[range].characters), destination: url.absoluteString.lowercased())
+            }
+        }
+
+        #expect(level == 1)
         #expect(String(heading.characters) == "Safe and Unsafe")
-        #expect(heading.runs[\.link].compactMap(\.0).map(\.absoluteString) == ["https://example.com"])
-        #expect(bullets[0].runs[\.link].compactMap(\.0).map(\.absoluteString) == ["mailto:team@example.com"])
-        #expect(bullets[1].runs[\.link].compactMap(\.0).isEmpty)
+        let headingLinks = extractedLinks(in: heading)
+        #expect(headingLinks.map(\.label) == ["Safe"])
+        #expect(headingLinks.map(\.destination) == ["https://example.com"])
+
+        #expect(String(paragraph.characters) == "Read Docs, Upper, Share, and Relative.")
+        let paragraphLinks = extractedLinks(in: paragraph)
+        #expect(paragraphLinks.map(\.label) == ["Docs", "Upper"])
+        #expect(paragraphLinks.map(\.destination) == ["http://example.org/docs", "https://example.net/path"])
+
+        #expect(bullets.count == 2)
+        #expect(String(bullets[0].characters) == "Mail")
+        let firstBulletLinks = extractedLinks(in: bullets[0])
+        #expect(firstBulletLinks.map(\.label) == ["Mail"])
+        #expect(firstBulletLinks.map(\.destination) == ["mailto:team@example.com"])
         #expect(String(bullets[1].characters) == "Shortcut")
-        #expect(quote.runs[\.link].compactMap(\.0).isEmpty)
-        #expect(String(quote.characters) == "JS")
+        #expect(extractedLinks(in: bullets[1]).isEmpty)
+
+        #expect(ordered.count == 2)
+        #expect(String(ordered[0].characters) == "Web")
+        let firstOrderedLinks = extractedLinks(in: ordered[0])
+        #expect(firstOrderedLinks.map(\.label) == ["Web"])
+        #expect(firstOrderedLinks.map(\.destination) == ["https://example.com/step"])
+        #expect(String(ordered[1].characters) == "Call and Anchor")
+        #expect(extractedLinks(in: ordered[1]).isEmpty)
+
+        #expect(String(quote.characters) == "Contact or JS")
+        let quoteLinks = extractedLinks(in: quote)
+        #expect(quoteLinks.map(\.label) == ["Contact"])
+        #expect(quoteLinks.map(\.destination) == ["mailto:security@example.com"])
     }
 
     @Test func jsonFormatterFormatsValidJSONAndReportsErrors() {
