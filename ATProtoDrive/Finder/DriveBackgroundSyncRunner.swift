@@ -219,10 +219,10 @@ actor DriveBackgroundSyncRunner {
         }
 
         if syncPaused && !force {
-            let snap = try? await replica.snapshot()
-            let pendingIDs = (try? await replica.pendingItemIDs()) ?? []
+            let local = try? await replica.readState()
+            let pendingIDs = local?.pendingItemIDs ?? []
             let transferItems = DriveFileProviderEngine.makeTransferItems(
-                from: snap?.catalog,
+                from: local?.snapshot.catalog,
                 pendingIDs: pendingIDs,
                 state: .pending
             )
@@ -234,8 +234,8 @@ actor DriveBackgroundSyncRunner {
                 lastCheckedAt: Date(),
                 lastSyncedAt: priorStatus?.lastSyncedAt,
                 pendingChangesCount: pendingIDs.count,
-                remoteRevision: try? await replica.baseRevision(),
-                localGeneration: snap?.catalog.revision,
+                remoteRevision: local?.baseRevision,
+                localGeneration: local?.snapshot.catalog.revision,
                 transferItems: transferItems
             )
             try? configStore.saveStatus(status)
@@ -338,10 +338,10 @@ actor DriveBackgroundSyncRunner {
         }
 
         if syncPaused && !force {
-            let snap = try? await replica.snapshot()
-            let pendingIDs = (try? await replica.pendingItemIDs()) ?? []
+            let local = try? await replica.readState()
+            let pendingIDs = local?.pendingItemIDs ?? []
             let transferItems = DriveFileProviderEngine.makeTransferItems(
-                from: snap?.catalog,
+                from: local?.snapshot.catalog,
                 pendingIDs: pendingIDs,
                 state: .pending
             )
@@ -353,8 +353,8 @@ actor DriveBackgroundSyncRunner {
                 lastCheckedAt: Date(),
                 lastSyncedAt: priorStatus?.lastSyncedAt,
                 pendingChangesCount: pendingIDs.count,
-                remoteRevision: try? await replica.baseRevision(),
-                localGeneration: snap?.catalog.revision,
+                remoteRevision: local?.baseRevision,
+                localGeneration: local?.snapshot.catalog.revision,
                 transferItems: transferItems
             )
             try? configStore.saveStatus(status)
