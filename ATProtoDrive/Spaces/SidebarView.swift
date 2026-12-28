@@ -53,7 +53,6 @@ struct AccountSpacesSection: View {
         accountStore.spaceModel(for: account.id)
     }
     @State private var showingCreateSpace = false
-    @State private var showingOpenSpace = false
 
 
     var body: some View {
@@ -111,11 +110,6 @@ struct AccountSpacesSection: View {
                     } label: {
                         Label("New Space…", systemImage: "plus")
                     }
-                    Button {
-                        showingOpenSpace = true
-                    } label: {
-                        Label("Open Space by Reference…", systemImage: "link")
-                    }
                 } label: {
                     Image(systemName: "plus")
                         .foregroundStyle(.secondary)
@@ -132,11 +126,6 @@ struct AccountSpacesSection: View {
                     showingCreateSpace = true
                 } label: {
                     Label("New Space…", systemImage: "plus")
-                }
-                Button {
-                    showingOpenSpace = true
-                } label: {
-                    Label("Open Space by Reference…", systemImage: "link")
                 }
                 Divider()
                 Button(role: .destructive) {
@@ -164,11 +153,6 @@ struct AccountSpacesSection: View {
                         selectedSpace = SpaceItem(ref: createdRef, accountDID: account.id)
                     }
                 }
-            }
-        }
-        .sheet(isPresented: $showingOpenSpace) {
-            OpenSpaceSheet(account: account) { openedItem in
-                selectedSpace = openedItem
             }
         }
     }
