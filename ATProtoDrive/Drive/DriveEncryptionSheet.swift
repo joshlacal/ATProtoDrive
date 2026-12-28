@@ -226,9 +226,8 @@ struct DriveEncryptionSheet: View {
                 }
             }
             .font(.callout)
-            .padding(10)
+            .padding(.vertical, 4)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
         }
 
         if model.teamDrive == nil {
@@ -248,7 +247,11 @@ struct DriveEncryptionSheet: View {
                     .font(.body.monospaced())
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
+                    .background(DriveTheme.inputSurface, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                            .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                    )
                     .textSelection(.enabled)
                     .privacySensitive()
                 HStack {

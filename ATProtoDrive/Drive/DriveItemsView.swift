@@ -11,11 +11,6 @@ struct DriveDrag: Codable, Transferable {
     }
 }
 
-extension Color {
-    static let driveAccentBlue = Color(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0)
-    static let driveStarGold = Color(red: 1.0, green: 214.0 / 255.0, blue: 10.0 / 255.0)
-}
-
 enum DriveMarqueeSelection {
     static func rect(from start: CGPoint, to current: CGPoint) -> CGRect {
         CGRect(
@@ -69,7 +64,7 @@ struct DriveInlineNameField: View {
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 4))
             .overlay(
                 RoundedRectangle(cornerRadius: 4)
-                    .strokeBorder(Color.driveAccentBlue, lineWidth: 1.5)
+                    .strokeBorder(DriveTheme.systemAccent, lineWidth: 1.5)
             )
             .focused($isFocused)
             .onAppear {
@@ -120,7 +115,7 @@ struct DriveStarButton: View {
             Button(action: action) {
                 Image(systemName: starred ? "star.fill" : "star")
                     .font(font)
-                    .foregroundStyle(starred ? Color.driveStarGold : Color.secondary.opacity(isButtonHovered ? 0.9 : 0.55))
+                    .foregroundStyle(starred ? DriveTheme.starGold : Color.secondary.opacity(isButtonHovered ? 0.9 : 0.55))
                     .opacity(starred || showOutline ? 1 : 0)
                     .frame(width: 20, height: 20)
                     .contentShape(.rect)
@@ -132,7 +127,7 @@ struct DriveStarButton: View {
         } else if starred {
             Image(systemName: "star.fill")
                 .font(font)
-                .foregroundStyle(Color.driveStarGold)
+                .foregroundStyle(DriveTheme.starGold)
                 .accessibilityLabel("Starred")
         }
     }
@@ -213,7 +208,7 @@ extension DriveBrowser {
     }
 
     func selectFirstSearchResult() -> UUID? {
-        guard acceptsFileCommands, !query.term.isEmpty, let item = visible.first else { return nil }
+        guard acceptsFileCommands, !isSearching, !query.term.isEmpty, let item = visible.first else { return nil }
         selection = [item.id]
         return item.id
     }
@@ -326,7 +321,7 @@ extension DriveWorkspace {
                 )
             }.width(min: 145, ideal: 210)
             TableColumn("Kind", sortUsing: DriveOrder(field: .kind)) { item in
-                let label = item.typeLabel
+                let label = model.catalogIndex.typeLabel(for: item)
                 ViewThatFits(in: .horizontal) {
                     Text(verbatim: label).fixedSize()
                     Text(verbatim: item.compactKindLabel)
@@ -420,9 +415,8 @@ extension DriveWorkspace {
     }
 
     private func path(for item: DriveItem) -> String {
-        let parent = model.catalog.ancestors(of: item).map(\.name).joined(separator: "  ›  ")
         let root = model.teamDrive?.displayTitle ?? (model.readOnly ? "Shared copy" : model.account == nil ? "On My Mac" : "My Drive")
-        return parent.isEmpty ? root : parent
+        return model.catalogIndex.locationPath(for: item, root: root)
     }
 
     private var emptyView: some View {
@@ -458,7 +452,7 @@ extension DriveWorkspace {
                 if model.query.hasFilters {
                     Button("Clear Filters") { model.query.clearFilters() }
                 } else {
-                    Button("Clear Search") { model.query.search = "" }
+                    Button("Clear Search") { model.clearSearch() }
                 }
             } else if model.canAdd {
                 let showAccountSignIn = model.account == nil && model.query.folder == nil && model.query.section == .files && accounts.accounts.isEmpty
@@ -622,10 +616,10 @@ private struct DriveDropTargetModifier: ViewModifier {
                 .overlay {
                     if isFolderDropHighlighted {
                         RoundedRectangle(cornerRadius: cornerRadius)
-                            .fill(Color.driveAccentBlue.opacity(0.12))
+                            .fill(DriveTheme.dropTargetFill)
                             .overlay(
                                 RoundedRectangle(cornerRadius: cornerRadius)
-                                    .strokeBorder(Color.driveAccentBlue, lineWidth: 2)
+                                    .strokeBorder(DriveTheme.systemAccent, lineWidth: 2)
                             )
                             .allowsHitTesting(false)
                     }
@@ -771,8 +765,8 @@ private struct DriveGridTileView<ContextMenuContent: View>: View {
         }
         .frame(maxWidth: .infinity)
         .padding(12)
-        .background(selected ? Color.driveAccentBlue.opacity(0.14) : Color.secondary.opacity(0.06), in: .rect(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? Color.driveAccentBlue : Color.clear))
+        .background(selected ? DriveTheme.selectionFill : DriveTheme.subtleSurfaceFill, in: .rect(cornerRadius: DriveTheme.Radius.tile))
+        .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.tile).strokeBorder(selected ? DriveTheme.systemAccent : Color.clear))
         .contentShape(.rect)
         .onHover { isHovered = $0 }
         .onTapGesture(count: 2) {
@@ -870,10 +864,10 @@ private struct DriveGridCanvasView<ContextMenuContent: View>: View {
 
                         if let rect = marqueeRect {
                             Rectangle()
-                                .fill(Color.driveAccentBlue.opacity(0.16))
+                                .fill(DriveTheme.marqueeFill)
                                 .overlay(
                                     Rectangle()
-                                        .strokeBorder(Color.driveAccentBlue, lineWidth: 1)
+                                        .strokeBorder(DriveTheme.systemAccent, lineWidth: 1)
                                 )
                                 .frame(width: rect.width, height: rect.height)
                                 .offset(x: rect.minX, y: rect.minY)

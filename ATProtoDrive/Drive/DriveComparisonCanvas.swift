@@ -1157,15 +1157,14 @@ private struct RevisionScrubberBar: View {
                             .position(x: x, y: 56)
                     }
 
-                    // Luminous System Accent Blue draggable playhead
+                    // System Accent Blue draggable playhead
                     RoundedRectangle(cornerRadius: 3)
-                        .fill(Color.accentColor)
+                        .fill(DriveTheme.systemAccent)
                         .frame(width: 10, height: 22)
                         .overlay(
                             RoundedRectangle(cornerRadius: 3)
-                                .stroke(Color.white.opacity(0.35), lineWidth: 1)
+                                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
                         )
-                        .shadow(color: Color.accentColor.opacity(0.45), radius: 4, x: 0, y: 0)
                         .position(x: xForIndex(selectedIndex), y: 34)
                 }
                 .contentShape(Rectangle())

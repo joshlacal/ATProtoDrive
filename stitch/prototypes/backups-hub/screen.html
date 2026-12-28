@@ -1,0 +1,484 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Finder — Verified Local Backups</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "on-primary-container": "#002957",
+            "tertiary-fixed-dim": "#47e266",
+            "surface-container": "#1e2023",
+            "on-background": "#e2e2e6",
+            "on-error-container": "#ffdad6",
+            "surface-tint": "#aac7ff",
+            "secondary-container": "#00a6e0",
+            "primary-container": "#3e90ff",
+            "outline-variant": "#414754",
+            "surface-container-lowest": "#0c0e11",
+            "secondary-fixed-dim": "#7bd0ff",
+            "on-tertiary-fixed": "#002106",
+            "surface-container-low": "#1a1c1f",
+            "surface-container-highest": "#333538",
+            "on-tertiary-container": "#00320d",
+            "inverse-on-surface": "#2f3034",
+            "tertiary": "#47e266",
+            "tertiary-container": "#00a73e",
+            "on-error": "#690005",
+            "primary-fixed-dim": "#aac7ff",
+            "on-surface-variant": "#c0c6d6",
+            "inverse-surface": "#e2e2e6",
+            "on-primary-fixed-variant": "#00468d",
+            "on-tertiary-fixed-variant": "#00531a",
+            "tertiary-fixed": "#6cff82",
+            "error-container": "#93000a",
+            "inverse-primary": "#005db8",
+            "secondary": "#7bd0ff",
+            "on-surface": "#e2e2e6",
+            "on-secondary-fixed": "#001e2c",
+            "surface-container-high": "#282a2d",
+            "surface-dim": "#111317",
+            "on-primary": "#003064",
+            "background": "#111317",
+            "error": "#ffb4ab",
+            "primary": "#aac7ff",
+            "on-secondary-container": "#00374d",
+            "surface-variant": "#333538",
+            "on-secondary": "#00354a",
+            "surface": "#111317",
+            "secondary-fixed": "#c4e7ff",
+            "surface-bright": "#37393d",
+            "on-primary-fixed": "#001b3e",
+            "on-tertiary": "#003910",
+            "on-secondary-fixed-variant": "#004c69",
+            "primary-fixed": "#d6e3ff",
+            "outline": "#8b91a0"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xs": "0.25rem",
+            "margin": "1rem",
+            "space-sm": "0.5rem",
+            "space-lg": "1rem",
+            "space-xl": "1.5rem",
+            "space-md": "0.75rem",
+            "gutter": "0px"
+          },
+          "fontFamily": {
+            "headline-md": ["Inter"],
+            "label-sm": ["Inter"],
+            "body-lg": ["Inter"],
+            "body-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "headline-lg": ["Inter"],
+            "label-md": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "label-lg": ["Inter"]
+          },
+          "fontSize": {
+            "headline-md": ["16px", { "lineHeight": "22px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "label-sm": ["10px", { "lineHeight": "12px", "letterSpacing": "0.04em", "fontWeight": "600" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "headline-sm": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-lg": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "label-md": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
+            "label-lg": ["12px", { "lineHeight": "16px", "fontWeight": "500" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 16px;
+      line-height: 1;
+      user-select: none;
+    }
+    .material-symbols-filled {
+      font-variation-settings: 'FILL' 1, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+    }
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(139, 145, 160, 0.25);
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(139, 145, 160, 0.45);
+    }
+  </style>
+</head>
+<body class="bg-background text-on-surface font-body-md text-body-md antialiased selection:bg-primary-container/30 selection:text-on-surface h-screen w-screen overflow-hidden flex flex-col">
+<!-- Top Toolbar -->
+<header class="h-12 bg-surface-container border-b border-outline-variant flex items-center justify-between px-space-lg shrink-0">
+<!-- Left: Traffic lights, Back/Forward, Title -->
+<div class="flex items-center gap-space-lg">
+<div class="flex items-center gap-2">
+<span class="w-3 h-3 rounded-full bg-error/85 border border-outline-variant/40"></span>
+<span class="w-3 h-3 rounded-full bg-secondary/85 border border-outline-variant/40"></span>
+<span class="w-3 h-3 rounded-full bg-tertiary/85 border border-outline-variant/40"></span>
+</div>
+<div class="flex items-center gap-1 ml-space-xs">
+<button class="p-1 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-95 transition-all duration-150" title="Back">
+<span class="material-symbols-outlined">chevron_left</span>
+</button>
+<button class="p-1 rounded-lg text-on-surface-variant/40 cursor-not-allowed" disabled="" title="Forward">
+<span class="material-symbols-outlined">chevron_right</span>
+</button>
+</div>
+<h1 class="font-headline-sm text-headline-sm text-on-surface tracking-tight">Backups</h1>
+</div>
+<!-- Right: Primary & Secondary Actions -->
+<div class="flex items-center gap-space-sm">
+<button class="flex items-center gap-1.5 px-space-md py-1.5 rounded-lg bg-primary-container text-on-surface font-label-lg text-label-lg hover:bg-primary-container/90 active:scale-[0.98] transition-all duration-150">
+<span class="material-symbols-outlined" style="font-size: 15px;">cloud_download</span>
+<span>Back Up Public Repo</span>
+</button>
+<button class="flex items-center gap-1.5 px-space-md py-1.5 rounded-lg border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-container-high active:scale-[0.98] transition-all duration-150">
+<span class="material-symbols-outlined" style="font-size: 15px;">workspaces</span>
+<span>Back Up Space</span>
+</button>
+<button class="flex items-center gap-1.5 px-space-sm py-1.5 rounded-lg border border-outline-variant text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-[0.98] transition-all duration-150" title="Refresh">
+<span class="material-symbols-outlined" style="font-size: 15px;">refresh</span>
+<span class="font-label-lg text-label-lg">Refresh</span>
+</button>
+</div>
+</header>
+<!-- Main 3-Pane Workspace -->
+<div class="flex-1 flex overflow-hidden">
+<!-- Left Sidebar -->
+<aside class="w-60 bg-surface-container-low border-r border-outline-variant flex flex-col justify-between py-space-md px-space-sm overflow-y-auto shrink-0">
+<div class="space-y-space-lg">
+<!-- Section: ON MY MAC -->
+<div>
+<div class="px-space-sm mb-1 font-label-sm text-label-sm text-on-surface-variant/70 tracking-wider">ON MY MAC</div>
+<nav class="space-y-0.5">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined text-secondary">folder</span>
+<span class="font-body-md text-body-md">Files</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">schedule</span>
+<span class="font-body-md text-body-md">Recent</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">star</span>
+<span class="font-body-md text-body-md">Starred</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">delete</span>
+<span class="font-body-md text-body-md">Trash</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">archive</span>
+<span class="font-body-md text-body-md">Backups</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">monitoring</span>
+<span class="font-body-md text-body-md">Activity</span>
+</a>
+</nav>
+</div>
+<!-- Section: CONNECTED ACCOUNT -->
+<div>
+<div class="px-space-sm mb-1 font-label-sm text-label-sm text-on-surface-variant/70 tracking-wider">CONNECTED ACCOUNT</div>
+<nav class="space-y-0.5">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined text-secondary">cloud</span>
+<span class="font-body-md text-body-md">My Drive</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">group</span>
+<span class="font-body-md text-body-md">Shared with Me</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">dashboard</span>
+<span class="font-body-md text-body-md">Overview</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">public</span>
+<span class="font-body-md text-body-md">Public Records</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">folder_shared</span>
+<span class="font-body-md text-body-md">Public Files</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">workspaces</span>
+<span class="font-body-md text-body-md">Spaces</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">lock</span>
+<span class="font-body-md text-body-md">Private App State</span>
+</a>
+<!-- Active Item: Backups -->
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-surface-container-high text-primary font-medium transition-colors" href="#">
+<span class="material-symbols-outlined material-symbols-filled text-primary">verified_user</span>
+<span class="font-body-md text-body-md font-medium">Backups</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">history</span>
+<span class="font-body-md text-body-md">Activity</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">dns</span>
+<span class="font-body-md text-body-md">Server &amp; Account</span>
+</a>
+</nav>
+</div>
+<!-- Section: UTILITIES -->
+<div>
+<div class="px-space-sm mb-1 font-label-sm text-label-sm text-on-surface-variant/70 tracking-wider">UTILITIES</div>
+<nav class="space-y-0.5">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">build</span>
+<span class="font-body-md text-body-md">Utilities</span>
+</a>
+</nav>
+</div>
+</div>
+</aside>
+<!-- Center Pane: Verified Local Backups Table -->
+<main class="flex-1 bg-surface flex flex-col overflow-hidden">
+<!-- Table Header -->
+<div class="grid grid-cols-12 items-center px-space-lg py-space-sm border-b border-outline-variant bg-surface-container-low/60 font-label-sm text-label-sm text-on-surface-variant shrink-0">
+<div class="col-span-5">Snapshot Filename</div>
+<div class="col-span-2">Origin</div>
+<div class="col-span-2">Timestamp</div>
+<div class="col-span-2">Verification</div>
+<div class="col-span-1 text-right">Size</div>
+</div>
+<!-- Table Rows -->
+<div class="flex-1 overflow-y-auto divide-y divide-outline-variant/60" id="snapshot-list">
+<!-- Row 1 (Selected by default) -->
+<div class="snapshot-row grid grid-cols-12 items-center px-space-lg py-space-md bg-primary-container/20 border-l-2 border-l-primary cursor-pointer transition-colors" data-index="0">
+<div class="col-span-5 flex items-center gap-space-sm pr-space-sm min-w-0">
+<span class="material-symbols-outlined text-primary shrink-0">inventory_2</span>
+<span class="font-mono-md text-mono-md text-on-surface truncate">alice_bsky_social_2025-05-14.atprotodrivebackup</span>
+</div>
+<div class="col-span-2">
+<span class="inline-flex items-center px-2 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-md text-label-md text-on-surface-variant">Public Repo</span>
+</div>
+<div class="col-span-2 font-body-sm text-body-sm text-on-surface-variant">May 14, 2025 • 14:32</div>
+<div class="col-span-2 flex items-center gap-1 text-tertiary font-label-md text-label-md">
+<span class="material-symbols-outlined material-symbols-filled" style="font-size: 14px;">check_circle</span>
+<span>CAR Verified</span>
+</div>
+<div class="col-span-1 text-right font-mono-md text-mono-md text-on-surface">142.8 MB</div>
+</div>
+<!-- Row 2 -->
+<div class="snapshot-row grid grid-cols-12 items-center px-space-lg py-space-md hover:bg-surface-container-low cursor-pointer transition-colors" data-index="1">
+<div class="col-span-5 flex items-center gap-space-sm pr-space-sm min-w-0">
+<span class="material-symbols-outlined text-secondary shrink-0">inventory_2</span>
+<span class="font-mono-md text-mono-md text-on-surface truncate">eng_core_vault_2025-05-13.atprotodrivebackup</span>
+</div>
+<div class="col-span-2">
+<span class="inline-flex items-center px-2 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-md text-label-md text-on-surface-variant">Space</span>
+</div>
+<div class="col-span-2 font-body-sm text-body-sm text-on-surface-variant">May 13, 2025 • 09:15</div>
+<div class="col-span-2 flex items-center gap-1 text-tertiary font-label-md text-label-md">
+<span class="material-symbols-outlined material-symbols-filled" style="font-size: 14px;">check_circle</span>
+<span>STAR Verified</span>
+</div>
+<div class="col-span-1 text-right font-mono-md text-mono-md text-on-surface">1.84 GB</div>
+</div>
+<!-- Row 3 -->
+<div class="snapshot-row grid grid-cols-12 items-center px-space-lg py-space-md hover:bg-surface-container-low cursor-pointer transition-colors" data-index="2">
+<div class="col-span-5 flex items-center gap-space-sm pr-space-sm min-w-0">
+<span class="material-symbols-outlined text-secondary shrink-0">inventory_2</span>
+<span class="font-mono-md text-mono-md text-on-surface truncate">design_system_assets_2025-05-10.atprotodrivebackup</span>
+</div>
+<div class="col-span-2">
+<span class="inline-flex items-center px-2 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-md text-label-md text-on-surface-variant">Space</span>
+</div>
+<div class="col-span-2 font-body-sm text-body-sm text-on-surface-variant">May 10, 2025 • 18:40</div>
+<div class="col-span-2 flex items-center gap-1 text-tertiary font-label-md text-label-md">
+<span class="material-symbols-outlined material-symbols-filled" style="font-size: 14px;">check_circle</span>
+<span>STAR Verified</span>
+</div>
+<div class="col-span-1 text-right font-mono-md text-mono-md text-on-surface">612.4 MB</div>
+</div>
+<!-- Row 4 -->
+<div class="snapshot-row grid grid-cols-12 items-center px-space-lg py-space-md hover:bg-surface-container-low cursor-pointer transition-colors" data-index="3">
+<div class="col-span-5 flex items-center gap-space-sm pr-space-sm min-w-0">
+<span class="material-symbols-outlined text-primary shrink-0">inventory_2</span>
+<span class="font-mono-md text-mono-md text-on-surface truncate">public_rfc_archive_2025-05-08.atprotodrivebackup</span>
+</div>
+<div class="col-span-2">
+<span class="inline-flex items-center px-2 py-0.5 rounded bg-surface-container-high border border-outline-variant font-label-md text-label-md text-on-surface-variant">Public Repo</span>
+</div>
+<div class="col-span-2 font-body-sm text-body-sm text-on-surface-variant">May 8, 2025 • 11:05</div>
+<div class="col-span-2 flex items-center gap-1 text-tertiary font-label-md text-label-md">
+<span class="material-symbols-outlined material-symbols-filled" style="font-size: 14px;">check_circle</span>
+<span>CAR Verified</span>
+</div>
+<div class="col-span-1 text-right font-mono-md text-mono-md text-on-surface">114.8 MB</div>
+</div>
+</div>
+</main>
+<!-- Right Pane: Snapshot Metadata Inspector -->
+<aside class="w-80 bg-surface-container-low border-l border-outline-variant flex flex-col justify-between shrink-0 overflow-y-auto">
+<div>
+<!-- Inspector Header -->
+<div class="px-space-lg py-space-md border-b border-outline-variant flex items-center justify-between">
+<h2 class="font-headline-sm text-headline-sm text-on-surface">Snapshot Metadata</h2>
+<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-tertiary/15 text-tertiary font-label-md text-label-md">
+<span class="material-symbols-outlined material-symbols-filled" style="font-size: 12px;">verified</span>
+<span>Verified</span>
+</span>
+</div>
+<!-- Key-Value Metadata Rows -->
+<div class="divide-y divide-outline-variant/60 px-space-lg">
+<div class="py-space-md">
+<div class="font-label-sm text-label-sm text-on-surface-variant mb-1">Origin</div>
+<div class="font-body-md text-body-md text-on-surface" id="meta-origin">Public Repo (@alice.bsky.social)</div>
+</div>
+<div class="py-space-md">
+<div class="font-label-sm text-label-sm text-on-surface-variant mb-1">DID</div>
+<div class="font-mono-sm text-mono-sm text-on-surface break-all" id="meta-did">did:plc:z72i7hdynmk6r22z27h6tvur</div>
+</div>
+<div class="py-space-md">
+<div class="font-label-sm text-label-sm text-on-surface-variant mb-1">PDS URL</div>
+<div class="font-mono-sm text-mono-sm text-on-surface" id="meta-pds">https://bsky.social</div>
+</div>
+<div class="py-space-md">
+<div class="font-label-sm text-label-sm text-on-surface-variant mb-1">Commit Rev</div>
+<div class="font-mono-sm text-mono-sm text-on-surface" id="meta-rev">3k7q2x9m4z2a1</div>
+</div>
+<div class="py-space-md">
+<div class="font-label-sm text-label-sm text-on-surface-variant mb-1">Commit CID</div>
+<div class="font-mono-sm text-mono-sm text-on-surface break-all" id="meta-cid">bafyreig7x4k2m9p5v8n3q1w6z4r2t8y5u1i3o7a9s2d4f6g8h0j2k4l6m</div>
+</div>
+<div class="py-space-md">
+<div class="font-label-sm text-label-sm text-on-surface-variant mb-1">SHA-256</div>
+<div class="font-mono-sm text-mono-sm text-on-surface break-all" id="meta-sha">e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855</div>
+</div>
+<div class="py-space-md">
+<div class="font-label-sm text-label-sm text-on-surface-variant mb-1">Verification Tier</div>
+<div class="font-body-md text-body-md text-tertiary" id="meta-tier">CAR v1 + Merkle Root Verified</div>
+</div>
+</div>
+</div>
+<!-- Bottom Actions -->
+<div class="p-space-lg border-t border-outline-variant space-y-space-sm">
+<button class="w-full flex items-center justify-center gap-1.5 px-space-md py-1.5 rounded-lg border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-container-high active:scale-[0.98] transition-all duration-150" id="copy-sha-btn">
+<span class="material-symbols-outlined" style="font-size: 15px;">content_copy</span>
+<span>Copy SHA-256</span>
+</button>
+<button class="w-full flex items-center justify-center gap-1.5 px-space-md py-1.5 rounded-lg border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-container-high active:scale-[0.98] transition-all duration-150">
+<span class="material-symbols-outlined" style="font-size: 15px;">database</span>
+<span>Browse Offline Records</span>
+</button>
+<button class="w-full flex items-center justify-center gap-1.5 px-space-md py-1.5 rounded-lg border border-outline-variant text-on-surface font-label-lg text-label-lg hover:bg-surface-container-high active:scale-[0.98] transition-all duration-150">
+<span class="material-symbols-outlined" style="font-size: 15px;">folder_open</span>
+<span>Reveal in Finder</span>
+</button>
+</div>
+</aside>
+</div>
+<!-- Bottom Status Bar -->
+<footer class="h-7 bg-surface-container border-t border-outline-variant flex items-center justify-between px-space-lg shrink-0">
+<div class="font-body-sm text-body-sm text-on-surface-variant">4 verified snapshots • 2.71 GB total</div>
+<div class="flex items-center gap-1.5 font-label-md text-label-md text-tertiary">
+<span class="material-symbols-outlined material-symbols-filled" style="font-size: 14px;">check_circle</span>
+<span>CAR/STAR Integrity Verified</span>
+</div>
+</footer>
+<script>
+    const snapshots = [
+      {
+        origin: "Public Repo (@alice.bsky.social)",
+        did: "did:plc:z72i7hdynmk6r22z27h6tvur",
+        pds: "https://bsky.social",
+        rev: "3k7q2x9m4z2a1",
+        cid: "bafyreig7x4k2m9p5v8n3q1w6z4r2t8y5u1i3o7a9s2d4f6g8h0j2k4l6m",
+        sha: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        tier: "CAR v1 + Merkle Root Verified"
+      },
+      {
+        origin: "Space (Engineering Core Vault)",
+        did: "did:plc:9x8k2m4p7v1n5q3w6z8r2t4y",
+        pds: "https://vault.atprotodrive.internal",
+        rev: "3k7p9m2x4v8b1",
+        cid: "bafyreih9m2p5v8n3q1w6z4r2t8y5u1i3o7a9s2d4f6g8h0j2k4l6m7x",
+        sha: "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4",
+        tier: "STAR v2 + Ed25519 Signature Verified"
+      },
+      {
+        origin: "Space (Design System Assets)",
+        did: "did:plc:4v8n3q1w6z4r2t8y5u1i3o7a",
+        pds: "https://vault.atprotodrive.internal",
+        rev: "3k7n4v8b2m9x5",
+        cid: "bafyreif2k9p5v8n3q1w6z4r2t8y5u1i3o7a9s2d4f6g8h0j2k4l6m9c",
+        sha: "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+        tier: "STAR v2 + Ed25519 Signature Verified"
+      },
+      {
+        origin: "Public Repo (@rfc.archive.org)",
+        did: "did:plc:7a9s2d4f6g8h0j2k4l6m9c1v",
+        pds: "https://bsky.social",
+        rev: "3k7m1x4p9v2b8",
+        cid: "bafyreid4f6g8h0j2k4l6m9c1v2b3n4m5q6w7e8r9t0y1u2i3o4p5a6s",
+        sha: "4b227777d4dd1fc61c6f884f48641d02b4d121d3fd328cb08b5531fcacdabf8a",
+        tier: "CAR v1 + Merkle Root Verified"
+      }
+    ];
+
+    const rows = document.querySelectorAll('.snapshot-row');
+    rows.forEach(row => {
+      row.addEventListener('click', () => {
+        rows.forEach(r => {
+          r.classList.remove('bg-primary-container/20', 'border-l-2', 'border-l-primary');
+          r.classList.add('hover:bg-surface-container-low');
+        });
+        row.classList.add('bg-primary-container/20', 'border-l-2', 'border-l-primary');
+        row.classList.remove('hover:bg-surface-container-low');
+
+        const data = snapshots[parseInt(row.dataset.index, 10)];
+        document.getElementById('meta-origin').textContent = data.origin;
+        document.getElementById('meta-did').textContent = data.did;
+        document.getElementById('meta-pds').textContent = data.pds;
+        document.getElementById('meta-rev').textContent = data.rev;
+        document.getElementById('meta-cid').textContent = data.cid;
+        document.getElementById('meta-sha').textContent = data.sha;
+        document.getElementById('meta-tier').textContent = data.tier;
+      });
+    });
+
+    document.getElementById('copy-sha-btn').addEventListener('click', function() {
+      const shaText = document.getElementById('meta-sha').textContent;
+      navigator.clipboard?.writeText(shaText);
+      const label = this.querySelector('span:last-child');
+      const original = label.textContent;
+      label.textContent = 'Copied!';
+      setTimeout(() => { label.textContent = original; }, 1500);
+    });
+  </script>
+</body></html>
