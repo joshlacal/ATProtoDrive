@@ -16,7 +16,7 @@ public struct RecordTableView: View {
 
     @State private var model = RecordListModel()
     @State private var selectedRecordID: RecordRow.ID?
-    @State private var editorMode: RecordEditorSheet.Mode?
+    @State private var studioSession: RecordStudioSession?
     @State private var recordToDelete: RecordRow?
     @State private var actionError: String?
     public init(
@@ -63,70 +63,107 @@ public struct RecordTableView: View {
         }
     }
 
-    public var body: some View {
-        VStack(spacing: 0) {
-            recordHeaderBar
-            Divider()
+    private func activateStudioSession(_ newSession: RecordStudioSession?) {
+        if let previous = studioSession, previous !== newSession {
+            session?.unregisterActiveStudio(previous)
+        }
+        studioSession = newSession
+        if let newSession {
+            session?.registerActiveStudio(newSession) {
+                self.activateStudioSession(nil)
+            }
+        }
+    }
 
-            // Main Records Table (single pane; inspector is hosted by MainWindowView)
-            VStack(spacing: 0) {
-                if model.isLoading && model.rows.isEmpty {
-                    ProgressView("Loading records…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let errorState = model.errorState {
-                    errorView(errorState)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if model.rows.isEmpty {
-                    ContentUnavailableView {
-                        Label("No Records", systemImage: "tablecells")
-                    } description: {
-                        Text("No records found in this repository.")
-                    } actions: {
-                        if account != nil && isOwnRepo {
-                            Button {
-                                editorMode = .create()
-                            } label: {
-                                Label("New Record", systemImage: "plus")
+    public var body: some View {
+        Group {
+            if let studioSession, let account {
+                RecordDocumentStudio(
+                    session: studioSession,
+                    backend: .permissionedSpace(
+                        space: space,
+                        repo: repo,
+                        account: account,
+                        model: model
+                    ),
+                    backTitle: space.skey,
+                    onSaved: { _ in
+                        syncInspectorSelection()
+                    },
+                    onClose: {
+                        self.activateStudioSession(nil)
+                    }
+                )
+            } else {
+                VStack(spacing: 0) {
+                    recordHeaderBar
+                    Divider()
+
+                    // Main Records Table (single pane; inspector is hosted by MainWindowView)
+                    VStack(spacing: 0) {
+                        if model.isLoading && model.rows.isEmpty {
+                            ProgressView("Loading records…")
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if let errorState = model.errorState {
+                            errorView(errorState)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if model.rows.isEmpty {
+                            ContentUnavailableView {
+                                Label("No Records", systemImage: "tablecells")
+                            } description: {
+                                Text("No records found in this repository.")
+                            } actions: {
+                                if account != nil && isOwnRepo {
+                                    Button {
+                                        self.activateStudioSession(.forCreating())
+                                    } label: {
+                                        Label("New Record", systemImage: "plus")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                }
                             }
-                            .buttonStyle(.borderedProminent)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else {
+                            Table(model.rows, selection: $selectedRecordID, sortOrder: $model.sortOrder) {
+                                TableColumn("Collection", value: \.collection) { row in
+                                    Text(row.collection)
+                                        .font(.system(.body, design: .monospaced))
+                                }
+                                .width(min: 150, ideal: 220)
+
+                                TableColumn("Record Key", value: \.rkey) { row in
+                                    Text(row.rkey)
+                                        .font(.system(.body, design: .monospaced))
+                                }
+                                .width(min: 120, ideal: 160)
+
+                                TableColumn("CID", value: \.cid) { row in
+                                    Text(row.cid)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                                .width(min: 180, ideal: 260)
+                            }
+                            .tableStyle(.inset(alternatesRowBackgrounds: false))
+                            .contextMenu(forSelectionType: RecordRow.ID.self) { selectedIDs in
+                                recordContextMenu(for: selectedIDs)
+                            } primaryAction: { selectedIDs in
+                                if let targetID = selectedIDs.first {
+                                    selectedRecordID = targetID
+                                    syncInspectorSelection(openDrawer: true)
+                                    if isOwnRepo, account != nil,
+                                       let row = model.rows.first(where: { $0.id == targetID }) {
+                                        self.activateStudioSession(.forEditing(record: row))
+                                    }
+                                }
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    Table(model.rows, selection: $selectedRecordID, sortOrder: $model.sortOrder) {
-                        TableColumn("Collection", value: \.collection) { row in
-                            Text(row.collection)
-                                .font(.system(.body, design: .monospaced))
-                        }
-                        .width(min: 150, ideal: 220)
-
-                        TableColumn("Record Key", value: \.rkey) { row in
-                            Text(row.rkey)
-                                .font(.system(.body, design: .monospaced))
-                        }
-                        .width(min: 120, ideal: 160)
-
-                        TableColumn("CID", value: \.cid) { row in
-                            Text(row.cid)
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
-                        .width(min: 180, ideal: 260)
-                    }
-                    .tableStyle(.inset(alternatesRowBackgrounds: false))
-                    .contextMenu(forSelectionType: RecordRow.ID.self) { selectedIDs in
-                        recordContextMenu(for: selectedIDs)
-                    } primaryAction: { selectedIDs in
-                        if let targetID = selectedIDs.first {
-                            selectedRecordID = targetID
-                            syncInspectorSelection(openDrawer: true)
-                        }
-                    }
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle("\(space.skey) / \(repo.did)")
         .task(id: "\(space.id)-\(repo.did)-\(repo.rev)-\(repo.hash)-\(account?.id ?? "")-\(refreshToken)") {
@@ -142,6 +179,9 @@ public struct RecordTableView: View {
             syncInspectorSelection()
         }
         .onDisappear {
+            if let studioSession {
+                session?.unregisterActiveStudio(studioSession)
+            }
             session?.inspectedSpaceRecord = nil
         }
         .refreshable {
@@ -150,16 +190,12 @@ public struct RecordTableView: View {
                 syncInspectorSelection()
             }
         }
-        .sheet(item: $editorMode) { mode in
-            if let account {
-                RecordEditorSheet(
-                    space: space,
-                    repo: repo,
-                    account: account,
-                    model: model,
-                    mode: mode
-                )
+        .onKeyPress(.return) {
+            guard studioSession == nil, isOwnRepo, account != nil, let selectedRecord else {
+                return .ignored
             }
+            activateStudioSession(.forEditing(record: selectedRecord))
+            return .handled
         }
         .confirmationDialog(
             "Delete Record",
@@ -227,7 +263,7 @@ public struct RecordTableView: View {
 
             if isOwnRepo {
                 Button {
-                    editorMode = .create()
+                    activateStudioSession(.forCreating())
                 } label: {
                     Label("New", systemImage: "plus")
                 }
@@ -238,7 +274,7 @@ public struct RecordTableView: View {
 
                 Button {
                     if let selectedRecord {
-                        editorMode = .edit(row: selectedRecord)
+                        activateStudioSession(.forEditing(record: selectedRecord))
                     }
                 } label: {
                     Label("Edit", systemImage: "pencil")
@@ -291,7 +327,7 @@ public struct RecordTableView: View {
             } actions: {
                 if account != nil && isOwnRepo {
                     Button {
-                        editorMode = .create()
+                        activateStudioSession(.forCreating())
                     } label: {
                         Label("Create First Record", systemImage: "plus")
                     }
@@ -354,6 +390,14 @@ public struct RecordTableView: View {
     @ViewBuilder
     private func recordContextMenu(for selectedIDs: Set<RecordRow.ID>) -> some View {
         if let targetID = selectedIDs.first, let row = model.rows.first(where: { $0.id == targetID }) {
+            if isOwnRepo && account != nil {
+                Button {
+                    activateStudioSession(.forEditing(record: row))
+                } label: {
+                    Label("Edit Record", systemImage: "pencil")
+                }
+                Divider()
+            }
             ContextMenuEntriesView(
                 items: RecordMenuDescriptors.recordRowMenu(
                     for: row,

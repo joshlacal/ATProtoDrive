@@ -62,6 +62,9 @@ public final class BrowserSession {
     public var selectedItemIDs: Set<String>
     public private(set) var selectedReferences: [String: ResourceReference]
     public var inspectedSpaceRecord: SpaceRecordInspection?
+    public var pendingStudioRecord: RecordLocator?
+    @ObservationIgnored public private(set) weak var activeStudioSession: RecordStudioSession?
+    @ObservationIgnored private var onCloseActiveStudio: (@MainActor () -> Void)?
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
@@ -282,13 +285,17 @@ public final class BrowserSession {
                let navigationGuard, !navigationGuard.shouldAllow(.goToLocation(source)) {
                 return
             }
-            navigateUnchecked(to: target)
+            requestStudioNavigation { [weak self] in
+                self?.performNavigate(to: target)
+            }
         } else {
             guard selectedSource != source else { return }
             if let navigationGuard, !navigationGuard.shouldAllow(.goToLocation(source)) {
                 return
             }
-            selectSourceUnchecked(source)
+            requestStudioNavigation { [weak self] in
+                self?.performSelectSource(source)
+            }
         }
     }
 
@@ -372,11 +379,61 @@ public final class BrowserSession {
         return BrowserPath(source: source)
     }
 
+    public func registerActiveStudio(
+        _ studioSession: RecordStudioSession,
+        onClose: @escaping @MainActor () -> Void
+    ) {
+        activeStudioSession = studioSession
+        onCloseActiveStudio = onClose
+    }
+
+    public func unregisterActiveStudio(_ studioSession: RecordStudioSession) {
+        guard activeStudioSession === studioSession else { return }
+        activeStudioSession = nil
+        onCloseActiveStudio = nil
+    }
+
+    public func closeActiveStudio() {
+        let close = onCloseActiveStudio
+        activeStudioSession = nil
+        onCloseActiveStudio = nil
+        close?()
+    }
+
+    /// Routes navigation out of an active inline RecordDocumentStudio through its
+    /// unsaved-changes decision. Returns `true` if `action` ran immediately, or `false`
+    /// if it was deferred awaiting user confirmation on a dirty draft.
+    @discardableResult
+    public func requestStudioNavigation(
+        prompt: String = "You have unsaved changes in this record draft. Discard your edits and navigate away?",
+        confirmTitle: String = "Discard & Leave",
+        perform action: @escaping @MainActor () -> Void
+    ) -> Bool {
+        guard let activeStudioSession else {
+            action()
+            return true
+        }
+        return activeStudioSession.requestTransition(
+            prompt: prompt,
+            confirmTitle: confirmTitle
+        ) { [weak self] in
+            self?.closeActiveStudio()
+            action()
+        }
+    }
+
     public func selectSource(_ source: BrowserSource?) {
         guard selectedSource != source else { return }
         if let navigationGuard, !navigationGuard.shouldAllow(.selectSource(source)) {
             return
         }
+        requestStudioNavigation { [weak self] in
+            self?.performSelectSource(source)
+        }
+    }
+
+    private func performSelectSource(_ source: BrowserSource?) {
+        guard selectedSource != source else { return }
         selectSourceUnchecked(source)
     }
 
@@ -410,6 +467,13 @@ public final class BrowserSession {
            let navigationGuard, !navigationGuard.shouldAllow(.navigate(newPath)) {
             return
         }
+        requestStudioNavigation { [weak self] in
+            self?.performNavigate(to: newPath)
+        }
+    }
+
+    private func performNavigate(to newPath: BrowserPath) {
+        guard path != newPath else { return }
         navigateUnchecked(to: newPath)
     }
 
@@ -455,6 +519,14 @@ public final class BrowserSession {
            let navigationGuard, !navigationGuard.shouldAllow(.goBack) {
             return
         }
+        requestStudioNavigation { [weak self] in
+            self?.performGoBack()
+        }
+    }
+
+    private func performGoBack() {
+        guard canGoBack, let index = historyIndex else { return }
+        let target = history[index - 1]
         rememberPublicFiles()
         let newIndex = index - 1
         historyIndex = newIndex
@@ -468,6 +540,14 @@ public final class BrowserSession {
            let navigationGuard, !navigationGuard.shouldAllow(.goForward) {
             return
         }
+        requestStudioNavigation { [weak self] in
+            self?.performGoForward()
+        }
+    }
+
+    private func performGoForward() {
+        guard canGoForward, let index = historyIndex else { return }
+        let target = history[index + 1]
         rememberPublicFiles()
         let newIndex = index + 1
         historyIndex = newIndex
