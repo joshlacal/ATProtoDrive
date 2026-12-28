@@ -811,15 +811,7 @@ public struct BlobBrowserView: View {
                         if recovery != .needsReferences { referenceControls }
                     }
                 }
-                if store.isScanningReferences {
-                    let progress = store.referenceProgress
-                    Text("\(progress.collectionsScanned) collections · \(progress.recordsScanned) records · \(progress.referencesFound) references")
-                        .font(.caption).foregroundStyle(.secondary)
-                } else if !store.snapshot.referenceScanComplete && !store.snapshot.blobs.isEmpty && visibleCount > 0 {
-                    Text("Scan public records to find file types and sizes without downloading files.")
-                        .font(.caption).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                BlobReferenceProgressText(store: store, visibleCount: visibleCount)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
@@ -1066,6 +1058,28 @@ public struct BlobBrowserView: View {
     private func copyCID(_ cid: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cid, forType: .string)
+    }
+}
+
+/// Isolates high-frequency `store.referenceProgress` observation from `BlobBrowserView.body`
+/// so scan progress ticks do not re-filter or re-sort the file table.
+private struct BlobReferenceProgressText: View {
+    let store: BlobInventoryStore
+    let visibleCount: Int
+
+    var body: some View {
+        if store.isScanningReferences {
+            let progress = store.referenceProgress
+            Text("\(progress.collectionsScanned) collections · \(progress.recordsScanned) records · \(progress.referencesFound) references")
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+        } else if !store.snapshot.referenceScanComplete && !store.snapshot.blobs.isEmpty && visibleCount > 0 {
+            Text("Scan public records to find file types and sizes without downloading files.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
 
