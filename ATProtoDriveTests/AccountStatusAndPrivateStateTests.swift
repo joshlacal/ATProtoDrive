@@ -150,7 +150,9 @@ struct AccountStatusDiagnosticsTests {
         await model.load(account: account)
 
         let snapshot = try #require(model.snapshot(for: fixtureAliceDID))
-        #expect(snapshot.status == .connected)
+        #expect(snapshot.status == .connectedNoSpaces)
+        #expect(snapshot.supportsSpaces == false)
+        #expect(snapshot.missingSpacesCapabilities == ["#atproto_kem", "#atproto_space_host"])
         #expect(snapshot.authMode == .publicOAuth)
         #expect(snapshot.resolvedPDSURL == URL(string: "https://pds.example")!)
         #expect(snapshot.declaredHandle == "alice.example")
@@ -159,6 +161,7 @@ struct AccountStatusDiagnosticsTests {
         #expect(snapshot.spaceHostURL == nil)
         #expect(snapshot.grantedScopes.isEmpty)
         #expect(snapshot.diagnosticNote?.contains("#atproto_kem") == true)
+        #expect(snapshot.diagnosticNote?.contains("#atproto_space_host") == true)
     }
 
     @Test("malformed #atproto_kem and #atproto_space_host fail closed")
@@ -195,12 +198,72 @@ struct AccountStatusDiagnosticsTests {
             requestedScopes: ["atproto"]
         )
 
-        #expect(snapshot.status == .connected)
+        #expect(snapshot.status == .connectedNoSpaces)
+        #expect(snapshot.supportsSpaces == false)
         #expect(snapshot.resolvedPDSURL == URL(string: "https://pds.example")!)
         #expect(snapshot.hasSpaceKEMKey == false)
         #expect(snapshot.hasSpaceHostService == false)
         #expect(snapshot.spaceHostURL == nil)
         #expect(snapshot.diagnosticNote?.contains("#atproto_space_host") == true)
+    }
+
+    @Test("connectedNoSpaces status reports clear badge title and post-sign-in routing targets My Drive or Overview")
+    func spacesCapabilityStatusAndPostSignInRouting() {
+        #expect(AccountConnectionStatus.connectedNoSpaces.displayTitle == "Connected (No Spaces)")
+        #expect(AccountConnectionStatus.connectedNoSpaces.symbolName == "info.circle.fill")
+
+        let spacesReady = AccountDiagnosticsSnapshot(
+            did: fixtureAliceDID,
+            handle: "alice.spaces.example",
+            authMode: .cab,
+            resolvedPDSURL: URL(string: "https://pds.example")!,
+            declaredHandle: "alice.spaces.example",
+            hasSpaceKEMKey: true,
+            hasSpaceHostService: true,
+            spaceHostURL: URL(string: "https://spaces.example")!,
+            requestedScopes: ["atproto"],
+            status: .connected
+        )
+        let pdsOnly = AccountDiagnosticsSnapshot(
+            did: fixtureBobDID,
+            handle: "bob.bsky.social",
+            authMode: .publicOAuth,
+            resolvedPDSURL: URL(string: "https://bsky.social")!,
+            declaredHandle: "bob.bsky.social",
+            hasSpaceKEMKey: false,
+            hasSpaceHostService: false,
+            spaceHostURL: nil,
+            requestedScopes: ["atproto"],
+            status: .connectedNoSpaces
+        )
+
+        #expect(spacesReady.supportsSpaces == true)
+        #expect(spacesReady.missingSpacesCapabilities.isEmpty)
+        #expect(AddAccountView.postSignInDestination(for: spacesReady) == .drive)
+
+        #expect(pdsOnly.supportsSpaces == false)
+        #expect(pdsOnly.missingSpacesCapabilities == ["#atproto_kem", "#atproto_space_host"])
+        #expect(AddAccountView.postSignInDestination(for: pdsOnly) == .overview)
+    }
+
+    @MainActor
+    @Test("DriveBrowser.describe preserves underlying error details and identifies Spaces prerequisites")
+    func driveBrowserDescribePreservesDetails() {
+        struct SampleError: LocalizedError {
+            let errorDescription: String?
+        }
+
+        let kemMessage = DriveBrowser.describe(SampleError(errorDescription: "Missing #atproto_kem verification method"))
+        #expect(kemMessage.contains("#atproto_kem"))
+        #expect(kemMessage.contains("Missing #atproto_kem verification method"))
+
+        let hostMessage = DriveBrowser.describe(SampleError(errorDescription: "No #atproto_space_host endpoint found"))
+        #expect(hostMessage.contains("#atproto_space_host"))
+        #expect(hostMessage.contains("No #atproto_space_host endpoint found"))
+
+        let genericMessage = DriveBrowser.describe(SampleError(errorDescription: "XRPCNotSupported: com.atproto.space.getSpace"))
+        #expect(genericMessage.contains("XRPCNotSupported: com.atproto.space.getSpace"))
+        #expect(genericMessage.contains("#atproto_space_host"))
     }
 
     @MainActor

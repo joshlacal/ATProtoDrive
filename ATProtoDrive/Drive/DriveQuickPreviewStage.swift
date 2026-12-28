@@ -117,12 +117,12 @@ struct DriveQuickPreviewStage: View {
     @ViewBuilder
     private var content: some View {
         if item.isFolder {
-            let children = model.catalog.items.values.filter { $0.parent == item.id && $0.trashedAt == nil }
+            let childCount = model.catalogIndex.counts(in: item.id).total
             ContentUnavailableView {
                 Label(item.name, systemImage: "folder.fill")
                     .foregroundStyle(.cyan.gradient)
             } description: {
-                Text(children.count == 1 ? "1 item inside this folder" : "\(children.count.formatted()) items inside this folder")
+                Text(childCount == 1 ? "1 item inside this folder" : "\(childCount.formatted()) items inside this folder")
                     .monospacedDigit()
             } actions: {
                 Button("Open Folder") { onOpenFolder(item) }
@@ -150,7 +150,7 @@ struct DriveQuickPreviewStage: View {
 
     private var footer: some View {
         HStack(spacing: 12) {
-            Text(item.typeLabel)
+            Text(model.catalogIndex.typeLabel(for: item))
                 .lineLimit(1)
             if !item.isFolder {
                 Text("·")
