@@ -16,11 +16,26 @@ public actor BlobReferenceIndex {
         value: ATProtocolUnknown
     ) throws {
         let occurrences = try BlobReferenceScanner.scan(value: value, record: record)
+        replaceReferences(for: record, occurrences: occurrences)
+    }
+
+    public func replaceReferences(
+        for record: RecordLocator,
+        occurrences: [BlobReferenceOccurrence]
+    ) {
         removeRecord(record)
         let recordKey = RecordReferenceKey(scope: record.scope, uri: record.uri)
         for occurrence in occurrences {
             occurrencesByBlob[occurrence.blob, default: []].insert(occurrence)
             blobsByRecord[recordKey, default: []].insert(occurrence.blob)
+        }
+    }
+
+    public func replaceReferences(
+        batch: [(record: RecordLocator, occurrences: [BlobReferenceOccurrence])]
+    ) {
+        for (record, occurrences) in batch {
+            replaceReferences(for: record, occurrences: occurrences)
         }
     }
 
