@@ -1427,21 +1427,39 @@ struct DriveReaders: Equatable, Sendable {
         self.people = people
     }
 
+    private struct Entry: Sendable {
+        let entered: String
+        let identifier: String
+    }
+
     static func resolve(_ input: String, owner: String,
-                        using lookup: @Sendable (String) async throws -> String) async throws -> Self {
+                        maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
+                        using lookup: @escaping @Sendable (String) async throws -> String) async throws -> Self {
         let names = input.split { $0 == "," || $0.isWhitespace }
         guard (1...100).contains(names.count) else { throw DriveError.invalidReaders }
-        var people: [Person] = []
-        var seen = Set([owner])
+        var entries: [Entry] = []
+        entries.reserveCapacity(names.count)
         for name in names {
             try Task.checkCancellation()
             let entered = String(name)
             let identifier = entered.hasPrefix("@") ? String(entered.dropFirst()) : entered
             guard !identifier.isEmpty else { throw DriveError.invalidReaders }
-            let did = identifier.hasPrefix("did:") ? identifier : try await lookup(identifier)
-            guard DID.isValidDID(did), seen.insert(did).inserted else { throw DriveError.invalidReaders }
-            people.append(Person(entered: entered, did: did))
+            entries.append(Entry(entered: entered, identifier: identifier))
         }
+        var people: [Person] = []
+        people.reserveCapacity(entries.count)
+        var seen = Set([owner])
+        try await DriveBlockRunner.forEachOrdered(
+            entries,
+            maxConcurrency: maxConcurrency,
+            operation: { _, entry in
+                entry.identifier.hasPrefix("did:") ? entry.identifier : try await lookup(entry.identifier)
+            },
+            consume: { index, did in
+                guard DID.isValidDID(did), seen.insert(did).inserted else { throw DriveError.invalidReaders }
+                people.append(Person(entered: entries[index].entered, did: did))
+            }
+        )
         return Self(owner: owner, people: people)
     }
 }

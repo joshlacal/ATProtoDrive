@@ -463,6 +463,131 @@ struct DriveReplicaTests {
         let replicaDir = folder.root.appendingPathComponent(key, isDirectory: true)
         #expect(!FileManager.default.fileExists(atPath: replicaDir.path))
     }
+
+    @Test func verifyOfflineFilesRepairsConcurrentlyWithSingleCatalogLoadAndCancellation() async throws {
+        final class ProgressRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Int64] = []
+            func record(_ value: Int64) { lock.withLock { values.append(value) } }
+            var recorded: [Int64] { lock.withLock { values } }
+        }
+
+        actor TrackedVerifyStorage: DriveBlockStorage {
+            private let inner: SpaceDriveStorage
+            private var delay: Duration = .milliseconds(25)
+            private var loadCalls = 0
+            private var activeGets = 0
+            private var peakGets = 0
+            private var startedGets = 0
+            private var waitTarget = 0
+            private var waitContinuation: CheckedContinuation<Void, Never>?
+
+            init(inner: SpaceDriveStorage) { self.inner = inner }
+
+            func setDelay(_ delay: Duration) { self.delay = delay }
+            func resetStats() { loadCalls = 0; activeGets = 0; peakGets = 0; startedGets = 0 }
+            func stats() -> (loads: Int, peakGets: Int, startedGets: Int) { (loadCalls, peakGets, startedGets) }
+
+            func waitForStarted(_ target: Int) async {
+                if startedGets >= target { return }
+                waitTarget = target
+                await withCheckedContinuation { continuation in
+                    if startedGets >= target {
+                        continuation.resume()
+                    } else {
+                        waitContinuation = continuation
+                    }
+                }
+            }
+
+            func load() async throws -> DriveCatalog {
+                loadCalls += 1
+                return try await inner.load()
+            }
+
+            func holds(_ key: String) async -> Bool { await inner.holds(key) }
+            func put(_ data: Data, key: String) async throws { try await inner.put(data, key: key) }
+            func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                        progress: @escaping DriveProgress) async throws -> DriveCatalog {
+                try await inner.commit(catalog, replacing: before, from: source, progress: progress)
+            }
+
+            func get(_ key: String) async throws -> Data {
+                startedGets += 1
+                activeGets += 1
+                peakGets = max(peakGets, activeGets)
+                if waitTarget > 0, startedGets >= waitTarget, let continuation = waitContinuation {
+                    waitContinuation = nil
+                    waitTarget = 0
+                    continuation.resume()
+                }
+                defer { activeGets -= 1 }
+                try await Task.sleep(for: delay)
+                return try await inner.get(key)
+            }
+        }
+
+        let harness = try DriveTestDirectory()
+        defer { harness.cleanUp() }
+        let server = DriveTestSpace().drive()
+        var payload = Data(capacity: 6 * DriveFormat.blockSize + 77)
+        for index in 0..<6 {
+            payload.append(Data(repeating: UInt8(index + 11), count: DriveFormat.blockSize))
+        }
+        payload.append(Data(repeating: 0x7A, count: 77))
+        let fileURL = try harness.file("MultiBlock.bin", bytes: payload)
+        let uploaded = try await DriveFiles.importItems([fileURL], into: nil, catalog: DriveCatalog(), storage: server)
+        let id = try #require(uploaded.selection.first)
+        let version = try #require(uploaded.catalog.items[id]?.current)
+        let keys = try #require(version.blocks)
+        #expect(keys.count == 7)
+
+        let mac = DriveReplica(root: harness.root, account: owner)
+        _ = try await mac.sync(with: server, owner: owner, enable: true)
+
+        let hash = DriveFormat.digest(Data(owner.utf8))
+        let objectsDir = harness.root.appendingPathComponent(hash).appendingPathComponent("Objects")
+        for key in keys {
+            try Data("corrupt".utf8).write(to: objectsDir.appendingPathComponent(key))
+        }
+
+        let tracked = TrackedVerifyStorage(inner: server)
+        let progress = ProgressRecorder()
+        let repaired = try await mac.verifyOfflineFiles(with: tracked, owner: owner) { done, _ in
+            progress.record(done)
+        }
+        let repairStats = await tracked.stats()
+        #expect(repaired == keys.count)
+        #expect(repairStats.loads == 1)
+        #expect(repairStats.peakGets > 1)
+        #expect(repairStats.peakGets <= DriveBlockRunner.defaultMaxConcurrency)
+        #expect(progress.recorded.last == Int64(payload.count))
+        #expect(zip(progress.recorded, progress.recorded.dropFirst()).allSatisfy { $0 <= $1 })
+        #expect(try await DriveFiles.read(version, from: mac, maximum: payload.count) == payload)
+
+        // When all blocks are intact, remote.load() is never called.
+        #expect(try await mac.verifyOfflineFiles(with: tracked, owner: owner) == 0)
+        #expect(await tracked.stats().loads == 1)
+
+        // Cancellation stops queued repairs promptly.
+        for key in keys {
+            try Data("corrupt-again".utf8).write(to: objectsDir.appendingPathComponent(key))
+        }
+        await tracked.resetStats()
+        await tracked.setDelay(.seconds(5))
+        let task = Task {
+            try await mac.verifyOfflineFiles(with: tracked, owner: owner)
+        }
+        await tracked.waitForStarted(2)
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected cancellation propagation.
+        }
+        #expect(await tracked.stats().startedGets <= DriveBlockRunner.defaultMaxConcurrency)
+    }
 }
 
 private actor AsyncSignal {
