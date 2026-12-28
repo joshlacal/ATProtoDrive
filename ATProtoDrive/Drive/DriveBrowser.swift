@@ -477,8 +477,11 @@ final class DriveBrowser {
     @ObservationIgnored private var pendingPreview: (item: DriveItem, request: UUID)?
     @ObservationIgnored private var previewRead: Task<URL, Error>?
     @ObservationIgnored private var previewTask: Task<Void, Never>?
+    @ObservationIgnored private var previewGeneration: UInt64 = 0
     @ObservationIgnored private var documentReadTask: Task<Void, Never>?
+    @ObservationIgnored private var documentReadGeneration: UInt64 = 0
     @ObservationIgnored private var backupPrepTask: Task<Void, Never>?
+    @ObservationIgnored private var backupPrepGeneration: UInt64 = 0
 
     // Track B: Serialized catalog mutation queue
     private struct PendingCatalogMutation {
@@ -1479,8 +1482,10 @@ final class DriveBrowser {
     }
 
     func cancelPreview() {
+        previewGeneration &+= 1
         pendingPreview = nil
         previewRead?.cancel()
+        previewRead = nil
         previewTask?.cancel()
         previewTask = nil
         isPreparingPreview = false
@@ -1503,8 +1508,14 @@ final class DriveBrowser {
 
     func cancel() {
         cancelPreview()
+        documentReadGeneration &+= 1
         documentReadTask?.cancel()
+        documentReadTask = nil
+        isReadingDocument = false
+        backupPrepGeneration &+= 1
         backupPrepTask?.cancel()
+        backupPrepTask = nil
+        isPreparingBackup = false
         task?.cancel()
         if let job { queue.cancel(jobID: job) }
         cancelAllTransfers()
@@ -2213,22 +2224,29 @@ final class DriveBrowser {
         let snapshot = catalog
         selection = ids
         backupPrepTask?.cancel()
+        backupPrepGeneration &+= 1
+        let generation = backupPrepGeneration
         isPreparingBackup = true
         problem = nil
         backupPrepTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.isPreparingBackup = false
-                self.backupPrepTask = nil
+                if self.backupPrepGeneration == generation {
+                    self.isPreparingBackup = false
+                    self.backupPrepTask = nil
+                }
             }
+            guard self.backupPrepGeneration == generation else { return }
             do {
                 let subset = try await DriveArchive.selectedItems(ids, in: snapshot)
                 try Task.checkCancellation()
+                guard self.backupPrepGeneration == generation else { return }
                 guard !self.vaultLocked else { return }
                 self.dialog = .backupSelection(subset)
             } catch is CancellationError {
                 return
             } catch {
+                guard self.backupPrepGeneration == generation else { return }
                 if !self.vaultLocked {
                     self.problem = Self.describe(error)
                 }
@@ -2448,18 +2466,24 @@ final class DriveBrowser {
         guard let version = item.current, !hasModalOperation else { return }
         invalidateQuickLook()
         documentReadTask?.cancel()
+        documentReadGeneration &+= 1
+        let generation = documentReadGeneration
         isReadingDocument = true
         problem = nil
         let source = storage
         documentReadTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.isReadingDocument = false
-                self.documentReadTask = nil
+                if self.documentReadGeneration == generation {
+                    self.isReadingDocument = false
+                    self.documentReadTask = nil
+                }
             }
+            guard self.documentReadGeneration == generation else { return }
             do {
                 let data = try await DriveFiles.read(version, from: source, maximum: 4 * 1024 * 1024)
                 try Task.checkCancellation()
+                guard self.documentReadGeneration == generation else { return }
                 guard !self.vaultLocked else { throw DriveError.vaultLocked }
                 guard let content = String(data: data, encoding: .utf8) else {
                     self.openInlinePreview(for: item)
@@ -2469,6 +2493,7 @@ final class DriveBrowser {
             } catch is CancellationError {
                 return
             } catch {
+                guard self.documentReadGeneration == generation else { return }
                 if error as? DriveError == .vaultLocked, self.isCloudVault {
                     self.handleVaultLocked()
                 } else if !self.vaultLocked {
@@ -2735,14 +2760,19 @@ final class DriveBrowser {
         }
         clearPopOutPreview()
         cancelPreview()
+        previewGeneration &+= 1
+        let generation = previewGeneration
         isPreparingPreview = true
         problem = nil
         previewTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.isPreparingPreview = false
-                self.previewTask = nil
+                if self.previewGeneration == generation {
+                    self.isPreparingPreview = false
+                    self.previewTask = nil
+                }
             }
+            guard self.previewGeneration == generation else { return }
             do {
                 let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-popout-preview-\(UUID().uuidString)")
                 let snapshot = self.catalog, source = self.storage
@@ -2763,11 +2793,14 @@ final class DriveBrowser {
                 }
                 self.previewRead = read
                 let result = await read.result
-                self.previewRead = nil
+                if self.previewGeneration == generation {
+                    self.previewRead = nil
+                }
                 defer {
                     if self.popOutPreviewDirectory != directory { try? FileManager.default.removeItem(at: directory) }
                 }
                 try Task.checkCancellation()
+                guard self.previewGeneration == generation else { return }
                 guard !self.vaultLocked else { throw DriveError.vaultLocked }
                 guard self.isShowingStorageLens, self.dialog == nil else { return }
                 let file = try result.get()
@@ -2776,6 +2809,7 @@ final class DriveBrowser {
             } catch is CancellationError {
                 return
             } catch {
+                guard self.previewGeneration == generation else { return }
                 if error as? DriveError == .vaultLocked, self.isCloudVault {
                     self.handleVaultLocked()
                 } else if !self.vaultLocked {
@@ -2807,20 +2841,30 @@ final class DriveBrowser {
         }
         stage = .quickPreview(item)
         if previewDirectory != nil { clearPreview() }
+        let hasActiveInlinePreview = isPreparingPreview && pendingPreview != nil
+        if !hasActiveInlinePreview, isPreparingPreview {
+            cancelPreview()
+        }
         pendingPreview = (item, UUID())
-        guard !isPreparingPreview else { return true }
+        guard !hasActiveInlinePreview else { return true }
+        previewGeneration &+= 1
+        let generation = previewGeneration
         isPreparingPreview = true
         problem = nil
         previewTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.pendingPreview = nil
-                self.isPreparingPreview = false
-                self.previewTask = nil
+                if self.previewGeneration == generation {
+                    self.pendingPreview = nil
+                    self.isPreparingPreview = false
+                    self.previewTask = nil
+                }
             }
+            guard self.previewGeneration == generation else { return }
             do {
                 while let next = self.pendingPreview {
                     try Task.checkCancellation()
+                    guard self.previewGeneration == generation else { return }
                     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-preview-\(UUID().uuidString)")
                     let snapshot = self.catalog, source = self.storage
                     let read = Task {
@@ -2840,12 +2884,15 @@ final class DriveBrowser {
                     }
                     self.previewRead = read
                     let result = await read.result
-                    self.previewRead = nil
+                    if self.previewGeneration == generation {
+                        self.previewRead = nil
+                    }
                     // Until published, the temporary directory belongs only to this read.
                     defer {
                         if self.previewDirectory != directory { try? FileManager.default.removeItem(at: directory) }
                     }
                     try Task.checkCancellation()
+                    guard self.previewGeneration == generation else { return }
                     // Even A → B → A must discard the first A, including its errors.
                     guard self.pendingPreview?.request == next.request else { continue }
                     guard self.selected == next.item, self.dialog == nil else { return }
@@ -2858,6 +2905,7 @@ final class DriveBrowser {
             } catch is CancellationError {
                 return
             } catch {
+                guard self.previewGeneration == generation else { return }
                 if error as? DriveError == .vaultLocked, self.isCloudVault {
                     self.handleVaultLocked()
                 } else if !self.vaultLocked {
@@ -2891,14 +2939,19 @@ final class DriveBrowser {
         guard !hasModalOperation else { return }
         if previewDirectory != nil { clearPreview() }
         cancelPreview()
+        previewGeneration &+= 1
+        let generation = previewGeneration
         isPreparingPreview = true
         problem = nil
         previewTask = Task { [weak self] in
             guard let self else { return }
             defer {
-                self.isPreparingPreview = false
-                self.previewTask = nil
+                if self.previewGeneration == generation {
+                    self.isPreparingPreview = false
+                    self.previewTask = nil
+                }
             }
+            guard self.previewGeneration == generation else { return }
             do {
                 let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-preview-\(UUID().uuidString)")
                 try DiskDriveStorage.makePrivateDirectory(directory)
@@ -2909,6 +2962,7 @@ final class DriveBrowser {
                 try snapshot.insert(DriveItem(parent: nil, name: name, kind: .file, date: version.date, versions: [version]))
                 let file = try await DriveFiles.export(snapshot, from: readable, to: directory)
                 try Task.checkCancellation()
+                guard self.previewGeneration == generation else { return }
                 guard !self.vaultLocked else { throw DriveError.vaultLocked }
                 self.previewDirectory = directory
                 self.preview = file
@@ -2916,6 +2970,7 @@ final class DriveBrowser {
             } catch is CancellationError {
                 return
             } catch {
+                guard self.previewGeneration == generation else { return }
                 if error as? DriveError == .vaultLocked, self.isCloudVault {
                     self.handleVaultLocked()
                 } else if !self.vaultLocked {
