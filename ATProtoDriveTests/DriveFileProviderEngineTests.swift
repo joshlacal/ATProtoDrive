@@ -507,7 +507,7 @@ struct DriveFileProviderEngineTests {
         let trashedFileID = UUID()
 
         try catalog.insert(DriveItem(id: activeFileID, parent: subID, name: "report.txt", kind: .file, versions: [nonEmptyVersion]))
-        catalog.items[activeFileID]?.starred = true
+        try catalog.star([activeFileID], value: true)
         try catalog.insert(DriveItem(id: emptyNoVersionFileID, parent: nil, name: "placeholder.bin", kind: .file, versions: []))
         try catalog.insert(DriveItem(id: nestedTrashedChildID, parent: trashedFolderID, name: "inside-trashed.txt", kind: .file, versions: [emptyVersion]))
         try catalog.insert(DriveItem(id: trashedFileID, parent: nil, name: "trashed.txt", kind: .file, versions: [emptyVersion]))
