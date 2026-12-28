@@ -832,8 +832,33 @@ actor DriveFileProviderEngine {
     }
     // MARK: - Create / Modify / Delete
 
+    private struct StagedChunk: Sendable {
+        let key: String
+        let data: Data
+    }
+
     private func stageFileContent(from url: URL, progress: Progress) async throws -> (size: Int64, blocks: [String], modified: Date) {
-        let storage = localStorage()
+        let progressBox = ProgressBox(value: progress)
+        let staged = try await Self.stageFileContent(
+            from: url,
+            into: localStorage(),
+            progress: { completed, total in
+                if let total {
+                    progressBox.value.totalUnitCount = max(total, 1)
+                }
+                progressBox.value.completedUnitCount = min(completed, progressBox.value.totalUnitCount)
+            }
+        )
+        progress.completedUnitCount = progress.totalUnitCount
+        return staged
+    }
+
+    static func stageFileContent(
+        from url: URL,
+        into storage: any DriveBlockStorage,
+        maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
+        progress: DriveProgress = { _, _ in }
+    ) async throws -> (size: Int64, blocks: [String], modified: Date) {
         let handle = try DiskDriveStorage.openRegularFile(url)
         defer { try? handle.close() }
         var info = stat()
@@ -842,23 +867,42 @@ actor DriveFileProviderEngine {
         }
         let totalSize = info.st_size
         let modified = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)
-        progress.totalUnitCount = max(totalSize, 1)
-        progress.completedUnitCount = 0
+        progress(0, totalSize)
 
         var blocks: [String] = []
+        var seen = Set<String>()
         var readBytes: Int64 = 0
-        while readBytes < totalSize {
-            try Task.checkCancellation()
-            let chunkCount = min(Int(totalSize - readBytes), DriveFormat.blockSize)
-            guard let chunk = try handle.read(upToCount: chunkCount), !chunk.isEmpty else {
-                throw DriveError.fileChanged
+        var completedBytes: Int64 = 0
+        try await DriveBlockRunner.runStreaming(
+            maxConcurrency: maxConcurrency,
+            nextItem: { () throws -> StagedChunk? in
+                while readBytes < totalSize {
+                    try Task.checkCancellation()
+                    let chunkCount = min(Int(totalSize - readBytes), DriveFormat.blockSize)
+                    guard let chunk = try handle.read(upToCount: chunkCount), !chunk.isEmpty else {
+                        throw DriveError.fileChanged
+                    }
+                    let key = DriveFormat.digest(chunk)
+                    blocks.append(key)
+                    readBytes += Int64(chunk.count)
+                    if seen.insert(key).inserted {
+                        return StagedChunk(key: key, data: chunk)
+                    }
+                    completedBytes += Int64(chunk.count)
+                    progress(completedBytes, totalSize)
+                }
+                return nil
+            },
+            operation: { item in
+                try await storage.put(item.data, key: item.key)
+                return Int64(item.data.count)
+            },
+            onComplete: { size in
+                completedBytes += size
+                progress(completedBytes, totalSize)
             }
-            let key = try await storage.store(chunk)
-            blocks.append(key)
-            readBytes += Int64(chunk.count)
-            progress.completedUnitCount = min(readBytes, progress.totalUnitCount)
-        }
-        progress.completedUnitCount = progress.totalUnitCount
+        )
+        progress(totalSize, totalSize)
         return (readBytes, blocks, modified)
     }
 

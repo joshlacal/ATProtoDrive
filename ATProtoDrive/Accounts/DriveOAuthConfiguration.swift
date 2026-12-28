@@ -16,6 +16,7 @@ public enum DriveOAuthError: LocalizedError, Equatable, Sendable {
     case userCancelled
     case sessionStartFailed
     case missingCallbackURL
+    case authorizationError(code: String, description: String?)
 
     public var errorDescription: String? {
         switch self {
@@ -37,6 +38,11 @@ public enum DriveOAuthError: LocalizedError, Equatable, Sendable {
             return "Could not start the system authentication session."
         case .missingCallbackURL:
             return "The authentication session finished without returning a callback URL."
+        case .authorizationError(let code, let description):
+            if let description, !description.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return "Authorization failed (\(code)): \(description)"
+            }
+            return "Authorization failed (\(code)). Please try signing in again."
         }
     }
 }
@@ -110,5 +116,27 @@ public enum DriveOAuthConfiguration: Sendable {
         }
 
         return state
+    }
+
+    /// Inspects an OAuth callback URL for server-reported error parameters (`error` / `error_description`).
+    public static func callbackError(from url: URL) -> DriveOAuthError? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let errorCode = components.queryItems?.first(where: { $0.name == "error" })?.value,
+              !errorCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+
+        let normalizedCode = errorCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalizedCode.caseInsensitiveCompare("access_denied") == .orderedSame {
+            return .userCancelled
+        }
+
+        let description = components.queryItems?
+            .first(where: { $0.name == "error_description" })?
+            .value?
+            .replacingOccurrences(of: "+", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return .authorizationError(code: normalizedCode, description: description)
     }
 }
