@@ -616,18 +616,32 @@ extension DriveWorkspace {
             || model.activeLens != nil || model.preview != nil || session.isLocationPickerPresented {
             fileCommands = nil
         } else {
-            let duplicateAction: (@MainActor () -> Void)? = (!model.readOnly && model.query.section != .trash && !model.selection.isEmpty && !model.hasModalOperation)
-                ? { model.duplicate() }
-                : nil
-            let getInfoAction: (@MainActor () -> Void)? = !model.selection.isEmpty
-                ? { session.isInspectorPresented = true }
-                : nil
-            let copyAction: (@MainActor () -> Void)? = (!model.readOnly && model.query.section != .trash && !model.selection.isEmpty)
-                ? { _ = model.copySelectionToPasteboard() }
-                : nil
-            let pasteAction: (@MainActor () -> Void)? = (model.canAdd && model.canPasteFromPasteboard())
-                ? { _ = model.pasteFromPasteboard() }
-                : nil
+            let model = self.model
+            let session = self.session
+            let duplicateAction: (@MainActor @Sendable () -> Void)?
+            if !model.readOnly && model.query.section != .trash && !model.selection.isEmpty && !model.hasModalOperation {
+                duplicateAction = { @MainActor @Sendable in model.duplicate() }
+            } else {
+                duplicateAction = nil
+            }
+            let getInfoAction: (@MainActor @Sendable () -> Void)?
+            if !model.selection.isEmpty {
+                getInfoAction = { @MainActor @Sendable in session.isInspectorPresented = true }
+            } else {
+                getInfoAction = nil
+            }
+            let copyAction: (@MainActor @Sendable () -> Void)?
+            if !model.readOnly && model.query.section != .trash && !model.selection.isEmpty {
+                copyAction = { @MainActor @Sendable in _ = model.copySelectionToPasteboard() }
+            } else {
+                copyAction = nil
+            }
+            let pasteAction: (@MainActor @Sendable () -> Void)?
+            if model.canAdd && model.canPasteFromPasteboard() {
+                pasteAction = { @MainActor @Sendable in _ = model.pasteFromPasteboard() }
+            } else {
+                pasteAction = nil
+            }
             fileCommands = DriveFileCommands(
                 duplicate: duplicateAction,
                 getInfo: getInfoAction,

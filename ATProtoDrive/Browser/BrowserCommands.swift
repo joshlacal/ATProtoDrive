@@ -20,11 +20,11 @@ public struct BrowserFocusSearchAction: Sendable {
 }
 
 @MainActor
-struct DriveFileCommands {
-    let duplicate: (@MainActor () -> Void)?
-    let getInfo: (@MainActor () -> Void)?
-    let copy: (@MainActor () -> Void)?
-    let paste: (@MainActor () -> Void)?
+struct DriveFileCommands: Sendable {
+    let duplicate: (@MainActor @Sendable () -> Void)?
+    let getInfo: (@MainActor @Sendable () -> Void)?
+    let copy: (@MainActor @Sendable () -> Void)?
+    let paste: (@MainActor @Sendable () -> Void)?
 }
 
 public extension FocusedValues {
