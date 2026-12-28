@@ -248,7 +248,7 @@ struct ATProtoDriveApp: App {
                     await accountStore.restore()
                     await finderController.syncAccountsManifest(accountStore.accounts)
                     await finderController.refresh()
-                    backupStore.reload()
+                    await backupStore.reload()
                 }
                 await recentRepositoryStore.restore()
             }
