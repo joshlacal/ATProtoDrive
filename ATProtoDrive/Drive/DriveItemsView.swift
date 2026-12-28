@@ -491,16 +491,22 @@ extension DriveWorkspace {
                 Spacer()
                 if model.account != nil && !model.readOnly {
                     Button {
-                        model.dialog = .encryption
+                        if model.activeLens == .vault {
+                            model.closeLens()
+                        } else {
+                            model.openLens(.vault)
+                        }
                     } label: {
                         if model.isEncrypted {
                             Label("Encrypted", systemImage: "lock.shield.fill")
-                                .foregroundStyle(.green)
+                                .foregroundStyle(model.activeLens == .vault ? Color.accentColor : Color.green)
                         } else {
                             Label("Encrypt…", systemImage: "lock.open")
+                                .foregroundStyle(model.activeLens == .vault ? Color.accentColor : Color.secondary)
                         }
                     }
                     .buttonStyle(.link)
+                    .accessibilityAddTraits(model.activeLens == .vault ? [.isSelected] : [])
                     .help(model.isEncrypted ? "Labyrinth end-to-end encryption is active for My Drive" : "Encrypt My Drive end-to-end with Labyrinth")
                     Divider().frame(height: 14)
                     if model.offlineConflict {
@@ -514,16 +520,35 @@ extension DriveWorkspace {
                         }
                         .buttonStyle(.link)
                     } else if let status = model.offlineStatus {
-                        Button(status.pending ? "Changes pending" : "Available offline", systemImage: status.pending ? "icloud.and.arrow.up" : "checkmark.icloud") {
-                            model.dialog = .offline
+                        Button {
+                            if model.activeLens == .offlineSync {
+                                model.closeLens()
+                            } else {
+                                model.openLens(.offlineSync)
+                            }
+                        } label: {
+                            Label(status.pending ? "Changes pending" : "Available offline",
+                                  systemImage: status.pending ? "icloud.and.arrow.up" : "checkmark.icloud")
+                                .foregroundStyle(model.activeLens == .offlineSync ? Color.accentColor : Color.secondary)
                         }
                         .help("Last synced " + status.lastSync.formatted())
                         .buttonStyle(.link)
+                        .accessibilityAddTraits(model.activeLens == .offlineSync ? [.isSelected] : [])
                         Button("Sync Now", systemImage: "arrow.triangle.2.circlepath") { model.sync() }
                             .labelStyle(.iconOnly).buttonStyle(.borderless).help("Sync My Drive")
                     } else {
-                        Button("Keep Offline…", systemImage: "icloud.and.arrow.down") { model.dialog = .offline }
-                            .buttonStyle(.link)
+                        Button {
+                            if model.activeLens == .offlineSync {
+                                model.closeLens()
+                            } else {
+                                model.openLens(.offlineSync)
+                            }
+                        } label: {
+                            Label("Keep Offline…", systemImage: "icloud.and.arrow.down")
+                                .foregroundStyle(model.activeLens == .offlineSync ? Color.accentColor : Color.secondary)
+                        }
+                        .buttonStyle(.link)
+                        .accessibilityAddTraits(model.activeLens == .offlineSync ? [.isSelected] : [])
                     }
                     Divider().frame(height: 14)
                 }
