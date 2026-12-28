@@ -114,6 +114,16 @@ codesign -dvv .build/export/ATProtoDrive.app/Contents/Helpers/ATProtoDriveSyncAg
 
 The live public enumeration smoke test is opt-in: prefix the test command with `TEST_RUNNER_ATPROTODRIVE_LIVE_PUBLIC_SMOKE=1`. It only resolves `bsky.app` and lists up to five public blob identifiers. The full test suite isolates persisted accounts in temporary defaults. The live sign-in test requires a signed test host and an explicit `TEST_RUNNER_ATPROTODRIVE_RUN_LIVE_OAUTH=1` opt-in.
 
+### Continuous Integration and Sibling Pins
+
+GitHub Actions enforces tiered checks on pull requests targeting `main` without changing the local sibling-directory layout:
+
+- **`.github/workflows/ci.yml`** runs on every pull request and push to `main`:
+  - **`Linux Rust & Script Checks` (`ubuntu-latest`)**: validates `.github/sibling-pins.json` and helper tests, lints shell and Python scripts under `script/` and `.github/scripts/`, checks out the pinned Rust siblings (`labyrinth`, `Petrel`, `catbird-atproto`), and runs `cargo fmt --check`, `cargo clippy --locked --all-features --all-targets -- -D warnings`, `cargo test --locked --all-features`, and a Linux `atd-recover` smoke test against `Practice.atdlock`.
+  - **`macOS Build, Tests & Recovery` (`macos-15`)**: checks out all four pinned siblings (`Petrel`, `Swan`, `labyrinth`, `catbird-atproto`) adjacent to `ATProtoDrive`, runs `xcodebuild test` with `-skipMacroValidation` and `CODE_SIGNING_ALLOWED=NO`, exports the standalone recovery fixtures via `xcrun xcresulttool`, and verifies them with `script/test_recovery.py`.
+- **`.github/workflows/swan-integration.yml`** (`macOS Swan Integration` on `macos-15`) runs `./script/test_swan.sh` on pull requests touching `ATProtoDrive/Drive/`, `ATProtoDrive/Spaces/`, `Integration/Swan/`, `script/test_swan.sh`, or `.github/sibling-pins.json`, as well as on pushes to `main` and nightly schedules.
+- **Updating sibling pins**: edit the 40-character commit SHA in `.github/sibling-pins.json` on a pull request (updating `DriveLabyrinth/Cargo.lock` or `Package.resolved` in the same PR if transitive dependencies change) and let CI validate the full Linux, macOS, and Swan suites before merging. See [Continuous integration](docs/drive-and-recovery.md#continuous-integration) for branch protection ruleset details.
+
 ---
 
 ## Authentication & CAB Dependency
