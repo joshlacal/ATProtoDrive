@@ -20,7 +20,37 @@ enum DriveMarkdownBlock: Equatable, Sendable {
     case thematicBreak
 }
 
+enum DriveMarkdownLinkPolicy {
+    static let allowedSchemes: Set<String> = ["https", "http", "mailto"]
+
+    static func isAllowed(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased() else {
+            return false
+        }
+        return allowedSchemes.contains(scheme)
+    }
+}
+
 enum DriveMarkdownParser {
+    static func inlineAttributedString(_ raw: String) -> AttributedString? {
+        guard var attributed = try? AttributedString(
+            markdown: raw,
+            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        ) else {
+            return nil
+        }
+        let disallowedRanges = attributed.runs[\.link].compactMap { url, range -> Range<AttributedString.Index>? in
+            guard let url, !DriveMarkdownLinkPolicy.isAllowed(url) else {
+                return nil
+            }
+            return range
+        }
+        for range in disallowedRanges {
+            attributed[range].link = nil
+        }
+        return attributed
+    }
+
     static func parse(_ source: String) -> [DriveMarkdownBlock] {
         let lines = source.components(separatedBy: .newlines)
         var blocks: [DriveMarkdownBlock] = []
@@ -846,6 +876,9 @@ private struct DriveDocumentPreviewPane: View {
                     .padding(.horizontal, 24)
                     .padding(.vertical, 20)
                 }
+                .environment(\.openURL, OpenURLAction { url in
+                    DriveMarkdownLinkPolicy.isAllowed(url) ? .systemAction : .discarded
+                })
                 .task(id: text) {
                     let source = text
                     do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
@@ -1029,10 +1062,7 @@ private struct DriveDocumentPreviewPane: View {
     }
 
     private func inlineMarkdown(_ raw: String) -> Text {
-        if let attributed = try? AttributedString(
-            markdown: raw,
-            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        ) {
+        if let attributed = DriveMarkdownParser.inlineAttributedString(raw) {
             return Text(attributed)
         }
         return Text(verbatim: raw)

@@ -37,6 +37,75 @@ struct DriveStudioTests {
         ])
     }
 
+    @Test func markdownLinkPolicyAllowsOnlySafeSchemes() throws {
+        let allowed = [
+            "https://example.com/docs",
+            "http://example.com",
+            "mailto:user@example.com",
+            "HTTPS://EXAMPLE.COM/Path",
+            "HtTp://example.com/page",
+            "Mailto:User@Example.com"
+        ]
+        for raw in allowed {
+            let url = try #require(URL(string: raw))
+            #expect(DriveMarkdownLinkPolicy.isAllowed(url), "Expected \(raw) to be allowed")
+        }
+
+        let disallowed = [
+            "file:///etc/passwd",
+            "smb://fileserver.local/share",
+            "javascript:alert(1)",
+            "shortcuts://run-shortcut?name=Exploit",
+            "tel:+15551234567",
+            "relative/path.md",
+            "/etc/passwd",
+            "#section",
+            "//evil.example/path"
+        ]
+        for raw in disallowed {
+            let url = try #require(URL(string: raw))
+            #expect(!DriveMarkdownLinkPolicy.isAllowed(url), "Expected \(raw) to be rejected")
+        }
+    }
+
+    @Test func inlineAttributedStringSanitizesDisallowedLinksAndPreservesVisibleText() throws {
+        let allowedMarkdown = "Visit [Docs](https://example.com), [Legacy](http://example.org), [Upper](HTTPS://EXAMPLE.NET/path), and [Email](Mailto:team@example.com)."
+        let allowedAttributed = try #require(DriveMarkdownParser.inlineAttributedString(allowedMarkdown))
+        #expect(String(allowedAttributed.characters) == "Visit Docs, Legacy, Upper, and Email.")
+        let allowedLinks = allowedAttributed.runs[\.link].compactMap { url, range -> (label: String, destination: String)? in
+            guard let url else { return nil }
+            return (String(allowedAttributed[range].characters), url.absoluteString)
+        }
+        #expect(allowedLinks.map(\.label) == ["Docs", "Legacy", "Upper", "Email"])
+        #expect(allowedLinks.map { $0.destination.lowercased() } == [
+            "https://example.com",
+            "http://example.org",
+            "https://example.net/path",
+            "mailto:team@example.com"
+        ])
+
+        let disallowedMarkdown = "Blocked: [Local](file:///etc/passwd), [Share](smb://server/share), [Script](javascript:alert(1)), [Shortcut](shortcuts://run-shortcut?name=Test), [Relative](docs/readme.md), [Root](/etc/passwd), [Anchor](#top)."
+        let disallowedAttributed = try #require(DriveMarkdownParser.inlineAttributedString(disallowedMarkdown))
+        #expect(String(disallowedAttributed.characters) == "Blocked: Local, Share, Script, Shortcut, Relative, Root, Anchor.")
+        let remainingDisallowedLinks = disallowedAttributed.runs[\.link].compactMap(\.0)
+        #expect(remainingDisallowedLinks.isEmpty)
+
+        let mixedMarkdown = "Safe [Site](https://example.com) and unsafe [Open](file:///Applications/Calculator.app)."
+        let mixedAttributed = try #require(DriveMarkdownParser.inlineAttributedString(mixedMarkdown))
+        #expect(String(mixedAttributed.characters) == "Safe Site and unsafe Open.")
+        let mixedLinks = mixedAttributed.runs[\.link].compactMap { url, range -> (label: String, destination: String)? in
+            guard let url else { return nil }
+            return (String(mixedAttributed[range].characters), url.absoluteString)
+        }
+        #expect(mixedLinks.map(\.label) == ["Site"])
+        #expect(mixedLinks.map(\.destination) == ["https://example.com"])
+
+        let malformedMarkdown = "Malformed [broken](not a valid url and [empty]()."
+        if let malformedAttributed = DriveMarkdownParser.inlineAttributedString(malformedMarkdown) {
+            #expect(malformedAttributed.runs[\.link].compactMap(\.0).isEmpty)
+        }
+    }
+
     @Test func jsonFormatterFormatsValidJSONAndReportsErrors() {
         let valid = DriveJSONFormatter.parse(#"{"b":2,"a":[true,"ok",null]}"#)
         switch valid {
