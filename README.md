@@ -85,32 +85,63 @@ xcodebuild test -project ATProtoDrive.xcodeproj \
   -only-testing:ATProtoDriveTests/PublicFilesNavigationRaceTests
 ```
 
-### Release Archive and Signing Verification
+### Release Packaging, Notarization, and GitHub Releases
 
-`Release` builds enable Hardened Runtime (`ENABLE_HARDENED_RUNTIME = YES`), disable SwiftUI previews (`ENABLE_PREVIEWS = NO`), and sign `ATProtoDrive`, `ATProtoDriveFileProvider`, and `ATProtoDriveSyncAgent` with `Developer ID Application` and secure timestamps (`--timestamp`). Archive and export using the checked-in `ExportOptions.plist` template:
+`Release` builds enable Hardened Runtime (`ENABLE_HARDENED_RUNTIME = YES`), disable SwiftUI previews (`ENABLE_PREVIEWS = NO`), and sign `ATProtoDrive`, `ATProtoDriveFileProvider`, and `ATProtoDriveSyncAgent` with `Developer ID Application` and secure timestamps (`--timestamp`).
+
+#### 1. Bump version metadata (single source of truth)
+
+All four Xcode targets (`ATProtoDrive`, `ATProtoDriveFileProvider`, `ATProtoDriveSyncAgent`, and `ATProtoDriveTests`) inherit `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` from [`Version.xcconfig`](Version.xcconfig), and all three shipping `Info.plist` files reference `$(MARKETING_VERSION)`.
+
+Before cutting a release:
+1. Update `MARKETING_VERSION` and increment `CURRENT_PROJECT_VERSION` in `Version.xcconfig`.
+2. Verify all four targets resolve matching values:
+   ```bash
+   for target in ATProtoDrive ATProtoDriveFileProvider ATProtoDriveSyncAgent ATProtoDriveTests; do
+     xcodebuild -project ATProtoDrive.xcodeproj -target "$target" -configuration Release -showBuildSettings \
+       | grep -E '^\s*(MARKETING_VERSION|CURRENT_PROJECT_VERSION) ='
+   done
+   ```
+
+#### 2. Local release or dry run (`script/release.sh`)
+
+Store your Apple notary credentials once in the macOS Keychain:
 
 ```bash
-# Archive Release build
-xcodebuild archive \
-  -project ATProtoDrive.xcodeproj \
-  -scheme ATProtoDrive \
-  -configuration Release \
-  -destination 'generic/platform=macOS' \
-  -archivePath .build/ATProtoDrive.xcarchive \
-  CTL_AGENT="$CTL_AGENT"
-
-# Export Developer ID signed .app bundle
-xcodebuild -exportArchive \
-  -archivePath .build/ATProtoDrive.xcarchive \
-  -exportOptionsPlist ExportOptions.plist \
-  -exportPath .build/export
-
-# Verify deep signature, Developer ID authority, secure timestamp, and Hardened Runtime (0x10000(runtime))
-codesign --verify --deep --strict --verbose=2 .build/export/ATProtoDrive.app
-codesign -dvv .build/export/ATProtoDrive.app
-codesign -dvv .build/export/ATProtoDrive.app/Contents/PlugIns/ATProtoDriveFileProvider.appex
-codesign -dvv .build/export/ATProtoDrive.app/Contents/Helpers/ATProtoDriveSyncAgent.app
+xcrun notarytool store-credentials ATProtoDriveNotary \
+  --apple-id "<apple-id>" \
+  --team-id "44U2ZPNQPK" \
+  --password "<app-specific-password>"
 ```
+
+Run a full local dry run (archives with `ExportOptions.plist`, verifies XCTest gating and deep signatures across the app, File Provider extension, and Sync Agent, notarizes, staples, Gatekeeper-assesses, packages the `.dmg`, builds and tests `RecoveryKit.zip`, and writes `SHA256SUMS` and `RELEASE_NOTES.md` without creating a tag or GitHub Release):
+
+```bash
+ATD_NOTARY_PROFILE=ATProtoDriveNotary ./script/release.sh --dry-run
+```
+
+Useful composable flags:
+- `--format dmg|zip`: package a notarized/stapled `.dmg` (default) or `.zip`.
+- `--readers-dir <dir>`: reuse prebuilt `atd-recover` binaries (`Linux-arm64/atd-recover`, `Linux-x86_64/atd-recover`, and/or `macOS/atd-recover`) instead of cross-compiling Linux `musl` targets locally.
+- `--skip-app`, `--skip-recovery`, `--skip-publish`: run individual stages cleanly.
+- Remove `--dry-run` on a clean git checkout with an incremented `CURRENT_PROJECT_VERSION` to publish directly via `gh release create`.
+
+#### 3. Tag-driven GitHub Actions releases (`.github/workflows/release.yml`)
+
+Pushing a `v*` tag matching `MARKETING_VERSION` (or triggering **Actions → Release → Run workflow** with `dry_run: true`) runs `.github/workflows/release.yml`:
+- Checks out `ATProtoDrive` alongside pinned revisions of `Petrel`, `Swan`, `labyrinth`, and `catbird-atproto` configured in [`.github/sibling-pins.env`](.github/sibling-pins.env). Update the `*_REF` commit SHAs in `.github/sibling-pins.env` before tagging.
+- Builds and natively verifies `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` `atd-recover` binaries on Linux runners via `script/build_recovery_kit.sh --target ...`.
+- Imports the Developer ID `.p12` certificate into an ephemeral macOS Keychain on `macos-15`, executes `script/release.sh`, publishes the verified GitHub Release (`ATProtoDrive-<version>.dmg`, `RecoveryKit.zip`, `SHA256SUMS`), and deletes the ephemeral Keychain in an `always()` cleanup step.
+
+Required GitHub Actions repository secrets:
+- `DEVELOPER_ID_CERTIFICATE_P12_BASE64`: Base64-encoded `Developer ID Application` `.p12` certificate bundle.
+- `DEVELOPER_ID_CERTIFICATE_PASSWORD`: Export password for the `.p12` certificate.
+- `NOTARY_API_KEY_P8_BASE64`: Base64-encoded App Store Connect API private key (`.p8`) for `xcrun notarytool`.
+- `NOTARY_API_KEY_ID`: App Store Connect API Key ID.
+- `NOTARY_API_ISSUER_ID`: App Store Connect API Issuer ID.
+- `SIBLING_REPOS_TOKEN` *(optional for public repos; required if any sibling repository is private)*: Personal access token or GitHub App token with read access to `Petrel`, `Swan`, `labyrinth`, and `catbird-atproto`.
+
+For manual archive and signing inspection without notarization or packaging, see [docs/drive-and-recovery.md](docs/drive-and-recovery.md#verification).
 
 The live public enumeration smoke test is opt-in: prefix the test command with `TEST_RUNNER_ATPROTODRIVE_LIVE_PUBLIC_SMOKE=1`. It only resolves `bsky.app` and lists up to five public blob identifiers. The full test suite isolates persisted accounts in temporary defaults. The live sign-in test requires a signed test host and an explicit `TEST_RUNNER_ATPROTODRIVE_RUN_LIVE_OAUTH=1` opt-in.
 

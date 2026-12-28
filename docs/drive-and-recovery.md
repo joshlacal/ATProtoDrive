@@ -153,11 +153,25 @@ python3 script/test_recovery.py DriveLabyrinth/target/release/atd-recover "$NEW_
 
 ### Package a recovery kit
 
-The [kit builder](../script/package_recovery.py) collects three already tested readers, the same guide and sample as the app, [offline instructions](recovery-kit.txt), project licenses and checksums. Run it on macOS with Python 3 and the `file` utility. Keep the newly created archive on a separate device. Use trusted inputs and keep a trusted copy of the outer checksum elsewhere.
+Use [`script/build_recovery_kit.sh`](../script/build_recovery_kit.sh) to automate building `atd-recover` (`--locked --release --features recovery-cli`) for `aarch64-apple-darwin`, `x86_64-apple-darwin`, `aarch64-unknown-linux-musl`, and `x86_64-unknown-linux-musl`, merging and Developer ID signing/notarizing the universal macOS binary with `xcrun lipo` and `codesign --options runtime --timestamp`, assembling `RecoveryKit.zip` via [`script/package_recovery.py`](../script/package_recovery.py), verifying internal `SHA256SUMS`, and running [`script/test_recovery.py`](../script/test_recovery.py) against `Practice.atdlock`:
 
-1. Build `atd-recover` with the optional Cargo feature above for each processor. Combine the tested `aarch64-apple-darwin` and `x86_64-apple-darwin` builds with `xcrun lipo -create` and sign the resulting universal executable for local use. For Linux use static builds for `aarch64-unknown-linux-musl` and `x86_64-unknown-linux-musl`.
-2. Under an input directory named `readers`, place the final binaries at `macOS/atd-recover`, `Linux-arm64/atd-recover` and `Linux-x86_64/atd-recover`. The script checks file types and architecture labels. It refuses symlinks and existing output archives. It does not sign, publish or run the executables.
-3. From the repository root, create the kit, unpack it in a new folder and check the contents. Test the Linux binaries on their target systems with the included practice file.
+```sh
+# Full four-architecture build, sign, notarize, package, and verify
+ATD_NOTARY_PROFILE=ATProtoDriveNotary ./script/build_recovery_kit.sh \
+  --output .build/release/RecoveryKit.zip
+
+# Reuse prebuilt Linux musl binaries (e.g. from Linux CI runners) while building/notarizing macOS locally
+ATD_NOTARY_PROFILE=ATProtoDriveNotary ./script/build_recovery_kit.sh \
+  --readers-dir ./readers \
+  --output .build/release/RecoveryKit.zip
+
+# Build and natively verify a single Linux musl target on a Linux host
+./script/build_recovery_kit.sh \
+  --target x86_64-unknown-linux-musl \
+  --output-binary ./readers/Linux-x86_64/atd-recover
+```
+
+The underlying [kit builder](../script/package_recovery.py) can still be invoked directly when assembling pre-verified binaries under a `readers` directory (`macOS/atd-recover`, `Linux-arm64/atd-recover`, `Linux-x86_64/atd-recover`):
 
 ```sh
 python3 script/package_recovery.py readers RecoveryKit.zip
@@ -166,6 +180,8 @@ ditto -x -k RecoveryKit.zip checked-kit
 python3 script/test_recovery.py checked-kit/RecoveryKit/macOS/atd-recover \
     checked-kit/RecoveryKit/Practice.atdlock
 ```
+
+Keep the newly created archive on a separate device. Use trusted inputs and keep a trusted copy of the outer checksum elsewhere.
 
 The [standalone recovery decision](DECISIONS.md#2026-12-24--atprotodrive--standalone-file-recovery) explains the scope and optional dependencies.
 
@@ -247,7 +263,18 @@ codesign --verify --deep --strict --verbose=2 \
 )
 ```
 
-To verify a Release archive with Hardened Runtime, `Developer ID Application` signing, and secure timestamps:
+To run the full notarized, stapled release pipeline locally (dry run without creating a tag or GitHub Release):
+
+```sh
+# Bump MARKETING_VERSION and increment CURRENT_PROJECT_VERSION in Version.xcconfig first.
+ATD_NOTARY_PROFILE=ATProtoDriveNotary ./script/release.sh --dry-run
+```
+
+`script/release.sh` verifies that `ATProtoDrive`, `ATProtoDriveFileProvider`, `ATProtoDriveSyncAgent`, and `ATProtoDriveTests` all inherit matching `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` values from [`Version.xcconfig`](../Version.xcconfig), archives and exports using [`ExportOptions.plist`](../ExportOptions.plist), runs `script/verify_release_no_xctest.sh`, verifies deep signatures, Hardened Runtime, and secure timestamps on all three bundles, notarizes and staples both `ATProtoDrive.app` and the packaged `.dmg` (verified via `spctl --assess`), builds and tests `RecoveryKit.zip`, and writes `SHA256SUMS` and `RELEASE_NOTES.md` with source commit SHAs.
+
+For clean-room CI releases, update the pinned commit SHAs in [`.github/sibling-pins.env`](../.github/sibling-pins.env), bump `Version.xcconfig`, and push a matching `v*` tag to trigger [`.github/workflows/release.yml`](../.github/workflows/release.yml) (or dispatch the workflow manually with `dry_run: true`). Configure the repository secrets `DEVELOPER_ID_CERTIFICATE_P12_BASE64`, `DEVELOPER_ID_CERTIFICATE_PASSWORD`, `NOTARY_API_KEY_P8_BASE64`, `NOTARY_API_KEY_ID`, `NOTARY_API_ISSUER_ID`, and (if sibling repos are private) `SIBLING_REPOS_TOKEN`.
+
+To manually inspect a Release archive without notarization or packaging:
 
 ```sh
 ctl run --slot xcode -- xcodebuild archive \
