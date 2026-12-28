@@ -466,7 +466,13 @@ impl<'a> Reader<'a> {
         self.plain_buf.resize(plain_len, 0);
         let session = self.session.as_ref().ok_or_else(invalid)?;
         let written = session
-            .transform_into(true, self.ordinal, kind, &self.sealed_buf, &mut self.plain_buf)
+            .transform_into(
+                true,
+                self.ordinal,
+                kind,
+                &self.sealed_buf,
+                &mut self.plain_buf,
+            )
             .ok_or_else(invalid)?;
         require(written == plain_len)?;
         self.ordinal += 1;
