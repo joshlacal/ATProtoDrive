@@ -240,4 +240,91 @@ struct DriveCatalogIndexTests {
         browser.apply(DriveChange(draft, [added.id]))
         #expect(browser.selection == [added.id])
     }
+
+    @MainActor @Test func browserPreservesPendingSearchAcrossSortFilterScopeAndClearsOnNavigate() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root.appendingPathComponent("Drive"), isSample: true)
+
+        var catalog = DriveCatalog()
+        let work = try catalog.createFolder(named: "Work", parent: nil)
+        let alpha = DriveItem(parent: work, name: "Project brief alpha.txt", kind: .file, versions: [version("alpha")])
+        let beta = DriveItem(parent: work, name: "Project brief beta.png", kind: .file, versions: [version("beta")])
+        let gamma = DriveItem(parent: nil, name: "Project brief gamma.txt", kind: .file, versions: [version("gamma")])
+        let notes = DriveItem(parent: nil, name: "Notes.txt", kind: .file, versions: [version("notes")])
+        for item in [alpha, beta, gamma, notes] {
+            try catalog.insert(item)
+        }
+
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        browser.searchDebounce = .milliseconds(40)
+        await browser.load()
+        browser.apply(DriveChange(catalog, []))
+
+        let clock = ContinuousClock()
+        @MainActor func waitForSearch() async throws {
+            let deadline = clock.now.advanced(by: .seconds(5))
+            while browser.isSearching && clock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            #expect(!browser.isSearching)
+        }
+
+        // Changing sort direction during the debounce interval reschedules the pending search.
+        browser.searchText = "Project brief"
+        #expect(browser.isSearching)
+        #expect(browser.query.search.isEmpty)
+        browser.query.ascending.toggle()
+        #expect(browser.isSearching)
+        #expect(browser.searchText == "Project brief")
+        try await waitForSearch()
+        #expect(browser.query.search == "Project brief")
+        #expect(!browser.query.ascending)
+        #expect(browser.visible.map(\.name) == [
+            "Project brief gamma.txt",
+            "Project brief beta.png",
+            "Project brief alpha.txt",
+        ])
+
+        // Changing type filter during the debounce interval reschedules the pending search.
+        browser.clearSearch()
+        browser.query.ascending = true
+        browser.searchText = "Project brief"
+        #expect(browser.isSearching)
+        browser.query.filter = .documents
+        #expect(browser.isSearching)
+        #expect(browser.searchText == "Project brief")
+        try await waitForSearch()
+        #expect(browser.query.search == "Project brief")
+        #expect(browser.query.filter == .documents)
+        #expect(browser.visible.map(\.name) == [
+            "Project brief alpha.txt",
+            "Project brief gamma.txt",
+        ])
+
+        // Changing search scope during the debounce interval reschedules the pending search.
+        browser.navigate(to: work, section: .files)
+        browser.searchText = "Project brief"
+        #expect(browser.isSearching)
+        browser.query.searchInFolder = true
+        #expect(browser.isSearching)
+        #expect(browser.searchText == "Project brief")
+        try await waitForSearch()
+        #expect(browser.query.search == "Project brief")
+        #expect(browser.query.searchInFolder)
+        #expect(browser.visible.map(\.name) == [
+            "Project brief alpha.txt",
+            "Project brief beta.png",
+        ])
+
+        // Navigating away during the debounce interval cancels and explicitly clears pending search text.
+        browser.clearSearch()
+        browser.searchText = "Project brief"
+        #expect(browser.isSearching)
+        browser.navigate(to: nil, section: .files)
+        #expect(!browser.isSearching)
+        #expect(browser.searchText.isEmpty)
+        #expect(browser.query.search.isEmpty)
+        #expect(browser.visible.map(\.name) == ["Work", "Notes.txt", "Project brief gamma.txt"])
+    }
 }

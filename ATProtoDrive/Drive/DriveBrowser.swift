@@ -290,13 +290,21 @@ final class DriveBrowser {
         didSet {
             guard !suppressingQueryRefresh else { return }
             if oldValue != query {
+                let pendingSearch = searchText != query.search ? searchText : nil
                 cancelPendingQuery()
-                if oldValue.search != query.search {
-                    syncSearchText(to: query.search)
-                }
                 interaction &+= 1
                 inlineRename = nil
-                refreshVisible()
+                if oldValue.search != query.search
+                    || oldValue.section != query.section
+                    || oldValue.folder != query.folder {
+                    syncSearchText(to: query.search)
+                    refreshVisible()
+                } else {
+                    refreshVisible()
+                    if let pendingSearch {
+                        scheduleSearch(for: pendingSearch)
+                    }
+                }
             }
         }
     }
@@ -469,6 +477,7 @@ final class DriveBrowser {
             query.folder = nil
         }
         if let pendingSearch {
+            syncSearchText(to: pendingSearch)
             scheduleSearch(for: pendingSearch)
         }
         if isShowingStorageLens {
@@ -627,6 +636,8 @@ final class DriveBrowser {
     }
 
     func navigate(to folder: UUID?, section: DriveSection, selecting id: UUID? = nil) {
+        cancelPendingQuery()
+        syncSearchText(to: "")
         dismissResult()
         inlineRename = nil
         selection.removeAll()
@@ -1192,8 +1203,13 @@ final class DriveBrowser {
         let builtIndex = await Self.buildIndex(for: snapshot.catalog)
         (offlineStatus, dropped) = (snapshot.status, snapshot.dropped)
         offlineConflicts = snapshot.status.conflicts
+        let pendingSearch = searchText != query.search ? searchText : nil
         setCatalog(snapshot.catalog, index: builtIndex)
         if let id = query.folder, (try? catalog.folder(id)) == nil { query.folder = nil }
+        if let pendingSearch {
+            syncSearchText(to: pendingSearch)
+            scheduleSearch(for: pendingSearch)
+        }
     }
 
     /// The offline copy stays usable until the server takes requests again.
