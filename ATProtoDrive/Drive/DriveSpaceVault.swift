@@ -451,6 +451,7 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         let normalized = DriveSpaceCipher.normalizeCode(code)
         guard !normalized.isEmpty else { throw DriveError.invalidCode }
         try save(Data(normalized.utf8), query: baseQuery(for: spaceURI, dataProtection: true))
+        try? deleteSingle(baseQuery(for: spaceURI, service: Self.service, dataProtection: false))
     }
 
     func removeRecoveryCode(for spaceURI: String) throws {
@@ -514,6 +515,7 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
             return
         }
         try save(data, query: baseQuery(for: spaceURI, service: service, dataProtection: true))
+        try? deleteSingle(baseQuery(for: spaceURI, service: service, dataProtection: false))
     }
 
     /// Update in place so a failed write cannot destroy the only stored copy.

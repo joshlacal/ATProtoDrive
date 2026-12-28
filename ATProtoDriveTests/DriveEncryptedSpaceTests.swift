@@ -502,6 +502,29 @@ struct DriveEncryptedSpaceTests {
         #expect(backend.recordedOperations.allSatisfy { $0.dataProtection })
     }
 
+    @Test func writingToDataProtectionRemovesStaleLegacyCopy() throws {
+        let backend = MockDriveKeychainBackend()
+        let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
+        let store = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
+        let markStore = KeychainDriveV3MarkStore(accessGroup: accessGroup, backend: backend)
+        let staleCode = try DriveSpaceCipher.generateRecoveryCode()
+        let freshCode = try DriveSpaceCipher.generateRecoveryCode()
+        let freshMark = DriveV3Mark(sequence: 9, digest: Data([9, 8, 7]))
+
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data(staleCode.utf8))
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.stateService, account: Self.spaceURI, accessGroup: accessGroup, data: Data("upgrading".utf8))
+        backend.seedLegacy(service: KeychainDriveV3MarkStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data([0]))
+
+        try store.setRecoveryCode(freshCode, for: Self.spaceURI)
+        try store.setVaultState(.encrypted, for: Self.spaceURI)
+        try markStore.setMark(freshMark, for: Self.spaceURI)
+
+        #expect(backend.legacyItemCount == 0)
+        #expect(try store.recoveryCode(for: Self.spaceURI) == freshCode)
+        #expect(try store.vaultState(for: Self.spaceURI) == .encrypted)
+        #expect(try markStore.mark(for: Self.spaceURI) == freshMark)
+    }
+
     @Test func lazyMigrationLeavesLegacyItemIntactWhenDataProtectionWriteFails() throws {
         let backend = MockDriveKeychainBackend()
         let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
