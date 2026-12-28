@@ -92,9 +92,13 @@ private struct BrowserSceneRoot: View {
                 pendingArchive = backup
             } else if let shareRef = DriveShareLink.parse(url) {
                 routeShareLink(shareRef)
-            } else if (try? DriveOAuthConfiguration.validateCallbackURL(url)) != nil {
+            } else if url.scheme?.caseInsensitiveCompare(DriveOAuthConfiguration.callbackScheme) == .orderedSame {
                 Task {
-                    try? await accountStore.handleCallback(url)
+                    do {
+                        try await accountStore.handleCallback(url)
+                    } catch {
+                        // Error is already recorded in accountStore.oauthAttemptState for active sign-in / reconnect views.
+                    }
                 }
             }
         }
