@@ -285,7 +285,7 @@ private enum ActiveSpaceSyncPass {
 
 /// One Drive per writer. Only the owner's account can create records. Shared copies
 /// use a separate memberspace and give the recipient read access only.
-struct SpaceDriveStorage: DriveEncryptedSpaceStorage {
+struct SpaceDriveStorage: DriveBlockStorage {
     static let personalType = "blue.catbird.drive.library"
     static let shareType = "blue.catbird.drive.share"
     static let vaultCollection = DriveSpaceVaultDescriptor.collection
@@ -293,8 +293,6 @@ struct SpaceDriveStorage: DriveEncryptedSpaceStorage {
     static let blockCollection = "blue.catbird.drive.block"
     static let defaultPolicyCacheTTL: Duration = .seconds(30)
     static let revisionPageSize = 1000
-
-    var isAlwaysEncrypted: Bool { false }
 
     struct Record: Sendable {
         let key: String
@@ -457,7 +455,6 @@ struct SpaceDriveStorage: DriveEncryptedSpaceStorage {
         try vaultStore.removeRecoveryCode(for: spaceURI)
         try vaultStore.setVaultState(nil, for: spaceURI)
     }
-
     func storedRecoveryCode() -> String? {
         guard !spaceURI.isEmpty else { return nil }
         return vaultStore.recoveryCode(for: spaceURI)
@@ -519,9 +516,9 @@ struct SpaceDriveStorage: DriveEncryptedSpaceStorage {
 
     private func encryptBlocks(of catalog: DriveCatalog, descriptor: DriveSpaceVaultDescriptor,
                                recoveryCode: String, progress: DriveProgress = { _, _ in }) async throws {
-        let sizes = try catalog.blockSizes()
-        let entries = sizes.sorted(by: { $0.key < $1.key }).map { DriveBlockEntry(key: $0.key, size: $0.value) }
-        let total = Int64(sizes.values.reduce(0, +))
+        let blocks = try catalog.blocks()
+        let entries = blocks.sorted(by: { $0.key < $1.key }).map { DriveBlockEntry(key: $0.key, size: $0.value.size) }
+        let total = blocks.values.reduce(Int64(0)) { $0 + Int64($1.size) }
         var done: Int64 = 0
         try await DriveBlockRunner.run(
             entries,
@@ -795,6 +792,14 @@ struct SpaceDriveStorage: DriveEncryptedSpaceStorage {
         return catalog
     }
 
+    func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                progress: @escaping DriveProgress) async throws -> DriveCatalog {
+        guard access != .reader else { throw DriveError.readOnly }
+        try await storeContents(of: catalog, replacing: before, from: source, progress: progress)
+        try await commit(catalog, replacing: before.revision)
+        return catalog
+    }
+
     func commit(_ catalog: DriveCatalog, replacing revision: Int) async throws {
         try await commit(catalog, replacing: revision, allowPlaintextBase: false)
     }
@@ -886,6 +891,9 @@ struct SpaceDriveStorage: DriveEncryptedSpaceStorage {
         }
         try await putPlainBlock(data, key: key)
     }
+
+    /// Asking would cost a request for each block.
+    func holds(_ key: String) -> Bool { true }
 
     func get(_ key: String) async throws -> Data {
         try Task.checkCancellation()
@@ -1349,7 +1357,7 @@ struct DriveShareAccess: Sendable {
     /// Do not release access until this fresh, restricted Space has returned the
     /// published catalog. Never add readers to an unrelated or previously used drive.
     func publish(_ subset: DriveCatalog, from source: any DriveStorage, to target: SpaceDriveStorage,
-                 readers: DriveReaders, progress: DriveProgress = { _, _ in },
+                 readers: DriveReaders, progress: @escaping DriveProgress = { _, _ in },
                  put: @Sendable (ComAtprotoMemberspacePutMembers.Input) async throws -> Void) async throws -> DriveChange {
         guard readers.owner == ref.spaceDID else { throw DriveError.accountChanged }
         guard target.access == .outgoing, !subset.items.isEmpty,

@@ -357,7 +357,7 @@ final class TeamDrivesModel {
         }
 
         var validatedDrives: [DiscoveredTeamDriveSpace] = []
-        let calls = DriveV3ClientCalls(client: account.client, expectedDID: account.id)
+        let calls = DriveV3ClientCalls(client: account.client, did: account.id)
 
         for ref in candidateRefs {
             let group = groupByDID[ref.spaceDID]
@@ -394,7 +394,7 @@ final class TeamDrivesModel {
             throw DriveError.wrongPolicy
         }
 
-        let calls = DriveV3ClientCalls(client: account.client, expectedDID: account.id)
+        let calls = DriveV3ClientCalls(client: account.client, did: account.id)
         let host = try DriveV3GroupHost(calls: calls, groupDID: ref.spaceDID, space: ref)
         try await host.checkPolicy()
 
@@ -431,7 +431,7 @@ final class TeamDrivesModel {
             unlisted: unlisted
         )
 
-        let calls = DriveV3ClientCalls(client: account.client, expectedDID: groupDID)
+        let calls = DriveV3ClientCalls(client: account.client, did: groupDID)
         let storage = try TeamDriveStorage(space: ref, groupDID: groupDID, calls: calls)
         _ = try await storage.initializeVault(recoveryCode: recoveryCode)
 
@@ -459,7 +459,7 @@ final class TeamDrivesModel {
         account: AccountStore.Account
     ) throws -> TeamDriveStorage {
         let ref = try SpaceRef(uriString: drive.spaceURI)
-        let calls = DriveV3ClientCalls(client: account.client, expectedDID: account.id)
+        let calls = DriveV3ClientCalls(client: account.client, did: account.id)
         return try TeamDriveStorage(space: ref, groupDID: drive.groupDID, calls: calls)
     }
 

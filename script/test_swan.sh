@@ -14,8 +14,8 @@ else
 fi
 cp Integration/Swan/Client/Package.swift "$client"
 cp Integration/Swan/Client/{DriveRoundTrip,DriveV3RoundTrip}.swift Integration/Swan/Channel.swift ATProtoDriveTests/DriveArchiveFixture.swift "$sources"
-cp ATProtoDrive/Drive/{DriveCatalog,DriveStorage,DriveFiles,DriveFinderUpdate,DriveReplica,DriveSpaceVault,SpaceDriveStorage}.swift "$sources"
-cp ATProtoDrive/Drive/V3/{DriveV3Keys,DriveV3Records,DriveV3Host,DriveV3PetrelHost,DriveV3Store,DriveV3Commit,DriveV3Journal,DriveV3Contents}.swift "$sources"
+cp ATProtoDrive/Drive/{DriveCatalog,DriveStorage,DriveFiles,DriveFinderUpdate,DriveMerge,DriveReplica,DriveSpaceVault,SpaceDriveStorage}.swift "$sources"
+cp ATProtoDrive/Drive/V3/{DriveV3Keys,DriveV3Records,DriveV3Host,DriveV3PetrelHost,DriveV3Store,DriveV3Commit,DriveV3Journal,DriveV3Contents,DriveV3Catalog,DriveV3StateFile,DriveV3Storage,DriveV3Repair,DriveV3PacedHost}.swift "$sources"
 cp ATProtoDrive/Finder/DriveSharedContainer.swift "$sources"
 rm -f "$sources/SpacePolicySummary.swift"
 cp ATProtoDrive/Spaces/SpacePolicyTypes.swift "$sources/SpacePolicyTypes.swift"
@@ -40,6 +40,6 @@ cp ../Swan/Profiles/permissioned-data-0016-2026-11-12.json "$server/Profiles"
         ../Swan/Tests/SwanHTTPTests/SpaceCredentialHTTPTests.swift
     cat Integration/Swan/DriveRoundTrip.swift
 } > "$tests/DriveRoundTrip.swift"
-export ATD_TEST_SCOPE="$(sed -n 's/.*static let scope = "\(.*\)"/\1/p' ATProtoDrive/Accounts/AccountStore.swift)"
+export ATD_TEST_SCOPE="$(sed -n 's/.*static let scope = "\(.*\)"/\1/p' ATProtoDrive/Finder/DriveSharedAuthClient.swift)"
 test -n "$ATD_TEST_SCOPE"
 SWAN_LOCAL_INTEGRATION=0 swift test --package-path "$server" --filter SimpleSpaceLifecycleHTTPTests.testATProtoDrive "$@"

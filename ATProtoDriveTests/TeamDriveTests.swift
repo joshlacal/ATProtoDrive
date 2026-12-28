@@ -50,14 +50,14 @@ struct TeamDriveTests {
         #expect(catalog.items.isEmpty)
 
         // Upload an encrypted file inside a folder and commit revision 2
+        let before = catalog
         let folderID = try catalog.createFolder(named: "Specs", parent: nil)
         let payload = Data("Confidential team architecture notes".utf8)
-        let digest = DriveFormat.digest(payload)
-        try await aliceStorage.put(payload, key: digest)
-        let version = DriveVersion(size: Int64(payload.count), blocks: [digest])
+        let source = DriveMemoryBlocks(payload)
+        let version = DriveVersion(size: Int64(payload.count), blocks: source.keys)
         try catalog.insert(DriveItem(parent: folderID, name: "Roadmap.md", kind: .file, versions: [version]))
-        catalog.revision = 2
-        try await aliceStorage.commit(catalog, replacing: 1)
+        catalog = try await aliceStorage.save(catalog, replacing: before, from: source)
+        #expect(catalog.revision == 2)
 
         // Stored remote records and blobs must never contain plaintext payload or recovery code
         let rawDump = try await calls.serializedPayloadString()
@@ -84,8 +84,10 @@ struct TeamDriveTests {
         #expect(loaded.revision == 2)
         let fileItem = try #require(loaded.items.values.first { $0.name == "Roadmap.md" })
         #expect(fileItem.parent == folderID)
-        let blockKey = try #require(fileItem.versions.first?.blocks.first)
-        let downloaded = try await bobStorage.get(blockKey)
+        let loadedVersion = try #require(fileItem.versions.first)
+        let parts = try await bobStorage.parts(of: loadedVersion)
+        let firstPart = try #require(parts.first)
+        let downloaded = try await bobStorage.get(firstPart)
         #expect(downloaded == payload)
     }
 
@@ -274,9 +276,9 @@ struct TeamDriveTests {
         )
         let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
         var catalog = try await storage.initializeVault(recoveryCode: recoveryCode)
+        let before = catalog
         _ = try catalog.createFolder(named: "SharedAssets", parent: nil)
-        catalog.revision = 2
-        try await storage.commit(catalog, replacing: 1)
+        _ = try await storage.save(catalog, replacing: before)
 
         let record = DrivePersistedTeamDriveRecord(
             spaceURI: Self.spaceURI,

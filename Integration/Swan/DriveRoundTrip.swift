@@ -44,8 +44,16 @@ extension SimpleSpaceLifecycleHTTPTests {
                     if child.isRunning { child.terminate() }
                 }
                 var count = 0
+                var received: [DriveReceived] = []
                 while let request = try DrivePipe.read(DriveRequest.self, from: output.fileHandleForReading) {
+                    if request.uri == DriveReceived.uri {
+                        let answer = try DriveResponse(status: 200, body: JSONEncoder().encode(received))
+                        received = []
+                        try DrivePipe.write(answer, to: input.fileHandleForWriting)
+                        continue
+                    }
                     let path = String(request.uri.prefix(while: { $0 != "?" }))
+                    received.append(.init(method: String(path.dropFirst("/xrpc/com.atproto.".count)), bytes: request.body?.count ?? 0))
                     var headers: HTTPFields
                     var recordMAC: (SpaceMACHeaders.Request, Data)?
                     if request.owner {

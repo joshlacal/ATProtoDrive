@@ -1,13 +1,34 @@
 import SwiftUI
 
 struct DriveEncryptionSheet: View {
+    private enum VerificationStatus: Equatable {
+        case matched
+        case mismatch
+        case unavailable
+    }
+
     @Bindable var model: DriveBrowser
     @State private var descriptor: DriveSpaceVaultDescriptor?
+    @State private var hasStoredKeychainCode = false
     @State private var revealedCode: String?
-    @State private var pendingCode: String?
-    @State private var confirmedSaved = false
+    @State private var showingVerify = false
+    @State private var verifyCode = LabyrinthRecoveryCode()
+    @State private var verifyValidationMessage: String?
+    @State private var verificationStatus: VerificationStatus?
+    @State private var pendingCode: LabyrinthRecoveryCode?
+    @State private var pendingChallenge: LabyrinthRecoveryVerificationChallenge?
+    @State private var pendingFirstAnswer = ""
+    @State private var pendingSecondAnswer = ""
+    @State private var pendingHasRecordedCard = false
     @State private var confirmingLock = false
     @State private var hasPendingEdits = false
+
+    private var canCommitUpgrade: Bool {
+        guard let challenge = pendingChallenge, pendingCode != nil else { return false }
+        return pendingHasRecordedCard
+            && challenge.isSatisfied(first: pendingFirstAnswer, second: pendingSecondAnswer)
+            && model.busy == nil
+    }
 
     @discardableResult
     nonisolated static func copyRecoveryCode(
@@ -62,10 +83,16 @@ struct DriveEncryptionSheet: View {
         .interactiveDismissDisabled(model.busy != nil)
         .task {
             descriptor = try? await model.spaceStorage?.encryptionDescriptor()
+            hasStoredKeychainCode = await model.storedRecoveryCode() != nil
+        }
+        .onChange(of: model.isEncrypted) { _, encrypted in
+            if encrypted {
+                clearPendingUpgradeBuffers()
+                Task { hasStoredKeychainCode = await model.storedRecoveryCode() != nil }
+            }
         }
         .onDisappear {
-            revealedCode = nil
-            pendingCode = nil
+            clearAllTransientBuffers()
         }
         .alert(
             hasPendingEdits
@@ -103,6 +130,54 @@ struct DriveEncryptionSheet: View {
         }
     }
 
+    private func clearAllTransientBuffers() {
+        revealedCode = nil
+        showingVerify = false
+        verifyCode.clear()
+        verifyValidationMessage = nil
+        verificationStatus = nil
+        clearPendingUpgradeBuffers()
+    }
+
+    private func clearPendingUpgradeBuffers() {
+        pendingCode = nil
+        pendingChallenge = nil
+        pendingFirstAnswer = ""
+        pendingSecondAnswer = ""
+        pendingHasRecordedCard = false
+    }
+
+    private func verifySavedCode() {
+        guard verifyCode.isValid else { return }
+        guard let descriptor, let spaceURI = model.spaceStorage?.spaceURI, !spaceURI.isEmpty else {
+            verificationStatus = .unavailable
+            return
+        }
+        do {
+            try DriveSpaceCipher.verify(
+                descriptor: descriptor,
+                spaceURI: spaceURI,
+                recoveryCode: verifyCode.canonicalV2Code
+            )
+            verificationStatus = .matched
+            verifyValidationMessage = nil
+        } catch {
+            verificationStatus = .mismatch
+        }
+    }
+
+    private func importCodeForVerification() {
+        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCode() else { return }
+        switch result {
+        case .success(let parsed):
+            verifyCode = parsed
+            verifyValidationMessage = nil
+            verificationStatus = nil
+        case .failure(let error):
+            verifyValidationMessage = error.message
+        }
+    }
+
     @ViewBuilder
     private var activeView: some View {
         Text(model.teamDrive != nil
@@ -110,7 +185,7 @@ struct DriveEncryptionSheet: View {
              : "Every file, folder name, version history entry, and catalog revision stored in your personal Space is encrypted on this Mac before upload using Labyrinth v1.1 (AES-256-DNDK-GCM) with keyed record identifiers.")
             .foregroundStyle(.secondary)
 
-        if let encrypted = model.encryptedStorage {
+        if let space = model.cloud {
             VStack(alignment: .leading, spacing: 6) {
                 LabeledContent("Suite", value: model.teamDrive != nil ? "Labyrinth Storage v3" : DriveSpaceVaultDescriptor.suiteName)
                 if let team = model.teamDrive {
@@ -123,7 +198,7 @@ struct DriveEncryptionSheet: View {
                     }
                 }
                 LabeledContent("Space") {
-                    Text(encrypted.spaceURI)
+                    Text(space.spaceURI)
                         .font(.caption.monospaced())
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -135,6 +210,10 @@ struct DriveEncryptionSheet: View {
                             .font(.caption.monospaced())
                             .textSelection(.enabled)
                     }
+                }
+                LabeledContent("Keychain") {
+                    Text(hasStoredKeychainCode ? "Unlocked on this Mac" : "Locked on this Mac")
+                        .foregroundStyle(hasStoredKeychainCode ? Color.green : Color.secondary)
                 }
             }
             .font(.callout)
@@ -152,18 +231,20 @@ struct DriveEncryptionSheet: View {
         Divider()
 
         if let revealedCode {
+            let displayCode = LabyrinthRecoveryCode.parse(revealedCode)?.groupedHyphenated ?? revealedCode
             VStack(alignment: .leading, spacing: 8) {
                 Text("Recovery code (keep this somewhere separate and safe):")
                     .font(.callout.weight(.medium))
-                Text(revealedCode)
+                Text(displayCode)
                     .font(.body.monospaced())
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
                     .textSelection(.enabled)
+                    .privacySensitive()
                 HStack {
                     Button("Copy Code", systemImage: "doc.on.doc") {
-                        _ = Self.copyRecoveryCode(revealedCode)
+                        _ = Self.copyRecoveryCode(displayCode)
                     }
                     Button("Hide Code") {
                         self.revealedCode = nil
@@ -171,12 +252,25 @@ struct DriveEncryptionSheet: View {
                 }
             }
         } else {
-            HStack {
+            HStack(spacing: 10) {
                 Button("Reveal Recovery Code", systemImage: "key") {
-                    Task {
-                        revealedCode = await model.storedRecoveryCode()
+                    Task { revealedCode = await model.storedRecoveryCode() }
+                    showingVerify = false
+                    verifyCode.clear()
+                    verificationStatus = nil
+                }
+                Button(
+                    showingVerify ? "Hide Verify" : "Verify Saved Code",
+                    systemImage: "checkmark.shield"
+                ) {
+                    showingVerify.toggle()
+                    if !showingVerify {
+                        verifyCode.clear()
+                        verifyValidationMessage = nil
+                        verificationStatus = nil
                     }
                 }
+                .disabled(descriptor == nil)
                 Spacer()
                 Button("Lock on This Mac…", systemImage: "lock", role: .destructive) {
                     Task {
@@ -186,6 +280,55 @@ struct DriveEncryptionSheet: View {
                 }
                 .disabled(model.busy != nil)
             }
+        }
+
+        if showingVerify && revealedCode == nil {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Test a saved recovery code against this vault without locking My Drive on this Mac.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                LabyrinthRecoveryCodeField(
+                    code: $verifyCode,
+                    validationMessage: $verifyValidationMessage,
+                    disabled: model.busy != nil,
+                    autoFocus: true,
+                    onSubmitComplete: verifySavedCode
+                )
+                .onChange(of: verifyCode) { _, _ in
+                    verificationStatus = nil
+                }
+
+                if let verificationStatus {
+                    switch verificationStatus {
+                    case .matched:
+                        Label("Recovery code matches this My Drive vault.", systemImage: "checkmark.circle.fill")
+                            .font(.callout)
+                            .foregroundStyle(.green)
+                    case .mismatch:
+                        Label("That recovery code does not match this My Drive vault.", systemImage: "xmark.circle.fill")
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                    case .unavailable:
+                        Label("Vault descriptor is not loaded yet. Try reopening this sheet.", systemImage: "exclamationmark.triangle")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                    }
+                }
+
+                HStack {
+                    Button("Import Recovery File") {
+                        importCodeForVerification()
+                    }
+                    Spacer()
+                    Button("Verify Recovery Code") {
+                        verifySavedCode()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!verifyCode.isValid || descriptor == nil)
+                }
+            }
+            .padding(.top, 2)
         }
     }
 
@@ -197,37 +340,43 @@ struct DriveEncryptionSheet: View {
             .font(.callout)
             .foregroundStyle(.orange)
 
-        if let pendingCode {
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Save your 40-character recovery code before encrypting:")
-                    .font(.callout.weight(.semibold))
-                Text(pendingCode)
-                    .font(.body.monospaced())
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-                    .textSelection(.enabled)
-                HStack {
-                    Button("Copy Code", systemImage: "doc.on.doc") {
-                        _ = Self.copyRecoveryCode(pendingCode)
-                    }
-                    Spacer()
-                }
-                Toggle("I have saved this 40-character recovery code somewhere safe", isOn: $confirmedSaved)
+        if let pendingCode, let pendingChallenge {
+            VStack(alignment: .leading, spacing: 12) {
+                LabyrinthRecoveryCardView(
+                    code: pendingCode,
+                    challenge: pendingChallenge,
+                    accountHandle: model.account?.handle,
+                    spaceURI: model.spaceStorage?.spaceURI,
+                    firstAnswer: $pendingFirstAnswer,
+                    secondAnswer: $pendingSecondAnswer,
+                    hasRecordedCard: $pendingHasRecordedCard,
+                    disabled: model.busy != nil
+                )
                 HStack {
                     Spacer()
                     Button("Encrypt My Drive") {
-                        model.upgradeToEncrypted(recoveryCode: pendingCode)
+                        let canonical = pendingCode.canonicalV2Code
+                        model.upgradeToEncrypted(recoveryCode: canonical)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!confirmedSaved || model.busy != nil)
+                    .disabled(!canCommitUpgrade)
                 }
             }
         } else {
             Button("Generate Recovery Code & Upgrade") {
                 do {
-                    pendingCode = try DriveSpaceCipher.generateRecoveryCode()
-                    confirmedSaved = false
+                    let raw = try DriveSpaceCipher.generateRecoveryCode()
+                    guard let parsed = LabyrinthRecoveryCode.parse(raw),
+                          let challenge = LabyrinthRecoveryVerificationChallenge(code: parsed)
+                    else {
+                        model.problem = DriveBrowser.describe(DriveError.invalidCode)
+                        return
+                    }
+                    pendingCode = parsed
+                    pendingChallenge = challenge
+                    pendingFirstAnswer = ""
+                    pendingSecondAnswer = ""
+                    pendingHasRecordedCard = false
                 } catch {
                     model.problem = DriveBrowser.describe(error)
                 }

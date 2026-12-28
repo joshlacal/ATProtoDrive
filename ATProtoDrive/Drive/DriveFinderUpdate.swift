@@ -34,7 +34,7 @@ struct DriveFinderUpdate: Sendable {
         (incoming.catalog.ancestors(of: row.item).map(\.name) + [row.item.name]).joined(separator: " / ")
     }
 
-    static func compare(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog,
+    static func compare(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, storage: any DriveReadable = DriveNoContents(),
                         progress: DriveProgress = { _, _ in }) async throws -> DriveFinderUpdate {
         _ = try catalog.folder(parent)
         let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
@@ -76,7 +76,7 @@ struct DriveFinderUpdate: Sendable {
                 }
                 matched[item.id] = existing.id
                 guard !item.isFolder else { continue }
-                if item.current?.size == existing.current?.size, item.current?.blocks == existing.current?.blocks {
+                if let new = item.current, let old = existing.current, new.size == old.size, try await storage.blocks(of: old) == new.blocks {
                     unchanged += 1
                 } else {
                     rows.append(Row(item: item, action: .version, previous: existing.current))
@@ -94,7 +94,7 @@ struct DriveFinderUpdate: Sendable {
 
     func apply(_ selected: Set<UUID>, to storage: any DriveStorage,
                maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
-               progress: DriveProgress = { _, _ in }) async throws -> DriveChange {
+               progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveChange {
         guard !selected.isEmpty, selected.isSubset(of: selectable) else { throw DriveError.noSelection }
         let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
         defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
@@ -124,29 +124,8 @@ struct DriveFinderUpdate: Sendable {
                 try result.addVersion(version, to: target)
             }
         }
-        _ = try result.encoded()
-        let existing = try original.blockSizes()
-        let needed = try result.blockSizes().filter { existing[$0.key] == nil }
-        let entries = needed.map { DriveBlockEntry(key: $0.key, size: $0.value) }
-        let total = needed.values.reduce(Int64(0)) { $0 + Int64($1) }
-        let content = incoming.content
-        var done: Int64 = 0
-        progress(0, total)
-        try await DriveBlockRunner.run(
-            entries,
-            maxConcurrency: maxConcurrency,
-            operation: { entry in
-                let bytes = try await content.verified(entry.key, size: entry.size)
-                try Task.checkCancellation()
-                try await storage.put(bytes, key: entry.key)
-                return Int64(bytes.count)
-            },
-            onComplete: { size in
-                done += size
-                progress(done, total)
-            }
-        )
-        try incoming.recheck()
-        return DriveChange(try await storage.save(result), roots)
+        // Each part is checked against the hash that was reviewed, so a file that changes now can't slip in.
+        _ = maxConcurrency
+        return DriveChange(try await storage.save(result, replacing: original, from: incoming.content, progress: progress), roots)
     }
 }
