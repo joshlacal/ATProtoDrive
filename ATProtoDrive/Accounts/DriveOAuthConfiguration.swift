@@ -81,9 +81,12 @@ public enum DriveOAuthConfiguration: Sendable {
         return "space:\(spaceType)?authority=*&\(collectionParams)&manage=create&manage=update&manage=delete"
     }
 
+    /// Blob upload scope required for uploading encrypted Drive files.
+    public static let blobScope = "blob:application/octet-stream"
+
     /// Ordered list of least-privilege OAuth scopes requested by ATProtoDrive.
     public static let requestedScopes: [String] =
-        ["atproto"] + driveSpaceTypes.map { driveSpaceScope(for: $0) }
+        ["atproto"] + driveSpaceTypes.map { driveSpaceScope(for: $0) } + [blobScope]
 
     /// Space-delimited OAuth scope string shared across the app, File Provider, and sync agent.
     public static let scope: String = requestedScopes.joined(separator: " ")

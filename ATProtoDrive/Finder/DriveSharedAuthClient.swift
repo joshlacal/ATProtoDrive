@@ -195,7 +195,7 @@ actor DriveAuthClientCache<Value: Sendable> {
 enum DriveSharedAuthClient {
     struct CachedPersonalStorage: Sendable {
         let client: ATProtoClient
-        let storage: SpaceDriveStorage
+        let storage: any DriveCloudStorage
         let authMode: String
     }
 
@@ -203,7 +203,13 @@ enum DriveSharedAuthClient {
     static let publicClientId = DriveOAuthConfiguration.publicClientId
     static let cabBackendURL = DriveOAuthConfiguration.cabBackendURL
     static let redirectUri = DriveOAuthConfiguration.redirectUri
+    /// Every sign-in asks for this. Both client metadata documents must list all of it, or servers refuse the sign-in.
     static let scope = DriveOAuthConfiguration.scope
+
+    /// Whether these granted scopes let Drive upload files.
+    static func canUpload(_ granted: Set<String>) -> Bool {
+        ATProtoScopeSet(rawScopes: granted).allowsBlob(.init(mime: "application/octet-stream"))
+    }
 
     private static let storageCache = DriveAuthClientCache<CachedPersonalStorage>(onEvict: { cached in
         cached.storage.invalidateUnlockedCache()
@@ -213,15 +219,18 @@ enum DriveSharedAuthClient {
         DriveOAuthConfiguration.namespace(for: did)
     }
 
+    /// The account's drive, in whichever format it has. When the server's limit is reached this storage stops
+    /// instead of waiting, because its callers hold a lock that other processes need.
     static func makePersonalStorage(
         for did: String,
+        replica: DriveReplica? = nil,
         configStore: DriveSharedConfigStore = DriveSharedConfigStore(),
         locksRoot: URL = DriveSharedContainer.locksRootURL(),
         acquireAuthLock: Bool = true
-    ) async throws -> SpaceDriveStorage {
+    ) async throws -> any DriveCloudStorage {
         let lockURL = acquireAuthLock ? DriveCrossProcessLock.authLockURL(forAccountDID: did, locksRoot: locksRoot) : nil
         let cached = try await storageCache.getOrCreate(for: did, lockURL: lockURL) {
-            try await buildPersonalStorage(for: did, configStore: configStore)
+            try await buildPersonalStorage(for: did, replica: replica, configStore: configStore)
         }
         return cached.storage
     }
@@ -241,6 +250,7 @@ enum DriveSharedAuthClient {
 
     private static func buildPersonalStorage(
         for did: String,
+        replica: DriveReplica?,
         configStore: DriveSharedConfigStore
     ) async throws -> CachedPersonalStorage {
         guard let record = configStore.loadAccounts().first(where: { $0.id == did }) else {
@@ -262,7 +272,18 @@ enum DriveSharedAuthClient {
         guard storedDID == did else {
             throw DriveSyncAuthError.authenticationRequired
         }
-        let storage = try SpaceDriveStorage.personal(client: client, did: did)
+        let storage: any DriveCloudStorage
+        if let replica {
+            let location = try await DriveLocator.live(client: client, did: did)
+                .locate(hasCurrentCopy: replica.copiesCurrentDrive())
+            if location == .current {
+                storage = try SpaceDriveStorage.personal(client: client, did: did)
+            } else {
+                storage = try DriveV3Storage.personal(client: client, did: did, replica: replica, policy: .stop)
+            }
+        } else {
+            storage = try SpaceDriveStorage.personal(client: client, did: did)
+        }
         return CachedPersonalStorage(client: client, storage: storage, authMode: record.authMode)
     }
 
@@ -270,7 +291,7 @@ enum DriveSharedAuthClient {
         if let auth = error as? DriveSyncAuthError, auth == .authenticationRequired || auth == .accountNotFound {
             return true
         }
-        if let drive = error as? DriveError, drive == .disconnected || drive == .accountChanged {
+        if let drive = error as? DriveError, [.disconnected, .accountChanged, .uploadPermissionMissing].contains(drive) {
             return true
         }
         if let petrelAuth = error as? AuthError {

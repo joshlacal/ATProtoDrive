@@ -22,7 +22,7 @@ actor DriveThumbnails {
 
     func hasCachedImage(for item: DriveItem) -> Bool {
         guard let version = item.current else { return false }
-        return cache.object(forKey: version.blocks.joined() as NSString) != nil
+        return cache.object(forKey: version.id.uuidString as NSString) != nil
     }
 
     static func supports(_ item: DriveItem) -> Bool {
@@ -33,7 +33,7 @@ actor DriveThumbnails {
     func image(_ item: DriveItem, from storage: any DriveStorage) async throws -> CGImage? {
         guard Self.supports(item), let version = item.current else { return nil }
         try Task.checkCancellation()
-        let key = version.blocks.joined() as NSString
+        let key = version.id.uuidString as NSString
         if let hit = cache.object(forKey: key) { return hit }
         let data = try await DriveFiles.read(version, from: storage, maximum: Self.maximumBytes)
         try Task.checkCancellation()
@@ -137,9 +137,9 @@ extension DiskDriveStorage {
     /// to regular, already-local bytes and verify length and digest on that fd.
     private func inspectorData(_ version: DriveVersion) -> Data? {
         guard root.isFileURL, !Task.isCancelled, version.size <= DriveTextPreview.maximumBytes,
-              (try? version.validate()) != nil else { return nil }
-        guard let key = version.blocks.first else { return Data() }
-        guard version.blocks.count == 1 else { return nil }
+              (try? version.validate()) != nil, let blocks = version.blocks else { return nil }
+        guard let key = blocks.first else { return Data() }
+        guard blocks.count == 1 else { return nil }
 
         // Darwin's policy is thread-scoped. Never suspend between set and restore.
         let policy = IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES

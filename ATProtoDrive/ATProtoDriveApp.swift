@@ -270,6 +270,6 @@ struct ATProtoDriveApp: App {
                 .environment(finderController)
                 .environment(accountStore)
         }
-        .menuBarExtraStyle(.menu)
+        .menuBarExtraStyle(.window)
     }
 }

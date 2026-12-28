@@ -45,7 +45,6 @@ actor DriveV3Journal {
         let blob: Blob
         let createdAt: Date
     }
-
     private let file: URL
     private let ttl: TimeInterval
     private let now: @Sendable () -> Date
@@ -96,6 +95,28 @@ actor DriveV3Journal {
         }
     }
 
+    /// For any version, because importing the same file again gives it new IDs.
+    func recent(now: Date? = nil, keys: DriveV3Keys) -> [DriveV3Upload] {
+        let current = now ?? self.now()
+        if Self.prune(&entries, ttl: ttl, now: current) {
+            try? Self.write(entries, to: file)
+        }
+        return entries.compactMap { entry in
+            guard let key = try? keys.openJournal(entry.sealedKey, version: entry.version),
+                  key.count == 32 else {
+                return nil
+            }
+            return DriveV3Upload(
+                version: entry.version,
+                firstBlock: entry.firstBlock,
+                hashes: entry.hashes,
+                key: key,
+                blob: entry.blob,
+                createdAt: entry.createdAt
+            )
+        }
+    }
+
     func add(_ upload: DriveV3Upload, keys: DriveV3Keys) throws {
         _ = Self.prune(&entries, ttl: ttl, now: now())
         let sealedKey = try keys.sealJournal(upload.key, version: upload.version)
@@ -118,6 +139,20 @@ actor DriveV3Journal {
         let hadVersion = entries.contains { $0.version == version }
         guard pruned || hadVersion else { return }
         entries.removeAll { $0.version == version }
+        try Self.write(entries, to: file)
+    }
+
+    /// Removes journal entries whose unwrapped part key is in `partKeys`, and forgets expired entries.
+    func finish(keys partKeys: Set<Data>, v3Keys: DriveV3Keys) throws {
+        let pruned = Self.prune(&entries, ttl: ttl, now: now())
+        let beforeCount = entries.count
+        if !partKeys.isEmpty {
+            entries.removeAll { entry in
+                guard let key = try? v3Keys.openJournal(entry.sealedKey, version: entry.version) else { return false }
+                return partKeys.contains(key)
+            }
+        }
+        guard pruned || entries.count < beforeCount else { return }
         try Self.write(entries, to: file)
     }
 

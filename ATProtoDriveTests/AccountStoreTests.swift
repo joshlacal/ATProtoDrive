@@ -43,9 +43,10 @@ struct AccountStoreTests {
             "space:blue.catbird.drive.library?authority=*&collection=blue.catbird.drive.vault&collection=blue.catbird.drive.revision&collection=blue.catbird.drive.block&manage=create&manage=update&manage=delete"
         let expectedShareScope =
             "space:blue.catbird.drive.share?authority=*&collection=blue.catbird.drive.vault&collection=blue.catbird.drive.revision&collection=blue.catbird.drive.block&manage=create&manage=update&manage=delete"
+        let expectedBlobScope = "blob:application/octet-stream"
 
-        #expect(DriveOAuthConfiguration.requestedScopes == ["atproto", expectedLibraryScope, expectedShareScope])
-        #expect(AccountStore.scope == "atproto \(expectedLibraryScope) \(expectedShareScope)")
+        #expect(DriveOAuthConfiguration.requestedScopes == ["atproto", expectedLibraryScope, expectedShareScope, expectedBlobScope])
+        #expect(AccountStore.scope == "atproto \(expectedLibraryScope) \(expectedShareScope) \(expectedBlobScope)")
         #expect(!AccountStore.scope.contains("space:*?authority=*&collection=*"))
         #expect(!DriveSharedAuthClient.scope.contains("space:*?authority=*&collection=*"))
 
@@ -83,6 +84,26 @@ struct AccountStoreTests {
                 try DriveOAuthConfiguration.validateAuthorizationURL(badURL)
             }
         }
+    }
+
+    @Test func bothSignInPathsAskForTheSameScope() {
+        let wanted = DriveOAuthConfiguration.scope
+        #expect(AccountStore.scope == wanted)
+        #expect(DriveSharedAuthClient.scope == wanted)
+    }
+
+    @Test func grantsDecideWhetherDriveCanUpload() {
+        let asked = Set(AccountStore.scope.split(separator: " ").map(String.init))
+        #expect(DriveSharedAuthClient.canUpload(asked))
+        #expect(DriveSharedAuthClient.canUpload(["atproto", "blob:*/*"]))
+        #expect(!DriveSharedAuthClient.canUpload(asked.filter { !$0.hasPrefix("blob:") }))
+        #expect(!DriveSharedAuthClient.canUpload(["atproto", "blob:image/*"]))
+        // Sessions from before Petrel kept the grants.
+        #expect(!DriveSharedAuthClient.canUpload([]))
+    }
+
+    @MainActor @Test func anUnknownAccountCannotUpload() async {
+        #expect(await !AccountStore().canUpload("did:plc:nobody"))
     }
 
     @MainActor

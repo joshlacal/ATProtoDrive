@@ -121,20 +121,74 @@ final class DriveFinderController {
         registeredDomainIDs.contains { !userEnabledDomainIDs.contains($0) }
     }
 
+    struct AggregateTransferEntry: Identifiable, Equatable, Sendable {
+        var id: String { "\(domainID):\(item.id)" }
+        let domainID: String
+        let accountDID: String?
+        let item: DriveDomainTransferItem
+    }
+
     func status(for accountID: String?) -> DriveDomainSyncStatus? {
         statuses[domainID(for: accountID)]
     }
 
+    func isPaused(accountDID: String?) -> Bool {
+        config.isPaused(accountDID: accountDID)
+    }
+
+    func isAccountIndividuallyPaused(_ did: String) -> Bool {
+        config.pausedAccountDIDs.contains(did)
+    }
+
+    var aggregateTransferItems: [AggregateTransferEntry] {
+        var entries: [AggregateTransferEntry] = []
+        for did in config.enabledAccountDIDs.sorted() {
+            let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
+            guard let status = statuses[id] else { continue }
+            for item in status.transferItems {
+                entries.append(AggregateTransferEntry(domainID: id, accountDID: did, item: item))
+            }
+        }
+        entries.sort { lhs, rhs in
+            let lhsActive = lhs.item.state != .synced
+            let rhsActive = rhs.item.state != .synced
+            if lhsActive != rhsActive { return lhsActive }
+            if lhs.item.updatedAt != rhs.item.updatedAt { return lhs.item.updatedAt > rhs.item.updatedAt }
+            return lhs.item.filename.localizedStandardCompare(rhs.item.filename) == .orderedAscending
+        }
+        return Array(entries.prefix(DriveDomainSyncStatus.maxSerializedTransferItems))
+    }
+
+    var totalPendingCount: Int {
+        config.enabledAccountDIDs.reduce(0) { sum, did in
+            let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
+            return sum + (statuses[id]?.pendingChangesCount ?? 0)
+        }
+    }
+
+    var totalRemainingBytes: Int64 {
+        aggregateTransferItems
+            .filter { $0.item.state != .synced }
+            .reduce(Int64(0)) { $0 + $1.item.byteSize }
+    }
+
     var aggregateHealthState: DriveSyncHealthState {
         if config.syncPaused { return .paused }
-        let cloudStatuses = config.enabledAccountDIDs.compactMap { statuses[DriveDomainDescriptor.domainRawID(forAccountDID: $0)] }
-        if cloudStatuses.contains(where: { $0.state == .conflict }) { return .conflict }
-        if cloudStatuses.contains(where: { $0.state == .vaultLocked }) { return .vaultLocked }
-        if cloudStatuses.contains(where: { $0.state == .authRequired }) { return .authRequired }
-        if cloudStatuses.contains(where: { $0.state == .error }) { return .error }
-        if cloudStatuses.contains(where: { $0.state == .syncing }) { return .syncing }
-        if cloudStatuses.contains(where: { $0.state == .pendingUpload }) { return .pendingUpload }
-        if cloudStatuses.contains(where: { $0.state == .offline }) { return .offline }
+        let enabledDIDs = config.enabledAccountDIDs
+        if !enabledDIDs.isEmpty && enabledDIDs.allSatisfy({ config.pausedAccountDIDs.contains($0) }) {
+            return .paused
+        }
+        let activeStatuses = enabledDIDs
+            .filter { !config.pausedAccountDIDs.contains($0) }
+            .compactMap { statuses[DriveDomainDescriptor.domainRawID(forAccountDID: $0)] }
+        if activeStatuses.contains(where: { $0.state == .conflict }) { return .conflict }
+        if activeStatuses.contains(where: { $0.state == .vaultLocked }) { return .vaultLocked }
+        if activeStatuses.contains(where: { $0.state == .authRequired }) { return .authRequired }
+        if activeStatuses.contains(where: { $0.state == .error }) { return .error }
+        if activeStatuses.contains(where: { $0.state == .limited }) { return .limited }
+        if activeStatuses.contains(where: { $0.state == .syncing }) { return .syncing }
+        if activeStatuses.contains(where: { $0.state == .pendingUpload }) { return .pendingUpload }
+        if activeStatuses.contains(where: { $0.state == .offline }) { return .offline }
         return .upToDate
     }
 
@@ -210,7 +264,7 @@ final class DriveFinderController {
                 // Ensure the account replica exists in on-demand mode before mounting in Finder.
                 let replica = library.replica(for: account.id)
                 if try await replica.snapshot() == nil {
-                    let remote = try DriveSpaces(account: account).personal()
+                    let remote = try await library.finderDrive(for: account)
                     try await DriveCrossProcessLock.withLock(at: DriveCrossProcessLock.remoteLockURL(forAccountDID: account.id)) {
                         _ = try await replica.sync(with: remote, owner: account.id, enable: true, downloadAllBlocks: false, waitForLock: .seconds(10))
                     }
@@ -225,14 +279,22 @@ final class DriveFinderController {
                     cfg.enabledAccountDIDs.insert(account.id)
                     cfg.accountHandles[account.id] = account.handle
                 }
+                let pendingIDs = (try? await replica.pendingItemIDs()) ?? []
+                let snap = try? await replica.snapshot()
+                let transferItems = DriveFileProviderEngine.makeTransferItems(
+                    from: snap?.catalog,
+                    pendingIDs: pendingIDs,
+                    state: .pending
+                )
                 try? configStore.saveStatus(DriveDomainSyncStatus(
                     domainID: id,
                     accountDID: account.id,
                     displayName: domain.displayName,
-                    state: config.syncPaused ? .paused : .upToDate,
+                    state: config.isPaused(accountDID: account.id) ? .paused : .upToDate,
                     lastCheckedAt: Date(),
                     lastSyncedAt: Date(),
-                    pendingChangesCount: (try? await replica.pendingItemIDs().count) ?? 0
+                    pendingChangesCount: pendingIDs.count,
+                    transferItems: transferItems
                 ))
                 if config.backgroundSyncEnabled {
                     registerBackgroundAgentIfNeeded()
@@ -241,6 +303,7 @@ final class DriveFinderController {
                 try await removeDomainIfPresent(rawID: id)
                 config = try await configStore.updateConfig { cfg in
                     cfg.enabledAccountDIDs.remove(account.id)
+                    cfg.pausedAccountDIDs.remove(account.id)
                 }
             }
             DriveDistributedSignals.post(DriveDistributedSignals.configDidChange, domainID: id)
@@ -299,12 +362,84 @@ final class DriveFinderController {
     func setSyncPaused(_ paused: Bool) async {
         guard !isDisabled else { return }
         config.syncPaused = paused
-        persistConfig { $0.syncPaused = paused }
+        if !paused {
+            config.pausedAccountDIDs.removeAll()
+        }
+        config = (try? await configStore.updateConfig { cfg in
+            cfg.syncPaused = paused
+            if !paused {
+                cfg.pausedAccountDIDs.removeAll()
+            }
+        }) ?? config
+        for did in config.enabledAccountDIDs {
+            let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
+            if var existing = statuses[id] {
+                if paused {
+                    existing.state = .paused
+                } else if existing.state == .paused {
+                    existing.state = existing.pendingChangesCount > 0 ? .pendingUpload : .upToDate
+                }
+                existing.updatedAt = Date()
+                try? configStore.saveStatus(existing)
+                statuses[id] = existing
+            }
+        }
         DriveDistributedSignals.post(DriveDistributedSignals.configDidChange)
         if !paused {
             DriveDistributedSignals.post(DriveDistributedSignals.syncRequested)
         }
         await refresh()
+    }
+
+    func setAccountSyncPaused(_ paused: Bool, did: String) async {
+        guard !isDisabled else { return }
+        let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
+        let enabledDIDs = config.enabledAccountDIDs
+        config = (try? await configStore.updateConfig { cfg in
+            if paused {
+                cfg.pausedAccountDIDs.insert(did)
+            } else {
+                if cfg.syncPaused {
+                    cfg.syncPaused = false
+                    for otherDID in enabledDIDs where otherDID != did {
+                        cfg.pausedAccountDIDs.insert(otherDID)
+                    }
+                }
+                cfg.pausedAccountDIDs.remove(did)
+            }
+        }) ?? config
+
+        if var existing = statuses[id] {
+            if paused {
+                existing.state = .paused
+            } else if existing.state == .paused {
+                existing.state = existing.pendingChangesCount > 0 ? .pendingUpload : .upToDate
+            }
+            existing.updatedAt = Date()
+            try? configStore.saveStatus(existing)
+            statuses[id] = existing
+        }
+
+        DriveDistributedSignals.post(DriveDistributedSignals.configDidChange, domainID: id)
+        if !paused && !config.syncPaused {
+            DriveDistributedSignals.post(DriveDistributedSignals.syncRequested, domainID: id)
+        }
+        await refresh()
+    }
+
+    func unlockVault(for account: AccountStore.Account, recoveryCode: String) async throws {
+        guard !isDisabled else { return }
+        let id = DriveDomainDescriptor.domainRawID(forAccountDID: account.id)
+        busyDomainIDs.insert(id)
+        lastError = nil
+        defer { busyDomainIDs.remove(id) }
+
+        let trimmed = recoveryCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let space = try DriveSpaces(account: account).personal()
+        try await space.unlock(with: trimmed)
+        library.changed(account.id)
+        await handleVaultUnlocked(did: account.id)
+        await syncNow(account: account)
     }
 
     func setPollInterval(_ seconds: Int) async {
@@ -324,6 +459,10 @@ final class DriveFinderController {
     }
 
     func openInFinder(domainID: String) async {
+        await revealItemInFinder(domainID: domainID, itemID: nil)
+    }
+
+    func revealItemInFinder(domainID: String, itemID: UUID?) async {
         guard !isDisabled else { return }
         lastError = nil
         do {
@@ -332,6 +471,11 @@ final class DriveFinderController {
                   let manager = NSFileProviderManager(for: domain)
             else {
                 lastError = "This drive is not currently mounted in Finder."
+                return
+            }
+            if let itemID,
+               let itemURL = try? await manager.getUserVisibleURL(for: NSFileProviderItemIdentifier(itemID.uuidString.lowercased())) {
+                NSWorkspace.shared.activateFileViewerSelecting([itemURL])
                 return
             }
             let url = try await manager.getUserVisibleURL(for: .rootContainer)
@@ -350,7 +494,7 @@ final class DriveFinderController {
             defer { busyDomainIDs.remove(id) }
             let replica = library.replica(for: account.id)
             do {
-                let remote = try DriveSpaces(account: account).personal()
+                let remote = try await library.finderDrive(for: account)
                 let stateStore = DriveDomainStateStore(domainID: id, root: configStore.root)
                 let domain = DriveDomainDescriptor.makeAccountDomain(did: account.id, handle: account.handle)
                 let engine = DriveFileProviderEngine(
@@ -385,7 +529,7 @@ final class DriveFinderController {
     func syncAllNow(accounts: [AccountStore.Account]) async {
         guard !isDisabled else { return }
         DriveDistributedSignals.post(DriveDistributedSignals.syncRequested)
-        for account in accounts where config.enabledAccountDIDs.contains(account.id) {
+        for account in accounts where config.enabledAccountDIDs.contains(account.id) && !config.pausedAccountDIDs.contains(account.id) {
             await syncNow(account: account)
         }
     }
@@ -410,6 +554,7 @@ final class DriveFinderController {
         configStore.removeStatus(for: id)
         config = (try? await configStore.updateConfig { cfg in
             cfg.enabledAccountDIDs.remove(did)
+            cfg.pausedAccountDIDs.remove(did)
             cfg.accountHandles.removeValue(forKey: did)
         }) ?? config
         DriveDistributedSignals.post(DriveDistributedSignals.configDidChange, domainID: id)

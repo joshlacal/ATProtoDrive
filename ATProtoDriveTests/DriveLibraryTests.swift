@@ -108,7 +108,7 @@ struct DriveLibraryTests {
         let catalog = try await folder.disk.load()
         #expect(catalog == imported.catalog)
         #expect(catalog.items.count == 5)
-        #expect(try catalog.blockSizes().count == 2)
+        #expect(try catalog.blocks().count == 2)
         let output = try await DriveFiles.export(catalog.projection(of: imported.selection), from: disk, to: folder.root)
         #expect(output.lastPathComponent == "Project (2)")
         #expect(try Data(contentsOf: output.appendingPathComponent("Images/Cover.bin")) == payload)
@@ -156,7 +156,7 @@ struct DriveLibraryTests {
         defer { folder.cleanUp() }
         let disk = folder.disk
         let saved = try await DriveFiles.text("original", named: "all.txt", parent: nil, catalog: DriveCatalog(), storage: disk)
-        let key = try #require(saved.catalog.items.values.first?.current?.blocks.first)
+        let key = try #require(saved.catalog.items.values.first?.current?.blocks?.first)
         try Data("tampered".utf8).write(to: await disk.root.appendingPathComponent("Objects/\(key)"))
         await #expect(throws: DriveError.invalidBlock) {
             try await DriveFiles.export(saved.catalog, from: disk, to: folder.root)
