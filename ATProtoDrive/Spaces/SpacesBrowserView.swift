@@ -561,6 +561,9 @@ public struct OpenSpaceDestinationView: View {
                             .multilineTextAlignment(.center)
                     }
 
+                    Divider()
+                        .frame(maxWidth: 540)
+
                     Form {
                         if accountStore.accounts.count > 1 {
                             Picker("Account", selection: $selectedAccountDID) {
@@ -584,8 +587,11 @@ public struct OpenSpaceDestinationView: View {
                             Task { await submit() }
                         }
                     }
-                    .formStyle(.grouped)
-                    .frame(maxWidth: 540, maxHeight: 190)
+                    .formStyle(.columns)
+                    .frame(maxWidth: 540)
+
+                    Divider()
+                        .frame(maxWidth: 540)
 
                     if let errorMessage {
                         Label(errorMessage, systemImage: "exclamationmark.triangle.fill")

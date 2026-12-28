@@ -1375,12 +1375,12 @@ private struct DriveBreadcrumbDropSegment: View {
             .padding(.horizontal, isHighlighted ? 6 : 2)
             .padding(.vertical, 2)
             .background(
-                isHighlighted ? Color.driveAccentBlue.opacity(0.14) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6)
+                isHighlighted ? DriveTheme.selectionFill : Color.clear,
+                in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(isHighlighted ? Color.driveAccentBlue : Color.clear, lineWidth: 1.5)
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                    .strokeBorder(isHighlighted ? DriveTheme.systemAccent : Color.clear, lineWidth: 1.5)
             )
             .dropDestination(for: DriveDrag.self) { payloads, _ in
                 guard isDropEnabled, let payload = payloads.first,

@@ -189,7 +189,7 @@ struct DriveInspector: View {
                         batchActionButton(
                             model.selectedAreStarred ? "Unstar" : "Star",
                             systemImage: model.selectedAreStarred ? "star.slash" : "star.fill",
-                            tint: model.selectedAreStarred ? .secondary : Color.driveStarGold
+                            tint: model.selectedAreStarred ? .secondary : DriveTheme.starGold
                         ) {
                             model.toggleStars()
                         }
@@ -336,7 +336,7 @@ struct DriveItemDetails: View {
                 } label: {
                     Image(systemName: item.starred ? "star.fill" : "star")
                         .font(.title3)
-                        .foregroundStyle(item.starred ? Color.driveStarGold : Color.secondary)
+                        .foregroundStyle(item.starred ? DriveTheme.starGold : Color.secondary)
                         .frame(width: 24, height: 28)
                 }
                 .buttonStyle(.plain)
