@@ -714,8 +714,30 @@ public final class RecordListModel {
         }
     }
 
+    private struct SortOrderBox: @unchecked Sendable {
+        let comparators: [KeyPathComparator<RecordRow>]
+    }
+
     private func applySorting() {
         rows.sort(using: sortOrder)
+    }
+
+    private func upsertRow(_ row: RecordRow) {
+        if let existingIndex = rows.firstIndex(where: {
+            $0.uri == row.uri || ($0.collection == row.collection && $0.rkey == row.rkey)
+        }) {
+            rows[existingIndex] = row
+        } else {
+            rows.append(row)
+        }
+        applySorting()
+    }
+
+    private func removeRow(space: SpaceRef, repoDID: String, collection: String, rkey: String) {
+        let targetURI = Self.makeRecordURI(space: space, repoDID: repoDID, collection: collection, rkey: rkey)
+        rows.removeAll {
+            $0.uri == targetURI || ($0.collection == collection && $0.rkey == rkey)
+        }
     }
     // MARK: - Validation & Write Pipelines
 
@@ -881,9 +903,7 @@ public final class RecordListModel {
 
     /// Formats a `Blob` into standard pretty-printed ATProto JSON.
     nonisolated public static func formatBlobRefJSON(blob: Blob) -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        if let data = try? encoder.encode(blob), let string = String(data: data, encoding: .utf8) {
+        if let data = try? prettyJSONEncoder.encode(blob), let string = String(data: data, encoding: .utf8) {
             return string
         }
         if let link = blob.ref?.cid.description {
@@ -937,12 +957,16 @@ public final class RecordListModel {
 
     // MARK: - Pure Static Helpers
 
+    private nonisolated(unsafe) static let prettyJSONEncoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return encoder
+    }()
+
     /// Formats an `ATProtocolUnknown` into a pretty-printed JSON string.
     nonisolated public static func formatPrettyJSON(from container: ATProtocolUnknown?) -> String {
         guard let container = container else { return "{}" }
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-        if let data = try? encoder.encode(container),
+        if let data = try? prettyJSONEncoder.encode(container),
            let string = String(data: data, encoding: .utf8) {
             return string
         }
@@ -951,6 +975,14 @@ public final class RecordListModel {
 
     /// Extracts rich `BlobRefEntry` structures from a container where `$type` or type indicates blob.
     nonisolated public static func extractBlobEntries(from container: ATProtocolUnknown?) -> [BlobRefEntry] {
+        extractBlobEntries(from: container, toData: { try $0.toData() }, onJSONFallback: nil)
+    }
+
+    nonisolated internal static func extractBlobEntries(
+        from container: ATProtocolUnknown?,
+        toData: (ATProtocolUnknown) throws -> ATProtoData,
+        onJSONFallback: (() -> Void)?
+    ) -> [BlobRefEntry] {
         guard let container = container else { return [] }
         var entries: [BlobRefEntry] = []
 
@@ -996,12 +1028,15 @@ public final class RecordListModel {
             }
         }
 
-        if let data = try? container.toData() { traverse(data) }
-
-        if entries.isEmpty,
-           let encoder = try? JSONEncoder().encode(container),
-           let jsonObject = try? JSONSerialization.jsonObject(with: encoder) {
-            entries = extractBlobEntriesFromJSONObject(jsonObject)
+        do {
+            let data = try toData(container)
+            traverse(data)
+        } catch {
+            onJSONFallback?()
+            if let encoded = try? prettyJSONEncoder.encode(container),
+               let jsonObject = try? JSONSerialization.jsonObject(with: encoded) {
+                entries = extractBlobEntriesFromJSONObject(jsonObject)
+            }
         }
 
         // Deduplicate entries by CID while preserving first encountered metadata
@@ -1066,28 +1101,46 @@ public final class RecordListModel {
         return "\(space.uriString())/\(repoDID)/\(collection)/\(rkey)"
     }
 
+    nonisolated private static func makeRecordRow(
+        space: SpaceRef,
+        repoDID: String,
+        collection: String,
+        rkey: String,
+        cid: String,
+        value: ATProtocolUnknown?
+    ) -> RecordRow {
+        let uri = makeRecordURI(
+            space: space,
+            repoDID: repoDID,
+            collection: collection,
+            rkey: rkey
+        )
+        let json = formatPrettyJSON(from: value)
+        let blobEntries = extractBlobEntries(from: value)
+
+        return RecordRow(
+            uri: uri,
+            collection: collection,
+            rkey: rkey,
+            cid: cid,
+            json: json,
+            blobEntries: blobEntries
+        )
+    }
+
     /// Maps a `ComAtprotoSpaceListRecords.Record` to a UI `RecordRow`.
     nonisolated public static func mapRecordRow(
         from record: ComAtprotoSpaceListRecords.Record,
         space: SpaceRef,
         repoDID: String
     ) -> RecordRow {
-        let uri = makeRecordURI(
+        makeRecordRow(
             space: space,
             repoDID: repoDID,
             collection: record.collection.description,
-            rkey: record.rkey.description
-        )
-        let json = formatPrettyJSON(from: record.value)
-        let blobEntries = extractBlobEntries(from: record.value)
-
-        return RecordRow(
-            uri: uri,
-            collection: record.collection.description,
             rkey: record.rkey.description,
             cid: record.cid.description,
-            json: json,
-            blobEntries: blobEntries
+            value: record.value
         )
     }
 
@@ -1514,13 +1567,36 @@ public final class RecordListModel {
 
             guard !Task.isCancelled, loadGeneration == generation else { return }
 
-            let mappedRows = fetchedRecords.map {
-                Self.mapRecordRow(from: $0, space: space.ref, repoDID: repo.did)
+            let spaceRef = space.ref
+            let repoDID = repo.did
+            let initialSortOrder = self.sortOrder
+            let sortBox = SortOrderBox(comparators: initialSortOrder)
+
+            let mappingTask = Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                var mapped: [RecordRow] = []
+                mapped.reserveCapacity(fetchedRecords.count)
+                for record in fetchedRecords {
+                    try Task.checkCancellation()
+                    mapped.append(Self.mapRecordRow(from: record, space: spaceRef, repoDID: repoDID))
+                }
+                try Task.checkCancellation()
+                mapped.sort(using: sortBox.comparators)
+                return mapped
             }
+            let mappedRows = try await withTaskCancellationHandler {
+                try await mappingTask.value
+            } onCancel: {
+                mappingTask.cancel()
+            }
+
+            guard !Task.isCancelled, loadGeneration == generation else { return }
 
             self.rows = mappedRows
             self.commit = fetchedCommit
-            self.applySorting()
+            if self.sortOrder != initialSortOrder {
+                self.applySorting()
+            }
             self.error = nil
             self.errorState = nil
         } catch is CancellationError {
@@ -1620,13 +1696,37 @@ public final class RecordListModel {
         guard let output else {
             throw ATProtoXRPCError(error: "EmptyResponse", message: "No response body", statusCode: responseCode)
         }
-        await load(
-            space: space,
-            repo: repo,
-            account: account,
-            clientListRecords: clientListRecords,
-            clientGetLatestCommit: clientGetLatestCommit
-        )
+        let resolvedRKey: String?
+        if let serverRKey = output.uri.recordKey, !serverRKey.isEmpty {
+            resolvedRKey = serverRKey
+        } else if let requestedRKey = input.rkey?.description, !requestedRKey.isEmpty {
+            resolvedRKey = requestedRKey
+        } else {
+            resolvedRKey = nil
+        }
+        let resolvedCollection = input.collection.description
+        let resolvedCID = output.cid.description
+        if let resolvedRKey, !resolvedCollection.isEmpty, !resolvedCID.isEmpty {
+            let row = Self.makeRecordRow(
+                space: space.ref,
+                repoDID: repo.did,
+                collection: resolvedCollection,
+                rkey: resolvedRKey,
+                cid: resolvedCID,
+                value: input.record
+            )
+            upsertRow(row)
+            error = nil
+            errorState = nil
+        } else {
+            await load(
+                space: space,
+                repo: repo,
+                account: account,
+                clientListRecords: clientListRecords,
+                clientGetLatestCommit: clientGetLatestCommit
+            )
+        }
         return output
     }
 
@@ -1659,13 +1759,35 @@ public final class RecordListModel {
         guard let output else {
             throw ATProtoXRPCError(error: "EmptyResponse", message: "No response body", statusCode: responseCode)
         }
-        await load(
-            space: space,
-            repo: repo,
-            account: account,
-            clientListRecords: clientListRecords,
-            clientGetLatestCommit: clientGetLatestCommit
-        )
+        let resolvedRKey: String
+        if let serverRKey = output.uri.recordKey, !serverRKey.isEmpty {
+            resolvedRKey = serverRKey
+        } else {
+            resolvedRKey = input.rkey.description
+        }
+        let resolvedCollection = input.collection.description
+        let resolvedCID = output.cid.description
+        if !resolvedRKey.isEmpty, !resolvedCollection.isEmpty, !resolvedCID.isEmpty {
+            let row = Self.makeRecordRow(
+                space: space.ref,
+                repoDID: repo.did,
+                collection: resolvedCollection,
+                rkey: resolvedRKey,
+                cid: resolvedCID,
+                value: input.record
+            )
+            upsertRow(row)
+            error = nil
+            errorState = nil
+        } else {
+            await load(
+                space: space,
+                repo: repo,
+                account: account,
+                clientListRecords: clientListRecords,
+                clientGetLatestCommit: clientGetLatestCommit
+            )
+        }
         return output
     }
 
@@ -1696,13 +1818,14 @@ public final class RecordListModel {
         guard let output else {
             throw ATProtoXRPCError(error: "EmptyResponse", message: "No response body", statusCode: responseCode)
         }
-        await load(
-            space: space,
-            repo: repo,
-            account: account,
-            clientListRecords: clientListRecords,
-            clientGetLatestCommit: clientGetLatestCommit
+        removeRow(
+            space: space.ref,
+            repoDID: repo.did,
+            collection: input.collection.description,
+            rkey: input.rkey.description
         )
+        error = nil
+        errorState = nil
         return output
     }
 
