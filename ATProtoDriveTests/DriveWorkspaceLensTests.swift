@@ -43,7 +43,7 @@ struct DriveWorkspaceLensTests {
         let beforeToken = session.requestedDriveLensToken
         session.requestDriveLens(.offlineSync, for: "did:plc:alice")
 
-        #expect(session.selectedSource == .accountDrive(accountDID: "did:plc:alice"))
+        #expect(session.selectedSource == .account(did: "did:plc:alice", destination: .drive))
         #expect(session.requestedDriveLens == .offlineSync)
         #expect(session.requestedDriveLensToken == beforeToken + 1)
 
