@@ -265,9 +265,11 @@ struct DriveFinderStatusPopover: View {
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 6) {
-                    TextField("40-character recovery code", text: $recoveryCode)
+                    SecureField("40-character recovery code", text: $recoveryCode)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(.caption, design: .monospaced))
+                        .autocorrectionDisabled(true)
+                        .privacySensitive()
                         .disabled(unlocking)
                         .onSubmit {
                             performInlineUnlock()

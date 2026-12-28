@@ -198,6 +198,7 @@ public actor DriveBackgroundSyncRunner {
             do {
                 try vaultStore.requireNotLocked(for: spaceURI)
             } catch {
+                SpaceVaultLockRegistry.shared.lockSpace(spaceURI)
                 await DriveSharedAuthClient.invalidateCachedStorage(for: did)
                 let status = DriveDomainSyncStatus(
                     domainID: domainID,
@@ -319,6 +320,7 @@ public actor DriveBackgroundSyncRunner {
         do {
             try vaultStore.requireNotLocked(for: teamRecord.spaceURI)
         } catch {
+            SpaceVaultLockRegistry.shared.lockSpace(teamRecord.spaceURI)
             let status = DriveDomainSyncStatus(
                 domainID: domainID,
                 accountDID: teamRecord.accountDID,

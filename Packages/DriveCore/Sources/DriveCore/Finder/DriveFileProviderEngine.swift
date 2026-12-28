@@ -163,6 +163,7 @@ public actor DriveFileProviderEngine {
         do {
             try vaultStore.requireNotLocked(for: spaceURI)
         } catch {
+            SpaceVaultLockRegistry.shared.lockSpace(spaceURI)
             await invalidateRemoteStorage()
             throw error
         }

@@ -72,6 +72,7 @@ public actor DriveV3Storage: DriveCloudStorage {
     public func storedRecoveryCode() throws -> String? { try vaultStore.recoveryCode(for: spaceURI) }
 
     public func lockLocally() async throws {
+        SpaceVaultLockRegistry.shared.lockSpace(spaceURI)
         try vaultStore.removeRecoveryCode(for: spaceURI)
         await store.lock()
         (state, versions, contents) = (nil, [:], [])
