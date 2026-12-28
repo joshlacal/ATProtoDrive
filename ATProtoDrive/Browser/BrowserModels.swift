@@ -3,6 +3,20 @@ import Foundation
 public enum AccountDestination: String, CaseIterable, Hashable, Sendable, Codable {
     case drive, sharedDrive, teamDrives, overview, publicRecords, publicBlobs, spaces
     case privateAppState, backups, activity, serverAndAccount
+
+    /// Destinations shown under each connected account in the sidebar and Go to Location picker.
+    /// Legacy `.backups` and `.activity` remain in `AccountDestination` for Codable restoration
+    /// and are routed to the global Backups & Recovery hub and global Activity view.
+    public static var sidebarCases: [AccountDestination] {
+        allCases.filter { $0 != .backups && $0 != .activity }
+    }
+}
+
+public enum RecoveryHubTab: String, CaseIterable, Identifiable, Hashable, Sendable, Codable {
+    case encryptedArchives = "Encrypted Archives"
+    case repositorySnapshots = "Repository Snapshots"
+
+    public var id: String { rawValue }
 }
 
 public enum GlobalDestination: String, Hashable, Sendable, Codable {
@@ -14,6 +28,28 @@ public enum BrowserSource: Hashable, Sendable, Codable {
     case account(did: String, destination: AccountDestination)
     case openedPublicRepository(did: String)
     case global(GlobalDestination)
+
+    public struct LegacyMigration: Hashable, Sendable {
+        public let source: BrowserSource
+        public let recoveryTab: RecoveryHubTab?
+        public let accountDID: String?
+    }
+
+    /// Maps legacy per-account `.backups` and `.activity` routes to their consolidated global destinations.
+    public var legacyMigration: LegacyMigration? {
+        switch self {
+        case .account(let did, .backups):
+            return LegacyMigration(source: .global(.recovery), recoveryTab: .repositorySnapshots, accountDID: did)
+        case .account(let did, .activity):
+            return LegacyMigration(source: .global(.localActivity), recoveryTab: nil, accountDID: did)
+        default:
+            return nil
+        }
+    }
+
+    public var canonicalized: BrowserSource {
+        legacyMigration?.source ?? self
+    }
 
     var isLocalDrive: Bool {
         if case .global = self { return isDrive }
@@ -87,6 +123,22 @@ public struct BrowserPath: Hashable, Sendable, Codable {
         self.source = source
         self.components = components
         self.repositoryDestination = repositoryDestination
+    }
+
+    /// Returns a path whose source has been migrated from any legacy per-account Backups or Activity route.
+    public var canonicalized: BrowserPath {
+        guard let migration = source.legacyMigration else { return self }
+        var copy = BrowserPath(
+            source: migration.source,
+            components: components,
+            repositoryDestination: repositoryDestination
+        )
+        copy.driveFolder = driveFolder
+        copy.driveSelection = driveSelection
+        copy.driveSection = driveSection
+        copy.driveShareURI = driveShareURI
+        copy.driveTeamSpaceURI = driveTeamSpaceURI
+        return copy
     }
 }
 

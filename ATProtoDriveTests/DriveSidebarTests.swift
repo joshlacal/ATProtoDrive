@@ -12,19 +12,32 @@ struct DriveSidebarTests {
         #expect(rows.contains { $0.source == .global(.addAccount) })
     }
 
-    @Test("each account has all eleven stable product destinations")
+    @Test("each account omits duplicated Backups and Activity rows while global hub and Activity appear once")
     func accountDestinations() {
         let did = ResolvedRepository.fixture.did
+        let secondDID = "did:plc:secondaccount"
         let rows = DriveSidebarProjection.rows(
-            accounts: [.init(did: did, handle: "alice.test")],
+            accounts: [
+                .init(did: did, handle: "alice.test"),
+                .init(did: secondDID, handle: "bob.test")
+            ],
             openedRepositories: []
         )
         let accountRows = rows.filter { $0.accountDID == did }
-        #expect(Set(accountRows.compactMap(\.accountDestination)) == Set(AccountDestination.allCases))
-        #expect(accountRows.count == 11)
+        #expect(Set(accountRows.compactMap(\.accountDestination)) == Set(AccountDestination.sidebarCases))
+        #expect(accountRows.count == 9)
+        #expect(!accountRows.contains { $0.accountDestination == .backups || $0.accountDestination == .activity })
         let teamRow = accountRows.first { $0.accountDestination == .teamDrives }
         #expect(teamRow?.title == "Team Drives")
         #expect(teamRow?.symbolName == "person.3")
+
+        let recoveryRows = rows.filter { $0.source == .global(.recovery) }
+        #expect(recoveryRows.count == 1)
+        #expect(recoveryRows.first?.title == "Backups & Recovery")
+
+        let activityRows = rows.filter { $0.source == .global(.localActivity) }
+        #expect(activityRows.count == 1)
+        #expect(activityRows.first?.title == "Activity")
     }
 
     @Test("opened repositories have a visible recent row")
@@ -148,11 +161,48 @@ extension DriveSidebarTests {
         #expect(sources("  ") == rows.map(\.source))
         #expect(sources("files") == [.global(.localDrive), .account(did: alice.did, destination: .publicBlobs),
                                       .account(did: bob.did, destination: .publicBlobs)])
-        #expect(sources("  BOB   backups ") == [.account(did: bob.did, destination: .backups)])
+        #expect(sources("backups") == [.global(.recovery)])
+        #expect(sources("recovery") == [.global(.recovery)])
         #expect(sources("Mac backups") == [.global(.recovery)])
+        #expect(sources("activity") == [.global(.localActivity)])
         #expect(sources("records did:plc:one") == [.account(did: alice.did, destination: .publicRecords)])
         #expect(sources("alicia three") == [.openedPublicRepository(did: recent.did)])
         #expect(sources("unknown") == [])
+    }
+
+    @MainActor
+    @Test("Legacy per-account Backups and Activity routes remain Codable and migrate to global destinations")
+    func legacyRouteMigration() throws {
+        let aliceDID = "did:plc:alice"
+        let bobDID = "did:plc:bob"
+        let legacyBackupsSource = BrowserSource.account(did: aliceDID, destination: .backups)
+        let legacyActivitySource = BrowserSource.account(did: bobDID, destination: .activity)
+        let legacyBackupsPath = BrowserPath(source: legacyBackupsSource)
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let decodedBackupsSource = try decoder.decode(BrowserSource.self, from: encoder.encode(legacyBackupsSource))
+        let decodedActivitySource = try decoder.decode(BrowserSource.self, from: encoder.encode(legacyActivitySource))
+        let decodedBackupsPath = try decoder.decode(BrowserPath.self, from: encoder.encode(legacyBackupsPath))
+
+        #expect(decodedBackupsSource == legacyBackupsSource)
+        #expect(decodedActivitySource == legacyActivitySource)
+        #expect(decodedBackupsPath.source == legacyBackupsSource)
+
+        let restoredBackupsSession = BrowserSession(selectedSource: decodedBackupsSource, path: decodedBackupsPath)
+        #expect(restoredBackupsSession.selectedSource == .global(.recovery))
+        #expect(restoredBackupsSession.path?.source == .global(.recovery))
+        #expect(restoredBackupsSession.recoveryTab == .repositorySnapshots)
+        #expect(restoredBackupsSession.recoveryAccountDID == aliceDID)
+
+        restoredBackupsSession.selectSource(decodedActivitySource)
+        #expect(restoredBackupsSession.selectedSource == .global(.localActivity))
+        #expect(restoredBackupsSession.activityAccountScope == .account(bobDID))
+
+        restoredBackupsSession.goToLocation(decodedBackupsSource)
+        #expect(restoredBackupsSession.selectedSource == .global(.recovery))
+        #expect(restoredBackupsSession.recoveryTab == .repositorySnapshots)
+        #expect(restoredBackupsSession.recoveryAccountDID == aliceDID)
     }
 
     @MainActor

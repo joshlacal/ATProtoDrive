@@ -156,9 +156,32 @@ public struct ContentBrowserView: View {
         self.recentRepositoryStore = recentRepositoryStore
     }
 
+    private var registerBackupTransfer: BackupsView.RegisterTransferHandler {
+        let queue = activeTransferQueue
+        return { title, subtitle, accountDIDs, work in
+            queue.enqueueAndRun(
+                kind: .backupExport,
+                title: title,
+                subtitle: subtitle,
+                requiredAccountDIDs: accountDIDs
+            ) { report in
+                report(.running, 0, nil)
+                return try await work { completed, total in
+                    report(.running, completed, total)
+                }
+            }
+        }
+    }
+
     private var currentRefreshAction: BrowserRefreshAction? {
         if session.selectedSource?.isDrive == true { return session.driveRefreshAction }
-        if session.selectedSource == .global(.recovery) { return BrowserRefreshAction { await activeBackupStore.reload() } }
+        if session.selectedSource == .global(.recovery) {
+            return BrowserRefreshAction {
+                driveLibrary.backupsChanged()
+                backupsRefreshToken += 1
+                await activeBackupStore.reload()
+            }
+        }
         if case .account(let did, let destination) = session.selectedSource {
             switch destination {
             case .drive, .sharedDrive, .teamDrives:
@@ -259,27 +282,26 @@ public struct ContentBrowserView: View {
                             refreshToken: privateStateRefreshToken
                         )
                     case .backups:
-                        BackupsView(
-                            accountDID: did,
-                            backupStore: activeBackupStore,
-                            onRegisterTransfer: { title, subtitle, accountDIDs, work in
-                                let queue = activeTransferQueue
-                                queue.enqueueAndRun(
-                                    kind: .backupExport,
-                                    title: title,
-                                    subtitle: subtitle,
-                                    requiredAccountDIDs: accountDIDs
-                                ) { report in
-                                    report(.running, 0, nil)
-                                    return try await work { completed, total in
-                                        report(.running, completed, total)
-                                    }
-                                }
-                            },
+                        DriveRecoveryView(
+                            library: driveLibrary,
+                            store: activeBackupStore,
+                            queue: activeTransferQueue,
+                            session: session,
+                            onRegisterTransfer: registerBackupTransfer,
                             refreshToken: backupsRefreshToken
                         )
+                        .onAppear {
+                            session.selectSource(.account(did: did, destination: .backups))
+                        }
                     case .activity:
-                        ActivityView(transferQueue: activeTransferQueue)
+                        ActivityView(
+                            transferQueue: activeTransferQueue,
+                            initialAccountScope: .account(did),
+                            accountScope: $session.activityAccountScope
+                        )
+                        .onAppear {
+                            session.selectSource(.account(did: did, destination: .activity))
+                        }
                     case .serverAndAccount:
                         ServerAndAccountView(
                             accountDID: did,
@@ -311,9 +333,19 @@ public struct ContentBrowserView: View {
                         DriveWorkspace(session: session, refreshToken: session.driveRefreshToken, storage: driveLibrary.disk,
                                        library: driveLibrary, queue: activeTransferQueue)
                     case .recovery:
-                        DriveRecoveryView(library: driveLibrary, store: activeBackupStore, queue: activeTransferQueue, session: session)
+                        DriveRecoveryView(
+                            library: driveLibrary,
+                            store: activeBackupStore,
+                            queue: activeTransferQueue,
+                            session: session,
+                            onRegisterTransfer: registerBackupTransfer,
+                            refreshToken: backupsRefreshToken
+                        )
                     case .localActivity:
-                        ActivityView(transferQueue: activeTransferQueue)
+                        ActivityView(
+                            transferQueue: activeTransferQueue,
+                            accountScope: $session.activityAccountScope
+                        )
                     case .openPublicRepository:
                         ContentUnavailableView {
                             Label("Open Public Repository", systemImage: "globe")

@@ -96,6 +96,32 @@ struct TransferQueueTests {
         #expect(ActivityResults(jobs, search: "missing", filter: .all).counts[.all] == 0)
     }
 
+    @Test("Account scope filter restricts displayed jobs and status counts to All Accounts, Local Only, or a specific DID")
+    func accountScopeFiltering() {
+        let localRunning = TransferJobRecord(kind: .backupExport, title: "Creating and verifying backup", state: .running)
+        let aliceFailed = TransferJobRecord(kind: .backupExport, title: "Public Repo Backup", state: .failed,
+                                            requiredAccountDIDs: ["did:plc:alice"])
+        let bobCompleted = TransferJobRecord(kind: .blobDownload, title: "Photo.jpg", state: .completed,
+                                             requiredAccountDIDs: ["did:plc:bob"])
+        let jobs = [localRunning, aliceFailed, bobCompleted]
+
+        let all = ActivityResults(jobs, search: "", filter: .all, accountScope: .allAccounts)
+        #expect(all.jobs == jobs)
+        #expect(all.counts == [.all: 3, .active: 1, .completed: 1, .attention: 1, .cancelled: 0])
+
+        let local = ActivityResults(jobs, search: "", filter: .all, accountScope: .localOnly)
+        #expect(local.jobs == [localRunning])
+        #expect(local.counts == [.all: 1, .active: 1, .completed: 0, .attention: 0, .cancelled: 0])
+
+        let alice = ActivityResults(jobs, search: "", filter: .all, accountScope: .account("did:plc:alice"))
+        #expect(alice.jobs == [aliceFailed])
+        #expect(alice.counts == [.all: 1, .active: 0, .completed: 0, .attention: 1, .cancelled: 0])
+
+        let bob = ActivityResults(jobs, search: "", filter: .completed, accountScope: .account("did:plc:bob"))
+        #expect(bob.jobs == [bobCompleted])
+        #expect(bob.counts == [.all: 1, .active: 0, .completed: 1, .attention: 0, .cancelled: 0])
+    }
+
     @Test("The same Find action remains responsive across changes in progress")
     func stableFind() {
         let find = ActivityFind()
@@ -158,7 +184,11 @@ struct TransferQueueTests {
                                     errorMessage: TransferQueue.accountRemovalInterruptionMessage)
         #expect(job.recoveryHint(canRetry: false)?.contains("original account") == true)
         job.errorMessage = TransferStore.relaunchInterruptionMessage
-        #expect(job.recoveryHint(canRetry: false)?.contains("Backups") == true)
+        #expect(job.recoveryHint(canRetry: false)?.contains("Backups & Recovery") == true)
+        #expect(job.recoveryHint(canRetry: false)?.contains("Encrypted Archives") == true)
+        let repoJob = TransferJobRecord(kind: .backupExport, title: "Public Repo Backup", state: .failed)
+        #expect(repoJob.recoveryHint(canRetry: false)?.contains("Backups & Recovery") == true)
+        #expect(repoJob.recoveryHint(canRetry: false)?.contains("Repository Snapshots") == true)
         job.state = .completed
         #expect(job.recoveryHint(canRetry: false) == nil)
     }

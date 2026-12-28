@@ -848,9 +848,9 @@ struct DriveWorkspace: View {
                     Button("Create Encrypted Backup…", systemImage: "lock.shield") { model.dialog = .backup }
                     Button("Verify or Restore…", systemImage: "arrow.counterclockwise") { model.dialog = .recover }
                 } label: {
-                    toolbarLabel("Backups", symbol: "lock.shield")
+                    toolbarLabel("Encrypted Archive", symbol: "lock.shield")
                 }
-                .menuStyle(.button).fixedSize().help("Create, verify or restore an encrypted backup")
+                .menuStyle(.button).fixedSize().help("Create, verify or restore an encrypted .atdlock archive")
                 .disabled(model.busy != nil)
                 Spacer(minLength: 0)
                 if model.account != nil, !model.readOnly {

@@ -93,13 +93,13 @@ public enum DriveSidebarProjection {
                 source: section.localSource, title: section.rawValue, symbolName: section.icon, section: .library
             ))
         }
-        result.append(DriveSidebarRow(source: .global(.recovery), title: "Backups", symbolName: "lock.shield", section: .library))
+        result.append(DriveSidebarRow(source: .global(.recovery), title: "Backups & Recovery", symbolName: "lock.shield", section: .library))
         result.append(DriveSidebarRow(source: .global(.localActivity), title: "Activity", symbolName: "arrow.up.arrow.down", section: .library))
 
         // Account sections
         for account in accounts {
             let section = DriveSidebarSection.account(account.did)
-            for destination in AccountDestination.allCases {
+            for destination in AccountDestination.sidebarCases {
                 let row = rowForAccountDestination(destination, account: account, section: section)
                 result.append(row)
             }

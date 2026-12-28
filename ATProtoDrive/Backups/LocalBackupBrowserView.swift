@@ -380,7 +380,7 @@ public struct LocalBackupBrowserView: View {
                 Button {
                     onBack()
                 } label: {
-                    Label("Backups", systemImage: "chevron.backward")
+                    Label("Repository Snapshots", systemImage: "chevron.backward")
                 }
                 .buttonStyle(.borderless)
                 .controlSize(.small)

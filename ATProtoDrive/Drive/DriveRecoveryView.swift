@@ -27,12 +27,14 @@ struct DriveRecoveryView: View {
     let library: DriveLibrary
     let store: BackupStore
     let queue: TransferQueue
-    let session: BrowserSession
-    @State private var exporting: BackupPackageSummary?
-    @State private var browsing: BackupPackageSummary?
+    @Bindable var session: BrowserSession
+    var onRegisterTransfer: BackupsView.RegisterTransferHandler? = nil
+    var refreshToken: Int = 0
+
     private struct BackupRequest: Identifiable {
         let id = UUID()
         let source: DriveArchive.Source
+        let accounts: Set<String>
     }
 
     @State private var creating: BackupRequest?
@@ -41,98 +43,46 @@ struct DriveRecoveryView: View {
         let url: URL?
     }
 
+    @Environment(AccountStore.self) private var accountStore: AccountStore?
     @Environment(\.scenePhase) private var scenePhase
     @State private var recovering: RecoveryRequest?
     @State private var backups = [DriveBackupShelf.Entry]()
     @State private var listingProblem: String?
     @State private var problem: String?
+    @State private var loadingCloudBackupDID: String?
     @State private var isDropTargeted = false
 
+    private var connectedAccounts: [AccountStore.Account] {
+        accountStore?.accounts ?? []
+    }
+
     var body: some View {
-        Group {
-            if let browsing {
-                LocalBackupBrowserView(package: browsing, backupStore: store, service: store.service, onBack: { self.browsing = nil })
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
-                        HStack(spacing: 16) {
-                            Image(systemName: "lock.shield.fill")
-                                .font(.system(size: 40))
-                                .foregroundStyle(.indigo.gradient)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Encrypted Backups")
-                                    .font(.title2.bold())
-                                Text("Recover files on any Mac with a backup and its Labyrinth recovery code.")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                            }
+        VStack(spacing: 0) {
+            hubSectionBar
+            Divider()
+            Group {
+                switch session.recoveryTab {
+                case .encryptedArchives:
+                    encryptedArchivesContent
+                case .repositorySnapshots:
+                    BackupsView(
+                        accountDID: session.recoveryAccountDID,
+                        backupStore: store,
+                        onRegisterTransfer: onRegisterTransfer,
+                        refreshToken: refreshToken,
+                        embedsInHub: true,
+                        driveLibrary: library,
+                        transferQueue: queue,
+                        onSelectAccountDID: { did in
+                            session.recoveryAccountDID = did
                         }
-
-                        HStack(spacing: 10) {
-                            Button("Back Up Local Files…", systemImage: "lock.doc") {
-                                Task {
-                                    do {
-                                        problem = nil
-                                        creating = try await BackupRequest(source: .drive(library.disk.load(), library.disk))
-                                    } catch { problem = DriveBrowser.describe(error) }
-                                }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            Button("Back Up from Finder…", systemImage: "folder.badge.plus") {
-                                let panel = NSOpenPanel()
-                                panel.canChooseFiles = true
-                                panel.canChooseDirectories = true
-                                panel.allowsMultipleSelection = true
-                                panel.resolvesAliases = false
-                                panel.prompt = "Choose"
-                                panel.message = "Choose files and folders to encrypt directly. Folders include hidden files. Aliases, symbolic links and packages are unsupported."
-                                if panel.runModal() == .OK {
-                                    problem = nil
-                                    creating = BackupRequest(source: .finder(panel.urls))
-                                }
-                            }
-                            Button("Verify or Restore…", systemImage: "arrow.counterclockwise") {
-                                recovering = RecoveryRequest(url: nil)
-                            }
-                        }
-
-                        dropVerifyStage
-
-                        HStack(spacing: 20) {
-                            Button("Practice Restore…", systemImage: "checkmark.shield") {
-                                recovering = RecoveryRequest(url: DriveRecoveryResources.practice)
-                            }
-                            .disabled(DriveRecoveryResources.practice == nil)
-                            .help("Try an eight-item sample without a personal backup or code")
-                            Button("Files and Recovery Guide", systemImage: "book") {
-                                DriveRecoveryResources.openGuide()
-                            }
-                        }
-                        .buttonStyle(.link)
-
-                        if let problem {
-                            Text(problem)
-                                .font(.callout)
-                                .foregroundStyle(.red)
-                        }
-
-                        Divider()
-                        localBackups
-                        Divider()
-                        localRepositoryBackups
-                    }
-                    .padding(28)
-                    .frame(maxWidth: 780, alignment: .leading)
-                }
-                .dropDestination(for: URL.self) { urls, _ in
-                    handleDroppedArchive(urls)
-                } isTargeted: { targeted in
-                    isDropTargeted = targeted
+                    )
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .navigationTitle("Backups")
-        .task { await store.reload() }
+        .navigationTitle("Backups & Recovery")
+        .task(id: refreshToken) { await store.reload() }
         .task(id: library.backupGeneration) {
             do {
                 backups = try await library.backups.list()
@@ -142,15 +92,185 @@ struct DriveRecoveryView: View {
         }
         .onChange(of: scenePhase) { if scenePhase == .active { library.backupsChanged() } }
         .sheet(item: $creating) { request in
-            DriveArchiveSheet(source: request.source, library: library, store: store, queue: queue)
+            DriveArchiveSheet(
+                source: request.source,
+                library: library,
+                store: store,
+                queue: queue,
+                accounts: request.accounts
+            )
         }
         .sheet(item: $recovering) { request in
             DriveArchiveSheet(source: nil, library: library, store: store, queue: queue, initialURL: request.url) {
                 session.selectSource(.global(.localDrive))
             }
         }
-        .sheet(item: $exporting) { package in
-            DriveArchiveSheet(source: .repository(package, store.service), library: library, store: store, queue: queue)
+    }
+
+    private var hubSectionBar: some View {
+        HStack(spacing: 12) {
+            Picker("Backups & Recovery Section", selection: $session.recoveryTab) {
+                ForEach(RecoveryHubTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(maxWidth: 360)
+            .accessibilityIdentifier("recovery.hubTab")
+
+            Spacer(minLength: 8)
+
+            Label(
+                session.recoveryTab == .encryptedArchives
+                    ? "Encrypted (.atdlock)"
+                    : "Unencrypted (.atprotodrivebackup)",
+                systemImage: session.recoveryTab == .encryptedArchives ? "lock.fill" : "lock.open"
+            )
+            .font(.caption.weight(.medium))
+            .foregroundStyle(session.recoveryTab == .encryptedArchives ? Color.indigo : Color.orange)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(.bar)
+    }
+
+    private var encryptedArchivesContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                HStack(spacing: 16) {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.system(size: 40))
+                        .foregroundStyle(.indigo.gradient)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Encrypted Archives")
+                            .font(.title2.bold())
+                        Text("Create encrypted .atdlock archives from Local Drive, any connected account's Cloud Drive, or Finder. Recover on any Mac with your Labyrinth recovery code.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                HStack(spacing: 10) {
+                    if connectedAccounts.isEmpty {
+                        Button("Back Up Local Drive…", systemImage: "lock.doc") {
+                            backUpLocalDrive()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    } else {
+                        Menu {
+                            Button("On My Mac (Local Drive)…", systemImage: "laptopcomputer") {
+                                backUpLocalDrive()
+                            }
+                            Divider()
+                            Section("Cloud Drives") {
+                                ForEach(connectedAccounts, id: \.id) { account in
+                                    Button(cloudDriveMenuLabel(for: account), systemImage: "icloud") {
+                                        backUpCloudDrive(account: account)
+                                    }
+                                }
+                            }
+                        } label: {
+                            Label(
+                                loadingCloudBackupDID == nil ? "Back Up Drive…" : "Opening Cloud Drive…",
+                                systemImage: "lock.doc"
+                            )
+                        }
+                        .menuStyle(.button)
+                        .buttonStyle(.borderedProminent)
+                        .fixedSize()
+                        .disabled(loadingCloudBackupDID != nil)
+                        .help("Create an encrypted .atdlock archive from Local Drive or a connected account's Cloud Drive")
+                    }
+
+                    Button("Back Up from Finder…", systemImage: "folder.badge.plus") {
+                        let panel = NSOpenPanel()
+                        panel.canChooseFiles = true
+                        panel.canChooseDirectories = true
+                        panel.allowsMultipleSelection = true
+                        panel.resolvesAliases = false
+                        panel.prompt = "Choose"
+                        panel.message = "Choose files and folders to encrypt directly. Folders include hidden files. Aliases, symbolic links and packages are unsupported."
+                        if panel.runModal() == .OK {
+                            problem = nil
+                            creating = BackupRequest(source: .finder(panel.urls), accounts: [])
+                        }
+                    }
+
+                    Button("Verify or Restore…", systemImage: "arrow.counterclockwise") {
+                        recovering = RecoveryRequest(url: nil)
+                    }
+
+                    if loadingCloudBackupDID != nil {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+
+                dropVerifyStage
+
+                HStack(spacing: 20) {
+                    Button("Practice Restore…", systemImage: "checkmark.shield") {
+                        recovering = RecoveryRequest(url: DriveRecoveryResources.practice)
+                    }
+                    .disabled(DriveRecoveryResources.practice == nil)
+                    .help("Try an eight-item sample without a personal backup or code")
+                    Button("Files and Recovery Guide", systemImage: "book") {
+                        DriveRecoveryResources.openGuide()
+                    }
+                }
+                .buttonStyle(.link)
+
+                if let problem {
+                    Text(problem)
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                }
+
+                Divider()
+                localBackups
+            }
+            .padding(28)
+            .frame(maxWidth: 780, alignment: .leading)
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            handleDroppedArchive(urls)
+        } isTargeted: { targeted in
+            isDropTargeted = targeted
+        }
+    }
+
+    private func cloudDriveMenuLabel(for account: AccountStore.Account) -> String {
+        let name = account.handle.isEmpty ? account.id : "@\(account.handle)"
+        return "My Drive — \(name)…"
+    }
+
+    private func backUpLocalDrive() {
+        Task {
+            do {
+                problem = nil
+                creating = try await BackupRequest(source: .drive(library.disk.load(), library.disk), accounts: [])
+            } catch {
+                problem = DriveBrowser.describe(error)
+            }
+        }
+    }
+
+    private func backUpCloudDrive(account: AccountStore.Account) {
+        Task {
+            problem = nil
+            loadingCloudBackupDID = account.id
+            defer { loadingCloudBackupDID = nil }
+            do {
+                let storage = try await library.cloudDrive(for: account)
+                let catalog = try await storage.load()
+                creating = BackupRequest(source: .drive(catalog, storage), accounts: [account.id])
+            } catch is CancellationError {
+                return
+            } catch {
+                problem = DriveBrowser.describe(error)
+            }
         }
     }
 
@@ -206,7 +326,7 @@ struct DriveRecoveryView: View {
     private var localBackups: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text(library.isSample ? "Backups in Temporary Library" : "Backups on This Mac")
+                Text(library.isSample ? "Encrypted Archives in Temporary Library" : "Encrypted Archives on This Mac")
                     .font(.headline)
                 Spacer()
                 Button("Refresh", systemImage: "arrow.clockwise") { library.backupsChanged() }
@@ -275,85 +395,6 @@ struct DriveRecoveryView: View {
                         .padding(.vertical, 10)
 
                         if index < backups.count - 1 {
-                            Divider()
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private var localRepositoryBackups: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Local Repository Backups")
-                    .font(.headline)
-                Text("These packages are unencrypted. They contain records and may omit referenced files. Export an encrypted copy before moving one off this Mac.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if store.packages.isEmpty {
-                Text("No repository backups on this Mac.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 4)
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(store.packages.enumerated()), id: \.element.id) { index, package in
-                        HStack(spacing: 12) {
-                            Image(systemName: package.manifest.isSpaceBackup ? "externaldrive" : "globe")
-                                .font(.title3)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 24)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(package.manifest.displayTarget)
-                                    .font(.body.weight(.medium))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                HStack(spacing: 6) {
-                                    Text(package.manifest.did)
-                                        .font(.system(.caption, design: .monospaced))
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Text("·")
-                                    Text(package.manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
-                                    Text("·")
-                                    Text("\(package.manifest.recordCount) \(package.manifest.recordCount == 1 ? "record" : "records")")
-                                    if let rev = package.manifest.commitRev, !rev.isEmpty {
-                                        Text("·")
-                                        Text("rev \(rev)")
-                                            .font(.system(.caption2, design: .monospaced))
-                                    }
-                                }
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                                .lineLimit(1)
-                            }
-                            Spacer(minLength: 10)
-                            Button("Inspect Offline") {
-                                browsing = package
-                            }
-                            .controlSize(.small)
-                            Menu {
-                                Button("Encrypt Copy…", systemImage: "lock") {
-                                    exporting = package
-                                }
-                                Button("Reveal in Finder", systemImage: "folder") {
-                                    store.revealInFinder(package: package)
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
-                            }
-                            .menuStyle(.borderlessButton)
-                            .menuIndicator(.hidden)
-                            .fixedSize()
-                            .help("More actions")
-                        }
-                        .padding(.vertical, 10)
-
-                        if index < store.packages.count - 1 {
                             Divider()
                         }
                     }

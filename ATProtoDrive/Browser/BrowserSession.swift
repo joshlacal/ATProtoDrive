@@ -59,6 +59,9 @@ struct DriveSidebarDropTarget {
 public final class BrowserSession {
     public var selectedSource: BrowserSource?
     public var path: BrowserPath?
+    public var recoveryTab: RecoveryHubTab
+    public var recoveryAccountDID: String?
+    public var activityAccountScope: ActivityAccountScope
     public var selectedItemIDs: Set<String>
     public private(set) var selectedReferences: [String: ResourceReference]
     public var inspectedSpaceRecord: SpaceRecordInspection?
@@ -181,16 +184,43 @@ public final class BrowserSession {
         isInspectorPresented: Bool = false,
         columnVisibility: NavigationSplitViewVisibility = .all,
         sort: BrowserSort = BrowserSort(),
-        searchQuery: SearchQuery = SearchQuery()
+        searchQuery: SearchQuery = SearchQuery(),
+        recoveryTab: RecoveryHubTab = .encryptedArchives,
+        recoveryAccountDID: String? = nil,
+        activityAccountScope: ActivityAccountScope = .allAccounts
     ) {
+        let migration = selectedSource?.legacyMigration ?? path?.source.legacyMigration
+        let resolvedSource = selectedSource?.canonicalized
+        let resolvedPath = path?.canonicalized
+        let resolvedHistory = history.map(\.canonicalized)
+
         // Drive destinations have a root immediately. Creating it during
         // view layout would publish a second navigation in the same frame.
-        let root = path == nil && history.isEmpty ? Self.driveRoot(selectedSource) : nil
-        self.selectedSource = selectedSource
-        self.path = path ?? root
+        let root = resolvedPath == nil && resolvedHistory.isEmpty ? Self.driveRoot(resolvedSource) : nil
+        self.selectedSource = resolvedSource
+        self.path = resolvedPath ?? root
+        if let migration {
+            if let tab = migration.recoveryTab {
+                self.recoveryTab = tab
+                self.recoveryAccountDID = migration.accountDID
+                self.activityAccountScope = activityAccountScope
+            } else if let did = migration.accountDID {
+                self.recoveryTab = recoveryTab
+                self.recoveryAccountDID = recoveryAccountDID
+                self.activityAccountScope = .account(did)
+            } else {
+                self.recoveryTab = recoveryTab
+                self.recoveryAccountDID = recoveryAccountDID
+                self.activityAccountScope = activityAccountScope
+            }
+        } else {
+            self.recoveryTab = recoveryTab
+            self.recoveryAccountDID = recoveryAccountDID
+            self.activityAccountScope = activityAccountScope
+        }
         self.selectedItemIDs = selectedItemIDs
         self.selectedReferences = selectedReferences
-        self.history = root.map { [$0] } ?? history
+        self.history = root.map { [$0] } ?? resolvedHistory
         self.historyIndex = root == nil ? historyIndex : 0
         self.openedPublicRepositories = openedPublicRepositories
         self.isInspectorPresented = isInspectorPresented
@@ -226,6 +256,10 @@ public final class BrowserSession {
     /// Keep local folder history across jumps, but never revive an account
     /// or a public repository from another source's navigation stack.
     func goToLocation(_ source: BrowserSource) {
+        if source.legacyMigration != nil {
+            selectSource(source)
+            return
+        }
         if let current = selectedSource, current.isDrive, source.isDrive,
            (current == source || (current.isLocalDrive && source.isLocalDrive)) {
             navigate(to: BrowserPath(source: source))
@@ -273,21 +307,34 @@ public final class BrowserSession {
         return BrowserPath(source: source)
     }
 
+    private func applyLegacyMigration(for source: BrowserSource?) -> BrowserSource? {
+        guard let source else { return nil }
+        guard let migration = source.legacyMigration else { return source }
+        if let tab = migration.recoveryTab {
+            recoveryTab = tab
+            recoveryAccountDID = migration.accountDID
+        } else if let did = migration.accountDID {
+            activityAccountScope = .account(did)
+        }
+        return migration.source
+    }
+
     public func selectSource(_ source: BrowserSource?) {
-        guard selectedSource != source else { return }
+        let canonical = applyLegacyMigration(for: source)
+        guard selectedSource != canonical else { return }
         publicFilePreview.dismiss()
         clearInspectorChecks()
         inspectedSpaceRecord = nil
-        guard let source else {
+        guard let canonical else {
             selectedSource = nil
             return
         }
-        if path?.source == source {
-            selectedSource = source
+        if path?.source == canonical {
+            selectedSource = canonical
             return
         }
-        let root = Self.driveRoot(source)
-        selectedSource = source
+        let root = Self.driveRoot(canonical)
+        selectedSource = canonical
         fileVisits.removeAll()
         publicFileSearch = ""
         path = root
@@ -299,15 +346,17 @@ public final class BrowserSession {
     }
 
     public func navigate(to newPath: BrowserPath) {
-        guard path != newPath else { return }
+        _ = applyLegacyMigration(for: newPath.source)
+        let canonicalPath = newPath.canonicalized
+        guard path != canonicalPath else { return }
         rememberPublicFiles()
         if let index = historyIndex, index < history.count - 1 {
             history = Array(history.prefix(upTo: index + 1))
             fileVisits = fileVisits.filter { $0.key <= index }
         }
-        history.append(newPath)
+        history.append(canonicalPath)
         historyIndex = history.count - 1
-        applyNavigation(newPath)
+        applyNavigation(canonicalPath)
     }
 
     /// Repair only this drive's entries. Other shares can use the same source

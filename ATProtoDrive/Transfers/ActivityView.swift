@@ -24,20 +24,44 @@ public enum ActivityFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Counts in the picker reflect the query. The queue summary always covers every transfer.
+public enum ActivityAccountScope: Hashable, Sendable {
+    case allAccounts
+    case localOnly
+    case account(String)
+
+    public func matches(_ job: TransferJobRecord) -> Bool {
+        switch self {
+        case .allAccounts:
+            return true
+        case .localOnly:
+            return job.requiredAccountDIDs.isEmpty
+        case .account(let did):
+            return job.requiredAccountDIDs.contains(did)
+        }
+    }
+}
+
+/// Counts in the picker reflect the account scope and search query.
 struct ActivityResults {
     let jobs: [TransferJobRecord]
     let query: String
+    let accountScope: ActivityAccountScope
     let counts: [ActivityFilter: Int]
     let active: Int
     let attention: Int
 
-    init(_ jobs: [TransferJobRecord], search: String, filter: ActivityFilter) {
+    init(
+        _ jobs: [TransferJobRecord],
+        search: String,
+        filter: ActivityFilter,
+        accountScope: ActivityAccountScope = .allAccounts
+    ) {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         var counts = Dictionary(uniqueKeysWithValues: ActivityFilter.allCases.map { ($0, 0) })
         var visible: [TransferJobRecord] = []
         var active = 0, attention = 0
         for job in jobs {
+            guard accountScope.matches(job) else { continue }
             let status = ActivityFilter(state: job.state)
             if status == .active { active += 1 }
             if status == .attention { attention += 1 }
@@ -50,6 +74,7 @@ struct ActivityResults {
             if filter == .all || filter == status { visible.append(job) }
         }
         self.query = query
+        self.accountScope = accountScope
         self.jobs = visible
         self.counts = counts
         self.active = active
@@ -100,7 +125,14 @@ extension TransferJobRecord {
         switch kind {
         case .blobDownload: return "Select the files again and choose a destination to restart the download."
         case .blobPreview: return "Open the file again to load its preview."
-        case .backupExport: return "Open Backups and choose the operation again."
+        case .backupExport:
+            let isRepositorySnapshot = title.localizedStandardContains("Repo")
+                || title.localizedStandardContains("Space")
+                || subtitle?.hasPrefix("at:space/") == true
+            if isRepositorySnapshot {
+                return "Open Backups & Recovery → Repository Snapshots and choose the operation again."
+            }
+            return "Open Backups & Recovery → Encrypted Archives and choose the operation again."
         case .recordAttachment: return "Open the record and select the attachment again."
         case .custom: return "Start the transfer again from its original location."
         }
@@ -111,15 +143,31 @@ public struct ActivityView: View {
     @Environment(AccountStore.self) private var accountStore: AccountStore?
     @Environment(TransferQueue.self) private var environmentQueue: TransferQueue?
     private let explicitQueue: TransferQueue?
+    private let externalAccountScope: Binding<ActivityAccountScope>?
 
     @State private var selectedFilter: ActivityFilter = .all
+    @State private var localAccountScope: ActivityAccountScope
     @State private var find = ActivityFind()
     @State private var search = ""
     @State private var confirmingClear = false
     @FocusState private var searching: Bool
 
-    public init(transferQueue: TransferQueue? = nil) {
+    public init(
+        transferQueue: TransferQueue? = nil,
+        initialAccountScope: ActivityAccountScope = .allAccounts,
+        accountScope: Binding<ActivityAccountScope>? = nil
+    ) {
         self.explicitQueue = transferQueue
+        self.externalAccountScope = accountScope
+        self._localAccountScope = State(initialValue: accountScope?.wrappedValue ?? initialAccountScope)
+    }
+
+    private var accountScopeBinding: Binding<ActivityAccountScope> {
+        externalAccountScope ?? $localAccountScope
+    }
+
+    private var selectedAccountScope: ActivityAccountScope {
+        accountScopeBinding.wrappedValue
     }
 
     private var queue: TransferQueue? {
@@ -144,7 +192,12 @@ public struct ActivityView: View {
     }
 
     private func activityContent(queue: TransferQueue) -> some View {
-        let results = ActivityResults(queue.jobs, search: search, filter: selectedFilter)
+        let results = ActivityResults(
+            queue.jobs,
+            search: search,
+            filter: selectedFilter,
+            accountScope: selectedAccountScope
+        )
         let connected = accountStore.map { Set($0.accounts.map(\.id)) }
         let visibleIDs = results.jobs.map(\.id)
 
@@ -167,14 +220,19 @@ public struct ActivityView: View {
                 ContentUnavailableView {
                     Label("No Matching Transfers", systemImage: "line.3.horizontal.decrease.circle")
                 } description: {
-                    if results.query.isEmpty {
+                    if results.query.isEmpty && selectedAccountScope != .allAccounts && results.counts[.all] == 0 {
+                        Text("There are no transfers for \(accountScopeDisplayName(selectedAccountScope)).")
+                    } else if results.query.isEmpty {
                         Text("There are no transfers in “\(selectedFilter.rawValue)”.")
                     } else if results.counts[.all] == 0 {
-                        Text("Try a different name, transfer type or error message.")
+                        Text("Try a different name, transfer type, account scope, or error message.")
                     } else {
                         Text("Other statuses have results for “\(results.query)”.")
                     }
                 } actions: {
+                    if selectedAccountScope != .allAccounts {
+                        Button("Show All Accounts") { accountScopeBinding.wrappedValue = .allAccounts }
+                    }
                     if selectedFilter != .all && results.counts[.all] != 0 {
                         Button("Show All Statuses") { selectedFilter = .all }
                     }
@@ -184,6 +242,7 @@ public struct ActivityView: View {
                     if selectedFilter != .all && results.counts[.all] == 0 {
                         Button("Show All Transfers") {
                             selectedFilter = .all
+                            accountScopeBinding.wrappedValue = .allAccounts
                             search = ""
                         }
                     }
@@ -200,6 +259,7 @@ public struct ActivityView: View {
                         let canResume = queue.canResume(jobID: job.id)
                         ActivityJobRow(
                             job: job,
+                            accountLabel: accountLabel(for: job),
                             telemetry: queue.telemetry(for: job.id),
                             isPublishing: queue.isPublishing(jobID: job.id),
                             canPause: canPause,
@@ -225,11 +285,14 @@ public struct ActivityView: View {
     }
 
     private func toolbarBar(queue: TransferQueue, results: ActivityResults) -> some View {
-        HStack(spacing: 12) {
+        let hasFinishedJobs = queue.jobs.contains { !$0.state.isActive }
+        return HStack(spacing: 12) {
             ViewThatFits(in: .horizontal) {
                 statusPicker(results).pickerStyle(.segmented).fixedSize()
                 statusPicker(results).pickerStyle(.menu)
             }
+
+            accountScopePicker
 
             Spacer(minLength: 8)
 
@@ -237,8 +300,8 @@ public struct ActivityView: View {
 
             Button("Clear Finished…") { confirmingClear = true }
                 .buttonStyle(.borderless)
-                .foregroundStyle(queue.jobs.count == results.active ? Color.secondary : Color.accentColor)
-                .disabled(queue.jobs.count == results.active)
+                .foregroundStyle(hasFinishedJobs ? Color.accentColor : Color.secondary)
+                .disabled(!hasFinishedJobs)
                 .fixedSize()
                 .confirmationDialog("Clear finished transfer history?", isPresented: $confirmingClear) {
                     Button("Clear Finished", role: .destructive) { queue.clearFinished() }
@@ -252,6 +315,59 @@ public struct ActivityView: View {
         .background(.bar)
         .focusedSceneValue(\.browserFocusSearchAction, find.action)
         .onChange(of: find.request) { searching = true }
+    }
+
+    private var accountScopePicker: some View {
+        let accounts = accountStore?.accounts ?? []
+        let selectedMissingDID: String? = {
+            guard case .account(let did) = selectedAccountScope,
+                  !accounts.contains(where: { $0.id == did }) else { return nil }
+            return did
+        }()
+
+        return Picker("Account", selection: accountScopeBinding) {
+            Text("All Accounts").tag(ActivityAccountScope.allAccounts)
+            Text("Local Only").tag(ActivityAccountScope.localOnly)
+            if !accounts.isEmpty || selectedMissingDID != nil {
+                Divider()
+                ForEach(accounts, id: \.id) { account in
+                    Text(account.handle.isEmpty ? account.id : "@\(account.handle)")
+                        .tag(ActivityAccountScope.account(account.id))
+                }
+                if let missingDID = selectedMissingDID {
+                    Text(missingDID).tag(ActivityAccountScope.account(missingDID))
+                }
+            }
+        }
+        .pickerStyle(.menu)
+        .labelsHidden()
+        .frame(maxWidth: 180)
+        .help("Filter transfers by account")
+        .accessibilityIdentifier("activity.accountScope")
+    }
+
+    private func accountScopeDisplayName(_ scope: ActivityAccountScope) -> String {
+        switch scope {
+        case .allAccounts:
+            return "All Accounts"
+        case .localOnly:
+            return "Local Only"
+        case .account(let did):
+            if let account = accountStore?.account(for: did), !account.handle.isEmpty {
+                return "@\(account.handle)"
+            }
+            return did
+        }
+    }
+
+    private func accountLabel(for job: TransferJobRecord) -> String {
+        guard !job.requiredAccountDIDs.isEmpty else { return "Local" }
+        return job.requiredAccountDIDs.sorted().map { did in
+            if let account = accountStore?.account(for: did), !account.handle.isEmpty {
+                return "@\(account.handle)"
+            }
+            return did
+        }.joined(separator: ", ")
     }
 
     private var columnHeaderBar: some View {
@@ -325,6 +441,7 @@ public struct ActivityView: View {
 
 private struct ActivityJobRow: View {
     let job: TransferJobRecord
+    let accountLabel: String
     let telemetry: TransferTelemetry?
     let isPublishing: Bool
     let canPause: Bool
@@ -370,6 +487,10 @@ private struct ActivityJobRow: View {
 
                         HStack(spacing: 6) {
                             Text(job.kind.displayLabel)
+                            Text("·")
+                            Text(accountLabel)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                             if let subtitle = job.subtitle, !subtitle.isEmpty {
                                 Text("·")
                                 Text(subtitle)
