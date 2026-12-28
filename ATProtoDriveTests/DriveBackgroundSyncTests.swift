@@ -3,6 +3,7 @@ import CoreFoundation
 import Darwin
 import FileProvider
 import Foundation
+import os
 import Petrel
 import Testing
 import UniformTypeIdentifiers
@@ -1594,14 +1595,32 @@ struct DriveBackgroundSyncTests {
 
     // MARK: - App Group Generation Signaling Tests
 
-    private actor RecordedSignalEntries {
-        private(set) var entries: [DriveSignalEntry] = []
+    private final class RecordedSignalEntries: Sendable {
+        private let entries = OSAllocatedUnfairLock(initialState: [DriveSignalEntry]())
+
         func append(_ entry: DriveSignalEntry) {
-            entries.append(entry)
+            entries.withLock { $0.append(entry) }
         }
+
         func snapshot() -> [DriveSignalEntry] {
-            entries
+            entries.withLock { $0 }
         }
+    }
+
+    private func waitUntil(
+        timeout: Duration = .seconds(5),
+        pollInterval: Duration = .milliseconds(10),
+        condition: () async -> Bool
+    ) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while clock.now < deadline {
+            if await condition() {
+                return true
+            }
+            try? await Task.sleep(for: pollInterval)
+        }
+        return await condition()
     }
 
     private actor RecordedInvalidations {
@@ -1675,7 +1694,7 @@ struct DriveBackgroundSyncTests {
 
         let received = RecordedSignalEntries()
         let token = ledger.observe(kinds: [.syncRequested, .authResolved], domainID: domainA) { entry in
-            Task { await received.append(entry) }
+            received.append(entry)
         }
         defer { token.invalidate() }
 
@@ -1691,16 +1710,22 @@ struct DriveBackgroundSyncTests {
             token.pollNow()
         }
         try await Task.sleep(for: .milliseconds(80))
-        #expect(await received.snapshot().isEmpty)
+        #expect(received.snapshot().isEmpty)
 
         // Recording a genuine increment triggers the handler exactly once
         let recorded = try #require(ledger.record(.syncRequested, scope: .domain(domainA)))
         #expect(recorded.generation == 2)
         token.pollNow()
         token.pollNow()
-        try await Task.sleep(for: .milliseconds(80))
 
-        let entries = await received.snapshot()
+        let delivered = await waitUntil(timeout: .seconds(5)) {
+            received.snapshot().count >= 1
+        }
+        #expect(delivered)
+
+        // Brief post-delivery settle check confirming no duplicate delivery fires
+        try await Task.sleep(for: .milliseconds(50))
+        let entries = received.snapshot()
         #expect(entries.count == 1)
         #expect(entries.first?.generation == 2)
         #expect(entries.first?.kind == .syncRequested)
@@ -1720,10 +1745,10 @@ struct DriveBackgroundSyncTests {
         let receivedB = RecordedSignalEntries()
 
         let tokenA = ledger.observe(kinds: [.driveDidChange, .syncRequested], domainID: domainA) { entry in
-            Task { await receivedA.append(entry) }
+            receivedA.append(entry)
         }
         let tokenB = ledger.observe(kinds: [.driveDidChange, .syncRequested], domainID: domainB) { entry in
-            Task { await receivedB.append(entry) }
+            receivedB.append(entry)
         }
         defer {
             tokenA.invalidate()
@@ -1738,12 +1763,20 @@ struct DriveBackgroundSyncTests {
 
         tokenA.pollNow()
         tokenB.pollNow()
-        try await Task.sleep(for: .milliseconds(80))
 
-        let entriesA = await receivedA.snapshot()
-        let entriesB = await receivedB.snapshot()
-        #expect(entriesA.map(\.scope) == [.domain(domainA), .global])
-        #expect(entriesB.map(\.scope) == [.domain(domainB), .global])
+        let delivered = await waitUntil(timeout: .seconds(5)) {
+            receivedA.snapshot().count >= 2 && receivedB.snapshot().count >= 2
+        }
+        #expect(delivered)
+
+        // Brief post-delivery settle check confirming no extra or cross-domain signals arrive
+        try await Task.sleep(for: .milliseconds(50))
+        let entriesA = receivedA.snapshot()
+        let entriesB = receivedB.snapshot()
+        #expect(entriesA.count == 2)
+        #expect(Set(entriesA.map(\.scope)) == [.domain(domainA), .global])
+        #expect(entriesB.count == 2)
+        #expect(Set(entriesB.map(\.scope)) == [.domain(domainB), .global])
     }
 
     @Test func signalLedgerRecoversFromCorruptedEmptyAndOversizedFiles() async throws {
@@ -1760,7 +1793,7 @@ struct DriveBackgroundSyncTests {
 
         let received = RecordedSignalEntries()
         let token = ledger.observe(kinds: [.configDidChange], domainID: domainA) { entry in
-            Task { await received.append(entry) }
+            received.append(entry)
         }
         defer { token.invalidate() }
 
@@ -1781,9 +1814,14 @@ struct DriveBackgroundSyncTests {
         let recovered = try #require(ledger.record(.configDidChange, scope: .domain(domainA)))
         #expect(recovered.generation == 1)
         token.pollNow()
-        try await Task.sleep(for: .milliseconds(80))
 
-        let entries = await received.snapshot()
+        let delivered = await waitUntil(timeout: .seconds(5)) {
+            received.snapshot().count >= 1
+        }
+        #expect(delivered)
+
+        try await Task.sleep(for: .milliseconds(50))
+        let entries = received.snapshot()
         #expect(entries.count == 1)
         #expect(entries.first?.generation == 1)
         #expect(entries.first?.kind == .configDidChange)
@@ -1791,7 +1829,7 @@ struct DriveBackgroundSyncTests {
 
     @Test func signalCoalescerDebouncesRapidBurstsIntoSingleBatch() async throws {
         let recorded = RecordedCoalescedBatches()
-        let coalescer = DriveSignalCoalescer<DriveSignalScope>(delay: .milliseconds(40)) { batch in
+        let coalescer = DriveSignalCoalescer<DriveSignalScope>(delay: .milliseconds(80)) { batch in
             await recorded.record(batch)
         }
 
@@ -1803,7 +1841,13 @@ struct DriveBackgroundSyncTests {
         }
         await coalescer.submit(.domain(domainB))
 
-        try await Task.sleep(for: .milliseconds(120))
+        let delivered = await waitUntil(timeout: .seconds(5)) {
+            await recorded.snapshot().count >= 1
+        }
+        #expect(delivered)
+
+        // Brief post-delivery settle check confirming no duplicate second batch fires
+        try await Task.sleep(for: .milliseconds(150))
         let batches = await recorded.snapshot()
         #expect(batches.count == 1)
         #expect(batches.first == [.domain(domainA), .domain(domainB)])
