@@ -666,7 +666,7 @@ struct DriveStorageLensView: View {
                                 onSelect: { model.selection = [entry.item.id] },
                                 onQuickLook: {
                                     model.selection = [entry.item.id]
-                                    model.quickLook(entry.item)
+                                    model.requestQuickLook(entry.item)
                                 },
                                 onReveal: { reveal(entry.item) },
                                 onTrash: {

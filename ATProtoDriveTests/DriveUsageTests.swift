@@ -227,4 +227,59 @@ struct DriveUsageTests {
         #expect(DriveBrowser.isStorageFullError(DriveImportError(saved: 1, total: 3, reason: DriveError.storageFull)))
         #expect(!DriveBrowser.isStorageFullError(DriveError.tooLarge))
     }
+
+    @MainActor @Test func storageLensQuickLookPopulatesPopOutPreviewWithoutMutatingStage() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+        let first = try await DriveFiles.text("Draft body", named: "Notes.txt", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let notes = try #require(first.selection.first.flatMap { first.catalog.items[$0] })
+        let second = try await DriveFiles.text("Large report contents", named: "Report.txt", parent: nil, catalog: first.catalog, storage: disk)
+        let report = try #require(second.selection.first.flatMap { second.catalog.items[$0] })
+
+        let model = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        await model.load()
+
+        // Open a dirty Document Studio draft underneath Storage Lens.
+        model.requestEdit(notes)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while model.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .document(let draft) = model.stage else {
+            Issue.record("Expected Document Studio stage before opening Storage Lens")
+            return
+        }
+        draft.text = "Unsaved edits"
+
+        model.showUsage()
+        while (model.isMeasuringUsage || model.usage == nil) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        model.selection = [report.id]
+        #expect(model.requestQuickLook(report))
+        while model.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let popOutURL = try #require(model.popOutPreview)
+        let popOutDir = try #require(model.popOutPreviewDirectory)
+        #expect(FileManager.default.fileExists(atPath: popOutURL.path))
+        #expect(model.preview == nil)
+        #expect(model.stage == .document(draft))
+        #expect(draft.text == "Unsaved edits")
+        #expect(model.pendingStageTransition == nil)
+
+        // Closing Storage Lens clears pop-out preview and temp directory without disturbing stage.
+        model.closeStorageLens()
+        #expect(!model.isShowingStorageLens)
+        #expect(model.popOutPreview == nil)
+        #expect(model.popOutPreviewDirectory == nil)
+        #expect(!FileManager.default.fileExists(atPath: popOutDir.path))
+        #expect(model.stage == .document(draft))
+        #expect(draft.text == "Unsaved edits")
+        model.closeStage()
+    }
 }

@@ -3,11 +3,366 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct DriveDrag: Codable, Transferable {
+    static let typeIdentifier = "blue.catbird.atprotodrive.move"
+    static let pasteboardType = NSPasteboard.PasteboardType(typeIdentifier)
+
     let windowID: UUID
     let ids: Set<UUID>
 
     static var transferRepresentation: some TransferRepresentation {
-        CodableRepresentation(contentType: UTType(exportedAs: "blue.catbird.atprotodrive.move"))
+        CodableRepresentation(contentType: UTType(exportedAs: Self.typeIdentifier))
+    }
+}
+
+private final class DrivePromiseCompletionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: ((Error?) -> Void)?
+
+    init(_ handler: @escaping (Error?) -> Void) {
+        self.handler = handler
+    }
+
+    func complete(_ error: Error?) {
+        lock.lock()
+        let completion = handler
+        handler = nil
+        lock.unlock()
+        completion?(error)
+    }
+}
+
+private final class DriveFilePromiseDelegate: NSObject, NSFilePromiseProviderDelegate, @unchecked Sendable {
+    static let workQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "blue.catbird.atprotodrive.file-promise"
+        queue.qualityOfService = .userInitiated
+        queue.maxConcurrentOperationCount = 4
+        return queue
+    }()
+
+    let item: DriveItem
+    let subset: DriveCatalog
+    let storage: any DriveReadable
+    let queue: TransferQueue
+    let accountIDs: Set<String>
+    weak var browser: DriveBrowser?
+
+    init(
+        item: DriveItem,
+        subset: DriveCatalog,
+        storage: any DriveReadable,
+        queue: TransferQueue,
+        accountIDs: Set<String>,
+        browser: DriveBrowser?
+    ) {
+        self.item = item
+        self.subset = subset
+        self.storage = storage
+        self.queue = queue
+        self.accountIDs = accountIDs
+        self.browser = browser
+        super.init()
+    }
+
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
+        let trimmed = item.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? (item.isFolder ? "Folder" : "File") : item.name
+    }
+
+    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+        Self.workQueue
+    }
+
+    func filePromiseProvider(
+        _ filePromiseProvider: NSFilePromiseProvider,
+        writePromiseTo url: URL,
+        completionHandler: @escaping (Error?) -> Void
+    ) {
+        let completion = DrivePromiseCompletionBox(completionHandler)
+        let title = "Exporting \(item.name)"
+        let subset = self.subset
+        let storage = self.storage
+        let queue = self.queue
+        let accountIDs = self.accountIDs
+        let browser = self.browser
+
+        Task { @MainActor in
+            let transferID = UUID()
+            let exportTask = Task { @MainActor in
+                defer {
+                    browser?.finishExternalTransfer(transferID)
+                }
+                do {
+                    try await queue.driveOperation(
+                        title,
+                        accounts: accountIDs,
+                        kind: .custom,
+                        onStart: { jobID in
+                            browser?.updateExternalTransfer(transferID, jobID: jobID)
+                        }
+                    ) { progress in
+                        try await DriveFiles.exportPromise(
+                            subset,
+                            from: storage,
+                            to: url,
+                            progress: progress
+                        )
+                    }
+                    completion.complete(nil)
+                } catch {
+                    completion.complete(error)
+                }
+            }
+            _ = browser?.trackExternalTransfer(id: transferID, title: title, task: exportTask)
+        }
+    }
+}
+
+private final class DriveFilePromiseProvider: NSFilePromiseProvider {
+    private let dragPayloadData: Data?
+    // Retain the delegate for the lifetime of the provider (NSFilePromiseProvider holds delegate weakly).
+    private let retainedDelegate: DriveFilePromiseDelegate
+
+    init(fileType: String, delegate: DriveFilePromiseDelegate, dragPayloadData: Data?) {
+        self.retainedDelegate = delegate
+        self.dragPayloadData = dragPayloadData
+        super.init(fileType: fileType, delegate: delegate)
+    }
+
+    override func writableTypes(for pasteboard: NSPasteboard) -> [NSPasteboard.PasteboardType] {
+        var types = super.writableTypes(for: pasteboard)
+        if dragPayloadData != nil, !types.contains(DriveDrag.pasteboardType) {
+            types.append(DriveDrag.pasteboardType)
+        }
+        return types
+    }
+
+    override func pasteboardPropertyList(forType type: NSPasteboard.PasteboardType) -> Any? {
+        if type == DriveDrag.pasteboardType, let dragPayloadData {
+            return dragPayloadData
+        }
+        return super.pasteboardPropertyList(forType: type)
+    }
+
+    override func writingOptions(
+        forType type: NSPasteboard.PasteboardType,
+        pasteboard: NSPasteboard
+    ) -> NSPasteboard.WritingOptions {
+        if type == DriveDrag.pasteboardType {
+            return []
+        }
+        return super.writingOptions(forType: type, pasteboard: pasteboard)
+    }
+}
+
+@MainActor
+private final class DriveDragMonitor {
+    static let shared = DriveDragMonitor()
+
+    private let hosts = NSHashTable<DriveFilePromiseDragHostView>.weakObjects()
+    private var monitor: Any?
+    private weak var pendingHost: DriveFilePromiseDragHostView?
+    private var mouseDownEvent: NSEvent?
+    private var mouseDownPoint: NSPoint = .zero
+
+    func register(_ host: DriveFilePromiseDragHostView) {
+        hosts.add(host)
+        installMonitorIfNeeded()
+    }
+
+    func unregister(_ host: DriveFilePromiseDragHostView) {
+        hosts.remove(host)
+        if pendingHost === host {
+            clearPending()
+        }
+        if hosts.allObjects.isEmpty {
+            removeMonitor()
+        }
+    }
+
+    private func installMonitorIfNeeded() {
+        guard monitor == nil else { return }
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            let consumed = MainActor.assumeIsolated {
+                self?.handle(event) ?? false
+            }
+            return consumed ? nil : event
+        }
+    }
+
+    private func removeMonitor() {
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+        clearPending()
+    }
+
+    private func clearPending() {
+        pendingHost = nil
+        mouseDownEvent = nil
+        mouseDownPoint = .zero
+    }
+
+    private func handle(_ event: NSEvent) -> Bool {
+        switch event.type {
+        case .leftMouseDown:
+            clearPending()
+            guard event.clickCount == 1,
+                  let window = event.window,
+                  window.sheetParent == nil,
+                  window.attachedSheet == nil,
+                  !(window.firstResponder is NSTextView) else {
+                return false
+            }
+            for host in hosts.allObjects {
+                guard host.window === window,
+                      !host.isHiddenOrHasHiddenAncestor,
+                      host.canBeginDrag else { continue }
+                let localPoint = host.convert(event.locationInWindow, from: nil)
+                if host.bounds.contains(localPoint) {
+                    pendingHost = host
+                    mouseDownEvent = event
+                    mouseDownPoint = event.locationInWindow
+                    break
+                }
+            }
+            return false
+
+        case .leftMouseDragged:
+            guard let host = pendingHost, let downEvent = mouseDownEvent else {
+                return false
+            }
+            let distance = hypot(event.locationInWindow.x - mouseDownPoint.x, event.locationInWindow.y - mouseDownPoint.y)
+            guard distance >= 4 else { return false }
+            clearPending()
+            guard host.window === event.window, host.canBeginDrag else { return false }
+            return host.beginDragSession(with: downEvent)
+
+        case .leftMouseUp:
+            clearPending()
+            return false
+
+        default:
+            return false
+        }
+    }
+}
+
+private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
+    var model: DriveBrowser?
+    var item: DriveItem?
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil {
+            DriveDragMonitor.shared.register(self)
+        } else {
+            DriveDragMonitor.shared.unregister(self)
+        }
+    }
+
+    @MainActor
+    var canBeginDrag: Bool {
+        guard let model, let item else { return false }
+        return model.loaded
+            && model.inlineRename == nil
+            && model.query.section != .trash
+            && !model.hasModalOperation
+            && !model.catalog.isTrashed(item)
+    }
+
+    @MainActor
+    func beginDragSession(with event: NSEvent) -> Bool {
+        guard let model, let anchorItem = item, canBeginDrag else { return false }
+        let selectedIDs: Set<UUID> = model.selection.contains(anchorItem.id) ? model.selection : [anchorItem.id]
+        let dragItems: [DriveItem]
+        if let roots = try? model.catalog.roots(of: selectedIDs), !roots.isEmpty {
+            dragItems = roots.filter { !model.catalog.isTrashed($0) }
+        } else {
+            dragItems = [anchorItem]
+        }
+        guard !dragItems.isEmpty else { return false }
+
+        let dragIDs = Set(dragItems.map(\.id))
+        let internalDragData: Data? = model.readOnly
+            ? nil
+            : try? JSONEncoder().encode(DriveDrag(windowID: model.windowID, ids: dragIDs))
+        let accountIDs: Set<String> = model.account.map { [$0.id] } ?? []
+        let localOrigin = convert(event.locationInWindow, from: nil)
+
+        var draggingItems: [NSDraggingItem] = []
+        for (index, dragItem) in dragItems.enumerated() {
+            guard let subset = try? model.catalog.projection(of: [dragItem.id]) else { continue }
+            let delegate = DriveFilePromiseDelegate(
+                item: dragItem,
+                subset: subset,
+                storage: model.storage,
+                queue: model.queue,
+                accountIDs: accountIDs,
+                browser: model
+            )
+            let fileType = dragItem.isFolder ? UTType.folder.identifier : dragItem.contentType.identifier
+            let provider = DriveFilePromiseProvider(
+                fileType: fileType,
+                delegate: delegate,
+                dragPayloadData: index == 0 ? internalDragData : nil
+            )
+            let draggingItem = NSDraggingItem(pasteboardWriter: provider)
+            let icon = dragItem.isFolder
+                ? NSWorkspace.shared.icon(for: .folder)
+                : NSWorkspace.shared.icon(for: dragItem.contentType)
+            icon.size = NSSize(width: 32, height: 32)
+            let frame = NSRect(
+                x: localOrigin.x - 16 + CGFloat(min(index, 3) * 4),
+                y: localOrigin.y - 16 - CGFloat(min(index, 3) * 4),
+                width: 32,
+                height: 32
+            )
+            draggingItem.setDraggingFrame(frame, contents: icon)
+            draggingItems.append(draggingItem)
+        }
+        guard !draggingItems.isEmpty else { return false }
+
+        let session = beginDraggingSession(with: draggingItems, event: event, source: self)
+        session.animatesToStartingPositionsOnCancelOrFail = true
+        session.draggingFormation = draggingItems.count > 1 ? .pile : .none
+        return true
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession,
+        sourceOperationMaskFor context: NSDraggingContext
+    ) -> NSDragOperation {
+        switch context {
+        case .withinApplication:
+            return model?.readOnly == true ? .copy : [.move, .copy]
+        case .outsideApplication:
+            return .copy
+        @unknown default:
+            return .copy
+        }
+    }
+}
+
+private struct DriveFilePromiseDragBridge: NSViewRepresentable {
+    let model: DriveBrowser
+    let item: DriveItem
+
+    func makeNSView(context: Context) -> DriveFilePromiseDragHostView {
+        let view = DriveFilePromiseDragHostView()
+        view.model = model
+        view.item = item
+        return view
+    }
+
+    func updateNSView(_ nsView: DriveFilePromiseDragHostView, context: Context) {
+        nsView.model = model
+        nsView.item = item
     }
 }
 
@@ -198,7 +553,7 @@ enum DriveGridRange {
 
 extension DriveBrowser {
     private var acceptsFileCommands: Bool {
-        loaded && busy == nil && dialog == nil && comparison == nil && preview == nil && inlineRename == nil
+        loaded && !hasModalOperation && dialog == nil && comparison == nil && activeLens == nil && preview == nil && inlineRename == nil
     }
 
     fileprivate var itemToOpen: DriveItem? {
@@ -251,6 +606,44 @@ extension DriveWorkspace {
     var itemsArea: some View {
         let items = model.visible
         let openSelection = searching ? nil : DriveOpenAction(model: model, session: session, open: open)
+        let fileCommands: DriveFileCommands?
+        if searching || model.inlineRename != nil || model.dialog != nil || model.comparison != nil
+            || model.activeLens != nil || model.preview != nil || session.isLocationPickerPresented {
+            fileCommands = nil
+        } else {
+            let model = self.model
+            let session = self.session
+            let duplicateAction: (@MainActor @Sendable () -> Void)?
+            if !model.readOnly && model.query.section != .trash && !model.selection.isEmpty && !model.hasModalOperation {
+                duplicateAction = { @MainActor @Sendable in model.duplicate() }
+            } else {
+                duplicateAction = nil
+            }
+            let getInfoAction: (@MainActor @Sendable () -> Void)?
+            if !model.selection.isEmpty {
+                getInfoAction = { @MainActor @Sendable in session.isInspectorPresented = true }
+            } else {
+                getInfoAction = nil
+            }
+            let copyAction: (@MainActor @Sendable () -> Void)?
+            if !model.readOnly && model.query.section != .trash && !model.selection.isEmpty {
+                copyAction = { @MainActor @Sendable in _ = model.copySelectionToPasteboard() }
+            } else {
+                copyAction = nil
+            }
+            let pasteAction: (@MainActor @Sendable () -> Void)?
+            if model.canAdd && model.canPasteFromPasteboard() {
+                pasteAction = { @MainActor @Sendable in _ = model.pasteFromPasteboard() }
+            } else {
+                pasteAction = nil
+            }
+            fileCommands = DriveFileCommands(
+                duplicate: duplicateAction,
+                getInfo: getInfoAction,
+                copy: copyAction,
+                paste: pasteAction
+            )
+        }
         return Group {
             if items.isEmpty { emptyView }
             else if grid { tiles(items) }
@@ -280,20 +673,24 @@ extension DriveWorkspace {
             return true
         } isTargeted: { dropTarget = $0 }
         .focusedValue(\.driveOpen, openSelection)
+        .focusedValue(\.driveFileCommands, fileCommands)
         .onDeleteCommand {
             guard !searching, model.inlineRename == nil, !model.readOnly, !model.selection.isEmpty else { return }
             guard model.query.section != .trash else {
-                if model.canDelete, model.busy == nil { model.deletion = .items(model.selection) }
+                if model.canDelete, !model.hasModalOperation { model.deletion = .items(model.selection) }
                 return
             }
             model.trashOrRestore()
         }
         .onKeyPress(.space) {
-            guard !searching, model.inlineRename == nil, let item = model.selected, !item.isFolder, model.query.section != .trash else { return .ignored }
-            return model.quickLook(item) ? .handled : .ignored
+            guard !searching, model.inlineRename == nil, model.dialog == nil,
+                  !(NSApp.keyWindow?.firstResponder is NSTextView),
+                  let item = model.selected, !item.isFolder, model.query.section != .trash else { return .ignored }
+            return model.requestQuickLook(item) ? .handled : .ignored
         }
         .onKeyPress(.return) {
-            guard !searching, model.inlineRename == nil else { return .ignored }
+            guard !searching, model.inlineRename == nil, model.dialog == nil,
+                  !(NSApp.keyWindow?.firstResponder is NSTextView) else { return .ignored }
             if let selected = model.selected, model.canInlineRename(selected) {
                 model.beginInlineRename(selected, surface: .canvas)
                 return .handled
@@ -482,20 +879,57 @@ extension DriveWorkspace {
 
     var statusBar: some View {
         let visible = model.visible
+        let transfers = model.activeTransfers
         return HStack(spacing: 8) {
-            if let busy = model.busy {
-                if let job = model.progress, let total = job.totalBytes, total > 0 {
-                    ProgressView(value: Double(job.bytesCompleted), total: Double(total)).frame(width: 100)
-                    Text(ByteCountFormatter.string(fromByteCount: job.bytesCompleted, countStyle: .file))
-                } else { ProgressView().controlSize(.small) }
-                Text(model.waitingLabel ?? busy + "…")
+            if let modal = model.modalBusy {
+                ProgressView().controlSize(.small)
+                Text(model.waitingLabel ?? modal + "…")
                 Button("Cancel") { model.cancel() }.buttonStyle(.link)
             } else {
+                if !transfers.isEmpty {
+                    let count = transfers.count
+                    let pct = model.aggregateTransferProgress.map { Int(($0 * 100).rounded()) }
+                    Button {
+                        showTransfersPopover.toggle()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(DriveTheme.systemAccent)
+                                .frame(width: 6, height: 6)
+                            Text(pct.map { "\(count) \(count == 1 ? "transfer" : "transfers") · \($0)%" }
+                                 ?? "\(count) \(count == 1 ? "transfer" : "transfers")")
+                                .monospacedDigit()
+                                .foregroundStyle(.primary)
+                            Image(systemName: showTransfersPopover ? "chevron.down" : "chevron.up")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(DriveTheme.selectionFill, in: Capsule())
+                        .overlay(
+                            Capsule()
+                                .strokeBorder(DriveTheme.systemAccent.opacity(0.35), lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help("Inspect or cancel active transfers")
+                    .popover(isPresented: $showTransfersPopover, arrowEdge: .top) {
+                        DriveActiveTransfersPopover(model: model)
+                    }
+                    Divider().frame(height: 14)
+                }
                 if !compactControls || model.selection.isEmpty {
                     Text("\(visible.count) \(visible.count == 1 ? "item" : "items")").monospacedDigit()
                 }
                 if !model.selection.isEmpty {
                     Text("\(compactControls ? "" : "·  ")\(model.selection.count) selected").monospacedDigit()
+                }
+                if let mutation = model.activeMutationLabel {
+                    Divider().frame(height: 14)
+                    ProgressView().controlSize(.mini)
+                    Text(mutation + "…")
+                        .lineLimit(1)
                 }
                 Spacer()
                 if model.account != nil && !model.readOnly {
@@ -592,11 +1026,112 @@ extension DriveWorkspace {
         .font(.callout).foregroundStyle(.secondary)
         .labelStyle(DriveStatusLabelStyle(compact: compactControls && model.account != nil))
         .padding(.horizontal, 18).frame(height: 34)
+        .onChange(of: transfers.isEmpty) { _, empty in
+            if empty { showTransfersPopover = false }
+        }
     }
 
     @ViewBuilder
     private var finderStatusControl: some View {
         DriveFinderStatusButton(model: model)
+    }
+}
+
+private struct DriveActiveTransfersPopover: View {
+    let model: DriveBrowser
+
+    var body: some View {
+        let transfers = model.activeTransfers
+        let aggregatePct = model.aggregateTransferProgress.map { Int(($0 * 100).rounded()) }
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text("ACTIVE TRANSFERS")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if let aggregatePct {
+                    Text("\(aggregatePct)%")
+                        .font(.caption.monospacedDigit().weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+
+            Divider()
+
+            if transfers.isEmpty {
+                Text("No active transfers")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(16)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(transfers) { transfer in
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 8) {
+                                    Text(transfer.title)
+                                        .font(.callout.weight(.medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer(minLength: 4)
+                                    if let total = transfer.totalBytes, total > 0 {
+                                        Text("\(ByteCountFormatter.string(fromByteCount: transfer.bytesCompleted, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))")
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    } else if transfer.bytesCompleted > 0 {
+                                        Text(ByteCountFormatter.string(fromByteCount: transfer.bytesCompleted, countStyle: .file))
+                                            .font(.caption2.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Button {
+                                        model.cancelTransfer(id: transfer.id)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 18, height: 18)
+                                            .contentShape(.rect)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help("Cancel \(transfer.title)")
+                                    .accessibilityLabel("Cancel \(transfer.title)")
+                                }
+                                if let fraction = transfer.fractionCompleted {
+                                    ProgressView(value: fraction)
+                                        .progressViewStyle(.linear)
+                                        .tint(DriveTheme.systemAccent)
+                                } else {
+                                    ProgressView()
+                                        .progressViewStyle(.linear)
+                                        .tint(DriveTheme.systemAccent)
+                                }
+                            }
+                        }
+                    }
+                    .padding(12)
+                }
+                .frame(maxHeight: 220)
+            }
+
+            if transfers.count > 1 {
+                Divider()
+                HStack {
+                    Spacer(minLength: 0)
+                    Button("Cancel All") {
+                        model.cancelAllTransfers()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+            }
+        }
+        .frame(width: 300)
     }
 }
 
@@ -611,15 +1146,24 @@ private struct DriveDropTargetModifier: ViewModifier {
         !model.readOnly && model.query.section != .trash
     }
 
+    private var canDragOut: Bool {
+        model.query.section != .trash
+    }
+
     private var isFolderDropHighlighted: Bool {
         canDrop && item.isFolder && (isInternalTargeted || isURLTargeted)
     }
 
     func body(content: Content) -> some View {
+        let draggableContent = content.background {
+            if canDragOut {
+                DriveFilePromiseDragBridge(model: model, item: item)
+            }
+        }
         if !canDrop {
-            content
+            draggableContent
         } else {
-            content
+            draggableContent
                 .overlay {
                     if isFolderDropHighlighted {
                         RoundedRectangle(cornerRadius: cornerRadius)
@@ -638,14 +1182,13 @@ private struct DriveDropTargetModifier: ViewModifier {
                 } isTargeted: { targeted in
                     isURLTargeted = targeted && item.isFolder && model.canAdd
                 }
-                .draggable(DriveDrag(windowID: model.windowID, ids: model.selection.contains(item.id) ? model.selection : [item.id]))
                 .dropDestination(for: DriveDrag.self) { payloads, _ in
-                    guard item.isFolder, let payload = payloads.first, payload.windowID == model.windowID,
-                          !payload.ids.contains(item.id) else { return false }
+                    guard item.isFolder, model.canMutateActiveItems, let payload = payloads.first,
+                          payload.windowID == model.windowID, !payload.ids.contains(item.id) else { return false }
                     model.moveItems(payload.ids, into: item.id)
                     return true
                 } isTargeted: { targeted in
-                    isInternalTargeted = targeted && item.isFolder
+                    isInternalTargeted = targeted && item.isFolder && model.canMutateActiveItems
                 }
         }
     }
