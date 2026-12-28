@@ -65,6 +65,8 @@ public final class BrowserSession {
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
+    public var pendingOpenSpaceURI: String?
+    public var omniPaletteIntent: OmniPaletteIntent = .general
     var isLocationPickerPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
     public var isInspectorPresented: Bool {
@@ -221,6 +223,18 @@ public final class BrowserSession {
         case .openedPublicRepository, .account(_, .publicRecords), .account(_, .publicBlobs), .account(_, .spaces): true
         default: selectedSource?.isDrive == true
         }
+    }
+
+    /// Present the unified Omni-Palette with an optional intent hint.
+    public func presentOmniPalette(intent: OmniPaletteIntent = .general) {
+        omniPaletteIntent = intent
+        isLocationPickerPresented = true
+    }
+
+    /// Dismiss the unified Omni-Palette and reset the intent hint.
+    public func dismissOmniPalette() {
+        isLocationPickerPresented = false
+        omniPaletteIntent = .general
     }
 
     /// Keep local folder history across jumps, but never revive an account
