@@ -165,15 +165,51 @@ public actor DIDDocumentPDSResolver: DIDDocumentPDSResolving {
 
     public static let liveFetch: DIDDocumentFetch = makeLiveFetch(allowLocalhostDevelopment: false)
 
+    /// Default TTL (5 minutes) for validated DID documents cached in memory.
+    public static let defaultCacheTTL: TimeInterval = 5 * 60
+
+    /// Default upper bound on cached DID documents before LRU eviction.
+    public static let defaultMaxCacheEntries: Int = 256
+
+    /// Shared resolver instance used by public repository and backup flows to share
+    /// the short-lived DID document cache and in-flight request coalescing.
+    public static let shared = DIDDocumentPDSResolver()
+
+    private struct CacheEntry {
+        let document: DIDDocument
+        let expiresAt: Date
+        var lastAccessedSequence: UInt64
+    }
+
     private let fetchDocument: DIDDocumentFetch
     private let allowLocalhostDevelopment: Bool
+    private let cacheTTL: TimeInterval
+    private let maxCacheEntries: Int
+    private let now: @Sendable () -> Date
+    private var documentCache: [String: CacheEntry] = [:]
+    private var inFlightDocumentTasks: [String: Task<DIDDocument, Error>] = [:]
+    private var accessSequence: UInt64 = 0
+
+    var cachedDocumentCount: Int {
+        documentCache.count
+    }
 
     public init(
         fetchDocument: DIDDocumentFetch? = nil,
-        allowLocalhostDevelopment: Bool = false
+        allowLocalhostDevelopment: Bool = false,
+        cacheTTL: TimeInterval = DIDDocumentPDSResolver.defaultCacheTTL,
+        maxCacheEntries: Int = DIDDocumentPDSResolver.defaultMaxCacheEntries,
+        now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.allowLocalhostDevelopment = allowLocalhostDevelopment
         self.fetchDocument = fetchDocument ?? Self.makeLiveFetch(allowLocalhostDevelopment: allowLocalhostDevelopment)
+        self.cacheTTL = max(0, cacheTTL)
+        self.maxCacheEntries = max(0, maxCacheEntries)
+        self.now = now
+    }
+
+    public func clearCache() {
+        documentCache.removeAll()
     }
 
     public static func documentURL(
@@ -382,29 +418,86 @@ public actor DIDDocumentPDSResolver: DIDDocumentPDSResolving {
         )
     }
 
+    private func cachedDocument(for did: String) -> DIDDocument? {
+        guard var entry = documentCache[did] else { return nil }
+        let currentTime = now()
+        guard currentTime < entry.expiresAt else {
+            documentCache.removeValue(forKey: did)
+            return nil
+        }
+        accessSequence &+= 1
+        entry.lastAccessedSequence = accessSequence
+        documentCache[did] = entry
+        return entry.document
+    }
+
+    private func storeInCache(_ document: DIDDocument, for did: String) {
+        guard cacheTTL > 0, maxCacheEntries > 0 else { return }
+        let currentTime = now()
+        documentCache = documentCache.filter { $0.value.expiresAt > currentTime }
+        accessSequence &+= 1
+        documentCache[did] = CacheEntry(
+            document: document,
+            expiresAt: currentTime.addingTimeInterval(cacheTTL),
+            lastAccessedSequence: accessSequence
+        )
+        while documentCache.count > maxCacheEntries {
+            guard let oldestKey = documentCache.min(by: {
+                $0.value.lastAccessedSequence < $1.value.lastAccessedSequence
+            })?.key else {
+                break
+            }
+            documentCache.removeValue(forKey: oldestKey)
+        }
+    }
+
     public func resolveDIDDocument(for did: String) async throws -> DIDDocument {
         let url = try Self.documentURL(for: did, allowLocalhostDevelopment: allowLocalhostDevelopment)
-        let (statusCode, data) = try await fetchDocument(url)
 
-        guard (200 ... 299).contains(statusCode) else {
-            throw BrowserFailure.http(endpoint: url.absoluteString, statusCode: statusCode)
+        if let cached = cachedDocument(for: did) {
+            return cached
         }
 
-        guard let data, !data.isEmpty else {
-            throw BrowserFailure.decodeFailure(endpoint: url.absoluteString, statusCode: statusCode)
+        if let existingTask = inFlightDocumentTasks[did] {
+            try Task.checkCancellation()
+            return try await existingTask.value
         }
 
-        let document: DIDDocument
-        do {
-            document = try JSONDecoder().decode(DIDDocument.self, from: data)
-        } catch {
-            throw BrowserFailure.decodeFailure(endpoint: url.absoluteString, statusCode: statusCode)
+        let fetchDocument = self.fetchDocument
+        let task = Task<DIDDocument, Error> {
+            let (statusCode, data) = try await fetchDocument(url)
+
+            guard (200 ... 299).contains(statusCode) else {
+                throw BrowserFailure.http(endpoint: url.absoluteString, statusCode: statusCode)
+            }
+
+            guard let data, !data.isEmpty else {
+                throw BrowserFailure.decodeFailure(endpoint: url.absoluteString, statusCode: statusCode)
+            }
+
+            let document: DIDDocument
+            do {
+                document = try JSONDecoder().decode(DIDDocument.self, from: data)
+            } catch {
+                throw BrowserFailure.decodeFailure(endpoint: url.absoluteString, statusCode: statusCode)
+            }
+
+            guard document.id == did else {
+                throw BrowserFailure.identityMismatch(expected: did, actual: document.id)
+            }
+
+            return document
         }
 
-        guard document.id == did else {
-            throw BrowserFailure.identityMismatch(expected: did, actual: document.id)
+        inFlightDocumentTasks[did] = task
+        defer {
+            if inFlightDocumentTasks[did] == task {
+                inFlightDocumentTasks.removeValue(forKey: did)
+            }
         }
 
+        let document = try await task.value
+        storeInCache(document, for: did)
         return document
     }
 

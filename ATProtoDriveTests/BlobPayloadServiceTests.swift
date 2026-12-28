@@ -787,4 +787,87 @@ struct BlobPayloadServiceTests {
         }
         #expect(!FileManager.default.fileExists(atPath: expectedURL.path))
     }
+
+    @Test("reuses verified quarantined preview from disk with zero transport calls and re-downloads on corruption or oversize")
+    func reusesVerifiedPreviewFromDiskAndRecoversFromCorruption() async throws {
+        let root = try FixtureRoot.make(prefix: "blob-payload-preview-reuse")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let payload = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03, 0x04])
+        let cid = CID.fromBlob(payload).string
+        let locator = BlobLocator.fixturePublic(cid: cid)
+        let recorder = TransportCallRecorder()
+
+        let service = BlobPayloadService(previewRootDirectory: root) { url, _ in
+            await recorder.record(url)
+            return BlobPayloadResponse(data: payload, contentType: "image/png")
+        }
+
+        // First call downloads and materializes quarantined preview
+        let first = try await service.materializePreview(for: locator, mimeType: "image/png")
+        #expect(await recorder.urls.count == 1)
+        #expect(BlobPayloadService.hasQuarantineAttribute(at: first.fileURL))
+
+        // Second call serves verified quarantined file from disk with zero transport calls
+        let second = try await service.materializePreview(for: locator, mimeType: "image/png")
+        #expect(second == first)
+        #expect(await recorder.urls.count == 1)
+
+        // Calling without an explicit mimeType also reuses the safe on-disk preview
+        let third = try await service.materializePreview(for: locator, mimeType: nil)
+        #expect(third.fileURL == first.fileURL)
+        #expect(third.contentType == "image/png")
+        #expect(await recorder.urls.count == 1)
+
+        // Strip com.apple.quarantine -> re-applied on disk hit without network I/O
+        let removeStatus = first.fileURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return removexattr(path, BlobPayloadService.quarantineAttributeName, 0)
+        }
+        #expect(removeStatus == 0)
+        #expect(!BlobPayloadService.hasQuarantineAttribute(at: first.fileURL))
+
+        let reQuarantined = try await service.materializePreview(for: locator, mimeType: "image/png")
+        #expect(reQuarantined.fileURL == first.fileURL)
+        #expect(BlobPayloadService.hasQuarantineAttribute(at: reQuarantined.fileURL))
+        #expect(await recorder.urls.count == 1)
+
+        // Corrupt the on-disk file -> stale file is deleted and re-downloaded from transport
+        try Data("corrupted-preview-bytes".utf8).write(to: first.fileURL, options: [.atomic])
+        let repaired = try await service.materializePreview(for: locator, mimeType: "image/png")
+        #expect(await recorder.urls.count == 2)
+        #expect(try Data(contentsOf: repaired.fileURL) == payload)
+        #expect(BlobPayloadService.hasQuarantineAttribute(at: repaired.fileURL))
+
+        // Oversized cached file relative to maxBytes is removed and falls through to transport
+        await #expect(throws: BlobPayloadError.payloadTooLarge(maxBytes: 4)) {
+            _ = try await service.materializePreview(for: locator, mimeType: "image/png", maxBytes: 4)
+        }
+        #expect(await recorder.urls.count == 3)
+        #expect(!FileManager.default.fileExists(atPath: repaired.fileURL.path))
+
+        // Missing quarantine on disk fails closed when quarantine cannot be re-applied
+        let restored = try await service.materializePreview(for: locator, mimeType: "image/png")
+        #expect(await recorder.urls.count == 4)
+        _ = restored.fileURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return removexattr(path, BlobPayloadService.quarantineAttributeName, 0)
+        }
+        let failRecorder = TransportCallRecorder()
+        let failingQuarantineService = BlobPayloadService(
+            previewRootDirectory: root,
+            applyQuarantine: { url in
+                throw BlobPayloadError.quarantineFailed(path: url.path, reason: "injected failure")
+            },
+            transport: { url, _ in
+                await failRecorder.record(url)
+                return BlobPayloadResponse(data: payload, contentType: "image/png")
+            }
+        )
+        await #expect(throws: BlobPayloadError.quarantineFailed(path: restored.fileURL.path, reason: "injected failure")) {
+            _ = try await failingQuarantineService.materializePreview(for: locator, mimeType: "image/png")
+        }
+        #expect(await failRecorder.urls.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: restored.fileURL.path))
+    }
 }

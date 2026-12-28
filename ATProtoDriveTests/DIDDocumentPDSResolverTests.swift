@@ -1,9 +1,80 @@
 import Foundation
+import os
 import Testing
 import Petrel
 @testable import ATProtoDrive
 
 private let fixtureDID = "did:plc:4hqjfn7m6n5hno3doamuhgef"
+
+private enum StubPooledRouteAction: Sendable {
+    case response(statusCode: Int, headers: [String: String], chunks: [Data])
+    case redirect(statusCode: Int, location: String)
+    case hang
+}
+
+private final class StubPooledTransportURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let state = OSAllocatedUnfairLock(
+        initialState: [String: StubPooledRouteAction]()
+    )
+
+    static func register(url: String, action: StubPooledRouteAction) {
+        state.withLock { $0[url] = action }
+    }
+
+    static func clear(urls: [String]) {
+        state.withLock { map in
+            for url in urls {
+                map.removeValue(forKey: url)
+            }
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        guard let action = Self.state.withLock({ $0[url.absoluteString] }) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.fileDoesNotExist))
+            return
+        }
+        switch action {
+        case .response(let statusCode, let headers, let chunks):
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            for chunk in chunks {
+                client?.urlProtocol(self, didLoad: chunk)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+        case .redirect(let statusCode, let location):
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Location": location]
+            )!
+            guard let nextURL = URL(string: location, relativeTo: url)?.absoluteURL else {
+                client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+                return
+            }
+            var redirected = request
+            redirected.url = nextURL
+            client?.urlProtocol(self, wasRedirectedTo: redirected, redirectResponse: response)
+        case .hang:
+            break
+        }
+    }
+
+    override func stopLoading() {}
+}
 
 @Suite("DID document PDS resolver")
 struct DIDDocumentPDSResolverTests {
@@ -656,5 +727,222 @@ struct DIDDocumentPDSResolverTests {
         )) {
             _ = try await malformedResolver.resolvePDS(for: fixtureDID)
         }
+    }
+
+    // MARK: - DID Caching & Coalescing Tests
+
+    private static func makeDIDDocumentJSON(
+        did: String,
+        pdsEndpoint: String = "https://pds.example.com"
+    ) -> Data {
+        let json = """
+        {
+          "id": "\(did)",
+          "alsoKnownAs": ["at://alice.example"],
+          "service": [
+            {
+              "id": "#atproto_pds",
+              "type": "AtprotoPersonalDataServer",
+              "serviceEndpoint": "\(pdsEndpoint)"
+            }
+          ]
+        }
+        """
+        return Data(json.utf8)
+    }
+
+    @Test("caches validated DID documents within TTL, evicts on expiration and LRU overflow, and does not cache failures")
+    func didDocumentCacheTTLLRUAndFailureHandling() async throws {
+        let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_000))
+        let fetchCount = OSAllocatedUnfairLock(initialState: 0)
+        let shouldFail = OSAllocatedUnfairLock(initialState: false)
+
+        let didA = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+        let didB = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+        let didC = "did:plc:cccccccccccccccccccccccc"
+
+        let resolver = DIDDocumentPDSResolver(
+            fetchDocument: { url in
+                fetchCount.withLock { $0 += 1 }
+                if shouldFail.withLock({ $0 }) {
+                    return (503, Data())
+                }
+                let did = url.lastPathComponent
+                return (200, Self.makeDIDDocumentJSON(did: did))
+            },
+            cacheTTL: 300,
+            maxCacheEntries: 2,
+            now: { clock.withLock { $0 } }
+        )
+
+        // First lookup fetches over the network; second within TTL hits cache
+        let first = try await resolver.resolvePDS(for: didA)
+        let second = try await resolver.resolvePDS(for: didA)
+        #expect(first == second)
+        #expect(fetchCount.withLock { $0 } == 1)
+
+        // Advance clock past TTL -> entry expires and re-fetches
+        clock.withLock { $0 = $0.addingTimeInterval(301) }
+        _ = try await resolver.resolvePDS(for: didA)
+        #expect(fetchCount.withLock { $0 } == 2)
+
+        // Populate B, touch A so B is least-recently-used, then add C -> B is evicted
+        _ = try await resolver.resolvePDS(for: didB)
+        #expect(fetchCount.withLock { $0 } == 3)
+        _ = try await resolver.resolvePDS(for: didA) // cache hit, bumps A recency
+        #expect(fetchCount.withLock { $0 } == 3)
+        _ = try await resolver.resolvePDS(for: didC) // evicts B
+        #expect(fetchCount.withLock { $0 } == 4)
+        #expect(await resolver.cachedDocumentCount == 2)
+
+        // A and C remain cached; B requires a fresh fetch
+        _ = try await resolver.resolvePDS(for: didA)
+        _ = try await resolver.resolvePDS(for: didC)
+        #expect(fetchCount.withLock { $0 } == 4)
+        _ = try await resolver.resolvePDS(for: didB)
+        #expect(fetchCount.withLock { $0 } == 5)
+
+        // Failed fetches are never cached
+        await resolver.clearCache()
+        shouldFail.withLock { $0 = true }
+        await #expect(throws: BrowserFailure.http(
+            endpoint: "https://plc.directory/\(didA)",
+            statusCode: 503
+        )) {
+            _ = try await resolver.resolvePDS(for: didA)
+        }
+        #expect(fetchCount.withLock { $0 } == 6)
+        #expect(await resolver.cachedDocumentCount == 0)
+
+        shouldFail.withLock { $0 = false }
+        let recovered = try await resolver.resolvePDS(for: didA)
+        #expect(recovered.did == didA)
+        #expect(fetchCount.withLock { $0 } == 7)
+    }
+
+    @Test("coalesces concurrent in-flight DID document lookups into a single network fetch")
+    func coalescesConcurrentDIDLookups() async throws {
+        let fetchCount = OSAllocatedUnfairLock(initialState: 0)
+        let resolver = DIDDocumentPDSResolver(
+            fetchDocument: { url in
+                fetchCount.withLock { $0 += 1 }
+                try await Task.sleep(nanoseconds: 50_000_000)
+                return (200, Self.makeDIDDocumentJSON(did: url.lastPathComponent))
+            },
+            cacheTTL: 300,
+            maxCacheEntries: 16
+        )
+
+        async let first = resolver.resolvePDS(for: fixtureDID)
+        async let second = resolver.resolvePDS(for: fixtureDID)
+        async let third = resolver.resolvePDS(for: fixtureDID)
+
+        let results = try await [first, second, third]
+        #expect(results.allSatisfy { $0.did == fixtureDID })
+        #expect(fetchCount.withLock { $0 } == 1)
+    }
+
+    // MARK: - Pooled AnonymousHTTPTransport Tests
+
+    @Test("shared pooled anonymous session stays strictly ephemeral and enforces independent per-task policies without leaking entries")
+    func pooledAnonymousTransportReusesSessionAndEnforcesPolicies() async throws {
+        // Verify the default shared pooled session configuration remains strictly ephemeral
+        let sharedSessionA = AnonymousHTTPTransport.sharedPooledSession.urlSession
+        let sharedSessionB = AnonymousHTTPTransport.sharedPooledSession.urlSession
+        #expect(sharedSessionA === sharedSessionB)
+        #expect(sharedSessionA.configuration.httpShouldSetCookies == false)
+        #expect(sharedSessionA.configuration.httpCookieAcceptPolicy == .never)
+        #expect(sharedSessionA.configuration.httpCookieStorage == nil)
+        #expect(sharedSessionA.configuration.urlCredentialStorage == nil)
+        #expect(sharedSessionA.configuration.urlCache == nil)
+        #expect(sharedSessionA.configuration.requestCachePolicy == .reloadIgnoringLocalCacheData)
+
+        let stubConfig = AnonymousHTTPTransport.makeEphemeralConfiguration(
+            protocolClasses: [StubPooledTransportURLProtocol.self]
+        )
+        let pooled = AnonymousHTTPPooledSession(configuration: stubConfig)
+        defer { pooled.invalidateAndCancel() }
+
+        let okURL = "https://pooled.example.com/ok"
+        let hop1URL = "https://pooled.example.com/hop1"
+        let hop2URL = "https://pooled.example.com/hop2"
+        let finalURL = "https://pooled.example.com/final"
+        let hangURL = "https://pooled.example.com/hang"
+        let allURLs = [okURL, hop1URL, hop2URL, finalURL, hangURL]
+        defer { StubPooledTransportURLProtocol.clear(urls: allURLs) }
+
+        let payload = Data(repeating: 0x42, count: 64)
+        StubPooledTransportURLProtocol.register(
+            url: okURL,
+            action: .response(
+                statusCode: 200,
+                headers: ["Content-Type": "application/octet-stream"],
+                chunks: [payload.prefix(32), payload.suffix(32)]
+            )
+        )
+        StubPooledTransportURLProtocol.register(url: hop1URL, action: .redirect(statusCode: 302, location: hop2URL))
+        StubPooledTransportURLProtocol.register(url: hop2URL, action: .redirect(statusCode: 302, location: finalURL))
+        StubPooledTransportURLProtocol.register(
+            url: finalURL,
+            action: .response(statusCode: 200, headers: [:], chunks: [Data("done".utf8)])
+        )
+        StubPooledTransportURLProtocol.register(url: hangURL, action: .hang)
+
+        let publicDNS: HostIPAddressResolver = { _ in ["93.184.216.34"] }
+
+        // Independent maxBytes policies on the same pooled URLSession
+        let first = try await AnonymousHTTPTransport.fetch(
+            request: URLRequest(url: URL(string: okURL)!),
+            maxBytes: 128,
+            dnsResolver: publicDNS,
+            pooledSession: pooled
+        )
+        #expect(first.data == payload)
+
+        await #expect(throws: AnonymousHTTPTransportError.responseTooLarge(maxBytes: 16)) {
+            _ = try await AnonymousHTTPTransport.fetch(
+                request: URLRequest(url: URL(string: okURL)!),
+                maxBytes: 16,
+                dnsResolver: publicDNS,
+                pooledSession: pooled
+            )
+        }
+
+        // Independent redirect hop caps on the same pooled URLSession
+        let allowedRedirect = try await AnonymousHTTPTransport.fetch(
+            request: URLRequest(url: URL(string: hop1URL)!),
+            maxBytes: 128,
+            maxRedirectHops: 2,
+            dnsResolver: publicDNS,
+            pooledSession: pooled
+        )
+        #expect(allowedRedirect.data == Data("done".utf8))
+
+        await #expect(throws: AnonymousHTTPTransportError.redirectLimitExceeded(maxHops: 1)) {
+            _ = try await AnonymousHTTPTransport.fetch(
+                request: URLRequest(url: URL(string: hop1URL)!),
+                maxBytes: 128,
+                maxRedirectHops: 1,
+                dnsResolver: publicDNS,
+                pooledSession: pooled
+            )
+        }
+
+        // Cancellation cleans up task state without leaking entries
+        let hangingTask = Task {
+            try await AnonymousHTTPTransport.fetch(
+                request: URLRequest(url: URL(string: hangURL)!),
+                maxBytes: 128,
+                dnsResolver: publicDNS,
+                pooledSession: pooled
+            )
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        hangingTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await hangingTask.value
+        }
+
+        #expect(pooled.activeTaskCount == 0)
     }
 }

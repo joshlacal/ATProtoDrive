@@ -43,24 +43,24 @@ public extension PublicRepositoryService {
 public extension PublicRepositoryService.Operations {
     static let live = Self(
         resolveHandle: { handle in
-            let client = await ATProtoClient(baseURL: ATProtoClient.defaultBaseURL)
+            let client = await PublicATProtoClientPool.shared.defaultHandleResolutionClient()
             let (code, output) = try await client.com.atproto.identity.resolveHandle(
                 input: .init(handle: try Handle(handleString: handle))
             )
             return (code, output)
         },
         describe: { pdsURL, params in
-            let client = await ATProtoClient(baseURL: pdsURL)
+            let client = await PublicATProtoClientPool.shared.client(for: pdsURL)
             let (code, output) = try await client.com.atproto.repo.describeRepo(input: params)
             return (code, output)
         },
         listRecords: { pdsURL, params in
-            let client = await ATProtoClient(baseURL: pdsURL)
+            let client = await PublicATProtoClientPool.shared.client(for: pdsURL)
             let (code, output) = try await client.com.atproto.repo.listRecords(input: params)
             return (code, output)
         },
         getRecord: { pdsURL, params in
-            let client = await ATProtoClient(baseURL: pdsURL)
+            let client = await PublicATProtoClientPool.shared.client(for: pdsURL)
             let (code, output) = try await client.com.atproto.repo.getRecord(input: params)
             return (code, output)
         }
@@ -73,7 +73,7 @@ public actor PublicRepositoryService: PublicRepositoryServing {
 
     public init(
         operations: Operations = .live,
-        pdsResolver: any DIDDocumentPDSResolving = DIDDocumentPDSResolver()
+        pdsResolver: any DIDDocumentPDSResolving = DIDDocumentPDSResolver.shared
     ) {
         self.operations = operations
         self.pdsResolver = pdsResolver

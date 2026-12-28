@@ -52,6 +52,44 @@ struct PublicRepositoryServiceTests {
         #expect(await client.authMode == .none)
     }
 
+    @Test("PublicATProtoClientPool reuses clients per canonical PDS origin and evicts LRU entries at capacity")
+    func clientPoolReusesCanonicalOriginsAndEvictsLRU() async throws {
+        let pool = PublicATProtoClientPool(maxOrigins: 2)
+
+        let pds1Upper = try #require(URL(string: "https://PDS1.EXAMPLE.COM:443/"))
+        let pds1Canonical = try #require(URL(string: "https://pds1.example.com"))
+        let pds2 = try #require(URL(string: "https://pds2.example.com"))
+        let pds3 = try #require(URL(string: "https://pds3.example.com"))
+
+        let client1A = await pool.client(for: pds1Upper)
+        let client1B = await pool.client(for: pds1Canonical)
+        #expect(client1A === client1B)
+        #expect(await client1A.authMode == .none)
+        #expect(await pool.cachedOriginCount == 1)
+
+        // Dedicated handle-resolution client is reused independently of PDS LRU eviction
+        let handleClientA = await pool.defaultHandleResolutionClient()
+        let handleClientB = await pool.defaultHandleResolutionClient()
+        #expect(handleClientA === handleClientB)
+        #expect(await handleClientA.authMode == .none)
+
+        // Add pds2, touch pds1 so pds2 is least-recently-used, then add pds3 -> pds2 is evicted
+        let client2Original = await pool.client(for: pds2)
+        #expect(client2Original !== client1A)
+        _ = await pool.client(for: pds1Canonical)
+        let client3 = await pool.client(for: pds3)
+        #expect(client3 !== client1A)
+        #expect(await pool.cachedOriginCount == 2)
+        #expect(await pool.containsOrigin(pds1Canonical))
+        #expect(!(await pool.containsOrigin(pds2)))
+        #expect(await pool.containsOrigin(pds3))
+
+        // pds1 is still pooled; pds2 allocates a fresh client; default handle client is still pooled
+        #expect(await pool.client(for: pds1Canonical) === client1A)
+        #expect(await pool.client(for: pds2) !== client2Original)
+        #expect(await pool.defaultHandleResolutionClient() === handleClientA)
+    }
+
     // MARK: - Resolution Tests
 
     @Test("connectedAccount target preserves connectedAccountDID")
