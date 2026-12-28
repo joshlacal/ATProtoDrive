@@ -45,6 +45,9 @@ struct DriveQuickPreviewStage: View {
             footer
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .onExitCommand {
+            onClose()
+        }
     }
 
     private var header: some View {
@@ -60,7 +63,7 @@ struct DriveQuickPreviewStage: View {
 
             if !item.isFolder && item.canEditText && !model.readOnly {
                 Button("Edit", systemImage: "square.and.pencil") {
-                    model.edit(item)
+                    model.requestEdit(item)
                 }
                 .controlSize(.small)
                 .help("Open in Document Studio")
@@ -131,7 +134,7 @@ struct DriveQuickPreviewStage: View {
             DriveQLPreviewRepresentable(url: url)
                 .id(url)
                 .padding(8)
-        } else if model.busy == "Preparing preview" {
+        } else if model.isPreparingPreview {
             ProgressView("Preparing preview…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {

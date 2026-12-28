@@ -491,7 +491,7 @@ struct DriveDocumentStudio: View {
                             model.saveTextCopy(draft.text, name: draft.name)
                         }
                         .controlSize(.small)
-                        .disabled(draft.validation != nil || model.busy != nil)
+                        .disabled(draft.validation != nil || model.isMutatingDocument(draft.item?.id) || model.hasModalOperation)
                     }
                     if draft.validation == nil && model.studioProblem != nil {
                         Button("Dismiss", systemImage: "xmark") {
@@ -519,7 +519,7 @@ struct DriveDocumentStudio: View {
             studioFooter
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .disabled(model.busy != nil && model.busy != "Preparing preview")
+        .disabled(model.isMutatingDocument(draft.item?.id) || model.hasModalOperation)
         .focusedSceneValue(\.driveTextDraft, draft)
         .onAppear {
             if !model.readOnly {
@@ -853,7 +853,7 @@ struct DriveDocumentStudio: View {
                 Text("New document")
             }
             Spacer(minLength: 0)
-            if let busy = model.busy {
+            if let busy = model.isMutatingDocument(draft.item?.id) ? (model.activeMutationLabel ?? "Saving") : model.modalBusy {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
                     Text(busy + "…")

@@ -53,36 +53,18 @@ extension DriveWorkspace {
     }
 
     func open(_ item: DriveItem) {
-        guard model.query.section != .trash, model.busy == nil else { return }
-        if model.stage?.isDirty == true {
-            if model.stage?.itemID == item.id { return }
-            model.pendingTransition = .openItem(item)
-            return
-        }
-        Self.openConfirmed(item, model: model, session: session)
-    }
-
-    static func openConfirmed(_ item: DriveItem, model: DriveBrowser, session: BrowserSession) {
-        guard model.query.section != .trash, model.busy == nil else { return }
-        model.selection = [item.id]
-        if item.isFolder {
-            model.closeStage()
-            applyWorkspaceNavigate(item.id, model: model, session: session)
-        } else if item.fileExtension == DriveArchive.fileExtension {
-            model.closeStage()
-            model.dialog = .openBackup(item)
-        } else if item.canEditText {
-            model.performEdit(item)
-        } else {
-            model.performOpenInlinePreview(for: item)
-        }
+        model.requestRailOpen(item)
     }
 
     @ViewBuilder var addActions: some View {
         if model.canAdd {
             Button("New Folder…", systemImage: "folder.badge.plus") { model.dialog = .newFolder }
-            Button("New Text Document…", systemImage: "doc.badge.plus") { model.newTextDocument() }
+            Button("New Text Document…", systemImage: "doc.badge.plus") { model.requestNewTextDocument() }
             Button(model.account == nil ? "Import…" : "Upload…", systemImage: "arrow.up.doc") { chooseFiles() }
+            if model.canPasteFromPasteboard() {
+                Divider()
+                Button("Paste", systemImage: "doc.on.clipboard") { model.pasteFromPasteboard() }
+            }
         }
     }
 
@@ -173,6 +155,10 @@ extension DriveWorkspace {
                     Button("New Folder with Selection…", systemImage: "folder.badge.plus") { model.prepareGroup(ids) }
                 }
                 Button("Move to…", systemImage: "folder") { model.selection = ids; model.movePopoverPresented = true }
+                Button("Copy", systemImage: "doc.on.doc") { model.selection = ids; model.copySelectionToPasteboard() }
+                if model.canAdd && model.canPasteFromPasteboard() {
+                    Button("Paste", systemImage: "doc.on.clipboard") { model.pasteFromPasteboard() }
+                }
                 Button("Duplicate", systemImage: "plus.square.on.square") { model.selection = ids; model.duplicate() }
                 Divider()
                 Button("Move to Trash", systemImage: "trash", role: .destructive) {
