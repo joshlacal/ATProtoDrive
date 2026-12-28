@@ -14,7 +14,7 @@ public struct SpaceMemberEntry: Identifiable, Hashable, Sendable {
     }
 }
 
-public struct SpaceGroupRoleGrant: Equatable, Hashable, Sendable {
+public struct SpaceGroupRoleGrant: Equatable, Hashable, Codable, Sendable {
     public let role: String
     public let read: Bool
     public let write: Bool
@@ -228,5 +228,48 @@ public enum SpacePolicyHelper {
         }
 
         return .group(publicRead: publicRead, unlisted: unlisted, grants: grants)
+    }
+}
+
+public enum AllowedAppsTokenValidationResult: Equatable, Sendable {
+    case valid([String])
+    case invalidURI(String)
+}
+
+public enum AllowedAppsTokenValidator {
+    /// Parses one or more comma- or newline-separated URIs, validates each with `URI.isValidURI(_:)`,
+    /// and merges them into `existing` while deduplicating and preserving order.
+    nonisolated public static func merge(
+        input: String,
+        into existing: [String]
+    ) -> AllowedAppsTokenValidationResult {
+        let separators = CharacterSet(charactersIn: ",\n\r")
+        let pieces = input
+            .components(separatedBy: separators)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        for candidate in pieces {
+            if !URI.isValidURI(candidate) {
+                return .invalidURI(candidate)
+            }
+        }
+
+        var seen = Set<String>()
+        var merged: [String] = []
+        for uri in existing + pieces {
+            let trimmed = uri.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if seen.insert(trimmed).inserted {
+                merged.append(trimmed)
+            }
+        }
+        return .valid(merged)
+    }
+
+    /// Returns `true` when `apps` is non-empty and omits both ATProtoDrive OAuth client IDs.
+    nonisolated public static func omitsATProtoDriveClient(in apps: [String]) -> Bool {
+        guard !apps.isEmpty else { return false }
+        return !apps.contains(DriveOAuthConfiguration.cabClientId) && !apps.contains(DriveOAuthConfiguration.publicClientId)
     }
 }

@@ -140,7 +140,7 @@ public struct BackupsView: View {
 
     private var backupsListContent: some View {
         VStack(spacing: 0) {
-            headerToolbar
+            workspaceHeader
             Divider()
 
             if backupStore.isCreatingBackup || localBusyMessage != nil {
@@ -148,13 +148,12 @@ public struct BackupsView: View {
                     ProgressView()
                         .controlSize(.small)
                     Text(localBusyMessage ?? "Creating verified backup package…")
-                        .font(.subheadline)
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 18)
                 .padding(.vertical, 8)
-                .background(Color.accentColor.opacity(0.08))
                 Divider()
             }
 
@@ -173,9 +172,8 @@ public struct BackupsView: View {
                     .buttonStyle(.borderless)
                     .font(.caption)
                 }
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 18)
                 .padding(.vertical, 8)
-                .background(Color.red.opacity(0.08))
                 Divider()
             }
 
@@ -190,27 +188,48 @@ public struct BackupsView: View {
             } else if visiblePackagesIsEmpty {
                 emptyStateView
             } else {
-                List {
-                    if !accountPackages.isEmpty {
-                        Section("Account Backups (\(accountPackages.count))") {
-                            ForEach(accountPackages) { package in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        if !accountPackages.isEmpty {
+                            sectionHeader("Account Backups", count: accountPackages.count)
+                            ForEach(Array(accountPackages.enumerated()), id: \.element.id) { index, package in
                                 backupRow(package)
+                                if index < accountPackages.count - 1 || (scopeFilter == .allLocal && !otherLocalPackages.isEmpty) {
+                                    Divider()
+                                }
                             }
                         }
-                    }
 
-                    if scopeFilter == .allLocal && !otherLocalPackages.isEmpty {
-                        Section("Other Local Backups (\(otherLocalPackages.count))") {
-                            ForEach(otherLocalPackages) { package in
+                        if scopeFilter == .allLocal && !otherLocalPackages.isEmpty {
+                            sectionHeader("Other Local Backups", count: otherLocalPackages.count)
+                            ForEach(Array(otherLocalPackages.enumerated()), id: \.element.id) { index, package in
                                 backupRow(package)
+                                if index < otherLocalPackages.count - 1 {
+                                    Divider()
+                                }
                             }
                         }
                     }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 10)
                 }
-                .listStyle(.inset)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func sectionHeader(_ title: String, count: Int) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.headline)
+            Text("\(count)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            Spacer()
+        }
+        .padding(.top, 12)
+        .padding(.bottom, 6)
     }
 
     private var visiblePackagesIsEmpty: Bool {
@@ -222,17 +241,20 @@ public struct BackupsView: View {
         }
     }
 
-    private var headerToolbar: some View {
-        HStack(spacing: 12) {
+    private var workspaceHeader: some View {
+        HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("Backups")
-                    .font(.headline)
-                Text("Local repository packages are unencrypted. Use Encrypt Copy to protect an export.")
-                    .font(.caption)
+                Text("Repository Backups")
+                    .font(.title2.bold())
+                Text("Local .atprotodrivebackup snapshots are unencrypted. Use Encrypt Copy… before moving off this Mac.")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
+            .layoutPriority(1)
 
-            Spacer()
+            Spacer(minLength: 8)
 
             Picker("Filter", selection: $scopeFilter) {
                 ForEach(ScopeFilter.allCases) { filter in
@@ -241,15 +263,17 @@ public struct BackupsView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 210)
+            .frame(width: 184)
 
             Button {
                 startPublicBackup()
             } label: {
-                Label("Back Up Public Repository", systemImage: "arrow.down.doc")
+                Label("Back Up Repo", systemImage: "arrow.down.doc")
             }
             .buttonStyle(.borderedProminent)
+            .controlSize(.small)
             .disabled(backupStore.isCreatingBackup)
+            .help("Back Up Public Repository")
 
             Button {
                 showingSpaceBackupSheet = true
@@ -257,19 +281,20 @@ public struct BackupsView: View {
                 Label("Back Up Space…", systemImage: "externaldrive.badge.plus")
             }
             .buttonStyle(.bordered)
+            .controlSize(.small)
             .disabled(backupStore.isCreatingBackup || account == nil)
 
             Button {
                 backupStore.reload()
             } label: {
-                Label("Refresh", systemImage: "arrow.clockwise")
+                Image(systemName: "arrow.clockwise")
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(.borderless)
             .disabled(backupStore.isLoading)
+            .help("Refresh Backups")
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(.bar)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
     }
 
     private var emptyStateView: some View {
@@ -301,123 +326,129 @@ public struct BackupsView: View {
         let report = backupStore.verificationReports[package.id]
         let isVerifying = backupStore.verifyingPackageIDs.contains(package.id)
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 12) {
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 12) {
                 Image(systemName: package.manifest.isSpaceBackup ? "externaldrive.fill" : "globe")
                     .font(.title3)
-                    .foregroundStyle(package.manifest.isSpaceBackup ? .purple : .blue)
-                    .frame(width: 26, height: 26)
-                    .background(
-                        (package.manifest.isSpaceBackup ? Color.purple : Color.blue).opacity(0.12),
-                        in: RoundedRectangle(cornerRadius: 6)
-                    )
+                    .foregroundStyle(package.manifest.isSpaceBackup ? AnyShapeStyle(Color.indigo.gradient) : AnyShapeStyle(Color.secondary))
+                    .frame(width: 24)
 
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Text(package.manifest.shortOriginBadge)
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(
-                                (package.manifest.isSpaceBackup ? Color.purple : Color.blue).opacity(0.15),
-                                in: Capsule()
-                            )
-                            .foregroundStyle(package.manifest.isSpaceBackup ? .purple : .blue)
-
                         Text(package.manifest.displayTarget)
-                            .font(.headline)
+                            .font(.body.weight(.medium))
                             .lineLimit(1)
                             .truncationMode(.middle)
 
-                        verificationBadge(for: package, report: report, isVerifying: isVerifying)
+                        Text(package.manifest.shortOriginBadge)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+
+                        verificationStatus(for: package, report: report, isVerifying: isVerifying)
                     }
 
-                    if package.manifest.isSpaceBackup {
-                        Text("Writer: \(package.manifest.did)")
+                    HStack(spacing: 6) {
+                        Text(package.manifest.isSpaceBackup ? "Writer: \(package.manifest.did)" : package.manifest.did)
                             .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                    } else {
-                        Text(package.manifest.did)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
 
-                    HStack(spacing: 10) {
-                        Label(
-                            package.manifest.createdAt.formatted(date: .abbreviated, time: .shortened),
-                            systemImage: "clock"
-                        )
-                        Label(
-                            "\(package.manifest.recordCount) \(package.manifest.recordCount == 1 ? "record" : "records")",
-                            systemImage: "doc.text"
-                        )
-                        Label(
-                            ByteCountFormatter.string(fromByteCount: package.manifest.carByteCount, countStyle: .file),
-                            systemImage: "internaldrive"
-                        )
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+
+                        Text(package.manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
+
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+
+                        Text("\(package.manifest.recordCount) \(package.manifest.recordCount == 1 ? "record" : "records")")
+
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+
+                        Text(ByteCountFormatter.string(fromByteCount: package.manifest.carByteCount, countStyle: .file))
+
                         if let rev = package.manifest.commitRev, !rev.isEmpty {
+                            Text("·")
+                                .foregroundStyle(.tertiary)
                             Text("rev \(rev)")
                                 .font(.system(.caption2, design: .monospaced))
-                                .foregroundStyle(.tertiary)
                         }
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
                 }
 
                 Spacer(minLength: 12)
 
-                HStack(spacing: 6) {
-                    Button {
+                HStack(spacing: 8) {
+                    Button("Inspect Offline") {
                         browsingPackage = package
-                    } label: {
-                        Label("Inspect Offline", systemImage: "doc.text.magnifyingglass")
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
 
-                    Button {
-                        Task { await verifyPackage(package) }
-                    } label: {
-                        if isVerifying {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
+                    Menu {
+                        Button {
+                            Task { await verifyPackage(package, policy: .onlineCryptographic) }
+                        } label: {
                             Label("Verify Integrity", systemImage: "checkmark.shield")
                         }
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(isVerifying)
+                        .disabled(isVerifying)
 
-                    Button {
-                        encryptedExport = package
-                    } label: {
-                        Label("Encrypt Copy…", systemImage: "lock")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                        Button {
+                            Task { await verifyPackage(package, policy: .offlineStructuralOnly) }
+                        } label: {
+                            Label("Verify Offline (Structure Only)", systemImage: "shield")
+                        }
+                        .disabled(isVerifying)
 
-                    Button {
-                        backupStore.revealInFinder(package: package)
-                    } label: {
-                        Label("Reveal in Finder", systemImage: "folder")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                        Divider()
 
-                    Button(role: .destructive) {
-                        packageToTrash = package
+                        Button {
+                            encryptedExport = package
+                        } label: {
+                            Label("Encrypt Copy…", systemImage: "lock")
+                        }
+
+                        Button {
+                            backupStore.revealInFinder(package: package)
+                        } label: {
+                            Label("Reveal in Finder", systemImage: "folder")
+                        }
+
+                        Button {
+                            do {
+                                _ = try backupStore.exportToFolder(package: package)
+                            } catch {
+                                actionError = error.localizedDescription
+                            }
+                        } label: {
+                            Label("Export Copy…", systemImage: "square.and.arrow.up")
+                        }
+
+                        Divider()
+
+                        Button(role: .destructive) {
+                            packageToTrash = package
+                        } label: {
+                            Label("Move to Trash", systemImage: "trash")
+                        }
                     } label: {
-                        Image(systemName: "trash")
+                        Image(systemName: "ellipsis.circle")
+                            .font(.body)
+                            .foregroundStyle(.secondary)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("Move to Trash")
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Backup actions")
                 }
             }
 
@@ -429,9 +460,7 @@ public struct BackupsView: View {
                             .foregroundStyle(.orange)
                     }
                 }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                .padding(.leading, 36)
             }
 
             if let report, !report.isValid, !report.issues.isEmpty {
@@ -442,12 +471,10 @@ public struct BackupsView: View {
                             .foregroundStyle(.red)
                     }
                 }
-                .padding(8)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                .padding(.leading, 36)
             }
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 10)
         .contextMenu {
             Button {
                 browsingPackage = package
@@ -496,60 +523,46 @@ public struct BackupsView: View {
     }
 
     @ViewBuilder
-    private func verificationBadge(
+    private func verificationStatus(
         for package: BackupPackageSummary,
         report: BackupVerificationReport?,
         isVerifying: Bool
     ) -> some View {
         if isVerifying {
-            Label("Verifying…", systemImage: "hourglass")
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(.secondary)
+            HStack(spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Verifying…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         } else if let report {
             switch report.tier {
             case .cryptographicallyVerified where report.isValid:
-                Label("Cryptographically Verified", systemImage: "checkmark.seal.fill")
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.green.opacity(0.14), in: Capsule())
+                Label("Verified", systemImage: "checkmark.seal.fill")
+                    .font(.caption)
                     .foregroundStyle(.green)
             case .structurallyVerifiedOffline where report.isValid:
-                Label("Structurally Intact (Offline)", systemImage: "checkmark.shield")
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.orange.opacity(0.14), in: Capsule())
+                Label("Offline Intact", systemImage: "checkmark.shield")
+                    .font(.caption)
                     .foregroundStyle(.orange)
             default:
                 Label("Integrity Failed", systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption2.weight(.semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.red.opacity(0.14), in: Capsule())
+                    .font(.caption)
                     .foregroundStyle(.red)
             }
         } else if package.manifest.isCryptographicallyVerifiedInManifest {
-            Label("Cryptographically Verified", systemImage: "checkmark.seal")
-                .font(.caption2.weight(.medium))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.green.opacity(0.10), in: Capsule())
+            Label("Verified", systemImage: "checkmark.seal")
+                .font(.caption)
                 .foregroundStyle(.green)
         } else if package.manifest.effectiveVerificationTier == .structurallyVerifiedOffline {
-            Label("Offline Structural Only", systemImage: "checkmark.shield")
-                .font(.caption2.weight(.medium))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.orange.opacity(0.14), in: Capsule())
+            Label("Offline Structural", systemImage: "checkmark.shield")
+                .font(.caption)
                 .foregroundStyle(.orange)
         } else {
             Label("Unverified", systemImage: "questionmark.circle")
-                .font(.caption2.weight(.medium))
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .background(Color.orange.opacity(0.14), in: Capsule())
-                .foregroundStyle(.orange)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 

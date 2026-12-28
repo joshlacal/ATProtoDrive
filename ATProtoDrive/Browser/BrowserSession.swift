@@ -2,6 +2,58 @@ import Foundation
 import Observation
 import SwiftUI
 
+public struct SpaceRecordInspection {
+    public let record: RecordRow
+    public let commit: (rev: String, hash: String)?
+    public let space: SpaceItem
+    public let repo: RepoEntry
+    public let account: AccountStore.Account?
+    public let model: RecordListModel
+
+    public init(
+        record: RecordRow,
+        commit: (rev: String, hash: String)? = nil,
+        space: SpaceItem,
+        repo: RepoEntry,
+        account: AccountStore.Account? = nil,
+        model: RecordListModel
+    ) {
+        self.record = record
+        self.commit = commit
+        self.space = space
+        self.repo = repo
+        self.account = account
+        self.model = model
+    }
+}
+
+@MainActor
+struct DriveSidebarDropTarget {
+    let windowID: UUID
+    let source: BrowserSource
+    let readOnly: Bool
+    let inTrash: Bool
+    let accountDID: String?
+    let handleInternalDrop: @MainActor (BrowserSource, Set<UUID>) -> Bool
+    let handleFileDrop: @MainActor (BrowserSource, [URL]) -> Bool
+
+    func acceptsInternalDrop(on target: BrowserSource) -> Bool {
+        guard !readOnly, !inTrash else { return false }
+        if let accountDID {
+            return target == .account(did: accountDID, destination: .drive)
+        }
+        return target == .global(.localDrive) || target == .global(.localStarred) || target == .global(.localTrash)
+    }
+
+    func acceptsFileDrop(on target: BrowserSource) -> Bool {
+        guard !readOnly, !inTrash else { return false }
+        if let accountDID {
+            return target == .account(did: accountDID, destination: .drive)
+        }
+        return target == .global(.localDrive) || target == .global(.localStarred)
+    }
+}
+
 @MainActor
 @Observable
 public final class BrowserSession {
@@ -9,10 +61,12 @@ public final class BrowserSession {
     public var path: BrowserPath?
     public var selectedItemIDs: Set<String>
     public private(set) var selectedReferences: [String: ResourceReference]
+    public var inspectedSpaceRecord: SpaceRecordInspection?
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
     var isLocationPickerPresented = false
+    var activeDriveDropTarget: DriveSidebarDropTarget?
     public var isInspectorPresented: Bool {
         didSet {
             if !isInspectorPresented {
@@ -164,7 +218,7 @@ public final class BrowserSession {
 
     var supportsInspector: Bool {
         switch selectedSource {
-        case .openedPublicRepository, .account(_, .publicRecords), .account(_, .publicBlobs): true
+        case .openedPublicRepository, .account(_, .publicRecords), .account(_, .publicBlobs), .account(_, .spaces): true
         default: selectedSource?.isDrive == true
         }
     }
@@ -223,6 +277,7 @@ public final class BrowserSession {
         guard selectedSource != source else { return }
         publicFilePreview.dismiss()
         clearInspectorChecks()
+        inspectedSpaceRecord = nil
         guard let source else {
             selectedSource = nil
             return
@@ -260,7 +315,9 @@ public final class BrowserSession {
     func reconcileDriveFolders(in catalog: DriveCatalog) {
         guard let current = path, current.source.isDrive, current.source == selectedSource else { return }
         func invalid(_ entry: BrowserPath) -> Bool {
-            guard entry.source == current.source, entry.driveShareURI == current.driveShareURI,
+            guard entry.source == current.source,
+                  entry.driveShareURI == current.driveShareURI,
+                  entry.driveTeamSpaceURI == current.driveTeamSpaceURI,
                   let folder = entry.driveFolder else { return false }
             return (try? catalog.folder(folder)) == nil
         }
@@ -296,6 +353,7 @@ public final class BrowserSession {
     private func applyNavigation(_ newPath: BrowserPath) {
         publicFilePreview.dismiss()
         clearInspectorChecks()
+        inspectedSpaceRecord = nil
         path = newPath
         if selectedSource != newPath.source { selectedSource = newPath.source }
         selectedItemIDs = []

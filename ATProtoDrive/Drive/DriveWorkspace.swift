@@ -7,12 +7,78 @@ import UniformTypeIdentifiers
 struct DriveInspectorLayout {
     static let fileMinimum: CGFloat = 380
     static let inspectorWidth: CGFloat = 264
+    static let minInspectorWidth: CGFloat = 240
+    static let maxInspectorWidth: CGFloat = 360
     let stacked: Bool
     let height: CGFloat?
+    let width: CGFloat
 
     init(available: CGSize) {
         stacked = available.width < Self.fileMinimum + 1 + Self.inspectorWidth
         height = stacked ? min(320, available.height * 0.45) : nil
+        width = Self.inspectorWidth
+    }
+
+    init(available: CGSize, preferredWidth: CGFloat) {
+        stacked = available.width < Self.fileMinimum + 1 + Self.minInspectorWidth
+        height = stacked ? min(320, available.height * 0.45) : nil
+        let maxAllowed = available.width - 1 - Self.fileMinimum
+        width = Self.clampWidth(preferredWidth, maxAllowed: maxAllowed)
+    }
+
+    static func clampWidth(_ proposed: CGFloat, maxAllowed: CGFloat = maxInspectorWidth) -> CGFloat {
+        let upper = max(minInspectorWidth, min(maxInspectorWidth, maxAllowed))
+        return min(max(proposed, minInspectorWidth), upper)
+    }
+}
+
+enum DriveBannerRecovery: Equatable {
+    case resolveConflicts
+    case syncNow
+    case openEncryption
+    case refresh
+    case saveToFinder
+    case showStorageLens
+
+    var title: String {
+        switch self {
+        case .resolveConflicts: "Resolve Conflicts…"
+        case .syncNow: "Sync Now"
+        case .openEncryption: "Encryption…"
+        case .refresh: "Refresh"
+        case .saveToFinder: "Save to Finder…"
+        case .showStorageLens: "Storage"
+        }
+    }
+
+    static func resolve(
+        message: String,
+        failed: Bool,
+        hasOfflineConflict: Bool,
+        hasOfflineStatus: Bool,
+        hasAccount: Bool,
+        hasSelection: Bool
+    ) -> DriveBannerRecovery? {
+        let lower = message.lowercased()
+        if hasOfflineConflict || lower.contains("conflict") {
+            return .resolveConflicts
+        }
+        if failed && hasOfflineStatus && (lower.contains("sync paused") || lower.contains("offline")) {
+            return .syncNow
+        }
+        if failed && hasAccount && (lower.contains("encrypted") || lower.contains("recovery code") || lower.contains("unlock")) {
+            return .openEncryption
+        }
+        if failed && lower.contains("storage is full") {
+            return .showStorageLens
+        }
+        if failed && lower.contains("quick look") && hasSelection {
+            return .saveToFinder
+        }
+        if failed {
+            return .refresh
+        }
+        return nil
     }
 }
 
@@ -23,6 +89,7 @@ struct DriveWorkspace: View {
     @Environment(AccountStore.self) var accounts
     @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
     @AppStorage("ATProtoDrive.showGrid") var grid = false
+    @AppStorage("ATProtoDrive.inspectorWidth") private var inspectorWidth: Double = Double(DriveInspectorLayout.inspectorWidth)
     @FocusState var searching: Bool
     @FocusState var filesFocused: Bool
     @State var dropTarget = false
@@ -62,9 +129,10 @@ struct DriveWorkspace: View {
     }
 
     init(session: BrowserSession, refreshToken: Int, storage: any DriveStorage,
-         library: DriveLibrary, queue: TransferQueue, account: AccountStore.Account? = nil, readOnly: Bool = false) {
+         library: DriveLibrary, queue: TransferQueue, account: AccountStore.Account? = nil,
+         readOnly: Bool = false, teamDrive: TeamDriveMetadata? = nil) {
         self.init(session: session, refreshToken: refreshToken,
-                  model: DriveBrowser(storage: storage, library: library, account: account, queue: queue, readOnly: readOnly))
+                  model: DriveBrowser(storage: storage, library: library, account: account, queue: queue, readOnly: readOnly, teamDrive: teamDrive))
     }
 
     init(session: BrowserSession, refreshToken: Int, model: DriveBrowser) {
@@ -74,6 +142,7 @@ struct DriveWorkspace: View {
     }
 
     private var location: String {
+        if let team = model.teamDrive { return team.displayTitle }
         if model.readOnly { return "Shared with Me" }
         if model.account != nil { return "My Drive" }
         return model.library.isSample ? "On My Mac · Sample" : "On My Mac"
@@ -107,18 +176,34 @@ struct DriveWorkspace: View {
             .onChange(of: session.path, initial: true) { previous, path in
                 handleSessionPathChange(previous: previous, path: path)
             }
-            .onChange(of: model.library.token(model.account?.id)) {
+            .onChange(of: model.library.token(model.libraryKey)) {
                 Task { await model.refreshIfNeeded() }
             }
             .onChange(of: model.dialog?.id) { _, dialog in
                 if dialog == nil { Task { await model.refreshIfNeeded() } }
             }
+            .onChange(of: model.comparison?.id) { _, comparison in
+                if comparison == nil { Task { await model.refreshIfNeeded() } }
+            }
             .onChange(of: model.loaded) { _, loaded in
                 if loaded {
                     clearTransientVaultBuffers()
                 }
+                syncSidebarDropTarget()
+            }
+            .onChange(of: model.query.section) { _, _ in
+                syncSidebarDropTarget()
+            }
+            .onChange(of: session.selectedSource) { _, _ in
+                syncSidebarDropTarget()
+            }
+            .onAppear {
+                syncSidebarDropTarget()
             }
             .onDisappear {
+                if session.activeDriveDropTarget?.windowID == model.windowID {
+                    session.activeDriveDropTarget = nil
+                }
                 clearTransientVaultBuffers()
                 model.clearPreview()
                 if model.busy == "Preparing preview" { model.cancel() }
@@ -141,9 +226,13 @@ struct DriveWorkspace: View {
         @Bindable var model = model
         splitContent
             .navigationTitle(location)
-            .navigationSubtitle(model.account?.handle ?? (model.library.isSample ? "Temporary library" : "Local files"))
+            .navigationSubtitle(
+                model.teamDrive.map { $0.groupHandle ?? $0.groupDID }
+                    ?? model.account?.handle
+                    ?? (model.library.isSample ? "Temporary library" : "Local files")
+            )
             .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
-            .focusedSceneValue(\.folderBrowser, model.loaded && model.busy == nil && model.dialog == nil && model.preview == nil ? model : nil)
+            .focusedSceneValue(\.folderBrowser, model.loaded && model.busy == nil && model.dialog == nil && model.comparison == nil && model.preview == nil ? model : nil)
             .onChange(of: session.driveFindToken) { searching = true }
             .focusedSceneValue(\.enclosingFolderSession, canGoUp ? session : nil)
             .onChange(of: session.enclosingFolderToken) {
@@ -178,22 +267,47 @@ struct DriveWorkspace: View {
     @ViewBuilder
     private var splitContent: some View {
         GeometryReader { proxy in
-            let layout = DriveInspectorLayout(available: proxy.size)
+            let layout = DriveInspectorLayout(available: proxy.size, preferredWidth: CGFloat(inspectorWidth))
+            let maxInspector = min(
+                DriveInspectorLayout.maxInspectorWidth,
+                max(DriveInspectorLayout.minInspectorWidth, proxy.size.width - 1 - DriveInspectorLayout.fileMinimum)
+            )
             // Keep the same table, focus and inspector state as the split changes direction.
             let split = layout.stacked ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
             split {
                 primaryPane
                     .frame(minWidth: DriveInspectorLayout.fileMinimum, maxWidth: .infinity, maxHeight: .infinity)
                     .onGeometryChange(for: Bool.self) { $0.size.width < 640 } action: { compactControls = $0 }
-                if session.isInspectorPresented, model.loaded {
-                    Rectangle()
-                        .fill(.separator)
-                        .frame(width: layout.stacked ? nil : 1, height: layout.stacked ? 1 : nil)
-                        .accessibilityHidden(true)
-                    DriveInspector(model: model, title: location, layout: layout, openFolder: open) { item in
-                        navigate(item.parent, selecting: item.id)
+                if session.isInspectorPresented, model.loaded, model.comparison == nil {
+                    if layout.stacked {
+                        Rectangle()
+                            .fill(.separator)
+                            .frame(height: 1)
+                            .accessibilityHidden(true)
+                    } else {
+                        DriveInspectorDivider(
+                            inspectorWidth: Binding(
+                                get: { CGFloat(inspectorWidth) },
+                                set: { inspectorWidth = Double($0) }
+                            ),
+                            minWidth: DriveInspectorLayout.minInspectorWidth,
+                            maxWidth: maxInspector
+                        )
                     }
-                    .frame(width: layout.stacked ? nil : DriveInspectorLayout.inspectorWidth, height: layout.height)
+                    DriveInspector(
+                        model: model,
+                        title: location,
+                        layout: layout,
+                        openFolder: open,
+                        reveal: { item in
+                            navigate(item.parent, selecting: item.id)
+                        },
+                        openAncestor: { folder in
+                            navigate(folder)
+                        },
+                        saveToFinder: saveToFinder
+                    )
+                    .frame(width: layout.stacked ? nil : layout.width, height: layout.height)
                 }
             }
         }
@@ -203,7 +317,11 @@ struct DriveWorkspace: View {
     private var primaryPane: some View {
         VStack(spacing: 0) {
             if model.loaded {
-                if model.isShowingStorageLens {
+                if let comparison = model.comparison {
+                    DriveComparisonCanvas(mode: comparison, location: location, model: model) {
+                        model.closeComparison()
+                    }
+                } else if model.isShowingStorageLens {
                     if let problem = model.problem { banner(problem, failed: true) { model.problem = nil } }
                     if let notice = model.notice { banner(notice, failed: false) { model.notice = nil } }
                     DriveStorageLensView(
@@ -267,6 +385,15 @@ struct DriveWorkspace: View {
             model.onVaultLocked = { [weak finderController] accountID in
                 guard let accountID else { return }
                 await finderController?.handleVaultLocked(did: accountID)
+            }
+            model.onTeamLocalChange = { [weak finderController] spaceURI in
+                finderController?.notifyLocalChange(teamSpaceURI: spaceURI)
+            }
+            model.onTeamVaultUnlocked = { [weak finderController] spaceURI in
+                Task { await finderController?.handleVaultUnlocked(teamSpaceURI: spaceURI) }
+            }
+            model.onTeamVaultLocked = { [weak finderController] spaceURI in
+                await finderController?.handleVaultLocked(teamSpaceURI: spaceURI)
             }
         }
         await model.load()
@@ -362,19 +489,26 @@ struct DriveWorkspace: View {
     private func submitEncryptedSetup() {
         guard let code = setupRecoveryCode, canCreateEncryptedSetup, model.busy == nil else { return }
         let canonical = code.canonicalV2Code
-        model.createPersonal(recoveryCode: canonical)
+        if model.teamDrive != nil {
+            model.initializeTeamVault(recoveryCode: canonical)
+        } else {
+            model.createPersonal(recoveryCode: canonical)
+        }
     }
 
     private var unlockView: some View {
-        GeometryReader { viewport in
+        let isTeam = model.teamDrive != nil
+        return GeometryReader { viewport in
             ScrollView {
                 VStack(spacing: 24) {
                     VStack(spacing: 14) {
                         LabyrinthVaultEmblem()
                         VStack(spacing: 6) {
-                            Text("Unlock My Drive")
+                            Text(isTeam ? "Unlock \(location)" : "Unlock My Drive")
                                 .font(.title2.bold())
-                            Text("This personal Space is end-to-end encrypted on this Mac with Labyrinth.")
+                            Text(isTeam
+                                 ? "This Team Shared Drive is end-to-end encrypted on this Mac with Labyrinth."
+                                 : "This personal Space is end-to-end encrypted on this Mac with Labyrinth.")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -407,7 +541,7 @@ struct DriveWorkspace: View {
                                     importRecoveryFileForUnlock()
                                 }
                                 Spacer(minLength: 0)
-                                Button("Unlock My Drive") {
+                                Button(isTeam ? "Unlock Team Drive" : "Unlock My Drive") {
                                     submitUnlock()
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -433,7 +567,9 @@ struct DriveWorkspace: View {
         .onDisappear { clearTransientVaultBuffers() }
     }
 
+    @ViewBuilder
     private var setup: some View {
+        let team = model.teamDrive
         GeometryReader { viewport in
             ScrollView {
                 VStack(spacing: 20) {
@@ -443,9 +579,13 @@ struct DriveWorkspace: View {
                             accent: .indigo
                         )
                         VStack(spacing: 6) {
-                            Text("Set up My Drive")
+                            Text(team != nil ? "Initialize Labyrinth Vault" : "Set up My Drive")
                                 .font(.title2.bold())
-                            Text("Create a personal Space for \(model.account?.handle ?? "your account"). Only this account can open it through Drive.")
+                            Text(
+                                team.map {
+                                    "“\($0.displayTitle)” is governed by Atmosphere Group \($0.groupDisplayName) (\($0.groupDID)). Initialize its Labyrinth encryption vault to start storing files."
+                                } ?? "Create a personal Space for \(model.account?.handle ?? "your account"). Only this account can open it through Drive."
+                            )
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -453,7 +593,11 @@ struct DriveWorkspace: View {
                         }
                     }
 
-                    Text("Files, folder names and versions are encrypted on this Mac before they are uploaded. You need a recovery code to open your drive on another device. If you lose the code and this Mac, nobody can recover your files.")
+                    Text(
+                        team != nil
+                            ? "Every file, folder name, version, and index revision is encrypted on this Mac before upload. Share the 40-character recovery code with authorized team members via a separate secure channel."
+                            : "Files, folder names and versions are encrypted on this Mac before they are uploaded. You need a recovery code to open your drive on another device. If you lose the code and this Mac, nobody can recover your files."
+                    )
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
@@ -463,8 +607,8 @@ struct DriveWorkspace: View {
                         LabyrinthRecoveryCardView(
                             code: code,
                             challenge: challenge,
-                            accountHandle: model.account?.handle,
-                            spaceURI: nil,
+                            accountHandle: team?.groupHandle ?? model.account?.handle,
+                            spaceURI: team?.spaceURI,
                             firstAnswer: $setupFirstAnswer,
                             secondAnswer: $setupSecondAnswer,
                             hasRecordedCard: $setupHasRecordedCard,
@@ -472,9 +616,11 @@ struct DriveWorkspace: View {
                         )
                     }
 
-                    Text("Local files stay on this Mac until you choose to copy them.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if team == nil {
+                        Text("Local files stay on this Mac until you choose to copy them.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
 
                     if let error = model.problem {
                         Text(error)
@@ -490,7 +636,7 @@ struct DriveWorkspace: View {
                             ProgressView(label).controlSize(.small)
                         } else {
                             if setupRecoveryCode != nil {
-                                Button("Create My Drive") {
+                                Button(team != nil ? "Initialize Encrypted Vault" : "Create My Drive") {
                                     submitEncryptedSetup()
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -525,7 +671,15 @@ struct DriveWorkspace: View {
     }
 
     private func banner(_ message: String, failed: Bool, result: DriveItem? = nil, dismiss: (() -> Void)?) -> some View {
-        HStack {
+        let recovery = result == nil ? DriveBannerRecovery.resolve(
+            message: message,
+            failed: failed,
+            hasOfflineConflict: model.offlineConflict,
+            hasOfflineStatus: model.offlineStatus != nil,
+            hasAccount: model.account != nil,
+            hasSelection: !model.selection.isEmpty
+        ) : nil
+        return HStack(spacing: 10) {
             Image(systemName: failed ? "exclamationmark.circle" : "checkmark.circle.fill")
                 .foregroundStyle(failed ? Color.orange : Color.green)
             if let result {
@@ -545,7 +699,13 @@ struct DriveWorkspace: View {
                 .help("Show \(result.name) in its folder")
             } else {
                 Text(message).textSelection(.enabled).lineLimit(3)
-                Spacer()
+                Spacer(minLength: 0)
+                if let recovery {
+                    Button(recovery.title) {
+                        performBannerRecovery(recovery)
+                    }
+                    .fixedSize()
+                }
             }
             if let dismiss {
                 Button("Dismiss", systemImage: "xmark", action: dismiss)
@@ -567,6 +727,82 @@ struct DriveWorkspace: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 8)
         .background(.quaternary.opacity(0.5))
+    }
+
+    private func performBannerRecovery(_ recovery: DriveBannerRecovery) {
+        switch recovery {
+        case .resolveConflicts:
+            model.dialog = .offline
+        case .syncNow:
+            model.sync()
+        case .openEncryption:
+            model.dialog = .encryption
+        case .refresh:
+            Task { await model.load() }
+        case .saveToFinder:
+            saveToFinder()
+        case .showStorageLens:
+            model.showUsage()
+        }
+    }
+
+    private func syncSidebarDropTarget() {
+        guard model.loaded, let source = session.selectedSource, source.isDrive else {
+            if session.activeDriveDropTarget?.windowID == model.windowID {
+                session.activeDriveDropTarget = nil
+            }
+            return
+        }
+        let target = DriveSidebarDropTarget(
+            windowID: model.windowID,
+            source: source,
+            readOnly: model.readOnly,
+            inTrash: model.query.section == .trash,
+            accountDID: model.account?.id,
+            handleInternalDrop: { destination, ids in
+                guard model.canMutateActiveItems, !ids.isEmpty else { return false }
+                switch destination {
+                case .global(.localDrive):
+                    guard model.account == nil else { return false }
+                    model.moveItems(ids, into: nil)
+                    return true
+                case .global(.localStarred):
+                    guard model.account == nil else { return false }
+                    model.setStarred(ids, value: true)
+                    return true
+                case .global(.localTrash):
+                    guard model.account == nil else { return false }
+                    model.trashItems(ids)
+                    return true
+                case .account(let did, .drive):
+                    guard model.account?.id == did else { return false }
+                    model.moveItems(ids, into: nil)
+                    return true
+                default:
+                    return false
+                }
+            },
+            handleFileDrop: { destination, urls in
+                guard model.canMutateActiveItems, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+                switch destination {
+                case .global(.localDrive):
+                    guard model.account == nil else { return false }
+                    model.importFiles(urls, intoFolder: nil, allowFromAnySection: true)
+                    return true
+                case .global(.localStarred):
+                    guard model.account == nil else { return false }
+                    model.importFiles(urls, intoFolder: nil, starImported: true, allowFromAnySection: true)
+                    return true
+                case .account(let did, .drive):
+                    guard model.account?.id == did else { return false }
+                    model.importFiles(urls, intoFolder: nil, allowFromAnySection: true)
+                    return true
+                default:
+                    return false
+                }
+            }
+        )
+        session.activeDriveDropTarget = target
     }
 
     private var fileToolbar: some View {
@@ -766,7 +1002,7 @@ struct DriveWorkspace: View {
     }
 
     private var canGoUp: Bool {
-        !searching && !session.isLocationPickerPresented && model.enclosingFolderChild != nil
+        !searching && model.inlineRename == nil && !session.isLocationPickerPresented && model.enclosingFolderChild != nil
     }
 
     private func followBreadcrumb(_ folder: UUID?) {
@@ -774,9 +1010,17 @@ struct DriveWorkspace: View {
     }
 
     private var breadcrumbs: some View {
-        HStack(spacing: 6) {
-            Button(model.readOnly ? "Shared copy" : location) { followBreadcrumb(nil) }
-                .lineLimit(1).font(.headline)
+        let canDropOnAncestors = !model.readOnly && model.query.section == .files
+        return HStack(spacing: 6) {
+            DriveBreadcrumbDropSegment(
+                title: model.readOnly ? "Shared copy" : location,
+                targetFolder: nil,
+                font: .headline,
+                isDropEnabled: canDropOnAncestors && (model.query.folder != nil || !model.query.term.isEmpty),
+                model: model
+            ) {
+                followBreadcrumb(nil)
+            }
             if !model.query.term.isEmpty {
                 Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                 Text(model.query.section == .files ? "Search results" : "Search in \(model.query.section.rawValue)").lineLimit(1)
@@ -792,7 +1036,15 @@ struct DriveWorkspace: View {
                 }
                 ForEach(chain.suffix(2)) { parent in
                     Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
-                    Button(parent.name) { followBreadcrumb(parent.id) }.lineLimit(1)
+                    DriveBreadcrumbDropSegment(
+                        title: parent.name,
+                        targetFolder: parent.id,
+                        font: .body,
+                        isDropEnabled: canDropOnAncestors,
+                        model: model
+                    ) {
+                        followBreadcrumb(parent.id)
+                    }
                 }
                 Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                 Text(folder.name).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
@@ -945,6 +1197,7 @@ struct DriveWorkspace: View {
         if model.account == nil { source = section.localSource }
         var path = BrowserPath(source: source)
         if model.readOnly { path.driveShareURI = session.path?.driveShareURI }
+        if let team = model.teamDrive { path.driveTeamSpaceURI = team.spaceURI }
         path.driveFolder = folder
         path.driveSelection = id
         path.driveSection = section.rawValue
@@ -954,6 +1207,93 @@ struct DriveWorkspace: View {
         } else {
             session.navigate(to: path)
         }
+    }
+}
+
+private struct DriveBreadcrumbDropSegment: View {
+    let title: String
+    let targetFolder: UUID?
+    let font: Font
+    let isDropEnabled: Bool
+    let model: DriveBrowser
+    let action: () -> Void
+    @State private var isInternalTargeted = false
+    @State private var isURLTargeted = false
+
+    private var isHighlighted: Bool {
+        isDropEnabled && (isInternalTargeted || isURLTargeted)
+    }
+
+    var body: some View {
+        Button(title, action: action)
+            .lineLimit(1)
+            .font(font)
+            .padding(.horizontal, isHighlighted ? 6 : 2)
+            .padding(.vertical, 2)
+            .background(
+                isHighlighted ? Color.driveAccentBlue.opacity(0.14) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(isHighlighted ? Color.driveAccentBlue : Color.clear, lineWidth: 1.5)
+            )
+            .dropDestination(for: DriveDrag.self) { payloads, _ in
+                guard isDropEnabled, let payload = payloads.first,
+                      payload.windowID == model.windowID else { return false }
+                if let targetFolder, payload.ids.contains(targetFolder) { return false }
+                model.moveItems(payload.ids, into: targetFolder)
+                return true
+            } isTargeted: { targeted in
+                isInternalTargeted = targeted && isDropEnabled
+            }
+            .dropDestination(for: URL.self) { urls, _ in
+                guard isDropEnabled, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+                model.importFiles(urls, intoFolder: targetFolder, allowFromAnySection: true)
+                return true
+            } isTargeted: { targeted in
+                isURLTargeted = targeted && isDropEnabled
+            }
+    }
+}
+
+/// Crisp 1px vertical hairline divider with a 7pt drag target for resizing the right inspector pane.
+private struct DriveInspectorDivider: View {
+    @Binding var inspectorWidth: CGFloat
+    let minWidth: CGFloat
+    let maxWidth: CGFloat
+    @State private var dragStartWidth: CGFloat?
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(.separator)
+                .frame(width: 1)
+                .accessibilityHidden(true)
+            Color.clear
+                .frame(width: 7)
+                .contentShape(.rect)
+                .onHover { hovering in
+                    if hovering {
+                        NSCursor.resizeLeftRight.push()
+                    } else {
+                        NSCursor.pop()
+                    }
+                }
+                .gesture(
+                    DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                        .onChanged { value in
+                            if dragStartWidth == nil { dragStartWidth = inspectorWidth }
+                            let base = dragStartWidth ?? inspectorWidth
+                            let proposed = base - value.translation.width
+                            inspectorWidth = DriveInspectorLayout.clampWidth(proposed, maxAllowed: maxWidth)
+                        }
+                        .onEnded { _ in
+                            dragStartWidth = nil
+                        }
+                )
+        }
+        .frame(width: 1)
     }
 }
 

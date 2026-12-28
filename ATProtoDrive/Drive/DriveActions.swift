@@ -101,7 +101,7 @@ extension DriveWorkspace {
                         Button("Add Version…", systemImage: "arrow.up.doc") { model.selection = ids; chooseFiles(replacing: single.id) }
                         Button("Version History…", systemImage: "clock.arrow.circlepath") {
                             model.selection = ids
-                            model.dialog = .versions(single)
+                            model.openVersionHistory(single)
                         }
                     }
                 }
@@ -137,7 +137,7 @@ extension DriveWorkspace {
                     model.toggleStars()
                 }
                 if let single {
-                    Button("Rename…", systemImage: "pencil") { model.selection = ids; model.dialog = .rename(single) }
+                    Button("Rename", systemImage: "pencil") { model.selection = ids; model.beginInlineRename(single, surface: .canvas) }
                 }
                 if model.canAdd {
                     Button("New Folder with Selection…", systemImage: "folder.badge.plus") { model.prepareGroup(ids) }

@@ -187,3 +187,133 @@ struct DriveTextChanges: Sendable {
             .elementsEqual(current.unicodeScalars.lazy.filter { !$0.properties.isWhitespace })
     }
 }
+
+enum DriveByteDelta {
+    static func format(_ delta: Int64) -> String {
+        if delta == 0 { return "0 B" }
+        let sign = delta > 0 ? "+" : "−"
+        let magnitude = delta == Int64.min ? Int64.max : abs(delta)
+        if magnitude < 1_000 {
+            return "\(sign)\(magnitude) B"
+        }
+        let formatted = ByteCountFormatter.string(fromByteCount: magnitude, countStyle: .file)
+        return "\(sign)\(formatted)"
+    }
+}
+
+/// Synchronized side-by-side line diff bounded to `DriveItem.canEditText` (<= 4 MB).
+struct DriveSideBySideDiff: Sendable {
+    static let maximumBytes = 4 * 1024 * 1024
+    private static let maximumLines = 4_096
+    private static let maximumLineScalars = 4_096
+
+    struct Row: Identifiable, Equatable, Sendable {
+        let id: Int
+        let leftLine: Int?
+        let leftText: String?
+        let leftRemoved: Bool
+        let rightLine: Int?
+        let rightText: String?
+        let rightAdded: Bool
+
+        var changed: Bool { leftRemoved || rightAdded }
+    }
+
+    let rows: [Row]
+    let insertions: Int
+    let removals: Int
+    let changedRowIDs: [Int]
+
+    private static func splitLines(_ text: String) throws -> [String] {
+        guard text.utf8.count <= maximumBytes else { throw DriveTextChanges.Failure.tooComplex }
+        if text.isEmpty { return [] }
+        var lines = [String]()
+        var start = text.startIndex
+        for index in text.indices where text[index].isNewline {
+            let line = String(text[start..<index])
+            guard lines.count < maximumLines, line.unicodeScalars.count <= maximumLineScalars else {
+                throw DriveTextChanges.Failure.tooComplex
+            }
+            lines.append(line)
+            start = text.index(after: index)
+        }
+        if start < text.endIndex {
+            let tail = String(text[start..<text.endIndex])
+            guard lines.count < maximumLines, tail.unicodeScalars.count <= maximumLineScalars else {
+                throw DriveTextChanges.Failure.tooComplex
+            }
+            lines.append(tail)
+        }
+        return lines
+    }
+
+    init(left: String, right: String) throws {
+        let oldLines = try Self.splitLines(left)
+        let newLines = try Self.splitLines(right)
+        let diff = newLines.difference(from: oldLines)
+        var removed = Set<Int>()
+        var added = Set<Int>()
+        for change in diff {
+            switch change {
+            case .insert(let offset, _, _): added.insert(offset)
+            case .remove(let offset, _, _): removed.insert(offset)
+            }
+        }
+
+        var rows = [Row]()
+        var changedRowIDs = [Int]()
+        var l = 0
+        var r = 0
+
+        while l < oldLines.count || r < newLines.count {
+            try Task.checkCancellation()
+            var removedBlock = [(Int, String)]()
+            while l < oldLines.count && removed.contains(l) {
+                removedBlock.append((l + 1, oldLines[l]))
+                l += 1
+            }
+            var addedBlock = [(Int, String)]()
+            while r < newLines.count && added.contains(r) {
+                addedBlock.append((r + 1, newLines[r]))
+                r += 1
+            }
+            if !removedBlock.isEmpty || !addedBlock.isEmpty {
+                let count = max(removedBlock.count, addedBlock.count)
+                for idx in 0..<count {
+                    let leftEntry = idx < removedBlock.count ? removedBlock[idx] : nil
+                    let rightEntry = idx < addedBlock.count ? addedBlock[idx] : nil
+                    let rowID = rows.count
+                    if idx == 0 { changedRowIDs.append(rowID) }
+                    rows.append(Row(
+                        id: rowID,
+                        leftLine: leftEntry?.0,
+                        leftText: leftEntry?.1,
+                        leftRemoved: leftEntry != nil,
+                        rightLine: rightEntry?.0,
+                        rightText: rightEntry?.1,
+                        rightAdded: rightEntry != nil
+                    ))
+                }
+            } else if l < oldLines.count && r < newLines.count {
+                rows.append(Row(
+                    id: rows.count,
+                    leftLine: l + 1,
+                    leftText: oldLines[l],
+                    leftRemoved: false,
+                    rightLine: r + 1,
+                    rightText: newLines[r],
+                    rightAdded: false
+                ))
+                l += 1
+                r += 1
+            } else {
+                break
+            }
+        }
+
+        self.rows = rows
+        self.insertions = added.count
+        self.removals = removed.count
+        self.changedRowIDs = changedRowIDs
+    }
+}

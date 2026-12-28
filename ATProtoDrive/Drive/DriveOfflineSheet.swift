@@ -13,7 +13,7 @@ struct DriveOfflineSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label(model.offlineConflict ? "Resolve changes" : "My Drive on this Mac",
+            Label(model.offlineConflict ? "Resolve sync conflicts" : "My Drive on this Mac",
                   systemImage: model.offlineConflict ? "exclamationmark.icloud" : "internaldrive")
                 .font(.title2.bold())
             Text(model.account?.handle ?? "").foregroundStyle(.secondary)
@@ -28,7 +28,7 @@ struct DriveOfflineSheet: View {
                     HStack {
                         cancel
                         Spacer()
-                        Button("Keep Both Copies") { model.sync(preserve: true) }
+                        Button("Preserve Library in On My Mac") { model.sync(preserve: true) }
                             .buttonStyle(.borderedProminent)
                     }
                 } else {
@@ -130,14 +130,24 @@ struct DriveOfflineSheet: View {
             cancel
                 .disabled(model.busy != nil)
             Spacer()
+            Button("Preserve Library in On My Mac") { model.sync(preserve: true) }
+                .disabled(model.busy != nil)
+            Button("Compare Side by Side…") { model.openOfflineConflicts() }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.busy != nil)
         }
     }
 
     private func conflictRow(_ conflict: DriveConflictItem) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
-                Image(systemName: conflict.isFolder ? "folder" : "doc")
-                    .foregroundStyle(.secondary)
+                if conflict.isFolder {
+                    Image(systemName: "folder.fill")
+                        .foregroundStyle(.cyan.gradient)
+                } else {
+                    Image(systemName: "doc")
+                        .foregroundStyle(.secondary)
+                }
                 Text(conflict.displayName)
                     .font(.headline)
                     .lineLimit(1)

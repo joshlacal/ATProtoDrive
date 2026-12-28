@@ -46,6 +46,7 @@ struct DriveRecoveryView: View {
     @State private var backups = [DriveBackupShelf.Entry]()
     @State private var listingProblem: String?
     @State private var problem: String?
+    @State private var isDropTargeted = false
 
     var body: some View {
         Group {
@@ -55,14 +56,19 @@ struct DriveRecoveryView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
                         HStack(spacing: 16) {
-                            Image(systemName: "lock.shield.fill").font(.system(size: 44)).foregroundStyle(.tint)
-                            VStack(alignment: .leading, spacing: 5) {
-                                Text("Encrypted Backups").font(.title.bold())
+                            Image(systemName: "lock.shield.fill")
+                                .font(.system(size: 40))
+                                .foregroundStyle(.indigo.gradient)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Encrypted Backups")
+                                    .font(.title2.bold())
                                 Text("Recover files on any Mac with a backup and its Labyrinth recovery code.")
+                                    .font(.callout)
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        HStack(spacing: 12) {
+
+                        HStack(spacing: 10) {
                             Button("Back Up Local Files…", systemImage: "lock.doc") {
                                 Task {
                                     do {
@@ -70,7 +76,8 @@ struct DriveRecoveryView: View {
                                         creating = try await BackupRequest(source: .drive(library.disk.load(), library.disk))
                                     } catch { problem = DriveBrowser.describe(error) }
                                 }
-                            }.buttonStyle(.borderedProminent)
+                            }
+                            .buttonStyle(.borderedProminent)
                             Button("Back Up from Finder…", systemImage: "folder.badge.plus") {
                                 let panel = NSOpenPanel()
                                 panel.canChooseFiles = true
@@ -84,10 +91,13 @@ struct DriveRecoveryView: View {
                                     creating = BackupRequest(source: .finder(panel.urls))
                                 }
                             }
-                            Button("Verify or Restore…", systemImage: "arrow.counterclockwise") { recovering = RecoveryRequest(url: nil) }
+                            Button("Verify or Restore…", systemImage: "arrow.counterclockwise") {
+                                recovering = RecoveryRequest(url: nil)
+                            }
                         }
-                        Text("Drive backups contain file contents, version history, folders and Trash. To back up cloud files, open My Drive and choose Backups.")
-                            .fixedSize(horizontal: false, vertical: true)
+
+                        dropVerifyStage
+
                         HStack(spacing: 20) {
                             Button("Practice Restore…", systemImage: "checkmark.shield") {
                                 recovering = RecoveryRequest(url: DriveRecoveryResources.practice)
@@ -99,34 +109,25 @@ struct DriveRecoveryView: View {
                             }
                         }
                         .buttonStyle(.link)
-                        if let problem { Text(problem).foregroundStyle(.red) }
+
+                        if let problem {
+                            Text(problem)
+                                .font(.callout)
+                                .foregroundStyle(.red)
+                        }
+
                         Divider()
                         localBackups
                         Divider()
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text("Local Repository Backups").font(.title3.bold())
-                            Text("These packages are unencrypted. They contain records and may omit referenced files. Export an encrypted copy before moving one off this Mac.")
-                                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
-                        if store.packages.isEmpty {
-                            Text("No repository backups on this Mac.").foregroundStyle(.secondary)
-                        }
-                        ForEach(store.packages) { package in
-                            HStack {
-                                Image(systemName: "externaldrive").foregroundStyle(.secondary)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(package.manifest.handle ?? package.manifest.did).fontWeight(.medium).lineLimit(1)
-                                    Text(package.manifest.createdAt.formatted()).foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button("Browse") { browsing = package }
-                                Button("Encrypt Copy…", systemImage: "lock") { exporting = package }
-                            }
-                            Divider()
-                        }
+                        localRepositoryBackups
                     }
                     .padding(28)
-                    .frame(maxWidth: 760, alignment: .leading)
+                    .frame(maxWidth: 780, alignment: .leading)
+                }
+                .dropDestination(for: URL.self) { urls, _ in
+                    handleDroppedArchive(urls)
+                } isTargeted: { targeted in
+                    isDropTargeted = targeted
                 }
             }
         }
@@ -153,32 +154,209 @@ struct DriveRecoveryView: View {
         }
     }
 
+    private var dropVerifyStage: some View {
+        HStack(spacing: 14) {
+            Image(systemName: isDropTargeted ? "lock.open.fill" : "arrow.down.doc.fill")
+                .font(.title2)
+                .foregroundStyle(.indigo.gradient)
+                .frame(width: 28)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(isDropTargeted ? "Release to verify .atdlock archive" : "Drop an .atdlock archive to verify integrity offline")
+                    .font(.body.weight(.medium))
+                Text("Drive backups include file contents, version history, folders, and Trash. Verification runs locally without sign-in.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            isDropTargeted ? Color.indigo.opacity(0.12) : Color.secondary.opacity(0.08),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(
+                    isDropTargeted ? Color.indigo : Color.indigo.opacity(0.38),
+                    style: StrokeStyle(lineWidth: isDropTargeted ? 2 : 1, dash: [6])
+                )
+        }
+        .animation(.easeInOut(duration: 0.15), value: isDropTargeted)
+        .dropDestination(for: URL.self) { urls, _ in
+            handleDroppedArchive(urls)
+        } isTargeted: { targeted in
+            isDropTargeted = targeted
+        }
+    }
+
+    private func handleDroppedArchive(_ urls: [URL]) -> Bool {
+        guard let url = urls.first(where: { DriveArchive.OpenFile($0) != nil }) else {
+            return false
+        }
+        problem = nil
+        recovering = RecoveryRequest(url: url)
+        return true
+    }
+
     private var localBackups: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(library.isSample ? "Backups in Temporary Library" : "Backups on This Mac")
-                    .font(.title3.bold())
+                    .font(.headline)
                 Spacer()
                 Button("Refresh", systemImage: "arrow.clockwise") { library.backupsChanged() }
-                    .labelStyle(.iconOnly).buttonStyle(.borderless)
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
             }
             Text("Choose Other Locations when saving to keep an encrypted copy here. Keep a second copy on another device in case you lose this Mac.")
-                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-            if let listingProblem { Text(listingProblem).foregroundStyle(.red) }
-            ForEach(backups) { entry in
-                HStack(spacing: 12) {
-                    Image(systemName: "lock.doc.fill").font(.title2).foregroundStyle(.tint)
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(entry.url.lastPathComponent).fontWeight(.medium).lineLimit(1).truncationMode(.middle)
-                        Text(entry.modified.formatted() + "  ·  " + ByteCountFormatter.string(fromByteCount: entry.size, countStyle: .file))
-                            .foregroundStyle(.secondary)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let listingProblem {
+                Text(listingProblem)
+                    .font(.callout)
+                    .foregroundStyle(.red)
+            }
+
+            if backups.isEmpty && listingProblem == nil {
+                Text("No saved .atdlock backups in this folder yet.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(backups.enumerated()), id: \.element.id) { index, entry in
+                        HStack(spacing: 12) {
+                            Image(systemName: "lock.doc.fill")
+                                .font(.title2)
+                                .foregroundStyle(.indigo.gradient)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(entry.url.lastPathComponent)
+                                    .font(.body.weight(.medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                HStack(spacing: 8) {
+                                    Text(entry.modified.formatted(date: .abbreviated, time: .shortened))
+                                    Text("·")
+                                    Text(ByteCountFormatter.string(fromByteCount: entry.size, countStyle: .file))
+                                    if let verification = entry.verification {
+                                        let unit = verification.kind == .drive ? "item" : "record"
+                                        Text("·")
+                                        Label(
+                                            "Verified \(verification.verifiedAt.formatted(.relative(presentation: .named))) · \(verification.itemCount) \(unit)\(verification.itemCount == 1 ? "" : "s")",
+                                            systemImage: "checkmark.circle.fill"
+                                        )
+                                        .foregroundStyle(.green)
+                                    }
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                            }
+                            Spacer(minLength: 10)
+                            Button("Reveal in Finder", systemImage: "folder") {
+                                NSWorkspace.shared.activateFileViewerSelecting([entry.url])
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .help("Reveal in Finder")
+                            Button("Verify or Restore…") {
+                                recovering = RecoveryRequest(url: entry.url)
+                            }
+                            .controlSize(.small)
+                        }
+                        .padding(.vertical, 10)
+
+                        if index < backups.count - 1 {
+                            Divider()
+                        }
                     }
-                    Spacer()
-                    Button("Reveal in Finder", systemImage: "folder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([entry.url])
+                }
+            }
+        }
+    }
+
+    private var localRepositoryBackups: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Local Repository Backups")
+                    .font(.headline)
+                Text("These packages are unencrypted. They contain records and may omit referenced files. Export an encrypted copy before moving one off this Mac.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if store.packages.isEmpty {
+                Text("No repository backups on this Mac.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 4)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(store.packages.enumerated()), id: \.element.id) { index, package in
+                        HStack(spacing: 12) {
+                            Image(systemName: package.manifest.isSpaceBackup ? "externaldrive" : "globe")
+                                .font(.title3)
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(package.manifest.displayTarget)
+                                    .font(.body.weight(.medium))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                HStack(spacing: 6) {
+                                    Text(package.manifest.did)
+                                        .font(.system(.caption, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Text("·")
+                                    Text(package.manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
+                                    Text("·")
+                                    Text("\(package.manifest.recordCount) \(package.manifest.recordCount == 1 ? "record" : "records")")
+                                    if let rev = package.manifest.commitRev, !rev.isEmpty {
+                                        Text("·")
+                                        Text("rev \(rev)")
+                                            .font(.system(.caption2, design: .monospaced))
+                                    }
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                            }
+                            Spacer(minLength: 10)
+                            Button("Inspect Offline") {
+                                browsing = package
+                            }
+                            .controlSize(.small)
+                            Menu {
+                                Button("Encrypt Copy…", systemImage: "lock") {
+                                    exporting = package
+                                }
+                                Button("Reveal in Finder", systemImage: "folder") {
+                                    store.revealInFinder(package: package)
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis.circle")
+                            }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
+                            .help("More actions")
+                        }
+                        .padding(.vertical, 10)
+
+                        if index < store.packages.count - 1 {
+                            Divider()
+                        }
                     }
-                    .labelStyle(.iconOnly).help("Reveal in Finder")
-                    Button("Verify or Restore…") { recovering = RecoveryRequest(url: entry.url) }
                 }
             }
         }

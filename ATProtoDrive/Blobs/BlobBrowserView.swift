@@ -131,8 +131,11 @@ public struct BlobBrowserView: View {
     @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
 
     @FocusState private var isSearchFocused: Bool
+    @AppStorage("ATProtoDrive.publicFilesShowContactSheet") private var showContactSheet = false
     @State private var restoredID: String?
     @State private var isCompact = false
+    @State private var selectionAnchor: String?
+    @State private var lastSelection: String?
     @State private var sortOrder: [KeyPathComparator<BlobTableItem>] = [
         KeyPathComparator(\.suggestedFilename, order: .forward)
     ]
@@ -159,17 +162,41 @@ public struct BlobBrowserView: View {
     }
 
     public var body: some View {
-        BrowserTableShell(state: store.loadState, retry: {
-            Task { await store.reload() }
-        }) { snapshot in
-            let surface = BlobBrowserPresentation.surface(blobs: snapshot.blobs, query: session.searchQuery)
-            let coverage = searchCoverage(snapshot)
-            let recovery = surface == .noMatches || surface == .emptyInventory ? coverage : nil
-            VStack(spacing: 0) {
-                verificationFilter
-                Divider()
-                browserContent(surface, coverage: coverage)
-                footer(surface: surface, recovery: recovery)
+        VStack(spacing: 0) {
+            PublicRepositoryToolbar(
+                session: session,
+                repository: store.repository,
+                destination: .files,
+                searchText: Binding(
+                    get: { session.publicFileSearch },
+                    set: updateSearch
+                ),
+                searchPrompt: "File name, CID or type",
+                isSearchFocused: $isSearchFocused,
+                onClearSearch: clearSearch
+            ) {
+                verificationMenu
+                sortMenu
+                Picker("Layout", selection: $showContactSheet) {
+                    Image(systemName: "list.bullet").tag(false).accessibilityLabel("List")
+                    Image(systemName: "square.grid.2x2").tag(true).accessibilityLabel("Contact Sheet")
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 68)
+                .help("Switch between List and Contact Sheet views")
+            }
+
+            BrowserTableShell(state: store.loadState, retry: {
+                Task { await store.reload() }
+            }) { snapshot in
+                let surface = BlobBrowserPresentation.surface(blobs: snapshot.blobs, query: session.searchQuery)
+                let coverage = searchCoverage(snapshot)
+                let recovery = surface == .noMatches || surface == .emptyInventory ? coverage : nil
+                VStack(spacing: 0) {
+                    browserContent(surface, coverage: coverage)
+                    footer(surface: surface, recovery: recovery)
+                }
             }
         }
         .onGeometryChange(for: Bool.self) { $0.size.width < 820 } action: { isCompact = $0 }
@@ -233,30 +260,89 @@ public struct BlobBrowserView: View {
         updateSearch(SearchQueryParser.settingVerification(filter, in: session.publicFileSearch))
     }
 
-    private var verificationFilter: some View {
+    private var verificationMenu: some View {
         let values = session.searchQuery.verificationValues
         let current = values.count == 1 ? values.first.flatMap(BlobVerificationFilter.init(rawValue:)) : nil
         let custom = !values.isEmpty && current == nil
-        let picker = Picker("Verification", selection: Binding(
-            get: { current?.rawValue ?? (custom ? "custom" : "") },
-            set: { filterByVerification(BlobVerificationFilter(rawValue: $0)) }
-        )) {
-            Text("Any").tag("")
-            ForEach(BlobVerificationFilter.allCases, id: \.self) { filter in
-                Text(filter.title).tag(filter.rawValue)
+        return Menu {
+            Picker("Verification", selection: Binding(
+                get: { current?.rawValue ?? (custom ? "custom" : "") },
+                set: { filterByVerification(BlobVerificationFilter(rawValue: $0)) }
+            )) {
+                Text("Any").tag("")
+                ForEach(BlobVerificationFilter.allCases, id: \.self) { filter in
+                    Text(filter.title).tag(filter.rawValue)
+                }
+                if custom { Text("Custom").tag("custom").disabled(true) }
             }
-            if custom { Text("Custom").tag("custom").disabled(true) }
+        } label: {
+            Label(
+                current?.title ?? (custom ? "Custom" : "Filter"),
+                systemImage: values.isEmpty ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill"
+            )
+            .font(.callout)
         }
-        .pickerStyle(.menu)
-        return ViewThatFits(in: .horizontal) {
-            picker.fixedSize()
-            picker.labelsHidden()
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
         .help("Filter by hash checks from previews and downloads. Filtering does not download files.")
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
-        .background(.bar)
+    }
+
+    private var sortMenu: some View {
+        let currentField = session.sort.field.lowercased()
+        return Menu {
+            Picker("Sort by", selection: Binding(
+                get: { normalizedSortField(currentField) },
+                set: { applySortField($0) }
+            )) {
+                Text("Suggested Name").tag("suggested name")
+                Text("CID").tag("cid")
+                Text("MIME Type").tag("mime")
+                Text("Declared Size").tag("size")
+                Text("References").tag("references")
+                Text("Verification").tag("verification")
+            }
+            Divider()
+            Button(
+                session.sort.ascending ? "Sort Descending" : "Sort Ascending",
+                systemImage: session.sort.ascending ? "arrow.down" : "arrow.up"
+            ) {
+                let ascending = !session.sort.ascending
+                session.sort = BrowserSort(field: normalizedSortField(currentField), ascending: ascending)
+                syncSortOrder(field: normalizedSortField(currentField), ascending: ascending)
+            }
+        } label: {
+            Label("Sort", systemImage: "arrow.up.arrow.down")
+                .font(.callout)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .help("Sort public files")
+    }
+
+    private func normalizedSortField(_ field: String) -> String {
+        switch field {
+        case "cid", "mime", "size", "references", "verification": field
+        case "mime type": "mime"
+        case "reference count": "references"
+        default: "suggested name"
+        }
+    }
+
+    private func applySortField(_ field: String) {
+        session.sort = BrowserSort(field: field, ascending: session.sort.ascending)
+        syncSortOrder(field: field, ascending: session.sort.ascending)
+    }
+
+    private func syncSortOrder(field: String, ascending: Bool) {
+        let order: SortOrder = ascending ? .forward : .reverse
+        switch field {
+        case "cid": sortOrder = [KeyPathComparator(\.cid, order: order)]
+        case "mime": sortOrder = [KeyPathComparator(\.mimeType, order: order)]
+        case "size": sortOrder = [KeyPathComparator(\.sizeSortValue, order: order)]
+        case "references": sortOrder = [KeyPathComparator(\.referenceCount, order: order)]
+        case "verification": sortOrder = [KeyPathComparator(\.verification, order: order)]
+        default: sortOrder = [KeyPathComparator(\.suggestedFilename, order: order)]
+        }
     }
 
     @ViewBuilder
@@ -301,9 +387,13 @@ public struct BlobBrowserView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         case .rows(let rows):
-            ScrollViewReader { scroll in
-                fileTable(rows).onChange(of: restoredID, initial: true) { _, id in
-                    if let id, session.selectedItemIDs.contains(id) { scroll.scrollTo(id) }
+            if showContactSheet {
+                contactSheet(rows)
+            } else {
+                ScrollViewReader { scroll in
+                    fileTable(rows).onChange(of: restoredID, initial: true) { _, id in
+                        if let id, session.selectedItemIDs.contains(id) { scroll.scrollTo(id) }
+                    }
                 }
             }
         }
@@ -335,24 +425,28 @@ public struct BlobBrowserView: View {
         let sorted = rows.sorted(by: session.sort)
         return Table(sorted, selection: selectionBinding(items: rows), sortOrder: $sortOrder) {
             TableColumn("Suggested Name", value: \.suggestedFilename) { item in
-                Label {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(item.suggestedFilename)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        if isCompact {
-                            Text(item.compactDetails(verifiedSize: store.verifiedSize(for: item.blob.locator)))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Text(item.referenceSummary)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                draggableBlob(item.blob) {
+                    Label {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(item.suggestedFilename)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if isCompact {
+                                Text(item.compactDetails(verifiedSize: store.verifiedSize(for: item.blob.locator)))
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                                Text(item.referenceSummary)
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
+                            }
                         }
+                        .help(item.suggestedFilename)
+                        .frame(minHeight: isCompact ? 56 : 36)
+                    } icon: {
+                        Image(systemName: item.blob.fileSymbolName).foregroundStyle(.secondary)
                     }
-                    .help(item.suggestedFilename)
-                    .frame(minHeight: isCompact ? 56 : 36)
-                } icon: {
-                    Image(systemName: item.blob.fileSymbolName).foregroundStyle(.secondary)
                 }
             }
             if !isCompact {
@@ -373,11 +467,14 @@ public struct BlobBrowserView: View {
                 .width(min: 120, ideal: 140)
                 TableColumn("Declared Size", value: \.sizeSortValue) { item in
                     Text(item.declaredSizeLabel)
+                        .monospacedDigit()
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                         .foregroundStyle(item.blob.declaredSize == nil ? .secondary : .primary)
                 }
                 .width(min: 112, ideal: 120)
                 TableColumn("References", value: \.referenceCount) { item in
                     Text(item.referenceSummary)
+                        .monospacedDigit()
                         .foregroundStyle(item.blob.referenceIndexComplete ? .primary : .secondary)
                         .help(item.referenceCountLabel)
                 }
@@ -388,6 +485,7 @@ public struct BlobBrowserView: View {
                         if let size = item.verifiedSizeLabel(store.verifiedSize(for: item.blob.locator)) {
                             Text(size)
                                 .font(.caption)
+                                .monospacedDigit()
                                 .accessibilityLabel("Verified size: \(size)")
                         }
                     }
@@ -396,6 +494,7 @@ public struct BlobBrowserView: View {
                 .width(min: 110, ideal: 126)
             }
         }
+        .tableStyle(.inset(alternatesRowBackgrounds: false))
         .id(isCompact)
         .onKeyPress(keys: [.space], phases: .down) { key in
             guard key.modifiers.isEmpty, !isSearchFocused, isCurrentFilesView,
@@ -433,6 +532,220 @@ public struct BlobBrowserView: View {
             }
         } primaryAction: { selection in
             inspect(selection, in: rows)
+        }
+    }
+
+    private func contactSheet(_ rows: [BlobTableItem]) -> some View {
+        let sorted = rows.sorted(by: session.sort)
+        return GeometryReader { bounds in
+            let columns = max(1, Int((bounds.size.width - 20) / 158))
+            let sizing = GridItem(.flexible(minimum: 72, maximum: 226), spacing: 12)
+            ScrollViewReader { scroll in
+                ScrollView {
+                    LazyVGrid(columns: Array(repeating: sizing, count: columns), spacing: 12) {
+                        ForEach(sorted) { item in
+                            contactSheetTile(item, in: sorted)
+                        }
+                    }
+                    .padding(16)
+                }
+                .onChange(of: restoredID, initial: true) { _, id in
+                    if let id, session.selectedItemIDs.contains(id) {
+                        scroll.scrollTo(id)
+                    }
+                }
+                .focusable()
+                .onKeyPress(keys: [.space], phases: .down) { key in
+                    guard key.modifiers.isEmpty, !isSearchFocused, isCurrentFilesView,
+                          let blob = selectedSingleBlob, isPublicBlob(blob),
+                          !BlobPayloadService.isKnownDownloadOnlyFormat(mimeType: blob.mimeType) else { return .ignored }
+                    if !preview.dismissIfRequested(for: blob.locator) { previewBlob(blob) }
+                    return .handled
+                }
+                .onKeyPress(keys: [.upArrow, .downArrow, .leftArrow, .rightArrow]) { press in
+                    guard !isSearchFocused, !sorted.isEmpty,
+                          press.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }
+                    let delta = switch press.key {
+                    case .leftArrow: -1
+                    case .rightArrow: 1
+                    case .upArrow: -columns
+                    default: columns
+                    }
+                    let currentID = lastSelection ?? session.primarySelectionID
+                    let currentIdx = sorted.firstIndex { $0.id == currentID }
+                    let nextIdx = currentIdx.map { min(max(0, $0 + delta), sorted.count - 1) } ?? 0
+                    selectTile(sorted[nextIdx], in: sorted, extending: press.modifiers.contains(.shift))
+                    scroll.scrollTo(sorted[nextIdx].id)
+                    return .handled
+                }
+                .onExitCommand {
+                    replaceSelectionIfChanged([])
+                    selectionAnchor = nil
+                    lastSelection = nil
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func contactSheetTile(_ item: BlobTableItem, in sorted: [BlobTableItem]) -> some View {
+        let selected = session.selectedItemIDs.contains(item.id)
+        let verifiedSize = store.verifiedSize(for: item.blob.locator)
+        let displaySize = item.verifiedSizeLabel(verifiedSize) ?? item.declaredSizeLabel
+
+        return draggableBlob(item.blob) {
+            VStack(alignment: .leading, spacing: 8) {
+                ZStack(alignment: .topTrailing) {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(.quaternary.opacity(0.65))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 80)
+                        .overlay {
+                            PublicBlobThumbnailView(
+                                blob: item.blob,
+                                payloadService: payloadService,
+                                maxHeight: 72
+                            )
+                            .padding(4)
+                        }
+                    if case .hashVerified = item.blob.verification {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                            .padding(5)
+                            .accessibilityLabel("Hash verified")
+                    } else if case .failed = item.blob.verification {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .padding(5)
+                            .accessibilityLabel("Verification failed")
+                    }
+                }
+
+                Text(item.suggestedFilename)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 6) {
+                    Text(item.mimeType)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Text(displaySize)
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(12)
+            .background(
+                selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.06),
+                in: .rect(cornerRadius: 12)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 1)
+            )
+            .contentShape(.rect)
+            .onTapGesture(count: 2) {
+                inspect([item.id], in: sorted)
+            }
+            .onTapGesture {
+                let modifiers = NSEvent.modifierFlags
+                selectTile(
+                    item,
+                    in: sorted,
+                    extending: modifiers.contains(.shift),
+                    toggling: modifiers.contains(.command)
+                )
+            }
+            .help("\(item.suggestedFilename)\n\(item.cid)")
+            .contextMenu {
+                let isPublic = isPublicBlob(item.blob)
+                let isDownloadOnly = BlobPayloadService.isKnownDownloadOnlyFormat(mimeType: item.blob.mimeType)
+                if selected && session.selectedItemIDs.count > 1 {
+                    if transferQueue != nil {
+                        Button("Download \(session.selectedItemIDs.count) Files…", systemImage: "arrow.down.circle") {
+                            downloadSelection(session.selectedItemIDs)
+                        }
+                    }
+                    Button("Inspect \(session.selectedItemIDs.count) Files") {
+                        inspect(session.selectedItemIDs, in: sorted)
+                    }
+                } else {
+                    Button("Quick Look") {
+                        previewBlob(item.blob)
+                    }
+                    .disabled(!isPublic || isDownloadOnly || preview.pending == item.blob.locator || activeActionCID == item.blob.locator.cid)
+
+                    Button("Download…") {
+                        downloadBlob(item.blob)
+                    }
+                    .disabled(!isPublic)
+
+                    Divider()
+
+                    Button("Copy CID") { copyCID(item.cid) }
+                    Button("Inspect") { inspect([item.id], in: sorted) }
+                }
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(selected ? [.isSelected, .isButton] : .isButton)
+            .accessibilityAction { inspect([item.id], in: sorted) }
+            .id(item.id)
+        }
+    }
+
+    private func selectTile(
+        _ item: BlobTableItem,
+        in sorted: [BlobTableItem],
+        extending: Bool,
+        toggling: Bool = false
+    ) {
+        var nextIDs = session.selectedItemIDs
+        if toggling {
+            if nextIDs.insert(item.id).inserted {
+                selectionAnchor = item.id
+            } else {
+                nextIDs.remove(item.id)
+                selectionAnchor = nextIDs.first
+            }
+            lastSelection = selectionAnchor
+        } else if extending,
+                  let anchor = selectionAnchor,
+                  let start = sorted.firstIndex(where: { $0.id == anchor }),
+                  let end = sorted.firstIndex(where: { $0.id == item.id }) {
+            nextIDs = Set(sorted[min(start, end) ... max(start, end)].map(\.id))
+            lastSelection = item.id
+        } else {
+            nextIDs = [item.id]
+            selectionAnchor = item.id
+            lastSelection = item.id
+        }
+
+        let updated = BlobBrowserPresentation.updatedSelection(
+            currentSelectedReferences: session.selectedReferences,
+            repositoryScope: store.repository.scope,
+            visibleItems: sorted,
+            newSelectedIDs: nextIDs
+        )
+        replaceSelectionIfChanged(updated)
+    }
+
+    @ViewBuilder
+    private func draggableBlob<Content: View>(_ blob: BlobDescriptor, @ViewBuilder content: () -> Content) -> some View {
+        if isPublicBlob(blob) {
+            content()
+                .draggable(PublicBlobDragItem(blob: blob, payloadService: payloadService))
+        } else {
+            content()
         }
     }
 

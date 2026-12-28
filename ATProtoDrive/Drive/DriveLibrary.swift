@@ -37,6 +37,10 @@ final class DriveLibrary {
         return replica
     }
 
+    func replica(forTeamSpaceURI spaceURI: String) -> DriveReplica {
+        replica(for: TeamDriveMetadata.replicaKey(for: spaceURI))
+    }
+
     /// The account's drive, if it has been opened since the account last connected.
     func openDrive(for account: AccountStore.Account) -> (any DriveCloudStorage)? {
         guard let open = cloudDrives[account.id], open.client == ObjectIdentifier(account.client) else { return nil }
@@ -79,7 +83,6 @@ final class DriveLibrary {
     func setWaiting(_ until: Date?, for accountID: String?) { waiting[accountID ?? "local"] = until }
 
     func waits(_ accountID: String?) -> Date? { waiting[accountID ?? "local"] }
-
     func changed(_ accountID: String? = nil) {
         changes[accountID ?? "local", default: 0] += 1
     }

@@ -49,7 +49,7 @@ enum DriveArchive {
         case repository(BackupPackageSummary)
     }
 
-    enum Kind: String, Codable { case drive, repository }
+    enum Kind: String, Codable, Sendable { case drive, repository }
     private struct Descriptor: Codable {
         let kind: Kind
         let indexLength: Int
@@ -229,6 +229,51 @@ enum DriveArchive {
         await phase(.extracting)
         progress(0, current.byteCount)
         return try await DriveFiles.export(current, from: source, to: directory, progress: progress)
+    }
+
+    /// Decrypts a single verified archive file's current version into a private `0o700`
+    /// scratch directory for Quick Look preview. The caller owns cleanup of `directory`.
+    static func extractPreviewFile(_ url: URL, code: String, verified: Summary, itemID: UUID,
+                                   progress: DriveProgress = { _, _ in }) async throws -> (directory: URL, file: URL) {
+        guard verified.kind == .drive else { throw DriveError.invalidArchive }
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let (contents, identity) = try await read(url, code: code, service: BackupService(),
+                                                  expected: verified.identity, progress: progress)
+        guard case .drive(let catalog, let start) = contents,
+              let item = catalog.items[itemID], !item.isFolder, let version = item.current else {
+            throw DriveError.missing
+        }
+        guard version.size <= DriveFormat.maximumQuickLookBytes else { throw DriveError.previewTooLarge }
+        try version.validate()
+        let file = try DiskDriveStorage.openRegularFile(url)
+        defer { try? file.close() }
+        let reader = try LabyrinthFrames.Reader(file: file, code: code)
+        guard identity.starts(with: reader.header) else { throw DriveError.fileChanged }
+        let source = try ArchivedBlocks(reader: reader, start: start, catalog: catalog)
+        let directory = try scratchDirectory()
+        do {
+            let outputURL = directory.appendingPathComponent(item.name)
+            let fd = open(outputURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else { throw DriveError.cannotWrite }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? handle.close() }
+            var done: Int64 = 0
+            progress(0, version.size)
+            for block in try await source.parts(of: version) {
+                try Task.checkCancellation()
+                let data = try await source.verified(block)
+                try handle.write(contentsOf: data)
+                done += Int64(data.count)
+                progress(done, version.size)
+            }
+            try handle.close()
+            try? FileManager.default.setAttributes([.modificationDate: version.date], ofItemAtPath: outputURL.path)
+            return (directory: directory, file: outputURL)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
     }
 
     private actor ArchivedBlocks: DriveReadable {

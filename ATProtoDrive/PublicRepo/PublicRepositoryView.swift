@@ -97,6 +97,46 @@ public enum PublicRepositoryOpenCoordinator {
         return true
     }
 
+    @discardableResult
+    public static func openBlob(
+        cid: String,
+        in scope: RepositoryScope,
+        store: PublicRepositoryStore,
+        session: BrowserSession
+    ) async -> Bool {
+        guard let description = store.state.snapshot,
+              description.repository.scope == scope else { return false }
+        let originalSource = session.selectedSource ?? .openedPublicRepository(did: description.repository.did)
+        let targetSource: BrowserSource
+        if case .account(let did, _) = originalSource {
+            targetSource = .account(did: did, destination: .publicBlobs)
+        } else {
+            targetSource = originalSource
+        }
+        let targetPath = BrowserPath(
+            source: targetSource,
+            components: [.repository(scope)],
+            repositoryDestination: .files
+        )
+        session.navigate(to: targetPath)
+
+        guard let blobStore = store.blobStore(for: scope) else { return false }
+        if case .idle = blobStore.loadState {
+            await blobStore.reload()
+        }
+        guard !Task.isCancelled,
+              session.path == targetPath,
+              store.state.snapshot?.repository.scope == scope else { return false }
+
+        let locator = BlobLocator(scope: scope, cid: cid)
+        if let blob = blobStore.blob(for: locator), !session.searchQuery.matches(blob: blob) {
+            session.searchPublicFiles("")
+        }
+        session.replaceSelection(with: [.blob(locator)])
+        session.isInspectorPresented = true
+        return blobStore.blob(for: locator) != nil
+    }
+
     public static func restorePreviousTarget(
         _ previousTarget: RepositoryTarget?,
         store: PublicRepositoryStore,
@@ -195,7 +235,7 @@ public struct PublicRepositoryHeaderView: View {
                     Text(repository.handle ?? repository.did)
                         .font(.headline)
                     Text(repository.did)
-                        .font(.caption)
+                        .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                 }
@@ -283,17 +323,25 @@ public struct PublicRepositoryView: View {
         }) { description in
             let canWrite = writableAccount(for: description.repository) != nil
             VStack(spacing: 0) {
-                BrowserBreadcrumbView(session: session, repository: description.repository)
-
-                PublicRepositoryHeaderView(
+                PublicRepositoryToolbar(
+                    session: session,
                     repository: description.repository,
-                    onNewRecord: canWrite ? {
-                        createSheetContext = CreateRecordContext(
-                            repository: description.repository,
-                            defaultCollection: nil
-                        )
-                    } : nil
-                )
+                    destination: .records
+                ) {
+                    if canWrite {
+                        Button {
+                            createSheetContext = CreateRecordContext(
+                                repository: description.repository,
+                                defaultCollection: nil
+                            )
+                        } label: {
+                            Label("New Record", systemImage: "plus")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .help("Create a new record in this public repository")
+                    }
+                }
 
                 let rows = PublicRepositoryPresentation.collections(description)
                 Table(rows, selection: Binding(
@@ -307,9 +355,9 @@ public struct PublicRepositoryView: View {
                     }
                 )) {
                     TableColumn("Collection") { row in
-                        HStack {
-                            Image(systemName: "folder")
-                                .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder.fill")
+                                .foregroundStyle(.cyan.gradient)
                             Text(row.title)
                                 .fontWeight(row.title != row.nsid ? .medium : .regular)
                         }
@@ -317,7 +365,7 @@ public struct PublicRepositoryView: View {
                     TableColumn("NSID") { row in
                         Text(row.nsid)
                             .foregroundStyle(.secondary)
-                            .font(.system(.body, design: .monospaced))
+                            .font(.system(.caption, design: .monospaced))
                     }
                     TableColumn("Action") { row in
                         Button("Open") {
@@ -333,6 +381,7 @@ public struct PublicRepositoryView: View {
                     }
                     .width(min: 60, ideal: 70, max: 80)
                 }
+                .tableStyle(.inset(alternatesRowBackgrounds: false))
                 .contextMenu(forSelectionType: String.self) { selection in
                     if let selectedID = selection.first,
                        let row = rows.first(where: { $0.id == selectedID }) {

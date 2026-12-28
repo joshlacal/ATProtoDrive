@@ -2,6 +2,7 @@ import SwiftUI
 
 extension EnvironmentValues {
     @Entry var publicBlobPayloadService = BlobPayloadService()
+    @Entry var publicBlobThumbnailCache = PublicBlobThumbnailCache()
 }
 
 public struct MainWindowView: View {
@@ -47,7 +48,21 @@ public struct MainWindowView: View {
 
     private var inspectorContent: some View {
         Group {
-            if let locator = session.inspectedFile,
+            if case .account(_, .spaces) = session.selectedSource {
+                if let inspection = session.inspectedSpaceRecord {
+                    RecordInspectorView(
+                        record: inspection.record,
+                        commit: inspection.commit,
+                        space: inspection.space,
+                        repo: inspection.repo,
+                        account: inspection.account,
+                        model: inspection.model
+                    )
+                    .id(inspection.record.id)
+                } else {
+                    RecordInspectorView(record: nil)
+                }
+            } else if let locator = session.inspectedFile,
                let store = publicRepositoryStore.blobStore(for: locator.scope),
                let blob = store.blob(for: locator) {
                 FileReferenceInspector(
@@ -63,7 +78,18 @@ public struct MainWindowView: View {
                     primaryRecord: session.primarySelection.flatMap(publicRepositoryStore.record(for:)),
                     referenceScanComplete: session.currentRepositoryScope.flatMap {
                         publicRepositoryStore.blobStore(for: $0)
-                    }?.snapshot.referenceScanComplete ?? false
+                    }?.snapshot.referenceScanComplete ?? false,
+                    onOpenBlob: { cid in
+                        guard let scope = session.currentRepositoryScope else { return }
+                        Task {
+                            await PublicRepositoryOpenCoordinator.openBlob(
+                                cid: cid,
+                                in: scope,
+                                store: publicRepositoryStore,
+                                session: session
+                            )
+                        }
+                    }
                 )
             }
         }
@@ -89,7 +115,7 @@ private struct FileReferenceInspector: View {
             target = Target(id: record)
         }
         .sheet(item: $target) { link in
-            ReferencedRecordSheet(locator: link.id, store: store) {
+            ReferencedRecordSheet(locator: link.id, store: store, openCollection: {
                 target = nil
                 Task {
                     guard session.currentRepositoryScope == link.id.scope,
@@ -101,7 +127,17 @@ private struct FileReferenceInspector: View {
                         session.replaceSelection(with: [.record(link.id)])
                     }
                 }
-            }
+            }, openBlob: { cid in
+                target = nil
+                Task {
+                    await PublicRepositoryOpenCoordinator.openBlob(
+                        cid: cid,
+                        in: link.id.scope,
+                        store: store,
+                        session: session
+                    )
+                }
+            })
         }
     }
 }
@@ -110,6 +146,7 @@ private struct ReferencedRecordSheet: View {
     let locator: RecordLocator
     let store: PublicRepositoryStore
     let openCollection: () -> Void
+    let openBlob: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var row: RecordRow?
     @State private var failure: BrowserFailure?
@@ -130,7 +167,8 @@ private struct ReferencedRecordSheet: View {
                 if let row {
                     BrowserInspectorView(
                         reference: .record(locator), record: row,
-                        referenceScanComplete: store.blobStore(for: locator.scope)?.snapshot.referenceScanComplete ?? false
+                        referenceScanComplete: store.blobStore(for: locator.scope)?.snapshot.referenceScanComplete ?? false,
+                        onOpenBlob: openBlob
                     )
                 } else if let failure {
                     ContentUnavailableView {

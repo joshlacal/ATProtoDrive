@@ -11,11 +11,13 @@ public struct SpacesBrowserView: View {
     public let accountDID: String
     @Binding public var pendingOpenSpaceURI: String?
     public let refreshToken: Int
+    public let session: BrowserSession?
 
     @Environment(AccountStore.self) private var accountStore
     @State private var selectedSpaceID: SpaceItem.ID?
     @State private var selectedRepo: RepoEntry?
     @State private var searchText: String = ""
+    @FocusState private var isSearchFocused: Bool
     @State private var showingCreateSpace = false
     @State private var showingOpenSpace = false
     @State private var spaceToDelete: SpaceItem?
@@ -24,11 +26,13 @@ public struct SpacesBrowserView: View {
     public init(
         accountDID: String,
         pendingOpenSpaceURI: Binding<String?> = .constant(nil),
-        refreshToken: Int = 0
+        refreshToken: Int = 0,
+        session: BrowserSession? = nil
     ) {
         self.accountDID = accountDID
         self._pendingOpenSpaceURI = pendingOpenSpaceURI
         self.refreshToken = refreshToken
+        self.session = session
     }
 
     public var body: some View {
@@ -39,30 +43,77 @@ public struct SpacesBrowserView: View {
                 model.spaces.first(where: { $0.id == id })
             }
 
-            HSplitView {
-                spacesListPane(account: account, model: model, filteredSpaces: filteredSpaces)
-                    .frame(minWidth: 250, idealWidth: 290, maxWidth: 380, maxHeight: .infinity)
+            VStack(spacing: 0) {
+                spacesToolbar(
+                    account: account,
+                    model: model,
+                    selectedSpace: selectedSpace,
+                    selectedRepo: selectedRepo
+                )
 
-                spaceDetailPane(account: account, selectedSpace: selectedSpace)
-                    .frame(minWidth: 460, maxWidth: .infinity, maxHeight: .infinity)
+                Divider()
+
+                if let selectedSpace {
+                    if let activeRepo = selectedRepo {
+                        RecordTableView(
+                            space: selectedSpace,
+                            repo: activeRepo,
+                            account: account,
+                            refreshToken: refreshToken,
+                            session: session,
+                            onBack: nil
+                        )
+                        .id("\(selectedSpace.id)-\(activeRepo.did)")
+                    } else {
+                        SpaceDetailView(
+                            space: selectedSpace,
+                            account: account,
+                            selectedRepo: $selectedRepo,
+                            refreshToken: refreshToken
+                        ) {
+                            selectedSpaceID = nil
+                            selectedRepo = nil
+                            session?.inspectedSpaceRecord = nil
+                        }
+                        .id(selectedSpace.id)
+                    }
+                } else {
+                    spacesListContent(
+                        account: account,
+                        model: model,
+                        filteredSpaces: filteredSpaces
+                    )
+                }
             }
-            .navigationTitle("Spaces")
+            .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color(NSColor.windowBackgroundColor))
+            .navigationTitle(selectedSpace?.skey ?? "Spaces")
             .task(id: "\(account.id)-\(refreshToken)") {
                 await model.load(account: account)
-                applyPendingOrDefaultSelection(in: model.spaces)
+                reconcileSelection(in: model.spaces)
             }
             .onChange(of: accountDID) { _, _ in
                 selectedSpaceID = nil
                 selectedRepo = nil
                 searchText = ""
+                session?.inspectedSpaceRecord = nil
             }
             .onChange(of: selectedSpaceID) { oldValue, newValue in
                 if oldValue != newValue {
                     selectedRepo = nil
+                    session?.inspectedSpaceRecord = nil
+                }
+            }
+            .onChange(of: selectedRepo) { oldValue, newValue in
+                if oldValue != newValue, newValue == nil {
+                    session?.inspectedSpaceRecord = nil
                 }
             }
             .onChange(of: pendingOpenSpaceURI) { _, _ in
-                applyPendingOrDefaultSelection(in: model.spaces)
+                reconcileSelection(in: model.spaces)
+            }
+            .onDisappear {
+                session?.inspectedSpaceRecord = nil
             }
             .sheet(isPresented: $showingCreateSpace) {
                 CreateSpaceSheet(account: account) { createdRef in
@@ -71,6 +122,7 @@ public struct SpacesBrowserView: View {
                         if let createdItem = model.spaces.first(where: { $0.ref.uriString() == createdRef.uriString() }) {
                             selectedSpaceID = createdItem.id
                             selectedRepo = nil
+                            session?.inspectedSpaceRecord = nil
                         }
                     }
                 }
@@ -79,6 +131,7 @@ public struct SpacesBrowserView: View {
                 OpenSpaceSheet(account: account) { openedItem in
                     selectedSpaceID = openedItem.id
                     selectedRepo = nil
+                    session?.inspectedSpaceRecord = nil
                 }
             }
             .confirmationDialog(
@@ -94,8 +147,9 @@ public struct SpacesBrowserView: View {
                         do {
                             try await model.deleteSpace(space: space, account: account)
                             if selectedSpaceID == space.id {
-                                selectedSpaceID = model.spaces.first?.id
+                                selectedSpaceID = nil
                                 selectedRepo = nil
+                                session?.inspectedSpaceRecord = nil
                             }
                         } catch {
                             actionError = error.localizedDescription
@@ -140,95 +194,168 @@ public struct SpacesBrowserView: View {
         }
     }
 
-    private func applyPendingOrDefaultSelection(in spaces: [SpaceItem]) {
+    private func reconcileSelection(in spaces: [SpaceItem]) {
         if let pendingURI = pendingOpenSpaceURI,
            let matched = spaces.first(where: { $0.ref.uriString() == pendingURI }) {
             selectedSpaceID = matched.id
             selectedRepo = nil
+            session?.inspectedSpaceRecord = nil
             pendingOpenSpaceURI = nil
             return
         }
         if let currentID = selectedSpaceID, !spaces.contains(where: { $0.id == currentID }) {
-            selectedSpaceID = spaces.first?.id
+            selectedSpaceID = nil
             selectedRepo = nil
-        } else if selectedSpaceID == nil, let first = spaces.first {
-            selectedSpaceID = first.id
+            session?.inspectedSpaceRecord = nil
         }
     }
 
     @ViewBuilder
-    private func spacesListPane(
+    private func spacesToolbar(
         account: AccountStore.Account,
         model: SpaceListModel,
-        filteredSpaces: [SpaceItem]
+        selectedSpace: SpaceItem?,
+        selectedRepo: RepoEntry?
     ) -> some View {
-        VStack(spacing: 0) {
-            // Header toolbar
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Spaces")
-                        .font(.headline)
-                    Text("\(model.spaces.count) \(model.spaces.count == 1 ? "space" : "spaces")")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+        VStack(spacing: 10) {
+            // Row 1: Primary action pills + capsule search field
+            HStack(spacing: 10) {
+                Button {
+                    showingCreateSpace = true
+                } label: {
+                    Label("New Space", systemImage: "plus")
                 }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .help("Create New Space…")
 
-                Spacer()
+                Button {
+                    showingOpenSpace = true
+                } label: {
+                    Label("Open Space…", systemImage: "link.badge.plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+                .help("Open Space by URI…")
+
+                Spacer(minLength: 8)
+
+                if selectedSpace == nil {
+                    HStack(spacing: 6) {
+                        Image(systemName: "magnifyingglass")
+                            .foregroundStyle(.secondary)
+                        TextField("Filter spaces…", text: $searchText)
+                            .textFieldStyle(.plain)
+                            .focused($isSearchFocused)
+                            .onExitCommand {
+                                searchText = ""
+                                isSearchFocused = false
+                            }
+                        if !searchText.isEmpty {
+                            Button {
+                                searchText = ""
+                            } label: {
+                                Label("Clear", systemImage: "xmark.circle.fill")
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 6)
+                    .padding(.horizontal, 9)
+                    .frame(minWidth: 100, idealWidth: 212, maxWidth: 260)
+                    .background(.quaternary.opacity(0.65), in: .capsule)
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(isSearchFocused ? Color.accentColor : .clear, lineWidth: 2)
+                    )
+                }
+            }
+
+            // Row 2: Breadcrumb drill-down trail + count/status
+            HStack(spacing: 8) {
+                spacesBreadcrumbs(selectedSpace: selectedSpace, selectedRepo: selectedRepo)
+
+                Spacer(minLength: 4)
 
                 if model.isLoading {
                     ProgressView()
                         .controlSize(.small)
                 }
 
-                Button {
-                    showingCreateSpace = true
-                } label: {
-                    Image(systemName: "plus")
+                if selectedSpace == nil {
+                    Text("\(model.spaces.count) \(model.spaces.count == 1 ? "space" : "spaces")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Create New Space…")
-
-                Button {
-                    showingOpenSpace = true
-                } label: {
-                    Image(systemName: "link.badge.plus")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Open Space by URI…")
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(.bar)
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+    }
 
-            Divider()
+    private func spacesBreadcrumbs(
+        selectedSpace: SpaceItem?,
+        selectedRepo: RepoEntry?
+    ) -> some View {
+        HStack(spacing: 6) {
+            if selectedSpace == nil {
+                Text("Spaces")
+                    .font(.headline)
+            } else {
+                Button("Spaces") {
+                    self.selectedRepo = nil
+                    selectedSpaceID = nil
+                    session?.inspectedSpaceRecord = nil
+                }
+                .font(.headline)
+                .lineLimit(1)
+            }
 
-            // Filter bar
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .foregroundStyle(.secondary)
-                    .font(.caption)
-                TextField("Filter spaces…", text: $searchText)
-                    .textFieldStyle(.plain)
-                    .font(.subheadline)
-                if !searchText.isEmpty {
-                    Button {
-                        searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                            .font(.caption)
+            if let selectedSpace {
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+
+                if selectedRepo == nil {
+                    Text(selectedSpace.skey)
+                        .font(.headline)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else {
+                    Button(selectedSpace.skey) {
+                        self.selectedRepo = nil
+                        session?.inspectedSpaceRecord = nil
                     }
-                    .buttonStyle(.plain)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color(NSColor.controlBackgroundColor))
 
-            Divider()
+            if let selectedRepo {
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
 
+                Text(selectedRepo.did)
+                    .font(.system(.subheadline, design: .monospaced).weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func spacesListContent(
+        account: AccountStore.Account,
+        model: SpaceListModel,
+        filteredSpaces: [SpaceItem]
+    ) -> some View {
+        VStack(spacing: 0) {
             // Inline error banner when spaces already exist
             if let error = model.error, !model.spaces.isEmpty {
                 HStack(spacing: 6) {
@@ -245,8 +372,8 @@ public struct SpacesBrowserView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
                 .background(Color.orange.opacity(0.08))
                 Divider()
             }
@@ -281,7 +408,7 @@ public struct SpacesBrowserView: View {
                 } description: {
                     Text("Create a permissioned Space or open one by its at:space/ URI.")
                 } actions: {
-                    VStack(spacing: 8) {
+                    HStack(spacing: 8) {
                         Button("New Space…") {
                             showingCreateSpace = true
                         }
@@ -292,85 +419,53 @@ public struct SpacesBrowserView: View {
                         .buttonStyle(.bordered)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if filteredSpaces.isEmpty {
                 ContentUnavailableView.search(text: searchText)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                List(filteredSpaces, selection: $selectedSpaceID) { space in
-                    SpaceListRow(space: space)
-                        .tag(space.id)
-                        .contextMenu {
-                            ContextMenuEntriesView(
-                                items: RecordMenuDescriptors.spaceRowMenu(
-                                    for: space,
-                                    onDelete: {
-                                        spaceToDelete = space
-                                    }
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(filteredSpaces) { space in
+                            Button {
+                                selectedSpaceID = space.id
+                                selectedRepo = nil
+                                session?.inspectedSpaceRecord = nil
+                            } label: {
+                                SpaceListRow(space: space)
+                                    .padding(.horizontal, 18)
+                                    .frame(minHeight: 48)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                ContextMenuEntriesView(
+                                    items: RecordMenuDescriptors.spaceRowMenu(
+                                        for: space,
+                                        onDelete: {
+                                            spaceToDelete = space
+                                        }
+                                    )
                                 )
-                            )
-                            if model.isCustomSpace(space, accountDID: account.id) && !space.isOwnAuthority {
-                                Divider()
-                                Button(role: .destructive) {
-                                    model.removeCustomSpace(space, accountDID: account.id)
-                                    if selectedSpaceID == space.id {
-                                        selectedSpaceID = model.spaces.first?.id
-                                        selectedRepo = nil
+                                if model.isCustomSpace(space, accountDID: account.id) && !space.isOwnAuthority {
+                                    Divider()
+                                    Button(role: .destructive) {
+                                        model.removeCustomSpace(space, accountDID: account.id)
+                                        if selectedSpaceID == space.id {
+                                            selectedSpaceID = nil
+                                            selectedRepo = nil
+                                            session?.inspectedSpaceRecord = nil
+                                        }
+                                    } label: {
+                                        Label("Remove Saved Reference", systemImage: "bookmark.slash")
                                     }
-                                } label: {
-                                    Label("Remove Saved Reference", systemImage: "bookmark.slash")
                                 }
                             }
-                        }
-                }
-                .listStyle(.inset)
-            }
-        }
-    }
 
-    @ViewBuilder
-    private func spaceDetailPane(
-        account: AccountStore.Account,
-        selectedSpace: SpaceItem?
-    ) -> some View {
-        if let selectedSpace {
-            if let activeRepo = selectedRepo {
-                RecordTableView(
-                    space: selectedSpace,
-                    repo: activeRepo,
-                    account: account,
-                    refreshToken: refreshToken,
-                    onBack: {
-                        selectedRepo = nil
+                            Divider()
+                                .padding(.leading, 18)
+                        }
                     }
-                )
-                .id("\(selectedSpace.id)-\(activeRepo.did)")
-            } else {
-                SpaceDetailView(
-                    space: selectedSpace,
-                    account: account,
-                    selectedRepo: $selectedRepo,
-                    refreshToken: refreshToken
-                ) {
-                    let model = accountStore.spaceModel(for: account.id)
-                    selectedSpaceID = model.spaces.first?.id
-                    selectedRepo = nil
-                }
-                .id(selectedSpace.id)
-            }
-        } else {
-            ContentUnavailableView {
-                Label("Select a Space", systemImage: "square.stack.3d.up")
-            } description: {
-                Text("Choose a Space from the list to inspect its policy, writers, members, and records.")
-            } actions: {
-                HStack(spacing: 8) {
-                    Button("New Space…") {
-                        showingCreateSpace = true
-                    }
-                    .buttonStyle(.borderedProminent)
-                    Button("Open Space by URI…") {
-                        showingOpenSpace = true
-                    }
-                    .buttonStyle(.bordered)
                 }
             }
         }
@@ -381,22 +476,21 @@ private struct SpaceListRow: View {
     let space: SpaceItem
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: space.isOwnAuthority ? "externaldrive" : "externaldrive.badge.person.crop")
-                .foregroundStyle(space.isOwnAuthority ? .blue : .purple)
-                .frame(width: 18)
+        HStack(spacing: 12) {
+            Image(systemName: space.isOwnAuthority ? "folder.fill" : "folder.fill.badge.person.crop")
+                .font(.title3)
+                .foregroundStyle(space.isOwnAuthority ? Color.cyan.gradient : Color.indigo.gradient)
+                .frame(width: 24)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(space.skey)
                         .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
                         .lineLimit(1)
                     if !space.isOwnAuthority {
                         Text("Shared")
-                            .font(.caption2)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(.quaternary, in: Capsule())
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -405,16 +499,23 @@ private struct SpaceListRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-
-                if let repoRev = space.repoRev, !repoRev.isEmpty {
-                    Text("rev \(repoRev)")
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
             }
+
+            Spacer(minLength: 12)
+
+            if let repoRev = space.repoRev, !repoRev.isEmpty {
+                Text(repoRev)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .lineLimit(1)
+            }
+
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 6)
     }
 }
 
