@@ -19,7 +19,6 @@ public struct SpacesBrowserView: View {
     @State private var searchText: String = ""
     @FocusState private var isSearchFocused: Bool
     @State private var showingCreateSpace = false
-    @State private var showingOpenSpace = false
     @State private var spaceToDelete: SpaceItem?
     @State private var actionError: String?
 
@@ -127,13 +126,6 @@ public struct SpacesBrowserView: View {
                     }
                 }
             }
-            .sheet(isPresented: $showingOpenSpace) {
-                OpenSpaceSheet(account: account) { openedItem in
-                    selectedSpaceID = openedItem.id
-                    selectedRepo = nil
-                    session?.inspectedSpaceRecord = nil
-                }
-            }
             .confirmationDialog(
                 "Delete Space",
                 isPresented: Binding(
@@ -230,13 +222,13 @@ public struct SpacesBrowserView: View {
                 .help("Create New Space…")
 
                 Button {
-                    showingOpenSpace = true
+                    session?.presentOmniPalette(intent: .openSpace)
                 } label: {
                     Label("Open Space…", systemImage: "link.badge.plus")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
-                .help("Open Space by URI…")
+                .help("Open Space by URI (⌘K)")
 
                 Spacer(minLength: 8)
 
@@ -414,7 +406,7 @@ public struct SpacesBrowserView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         Button("Open Space by URI…") {
-                            showingOpenSpace = true
+                            session?.presentOmniPalette(intent: .openSpace)
                         }
                         .buttonStyle(.bordered)
                     }
