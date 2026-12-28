@@ -361,4 +361,143 @@ struct PublicRecordStoreTests {
         #expect(found?.uri == row.uri)
         #expect(found?.cid == row.cid)
     }
+
+    @MainActor
+    @Test("ingested pages precompute projected items and keep them aligned across append, update, duplicate, and refresh")
+    func precomputedItemsOnIngestAndMerge() async {
+        let did = ResolvedRepository.fixture.did
+        let row1Old = RecordRow.fixture(
+            uri: "at://\(did)/app.test.item/1",
+            collection: "app.test.item",
+            rkey: "1",
+            cid: "cid1_old",
+            json: #"{"title":"Alpha Record","createdAt":"2026-08-23T10:00:00Z"}"#
+        )
+        let row2 = RecordRow.fixture(
+            uri: "at://\(did)/app.test.item/2",
+            collection: "app.test.item",
+            rkey: "2",
+            cid: "cid2",
+            json: #"{"title":"Beta Record","createdAt":"2026-08-23T11:30:00.250Z"}"#
+        )
+        let row1New = RecordRow.fixture(
+            uri: "at://\(did)/app.test.item/1",
+            collection: "app.test.item",
+            rkey: "1",
+            cid: "cid1_new",
+            json: #"{"title":"Alpha Updated","createdAt":"2026-08-24T09:15:00Z","updatedAt":"2026-08-24T10:00:00Z"}"#
+        )
+        let row3 = RecordRow.fixture(
+            uri: "at://\(did)/app.test.item/3",
+            collection: "app.test.item",
+            rkey: "3",
+            cid: "cid3",
+            json: #"{"title":"Gamma Record"}"#
+        )
+
+        let service = ScriptedPublicRepositoryService(pages: [
+            nil: .init(records: [row1Old, row2], cursor: "c1"),
+            "c1": .init(records: [row2, row1New, row3], cursor: "c2"),
+            "c2": .init(records: [row2, row3], cursor: nil)
+        ])
+        let store = PublicRecordStore(service: service, repository: .fixture, collection: "app.test.item")
+        #expect(store.items.isEmpty)
+        #expect(store.itemsRevision == 0)
+
+        await store.loadFirstPage()
+        let revAfterFirst = store.itemsRevision
+        #expect(revAfterFirst == 1)
+        #expect(store.items.count == 2)
+        #expect(store.items.map(\.record) == store.rows)
+        #expect(store.items[0].timestampFieldsByName["createdAt"]?.sourceValue == "2026-08-23T10:00:00Z")
+        #expect(store.items[0].searchableText.contains("alpha record"))
+        #expect(store.items[1].timestampFieldsByName["createdAt"]?.sourceValue == "2026-08-23T11:30:00.250Z")
+        #expect(store.items[0].reference == .record(RecordLocator(
+            scope: ResolvedRepository.fixture.scope,
+            uri: row1Old.uri,
+            collection: row1Old.collection,
+            rkey: row1Old.rkey,
+            cid: row1Old.cid
+        )))
+
+        // Page 2: row2 is an exact duplicate (skipped), row1New replaces row1Old in place, row3 appends
+        await store.loadNextPage()
+        let revAfterSecond = store.itemsRevision
+        #expect(revAfterSecond == 2)
+        #expect(store.items.map(\.record) == [row1New, row2, row3])
+        #expect(store.items[0].timestampFieldsByName["updatedAt"]?.sourceValue == "2026-08-24T10:00:00Z")
+        #expect(store.items[0].searchableText.contains("alpha updated"))
+        #expect(!store.items[0].searchableText.contains("alpha record"))
+        #expect(store.items[0].reference == .record(RecordLocator(
+            scope: ResolvedRepository.fixture.scope,
+            uri: row1New.uri,
+            collection: row1New.collection,
+            rkey: row1New.rkey,
+            cid: row1New.cid
+        )))
+
+        // Page 3: only exact duplicates — no mutation, itemsRevision stays unchanged
+        await store.loadNextPage()
+        #expect(store.itemsRevision == revAfterSecond)
+        #expect(store.items.map(\.record) == [row1New, row2, row3])
+
+        // Refresh replaces snapshot and projected items
+        await service.setPages([nil: .init(records: [row3], cursor: nil)])
+        await store.refresh()
+        #expect(store.itemsRevision == revAfterSecond + 1)
+        #expect(store.items.map(\.record) == [row3])
+        #expect(store.items[0].timestampFields.isEmpty)
+        #expect(store.items[0].timestampFieldsByName.isEmpty)
+    }
+
+    @MainActor
+    @Test("multi-page merge deduplicates and updates large collections in linear order")
+    func multiPageLargeDeduplicationAndReplacement() async {
+        let did = ResolvedRepository.fixture.did
+        let page1Rows = (0..<100).map { i in
+            RecordRow.fixture(
+                uri: "at://\(did)/app.test.item/\(i)",
+                collection: "app.test.item",
+                rkey: "\(i)",
+                cid: "cid-\(i)-v1",
+                json: #"{"index":\#(i)}"#
+            )
+        }
+        // Page 2 repeats 0..<25 with identical CIDs, updates 25..<50 with v2 CIDs, and appends 100..<175
+        let page2Rows = (0..<25).map { i in
+            page1Rows[i]
+        } + (25..<50).map { i in
+            RecordRow.fixture(
+                uri: "at://\(did)/app.test.item/\(i)",
+                collection: "app.test.item",
+                rkey: "\(i)",
+                cid: "cid-\(i)-v2",
+                json: #"{"index":\#(i),"updated":true}"#
+            )
+        } + (100..<175).map { i in
+            RecordRow.fixture(
+                uri: "at://\(did)/app.test.item/\(i)",
+                collection: "app.test.item",
+                rkey: "\(i)",
+                cid: "cid-\(i)-v1",
+                json: #"{"index":\#(i)}"#
+            )
+        }
+
+        let service = ScriptedPublicRepositoryService(pages: [
+            nil: .init(records: page1Rows, cursor: "p2"),
+            "p2": .init(records: page2Rows, cursor: nil)
+        ])
+        let store = PublicRecordStore(service: service, repository: .fixture, collection: "app.test.item")
+        await store.loadFirstPage()
+        await store.loadNextPage()
+
+        #expect(store.rows.count == 175)
+        #expect(store.items.count == 175)
+        #expect(store.rows.map(\.rkey) == (0..<175).map(String.init))
+        #expect(store.rows[10].cid == "cid-10-v1")
+        #expect(store.rows[30].cid == "cid-30-v2")
+        #expect(store.items[30].searchableText.contains(#""updated":true"#))
+        #expect(store.rows[150].cid == "cid-150-v1")
+    }
 }
