@@ -25,6 +25,7 @@ public final class BackupStore {
     public private(set) var verifyingPackageIDs: Set<UUID> = []
 
     @ObservationIgnored private var reloadGeneration: UInt64 = 0
+    @ObservationIgnored private let listPackagesOperation: @Sendable (BackupService, URL) async throws -> [BackupPackageSummary]
 
     nonisolated private static func runOffMainActor<T: Sendable>(
         priority: TaskPriority = .userInitiated,
@@ -60,6 +61,21 @@ public final class BackupStore {
     ) {
         self.rootDirectory = rootDirectory
         self.service = service
+        self.listPackagesOperation = { service, rootDirectory in
+            try await BackupStore.runOffMainActor {
+                try service.listPackages(in: rootDirectory)
+            }
+        }
+    }
+
+    init(
+        rootDirectory: URL = BackupStore.defaultRootDirectory(),
+        service: BackupService = BackupService(),
+        listPackagesOperation: @escaping @Sendable (BackupService, URL) async throws -> [BackupPackageSummary]
+    ) {
+        self.rootDirectory = rootDirectory
+        self.service = service
+        self.listPackagesOperation = listPackagesOperation
     }
 
     // MARK: - Reload & Filtering
@@ -71,11 +87,10 @@ public final class BackupStore {
 
         let service = self.service
         let rootDirectory = self.rootDirectory
+        let listPackagesOperation = self.listPackagesOperation
 
         do {
-            let loaded = try await Self.runOffMainActor {
-                try service.listPackages(in: rootDirectory)
-            }
+            let loaded = try await listPackagesOperation(service, rootDirectory)
             guard generation == reloadGeneration else { return }
             packages = loaded
             error = nil
@@ -283,6 +298,8 @@ public final class BackupStore {
             try await Self.runOffMainActor {
                 try service.moveToTrash(packageURL: packageURL)
             }
+            reloadGeneration &+= 1
+            isLoading = false
             packages.removeAll { $0.id == package.id }
             verificationReports.removeValue(forKey: package.id)
             error = nil

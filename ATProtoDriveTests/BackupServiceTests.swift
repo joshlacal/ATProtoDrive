@@ -1258,6 +1258,136 @@ struct BackupServiceTests {
         }
     }
 
+    @Test("Delayed pre-trash reload finishing after trash does not restore the trashed package or leave isLoading stuck")
+    @MainActor
+    func testBackupStoreDelayedPreTrashReloadDoesNotRestoreTrashedPackage() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveDelayedReloadTrashTests")
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let aliceFixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID, rev: "3l3vbfz2zsk22")
+        let bobFixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.bobDID, rev: "3l3vbfz2zsk99")
+
+        let aliceService = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in aliceFixture.carData },
+            resolveAtprotoSigningKey: { _ in aliceFixture.resolvedSigningKey }
+        ))
+        let bobService = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in bobFixture.carData },
+            resolveAtprotoSigningKey: { _ in bobFixture.resolvedSigningKey }
+        ))
+
+        let packageToTrash = try await aliceService.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+        let remainingPackage = try await bobService.createPublicBackup(
+            did: Self.bobDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+
+        actor ReloadGate {
+            private var shouldPauseNextReload = false
+            private var snapshotCaptured = false
+            private var snapshotWaiters: [CheckedContinuation<Void, Never>] = []
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+            private var isReleased = false
+
+            func armNextReload() {
+                shouldPauseNextReload = true
+                snapshotCaptured = false
+                isReleased = false
+            }
+
+            func pauseIfArmed() async {
+                guard shouldPauseNextReload else { return }
+                shouldPauseNextReload = false
+                snapshotCaptured = true
+                for waiter in snapshotWaiters {
+                    waiter.resume()
+                }
+                snapshotWaiters.removeAll()
+
+                if isReleased { return }
+                await withCheckedContinuation { continuation in
+                    releaseContinuation = continuation
+                }
+            }
+
+            func waitUntilSnapshotCaptured() async {
+                if snapshotCaptured { return }
+                await withCheckedContinuation { continuation in
+                    snapshotWaiters.append(continuation)
+                }
+            }
+
+            func release() {
+                isReleased = true
+                releaseContinuation?.resume()
+                releaseContinuation = nil
+            }
+        }
+
+        let gate = ReloadGate()
+        defer { Task { await gate.release() } }
+
+        let store = BackupStore(
+            rootDirectory: rootDir,
+            service: aliceService,
+            listPackagesOperation: { service, directory in
+                let snapshot = try await Task.detached(priority: .userInitiated) {
+                    try service.listPackages(in: directory)
+                }.value
+                await gate.pauseIfArmed()
+                return snapshot
+            }
+        )
+
+        // Initial reload populates both packages cleanly
+        await store.reload()
+        #expect(Set(store.packages.map(\.id)) == [packageToTrash.id, remainingPackage.id])
+        #expect(store.isLoading == false)
+
+        // Populate a verification report for the package we are about to trash
+        let report = try await store.verify(package: packageToTrash)
+        #expect(report.isValid == true)
+        #expect(store.verificationReports[packageToTrash.id] != nil)
+
+        // Start a reload that captures the pre-trash directory listing (both packages) and pauses before returning
+        await gate.armNextReload()
+        let delayedReload = Task {
+            await store.reload()
+        }
+        await gate.waitUntilSnapshotCaptured()
+        #expect(store.isLoading == true)
+
+        // Trash the package while the pre-trash reload is paused in flight
+        try await store.trash(package: packageToTrash)
+        #expect(store.packages.map(\.id) == [remainingPackage.id])
+        #expect(store.verificationReports[packageToTrash.id] == nil)
+        #expect(store.isLoading == false)
+        #expect(store.error == nil)
+        #expect(!FileManager.default.fileExists(atPath: packageToTrash.packageURL.path))
+
+        // Release the delayed pre-trash listing so it finishes AFTER trash has completed
+        await gate.release()
+        await delayedReload.value
+
+        // Stale pre-trash listing must NOT re-insert the trashed package or leave isLoading stuck
+        #expect(store.packages.map(\.id) == [remainingPackage.id])
+        #expect(store.verificationReports[packageToTrash.id] == nil)
+        #expect(store.isLoading == false)
+        #expect(store.error == nil)
+
+        // A subsequent fresh reload still works normally
+        await store.reload()
+        #expect(store.packages.map(\.id) == [remainingPackage.id])
+        #expect(store.isLoading == false)
+        #expect(store.error == nil)
+    }
+
     @Test("Rapid package switches cancel stale loadRecords tasks without corrupting newer loads")
     @MainActor
     func testBackupStoreLoadRecordsCancellationDuringRapidPackageSwitches() async throws {
