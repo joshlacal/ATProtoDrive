@@ -47,6 +47,7 @@ struct DriveRepairView: View {
     private func names(_ title: String, _ items: [DriveItem]) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Text(title).font(.callout).foregroundStyle(.secondary)
+            Divider()
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 6) {
                     ForEach(items) { item in
@@ -55,10 +56,10 @@ struct DriveRepairView: View {
                             Text(item.name).lineLimit(1).truncationMode(.middle)
                         }
                     }
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(8)
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, 6)
             }
             .frame(height: min(CGFloat(items.count) * 24 + 16, 136))
-            .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+            Divider()
         }
     }
 }

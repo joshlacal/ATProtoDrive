@@ -63,14 +63,33 @@ public final class BrowserSession {
     public var selectedItemIDs: Set<String>
     public private(set) var selectedReferences: [String: ResourceReference]
     public var inspectedSpaceRecord: SpaceRecordInspection?
+    public var pendingStudioRecord: RecordLocator?
+    @ObservationIgnored public private(set) weak var activeStudioSession: RecordStudioSession?
+    @ObservationIgnored private var onCloseActiveStudio: (@MainActor () -> Void)?
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
     public var pendingOpenSpaceURI: String?
     public var omniPaletteIntent: OmniPaletteIntent = .general
+
+    enum NavigationTransition: Equatable {
+        case selectSource(BrowserSource?)
+        case goToLocation(BrowserSource)
+        case navigate(BrowserPath)
+        case goBack
+        case goForward
+    }
+
+    @MainActor
+    struct NavigationGuard {
+        let ownerID: UUID
+        let shouldAllow: @MainActor (NavigationTransition) -> Bool
+    }
+
     var isLocationPickerPresented = false
     public var isAddAccountSheetPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
+    var navigationGuard: NavigationGuard?
     var activeDriveLens: DriveWorkspaceLens?
     var requestedDriveLens: DriveWorkspaceLens?
     private(set) var requestedDriveLensToken = 0
@@ -80,6 +99,7 @@ public final class BrowserSession {
         if selectedSource != driveSource {
             goToLocation(driveSource)
         }
+        guard selectedSource == driveSource else { return }
         requestedDriveLens = lens
         requestedDriveLensToken &+= 1
     }
@@ -260,9 +280,64 @@ public final class BrowserSession {
         }
         if let current = selectedSource, current.isDrive, source.isDrive,
            (current == source || (current.isLocalDrive && source.isLocalDrive)) {
-            navigate(to: BrowserPath(source: source))
+            let target = BrowserPath(source: source)
+            guard path != target else { return }
+            if shouldGuardNavigation(to: target),
+               let navigationGuard, !navigationGuard.shouldAllow(.goToLocation(source)) {
+                return
+            }
+            requestStudioNavigation { [weak self] in
+                self?.performNavigate(to: target)
+            }
         } else {
+            guard selectedSource != source else { return }
+            if let navigationGuard, !navigationGuard.shouldAllow(.goToLocation(source)) {
+                return
+            }
+            requestStudioNavigation { [weak self] in
+                self?.performSelectSource(source)
+            }
+        }
+    }
+
+    func performNavigation(_ transition: NavigationTransition) {
+        switch transition {
+        case .selectSource(let source):
             selectSource(source)
+        case .goToLocation(let source):
+            goToLocation(source)
+        case .navigate(let newPath):
+            navigate(to: newPath)
+        case .goBack:
+            goBack()
+        case .goForward:
+            goForward()
+        }
+    }
+
+    private func shouldGuardNavigation(to newPath: BrowserPath) -> Bool {
+        if newPath.source != selectedSource {
+            return true
+        }
+        guard let currentPath = path else {
+            return false
+        }
+        if newPath.driveFolder != currentPath.driveFolder {
+            return true
+        }
+        return effectiveDriveSection(for: newPath) != effectiveDriveSection(for: currentPath)
+    }
+
+    private func effectiveDriveSection(for browserPath: BrowserPath) -> String? {
+        if let section = browserPath.driveSection {
+            return section
+        }
+        switch browserPath.source {
+        case .global(.localDrive): return DriveSection.files.rawValue
+        case .global(.localRecent): return DriveSection.recent.rawValue
+        case .global(.localStarred): return DriveSection.starred.rawValue
+        case .global(.localTrash): return DriveSection.trash.rawValue
+        default: return browserPath.source.isDrive ? DriveSection.files.rawValue : nil
         }
     }
 
@@ -305,8 +380,65 @@ public final class BrowserSession {
         return BrowserPath(source: source)
     }
 
+    public func registerActiveStudio(
+        _ studioSession: RecordStudioSession,
+        onClose: @escaping @MainActor () -> Void
+    ) {
+        activeStudioSession = studioSession
+        onCloseActiveStudio = onClose
+    }
+
+    public func unregisterActiveStudio(_ studioSession: RecordStudioSession) {
+        guard activeStudioSession === studioSession else { return }
+        activeStudioSession = nil
+        onCloseActiveStudio = nil
+    }
+
+    public func closeActiveStudio() {
+        let close = onCloseActiveStudio
+        activeStudioSession = nil
+        onCloseActiveStudio = nil
+        close?()
+    }
+
+    /// Routes navigation out of an active inline RecordDocumentStudio through its
+    /// unsaved-changes decision. Returns `true` if `action` ran immediately, or `false`
+    /// if it was deferred awaiting user confirmation on a dirty draft.
+    @discardableResult
+    public func requestStudioNavigation(
+        prompt: String = "You have unsaved changes in this record draft. Discard your edits and navigate away?",
+        confirmTitle: String = "Discard & Leave",
+        perform action: @escaping @MainActor () -> Void
+    ) -> Bool {
+        guard let activeStudioSession else {
+            action()
+            return true
+        }
+        return activeStudioSession.requestTransition(
+            prompt: prompt,
+            confirmTitle: confirmTitle
+        ) { [weak self] in
+            self?.closeActiveStudio()
+            action()
+        }
+    }
+
     public func selectSource(_ source: BrowserSource?) {
         guard selectedSource != source else { return }
+        if let navigationGuard, !navigationGuard.shouldAllow(.selectSource(source)) {
+            return
+        }
+        requestStudioNavigation { [weak self] in
+            self?.performSelectSource(source)
+        }
+    }
+
+    private func performSelectSource(_ source: BrowserSource?) {
+        guard selectedSource != source else { return }
+        selectSourceUnchecked(source)
+    }
+
+    private func selectSourceUnchecked(_ source: BrowserSource?) {
         publicFilePreview.dismiss()
         clearInspectorChecks()
         inspectedSpaceRecord = nil
@@ -332,6 +464,21 @@ public final class BrowserSession {
 
     public func navigate(to newPath: BrowserPath) {
         guard path != newPath else { return }
+        if shouldGuardNavigation(to: newPath),
+           let navigationGuard, !navigationGuard.shouldAllow(.navigate(newPath)) {
+            return
+        }
+        requestStudioNavigation { [weak self] in
+            self?.performNavigate(to: newPath)
+        }
+    }
+
+    private func performNavigate(to newPath: BrowserPath) {
+        guard path != newPath else { return }
+        navigateUnchecked(to: newPath)
+    }
+
+    private func navigateUnchecked(to newPath: BrowserPath) {
         rememberPublicFiles()
         if let index = historyIndex, index < history.count - 1 {
             history = Array(history.prefix(upTo: index + 1))
@@ -368,18 +515,44 @@ public final class BrowserSession {
 
     public func goBack() {
         guard canGoBack, let index = historyIndex else { return }
+        let target = history[index - 1]
+        if shouldGuardNavigation(to: target),
+           let navigationGuard, !navigationGuard.shouldAllow(.goBack) {
+            return
+        }
+        requestStudioNavigation { [weak self] in
+            self?.performGoBack()
+        }
+    }
+
+    private func performGoBack() {
+        guard canGoBack, let index = historyIndex else { return }
+        let target = history[index - 1]
         rememberPublicFiles()
         let newIndex = index - 1
         historyIndex = newIndex
-        applyNavigation(history[newIndex])
+        applyNavigation(target)
     }
 
     public func goForward() {
         guard canGoForward, let index = historyIndex else { return }
+        let target = history[index + 1]
+        if shouldGuardNavigation(to: target),
+           let navigationGuard, !navigationGuard.shouldAllow(.goForward) {
+            return
+        }
+        requestStudioNavigation { [weak self] in
+            self?.performGoForward()
+        }
+    }
+
+    private func performGoForward() {
+        guard canGoForward, let index = historyIndex else { return }
+        let target = history[index + 1]
         rememberPublicFiles()
         let newIndex = index + 1
         historyIndex = newIndex
-        applyNavigation(history[newIndex])
+        applyNavigation(target)
     }
 
     private func applyNavigation(_ newPath: BrowserPath) {

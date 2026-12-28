@@ -165,21 +165,23 @@ struct DriveInspector: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .disabled(model.busy != nil)
             .padding(16)
         }
         .id(model.selected?.id)
     }
 
     @ViewBuilder private var selectionActions: some View {
+        let selectionMutating = model.isMutatingAny(model.selection) || model.hasModalOperation
         if model.query.section == .trash {
             if !model.readOnly {
                 VStack(alignment: .leading, spacing: 10) {
                     Button("Restore Selection", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
+                        .disabled(selectionMutating)
                     if model.canDelete, !model.selection.isEmpty {
                         Button("Delete Permanently…", systemImage: "trash", role: .destructive) {
                             model.deletion = .items(model.selection)
                         }
+                        .disabled(selectionMutating)
                     }
                 }
             }
@@ -190,10 +192,11 @@ struct DriveInspector: View {
                         batchActionButton(
                             model.selectedAreStarred ? "Unstar" : "Star",
                             systemImage: model.selectedAreStarred ? "star.slash" : "star.fill",
-                            tint: model.selectedAreStarred ? .secondary : Color.driveStarGold
+                            tint: model.selectedAreStarred ? .secondary : DriveTheme.starGold
                         ) {
                             model.toggleStars()
                         }
+                        .disabled(selectionMutating)
                     }
                     if let saveToFinder {
                         batchActionButton("Save", systemImage: "square.and.arrow.down") {
@@ -209,6 +212,7 @@ struct DriveInspector: View {
                         batchActionButton("Trash", systemImage: "trash", role: .destructive) {
                             model.trashOrRestore()
                         }
+                        .disabled(selectionMutating)
                         .help("Move selected items to Trash")
                     }
                 }
@@ -224,8 +228,10 @@ struct DriveInspector: View {
                         Button("New Folder with Selection…", systemImage: "folder.badge.plus") {
                             model.prepareGroup(model.selection)
                         }
+                        .disabled(selectionMutating)
                     }
                     Button("Move to…", systemImage: "folder") { showMovePopover = true }
+                        .disabled(selectionMutating)
                         .popover(isPresented: $showMovePopover, arrowEdge: .leading) {
                             DriveMoveTreePopover(model: model, selection: model.selection) {
                                 showMovePopover = false
@@ -303,6 +309,7 @@ struct DriveItemDetails: View {
 
     var body: some View {
         let trash = model.query.section == .trash
+        let itemMutating = model.isMutating(item.id) || model.hasModalOperation
         HStack(spacing: 10) {
             DriveIcon(item: item, size: 36)
             VStack(alignment: .leading, spacing: 3) {
@@ -337,10 +344,11 @@ struct DriveItemDetails: View {
                 } label: {
                     Image(systemName: item.starred ? "star.fill" : "star")
                         .font(.title3)
-                        .foregroundStyle(item.starred ? Color.driveStarGold : Color.secondary)
+                        .foregroundStyle(item.starred ? DriveTheme.starGold : Color.secondary)
                         .frame(width: 24, height: 28)
                 }
                 .buttonStyle(.plain)
+                .disabled(itemMutating)
                 .help(item.starred ? "Remove from Starred" : "Add to Starred")
                 .accessibilityLabel(item.starred ? "Remove from Starred" : "Add to Starred")
             }
@@ -375,10 +383,12 @@ struct DriveItemDetails: View {
         } else if !model.readOnly {
             VStack(alignment: .leading, spacing: 10) {
                 Button("Restore", systemImage: "arrow.uturn.backward") { model.trashOrRestore() }
+                    .disabled(itemMutating)
                 if model.canDelete {
                     Button("Delete Permanently…", systemImage: "trash", role: .destructive) {
                         model.deletion = .items([item.id])
                     }
+                    .disabled(itemMutating)
                 }
             }
         }
@@ -481,7 +491,7 @@ struct DriveItemDetails: View {
             } else if item.fileExtension == DriveArchive.fileExtension {
                 model.dialog = .openBackup(item)
             } else {
-                model.openInlinePreview(for: item)
+                model.requestQuickLook(item)
             }
         } label: {
             Group {
@@ -536,9 +546,9 @@ struct DriveItemDetails: View {
 
     private var currentActions: some View {
         HStack(spacing: 8) {
-            Button("Quick Look", systemImage: "eye") { model.quickLook(item) }
+            Button("Quick Look", systemImage: "eye") { model.requestQuickLook(item) }
             if item.canEditText && !model.readOnly {
-                Button("Edit Text…", systemImage: "pencil") { model.edit(item) }
+                Button("Edit Text…", systemImage: "pencil") { model.requestEdit(item) }
             }
         }
     }
