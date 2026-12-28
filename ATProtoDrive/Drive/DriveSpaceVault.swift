@@ -87,6 +87,136 @@ enum DriveSpaceCipher {
         Data("blue.catbird.drive.space.v2|index|\(spaceURI)|\(saltHex)|\(revision)|\(chunkIndex)|\(remoteKey)".utf8)
     }
 
+    /// Session-scoped live Space keys derived once from a recovery code, salt, and Space URI.
+    /// Zeroizes and frees the underlying Rust key material on deinitialization.
+    final class Session: @unchecked Sendable {
+        private let raw: OpaquePointer
+        let descriptor: DriveSpaceVaultDescriptor
+        let spaceURI: String
+        private let saltHex: String
+
+        init(recoveryCode: String, descriptor: DriveSpaceVaultDescriptor, spaceURI: String) throws {
+            let normalized = DriveSpaceCipher.normalizeCode(recoveryCode)
+            guard (1...256).contains(normalized.utf8.count),
+                  descriptor.salt.count == DriveSpaceCipher.saltLength,
+                  (1...1024).contains(spaceURI.utf8.count)
+            else { throw DriveError.invalidCode }
+
+            var secret = Array(normalized.utf8)
+            defer { secret.withUnsafeMutableBufferPointer { atd_labyrinth_clear($0.baseAddress, $0.count) } }
+            let secretLen = secret.count
+            let uriBytes = Array(spaceURI.utf8)
+            let pointer: OpaquePointer? = descriptor.salt.withUnsafeBytes { saltPtr in
+                atd_labyrinth_space_session_new(
+                    &secret, secretLen,
+                    saltPtr.bindMemory(to: UInt8.self).baseAddress, saltPtr.count,
+                    uriBytes, uriBytes.count
+                )
+            }
+            guard let pointer else { throw DriveError.invalidCode }
+            self.raw = pointer
+            self.descriptor = descriptor
+            self.spaceURI = spaceURI
+            self.saltHex = descriptor.saltHex
+        }
+
+        deinit {
+            atd_labyrinth_space_session_free(raw)
+        }
+
+        func verify() throws {
+            let expected = Data((DriveSpaceCipher.verifierPrefix + spaceURI).utf8)
+            let aad = DriveSpaceCipher.vaultAAD(spaceURI: spaceURI, saltHex: saltHex)
+            let plain = try aead(open: true, aad: aad, input: descriptor.verifier)
+            guard plain == expected else { throw DriveError.invalidCode }
+        }
+
+        func remoteBlockKey(plainDigest: String) throws -> String {
+            guard DriveFormat.isDigest(plainDigest) else { throw DriveError.invalidBlock }
+            return try deriveRKey(label: Data("block|\(plainDigest)".utf8))
+        }
+
+        func remoteIndexKey(revision: Int, chunkIndex: Int, plainChunkDigest: String) throws -> String {
+            guard DriveFormat.isDigest(plainChunkDigest) else { throw DriveError.invalidData }
+            return try deriveRKey(label: Data("index|\(revision)|\(chunkIndex)|\(plainChunkDigest)".utf8))
+        }
+
+        func sealBlock(_ plain: Data, remoteKey: String) throws -> Data {
+            try aead(
+                open: false,
+                aad: DriveSpaceCipher.blockAAD(spaceURI: spaceURI, saltHex: saltHex, remoteKey: remoteKey),
+                input: plain
+            )
+        }
+
+        func openBlock(_ sealed: Data, remoteKey: String) throws -> Data {
+            try aead(
+                open: true,
+                aad: DriveSpaceCipher.blockAAD(spaceURI: spaceURI, saltHex: saltHex, remoteKey: remoteKey),
+                input: sealed
+            )
+        }
+
+        func sealIndexChunk(_ plain: Data, revision: Int, chunkIndex: Int, remoteKey: String) throws -> Data {
+            try aead(
+                open: false,
+                aad: DriveSpaceCipher.indexAAD(
+                    spaceURI: spaceURI, saltHex: saltHex, revision: revision, chunkIndex: chunkIndex, remoteKey: remoteKey
+                ),
+                input: plain
+            )
+        }
+
+        func openIndexChunk(_ sealed: Data, revision: Int, chunkIndex: Int, remoteKey: String) throws -> Data {
+            try aead(
+                open: true,
+                aad: DriveSpaceCipher.indexAAD(
+                    spaceURI: spaceURI, saltHex: saltHex, revision: revision, chunkIndex: chunkIndex, remoteKey: remoteKey
+                ),
+                input: sealed
+            )
+        }
+
+        private func deriveRKey(label: Data) throws -> String {
+            guard (1...1024).contains(label.count) else { throw DriveError.invalidCode }
+            var out = [UInt8](repeating: 0, count: 64)
+            let written = label.withUnsafeBytes { labelPtr in
+                atd_labyrinth_space_session_rkey(
+                    raw,
+                    labelPtr.bindMemory(to: UInt8.self).baseAddress, labelPtr.count,
+                    &out, out.count
+                )
+            }
+            guard written == 64 else { throw DriveError.invalidCode }
+            return String(decoding: out, as: UTF8.self)
+        }
+
+        private func aead(open: Bool, aad: Data, input: Data) throws -> Data {
+            let expected = input.count + (open ? -DriveSpaceCipher.overhead : DriveSpaceCipher.overhead)
+            guard (1...2048).contains(aad.count),
+                  expected > 0,
+                  expected <= DriveSpaceCipher.maximumPayload + DriveSpaceCipher.overhead
+            else { throw open ? DriveError.invalidCode : DriveError.invalidData }
+
+            var output = Data(count: expected)
+            let written = output.withUnsafeMutableBytes { outPtr in
+                aad.withUnsafeBytes { aadPtr in
+                    input.withUnsafeBytes { inPtr in
+                        atd_labyrinth_space_session_aead(
+                            raw,
+                            open,
+                            aadPtr.bindMemory(to: UInt8.self).baseAddress, aadPtr.count,
+                            inPtr.bindMemory(to: UInt8.self).baseAddress, inPtr.count,
+                            outPtr.bindMemory(to: UInt8.self).baseAddress, outPtr.count
+                        )
+                    }
+                }
+            }
+            guard written == expected else { throw DriveError.invalidCode }
+            return output
+        }
+    }
+
     static func makeDescriptor(spaceURI: String, recoveryCode: String) throws -> DriveSpaceVaultDescriptor {
         let normalized = normalizeCode(recoveryCode)
         let salt = try generateSalt()
