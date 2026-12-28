@@ -285,7 +285,8 @@ struct DriveV3StorageTests {
         let saved = try await DriveFiles.importItems([url], into: nil, catalog: empty, storage: desk.storage())
         #expect(saved.catalog.items.count == 1)
         #expect(await requests("upload") == 17)
-        #expect(try await DriveV3Journal(file: desk.journalFile).recent(now: Date()).isEmpty)
+        let v3Keys = try await desk.mac.store(host).keys()
+        #expect(try await DriveV3Journal(file: desk.journalFile).recent(now: Date(), keys: v3Keys).isEmpty)
     }
 
     @Test func discardedPartsAreSentAgain() async throws {

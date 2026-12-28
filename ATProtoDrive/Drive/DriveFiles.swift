@@ -80,9 +80,12 @@ enum DriveFiles {
     /// Hash the chosen files first, then let the storage read what it needs. A file that
     /// changes in between is refused, and nothing is added.
     static func importItems(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, storage: any DriveStorage,
-                            replacing fileID: UUID? = nil, progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveChange {
+                            replacing fileID: UUID? = nil, verifyWrites: Bool = false,
+                            maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
+                            progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveChange {
         let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
         defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
+        _ = maxConcurrency
         // Hashing is the quick part, so it fills the first tenth of the bar.
         let result = try await index(urls, into: parent, catalog: catalog, replacing: fileID) { done, total in progress(done / 10, total) }
         let bytes = result.inputs.reduce(Int64(0)) { $0 + $1.size }
@@ -91,6 +94,20 @@ enum DriveFiles {
             saved = try await storage.save(result.catalog, replacing: catalog, from: result.content) { done, total in
                 let share = total.map { $0 > 0 ? Double(done) / Double($0) : 1 } ?? 0
                 progress(bytes / 10 + Int64(Double(bytes - bytes / 10) * share), bytes)
+            }
+            if verifyWrites, let blockStorage = storage as? any DriveBlockStorage {
+                let existing = try catalog.blocks()
+                let added = try result.catalog.blocks().values.filter { existing[$0.key] == nil }
+                try await DriveBlockRunner.run(
+                    added,
+                    maxConcurrency: maxConcurrency,
+                    operation: { block in
+                        let expected = try await result.content.verified(block)
+                        let stored = try await blockStorage.verified(block)
+                        guard stored == expected else { throw DriveError.invalidBlock }
+                        return Int64(block.size)
+                    }
+                )
             }
         } catch is CancellationError {
             throw CancellationError()
@@ -161,10 +178,8 @@ enum DriveFiles {
         return (result.catalog, result.selection, result.inputs, blocks)
     }
 
-    private static func scan(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, replacing fileID: UUID?,
-                             requireUniqueNames: Bool = false, progress: DriveProgress,
-                             visit: (Input, Int64, String, Data) async throws -> Void) async throws
-        -> (catalog: DriveCatalog, selection: Set<UUID>, inputs: [Input]) {
+    private static func prepareInputs(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog,
+                                      replacing fileID: UUID?) throws -> (inputs: [Input], total: Int64) {
         guard !urls.isEmpty else { throw DriveError.noSelection }
         _ = try catalog.folder(parent)
         var inputs: [Input] = []
@@ -184,6 +199,16 @@ enum DriveFiles {
             blockCount += (Int(file.size) + DriveFormat.blockSize - 1) / DriveFormat.blockSize
             guard blockCount <= DriveFormat.maximumBlocks else { throw DriveError.tooLarge }
         }
+        return (inputs, total)
+    }
+
+    private static func scan(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, replacing fileID: UUID?,
+                             requireUniqueNames: Bool = false, progress: DriveProgress,
+                             visit: (Input, Int64, String, Data) async throws -> Void) async throws
+        -> (catalog: DriveCatalog, selection: Set<UUID>, inputs: [Input]) {
+        let prepared = try prepareInputs(urls, into: parent, catalog: catalog, replacing: fileID)
+        let inputs = prepared.inputs
+        let total = prepared.total
 
         var done: Int64 = 0
         var result = catalog
@@ -259,24 +284,67 @@ enum DriveFiles {
         return DriveChange(try await storage.save(result, replacing: catalog, from: source), [item.id])
     }
 
-    static func read(_ version: DriveVersion, from storage: any DriveReadable, maximum: Int) async throws -> Data {
+    static func read(_ version: DriveVersion, from storage: any DriveReadable, maximum: Int,
+                     maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency) async throws -> Data {
         try version.validate()
         guard version.size <= maximum else { throw DriveError.tooLarge }
         var result = Data(capacity: Int(version.size))
-        for block in try await storage.parts(of: version) {
-            result.append(try await storage.verified(block))
-        }
+        let parts = try await storage.parts(of: version)
+        try await DriveBlockRunner.forEachOrdered(
+            parts,
+            maxConcurrency: maxConcurrency,
+            operation: { _, block in
+                try await storage.verified(block)
+            },
+            consume: { _, data in
+                result.append(data)
+            }
+        )
         return result
+    }
+
+    static func availableVolumeCapacity(at directory: URL) throws -> Int64 {
+        let values = try directory.resourceValues(forKeys: [
+            .volumeAvailableCapacityForImportantUsageKey,
+            .volumeAvailableCapacityKey
+        ])
+        if let important = values.volumeAvailableCapacityForImportantUsage, important > 0 {
+            return important
+        }
+        if let available = values.volumeAvailableCapacity {
+            return Int64(available)
+        }
+        if let important = values.volumeAvailableCapacityForImportantUsage {
+            return important
+        }
+        throw DriveError.cannotWrite
     }
 
     /// All writes are beneath a new private directory. Nothing is published before
     /// every requested block is present, verified and closed. An existing file wins.
     static func export(_ subset: DriveCatalog, from storage: any DriveReadable, to directory: URL,
+                       maximumExpandedBytes: Int64 = DriveFormat.maximumExpandedBytes,
+                       expansionBaselineBytes: Int64 = DriveFormat.expansionBaselineBytes,
+                       maximumExpansionFactor: Int64 = DriveFormat.maximumExpansionFactor,
+                       freeSpaceHeadroomBytes: Int64 = DriveFormat.exportFreeSpaceHeadroomBytes,
+                       availableSpace: @Sendable (URL) throws -> Int64 = availableVolumeCapacity(at:),
+                       maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
                        progress: DriveProgress = { _, _ in }) async throws -> URL {
         let access = directory.startAccessingSecurityScopedResource()
         defer { if access { directory.stopAccessingSecurityScopedResource() } }
         try subset.validate()
         guard !subset.items.isEmpty else { throw DriveError.noSelection }
+        let budget = try subset.validateExpansion(
+            maximumExpandedBytes: maximumExpandedBytes,
+            expansionBaselineBytes: expansionBaselineBytes,
+            maximumExpansionFactor: maximumExpansionFactor
+        )
+        let (requiredSpace, spaceOverflow) = budget.expandedBytes.addingReportingOverflow(freeSpaceHeadroomBytes)
+        guard !spaceOverflow else { throw DriveError.expansionLimitExceeded }
+        let available = try availableSpace(directory)
+        guard available >= requiredSpace else {
+            throw DriveError.insufficientDiskSpace(required: requiredSpace, available: available)
+        }
         let manager = FileManager.default
         let stage = directory.appendingPathComponent(".ATProtoDrive-\(UUID().uuidString)", isDirectory: true)
         try manager.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -286,7 +354,7 @@ enum DriveFiles {
         let existing = Set(try manager.contentsOfDirectory(atPath: directory.path).map(DriveFormat.nameKey))
         let output = directory.appendingPathComponent(try DriveCatalog.uniqueName(name, excluding: existing))
         var paths: [UUID: URL] = [:]
-        let total = subset.byteCount
+        let total = budget.expandedBytes
         var done: Int64 = 0
         let ordered = subset.items.values.map { ($0, subset.ancestors(of: $0).count) }.sorted { $0.1 < $1.1 }
         for (item, _) in ordered {
@@ -301,12 +369,23 @@ enum DriveFiles {
                 guard fd >= 0 else { throw DriveError.cannotWrite }
                 let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                 defer { try? file.close() }
-                for block in try await storage.parts(of: version) {
-                    let data = try await storage.verified(block)
-                    try file.write(contentsOf: data)
-                    done += Int64(data.count)
-                    progress(done, total)
-                }
+                let parts = try await storage.parts(of: version)
+                try await DriveBlockRunner.forEachOrdered(
+                    parts,
+                    maxConcurrency: maxConcurrency,
+                    operation: { _, block in
+                        try await storage.verified(block)
+                    },
+                    consume: { _, data in
+                        let (nextDone, overflow) = done.addingReportingOverflow(Int64(data.count))
+                        guard !overflow, nextDone <= budget.expandedBytes, nextDone <= maximumExpandedBytes else {
+                            throw DriveError.expansionLimitExceeded
+                        }
+                        try file.write(contentsOf: data)
+                        done = nextDone
+                        progress(done, total)
+                    }
+                )
                 try file.close()
             }
         }

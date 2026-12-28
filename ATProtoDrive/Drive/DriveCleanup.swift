@@ -61,7 +61,7 @@ extension DriveBrowser {
     /// Items that Trash shows. What a deleted folder holds isn't counted.
     var trashCount: Int { trashed.count }
 
-    private var trashed: Set<UUID> {
+    var trashed: Set<UUID> {
         Set(catalog.items.values.filter { item in
             item.trashedAt != nil && !catalog.ancestors(of: item).contains { $0.trashedAt != nil }
         }.map(\.id))
@@ -82,8 +82,6 @@ extension DriveBrowser {
             roots.contains(item.id) || catalog.ancestors(of: item).contains { roots.contains($0.id) }
         }.map(\.id))
     }
-
-    func emptyTrash() { deletePermanently(trashed) }
 
     func removeVersions(_ versions: Set<UUID>, of id: UUID) {
         guard canDelete, !versions.isEmpty else { return }

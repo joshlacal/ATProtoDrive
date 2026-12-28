@@ -342,11 +342,13 @@
 
             let deleting = DriveBrowser(storage: newDrive, library: newLibrary, account: account, queue: queue)
             await deleting.load(synchronize: false)
-            let cloudUsage = try await DriveUsage.measure(deleting.catalog)
-            let cloudStorage = NSHostingView(rootView: DriveUsageSheet(catalog: deleting.catalog, location: "My Drive", usage: cloudUsage,
-                                                                       model: deleting, reveal: { _ in }))
+            deleting.showUsage()
+            for _ in 0..<200 where deleting.usage == nil || deleting.isMeasuringUsage {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let cloudStorage = NSHostingView(rootView: DriveStorageLensView(model: deleting, location: "My Drive", close: {}, reveal: { _ in }))
             window.contentView = cloudStorage
-            window.setContentSize(cloudStorage.fittingSize)
+            window.setContentSize(NSSize(width: 900, height: 640))
             try await capture(cloudStorage, name: "Storage of My Drive")
             let old = deleting.versions(olderThan: 90)
             for deletion in [DriveDeletion.trash(Set((0..<12).map { _ in UUID() }), holding: []), .versions(days: 90, old)] {
@@ -444,10 +446,15 @@
             window.setContentSize(review.fittingSize)
             try await capture(review, name: "Update from Finder")
 
-            let report = try await DriveUsage.measure(snapshot)
-            let usage = NSHostingView(rootView: DriveUsageSheet(catalog: snapshot, location: "On My Mac · Sample", usage: report, reveal: { _ in }))
+            browser.showUsage()
+            let usage = NSHostingView(rootView: DriveStorageLensView(
+                model: browser,
+                location: "On My Mac · Sample",
+                close: {},
+                reveal: { _ in }
+            ))
             window.contentView = usage
-            window.setContentSize(NSSize(width: 524, height: 568))
+            window.setContentSize(NSSize(width: 960, height: 680))
             try await capture(usage, name: "Storage")
         }
 

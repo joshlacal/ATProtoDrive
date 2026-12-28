@@ -6,6 +6,7 @@ protocol DriveCloudStorage: DriveStorage {
     func isEncrypted() async throws -> Bool
     func unlock(with recoveryCode: String) async throws
     func lockLocally() async throws
+    nonisolated func invalidateUnlockedCache()
     func storedRecoveryCode() async -> String?
     /// The server's current revision, without reading file lists when it matches what is known.
     func latestRevision() async throws -> Int
@@ -76,6 +77,15 @@ actor DriveV3Storage: DriveCloudStorage {
         (state, versions, contents) = (nil, [:], [])
         // It holds names.
         try known?.remove()
+    }
+
+    nonisolated func invalidateUnlockedCache() {
+        Task { await self.evictUnlockedMemory() }
+    }
+
+    private func evictUnlockedMemory() async {
+        await store.lock()
+        (state, versions, contents) = (nil, [:], [])
     }
 
     private func current() async throws -> DriveV3State {

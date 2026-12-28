@@ -121,7 +121,7 @@ extension DriveV3Store {
         }
 
         try await host.checkPolicy()
-        let resumable = await Set(journal.recent(now: Date()).map(\.key))
+        let resumable = await Set(journal.recent(keys: keys).map(\.key))
         // Other saves may change the shared size meanwhile.
         var blocksPerPart = partBlocks, confirmed = IndexSet()
         while true {
@@ -134,13 +134,13 @@ extension DriveV3Store {
                     start += part.blocks
                 }
             }
-            for upload in await journal.recent(now: Date()) {
+            for upload in await journal.recent(keys: keys) {
                 layout.offer(.init(key: upload.key, blocks: upload.hashes.count / 32, blob: upload.blob), hashes: upload.hashes)
             }
             var records = layout.records(partBlocks: blocksPerPart)
             do {
                 try await confirm(records, layout, &confirmed, block: block)
-                try await fill(&records, layout, version: version, size: size, journal: journal, progress: progress, block: block)
+                try await fill(&records, layout, version: version, size: size, keys: keys, journal: journal, progress: progress, block: block)
             } catch DriveError.tooLarge {
                 guard let smaller = Self.partSizes.first(where: { $0 < blocksPerPart }) else { throw DriveError.tooLarge }
                 blocksPerPart = smaller
@@ -184,16 +184,64 @@ extension DriveV3Store {
             do { return try await (prepared, .success(commit(change, on: state))) }
             catch { return (prepared, .failure(error)) }
         }
-        var (prepared, result) = try await attempt()
-        if case .failure(let error as any DriveV3ServerError) = result, prepared.contains(where: \.resumed), error.isRefusal {
-            // The server may have discarded the earlier parts, and won't always say so.
-            try await journal.finish(keys: Set(prepared.flatMap(\.parts)))
-            (prepared, result) = try await attempt()
+        let keys = try await keys()
+        var lastPrepared: [DriveV3Prepared] = []
+        do {
+            var (prepared, result) = try await attempt()
+            lastPrepared = prepared
+            if case .failure(let error as any DriveV3ServerError) = result, prepared.contains(where: \.resumed), error.isRefusal {
+                // The server may have discarded the earlier parts, and won't always say so.
+                try await journal.finish(keys: Set(prepared.flatMap(\.parts)), v3Keys: keys)
+                (prepared, result) = try await attempt()
+                lastPrepared = prepared
+            }
+            let next = try result.get()
+            // The drive is saved. A leftover journal entry only takes space.
+            try? await journal.finish(keys: Set(prepared.flatMap(\.parts)), v3Keys: keys)
+            return next
+        } catch {
+            if Self.shouldDiscardJournal(after: error) {
+                let preparedKeys = Set(lastPrepared.flatMap(\.parts))
+                if !preparedKeys.isEmpty {
+                    try? await journal.finish(keys: preparedKeys, v3Keys: keys)
+                }
+                for new in versions {
+                    try? await journal.finish(new.version)
+                }
+            }
+            throw error
         }
-        let next = try result.get()
-        // The drive is saved. A leftover journal entry only takes space.
-        try? await journal.finish(keys: Set(prepared.flatMap(\.parts)))
-        return next
+    }
+
+    private static func shouldDiscardJournal(after error: any Error) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        if let urlError = error as? URLError {
+            return urlError.code == .cancelled
+        }
+        if let serverError = error as? any DriveV3ServerError {
+            if serverError.isBusy {
+                return false
+            }
+            return serverError.isRefusal
+        }
+        if let driveError = error as? DriveError {
+            switch driveError {
+            case .fileChanged, .tooLarge, .invalidData, .invalidBlock, .invalidName,
+                 .invalidLocation, .readOnly, .wrongPolicy, .unsupportedServer,
+                 .notConfigured, .rolledBack, .accountChanged, .expansionLimitExceeded,
+                 .unsupportedFile, .duplicateName, .missing, .previewTooLarge:
+                return true
+            case .conflict, .disconnected, .offline, .storageFull, .vaultLocked,
+                 .syncInProgress, .pendingChanges, .offlineConflict, .cannotWrite,
+                 .noSelection, .invalidReaders, .unconfirmedShare, .invalidCode,
+                 .invalidArchive, .unsupportedArchive, .vaultMissing,
+                 .insufficientDiskSpace, .uploadPermissionMissing, .paused:
+                return false
+            }
+        }
+        return false
     }
 
     /// Reads reused parts again. Parts that need uploading are checked as they are uploaded.
@@ -214,7 +262,7 @@ extension DriveV3Store {
 
     private func fill(
         _ records: inout [[DriveV3Segment]], _ layout: DriveV3Layout, version: UUID, size: Int64,
-        journal: DriveV3Journal, progress: @escaping DriveProgress,
+        keys: DriveV3Keys, journal: DriveV3Journal, progress: @escaping DriveProgress,
         block: @escaping @Sendable (Int) async throws -> Data
     ) async throws {
         let missing = records.indices.flatMap { record in
@@ -242,7 +290,7 @@ extension DriveV3Store {
                 group.addTask {
                     do {
                         let part = try await Self.upload(
-                            segment, expected, version: version, host: host, journal: journal, block: block
+                            segment, expected, version: version, keys: keys, host: host, journal: journal, block: block
                         )
                         return (record, index, .success(part))
                     } catch { return (record, index, .failure(error)) }
@@ -277,7 +325,7 @@ extension DriveV3Store {
     }
 
     private static func upload(
-        _ segment: DriveV3Segment, _ hashes: Data, version: UUID, host: any DriveV3Host, journal: DriveV3Journal,
+        _ segment: DriveV3Segment, _ hashes: Data, version: UUID, keys: DriveV3Keys, host: any DriveV3Host, journal: DriveV3Journal,
         block: @Sendable (Int) async throws -> Data
     ) async throws -> DriveV3Content.Part {
         var plain = Data(capacity: segment.blocks * DriveFormat.blockSize), found = Data()
@@ -290,7 +338,7 @@ extension DriveV3Store {
         guard found == hashes else { throw DriveError.fileChanged }
         let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
         let blob = try await host.upload(DriveV3Part.seal(plain, key: key))
-        try await journal.add(.init(date: Date(), version: version, firstBlock: segment.start, hashes: hashes, key: key, blob: blob))
+        try await journal.add(.init(version: version, firstBlock: segment.start, hashes: hashes, key: key, blob: blob, createdAt: Date()), keys: keys)
         return .init(key: key, blocks: segment.blocks, blob: blob)
     }
 

@@ -432,6 +432,33 @@ struct DriveExperienceTests {
         #expect(browser.selection == [first.id])
     }
 
+    @MainActor @Test func quickLookRefusesOversizedFilesWithoutCreatingPreviewDirectory() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        let blockCount = Int(DriveFormat.maximumQuickLookBytes / Int64(DriveFormat.blockSize)) + 1
+        let blocks = (0..<blockCount).map { index -> String in
+            let hex = String(index, radix: 16)
+            return String(repeating: "0", count: 64 - hex.count) + hex
+        }
+        let oversized = DriveItem(
+            name: "Huge.bin",
+            kind: .file,
+            versions: [DriveVersion(size: Int64(blockCount) * Int64(DriveFormat.blockSize), blocks: blocks)]
+        )
+        var catalog = DriveCatalog()
+        try catalog.insert(oversized)
+        try await library.disk.commit(catalog.nextRevision(), replacing: 0)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+        let loaded = try #require(browser.visible.first { $0.id == oversized.id })
+        browser.selection = [loaded.id]
+        #expect(!browser.quickLook(loaded))
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+        #expect(browser.problem == DriveError.previewTooLarge.localizedDescription)
+    }
+
     @MainActor @Test func trashReceiptRevealsTheSavedNameAndFolderAfterACollision() async throws {
         let directory = try DriveTestDirectory()
         defer { directory.cleanUp() }
@@ -1005,8 +1032,9 @@ struct DriveExperienceTests {
         browser.problem = "Earlier failure"
         browser.newTextDocument()
         #expect(browser.problem == nil)
-        guard case .document(nil, "") = browser.dialog else {
-            Issue.record("Expected a new blank document")
+        #expect(browser.dialog == nil)
+        guard case .document(let draft) = browser.stage, draft.item == nil, draft.text.isEmpty else {
+            Issue.record("Expected a new blank document in the inline studio stage")
             return
         }
         browser.problem = "Current failure"

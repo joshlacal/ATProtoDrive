@@ -200,7 +200,7 @@ struct DriveBlockListTests {
             let item = DriveItem(name: "Two", kind: .file, versions: [DriveVersion(id: id, size: size, blocks: list)])
             var catalog = DriveCatalog()
             try catalog.insert(item)
-            let shown = DriveFileProviderItem(item: item, catalog: catalog, isPendingUpload: false, hasConflict: false)
+            let shown = DriveFileProviderItem(item: item, catalog: catalog, isPendingUpload: false)
             #expect(shown.itemVersion.contentVersion == Data("\(id.uuidString.lowercased()):\(size):2".utf8))
         }
     }

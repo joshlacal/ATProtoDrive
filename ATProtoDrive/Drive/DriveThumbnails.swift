@@ -16,6 +16,15 @@ actor DriveThumbnails {
         cache.countLimit = 160
     }
 
+    func clear() {
+        cache.removeAllObjects()
+    }
+
+    func hasCachedImage(for item: DriveItem) -> Bool {
+        guard let version = item.current else { return false }
+        return cache.object(forKey: version.id.uuidString as NSString) != nil
+    }
+
     static func supports(_ item: DriveItem) -> Bool {
         guard let version = item.current, (1...Int64(maximumBytes)).contains(version.size) else { return false }
         return formats.contains(item.fileExtension)
