@@ -295,6 +295,112 @@ actor DriveReplica: DriveBlockStorage {
         version.blocks == nil ? list(of: version) != nil : await disk.contains(version)
     }
 
+    /// Returns the IDs of non-trashed items in `catalog` whose current contents are available locally.
+    /// Folders are considered pinned when all non-trashed descendant files (if any) are cached locally.
+    func offlineItemAvailability(for catalog: DriveCatalog) async -> Set<UUID> {
+        guard (try? state()) != nil else { return [] }
+        var cachedFiles = Set<UUID>()
+        var allNonTrashedFiles: [DriveItem] = []
+        for item in catalog.items.values where !catalog.isTrashed(item) && !item.isFolder {
+            allNonTrashedFiles.append(item)
+            if let current = item.current {
+                if current.size == 0 || await contains(current) {
+                    cachedFiles.insert(item.id)
+                }
+            } else {
+                cachedFiles.insert(item.id)
+            }
+        }
+        var pinned = cachedFiles
+        for item in catalog.items.values where !catalog.isTrashed(item) && item.isFolder {
+            let descendants = allNonTrashedFiles.filter { file in
+                catalog.ancestors(of: file).contains(where: { $0.id == item.id })
+            }
+            if descendants.allSatisfy({ cachedFiles.contains($0.id) }) {
+                pinned.insert(item.id)
+            }
+        }
+        return pinned
+    }
+
+    /// Downloads and caches the current version of `item` (or all non-trashed descendant files for a folder) locally.
+    func pinItem(_ item: DriveItem, in catalog: DriveCatalog, from remote: any DriveStorage,
+                 progress: @escaping DriveProgress = { _, _ in }) async throws {
+        let fd = try await lock(wait: .seconds(10))
+        defer { close(fd) }
+        guard let current = try state() else { throw DriveError.offline }
+        let targets: [DriveItem]
+        if item.isFolder {
+            targets = catalog.items.values.filter { candidate in
+                !candidate.isFolder && !catalog.isTrashed(candidate) &&
+                catalog.ancestors(of: candidate).contains(where: { $0.id == item.id })
+            }
+        } else {
+            targets = [item]
+        }
+        let versions = targets.compactMap(\.current).filter { $0.size > 0 }
+        let total = versions.reduce(Int64(0)) { $0 + $1.size }
+        var done: Int64 = 0
+        for version in versions {
+            try Task.checkCancellation()
+            if current.space != nil {
+                try await keep(version, from: remote) { added in
+                    done += added
+                    progress(done, total)
+                }
+            } else {
+                let parts = try await remote.parts(of: version)
+                for part in parts {
+                    try Task.checkCancellation()
+                    if await !disk.claim(part.key) {
+                        try await disk.put(remote.verified(part), key: part.key)
+                    }
+                    done += Int64(part.size)
+                    progress(done, total)
+                }
+            }
+        }
+    }
+
+    /// Removes locally cached blocks for `item` (or descendant files if folder) when already synced to a v3 Space.
+    /// Refuses to evict items with unsynced local edits so local changes are never lost.
+    func evictItem(_ item: DriveItem, in catalog: DriveCatalog) async throws -> Int64 {
+        let fd = try await lock(wait: .seconds(10))
+        defer { close(fd) }
+        guard let current = try state(), current.space != nil else { throw DriveError.pendingChanges }
+        let pending = try pendingItemIDs()
+        let targets: [DriveItem]
+        if item.isFolder {
+            targets = catalog.items.values.filter { candidate in
+                !candidate.isFolder && !catalog.isTrashed(candidate) &&
+                catalog.ancestors(of: candidate).contains(where: { $0.id == item.id })
+            }
+        } else {
+            targets = [item]
+        }
+        if pending.contains(item.id) || targets.contains(where: { pending.contains($0.id) }) {
+            throw DriveError.pendingChanges
+        }
+        guard FileManager.default.fileExists(atPath: lists.path) else { return 0 }
+        let evictVersionIDs = Set(targets.compactMap(\.current).flatMap { [$0.id, $0.copyOf].compactMap { $0 } })
+        for id in evictVersionIDs {
+            let listURL = lists.appending(path: "\(id.uuidString).json")
+            if FileManager.default.fileExists(atPath: listURL.path) {
+                try FileManager.default.removeItem(at: listURL)
+            }
+        }
+        // Recompute still-needed blocks from remaining cached version lists so shared blocks stay intact.
+        var neededBlocks = Set<String>()
+        for name in try FileManager.default.contentsOfDirectory(atPath: lists.path) where name.hasSuffix(".json") {
+            let file = lists.appending(path: name)
+            guard let bytes = try? DiskDriveStorage.readBounded(file, maximum: DriveFormat.maximumIndexBytes),
+                  let blockList = try? JSONDecoder().decode([String].self, from: bytes),
+                  blockList.allSatisfy(DriveFormat.isDigest) else { continue }
+            neededBlocks.formUnion(blockList)
+        }
+        return try await disk.removeBlocks(except: neededBlocks, storedBefore: Date.distantFuture)
+    }
+
     /// Records that this Mac has every block of a version.
     func remember(_ blocks: [String], of version: DriveVersion) async throws {
         try version.validate(list: blocks)
