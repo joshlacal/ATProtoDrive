@@ -298,61 +298,175 @@ enum DriveVaultState: String, Sendable {
     case encrypted
 }
 
+enum DriveKeychainError: LocalizedError, Equatable, Sendable {
+    case locked(OSStatus)
+    case authenticationFailed(OSStatus)
+    case entitlementMissing(OSStatus)
+    case invalidPayload
+    case unexpectedStatus(OSStatus)
+
+    static func from(status: OSStatus) -> Self {
+        switch status {
+        case errSecInteractionNotAllowed:
+            return .locked(status)
+        case errSecAuthFailed, errSecUserCanceled:
+            return .authenticationFailed(status)
+        case errSecMissingEntitlement:
+            return .entitlementMissing(status)
+        default:
+            return .unexpectedStatus(status)
+        }
+    }
+
+    var status: OSStatus? {
+        switch self {
+        case .locked(let code), .authenticationFailed(let code), .entitlementMissing(let code), .unexpectedStatus(let code):
+            return code
+        case .invalidPayload:
+            return nil
+        }
+    }
+
+    var errorDescription: String? {
+        switch self {
+        case .locked:
+            return "Keychain is locked. Unlock your Mac’s Keychain and try again."
+        case .authenticationFailed:
+            return "Keychain authentication failed. Allow access to the ATProtoDrive Keychain item and try again."
+        case .entitlementMissing:
+            return "Keychain access group entitlement is unavailable for this build. Check app signing and try again."
+        case .invalidPayload:
+            return "The stored Keychain item could not be decoded."
+        case .unexpectedStatus(let status):
+            return "Keychain access failed (OSStatus \(status))."
+        }
+    }
+}
+
+protocol DriveKeychainBackend: Sendable {
+    func copyMatching(_ query: [String: Any]) -> (OSStatus, Any?)
+    func add(_ attributes: [String: Any]) -> OSStatus
+    func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus
+    func delete(_ query: [String: Any]) -> OSStatus
+}
+
+struct SystemDriveKeychainBackend: DriveKeychainBackend {
+    func copyMatching(_ query: [String: Any]) -> (OSStatus, Any?) {
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return (status, result)
+    }
+
+    func add(_ attributes: [String: Any]) -> OSStatus {
+        SecItemAdd(attributes as CFDictionary, nil)
+    }
+
+    func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus {
+        SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus {
+        SecItemDelete(query as CFDictionary)
+    }
+}
+
 protocol DriveVaultKeyStore: Sendable {
     /// Throws when the answer is unknown. Callers must not read that as "unencrypted".
     func vaultState(for spaceURI: String) throws -> DriveVaultState?
     func setVaultState(_ state: DriveVaultState?, for spaceURI: String) throws
-    func recoveryCode(for spaceURI: String) -> String?
+    /// Returns `nil` only when no recovery code is stored. Throws on Keychain access or decoding errors.
+    func recoveryCode(for spaceURI: String) throws -> String?
     func setRecoveryCode(_ code: String, for spaceURI: String) throws
     func removeRecoveryCode(for spaceURI: String) throws
+    /// Removes all stored recovery codes (`vault.v2`) while preserving non-secret vault state and anti-rollback marks.
+    func removeAllRecoveryCodes() throws
+}
+
+extension DriveVaultKeyStore {
+    /// Fail-closed check before reading any local plaintext cache or replica.
+    /// Throws `DriveError.vaultLocked` when this Mac knows the Space is encrypted
+    /// (or upgrading) and has no recovery code in Keychain, or propagates
+    /// `DriveKeychainError` when Keychain state or recovery code cannot be read.
+    func requireNotLocked(for spaceURI: String) throws {
+        guard !spaceURI.isEmpty else { return }
+        let state = try vaultState(for: spaceURI)
+        if state == .encrypted || state == .upgrading {
+            guard try recoveryCode(for: spaceURI) != nil else {
+                throw DriveError.vaultLocked
+            }
+        }
+    }
 }
 
 struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
     static let service = "blue.catbird.atprotodrive.vault.v2"
     static let stateService = "blue.catbird.atprotodrive.vault-state.v2"
-    let accessGroup: String?
+    private static let maximumLegacyBulkDeleteIterations = 10_000
 
-    init(accessGroup: String? = DriveSharedContainer.keychainAccessGroup) {
+    let accessGroup: String?
+    private let backend: any DriveKeychainBackend
+
+    init(
+        accessGroup: String? = DriveSharedContainer.keychainAccessGroup,
+        backend: any DriveKeychainBackend = SystemDriveKeychainBackend()
+    ) {
         self.accessGroup = accessGroup
+        self.backend = backend
     }
 
-    private func baseQuery(for spaceURI: String, service: String = Self.service) -> [String: Any] {
+    private func baseQuery(
+        for spaceURI: String?,
+        service: String = Self.service,
+        dataProtection: Bool = true
+    ) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: spaceURI,
         ]
+        if let spaceURI {
+            query[kSecAttrAccount as String] = spaceURI
+        }
         if let accessGroup, !accessGroup.isEmpty {
             query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        if dataProtection {
+            query[kSecUseDataProtectionKeychain as String] = true
         }
         return query
     }
 
-    func recoveryCode(for spaceURI: String) -> String? {
-        var query = baseQuery(for: spaceURI)
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        let code = DriveSpaceCipher.normalizeCode(String(decoding: data, as: UTF8.self))
-        return code.isEmpty ? nil : code
+    func recoveryCode(for spaceURI: String) throws -> String? {
+        guard let data = try data(for: spaceURI, service: Self.service) else { return nil }
+        guard let raw = String(data: data, encoding: .utf8) else {
+            throw DriveKeychainError.invalidPayload
+        }
+        let code = DriveSpaceCipher.normalizeCode(raw)
+        guard !code.isEmpty else {
+            throw DriveKeychainError.invalidPayload
+        }
+        return code
     }
 
     func setRecoveryCode(_ code: String, for spaceURI: String) throws {
         let normalized = DriveSpaceCipher.normalizeCode(code)
         guard !normalized.isEmpty else { throw DriveError.invalidCode }
-        try save(Data(normalized.utf8), query: baseQuery(for: spaceURI))
+        try save(Data(normalized.utf8), query: baseQuery(for: spaceURI, dataProtection: true))
+        try? deleteSingle(baseQuery(for: spaceURI, service: Self.service, dataProtection: false))
     }
 
     func removeRecoveryCode(for spaceURI: String) throws {
-        try delete(baseQuery(for: spaceURI))
+        try deleteFromBothStores(spaceURI: spaceURI, service: Self.service)
+    }
+
+    func removeAllRecoveryCodes() throws {
+        try deleteAllFromBothStores(service: Self.service)
     }
 
     func vaultState(for spaceURI: String) throws -> DriveVaultState? {
         guard let data = try data(for: spaceURI, service: Self.stateService) else { return nil }
-        guard let state = DriveVaultState(rawValue: String(decoding: data, as: UTF8.self)) else {
-            throw DriveError.vaultLocked
+        guard let raw = String(data: data, encoding: .utf8),
+              let state = DriveVaultState(rawValue: raw) else {
+            throw DriveKeychainError.invalidPayload
         }
         return state
     }
@@ -361,22 +475,47 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         try setData(state.map { Data($0.rawValue.utf8) }, for: spaceURI, service: Self.stateService)
     }
 
-    /// Nil only when nothing is stored. Any other failure throws.
+    /// Nil only when nothing is stored in either Data Protection or legacy Keychain. Any other failure throws.
+    /// Lazily promotes legacy Keychain items to the Data Protection Keychain using write-before-delete.
     func data(for spaceURI: String, service: String) throws -> Data? {
-        var query = baseQuery(for: spaceURI, service: service)
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let data = result as? Data else { throw DriveError.vaultLocked }
+        var dpQuery = baseQuery(for: spaceURI, service: service, dataProtection: true)
+        dpQuery[kSecReturnData as String] = true
+        dpQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+        let (dpStatus, dpResult) = backend.copyMatching(dpQuery)
+        if dpStatus == errSecSuccess {
+            guard let data = dpResult as? Data else { throw DriveKeychainError.invalidPayload }
+            return data
+        }
+        if dpStatus != errSecItemNotFound {
+            throw DriveKeychainError.from(status: dpStatus)
+        }
+
+        // Fallback to legacy file-based Keychain only when absent from Data Protection Keychain.
+        var legacyQuery = baseQuery(for: spaceURI, service: service, dataProtection: false)
+        legacyQuery[kSecReturnData as String] = true
+        legacyQuery[kSecMatchLimit as String] = kSecMatchLimitOne
+        let (legacyStatus, legacyResult) = backend.copyMatching(legacyQuery)
+        if legacyStatus == errSecItemNotFound { return nil }
+        guard legacyStatus == errSecSuccess else {
+            throw DriveKeychainError.from(status: legacyStatus)
+        }
+        guard let data = legacyResult as? Data else {
+            throw DriveKeychainError.invalidPayload
+        }
+
+        // Write-before-delete promotion: preserve the legacy item if writing to Data Protection fails.
+        try save(data, query: baseQuery(for: spaceURI, service: service, dataProtection: true))
+        try? deleteSingle(baseQuery(for: spaceURI, service: service, dataProtection: false))
         return data
     }
 
     func setData(_ data: Data?, for spaceURI: String, service: String) throws {
-        let query = baseQuery(for: spaceURI, service: service)
-        guard let data else { return try delete(query) }
-        try save(data, query: query)
+        guard let data else {
+            try deleteFromBothStores(spaceURI: spaceURI, service: service)
+            return
+        }
+        try save(data, query: baseQuery(for: spaceURI, service: service, dataProtection: true))
+        try? deleteSingle(baseQuery(for: spaceURI, service: service, dataProtection: false))
     }
 
     /// Update in place so a failed write cannot destroy the only stored copy.
@@ -385,17 +524,55 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
-        var status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
+        var status = backend.update(query, attributes: values)
         if status == errSecItemNotFound {
-            status = SecItemAdd(query.merging(values) { $1 } as CFDictionary, nil)
+            status = backend.add(query.merging(values) { $1 })
         }
-        guard status == errSecSuccess else { throw DriveError.cannotWrite }
+        guard status == errSecSuccess else { throw DriveKeychainError.from(status: status) }
     }
 
-    private func delete(_ query: [String: Any]) throws {
-        let status = SecItemDelete(query as CFDictionary)
+    private func deleteFromBothStores(spaceURI: String, service: String) throws {
+        var firstError: Error?
+        do {
+            try deleteSingle(baseQuery(for: spaceURI, service: service, dataProtection: true))
+        } catch {
+            firstError = error
+        }
+        do {
+            try deleteSingle(baseQuery(for: spaceURI, service: service, dataProtection: false))
+        } catch {
+            if firstError == nil { firstError = error }
+        }
+        if let firstError { throw firstError }
+    }
+
+    private func deleteAllFromBothStores(service: String) throws {
+        var firstError: Error?
+        do {
+            try deleteSingle(baseQuery(for: nil, service: service, dataProtection: true))
+        } catch {
+            firstError = error
+        }
+        do {
+            let legacyQuery = baseQuery(for: nil, service: service, dataProtection: false)
+            // Legacy file-based macOS Keychain deletes one matching item per SecItemDelete call.
+            for _ in 0..<Self.maximumLegacyBulkDeleteIterations {
+                let status = backend.delete(legacyQuery)
+                if status == errSecItemNotFound { break }
+                guard status == errSecSuccess else {
+                    throw DriveKeychainError.from(status: status)
+                }
+            }
+        } catch {
+            if firstError == nil { firstError = error }
+        }
+        if let firstError { throw firstError }
+    }
+
+    private func deleteSingle(_ query: [String: Any]) throws {
+        let status = backend.delete(query)
         guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw DriveError.cannotWrite
+            throw DriveKeychainError.from(status: status)
         }
     }
 }
@@ -404,6 +581,11 @@ final class InMemoryDriveVaultKeyStore: DriveVaultKeyStore, @unchecked Sendable 
     private let lock = NSLock()
     private var storage: [String: String] = [:]
     private var states: [String: DriveVaultState] = [:]
+    private var recoveryCodeError: Error?
+
+    func setRecoveryCodeErrorForTesting(_ error: Error?) {
+        lock.withLock { recoveryCodeError = error }
+    }
 
     func vaultState(for spaceURI: String) throws -> DriveVaultState? {
         lock.withLock { states[spaceURI] }
@@ -413,23 +595,30 @@ final class InMemoryDriveVaultKeyStore: DriveVaultKeyStore, @unchecked Sendable 
         lock.withLock { states[spaceURI] = state }
     }
 
-    func recoveryCode(for spaceURI: String) -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return storage[spaceURI]
+    func recoveryCode(for spaceURI: String) throws -> String? {
+        try lock.withLock {
+            if let recoveryCodeError { throw recoveryCodeError }
+            return storage[spaceURI]
+        }
     }
 
     func setRecoveryCode(_ code: String, for spaceURI: String) throws {
         let normalized = DriveSpaceCipher.normalizeCode(code)
         guard !normalized.isEmpty else { throw DriveError.invalidCode }
-        lock.lock()
-        storage[spaceURI] = normalized
-        lock.unlock()
+        lock.withLock {
+            storage[spaceURI] = normalized
+        }
     }
 
     func removeRecoveryCode(for spaceURI: String) throws {
-        lock.lock()
-        storage.removeValue(forKey: spaceURI)
-        lock.unlock()
+        lock.withLock {
+            storage.removeValue(forKey: spaceURI)
+        }
+    }
+
+    func removeAllRecoveryCodes() throws {
+        lock.withLock {
+            storage.removeAll()
+        }
     }
 }

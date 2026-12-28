@@ -1,6 +1,7 @@
 import FileProvider
 import Foundation
 import Petrel
+import Security
 import Testing
 @testable import ATProtoDrive
 
@@ -10,9 +11,14 @@ private actor MockEncryptedSpaceServer {
     var rawCreatedKeys: [(collection: String, key: String)] = []
     private var hidesVault = false
     private var refusedCollection: String?
+    private var blockDelay: Duration?
+    private var activeBlockOps = 0
+    private var peakBlockOps = 0
 
     func hideVault() { hidesVault = true }
     func refuseCreates(in collection: String?) { refusedCollection = collection }
+    func setBlockDelay(_ delay: Duration?) { blockDelay = delay }
+    func peakBlockConcurrency() -> Int { peakBlockOps }
 
     private func storageKey(_ collection: String, _ key: String) -> String {
         "\(collection)/\(key)"
@@ -31,12 +37,24 @@ private actor MockEncryptedSpaceServer {
         return SpaceDriveStorage.Record(key: rkey, value: value)
     }
 
-    func read(_ collection: String, _ key: String) throws -> ATProtocolUnknown {
+    func read(_ collection: String, _ key: String) async throws -> ATProtocolUnknown {
+        if let blockDelay, collection == SpaceDriveStorage.blockCollection {
+            activeBlockOps += 1
+            peakBlockOps = max(peakBlockOps, activeBlockOps)
+            defer { activeBlockOps -= 1 }
+            try await Task.sleep(for: blockDelay)
+        }
         guard let value = records[storageKey(collection, key)] else { throw DriveError.missing }
         return value
     }
 
-    func create(_ collection: String, _ key: String, _ record: ATProtocolUnknown) throws {
+    func create(_ collection: String, _ key: String, _ record: ATProtocolUnknown) async throws {
+        if let blockDelay, collection == SpaceDriveStorage.blockCollection {
+            activeBlockOps += 1
+            peakBlockOps = max(peakBlockOps, activeBlockOps)
+            defer { activeBlockOps -= 1 }
+            try await Task.sleep(for: blockDelay)
+        }
         if collection == refusedCollection { throw URLError(.networkConnectionLost) }
         let sk = storageKey(collection, key)
         if records[sk] != nil { throw DriveError.conflict }
@@ -173,7 +191,7 @@ struct DriveEncryptedSpaceTests {
             #expect(fields["format"]?.intValue == 2)
         }
         let rawBlockKeys = await server.rawCreatedKeys.filter { $0.collection == SpaceDriveStorage.blockCollection }.map(\.key)
-        for plainKey in version.blocks {
+        for plainKey in version.blocks ?? [] {
             #expect(!rawBlockKeys.contains(plainKey))
         }
         for json in try await server.allRawJSONStrings() {
@@ -419,5 +437,900 @@ struct DriveEncryptedSpaceTests {
         )
         let content = try Data(contentsOf: fetched.url)
         #expect(content == Data("Encrypted cloud Finder note".utf8))
+    }
+
+    @Test func keychainWritesAlwaysTargetDataProtectionWithDeviceOnlyAccessibilityAndAccessGroup() throws {
+        let backend = MockDriveKeychainBackend()
+        let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
+        let store = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
+        let markStore = KeychainDriveV3MarkStore(accessGroup: accessGroup, backend: backend)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let mark = DriveV3Mark(sequence: 7, digest: Data([1, 2, 3, 4]))
+
+        try store.setRecoveryCode(code, for: Self.spaceURI)
+        try store.setVaultState(.encrypted, for: Self.spaceURI)
+        try markStore.setMark(mark, for: Self.spaceURI)
+
+        let addOps = backend.recordedOperations.filter { $0.kind == .add }
+        #expect(addOps.count == 3)
+        for op in addOps {
+            #expect(op.dataProtection == true)
+            #expect(op.accessGroup == accessGroup)
+            #expect(op.accessible == (kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String))
+        }
+        #expect(backend.dataProtectionItem(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup) == Data(code.utf8))
+        #expect(backend.dataProtectionItem(service: KeychainDriveVaultKeyStore.stateService, account: Self.spaceURI, accessGroup: accessGroup) == Data("encrypted".utf8))
+        #expect(backend.dataProtectionItem(service: KeychainDriveV3MarkStore.service, account: Self.spaceURI, accessGroup: accessGroup) != nil)
+        #expect(backend.legacyItemCount == 0)
+    }
+
+    @Test func lazyMigrationPromotesLegacyItemsWriteBeforeDeleteAndNeverDowngrades() throws {
+        let backend = MockDriveKeychainBackend()
+        let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
+        let store = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
+        let markStore = KeychainDriveV3MarkStore(accessGroup: accessGroup, backend: backend)
+        let legacyCode = try DriveSpaceCipher.generateRecoveryCode()
+        let legacyMark = DriveV3Mark(sequence: 4, digest: Data([9, 8, 7]))
+        let encodedMark = try JSONEncoder().encode(legacyMark)
+
+        // Seed legacy login.keychain-db items without kSecUseDataProtectionKeychain.
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data(legacyCode.utf8))
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.stateService, account: Self.spaceURI, accessGroup: accessGroup, data: Data("encrypted".utf8))
+        backend.seedLegacy(service: KeychainDriveV3MarkStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: encodedMark)
+
+        // First read promotes recovery code: read DP (miss) -> read legacy (hit) -> write DP -> delete legacy.
+        let readCode = try store.recoveryCode(for: Self.spaceURI)
+        #expect(readCode == legacyCode)
+        #expect(backend.dataProtectionItem(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup) == Data(legacyCode.utf8))
+        #expect(backend.legacyItem(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup) == nil)
+
+        let codeOps = backend.recordedOperations.filter { $0.service == KeychainDriveVaultKeyStore.service }
+        let writeIndex = try #require(codeOps.firstIndex(where: { $0.kind == .add && $0.dataProtection }))
+        let legacyDeleteIndex = try #require(codeOps.firstIndex(where: { $0.kind == .delete && !$0.dataProtection }))
+        #expect(writeIndex < legacyDeleteIndex)
+
+        // Vault state and V3 mark also lazily promote on first read.
+        #expect(try store.vaultState(for: Self.spaceURI) == .encrypted)
+        #expect(try markStore.mark(for: Self.spaceURI) == legacyMark)
+        #expect(backend.legacyItemCount == 0)
+
+        // Subsequent read hits Data Protection Keychain directly and never consults legacy Keychain.
+        let staleLegacyCode = try DriveSpaceCipher.generateRecoveryCode()
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data(staleLegacyCode.utf8))
+        backend.clearRecordedOperations()
+        #expect(try store.recoveryCode(for: Self.spaceURI) == legacyCode)
+        #expect(backend.recordedOperations.allSatisfy { $0.dataProtection })
+    }
+
+    @Test func writingToDataProtectionRemovesStaleLegacyCopy() throws {
+        let backend = MockDriveKeychainBackend()
+        let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
+        let store = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
+        let markStore = KeychainDriveV3MarkStore(accessGroup: accessGroup, backend: backend)
+        let staleCode = try DriveSpaceCipher.generateRecoveryCode()
+        let freshCode = try DriveSpaceCipher.generateRecoveryCode()
+        let freshMark = DriveV3Mark(sequence: 9, digest: Data([9, 8, 7]))
+
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data(staleCode.utf8))
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.stateService, account: Self.spaceURI, accessGroup: accessGroup, data: Data("upgrading".utf8))
+        backend.seedLegacy(service: KeychainDriveV3MarkStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data([0]))
+
+        try store.setRecoveryCode(freshCode, for: Self.spaceURI)
+        try store.setVaultState(.encrypted, for: Self.spaceURI)
+        try markStore.setMark(freshMark, for: Self.spaceURI)
+
+        #expect(backend.legacyItemCount == 0)
+        #expect(try store.recoveryCode(for: Self.spaceURI) == freshCode)
+        #expect(try store.vaultState(for: Self.spaceURI) == .encrypted)
+        #expect(try markStore.mark(for: Self.spaceURI) == freshMark)
+    }
+
+    @Test func lazyMigrationLeavesLegacyItemIntactWhenDataProtectionWriteFails() throws {
+        let backend = MockDriveKeychainBackend()
+        let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
+        let store = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
+        let legacyCode = try DriveSpaceCipher.generateRecoveryCode()
+
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data(legacyCode.utf8))
+        backend.nextAddStatus = errSecMissingEntitlement
+
+        #expect(throws: DriveKeychainError.entitlementMissing(errSecMissingEntitlement)) {
+            _ = try store.recoveryCode(for: Self.spaceURI)
+        }
+        // Legacy item must still be present and untouched.
+        #expect(backend.legacyItem(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup) == Data(legacyCode.utf8))
+        #expect(backend.dataProtectionItem(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup) == nil)
+    }
+
+    @Test func dualStoreDeletionClearsBothKeychainsAndRemoveAllPreservesStateAndMarks() throws {
+        let backend = MockDriveKeychainBackend()
+        let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
+        let store = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
+        let markStore = KeychainDriveV3MarkStore(accessGroup: accessGroup, backend: backend)
+        let code1 = try DriveSpaceCipher.generateRecoveryCode()
+        let code2 = try DriveSpaceCipher.generateRecoveryCode()
+        let mark = DriveV3Mark(sequence: 3, digest: Data([4, 5, 6]))
+
+        // Seed both stores for spaceURI and otherURI.
+        try store.setRecoveryCode(code1, for: Self.spaceURI)
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data(code1.utf8))
+        try store.setVaultState(.encrypted, for: Self.spaceURI)
+        try markStore.setMark(mark, for: Self.spaceURI)
+
+        try store.removeRecoveryCode(for: Self.spaceURI)
+        #expect(backend.dataProtectionItem(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup) == nil)
+        #expect(backend.legacyItem(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup) == nil)
+        #expect(try store.recoveryCode(for: Self.spaceURI) == nil)
+
+        // Seed multiple items across both stores and verify removeAllRecoveryCodes purges only vault.v2.
+        try store.setRecoveryCode(code1, for: Self.spaceURI)
+        try store.setRecoveryCode(code2, for: Self.otherURI)
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data(code1.utf8))
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: Self.otherURI, accessGroup: accessGroup, data: Data(code2.utf8))
+
+        try store.removeAllRecoveryCodes()
+        #expect(try store.recoveryCode(for: Self.spaceURI) == nil)
+        #expect(try store.recoveryCode(for: Self.otherURI) == nil)
+        #expect(backend.legacyItemCount == 0)
+        // Non-secret vault state and V3 anti-rollback marks must survive.
+        #expect(try store.vaultState(for: Self.spaceURI) == .encrypted)
+        #expect(try markStore.mark(for: Self.spaceURI) == mark)
+    }
+
+    @Test func recoveryCodeThrowsTypedKeychainErrorsAndSpaceDriveStorageDoesNotMaskThemAsVaultLocked() async throws {
+        let backend = MockDriveKeychainBackend()
+        let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
+        let store = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
+
+        // Missing item in both stores returns nil.
+        #expect(try store.recoveryCode(for: Self.spaceURI) == nil)
+
+        // Locked Keychain throws DriveKeychainError.locked instead of nil.
+        backend.nextCopyMatchingStatus = errSecInteractionNotAllowed
+        #expect(throws: DriveKeychainError.locked(errSecInteractionNotAllowed)) {
+            _ = try store.recoveryCode(for: Self.spaceURI)
+        }
+
+        // Auth failure throws DriveKeychainError.authenticationFailed.
+        backend.nextCopyMatchingStatus = errSecAuthFailed
+        #expect(throws: DriveKeychainError.authenticationFailed(errSecAuthFailed)) {
+            _ = try store.recoveryCode(for: Self.spaceURI)
+        }
+
+        // Missing entitlement throws DriveKeychainError.entitlementMissing.
+        backend.nextCopyMatchingStatus = errSecMissingEntitlement
+        #expect(throws: DriveKeychainError.entitlementMissing(errSecMissingEntitlement)) {
+            _ = try store.recoveryCode(for: Self.spaceURI)
+        }
+
+        // Corrupt UTF-8 payload throws DriveKeychainError.invalidPayload.
+        backend.seedDataProtection(service: KeychainDriveVaultKeyStore.service, account: Self.spaceURI, accessGroup: accessGroup, data: Data([0xFF, 0xFE]))
+        #expect(throws: DriveKeychainError.invalidPayload) {
+            _ = try store.recoveryCode(for: Self.spaceURI)
+        }
+
+        // SpaceDriveStorage propagates DriveKeychainError instead of misclassifying as DriveError.vaultLocked.
+        let server = MockEncryptedSpaceServer()
+        let ownerStore = InMemoryDriveVaultKeyStore()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await server.makeStorage(vaultStore: ownerStore).initializeEncryption(recoveryCode: code)
+
+        let failingStore = InMemoryDriveVaultKeyStore()
+        failingStore.setRecoveryCodeErrorForTesting(DriveKeychainError.locked(errSecInteractionNotAllowed))
+        let storage = server.makeStorage(vaultStore: failingStore)
+        await #expect(throws: DriveKeychainError.locked(errSecInteractionNotAllowed)) {
+            _ = try await storage.load()
+        }
+        #expect(throws: DriveKeychainError.locked(errSecInteractionNotAllowed)) {
+            _ = try storage.storedRecoveryCode()
+        }
+    }
+
+    @Test func finderEngineAndBackgroundRunnerFailClosedWhenLockedEvenWithStaleReplica() async throws {
+        let server = MockEncryptedSpaceServer()
+        let accountDID = "did:plc:alice"
+        let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
+        let sharedStore = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: sharedStore)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: code)
+
+        let base = try await storage.load()
+        let added = try await DriveFiles.text("Cached plaintext block", named: "Confidential.txt", parent: nil, catalog: base, storage: storage)
+        let itemID = try #require(added.selection.first)
+
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-LockFailClosed-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let offlineRoot = temp.appendingPathComponent("Offline")
+        let locksRoot = temp.appendingPathComponent("Locks")
+        let configStore = DriveSharedConfigStore(root: temp.appendingPathComponent("SyncState"))
+        try await configStore.saveAccounts([DrivePersistedAccountRecord(id: accountDID, handle: "alice.test", authMode: "publicOAuth")])
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [accountDID],
+            accountHandles: [accountDID: "alice.test"],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: false,
+            syncPaused: false,
+            pollIntervalSeconds: 60
+        ))
+
+        let replica = DriveReplica(root: offlineRoot, account: accountDID)
+        _ = try await replica.sync(with: storage, owner: accountDID, enable: true, downloadAllBlocks: true)
+        #expect(try await replica.snapshot() != nil)
+
+        // Remove recovery code from vaultStore while leaving the stale plaintext replica on disk.
+        try storage.lockLocally()
+        #expect(try sharedStore.vaultState(for: spaceURI) == .encrypted)
+        #expect(try sharedStore.recoveryCode(for: spaceURI) == nil)
+
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: accountDID)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - alice.test",
+            backend: .cloud(
+                accountDID: accountDID,
+                replica: replica,
+                remoteProvider: { storage },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: accountDID, locksRoot: locksRoot)
+            ),
+            stateStore: stateStore,
+            configStore: configStore,
+            vaultStore: sharedStore,
+            onNotifyChange: { _, _ in }
+        )
+
+        let fpItemID = NSFileProviderItemIdentifier(itemID.uuidString.lowercased())
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await engine.loadLocalSnapshot()
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await engine.item(for: fpItemID)
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await engine.enumerateItems(container: .workingSet)
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await engine.fetchContents(for: fpItemID, destinationDirectory: temp.appendingPathComponent("Fetch"))
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await engine.fetchThumbnail(for: fpItemID, requestedSize: CGSize(width: 128, height: 128))
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await engine.syncWithRemote(force: false)
+        }
+        let mapped = await engine.mapToFileProviderError(DriveError.vaultLocked) as? NSFileProviderError
+        #expect(mapped?.code == .notAuthenticated)
+
+        let runner = DriveBackgroundSyncRunner(
+            configStore: configStore,
+            offlineRoot: offlineRoot,
+            locksRoot: locksRoot,
+            vaultStore: sharedStore,
+            storageFactory: { _ in storage },
+            signalDomain: { _ in }
+        )
+        let unpausedStatuses = await runner.syncAll(force: false)
+        #expect(unpausedStatuses.first?.state == .vaultLocked)
+
+        // Even when sync is paused, runner must fail closed and never read the stale replica.
+        _ = try await configStore.updateConfig { $0.syncPaused = true }
+        let pausedStatuses = await runner.syncAll(force: false)
+        #expect(pausedStatuses.first?.state == .vaultLocked)
+    }
+
+    @MainActor @Test func lockVaultLocallyPurgesReplicaPreviewsThumbnailsDomainStateAndBlocksReload() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-LockPurge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let accountDID = "did:plc:alice"
+        let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
+        let server = MockEncryptedSpaceServer()
+        let vaultStore = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: vaultStore)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: code)
+
+        // Minimal valid 1x1 PNG for thumbnail cache verification.
+        let oneByOnePNG = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=")!
+        let pngURL = temp.appendingPathComponent("secret.png")
+        try oneByOnePNG.write(to: pngURL)
+
+        let base = try await storage.load()
+        let added = try await DriveFiles.importItems([pngURL], into: nil, catalog: base, storage: storage)
+        let itemID = try #require(added.selection.first)
+
+        let library = DriveLibrary(root: temp.appendingPathComponent("Library"), isSample: true)
+        let replica = library.replica(for: accountDID)
+        _ = try await replica.sync(with: storage, owner: accountDID, enable: true, downloadAllBlocks: true)
+
+        let locksRoot = temp.appendingPathComponent("Locks")
+        let syncStateRoot = temp.appendingPathComponent("SyncState")
+        let configStore = DriveSharedConfigStore(root: syncStateRoot)
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: accountDID)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
+        let stamp = DriveItemStamp(
+            parentRawID: NSFileProviderItemIdentifier.rootContainer.rawValue,
+            name: "secret.png",
+            contentVersion: Data("v1".utf8),
+            metadataVersion: Data("m1".utf8),
+            isTrashed: false,
+            isFolder: false,
+            isHidden: false
+        )
+        try await stateStore.recordSnapshot(generation: 1, items: [itemID: stamp])
+        #expect(await stateStore.snapshot(forGeneration: 1) != nil)
+
+        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(
+            id: accountDID,
+            handle: "alice.test",
+            client: client,
+            credentials: credentials,
+            authMode: .publicOAuth
+        )
+
+        let finderController = DriveFinderController(library: library, configStore: configStore, isDisabled: true)
+        let browser = DriveBrowser(
+            storage: storage,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: locksRoot,
+            syncStateRoot: syncStateRoot
+        )
+        browser.onVaultLocked = { did in
+            guard let did else { return }
+            await finderController.handleVaultLocked(did: did)
+        }
+        defer { browser.clearPreview() }
+
+        await browser.load(synchronize: false)
+        #expect(browser.loaded)
+        #expect(!browser.vaultLocked)
+        #expect(browser.offlineStatus != nil)
+
+        let item = try #require(browser.catalog.items[itemID])
+        browser.selection = [itemID]
+        #expect(browser.quickLook(item))
+        let previewDeadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < previewDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let previewDir = try #require(browser.previewDirectory)
+        #expect(FileManager.default.fileExists(atPath: previewDir.path))
+
+        let thumb = try await browser.thumbnails.image(item, from: browser.storage)
+        #expect(thumb != nil)
+        #expect(await browser.thumbnails.hasCachedImage(for: item))
+
+        let replicaDir = temp.appendingPathComponent("Library/Offline").appendingPathComponent(DriveFormat.digest(Data(accountDID.utf8)))
+        #expect(FileManager.default.fileExists(atPath: replicaDir.appendingPathComponent("state.json").path))
+
+        // Lock locally and verify every plaintext artifact is permanently purged.
+        let locked = await browser.lockVaultLocally()
+        #expect(locked)
+        #expect(browser.vaultLocked)
+        #expect(!browser.loaded)
+        #expect(browser.catalog.items.isEmpty)
+        #expect(browser.offlineStatus == nil)
+        #expect(!browser.offlineConflict)
+        #expect(browser.preview == nil)
+        #expect(browser.previewDirectory == nil)
+        #expect(try vaultStore.recoveryCode(for: spaceURI) == nil)
+        #expect(try vaultStore.vaultState(for: spaceURI) == .encrypted)
+        #expect(!FileManager.default.fileExists(atPath: replicaDir.path))
+        #expect(!FileManager.default.fileExists(atPath: previewDir.path))
+        #expect(!(await browser.thumbnails.hasCachedImage(for: item)))
+        #expect(await stateStore.snapshot(forGeneration: 1) == nil)
+        #expect(finderController.status(for: accountDID)?.state == .vaultLocked)
+
+        // Even if a stale plaintext replica is artificially placed back on disk, load() must fail closed.
+        let separateStore = InMemoryDriveVaultKeyStore()
+        let separateStorage = server.makeStorage(spaceURI: spaceURI, vaultStore: separateStore)
+        try await separateStorage.unlock(with: code)
+        _ = try await replica.sync(with: separateStorage, owner: accountDID, enable: true, downloadAllBlocks: true)
+        #expect(try await replica.snapshot() != nil)
+
+        await browser.load(synchronize: false)
+        #expect(browser.vaultLocked)
+        #expect(!browser.loaded)
+        #expect(browser.catalog.items.isEmpty)
+        #expect(browser.offlineStatus == nil)
+
+        let relaunched = DriveBrowser(
+            storage: storage,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: locksRoot,
+            syncStateRoot: syncStateRoot
+        )
+        await relaunched.load(synchronize: false)
+        #expect(relaunched.vaultLocked)
+        #expect(!relaunched.loaded)
+        #expect(relaunched.catalog.items.isEmpty)
+
+        // Unlocking with the valid recovery code restores access.
+        try await storage.unlock(with: code)
+        await browser.load(synchronize: false)
+        #expect(!browser.vaultLocked)
+        #expect(browser.loaded)
+        #expect(browser.catalog.items[itemID]?.name == "secret.png")
+    }
+
+    @MainActor @Test func lockVaultLocallyProtectsPendingOfflineEditsUntilExplicitlyDiscarded() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-LockPending-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let accountDID = "did:plc:alice"
+        let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
+        let server = MockEncryptedSpaceServer()
+        let vaultStore = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: vaultStore)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: code)
+
+        let initial = try await DriveFiles.text("base", named: "Draft.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let itemID = try #require(initial.selection.first)
+
+        let library = DriveLibrary(root: temp.appendingPathComponent("Library"), isSample: true)
+        let replica = library.replica(for: accountDID)
+        let synced = try await replica.sync(with: storage, owner: accountDID, enable: true, downloadAllBlocks: true)
+        _ = try await DriveFiles.text("unsynced edit", named: "Draft.txt", parent: nil, catalog: synced.catalog, storage: replica, replacing: itemID)
+        #expect(!(try await replica.pendingItemIDs().isEmpty))
+
+        await #expect(throws: DriveError.pendingChanges) {
+            try await replica.purgePermanently(discardingPendingEdits: false)
+        }
+
+        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(
+            id: accountDID,
+            handle: "alice.test",
+            client: client,
+            credentials: credentials,
+            authMode: .publicOAuth
+        )
+        let browser = DriveBrowser(
+            storage: storage,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: temp.appendingPathComponent("Locks"),
+            syncStateRoot: temp.appendingPathComponent("SyncState")
+        )
+        await browser.load(synchronize: false)
+        #expect(browser.loaded)
+        #expect(await browser.hasPendingOfflineEdits())
+
+        // Without explicit discard confirmation, locking must refuse and preserve edits + Keychain code.
+        let blocked = await browser.lockVaultLocally()
+        #expect(!blocked)
+        #expect(!browser.vaultLocked)
+        #expect(browser.loaded)
+        #expect(browser.problem != nil)
+        #expect(try vaultStore.recoveryCode(for: spaceURI) != nil)
+        #expect(try await replica.snapshot()?.status.pending == true)
+
+        // With explicit discard confirmation, locking purges the replica and removes the Keychain code.
+        let forced = await browser.lockVaultLocally(discardingPendingEdits: true)
+        #expect(forced)
+        #expect(browser.vaultLocked)
+        #expect(!browser.loaded)
+        #expect(try vaultStore.recoveryCode(for: spaceURI) == nil)
+        #expect(try await replica.snapshot() == nil)
+    }
+
+    @Test func encryptedSessionCachesRecoveryCodeOnceAndLockLocallyFailsImmediately() async throws {
+        final class CountingVaultKeyStore: DriveVaultKeyStore, @unchecked Sendable {
+            private let inner = InMemoryDriveVaultKeyStore()
+            private let lock = NSLock()
+            private var lookups = 0
+
+            var recoveryCodeLookups: Int { lock.withLock { lookups } }
+
+            func vaultState(for spaceURI: String) throws -> DriveVaultState? {
+                try inner.vaultState(for: spaceURI)
+            }
+
+            func setVaultState(_ state: DriveVaultState?, for spaceURI: String) throws {
+                try inner.setVaultState(state, for: spaceURI)
+            }
+
+            func recoveryCode(for spaceURI: String) throws -> String? {
+                lock.withLock { lookups += 1 }
+                return try inner.recoveryCode(for: spaceURI)
+            }
+
+            func setRecoveryCode(_ code: String, for spaceURI: String) throws {
+                try inner.setRecoveryCode(code, for: spaceURI)
+            }
+
+            func removeRecoveryCode(for spaceURI: String) throws {
+                try inner.removeRecoveryCode(for: spaceURI)
+            }
+
+            func removeAllRecoveryCodes() throws {
+                try inner.removeAllRecoveryCodes()
+            }
+        }
+
+        let server = MockEncryptedSpaceServer()
+        let setupStore = InMemoryDriveVaultKeyStore()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await server.makeStorage(vaultStore: setupStore).initializeEncryption(recoveryCode: code)
+
+        // Fresh storage instance backed by a store that already holds the recovery code.
+        let countingStore = CountingVaultKeyStore()
+        try countingStore.setVaultState(.encrypted, for: Self.spaceURI)
+        try countingStore.setRecoveryCode(code, for: Self.spaceURI)
+        let storage = server.makeStorage(vaultStore: countingStore)
+
+        var blocks: [(key: String, data: Data)] = []
+        for index in 0..<8 {
+            let data = Data(repeating: UInt8(index + 1), count: 1024)
+            let key = DriveFormat.digest(data)
+            blocks.append((key: key, data: data))
+            try await storage.put(data, key: key)
+        }
+        for block in blocks {
+            let loaded = try await storage.get(block.key)
+            #expect(loaded == block.data)
+        }
+        #expect(countingStore.recoveryCodeLookups == 1)
+
+        // Locking locally clears the in-memory unlock cache immediately.
+        try storage.lockLocally()
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.get(blocks[0].key)
+        }
+        let extra = Data("blocked-write".utf8)
+        await #expect(throws: DriveError.vaultLocked) {
+            try await storage.put(extra, key: DriveFormat.digest(extra))
+        }
+
+        // Unlocking restores access and forgetEncryption clears cached state.
+        try await storage.unlock(with: code)
+        #expect(try await storage.get(blocks[0].key) == blocks[0].data)
+        try storage.forgetEncryption()
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.get(blocks[0].key)
+        }
+    }
+
+    @Test func upgradeToEncryptedBoundsConcurrencyAndReassemblesByteIdentically() async throws {
+        final class ProgressRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Int64] = []
+            func record(_ completed: Int64) { lock.withLock { values.append(completed) } }
+            var recorded: [Int64] { lock.withLock { values } }
+        }
+
+        let server = MockEncryptedSpaceServer()
+        let store = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(vaultStore: store)
+
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-UpgradeConc-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        var payload = Data(capacity: 10 * DriveFormat.blockSize + 77)
+        for index in 0..<10 {
+            var block = Data(repeating: UInt8(index + 1), count: DriveFormat.blockSize)
+            block[0] = UInt8(index)
+            payload.append(block)
+        }
+        payload.append(Data(repeating: 0xCC, count: 77))
+        let fileURL = temp.appendingPathComponent("UpgradeTarget.bin")
+        try payload.write(to: fileURL)
+
+        let imported = try await DriveFiles.importItems([fileURL], into: nil, catalog: storage.load(), storage: storage)
+        let itemID = try #require(imported.selection.first)
+
+        await server.setBlockDelay(.milliseconds(25))
+        let progress = ProgressRecorder()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let upgraded = try await storage.upgradeToEncrypted(recoveryCode: code) { done, _ in
+            progress.record(done)
+        }
+
+        let peak = await server.peakBlockConcurrency()
+        #expect(peak <= DriveBlockRunner.defaultMaxConcurrency)
+        #expect(peak > 1)
+        #expect(progress.recorded.last == Int64(payload.count))
+        #expect(zip(progress.recorded, progress.recorded.dropFirst()).allSatisfy { $0 <= $1 })
+
+        await server.setBlockDelay(nil)
+        let reader = server.makeStorage(vaultStore: InMemoryDriveVaultKeyStore())
+        try await reader.unlock(with: code)
+        let loaded = try await reader.load()
+        #expect(loaded == upgraded)
+        let version = try #require(loaded.items[itemID]?.current)
+        #expect(try await DriveFiles.read(version, from: reader, maximum: payload.count) == payload)
+    }
+
+    @Test func invalidateUnlockedCacheEvictsCachedRecoveryCodeAfterExternalLock() async throws {
+        let server = MockEncryptedSpaceServer()
+        let store = InMemoryDriveVaultKeyStore()
+        let spaceURI = "at://did:plc:alice/blue.catbird.space.definition/personal"
+        let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: store)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: code)
+        let saved = try await DriveFiles.text("secret", named: "Note.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let blockKey = try #require(saved.catalog.items.values.first?.current?.blocks?.first)
+
+        // Warm the unlocked vault cache.
+        _ = try await storage.get(blockKey)
+
+        // Simulate another process removing the Keychain recovery code and evicting the cached storage.
+        try store.removeRecoveryCode(for: spaceURI)
+        storage.invalidateUnlockedCache()
+
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.get(blockKey)
+        }
+    }
+
+    @MainActor @Test func lockVaultLocallyProtectsUnresolvedConflictsUntilExplicitlyDiscarded() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-LockConflict-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let accountDID = "did:plc:alice"
+        let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
+        let server = MockEncryptedSpaceServer()
+        let vaultStore = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: vaultStore)
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: code)
+
+        let initial = try await DriveFiles.text("base", named: "Conflict.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let itemID = try #require(initial.selection.first)
+
+        let library = DriveLibrary(root: temp.appendingPathComponent("Library"), isSample: true)
+        let replica = library.replica(for: accountDID)
+        let synced = try await replica.sync(with: storage, owner: accountDID, enable: true, downloadAllBlocks: true)
+
+        // Edit both local replica and remote server to create a per-item conflict (edits becomes nil while conflicts holds the local copy).
+        _ = try await DriveFiles.text("local version", named: "Conflict.txt", parent: nil, catalog: synced.catalog, storage: replica, replacing: itemID)
+        _ = try await DriveFiles.text("remote version", named: "Conflict.txt", parent: nil, catalog: initial.catalog, storage: storage, replacing: itemID)
+
+        let conflicted = try await replica.sync(with: storage, owner: accountDID)
+        #expect(!conflicted.status.pending)
+        #expect(conflicted.status.hasConflicts)
+
+        await #expect(throws: DriveError.pendingChanges) {
+            try await replica.purgePermanently(discardingPendingEdits: false)
+        }
+
+        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(
+            id: accountDID,
+            handle: "alice.test",
+            client: client,
+            credentials: credentials,
+            authMode: .publicOAuth
+        )
+        let browser = DriveBrowser(
+            storage: storage,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: temp.appendingPathComponent("Locks"),
+            syncStateRoot: temp.appendingPathComponent("SyncState")
+        )
+        await browser.load(synchronize: false)
+        #expect(browser.loaded)
+        #expect(!browser.offlineConflicts.isEmpty)
+        #expect(await browser.hasPendingOfflineEdits())
+
+        // Without explicit discard confirmation, locking must refuse and keep conflict copies + Keychain code intact.
+        let blocked = await browser.lockVaultLocally(discardingPendingEdits: false)
+        #expect(!blocked)
+        #expect(!browser.vaultLocked)
+        #expect(browser.loaded)
+        #expect(browser.problem != nil)
+        #expect(try vaultStore.recoveryCode(for: spaceURI) != nil)
+        #expect(try await replica.snapshot()?.status.hasConflicts == true)
+
+        // With explicit discard confirmation, locking purges the replica and removes the Keychain code.
+        let forced = await browser.lockVaultLocally(discardingPendingEdits: true)
+        #expect(forced)
+        #expect(browser.vaultLocked)
+        #expect(!browser.loaded)
+        #expect(try vaultStore.recoveryCode(for: spaceURI) == nil)
+        #expect(try await replica.snapshot() == nil)
+    }
+}
+
+final class MockDriveKeychainBackend: DriveKeychainBackend, @unchecked Sendable {
+    enum OperationKind: Equatable {
+        case copyMatching, add, update, delete
+    }
+
+    struct RecordedOperation {
+        let kind: OperationKind
+        let service: String?
+        let account: String?
+        let accessGroup: String?
+        let dataProtection: Bool
+        let accessible: String?
+    }
+
+    private struct Key: Hashable {
+        let service: String
+        let account: String
+        let accessGroup: String
+    }
+
+    private let lock = NSLock()
+    private var dataProtectionItems: [Key: Data] = [:]
+    private var legacyItems: [Key: Data] = [:]
+    private var operations: [RecordedOperation] = []
+
+    var nextCopyMatchingStatus: OSStatus? {
+        get { lock.withLock { _nextCopyMatchingStatus } }
+        set { lock.withLock { _nextCopyMatchingStatus = newValue } }
+    }
+    private var _nextCopyMatchingStatus: OSStatus?
+
+    var nextAddStatus: OSStatus? {
+        get { lock.withLock { _nextAddStatus } }
+        set { lock.withLock { _nextAddStatus = newValue } }
+    }
+    private var _nextAddStatus: OSStatus?
+
+    var recordedOperations: [RecordedOperation] {
+        lock.withLock { operations }
+    }
+
+    var legacyItemCount: Int {
+        lock.withLock { legacyItems.count }
+    }
+
+    func clearRecordedOperations() {
+        lock.withLock { operations.removeAll() }
+    }
+
+    func seedLegacy(service: String, account: String, accessGroup: String?, data: Data) {
+        lock.withLock {
+            legacyItems[Key(service: service, account: account, accessGroup: accessGroup ?? "")] = data
+        }
+    }
+
+    func seedDataProtection(service: String, account: String, accessGroup: String?, data: Data) {
+        lock.withLock {
+            dataProtectionItems[Key(service: service, account: account, accessGroup: accessGroup ?? "")] = data
+        }
+    }
+
+    func legacyItem(service: String, account: String, accessGroup: String?) -> Data? {
+        lock.withLock {
+            legacyItems[Key(service: service, account: account, accessGroup: accessGroup ?? "")]
+        }
+    }
+
+    func dataProtectionItem(service: String, account: String, accessGroup: String?) -> Data? {
+        lock.withLock {
+            dataProtectionItems[Key(service: service, account: account, accessGroup: accessGroup ?? "")]
+        }
+    }
+
+    private func record(_ kind: OperationKind, query: [String: Any], values: [String: Any]? = nil) {
+        operations.append(RecordedOperation(
+            kind: kind,
+            service: query[kSecAttrService as String] as? String,
+            account: query[kSecAttrAccount as String] as? String,
+            accessGroup: query[kSecAttrAccessGroup as String] as? String,
+            dataProtection: (query[kSecUseDataProtectionKeychain as String] as? Bool) == true,
+            accessible: (values?[kSecAttrAccessible as String] ?? query[kSecAttrAccessible as String]) as? String
+        ))
+    }
+
+    private func key(from query: [String: Any]) -> Key? {
+        guard let service = query[kSecAttrService as String] as? String,
+              let account = query[kSecAttrAccount as String] as? String else { return nil }
+        let group = query[kSecAttrAccessGroup as String] as? String ?? ""
+        return Key(service: service, account: account, accessGroup: group)
+    }
+
+    func copyMatching(_ query: [String: Any]) -> (OSStatus, Any?) {
+        lock.withLock {
+            record(.copyMatching, query: query)
+            if let forced = _nextCopyMatchingStatus {
+                _nextCopyMatchingStatus = nil
+                return (forced, nil)
+            }
+            guard let k = key(from: query) else { return (errSecParam, nil) }
+            let isDP = (query[kSecUseDataProtectionKeychain as String] as? Bool) == true
+            let dict = isDP ? dataProtectionItems : legacyItems
+            guard let data = dict[k] else { return (errSecItemNotFound, nil) }
+            return (errSecSuccess, data)
+        }
+    }
+
+    func add(_ attributes: [String: Any]) -> OSStatus {
+        lock.withLock {
+            record(.add, query: attributes)
+            if let forced = _nextAddStatus {
+                _nextAddStatus = nil
+                return forced
+            }
+            guard let k = key(from: attributes), let data = attributes[kSecValueData as String] as? Data else {
+                return errSecParam
+            }
+            let isDP = (attributes[kSecUseDataProtectionKeychain as String] as? Bool) == true
+            if isDP {
+                if dataProtectionItems[k] != nil { return errSecDuplicateItem }
+                dataProtectionItems[k] = data
+            } else {
+                if legacyItems[k] != nil { return errSecDuplicateItem }
+                legacyItems[k] = data
+            }
+            return errSecSuccess
+        }
+    }
+
+    func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus {
+        lock.withLock {
+            record(.update, query: query, values: attributes)
+            guard let k = key(from: query), let data = attributes[kSecValueData as String] as? Data else {
+                return errSecParam
+            }
+            let isDP = (query[kSecUseDataProtectionKeychain as String] as? Bool) == true
+            if isDP {
+                guard dataProtectionItems[k] != nil else { return errSecItemNotFound }
+                dataProtectionItems[k] = data
+            } else {
+                guard legacyItems[k] != nil else { return errSecItemNotFound }
+                legacyItems[k] = data
+            }
+            return errSecSuccess
+        }
+    }
+
+    func delete(_ query: [String: Any]) -> OSStatus {
+        lock.withLock {
+            record(.delete, query: query)
+            guard let service = query[kSecAttrService as String] as? String else { return errSecParam }
+            let group = query[kSecAttrAccessGroup as String] as? String ?? ""
+            let isDP = (query[kSecUseDataProtectionKeychain as String] as? Bool) == true
+
+            if let account = query[kSecAttrAccount as String] as? String {
+                let k = Key(service: service, account: account, accessGroup: group)
+                if isDP {
+                    return dataProtectionItems.removeValue(forKey: k) != nil ? errSecSuccess : errSecItemNotFound
+                } else {
+                    return legacyItems.removeValue(forKey: k) != nil ? errSecSuccess : errSecItemNotFound
+                }
+            }
+
+            // Bulk delete by service + accessGroup.
+            if isDP {
+                let matching = dataProtectionItems.keys.filter { $0.service == service && $0.accessGroup == group }
+                guard !matching.isEmpty else { return errSecItemNotFound }
+                for k in matching { dataProtectionItems.removeValue(forKey: k) }
+                return errSecSuccess
+            } else {
+                // Simulate legacy macOS Keychain deleting one matching item per SecItemDelete call.
+                guard let first = legacyItems.keys.first(where: { $0.service == service && $0.accessGroup == group }) else {
+                    return errSecItemNotFound
+                }
+                legacyItems.removeValue(forKey: first)
+                return errSecSuccess
+            }
+        }
     }
 }

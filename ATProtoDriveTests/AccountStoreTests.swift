@@ -26,7 +26,6 @@ struct AccountStoreTests {
         #expect(AccountStore.publicClientId == "https://atprotodrive.catbird.blue/public-client-metadata.json")
         #expect(AccountStore.cabBackendURL == URL(string: "https://atprotodrive.catbird.blue")!)
         #expect(AccountStore.redirectUri == "blue.catbird.atprotodrive:/callback")
-        #expect(AccountStore.scope == "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete")
 
         // Private-use URI scheme redirect URI for discoverable client metadata must be the FQDN reversed
         let cabHost = try #require(URL(string: AccountStore.cabClientId)?.host)
@@ -39,6 +38,26 @@ struct AccountStoreTests {
 
         #expect(redirectScheme == expectedScheme)
         #expect(redirectScheme == publicExpectedScheme)
+    }
+
+    @Test func bothSignInPathsAskForTheSameScope() {
+        let wanted = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete blob:application/octet-stream"
+        #expect(AccountStore.scope == wanted)
+        #expect(DriveSharedAuthClient.scope == wanted)
+    }
+
+    @Test func grantsDecideWhetherDriveCanUpload() {
+        let asked = Set(AccountStore.scope.split(separator: " ").map(String.init))
+        #expect(DriveSharedAuthClient.canUpload(asked))
+        #expect(DriveSharedAuthClient.canUpload(["atproto", "blob:*/*"]))
+        #expect(!DriveSharedAuthClient.canUpload(asked.filter { !$0.hasPrefix("blob:") }))
+        #expect(!DriveSharedAuthClient.canUpload(["atproto", "blob:image/*"]))
+        // Sessions from before Petrel kept the grants.
+        #expect(!DriveSharedAuthClient.canUpload([]))
+    }
+
+    @MainActor @Test func anUnknownAccountCannotUpload() async {
+        #expect(await !AccountStore().canUpload("did:plc:nobody"))
     }
 
     @MainActor
@@ -193,5 +212,113 @@ struct AccountStoreTests {
         // Since no actual keychain session exists for did:plc:alice_persisted, client.getActiveAccountInfo() storedDID is nil or mismatch -> accounts is empty
         #expect(store.accounts.isEmpty)
         #expect(store.activeAccountID == nil)
+    }
+
+    @MainActor
+    @Test("remove(_:) deletes exclusive personal, loaded, and custom Space recovery codes while keeping shared Spaces and preserving vault state and marks")
+    func testRemoveAccountCleansUpExclusiveSpacesAndPreservesSharedAndNonSecretState() async throws {
+        let suiteName = "AccountStoreTests.multiSpaceCleanup.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let backend = MockDriveKeychainBackend()
+        let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
+        let vaultStore = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
+        let markStore = KeychainDriveV3MarkStore(accessGroup: accessGroup, backend: backend)
+        let store = AccountStore(userDefaults: defaults, vaultStore: vaultStore)
+
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: dummyClient))
+        let creds = SpaceCredentialManager(client: dummyClient, resolver: resolver)
+
+        let aliceDID = "did:plc:alice"
+        let bobDID = "did:plc:bob"
+        let alice = AccountStore.Account(id: aliceDID, handle: "alice.test", client: dummyClient, credentials: creds, authMode: .cab)
+        let bob = AccountStore.Account(id: bobDID, handle: "bob.test", client: dummyClient, credentials: creds, authMode: .cab)
+        store.setAccountsForTesting([alice, bob])
+        store.activeAccountID = aliceDID
+
+        let alicePersonalRef = try DriveLocator.currentSpace(aliceDID)
+        let aliceV3PersonalRef = try DriveLocator.v3Space(aliceDID)
+        let bobPersonalRef = try DriveLocator.currentSpace(bobDID)
+        let bobV3PersonalRef = try DriveLocator.v3Space(bobDID)
+        let aliceOnlyTeamRef = try SpaceRef(spaceDID: "did:plc:team-a", spaceType: "blue.catbird.drive.team", skey: "alpha")
+        let aliceOnlyCustomRef = try SpaceRef(spaceDID: "did:plc:team-b", spaceType: "blue.catbird.drive.team", skey: "beta")
+        let sharedTeamRef = try SpaceRef(spaceDID: "did:plc:team-shared", spaceType: "blue.catbird.drive.team", skey: "shared")
+        let sharedCustomRef = try SpaceRef(spaceDID: "did:plc:team-custom", spaceType: "blue.catbird.drive.team", skey: "custom-shared")
+
+        store.setSpaceModelForTesting(
+            SpaceListModel(spaces: [
+                SpaceItem(ref: aliceOnlyTeamRef, accountDID: aliceDID),
+                SpaceItem(ref: sharedTeamRef, accountDID: aliceDID),
+            ]),
+            for: aliceDID
+        )
+        store.setSpaceModelForTesting(
+            SpaceListModel(spaces: [
+                SpaceItem(ref: sharedTeamRef, accountDID: bobDID),
+            ]),
+            for: bobDID
+        )
+        SpaceListModel.saveCustomSpaceURIs([aliceOnlyCustomRef.uriString(), sharedCustomRef.uriString()], for: aliceDID, userDefaults: defaults)
+        SpaceListModel.saveCustomSpaceURIs([sharedCustomRef.uriString()], for: bobDID, userDefaults: defaults)
+
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let allURIs = [
+            alicePersonalRef.uriString(),
+            aliceV3PersonalRef.uriString(),
+            bobPersonalRef.uriString(),
+            bobV3PersonalRef.uriString(),
+            aliceOnlyTeamRef.uriString(),
+            aliceOnlyCustomRef.uriString(),
+            sharedTeamRef.uriString(),
+            sharedCustomRef.uriString(),
+        ]
+        for uri in allURIs {
+            try vaultStore.setRecoveryCode(code, for: uri)
+            backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: uri, accessGroup: accessGroup, data: Data(code.utf8))
+            try vaultStore.setVaultState(.encrypted, for: uri)
+            try markStore.setMark(DriveV3Mark(sequence: 2, digest: Data([1, 2])), for: uri)
+        }
+
+        // Remove Alice while Bob remains signed in.
+        await store.remove(aliceDID)
+
+        // Exclusive Alice spaces are deleted from both Data Protection and legacy Keychains.
+        for uri in [alicePersonalRef.uriString(), aliceV3PersonalRef.uriString(), aliceOnlyTeamRef.uriString(), aliceOnlyCustomRef.uriString()] {
+            #expect(try vaultStore.recoveryCode(for: uri) == nil)
+            #expect(backend.legacyItem(service: KeychainDriveVaultKeyStore.service, account: uri, accessGroup: accessGroup) == nil)
+        }
+
+        // Bob's personal Spaces and shared Spaces still referenced by Bob remain intact.
+        for uri in [bobPersonalRef.uriString(), bobV3PersonalRef.uriString(), sharedTeamRef.uriString(), sharedCustomRef.uriString()] {
+            #expect(try vaultStore.recoveryCode(for: uri) == code)
+        }
+
+        // Non-secret vault state and V3 anti-rollback marks are preserved for all Spaces.
+        for uri in allURIs {
+            #expect(try vaultStore.vaultState(for: uri) == .encrypted)
+            #expect(try markStore.mark(for: uri)?.sequence == 2)
+        }
+
+        // Seed an extra orphaned recovery code, then remove the final account (Bob).
+        let orphanedURI = "at:space/did:plc:orphan/blue.catbird.drive.team/old"
+        try vaultStore.setRecoveryCode(code, for: orphanedURI)
+        backend.seedLegacy(service: KeychainDriveVaultKeyStore.service, account: orphanedURI, accessGroup: accessGroup, data: Data(code.utf8))
+
+        await store.remove(bobDID)
+
+        // All recovery codes are purged from both Keychains when the final account is removed.
+        for uri in allURIs + [orphanedURI] {
+            #expect(try vaultStore.recoveryCode(for: uri) == nil)
+            #expect(backend.legacyItem(service: KeychainDriveVaultKeyStore.service, account: uri, accessGroup: accessGroup) == nil)
+        }
+        #expect(backend.legacyItemCount == 0)
+
+        // Non-secret vault state and V3 anti-rollback marks are still preserved after last-account removal.
+        for uri in allURIs {
+            #expect(try vaultStore.vaultState(for: uri) == .encrypted)
+            #expect(try markStore.mark(for: uri)?.sequence == 2)
+        }
     }
 }
