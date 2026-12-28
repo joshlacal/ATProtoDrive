@@ -155,7 +155,7 @@ public struct ContentBrowserView: View {
 
     private var currentRefreshAction: BrowserRefreshAction? {
         if session.selectedSource?.isDrive == true { return session.driveRefreshAction }
-        if session.selectedSource == .global(.recovery) { return BrowserRefreshAction { activeBackupStore.reload() } }
+        if session.selectedSource == .global(.recovery) { return BrowserRefreshAction { await activeBackupStore.reload() } }
         if case .account(let did, let destination) = session.selectedSource {
             switch destination {
             case .drive, .sharedDrive, .teamDrives:
