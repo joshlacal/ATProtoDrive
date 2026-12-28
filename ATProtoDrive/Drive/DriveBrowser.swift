@@ -351,6 +351,25 @@ final class DriveBrowser {
     @ObservationIgnored private var lastToken = 0
     @ObservationIgnored private var pendingReload = false
     @ObservationIgnored private var pendingSelection: UUID?
+    @ObservationIgnored private nonisolated(unsafe) var vaultLockObserver: (any NSObjectProtocol)?
+
+    private var vaultSpaceURI: String? {
+        guard !readOnly else { return nil }
+        if let uri = cloud?.spaceURI, !uri.isEmpty {
+            return uri
+        }
+        if let teamDrive, !teamDrive.spaceURI.isEmpty {
+            return teamDrive.spaceURI
+        }
+        if let account {
+            return try? SpaceDriveStorage.personalSpaceURI(forAccountDID: account.id)
+        }
+        return nil
+    }
+
+    private var isCloudVault: Bool {
+        !readOnly && (account != nil || teamDrive != nil || cloud != nil)
+    }
 
     // Only successful reads and writes describe valid destinations. A temporary
     // empty catalog during a vault lock or failed load must not reset navigation.
@@ -492,6 +511,33 @@ final class DriveBrowser {
         self.isEncrypted = teamDrive != nil
         self.locksRoot = locksRoot
         self.syncStateRoot = syncStateRoot
+        if let targetSpaceURI = self.vaultSpaceURI {
+            self.vaultLockObserver = NotificationCenter.default.addObserver(
+                forName: SpaceVaultLockRegistry.vaultDidLockNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] notification in
+                guard let lockedURI = notification.userInfo?[SpaceVaultLockRegistry.spaceURIUserInfoKey] as? String,
+                      lockedURI == targetSpaceURI else {
+                    return
+                }
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        self?.handleVaultLocked()
+                    }
+                } else {
+                    Task { @MainActor [weak self] in
+                        self?.handleVaultLocked()
+                    }
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let vaultLockObserver {
+            NotificationCenter.default.removeObserver(vaultLockObserver)
+        }
     }
 
     /// In a folder, go up from the folder itself. In a flat list, reveal
@@ -578,17 +624,13 @@ final class DriveBrowser {
             }
         } catch {
             guard loadingID == token, !Task.isCancelled else { return }
+            if error as? DriveError == .vaultLocked, isCloudVault {
+                handleVaultLocked()
+                return
+            }
             guard dialog == nil, comparison == nil, !hasActiveEditorStage else { pendingReload = true; return }
             let isCloud = account != nil || teamDrive != nil
-            if error as? DriveError == .vaultLocked, isCloud, !readOnly {
-                vaultLocked = true
-                isEncrypted = true
-                setupRequired = false
-                offlineStatus = nil
-                offlineConflicts = []
-                catalogLevelOfflineConflict = false
-                problem = nil
-            } else if error as? DriveError == .notConfigured,
+            if error as? DriveError == .notConfigured,
                       (source is DriveV3Storage || source is TeamDriveStorage),
                       isCloud, !readOnly {
                 setupRequired = true
@@ -808,26 +850,8 @@ final class DriveBrowser {
                 try await cloud.lockLocally()
             }
 
+            handleVaultLocked()
             await thumbnails.clear()
-            offlineStatus = nil
-            offlineConflicts = []
-            catalogLevelOfflineConflict = false
-            dropped = []
-            syncAfterWrite = false
-            pendingReload = false
-            hiddenResult = nil
-            dialog = nil
-            comparison = nil
-            inlineRename = nil
-            movePopoverPresented = false
-            closeLens()
-            closeStage()
-            loaded = false
-            vaultLocked = true
-            isEncrypted = true
-            catalog = DriveCatalog()
-            selection = []
-            notice = nil
             library.changed(libraryKey)
             if let teamSpaceURI {
                 await onTeamVaultLocked?(teamSpaceURI)
@@ -839,6 +863,49 @@ final class DriveBrowser {
             problem = Self.describe(error)
             return false
         }
+    }
+
+    /// Unified, immediate vault-lock teardown. Never defers behind `hasActiveEditorStage`,
+    /// `dialog != nil`, `comparison != nil`, or `busy != nil`, and cancels all in-flight operations.
+    func handleVaultLocked() {
+        loadingID = UUID()
+        resume?.cancel()
+        resume = nil
+        cancel()
+        task = nil
+        job = nil
+        preparingPreview = false
+        pendingPreview = nil
+        previewRead = nil
+
+        Task { await thumbnails.clear() }
+        offlineStatus = nil
+        offlineConflicts = []
+        catalogLevelOfflineConflict = false
+        pinnedOfflineItemIDs = []
+        togglingOfflineItemIDs = []
+        dropped = []
+        syncAfterWrite = false
+        pendingReload = false
+        hiddenResult = nil
+        dialog = nil
+        deletion = nil
+        comparison = nil
+        inlineRename = nil
+        movePopoverPresented = false
+        setupRequired = false
+        rolledBack = false
+        repairPlan = nil
+        problem = nil
+        notice = nil
+        closeLens()
+        closeStage()
+        clearPreview()
+        loaded = false
+        vaultLocked = true
+        isEncrypted = true
+        catalog = DriveCatalog()
+        selection = []
     }
 
     func storedRecoveryCode() async throws -> String? {
@@ -856,11 +923,17 @@ final class DriveBrowser {
             do {
                 try await operation()
             } catch is CancellationError {
-                notice = "Cancelled"
-                await showWhatWasSaved()
+                if !vaultLocked {
+                    notice = "Cancelled"
+                    await showWhatWasSaved()
+                }
             } catch {
-                if error as? DriveError == .rolledBack, canRepair { rolledBack = true } else { problem = Self.describe(error) }
-                await showWhatWasSaved()
+                if error as? DriveError == .vaultLocked, isCloudVault {
+                    handleVaultLocked()
+                } else {
+                    if error as? DriveError == .rolledBack, canRepair { rolledBack = true } else { problem = Self.describe(error) }
+                    await showWhatWasSaved()
+                }
             }
             job = nil
             task = nil
@@ -868,8 +941,8 @@ final class DriveBrowser {
             if !loaded && !setupRequired && !vaultLocked && !rolledBack && problem == nil { await load() }
             else if syncAfterWrite {
                 syncAfterWrite = false
-                if !catalogLevelOfflineConflict && !Task.isCancelled { sync() }
-            } else if pendingReload && dialog == nil && comparison == nil && !hasActiveEditorStage { await load(synchronize: false) }
+                if !catalogLevelOfflineConflict && !Task.isCancelled && !vaultLocked { sync() }
+            } else if pendingReload && dialog == nil && comparison == nil && !hasActiveEditorStage && !vaultLocked { await load(synchronize: false) }
         }
     }
 
@@ -985,7 +1058,7 @@ final class DriveBrowser {
         let snapshot = catalog
         offlineAvailabilityTask = Task {
             let available = await replica.offlineItemAvailability(for: snapshot)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !self.vaultLocked else { return }
             self.pinnedOfflineItemIDs = available
         }
     }
@@ -1007,15 +1080,22 @@ final class DriveBrowser {
             do {
                 if pinned {
                     try await replica.pinItem(item, in: snapshot, from: remote)
+                    guard !self.vaultLocked else { return }
                     self.notice = "Pinned “\(item.name)” for offline use."
                 } else {
                     _ = try await replica.evictItem(item, in: snapshot)
+                    guard !self.vaultLocked else { return }
                     self.notice = "Evicted “\(item.name)” from local offline cache."
                 }
                 let updated = await replica.offlineItemAvailability(for: self.catalog)
+                guard !self.vaultLocked else { return }
                 self.pinnedOfflineItemIDs = updated
             } catch {
-                self.problem = Self.describe(error)
+                if error as? DriveError == .vaultLocked, self.isCloudVault {
+                    self.handleVaultLocked()
+                } else if !self.vaultLocked {
+                    self.problem = Self.describe(error)
+                }
             }
         }
     }
@@ -1163,6 +1243,8 @@ final class DriveBrowser {
                 throw DriveError.offlineConflict
             } catch DriveError.rolledBack where self.canRepair {
                 self.rolledBack = true
+            } catch DriveError.vaultLocked {
+                throw DriveError.vaultLocked
             } catch is CancellationError {
                 await self.showOfflineCopy()
                 throw CancellationError()
@@ -1666,6 +1748,7 @@ final class DriveBrowser {
                 guard self.pendingPreview?.request == next.request else { continue }
                 guard self.selected == next.item, self.dialog == nil else { return }
                 let file = try result.get()
+                guard !self.vaultLocked else { throw DriveError.vaultLocked }
                 self.previewDirectory = directory
                 self.preview = file
                 return
@@ -1692,9 +1775,14 @@ final class DriveBrowser {
         run("Preparing preview") {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-preview-\(UUID().uuidString)")
             try DiskDriveStorage.makePrivateDirectory(directory)
+            defer {
+                if self.previewDirectory != directory { try? FileManager.default.removeItem(at: directory) }
+            }
             var snapshot = DriveCatalog()
             try snapshot.insert(DriveItem(parent: nil, name: name, kind: .file, date: version.date, versions: [version]))
             let file = try await DriveFiles.export(snapshot, from: readable, to: directory)
+            try Task.checkCancellation()
+            guard !self.vaultLocked else { throw DriveError.vaultLocked }
             self.previewDirectory = directory
             self.preview = file
             self.popOutPreview = file
