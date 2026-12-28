@@ -109,14 +109,14 @@ struct DriveCompactFileRail<ContextMenuContent: View>: View {
                             Text(item.name)
                                 .font(.body)
                                 .fontWeight(isSelected ? .medium : .regular)
-                                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                                .foregroundStyle(isSelected ? DriveTheme.onAccentForeground : Color.primary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Spacer(minLength: 0)
                             if item.starred {
                                 Image(systemName: "star.fill")
                                     .font(.caption2)
-                                    .foregroundStyle(isSelected ? Color.white.opacity(0.9) : Color.yellow)
+                                    .foregroundStyle(isSelected ? DriveTheme.onAccentSecondaryForeground : DriveTheme.starGold)
                                     .accessibilityLabel("Starred")
                             }
                         }
@@ -124,8 +124,8 @@ struct DriveCompactFileRail<ContextMenuContent: View>: View {
                         .frame(height: 30)
                         .background(
                             isSelected
-                                ? AnyShapeStyle(Color.accentColor)
-                                : (isHovered ? AnyShapeStyle(Color.secondary.opacity(0.10)) : AnyShapeStyle(Color.clear))
+                                ? AnyShapeStyle(DriveTheme.systemAccent)
+                                : (isHovered ? AnyShapeStyle(DriveTheme.hoverFill) : AnyShapeStyle(Color.clear))
                         )
                         .contentShape(.rect)
                         .onHover { hovering in

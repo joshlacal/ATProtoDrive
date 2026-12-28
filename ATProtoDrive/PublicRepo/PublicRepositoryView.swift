@@ -282,17 +282,17 @@ public struct PublicRepositoryHeaderView: View {
 }
 
 public struct PublicRepositoryView: View {
-    private struct CreateRecordContext: Identifiable {
-        let id = UUID()
+    private struct InlineCreateContext {
         let repository: ResolvedRepository
         let defaultCollection: String?
+        let studioSession: RecordStudioSession
     }
 
     @Bindable var session: BrowserSession
     let store: PublicRepositoryStore
     let owningAccount: AccountStore.Account?
     let mutationService: PublicRecordMutationService
-    @State private var createSheetContext: CreateRecordContext?
+    @State private var inlineCreateContext: InlineCreateContext?
 
     public init(
         session: BrowserSession,
@@ -317,129 +317,155 @@ public struct PublicRepositoryView: View {
         return owningAccount
     }
 
+    private func setInlineCreateContext(_ newContext: InlineCreateContext?) {
+        if let previous = inlineCreateContext?.studioSession,
+           previous !== newContext?.studioSession {
+            session.unregisterActiveStudio(previous)
+        }
+        inlineCreateContext = newContext
+        if let newStudio = newContext?.studioSession {
+            session.registerActiveStudio(newStudio) {
+                self.setInlineCreateContext(nil)
+            }
+        }
+    }
+
     public var body: some View {
         BrowserTableShell(state: store.state, retry: {
             Task { await store.refresh() }
         }) { description in
             let canWrite = writableAccount(for: description.repository) != nil
-            VStack(spacing: 0) {
-                PublicRepositoryToolbar(
-                    session: session,
-                    repository: description.repository,
-                    destination: .records
-                ) {
-                    if canWrite {
-                        Button {
-                            createSheetContext = CreateRecordContext(
-                                repository: description.repository,
-                                defaultCollection: nil
-                            )
-                        } label: {
-                            Label("New Record", systemImage: "plus")
+            if let createContext = inlineCreateContext,
+               let account = writableAccount(for: createContext.repository) {
+                RecordDocumentStudio(
+                    session: createContext.studioSession,
+                    backend: .publicRepository(
+                        repository: createContext.repository,
+                        account: account,
+                        mutationService: mutationService,
+                        onRefreshRequested: {
+                            await store.refresh()
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .help("Create a new record in this public repository")
-                    }
-                }
-
-                let rows = PublicRepositoryPresentation.collections(description)
-                Table(rows, selection: Binding(
-                    get: { session.primarySelectionID },
-                    set: { selectedID in
-                        if let selectedID, let row = rows.first(where: { $0.id == selectedID }) {
-                            session.replaceSelection(with: [row.reference])
-                        } else {
-                            session.replaceSelection(with: [])
+                    ),
+                    backTitle: "Public Records",
+                    onSaved: { result in
+                        await store.refresh()
+                        if let recordStore = store.recordStore(for: result.collection) {
+                            await recordStore.refresh()
                         }
+                    },
+                    onClose: {
+                        setInlineCreateContext(nil)
                     }
-                )) {
-                    TableColumn("Collection") { row in
-                        HStack(spacing: 8) {
-                            Image(systemName: "folder.fill")
-                                .foregroundStyle(.cyan.gradient)
-                            Text(row.title)
-                                .fontWeight(row.title != row.nsid ? .medium : .regular)
-                        }
-                    }
-                    TableColumn("NSID") { row in
-                        Text(row.nsid)
-                            .foregroundStyle(.secondary)
-                            .font(.system(.caption, design: .monospaced))
-                    }
-                    TableColumn("Action") { row in
-                        Button("Open") {
-                            Task {
-                                await PublicRepositoryOpenCoordinator.openCollection(
-                                    row.nsid,
-                                    store: store,
-                                    session: session
-                                )
-                            }
-                        }
-                        .buttonStyle(.borderless)
-                    }
-                    .width(min: 60, ideal: 70, max: 80)
-                }
-                .tableStyle(.inset(alternatesRowBackgrounds: false))
-                .contextMenu(forSelectionType: String.self) { selection in
-                    if let selectedID = selection.first,
-                       let row = rows.first(where: { $0.id == selectedID }) {
-                        Button("Open Collection") {
-                            Task {
-                                await PublicRepositoryOpenCoordinator.openCollection(
-                                    row.nsid,
-                                    store: store,
-                                    session: session
-                                )
-                            }
-                        }
+                )
+            } else {
+                VStack(spacing: 0) {
+                    PublicRepositoryToolbar(
+                        session: session,
+                        repository: description.repository,
+                        destination: .records
+                    ) {
                         if canWrite {
-                            Button("New Record in \(row.title)…") {
-                                createSheetContext = CreateRecordContext(
+                            Button {
+                                setInlineCreateContext(InlineCreateContext(
                                     repository: description.repository,
-                                    defaultCollection: row.nsid
-                                )
+                                    defaultCollection: nil,
+                                    studioSession: .forCreating(defaultCollection: nil)
+                                ))
+                            } label: {
+                                Label("New Record", systemImage: "plus")
                             }
-                        }
-                        Button("Copy NSID") {
-                            #if os(macOS)
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.setString(row.nsid, forType: .string)
-                            #endif
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .help("Create a new record in this public repository")
                         }
                     }
-                } primaryAction: { selection in
-                    if let selectedID = selection.first,
-                       let row = rows.first(where: { $0.id == selectedID }) {
-                        Task {
-                            await PublicRepositoryOpenCoordinator.openCollection(
-                                row.nsid,
-                                store: store,
-                                session: session
-                            )
+
+                    let rows = PublicRepositoryPresentation.collections(description)
+                    Table(rows, selection: Binding(
+                        get: { session.primarySelectionID },
+                        set: { selectedID in
+                            if let selectedID, let row = rows.first(where: { $0.id == selectedID }) {
+                                session.replaceSelection(with: [row.reference])
+                            } else {
+                                session.replaceSelection(with: [])
+                            }
+                        }
+                    )) {
+                        TableColumn("Collection") { row in
+                            HStack(spacing: 8) {
+                                Image(systemName: "folder.fill")
+                                    .foregroundStyle(.cyan.gradient)
+                                Text(row.title)
+                                    .fontWeight(row.title != row.nsid ? .medium : .regular)
+                            }
+                        }
+                        TableColumn("NSID") { row in
+                            Text(row.nsid)
+                                .foregroundStyle(.secondary)
+                                .font(.system(.caption, design: .monospaced))
+                        }
+                        TableColumn("Action") { row in
+                            Button("Open") {
+                                Task {
+                                    await PublicRepositoryOpenCoordinator.openCollection(
+                                        row.nsid,
+                                        store: store,
+                                        session: session
+                                    )
+                                }
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .width(min: 60, ideal: 70, max: 80)
+                    }
+                    .tableStyle(.inset(alternatesRowBackgrounds: false))
+                    .contextMenu(forSelectionType: String.self) { selection in
+                        if let selectedID = selection.first,
+                           let row = rows.first(where: { $0.id == selectedID }) {
+                            Button("Open Collection") {
+                                Task {
+                                    await PublicRepositoryOpenCoordinator.openCollection(
+                                        row.nsid,
+                                        store: store,
+                                        session: session
+                                    )
+                                }
+                            }
+                            if canWrite {
+                                Button("New Record in \(row.title)") {
+                                    setInlineCreateContext(InlineCreateContext(
+                                        repository: description.repository,
+                                        defaultCollection: row.nsid,
+                                        studioSession: .forCreating(defaultCollection: row.nsid)
+                                    ))
+                                }
+                            }
+                            Button("Copy NSID") {
+                                #if os(macOS)
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(row.nsid, forType: .string)
+                                #endif
+                            }
+                        }
+                    } primaryAction: { selection in
+                        if let selectedID = selection.first,
+                           let row = rows.first(where: { $0.id == selectedID }) {
+                            Task {
+                                await PublicRepositoryOpenCoordinator.openCollection(
+                                    row.nsid,
+                                    store: store,
+                                    session: session
+                                )
+                            }
                         }
                     }
                 }
             }
         }
-        .sheet(item: $createSheetContext) { context in
-            if let account = writableAccount(for: context.repository) {
-                PublicRecordEditorSheet(
-                    repository: context.repository,
-                    account: account,
-                    mode: .create(defaultCollection: context.defaultCollection),
-                    mutationService: mutationService,
-                    onSaved: {
-                        Task {
-                            await store.refresh()
-                            if let col = context.defaultCollection,
-                               let recordStore = store.recordStore(for: col) {
-                                await recordStore.refresh()
-                            }
-                        }
-                    }
-                )
+        .onDisappear {
+            if let activeStudio = inlineCreateContext?.studioSession {
+                session.unregisterActiveStudio(activeStudio)
             }
         }
     }

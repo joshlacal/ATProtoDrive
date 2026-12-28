@@ -190,7 +190,7 @@ struct DriveInspector: View {
                         batchActionButton(
                             model.selectedAreStarred ? "Unstar" : "Star",
                             systemImage: model.selectedAreStarred ? "star.slash" : "star.fill",
-                            tint: model.selectedAreStarred ? .secondary : Color.driveStarGold
+                            tint: model.selectedAreStarred ? .secondary : DriveTheme.starGold
                         ) {
                             model.toggleStars()
                         }
@@ -337,7 +337,7 @@ struct DriveItemDetails: View {
                 } label: {
                     Image(systemName: item.starred ? "star.fill" : "star")
                         .font(.title3)
-                        .foregroundStyle(item.starred ? Color.driveStarGold : Color.secondary)
+                        .foregroundStyle(item.starred ? DriveTheme.starGold : Color.secondary)
                         .frame(width: 24, height: 28)
                 }
                 .buttonStyle(.plain)
@@ -481,7 +481,7 @@ struct DriveItemDetails: View {
             } else if item.fileExtension == DriveArchive.fileExtension {
                 model.dialog = .openBackup(item)
             } else {
-                model.openInlinePreview(for: item)
+                model.requestQuickLook(item)
             }
         } label: {
             Group {
@@ -536,9 +536,9 @@ struct DriveItemDetails: View {
 
     private var currentActions: some View {
         HStack(spacing: 8) {
-            Button("Quick Look", systemImage: "eye") { model.quickLook(item) }
+            Button("Quick Look", systemImage: "eye") { model.requestQuickLook(item) }
             if item.canEditText && !model.readOnly {
-                Button("Edit Text…", systemImage: "pencil") { model.edit(item) }
+                Button("Edit Text…", systemImage: "pencil") { model.requestEdit(item) }
             }
         }
     }

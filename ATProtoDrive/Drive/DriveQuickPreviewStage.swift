@@ -46,6 +46,9 @@ struct DriveQuickPreviewStage: View {
             footer
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .onExitCommand {
+            onClose()
+        }
     }
 
     private var header: some View {
@@ -61,7 +64,7 @@ struct DriveQuickPreviewStage: View {
 
             if !item.isFolder && item.canEditText && !model.readOnly {
                 Button("Edit", systemImage: "square.and.pencil") {
-                    model.edit(item)
+                    model.requestEdit(item)
                 }
                 .controlSize(.small)
                 .help("Open in Document Studio")

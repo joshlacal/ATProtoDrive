@@ -725,6 +725,8 @@ private struct SpaceBackupPickerSheet: View {
                 )
                 .frame(maxWidth: .infinity, minHeight: 160)
             } else {
+                Divider()
+
                 Form {
                     Picker("Space", selection: $selectedSpaceID) {
                         ForEach(spaceModel.spaces) { space in
@@ -765,11 +767,14 @@ private struct SpaceBackupPickerSheet: View {
                         if let detailError = detailModel.error {
                             Label(detailError, systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(DriveTheme.conflictAmber)
                         }
                     }
                 }
-                .formStyle(.grouped)
+                .formStyle(.columns)
+
+                Spacer(minLength: 0)
+                Divider()
             }
 
             HStack {

@@ -140,10 +140,9 @@ struct LabyrinthRecoveryCodeField: View {
                     .fill(Color(nsColor: .textBackgroundColor).opacity(isEmpty && !isFocused ? 0.55 : 0.92))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 8)
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
                     .strokeBorder(borderColor, lineWidth: isFocused || isInvalid ? 2 : 1)
             )
-            .shadow(color: isFocused ? Color.accentColor.opacity(0.22) : .clear, radius: 3)
             .onKeyPress(.delete) {
                 guard !disabled, code.segment(at: index).isEmpty, index > 0 else {
                     return .ignored
