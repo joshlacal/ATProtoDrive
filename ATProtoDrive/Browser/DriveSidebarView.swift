@@ -3,10 +3,19 @@ import SwiftUI
 public struct SidebarAccountSummary: Hashable, Sendable {
     public let did: String
     public let handle: String
+    public let isDisconnected: Bool
+    public let disconnectSummary: String?
 
-    public init(did: String, handle: String) {
+    public init(
+        did: String,
+        handle: String,
+        isDisconnected: Bool = false,
+        disconnectSummary: String? = nil
+    ) {
         self.did = did
         self.handle = handle
+        self.isDisconnected = isDisconnected
+        self.disconnectSummary = disconnectSummary
     }
 }
 
@@ -99,9 +108,20 @@ public enum DriveSidebarProjection {
         // Account sections
         for account in accounts {
             let section = DriveSidebarSection.account(account.did)
-            for destination in AccountDestination.allCases {
-                let row = rowForAccountDestination(destination, account: account, section: section)
-                result.append(row)
+            if account.isDisconnected {
+                result.append(DriveSidebarRow(
+                    source: .account(did: account.did, destination: .serverAndAccount),
+                    title: "Server & Account",
+                    subtitle: account.disconnectSummary ?? "Disconnected · Reconnect required",
+                    symbolName: "person.crop.circle.badge.exclamationmark",
+                    section: section,
+                    accountHandle: account.handle.isEmpty ? nil : account.handle
+                ))
+            } else {
+                for destination in AccountDestination.allCases {
+                    let row = rowForAccountDestination(destination, account: account, section: section)
+                    result.append(row)
+                }
             }
         }
 
@@ -199,9 +219,18 @@ public struct DriveSidebarView: View {
     }
 
     private var accountSummaries: [SidebarAccountSummary] {
-        accountStore.accounts.map {
+        let connected = accountStore.accounts.map {
             SidebarAccountSummary(did: $0.id, handle: $0.handle)
         }
+        let disconnected = accountStore.disconnectedAccounts.map {
+            SidebarAccountSummary(
+                did: $0.id,
+                handle: $0.handle,
+                isDisconnected: true,
+                disconnectSummary: $0.reason.summaryTitle
+            )
+        }
+        return connected + disconnected
     }
 
     private var rows: [DriveSidebarRow] {
@@ -233,9 +262,26 @@ public struct DriveSidebarView: View {
             // Group by account if any
             ForEach(accountSummaries, id: \.did) { account in
                 let accountRows = rows.filter { $0.section == .account(account.did) }
-                Section(header: Text(account.handle.isEmpty ? account.did : account.handle)) {
+                Section {
                     ForEach(accountRows) { row in
                         rowView(for: row)
+                    }
+                } header: {
+                    if account.isDisconnected {
+                        HStack(spacing: 4) {
+                            Text(account.handle.isEmpty ? account.did : account.handle)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 4)
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                            Text("Disconnected")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    } else {
+                        Text(account.handle.isEmpty ? account.did : account.handle)
                     }
                 }
             }

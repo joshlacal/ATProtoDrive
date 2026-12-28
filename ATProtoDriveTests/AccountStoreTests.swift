@@ -524,4 +524,289 @@ struct AccountStoreTests {
             #expect(try markStore.mark(for: uri)?.sequence == 2)
         }
     }
+
+    @MainActor
+    @Test("restore preserves accounts that fail init, lack a session, or mismatch DID in disconnectedAccounts and manifests")
+    func testRestorePreservesFailedAccountsInDisconnectedStateAndManifest() async throws {
+        struct TransientInitError: LocalizedError, Sendable {
+            var errorDescription: String? { "Keychain temporarily unavailable" }
+        }
+
+        let suiteName = "AccountStoreTests.restorePreserves.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let sharedConfigStore = DriveSharedConfigStore(root: dir.root.appendingPathComponent("SyncState"))
+
+        let aliceDID = "did:plc:alice_init_fail"
+        let bobDID = "did:plc:bob_missing_session"
+        let carolDID = "did:plc:carol_mismatch"
+        let persisted = [
+            AccountStore.PersistedAccount(id: aliceDID, handle: "alice.test", authMode: .cab),
+            AccountStore.PersistedAccount(id: bobDID, handle: "bob.test", authMode: .publicOAuth),
+            AccountStore.PersistedAccount(id: carolDID, handle: "carol.test", authMode: .cab),
+        ]
+        defaults.set(try JSONEncoder().encode(persisted), forKey: "blue.catbird.atprotodrive.accounts")
+
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let store = AccountStore.makeForTesting(
+            userDefaults: defaults,
+            sharedConfigStore: sharedConfigStore,
+            sessionLoader: { entry, _ in
+                switch entry.id {
+                case aliceDID:
+                    throw TransientInitError()
+                case bobDID:
+                    return AccountStore.RestoredSession(client: dummyClient, storedDID: nil, storedHandle: nil)
+                case carolDID:
+                    return AccountStore.RestoredSession(client: dummyClient, storedDID: "did:plc:other", storedHandle: "other.test")
+                default:
+                    return AccountStore.RestoredSession(client: dummyClient, storedDID: entry.id, storedHandle: entry.handle)
+                }
+            }
+        )
+
+        await store.restore()
+
+        #expect(store.accounts.isEmpty)
+        #expect(store.activeAccountID == nil)
+        #expect(store.disconnectedAccounts.count == 3)
+
+        let aliceDisconnected = try #require(store.disconnectedAccount(for: aliceDID))
+        #expect(aliceDisconnected.handle == "alice.test")
+        #expect(aliceDisconnected.authMode == .cab)
+        #expect(aliceDisconnected.reason.isPotentiallyTransient == true)
+        if case .initializationFailed(let message) = aliceDisconnected.reason {
+            #expect(message.contains("Keychain temporarily unavailable"))
+        } else {
+            Issue.record("Expected initializationFailed for Alice, got \(aliceDisconnected.reason)")
+        }
+
+        let bobDisconnected = try #require(store.disconnectedAccount(for: bobDID))
+        #expect(bobDisconnected.reason == .missingSession)
+        #expect(bobDisconnected.reason.isPotentiallyTransient == false)
+
+        let carolDisconnected = try #require(store.disconnectedAccount(for: carolDID))
+        #expect(carolDisconnected.reason == .didMismatch(expected: carolDID, actual: "did:plc:other"))
+        #expect(carolDisconnected.reason.isPotentiallyTransient == false)
+
+        // UserDefaults and shared manifest both preserve all three disconnected accounts.
+        let savedDefaultsData = try #require(defaults.data(forKey: "blue.catbird.atprotodrive.accounts"))
+        let savedDefaults = try JSONDecoder().decode([AccountStore.PersistedAccount].self, from: savedDefaultsData)
+        #expect(Set(savedDefaults.map(\.id)) == Set([aliceDID, bobDID, carolDID]))
+
+        let savedManifest = sharedConfigStore.loadAccounts()
+        #expect(Set(savedManifest.map(\.id)) == Set([aliceDID, bobDID, carolDID]))
+    }
+
+    @MainActor
+    @Test("retryRestore promotes a transiently disconnected account without interactive OAuth")
+    func testRetryRestorePromotesTransientlyDisconnectedAccount() async throws {
+        struct TransientError: LocalizedError, Sendable {
+            var errorDescription: String? { "Transient Keychain error" }
+        }
+        actor RestoreToggle {
+            var shouldSucceed = false
+            func enableSuccess() { shouldSucceed = true }
+            func isSuccessEnabled() -> Bool { shouldSucceed }
+        }
+
+        let suiteName = "AccountStoreTests.retryRestore.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let sharedConfigStore = DriveSharedConfigStore(root: dir.root.appendingPathComponent("SyncState"))
+
+        let aliceDID = "did:plc:alice_transient"
+        defaults.set(
+            try JSONEncoder().encode([AccountStore.PersistedAccount(id: aliceDID, handle: "alice.test", authMode: .cab)]),
+            forKey: "blue.catbird.atprotodrive.accounts"
+        )
+
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let toggle = RestoreToggle()
+        let store = AccountStore.makeForTesting(
+            userDefaults: defaults,
+            sharedConfigStore: sharedConfigStore,
+            sessionLoader: { entry, _ in
+                if await toggle.isSuccessEnabled() {
+                    return AccountStore.RestoredSession(client: dummyClient, storedDID: entry.id, storedHandle: "alice.recovered")
+                }
+                throw TransientError()
+            }
+        )
+
+        var authenticatedDIDs: [String] = []
+        store.onAccountAuthenticated = { did in
+            authenticatedDIDs.append(did)
+        }
+
+        await store.restore()
+        #expect(store.accounts.isEmpty)
+        #expect(store.disconnectedAccounts.map(\.id) == [aliceDID])
+
+        // Still failing -> stays disconnected and returns false.
+        #expect(await store.retryRestore(did: aliceDID) == false)
+        #expect(store.disconnectedAccounts.map(\.id) == [aliceDID])
+        #expect(authenticatedDIDs.isEmpty)
+
+        // Unknown DID returns false.
+        #expect(await store.retryRestore(did: "did:plc:unknown") == false)
+
+        // Transient failure clears -> promotes into connected accounts and notifies callback.
+        await toggle.enableSuccess()
+        #expect(await store.retryRestore(did: aliceDID) == true)
+        #expect(store.disconnectedAccounts.isEmpty)
+        #expect(store.accounts.map(\.id) == [aliceDID])
+        #expect(store.accounts.first?.handle == "alice.recovered")
+        #expect(store.activeAccountID == aliceDID)
+        #expect(authenticatedDIDs == [aliceDID])
+        #expect(sharedConfigStore.loadAccounts().first?.handle == "alice.recovered")
+    }
+
+    @MainActor
+    @Test("reconnect promotes a disconnected account pinned to its exact DID and preserves it on cancellation")
+    func testReconnectDisconnectedAccountPromotesAndHandlesCancellation() async throws {
+        @MainActor
+        final class ScriptedPresenter: OAuthSessionPresenting {
+            let result: Result<URL, Error>
+            init(result: Result<URL, Error>) { self.result = result }
+            func authenticate(url: URL, callbackScheme: String) async throws -> URL {
+                try result.get()
+            }
+        }
+        actor FlowRecorder {
+            private(set) var startedDIDs: [String] = []
+            func record(_ did: String) { startedDIDs.append(did) }
+        }
+
+        let suiteName = "AccountStoreTests.reconnectDisconnected.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let sharedConfigStore = DriveSharedConfigStore(root: dir.root.appendingPathComponent("SyncState"))
+
+        let aliceDID = "did:plc:alice_disconnected"
+        defaults.set(
+            try JSONEncoder().encode([AccountStore.PersistedAccount(id: aliceDID, handle: "alice.test", authMode: .cab)]),
+            forKey: "blue.catbird.atprotodrive.accounts"
+        )
+
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let recorder = FlowRecorder()
+        let stateToken = "reconnect_state_token"
+        let store = AccountStore.makeForTesting(
+            userDefaults: defaults,
+            sharedConfigStore: sharedConfigStore,
+            sessionLoader: { _, _ in
+                AccountStore.RestoredSession(client: dummyClient, storedDID: nil, storedHandle: nil)
+            },
+            oauthFlowStarter: { _, did, _ in
+                await recorder.record(did)
+                return (
+                    client: dummyClient,
+                    authURL: URL(string: "https://auth.example/oauth/authorize?state=\(stateToken)")!,
+                    state: stateToken,
+                    authMode: .cab
+                )
+            },
+            oauthCallbackCompleter: { _, _ in
+                (did: aliceDID, handle: "alice.reconnected")
+            }
+        )
+
+        var authenticatedDIDs: [String] = []
+        store.onAccountAuthenticated = { did in
+            authenticatedDIDs.append(did)
+        }
+
+        await store.restore()
+        #expect(store.disconnectedAccounts.map(\.id) == [aliceDID])
+
+        // Cancellation preserves the disconnected account and cleans up pending login state.
+        let cancelingPresenter = ScriptedPresenter(result: .failure(DriveOAuthError.userCancelled))
+        await #expect(throws: DriveOAuthError.userCancelled) {
+            try await store.reconnect(did: aliceDID, using: cancelingPresenter)
+        }
+        #expect(store.disconnectedAccounts.map(\.id) == [aliceDID])
+        #expect(store.accounts.isEmpty)
+        #expect(store.pendingLoginCount == 0)
+
+        // Successful reconnect promotes the disconnected account into accounts.
+        let callbackURL = URL(string: "blue.catbird.atprotodrive:/callback?code=abc&state=\(stateToken)")!
+        let successPresenter = ScriptedPresenter(result: .success(callbackURL))
+        try await store.reconnect(did: aliceDID, using: successPresenter)
+
+        #expect(await recorder.startedDIDs == [aliceDID, aliceDID])
+        #expect(store.disconnectedAccounts.isEmpty)
+        #expect(store.accounts.map(\.id) == [aliceDID])
+        #expect(store.accounts.first?.handle == "alice.reconnected")
+        #expect(store.activeAccountID == aliceDID)
+        #expect(authenticatedDIDs == [aliceDID])
+        #expect(sharedConfigStore.loadAccounts().first?.handle == "alice.reconnected")
+    }
+
+    @MainActor
+    @Test("remove(_:) removes a disconnected account, notifies onAccountRemoved, and preserves other disconnected vault keys")
+    func testRemoveDisconnectedAccountCleansStateAndPreservesRemainingVaultKeys() async throws {
+        let suiteName = "AccountStoreTests.removeDisconnected.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let sharedConfigStore = DriveSharedConfigStore(root: dir.root.appendingPathComponent("SyncState"))
+
+        let backend = MockDriveKeychainBackend()
+        let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
+        let vaultStore = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
+
+        let aliceDID = "did:plc:alice_disc_remove"
+        let bobDID = "did:plc:bob_disc_keep"
+        defaults.set(
+            try JSONEncoder().encode([
+                AccountStore.PersistedAccount(id: aliceDID, handle: "alice.test", authMode: .cab),
+                AccountStore.PersistedAccount(id: bobDID, handle: "bob.test", authMode: .publicOAuth),
+            ]),
+            forKey: "blue.catbird.atprotodrive.accounts"
+        )
+
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let store = AccountStore.makeForTesting(
+            userDefaults: defaults,
+            vaultStore: vaultStore,
+            sharedConfigStore: sharedConfigStore,
+            sessionLoader: { _, _ in
+                AccountStore.RestoredSession(client: dummyClient, storedDID: nil, storedHandle: nil)
+            }
+        )
+
+        var removedDIDs: [String] = []
+        store.onAccountRemoved = { did in
+            removedDIDs.append(did)
+        }
+
+        await store.restore()
+        #expect(Set(store.disconnectedAccounts.map(\.id)) == Set([aliceDID, bobDID]))
+
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let aliceSpaceURI = try DriveLocator.v3Space(aliceDID).uriString()
+        let bobSpaceURI = try DriveLocator.v3Space(bobDID).uriString()
+        try vaultStore.setRecoveryCode(code, for: aliceSpaceURI)
+        try vaultStore.setRecoveryCode(code, for: bobSpaceURI)
+
+        await store.remove(aliceDID)
+
+        #expect(removedDIDs == [aliceDID])
+        #expect(store.disconnectedAccounts.map(\.id) == [bobDID])
+        #expect(sharedConfigStore.loadAccounts().map(\.id) == [bobDID])
+        #expect(try vaultStore.recoveryCode(for: aliceSpaceURI) == nil)
+        #expect(try vaultStore.recoveryCode(for: bobSpaceURI) == code)
+    }
 }

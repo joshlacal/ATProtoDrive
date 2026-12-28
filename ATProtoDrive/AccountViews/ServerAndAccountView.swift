@@ -9,6 +9,7 @@ import SwiftUI
 public struct ServerAndAccountView: View {
     public let accountDID: String
     public let refreshToken: Int
+    public let onRetryRestore: (@MainActor (String) async -> Bool)?
     public let onReconnect: @MainActor (String) async throws -> Void
     public let onRemoveAccount: @MainActor (String) async throws -> Void
 
@@ -37,12 +38,14 @@ public struct ServerAndAccountView: View {
         accountDID: String,
         refreshToken: Int = 0,
         statusModel: AccountStatusModel? = nil,
+        onRetryRestore: (@MainActor (String) async -> Bool)? = nil,
         onReconnect: @escaping @MainActor (String) async throws -> Void,
         onRemoveAccount: @escaping @MainActor (String) async throws -> Void
     ) {
         self.accountDID = accountDID
         self.refreshToken = refreshToken
         self._statusModel = State(initialValue: statusModel ?? AccountStatusModel())
+        self.onRetryRestore = onRetryRestore
         self.onReconnect = onReconnect
         self.onRemoveAccount = onRemoveAccount
     }
@@ -89,6 +92,19 @@ public struct ServerAndAccountView: View {
                         for: account.handle.isEmpty ? account.id : account.handle
                     ))
                 }
+            } else if let disconnected = accountStore.disconnectedAccount(for: accountDID) {
+                DisconnectedAccountView(
+                    account: disconnected,
+                    onRetryRestore: { did in
+                        if let onRetryRestore {
+                            return await onRetryRestore(did)
+                        }
+                        return await accountStore.retryRestore(did: did)
+                    },
+                    onReconnect: onReconnect,
+                    onRemoveAccount: onRemoveAccount
+                )
+                .navigationTitle("Server & Account")
             } else {
                 ContentUnavailableView(
                     "Account Disconnected",
@@ -773,5 +789,381 @@ public struct ServerAndAccountView: View {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(value, forType: .string)
+    }
+}
+
+struct DisconnectedAccountView: View {
+    let account: AccountStore.DisconnectedAccount
+    let onRetryRestore: @MainActor (String) async -> Bool
+    let onReconnect: @MainActor (String) async throws -> Void
+    let onRemoveAccount: @MainActor (String) async throws -> Void
+
+    @State private var isRetryingRestore = false
+    @State private var isReconnecting = false
+    @State private var isRemoving = false
+    @State private var showingRemoveConfirmation = false
+    @State private var actionFeedbackMessage: String?
+    @State private var actionErrorMessage: String?
+    @State private var copiedDID = false
+
+    private var isBusy: Bool {
+        isRetryingRestore || isReconnecting || isRemoving
+    }
+
+    private var displayHandle: String {
+        let raw = account.handle.isEmpty ? account.id : account.handle
+        if raw.hasPrefix("did:") || raw.hasPrefix("@") {
+            return raw
+        }
+        return "@\(raw)"
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                statusBannerSection
+                identitySection
+                recoveryActionsSection
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 18)
+            .frame(maxWidth: 920, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
+        }
+        .background(Color(NSColor.windowBackgroundColor))
+        .confirmationDialog(
+            "Remove from ATProtoDrive",
+            isPresented: $showingRemoveConfirmation
+        ) {
+            Button("Remove from ATProtoDrive", role: .destructive) {
+                performRemove()
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(ServerAndAccountView.removeConfirmationMessage(
+                for: account.handle.isEmpty ? account.id : account.handle
+            ))
+        }
+    }
+
+    private var statusBannerSection: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "person.crop.circle.badge.exclamationmark")
+                .font(.title2)
+                .foregroundStyle(.orange)
+                .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(displayHandle)
+                        .font(.headline)
+                    Text("Disconnected")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.orange)
+                }
+                Text(account.reason.summaryTitle)
+                    .font(.subheadline.weight(.medium))
+                Text(account.reason.userDescription)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.orange.opacity(0.25), lineWidth: 1)
+        )
+    }
+
+    private var identitySection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Saved Account Details")
+                .font(.headline)
+                .padding(.bottom, 8)
+
+            Divider()
+
+            keyValueRow(label: "Status") {
+                Text("Disconnected — \(account.reason.summaryTitle)")
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(.orange)
+            }
+
+            Divider()
+
+            keyValueRow(label: "Exact Account DID") {
+                HStack(spacing: 6) {
+                    Text(account.id)
+                        .font(.system(.body, design: .monospaced))
+                        .textSelection(.enabled)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Button {
+                        let pasteboard = NSPasteboard.general
+                        pasteboard.clearContents()
+                        pasteboard.setString(account.id, forType: .string)
+                        copiedDID = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.5))
+                            copiedDID = false
+                        }
+                    } label: {
+                        Image(systemName: copiedDID ? "checkmark" : "doc.on.doc")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("Copy DID")
+                }
+            }
+
+            Divider()
+
+            keyValueRow(label: "Handle") {
+                Text(account.handle.isEmpty ? "Unavailable" : account.handle)
+                    .textSelection(.enabled)
+            }
+
+            Divider()
+
+            keyValueRow(label: "OAuth Mode") {
+                Text(account.authMode == .cab ? "CAB Confidential" : "Public OAuth")
+            }
+
+            Divider()
+        }
+    }
+
+    private var recoveryActionsSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("Recovery Actions")
+                .font(.headline)
+                .padding(.bottom, 8)
+
+            Divider()
+
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Retry Restore")
+                        .font(.body.weight(.medium))
+                    Text("Reload the existing Keychain session without signing in through the browser.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if account.reason.isPotentiallyTransient {
+                    Button {
+                        performRetryRestore()
+                    } label: {
+                        retryRestoreButtonLabel
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                } else {
+                    Button {
+                        performRetryRestore()
+                    } label: {
+                        retryRestoreButtonLabel
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                }
+            }
+            .frame(minHeight: 38)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Reconnect")
+                        .font(.body.weight(.medium))
+                    Text("Sign in again for this exact DID and resume Finder and Team Drive sync.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                if account.reason.isPotentiallyTransient {
+                    Button {
+                        performReconnect()
+                    } label: {
+                        reconnectButtonLabel
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                } else {
+                    Button {
+                        performReconnect()
+                    } label: {
+                        reconnectButtonLabel
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(isBusy)
+                }
+            }
+            .frame(minHeight: 38)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Remove Account")
+                        .font(.body.weight(.medium))
+                    Text("Remove this account from ATProtoDrive and unmount its Finder drives.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Button(role: .destructive) {
+                    showingRemoveConfirmation = true
+                } label: {
+                    if isRemoving {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Removing…")
+                        }
+                    } else {
+                        Label("Remove Account", systemImage: "minus.circle")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isBusy)
+            }
+            .frame(minHeight: 38)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            if let actionFeedbackMessage {
+                Label(actionFeedbackMessage, systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                    .padding(.top, 8)
+            }
+
+            if let actionErrorMessage {
+                Label(actionErrorMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(.top, 8)
+            }
+
+            Text("Your mounted Finder domains and local offline files are preserved while this account is disconnected.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.top, 8)
+        }
+    }
+
+    @ViewBuilder
+    private var retryRestoreButtonLabel: some View {
+        if isRetryingRestore {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Retrying…")
+            }
+        } else {
+            Label("Retry Restore", systemImage: "arrow.clockwise")
+        }
+    }
+
+    @ViewBuilder
+    private var reconnectButtonLabel: some View {
+        if isReconnecting {
+            HStack(spacing: 6) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Reconnecting…")
+            }
+        } else {
+            Label("Reconnect", systemImage: "arrow.triangle.2.circlepath")
+        }
+    }
+
+    private func performRetryRestore() {
+        isRetryingRestore = true
+        actionErrorMessage = nil
+        actionFeedbackMessage = nil
+
+        Task {
+            defer { isRetryingRestore = false }
+            let restored = await onRetryRestore(account.id)
+            if restored {
+                actionFeedbackMessage = "Restored \(displayHandle)."
+            } else {
+                actionErrorMessage = "Couldn’t restore the saved session. Try Reconnect to sign in again."
+            }
+        }
+    }
+
+    private func performReconnect() {
+        isReconnecting = true
+        actionErrorMessage = nil
+        actionFeedbackMessage = nil
+
+        Task {
+            defer { isReconnecting = false }
+            do {
+                try await onReconnect(account.id)
+                actionFeedbackMessage = "Reconnected \(displayHandle)."
+            } catch DriveOAuthError.userCancelled {
+                actionErrorMessage = "Reconnect was canceled."
+            } catch {
+                actionErrorMessage = "Reconnect failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func performRemove() {
+        isRemoving = true
+        actionErrorMessage = nil
+        actionFeedbackMessage = nil
+
+        Task {
+            defer { isRemoving = false }
+            do {
+                try await onRemoveAccount(account.id)
+            } catch {
+                actionErrorMessage = "Couldn’t remove account locally: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func keyValueRow<Value: View>(
+        label: String,
+        @ViewBuilder value: () -> Value
+    ) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(label)
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .frame(width: 170, alignment: .leading)
+
+            value()
+
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: 38)
+        .padding(.vertical, 4)
     }
 }

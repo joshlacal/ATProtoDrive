@@ -177,4 +177,29 @@ extension DriveSidebarTests {
         session.goToLocation(.openedPublicRepository(did: "did:plc:two"))
         #expect(session.supportsInspector)
     }
+
+    @Test("Disconnected accounts render a single status row while connected accounts keep all destinations")
+    func disconnectedAccountSidebarProjection() {
+        let connected = SidebarAccountSummary(did: "did:plc:connected", handle: "alice.example")
+        let disconnected = SidebarAccountSummary(
+            did: "did:plc:disconnected",
+            handle: "bob.example",
+            isDisconnected: true,
+            disconnectSummary: "Session expired"
+        )
+        let rows = DriveSidebarProjection.rows(accounts: [connected, disconnected], openedRepositories: [])
+
+        let connectedRows = rows.filter { $0.accountDID == connected.did }
+        #expect(connectedRows.count == 11)
+        #expect(Set(connectedRows.compactMap(\.accountDestination)) == Set(AccountDestination.allCases))
+
+        let disconnectedRows = rows.filter { $0.accountDID == disconnected.did }
+        #expect(disconnectedRows.count == 1)
+        #expect(disconnectedRows.first?.accountDestination == .serverAndAccount)
+        #expect(disconnectedRows.first?.subtitle == "Session expired")
+        #expect(disconnectedRows.first?.symbolName == "person.crop.circle.badge.exclamationmark")
+
+        let matched = DriveSidebarProjection.matching(rows, query: "bob")
+        #expect(matched.map(\.source) == [.account(did: disconnected.did, destination: .serverAndAccount)])
+    }
 }

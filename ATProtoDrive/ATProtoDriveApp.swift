@@ -244,7 +244,10 @@ struct ATProtoDriveApp: App {
                         await finderController?.handleAccountReconnected(did: did)
                     }
                     await accountStore.restore()
-                    await finderController.syncAccountsManifest(accountStore.accounts)
+                    await finderController.syncAccountsManifest(
+                        accountStore.accounts,
+                        disconnectedAccounts: accountStore.disconnectedAccounts
+                    )
                     await finderController.refresh()
                     await backupStore.reload()
                 }

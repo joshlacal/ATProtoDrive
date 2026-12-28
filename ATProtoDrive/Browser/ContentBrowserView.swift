@@ -220,6 +220,9 @@ public struct ContentBrowserView: View {
                                              refreshToken: session.driveRefreshToken, library: driveLibrary, queue: activeTransferQueue)
                                 .id(ObjectIdentifier(account.client))
                                 .id(selectedSource)
+                        } else if let disconnected = accountStore.disconnectedAccount(for: did) {
+                            disconnectedAccountView(for: disconnected)
+                                .navigationTitle(destination == .sharedDrive ? "Shared with Me" : "My Drive")
                         } else {
                             ContentUnavailableView("Account Disconnected", systemImage: "person.crop.circle.badge.exclamationmark")
                         }
@@ -229,24 +232,39 @@ public struct ContentBrowserView: View {
                                                   refreshToken: session.driveRefreshToken, library: driveLibrary, queue: activeTransferQueue)
                                 .id(ObjectIdentifier(account.client))
                                 .id(selectedSource)
+                        } else if let disconnected = accountStore.disconnectedAccount(for: did) {
+                            disconnectedAccountView(for: disconnected)
+                                .navigationTitle("Team Drives")
                         } else {
                             ContentUnavailableView("Account Disconnected", systemImage: "person.crop.circle.badge.exclamationmark")
                         }
                     case .overview:
-                        AccountOverviewView(
-                            accountDID: did,
-                            refreshToken: overviewRefreshToken,
-                            onNavigate: { dest in
-                                session.selectSource(.account(did: did, destination: dest))
-                            }
-                        )
+                        if accountStore.account(for: did) == nil,
+                           let disconnected = accountStore.disconnectedAccount(for: did) {
+                            disconnectedAccountView(for: disconnected)
+                                .navigationTitle("Overview")
+                        } else {
+                            AccountOverviewView(
+                                accountDID: did,
+                                refreshToken: overviewRefreshToken,
+                                onNavigate: { dest in
+                                    session.selectSource(.account(did: did, destination: dest))
+                                }
+                            )
+                        }
                     case .spaces:
-                        SpacesBrowserView(
-                            accountDID: did,
-                            pendingOpenSpaceURI: $pendingOpenSpaceURI,
-                            refreshToken: spacesRefreshToken,
-                            session: session
-                        )
+                        if accountStore.account(for: did) == nil,
+                           let disconnected = accountStore.disconnectedAccount(for: did) {
+                            disconnectedAccountView(for: disconnected)
+                                .navigationTitle("Spaces")
+                        } else {
+                            SpacesBrowserView(
+                                accountDID: did,
+                                pendingOpenSpaceURI: $pendingOpenSpaceURI,
+                                refreshToken: spacesRefreshToken,
+                                session: session
+                            )
+                        }
                     case .publicRecords, .publicBlobs:
                         repositoryContentView(
                             for: .connectedAccount(did: did),
@@ -254,10 +272,16 @@ public struct ContentBrowserView: View {
                             owningAccount: accountStore.account(for: did)
                         )
                     case .privateAppState:
-                        PrivateAppStateView(
-                            accountDID: did,
-                            refreshToken: privateStateRefreshToken
-                        )
+                        if accountStore.account(for: did) == nil,
+                           let disconnected = accountStore.disconnectedAccount(for: did) {
+                            disconnectedAccountView(for: disconnected)
+                                .navigationTitle("Private App State")
+                        } else {
+                            PrivateAppStateView(
+                                accountDID: did,
+                                refreshToken: privateStateRefreshToken
+                            )
+                        }
                     case .backups:
                         BackupsView(
                             accountDID: did,
@@ -284,6 +308,9 @@ public struct ContentBrowserView: View {
                         ServerAndAccountView(
                             accountDID: did,
                             refreshToken: serverAccountRefreshToken,
+                            onRetryRestore: { targetDID in
+                                await accountStore.retryRestore(did: targetDID)
+                            },
                             onReconnect: { targetDID in
                                 try await accountStore.reconnect(did: targetDID)
                             },
@@ -408,6 +435,29 @@ public struct ContentBrowserView: View {
                 recentRepositoryStore: recentRepositoryStore
             )
         }
+    }
+
+    @ViewBuilder
+    private func disconnectedAccountView(for disconnected: AccountStore.DisconnectedAccount) -> some View {
+        DisconnectedAccountView(
+            account: disconnected,
+            onRetryRestore: { targetDID in
+                await accountStore.retryRestore(did: targetDID)
+            },
+            onReconnect: { targetDID in
+                try await accountStore.reconnect(did: targetDID)
+            },
+            onRemoveAccount: { targetDID in
+                let queue = activeTransferQueue
+                await accountStore.removeAccountSafely(did: targetDID) { accountDIDs in
+                    _ = await queue.markAccountsUnavailable(accountDIDs)
+                }
+                if case .account(let selectedDID, _) = session.selectedSource,
+                   selectedDID == targetDID {
+                    session.selectSource(nil)
+                }
+            }
+        )
     }
 
     @ViewBuilder

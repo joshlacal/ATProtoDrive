@@ -72,7 +72,7 @@ actor DriveBackgroundSyncRunner {
     }
 
     private enum SyncWorkItem: Sendable {
-        case account(index: Int, did: String, record: DrivePersistedAccountRecord)
+        case account(index: Int, did: String, record: DrivePersistedAccountRecord?, fallbackHandle: String)
         case team(index: Int, record: DrivePersistedTeamDriveRecord)
     }
 
@@ -81,16 +81,21 @@ actor DriveBackgroundSyncRunner {
         let config = configStore.loadConfig()
         let accounts = configStore.loadAccounts()
         let accountMap = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
-        let orderedAccounts: [(did: String, record: DrivePersistedAccountRecord)] = config.enabledAccountDIDs
+        let orderedAccounts: [(did: String, record: DrivePersistedAccountRecord?)] = config.enabledAccountDIDs
             .sorted()
-            .compactMap { did in accountMap[did].map { (did, $0) } }
+            .map { did in (did, accountMap[did]) }
         let orderedTeamDrives: [DrivePersistedTeamDriveRecord] = config.enabledTeamDrives
             .sorted { $0.spaceURI < $1.spaceURI }
 
         var workItems: [SyncWorkItem] = []
         workItems.reserveCapacity(orderedAccounts.count + orderedTeamDrives.count)
         for item in orderedAccounts {
-            workItems.append(.account(index: workItems.count, did: item.did, record: item.record))
+            workItems.append(.account(
+                index: workItems.count,
+                did: item.did,
+                record: item.record,
+                fallbackHandle: config.accountHandles[item.did] ?? ""
+            ))
         }
         for teamRecord in orderedTeamDrives {
             workItems.append(.team(index: workItems.count, record: teamRecord))
@@ -122,11 +127,12 @@ actor DriveBackgroundSyncRunner {
                 nextIndex += 1
                 group.addTask {
                     switch item {
-                    case .account(let index, let did, let record):
+                    case .account(let index, let did, let record, let fallbackHandle):
                         return await Self.syncAccount(
                             index: index,
                             did: did,
                             record: record,
+                            fallbackHandle: fallbackHandle,
                             syncPaused: config.isPaused(accountDID: did),
                             force: force,
                             configStore: configStore,
@@ -174,7 +180,8 @@ actor DriveBackgroundSyncRunner {
     private static func syncAccount(
         index: Int,
         did: String,
-        record: DrivePersistedAccountRecord,
+        record: DrivePersistedAccountRecord?,
+        fallbackHandle: String,
         syncPaused: Bool,
         force: Bool,
         configStore: DriveSharedConfigStore,
@@ -187,12 +194,34 @@ actor DriveBackgroundSyncRunner {
         guard !Task.isCancelled else {
             return AccountSyncOutcome(index: index, status: nil, sawTransientFailure: false)
         }
-        let domain = DriveDomainDescriptor.makeAccountDomain(did: did, handle: record.handle)
+        let handle = record?.handle ?? fallbackHandle
+        let domain = DriveDomainDescriptor.makeAccountDomain(did: did, handle: handle)
         let domainID = domain.identifier.rawValue
         let replica = DriveReplica(root: offlineRoot, account: did)
         let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
 
         let priorStatus = configStore.loadStatus(for: domainID)
+        guard record != nil else {
+            await DriveSharedAuthClient.invalidateCachedStorage(for: did)
+            let status = DriveDomainSyncStatus(
+                domainID: domainID,
+                accountDID: did,
+                displayName: priorStatus?.displayName ?? domain.displayName,
+                state: .authRequired,
+                lastCheckedAt: Date(),
+                lastSyncedAt: priorStatus?.lastSyncedAt,
+                pendingChangesCount: priorStatus?.pendingChangesCount ?? 0,
+                remoteRevision: priorStatus?.remoteRevision,
+                localGeneration: priorStatus?.localGeneration,
+                lastError: DriveSyncAuthError.authenticationRequired.localizedDescription,
+                transferItems: priorStatus?.transferItems ?? []
+            )
+            try? configStore.saveStatus(status)
+            if priorStatus?.state != .authRequired {
+                await signalDomain(domain)
+            }
+            return AccountSyncOutcome(index: index, status: status, sawTransientFailure: false)
+        }
         if let spaceURI = try? SpaceDriveStorage.personalSpaceURI(forAccountDID: did) {
             do {
                 try vaultStore.requireNotLocked(for: spaceURI)
@@ -282,7 +311,11 @@ actor DriveBackgroundSyncRunner {
             if priorStatus?.state != updatedStatus?.state {
                 await signalDomain(domain)
             }
-            return AccountSyncOutcome(index: index, status: updatedStatus, sawTransientFailure: true)
+            return AccountSyncOutcome(
+                index: index,
+                status: updatedStatus,
+                sawTransientFailure: !DriveSharedAuthClient.isAuthError(error)
+            )
         }
     }
 
@@ -400,7 +433,11 @@ actor DriveBackgroundSyncRunner {
             if priorStatus?.state != updatedStatus?.state {
                 await signalDomain(domain)
             }
-            return AccountSyncOutcome(index: index, status: updatedStatus, sawTransientFailure: true)
+            return AccountSyncOutcome(
+                index: index,
+                status: updatedStatus,
+                sawTransientFailure: !DriveSharedAuthClient.isAuthError(error)
+            )
         }
     }
 

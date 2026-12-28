@@ -217,7 +217,16 @@ private struct BrowserLocationPicker: View {
     @Environment(AccountStore.self) private var accountStore
 
     var body: some View {
-        let accounts = accountStore.accounts.map { SidebarAccountSummary(did: $0.id, handle: $0.handle) }
+        let connected = accountStore.accounts.map { SidebarAccountSummary(did: $0.id, handle: $0.handle) }
+        let disconnected = accountStore.disconnectedAccounts.map {
+            SidebarAccountSummary(
+                did: $0.id,
+                handle: $0.handle,
+                isDisconnected: true,
+                disconnectSummary: $0.reason.summaryTitle
+            )
+        }
+        let accounts = connected + disconnected
         let locations = DriveSidebarProjection.rows(
             accounts: accounts,
             openedRepositories: session.openedPublicRepositories + recentRepositoryStore.entries

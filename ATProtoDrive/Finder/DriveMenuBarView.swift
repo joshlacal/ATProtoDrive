@@ -232,27 +232,43 @@ struct DriveMenuBarView: View {
         let status = finderController.statuses[domainID]
         let effectiveState: DriveSyncHealthState = isPaused ? .paused : (status?.state ?? .upToDate)
 
-        return HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(team.displayName)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(domainSubtitle(state: effectiveState, pendingCount: status?.pendingChangesCount ?? 0))
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(team.displayName)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(domainSubtitle(state: effectiveState, pendingCount: status?.pendingChangesCount ?? 0))
+                        .font(.caption)
+                        .foregroundStyle(statusColor(for: effectiveState))
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 4)
+                Button {
+                    Task { await finderController.openInFinder(domainID: domainID) }
+                } label: {
+                    Image(systemName: "arrow.up.forward.square")
+                        .font(.callout)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .help("Open \(team.displayName) in Finder")
+            }
+
+            if effectiveState == .authRequired {
+                HStack {
+                    Text("Reconnect this account in ATProtoDrive to resume syncing.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Reconnect…") {
+                        activateMainWindow()
+                    }
+                    .buttonStyle(.link)
                     .font(.caption)
-                    .foregroundStyle(statusColor(for: effectiveState))
-                    .monospacedDigit()
+                }
             }
-            Spacer(minLength: 4)
-            Button {
-                Task { await finderController.openInFinder(domainID: domainID) }
-            } label: {
-                Image(systemName: "arrow.up.forward.square")
-                    .font(.callout)
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .help("Open \(team.displayName) in Finder")
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 5)
@@ -262,6 +278,7 @@ struct DriveMenuBarView: View {
         let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: did)
         let account = accountStore.account(for: did)
         let handle = account?.handle
+            ?? accountStore.disconnectedAccount(for: did)?.handle
             ?? finderController.config.accountHandles[did]
             ?? String(did.suffix(8))
         let isPaused = finderController.isPaused(accountDID: did)
@@ -336,6 +353,18 @@ struct DriveMenuBarView: View {
 
             if effectiveState == .vaultLocked {
                 vaultUnlockInlineView(did: did, account: account, isBusy: isBusy)
+            } else if effectiveState == .authRequired {
+                HStack {
+                    Text("Reconnect this account in ATProtoDrive to resume syncing.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Spacer()
+                    Button("Reconnect…") {
+                        activateMainWindow()
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption)
+                }
             } else if effectiveState == .conflict {
                 HStack {
                     Text("Conflicting changes need review in ATProtoDrive.")

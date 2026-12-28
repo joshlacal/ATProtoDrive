@@ -253,22 +253,99 @@ final class DriveFinderController {
         }
     }
 
-    func syncAccountsManifest(_ accounts: [AccountStore.Account]) async {
+    func syncAccountsManifest(
+        _ accounts: [AccountStore.Account],
+        disconnectedAccounts: [AccountStore.DisconnectedAccount] = []
+    ) async {
         guard !isDisabled else { return }
-        let records = accounts.map {
-            DrivePersistedAccountRecord(
-                id: $0.id,
-                handle: $0.handle,
-                authMode: $0.authMode == .cab ? "cab" : "publicOAuth"
-            )
+        var seen = Set<String>()
+        var records: [DrivePersistedAccountRecord] = []
+        records.reserveCapacity(accounts.count + disconnectedAccounts.count)
+        for account in accounts where seen.insert(account.id).inserted {
+            records.append(DrivePersistedAccountRecord(
+                id: account.id,
+                handle: account.handle,
+                authMode: account.authMode == .cab ? "cab" : "publicOAuth"
+            ))
+        }
+        for disconnected in disconnectedAccounts where seen.insert(disconnected.id).inserted {
+            records.append(DrivePersistedAccountRecord(
+                id: disconnected.id,
+                handle: disconnected.handle,
+                authMode: disconnected.authMode == .cab ? "cab" : "publicOAuth"
+            ))
         }
         try? await configStore.saveAccounts(records)
         _ = try? await configStore.updateConfig { cfg in
-            for account in accounts {
-                cfg.accountHandles[account.id] = account.handle
+            for record in records where !record.handle.isEmpty {
+                cfg.accountHandles[record.id] = record.handle
             }
         }
         config = configStore.loadConfig()
+        markDisconnectedAccountsAuthRequired(disconnectedAccounts)
+    }
+
+    func markDisconnectedAccountsAuthRequired(_ disconnectedAccounts: [AccountStore.DisconnectedAccount]) {
+        guard !disconnectedAccounts.isEmpty else { return }
+        let now = Date()
+        let authMessage = DriveSyncAuthError.authenticationRequired.localizedDescription
+
+        for disconnected in disconnectedAccounts {
+            if config.enabledAccountDIDs.contains(disconnected.id) {
+                let id = DriveDomainDescriptor.domainRawID(forAccountDID: disconnected.id)
+                let existing = configStore.loadStatus(for: id) ?? statuses[id]
+                let handle = disconnected.handle.isEmpty
+                    ? (config.accountHandles[disconnected.id] ?? "")
+                    : disconnected.handle
+                let displayName = existing?.displayName ?? DriveDomainDescriptor.displayName(
+                    forAccountHandle: handle,
+                    did: disconnected.id
+                )
+                let status = DriveDomainSyncStatus(
+                    domainID: id,
+                    accountDID: disconnected.id,
+                    displayName: displayName,
+                    state: .authRequired,
+                    lastCheckedAt: now,
+                    lastSyncedAt: existing?.lastSyncedAt,
+                    pendingChangesCount: existing?.pendingChangesCount ?? 0,
+                    remoteRevision: existing?.remoteRevision,
+                    localGeneration: existing?.localGeneration,
+                    lastError: authMessage,
+                    resumesAt: nil,
+                    updatedAt: now,
+                    transferItems: existing?.transferItems ?? []
+                )
+                try? configStore.saveStatus(status)
+                statuses[id] = status
+            }
+
+            for team in config.enabledTeamDrives where team.accountDID == disconnected.id {
+                let teamDomainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
+                let existing = configStore.loadStatus(for: teamDomainID) ?? statuses[teamDomainID]
+                let displayName = existing?.displayName ?? DriveDomainDescriptor.displayName(
+                    forTeamDrive: team.displayName,
+                    groupDID: team.groupDID
+                )
+                let status = DriveDomainSyncStatus(
+                    domainID: teamDomainID,
+                    accountDID: disconnected.id,
+                    displayName: displayName,
+                    state: .authRequired,
+                    lastCheckedAt: now,
+                    lastSyncedAt: existing?.lastSyncedAt,
+                    pendingChangesCount: existing?.pendingChangesCount ?? 0,
+                    remoteRevision: existing?.remoteRevision,
+                    localGeneration: existing?.localGeneration,
+                    lastError: authMessage,
+                    resumesAt: nil,
+                    updatedAt: now,
+                    transferItems: existing?.transferItems ?? []
+                )
+                try? configStore.saveStatus(status)
+                statuses[teamDomainID] = status
+            }
+        }
     }
 
     func setLocalDriveEnabled(_ enabled: Bool) async {
@@ -810,6 +887,7 @@ final class DriveFinderController {
     func handleAccountReconnected(did: String) async {
         guard !isDisabled else { return }
         let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
+        clearAuthRequiredStatus(forDomainID: id, accountDID: did)
         if let domains = try? await NSFileProviderManager.domains(),
            let domain = domains.first(where: { $0.identifier.rawValue == id }),
            let manager = NSFileProviderManager(for: domain) {
@@ -818,9 +896,23 @@ final class DriveFinderController {
         }
         DriveDistributedSignals.post(DriveDistributedSignals.authResolved, domainID: id)
         for team in config.enabledTeamDrives where team.accountDID == did {
+            let teamDomainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
+            clearAuthRequiredStatus(forDomainID: teamDomainID, accountDID: did)
             await handleVaultUnlocked(teamSpaceURI: team.spaceURI)
         }
         await refresh()
+    }
+
+    private func clearAuthRequiredStatus(forDomainID domainID: String, accountDID: String) {
+        guard var existing = configStore.loadStatus(for: domainID) ?? statuses[domainID],
+              existing.state == .authRequired else { return }
+        existing.state = config.isPaused(accountDID: accountDID)
+            ? .paused
+            : (existing.pendingChangesCount > 0 ? .pendingUpload : .upToDate)
+        existing.lastError = nil
+        existing.updatedAt = Date()
+        try? configStore.saveStatus(existing)
+        statuses[domainID] = existing
     }
 
     func handleVaultUnlocked(did: String) async {

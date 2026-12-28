@@ -1590,4 +1590,184 @@ struct DriveBackgroundSyncTests {
         let decodedStatus = try JSONDecoder().decode(DriveDomainSyncStatus.self, from: legacyStatusJSON)
         #expect(decodedStatus.transferItems.isEmpty)
     }
+
+    @MainActor
+    @Test func finderControllerMarksDisconnectedPersonalAndTeamDrivesAuthRequired() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let groupDID = "did:plc:teamgroup1234567890abcd"
+        let teamSpaceURI = "at:space/\(groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/design"
+        let teamRecord = DrivePersistedTeamDriveRecord(
+            spaceURI: teamSpaceURI,
+            groupDID: groupDID,
+            accountDID: owner,
+            displayName: "Design Docs"
+        )
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [owner],
+            enabledTeamDrives: [teamRecord],
+            accountHandles: [owner: "owner.test"],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: false,
+            pollIntervalSeconds: 60
+        ))
+
+        let controller = DriveFinderController(
+            library: DriveLibrary(root: dir.root),
+            configStore: configStore,
+            isDisabled: false
+        )
+        let disconnected = AccountStore.DisconnectedAccount(
+            id: owner,
+            handle: "owner.test",
+            authMode: .cab,
+            reason: .missingSession
+        )
+
+        await controller.syncAccountsManifest([], disconnectedAccounts: [disconnected])
+
+        // Manifest preserves the disconnected account record.
+        let manifest = configStore.loadAccounts()
+        #expect(manifest.map(\.id) == [owner])
+        #expect(manifest.first?.authMode == "cab")
+
+        // Enabled personal and Team Drive domains are marked authRequired.
+        let personalDomainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let teamDomainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: teamSpaceURI)
+        #expect(controller.status(for: owner)?.state == .authRequired)
+        #expect(configStore.loadStatus(for: personalDomainID)?.state == .authRequired)
+        #expect(controller.status(forTeamSpaceURI: teamSpaceURI)?.state == .authRequired)
+        #expect(configStore.loadStatus(for: teamDomainID)?.state == .authRequired)
+        #expect(controller.aggregateHealthState == .authRequired)
+    }
+
+    @Test func backgroundSyncRunnerReportsAuthRequiredWhenManifestMissingOrAuthFails() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let groupDID = "did:plc:teamgroup1234567890abcd"
+        let teamSpaceURI = "at:space/\(groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/shared"
+        let teamRecord = DrivePersistedTeamDriveRecord(
+            spaceURI: teamSpaceURI,
+            groupDID: groupDID,
+            accountDID: owner,
+            displayName: "Shared"
+        )
+
+        // Enabled account missing from accounts.json must still report authRequired instead of being silently skipped.
+        try await configStore.saveAccounts([])
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [owner],
+            enabledTeamDrives: [teamRecord],
+            accountHandles: [owner: "owner.test"],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: false,
+            pollIntervalSeconds: 60
+        ))
+
+        let runner = DriveBackgroundSyncRunner(
+            configStore: configStore,
+            offlineRoot: offlineRoot,
+            locksRoot: locksRoot,
+            storageFactory: { _ in throw DriveSyncAuthError.authenticationRequired },
+            teamStorageFactory: { _ in throw DriveSyncAuthError.authenticationRequired },
+            signalDomain: { _ in }
+        )
+
+        let missingManifestStatuses = await runner.syncAll(force: false)
+        let personalDomainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let teamDomainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: teamSpaceURI)
+        #expect(missingManifestStatuses.first { $0.domainID == personalDomainID }?.state == .authRequired)
+        #expect(missingManifestStatuses.first { $0.domainID == teamDomainID }?.state == .authRequired)
+        #expect(configStore.loadStatus(for: personalDomainID)?.state == .authRequired)
+        #expect(configStore.loadStatus(for: teamDomainID)?.state == .authRequired)
+
+        // With manifest record present, auth errors from storage factories also report authRequired.
+        try await configStore.saveAccounts([
+            DrivePersistedAccountRecord(id: owner, handle: "owner.test", authMode: "cab")
+        ])
+        let authFailedStatuses = await runner.syncAll(force: false)
+        #expect(authFailedStatuses.first { $0.domainID == personalDomainID }?.state == .authRequired)
+        #expect(authFailedStatuses.first { $0.domainID == teamDomainID }?.state == .authRequired)
+    }
+
+    @Test func sharedAuthClientMapsExistingManifestInitFailureAndMismatchToAuthenticationRequired() async throws {
+        struct InitFailure: Error {}
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let configStore = DriveSharedConfigStore(root: dir.root.appendingPathComponent("SyncState"))
+        try await configStore.saveAccounts([
+            DrivePersistedAccountRecord(id: owner, handle: "owner.test", authMode: "cab")
+        ])
+
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let groupDID = "did:plc:teamgroup1234567890abcd"
+        let teamSpaceURI = "at:space/\(groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/shared"
+
+        // Missing from manifest -> accountNotFound.
+        await #expect(throws: DriveSyncAuthError.accountNotFound) {
+            _ = try await DriveSharedAuthClient.makePersonalStorage(
+                for: "did:plc:absent",
+                configStore: configStore,
+                clientFactory: { _, _ in (dummyClient, "did:plc:absent") }
+            )
+        }
+        await #expect(throws: DriveSyncAuthError.accountNotFound) {
+            _ = try await DriveSharedAuthClient.makeTeamDriveStorage(
+                spaceURI: teamSpaceURI,
+                groupDID: groupDID,
+                accountDID: "did:plc:absent",
+                configStore: configStore,
+                clientFactory: { _, _ in (dummyClient, "did:plc:absent") }
+            )
+        }
+
+        // Present in manifest + init throws -> authenticationRequired (never accountNotFound).
+        await #expect(throws: DriveSyncAuthError.authenticationRequired) {
+            _ = try await DriveSharedAuthClient.makePersonalStorage(
+                for: owner,
+                configStore: configStore,
+                clientFactory: { _, _ in throw InitFailure() }
+            )
+        }
+        await #expect(throws: DriveSyncAuthError.authenticationRequired) {
+            _ = try await DriveSharedAuthClient.makeTeamDriveStorage(
+                spaceURI: teamSpaceURI,
+                groupDID: groupDID,
+                accountDID: owner,
+                configStore: configStore,
+                clientFactory: { _, _ in throw InitFailure() }
+            )
+        }
+
+        // Present in manifest + missing or mismatched stored DID -> authenticationRequired.
+        await #expect(throws: DriveSyncAuthError.authenticationRequired) {
+            _ = try await DriveSharedAuthClient.makePersonalStorage(
+                for: owner,
+                configStore: configStore,
+                clientFactory: { _, _ in (dummyClient, nil) }
+            )
+        }
+        await #expect(throws: DriveSyncAuthError.authenticationRequired) {
+            _ = try await DriveSharedAuthClient.makeTeamDriveStorage(
+                spaceURI: teamSpaceURI,
+                groupDID: groupDID,
+                accountDID: owner,
+                configStore: configStore,
+                clientFactory: { _, _ in (dummyClient, "did:plc:wrong") }
+            )
+        }
+    }
 }
