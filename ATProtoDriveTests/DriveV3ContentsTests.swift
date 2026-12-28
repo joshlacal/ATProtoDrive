@@ -493,6 +493,78 @@ struct DriveV3ContentsTests {
         await host.hide(.content)
         await #expect(throws: DriveError.invalidBlock) { try await store.content(of: version) }
     }
+
+    @Test func contentReadsConcurrentlyPreservesOrderAndPropagatesCancellation() async throws {
+        let (store, state) = try await created()
+        let keys = try await store.keys()
+        let versionID = UUID()
+        let recordCount = 6
+        let blocksPerRecord = 2
+        let blob = try await host.upload(Data(repeating: 7, count: 64))
+        var expected: [DriveV3Content] = []
+        var sealed: [DriveV3Sealed] = []
+        var delays: [String: Duration] = [:]
+        for index in 0..<recordCount {
+            var hashes = Data()
+            for blockIndex in 0..<blocksPerRecord {
+                hashes += Data(repeating: UInt8(index * 10 + blockIndex + 1), count: 32)
+            }
+            let content = DriveV3Content(
+                version: versionID,
+                hashes: hashes,
+                body: .parts([.init(key: Data(repeating: UInt8(index + 1), count: 32), blocks: blocksPerRecord, blob: blob)])
+            )
+            let record = try DriveV3Codec.seal(content, index: index, keys)
+            expected.append(content)
+            sealed.append(record)
+            // Earlier records take longer so concurrent reads complete out of order.
+            delays[record.key] = .milliseconds(10 + (recordCount - 1 - index) * 10)
+        }
+        let date = Date(timeIntervalSince1970: 1_798_000_000)
+        let version = DriveV3Version(
+            id: versionID,
+            date: date,
+            size: Int64(recordCount * blocksPerRecord * Self.block),
+            content: sealed.map { .init(repo: nil, key: $0.key, digest: $0.hash) }
+        )
+        let item = DriveV3Item(
+            id: UUID(), parent: nil, name: "MultiContent.bin", kind: .file,
+            created: date, modified: date, starred: false, trashedAt: nil, versions: [version]
+        )
+        _ = try await store.commit(
+            DriveV3Edits(put: [item], remove: [], contents: sealed, dropContents: []),
+            on: state
+        )
+
+        await host.resetReadStats()
+        await host.requireReadOverlap(2)
+        await host.setReadDelay(.milliseconds(10), byKey: delays)
+        let loaded = try await store.content(of: version)
+        #expect(loaded == expected)
+        #expect(await host.mostReadsAtOnce > 1)
+        #expect(await host.mostReadsAtOnce <= DriveBlockRunner.defaultMaxConcurrency)
+
+        // Non-nil repo reference still fails with .invalidBlock.
+        var foreignRefs = version.content
+        foreignRefs[2] = DriveV3ContentRef(repo: "did:plc:other", key: sealed[2].key, digest: sealed[2].hash)
+        let foreign = DriveV3Version(id: version.id, date: version.date, size: version.size, content: foreignRefs)
+        await host.resetReadStats()
+        await #expect(throws: DriveError.invalidBlock) { try await store.content(of: foreign) }
+
+        // Cancellation stops queued content reads promptly.
+        await host.resetReadStats()
+        await host.setReadDelay(.seconds(5))
+        let task = Task { try await store.content(of: version) }
+        await host.waitForReadsStarted(2)
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected cancellation propagation.
+        }
+        #expect(await host.startedReads <= DriveBlockRunner.defaultMaxConcurrency)
+    }
 }
 
 /// A file that another app replaces while it is being read.

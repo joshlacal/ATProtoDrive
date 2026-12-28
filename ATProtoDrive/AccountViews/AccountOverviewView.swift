@@ -14,6 +14,8 @@ public struct AccountOverviewView: View {
     @Environment(AccountStore.self) private var accountStore
     @State private var statusModel: AccountStatusModel
     @State private var copiedDID = false
+    @State private var isReconnecting = false
+    @State private var reconnectErrorMessage: String?
 
     public init(
         accountDID: String,
@@ -69,6 +71,60 @@ public struct AccountOverviewView: View {
                         await spaceModel.load(account: account)
                     }
                 }
+            } else if let reconnectAccount = accountStore.reconnectRequiredAccount(for: accountDID) {
+                let isBusy = isReconnecting || accountStore.isAwaitingOAuth(for: reconnectAccount.id)
+                let titleHandle = reconnectAccount.handle.isEmpty
+                    ? reconnectAccount.id
+                    : (reconnectAccount.handle.hasPrefix("did:") || reconnectAccount.handle.hasPrefix("@")
+                        ? reconnectAccount.handle
+                        : "@\(reconnectAccount.handle)")
+
+                ContentUnavailableView {
+                    Label("Reconnect Required", systemImage: "exclamationmark.triangle.fill")
+                } description: {
+                    VStack(spacing: 8) {
+                        Text("\(titleHandle) (\(reconnectAccount.id))")
+                            .font(.subheadline.weight(.medium))
+                        Text(reconnectAccount.reason)
+                        if let reconnectErrorMessage {
+                            Text(reconnectErrorMessage)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                } actions: {
+                    HStack(spacing: 12) {
+                        Button {
+                            isReconnecting = true
+                            reconnectErrorMessage = nil
+                            Task {
+                                defer { isReconnecting = false }
+                                do {
+                                    try await accountStore.reconnect(did: reconnectAccount.id)
+                                } catch {
+                                    reconnectErrorMessage = AccountStore.userFacingErrorMessage(for: error)
+                                }
+                            }
+                        } label: {
+                            if isBusy {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Reconnecting…")
+                                }
+                            } else {
+                                Label("Reconnect Account", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isBusy)
+
+                        Button("Server & Account") {
+                            onNavigate(.serverAndAccount)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .navigationTitle(titleHandle)
             } else {
                 ContentUnavailableView(
                     "Account Disconnected",
