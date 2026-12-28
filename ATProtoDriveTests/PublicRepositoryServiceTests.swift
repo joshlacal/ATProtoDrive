@@ -52,6 +52,118 @@ struct PublicRepositoryServiceTests {
         #expect(await client.authMode == .none)
     }
 
+    @Test("PublicATProtoClientPool reuses clients per canonical PDS origin and evicts LRU entries at capacity")
+    func clientPoolReusesCanonicalOriginsAndEvictsLRU() async throws {
+        let pool = PublicATProtoClientPool(maxOrigins: 2)
+
+        let pds1Upper = try #require(URL(string: "https://PDS1.EXAMPLE.COM:443/"))
+        let pds1Canonical = try #require(URL(string: "https://pds1.example.com"))
+        let pds2 = try #require(URL(string: "https://pds2.example.com"))
+        let pds3 = try #require(URL(string: "https://pds3.example.com"))
+
+        let client1A = await pool.client(for: pds1Upper)
+        let client1B = await pool.client(for: pds1Canonical)
+        #expect(client1A === client1B)
+        #expect(await client1A.authMode == .none)
+        #expect(await pool.cachedOriginCount == 1)
+
+        // Dedicated handle-resolution client is reused independently of PDS LRU eviction
+        let handleClientA = await pool.defaultHandleResolutionClient()
+        let handleClientB = await pool.defaultHandleResolutionClient()
+        #expect(handleClientA === handleClientB)
+        #expect(await handleClientA.authMode == .none)
+
+        // Add pds2, touch pds1 so pds2 is least-recently-used, then add pds3 -> pds2 is evicted
+        let client2Original = await pool.client(for: pds2)
+        #expect(client2Original !== client1A)
+        _ = await pool.client(for: pds1Canonical)
+        let client3 = await pool.client(for: pds3)
+        #expect(client3 !== client1A)
+        #expect(await pool.cachedOriginCount == 2)
+        #expect(await pool.containsOrigin(pds1Canonical))
+        #expect(!(await pool.containsOrigin(pds2)))
+        #expect(await pool.containsOrigin(pds3))
+
+        // pds1 is still pooled; pds2 allocates a fresh client; default handle client is still pooled
+        #expect(await pool.client(for: pds1Canonical) === client1A)
+        #expect(await pool.client(for: pds2) !== client2Original)
+        #expect(await pool.defaultHandleResolutionClient() === handleClientA)
+    }
+
+    @Test("PublicATProtoClientPool.clear detaches in-flight default and origin lookups and fences stale publication")
+    func clientPoolClearDetachesInFlightDefaultAndOriginClients() async throws {
+        let defaultURL = ATProtoClient.defaultBaseURL
+        let originURL = try #require(URL(string: "https://pds-clear.example.com"))
+
+        let defaultFirstStarted = ClientPoolTestGate()
+        let defaultReleaseFirst = ClientPoolTestGate()
+        let originFirstStarted = ClientPoolTestGate()
+        let originReleaseFirst = ClientPoolTestGate()
+        let originThirdStarted = ClientPoolTestGate()
+        let originReleaseThird = ClientPoolTestGate()
+        let counter = ClientFactoryCounter()
+
+        let pool = PublicATProtoClientPool(maxOrigins: 4) { baseURL in
+            let attempt = await counter.recordCall(for: baseURL)
+            if baseURL == defaultURL && attempt == 1 {
+                await defaultFirstStarted.signal()
+                await defaultReleaseFirst.wait()
+            } else if baseURL == originURL && attempt == 1 {
+                await originFirstStarted.signal()
+                await originReleaseFirst.wait()
+            } else if baseURL == originURL && attempt == 3 {
+                await originThirdStarted.signal()
+                await originReleaseThird.wait()
+            }
+            return await ATProtoClient(baseURL: baseURL)
+        }
+
+        // 1. Default handle-resolution client: clear while in-flight, fetch fresh, old completes last
+        let oldDefaultTask = Task { await pool.defaultHandleResolutionClient() }
+        await defaultFirstStarted.wait()
+
+        await pool.clear()
+
+        let freshDefault = await pool.defaultHandleResolutionClient()
+        #expect(await counter.count(for: defaultURL) == 2)
+
+        await defaultReleaseFirst.signal()
+        let oldDefault = await oldDefaultTask.value
+        #expect(oldDefault !== freshDefault)
+        #expect(await pool.defaultHandleResolutionClient() === freshDefault)
+        #expect(await counter.count(for: defaultURL) == 2)
+
+        // 2. Origin client: clear while in-flight, fetch fresh, old completes last
+        let oldOriginTask = Task { await pool.client(for: originURL) }
+        await originFirstStarted.wait()
+
+        await pool.clear()
+
+        let freshOrigin = await pool.client(for: originURL)
+        #expect(await counter.count(for: originURL) == 2)
+
+        await originReleaseFirst.signal()
+        let oldOrigin = await oldOriginTask.value
+        #expect(oldOrigin !== freshOrigin)
+        #expect(await pool.client(for: originURL) === freshOrigin)
+        #expect(await counter.count(for: originURL) == 2)
+
+        // 3. Origin client: stale pre-clear lookup finishes before next request -> does not repopulate pool
+        await pool.clear()
+        let staleOriginTask = Task { await pool.client(for: originURL) }
+        await originThirdStarted.wait()
+
+        await pool.clear()
+        await originReleaseThird.signal()
+        let staleOrigin = await staleOriginTask.value
+        #expect(await pool.cachedOriginCount == 0)
+        #expect(!(await pool.containsOrigin(originURL)))
+
+        let postClearOrigin = await pool.client(for: originURL)
+        #expect(postClearOrigin !== staleOrigin)
+        #expect(await counter.count(for: originURL) == 4)
+    }
+
     // MARK: - Resolution Tests
 
     @Test("connectedAccount target preserves connectedAccountDID")
@@ -522,6 +634,42 @@ actor PublicCallRecorder {
     private(set) var resolvedHandles: [String] = []
     func recordDescribe(_ url: URL) { describeURLs.append(url) }
     func recordHandle(_ handle: String) { resolvedHandles.append(handle) }
+}
+
+private actor ClientPoolTestGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        guard !isOpen else { return }
+        isOpen = true
+        let continuations = waiters
+        waiters.removeAll()
+        for continuation in continuations {
+            continuation.resume()
+        }
+    }
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+}
+
+private actor ClientFactoryCounter {
+    private var counts: [URL: Int] = [:]
+
+    func recordCall(for url: URL) -> Int {
+        let next = (counts[url] ?? 0) + 1
+        counts[url] = next
+        return next
+    }
+
+    func count(for url: URL) -> Int {
+        counts[url] ?? 0
+    }
 }
 
 struct StubPDSResolver: DIDDocumentPDSResolving {
