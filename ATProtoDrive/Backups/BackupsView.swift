@@ -693,8 +693,7 @@ public struct BackupsView: View {
         let subtitle = knownHandle.map { "@\($0)" } ?? targetDID
 
         let work: @Sendable (@escaping @Sendable (Int64, Int64?) -> Void) async throws -> URL? = { progress in
-            let resolver = DIDDocumentPDSResolver()
-            let resolved = try await resolver.resolvePDS(for: targetDID)
+            let resolved = try await DIDDocumentPDSResolver.shared.resolvePDS(for: targetDID)
             let summary = try await store.createPublicBackup(
                 did: resolved.did,
                 handle: (knownHandle?.isEmpty == false) ? knownHandle : resolved.declaredHandle,

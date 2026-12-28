@@ -128,9 +128,6 @@ public struct ContentBrowserView: View {
         rootDirectory: FileManager.default.temporaryDirectory
             .appendingPathComponent("ATProtoDrive-PreviewBackups", isDirectory: true)
     )
-    @State private var showingAddAccountSheet = false
-    @State private var showingOpenRepoSheet = false
-    @State private var pendingOpenSpaceURI: String?
     @Environment(DriveLibrary.self) private var driveLibrary
     @State private var spacesRefreshToken: Int = 0
     @State private var overviewRefreshToken: Int = 0
@@ -243,6 +240,8 @@ public struct ContentBrowserView: View {
                                              refreshToken: session.driveRefreshToken, library: driveLibrary, queue: activeTransferQueue)
                                 .id(ObjectIdentifier(account.client))
                                 .id(selectedSource)
+                        } else if let reconnectAccount = accountStore.reconnectRequiredAccount(for: did) {
+                            reconnectRequiredContentView(for: reconnectAccount)
                         } else {
                             ContentUnavailableView("Account Disconnected", systemImage: "person.crop.circle.badge.exclamationmark")
                         }
@@ -252,6 +251,8 @@ public struct ContentBrowserView: View {
                                                   refreshToken: session.driveRefreshToken, library: driveLibrary, queue: activeTransferQueue)
                                 .id(ObjectIdentifier(account.client))
                                 .id(selectedSource)
+                        } else if let reconnectAccount = accountStore.reconnectRequiredAccount(for: did) {
+                            reconnectRequiredContentView(for: reconnectAccount)
                         } else {
                             ContentUnavailableView("Account Disconnected", systemImage: "person.crop.circle.badge.exclamationmark")
                         }
@@ -266,7 +267,7 @@ public struct ContentBrowserView: View {
                     case .spaces:
                         SpacesBrowserView(
                             accountDID: did,
-                            pendingOpenSpaceURI: $pendingOpenSpaceURI,
+                            pendingOpenSpaceURI: $session.pendingOpenSpaceURI,
                             refreshToken: spacesRefreshToken,
                             session: session
                         )
@@ -350,31 +351,31 @@ public struct ContentBrowserView: View {
                         ContentUnavailableView {
                             Label("Open Public Repository", systemImage: "globe")
                         } description: {
-                            Text("Enter a handle or DID to browse any public ATProto repository.")
+                            Text("Enter a handle or DID in the Omni-Palette to browse any public ATProto repository.")
                         } actions: {
                             Button("Open Repository…") {
-                                showingOpenRepoSheet = true
+                                session.presentOmniPalette(intent: .openPublicRepository)
                             }
                             .buttonStyle(.borderedProminent)
                         }
                     case .openSpace:
                         OpenSpaceDestinationView(
                             onOpened: { accountDID, openedSpace in
-                                pendingOpenSpaceURI = openedSpace.ref.uriString()
+                                session.pendingOpenSpaceURI = openedSpace.ref.uriString()
                                 session.selectSource(.account(did: accountDID, destination: .spaces))
                             },
                             onAddAccount: {
-                                showingAddAccountSheet = true
+                                session.presentOmniPalette(intent: .addAccount)
                             }
                         )
                     case .addAccount:
                         ContentUnavailableView {
                             Label("Add Account", systemImage: "person.badge.plus")
                         } description: {
-                            Text("Sign in with your ATProto account to manage Spaces and records.")
+                            Text("Sign in with your ATProto account in the Omni-Palette to manage Spaces and records.")
                         } actions: {
                             Button("Add Account…") {
-                                showingAddAccountSheet = true
+                                session.presentOmniPalette(intent: .addAccount)
                             }
                             .buttonStyle(.borderedProminent)
                         }
@@ -428,17 +429,6 @@ public struct ContentBrowserView: View {
                 .help("Toggle Inspector (⌥⌘I)")
                 .disabled(!session.supportsInspector)
             }
-        }
-        .sheet(isPresented: $showingAddAccountSheet) {
-            AddAccountView()
-                .environment(accountStore)
-        }
-        .sheet(isPresented: $showingOpenRepoSheet) {
-            OpenPublicRepositorySheet(
-                session: session,
-                store: publicRepositoryStore,
-                recentRepositoryStore: recentRepositoryStore
-            )
         }
     }
 
@@ -512,6 +502,46 @@ public struct ContentBrowserView: View {
                     store: publicRepositoryStore,
                     owningAccount: owningAccount
                 )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func reconnectRequiredContentView(for account: AccountStore.ReconnectRequiredAccount) -> some View {
+        let isBusy = accountStore.isAwaitingOAuth(for: account.id)
+        let label = account.handle.isEmpty ? account.id : account.handle
+        ContentUnavailableView {
+            Label("Reconnect Required", systemImage: "exclamationmark.triangle.fill")
+        } description: {
+            Text("\(label): \(account.reason)")
+        } actions: {
+            HStack(spacing: 12) {
+                Button {
+                    Task {
+                        do {
+                            try await accountStore.reconnect(did: account.id)
+                        } catch {
+                            // Failure state is recorded in accountStore.oauthAttemptState.
+                        }
+                    }
+                } label: {
+                    if isBusy {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Reconnecting…")
+                        }
+                    } else {
+                        Label("Reconnect Account", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isBusy)
+
+                Button("Server & Account") {
+                    session.selectSource(.account(did: account.id, destination: .serverAndAccount))
+                }
+                .buttonStyle(.bordered)
             }
         }
     }

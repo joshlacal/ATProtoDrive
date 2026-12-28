@@ -115,6 +115,8 @@ public struct LocalBackupBrowserView: View {
     public let service: BackupService
     public let onBack: (() -> Void)?
 
+    @Environment(AccountStore.self) private var accountStore: AccountStore?
+
     public struct CollectionEntry: Identifiable, Hashable, Sendable {
         public let nsid: String
         public let count: Int
@@ -148,13 +150,22 @@ public struct LocalBackupBrowserView: View {
         let attempt: Int
     }
 
-    private struct DerivedRecordsSnapshot: Sendable {
-        let collections: [CollectionEntry]
-        let byID: [BackupRecordEntry.ID: BackupRecordEntry]
-        let filtered: [BackupRecordEntry]
+    private struct CollectionGroup: Identifiable, Sendable {
+        let nsid: String
+        let entries: [BackupRecordDiffEntry]
+        let blobCount: Int
+
+        var id: String { nsid }
     }
 
-    private enum CollectionSelection: Hashable {
+    private struct DerivedDiffSnapshot: Sendable {
+        let diff: BackupSnapshotDiff
+        let entriesByID: [BackupRecordEntry.ID: BackupRecordDiffEntry]
+        let collectionGroups: [CollectionGroup]
+        let filtered: [BackupRecordDiffEntry]
+    }
+
+    private enum CollectionFilter: Hashable {
         case all
         case collection(String)
 
@@ -168,39 +179,66 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
-    private enum InspectorTab: String, CaseIterable {
-        case manifest = "Manifest"
-        case record = "Record"
-    }
-
-    private enum RecordDisplayMode: String, CaseIterable {
+    private enum InspectorMode: String, CaseIterable, Identifiable {
+        case diff = "Diff"
         case tree = "Tree"
         case raw = "Raw JSON"
+
+        var id: String { rawValue }
     }
 
-    @State private var records: [BackupRecordEntry] = []
-    @State private var recordsByID: [BackupRecordEntry.ID: BackupRecordEntry] = [:]
-    @State private var cachedCollectionEntries: [CollectionEntry] = []
-    @State private var cachedFilteredRecords: [BackupRecordEntry] = []
+    private enum SortColumn: Hashable, Sendable {
+        case collection
+        case rkey
+        case cid
+        case delta
+    }
+
+    private enum ComparisonState: Equatable {
+        case singleSnapshot
+        case localSnapshot(baselineID: UUID)
+        case liveRemote
+    }
+
+    // Core snapshot state
+    @State private var activePackage: BackupPackageSummary
+    @State private var targetRecords: [BackupRecordEntry] = []
+    @State private var baselineRecords: [BackupRecordEntry]? = nil
+    @State private var liveRecords: [BackupRecordEntry]? = nil
+    @State private var comparisonState: ComparisonState = .singleSnapshot
+    @State private var activeSnapshotDiff: BackupSnapshotDiff = .singleSnapshot([])
+    @State private var entriesByID: [BackupRecordEntry.ID: BackupRecordDiffEntry] = [:]
+    @State private var collectionGroups: [CollectionGroup] = []
+    @State private var filteredEntries: [BackupRecordDiffEntry] = []
     @State private var isLoadingRecords: Bool = false
-    @State private var loadError: String?
+    @State private var isLoadingLive: Bool = false
+    @State private var liveComparisonError: String? = nil
+    @State private var loadError: String? = nil
     @State private var reloadAttempt: Int = 0
-    @State private var filterTask: Task<Void, Never>?
+    @State private var filterTask: Task<Void, Never>? = nil
     @State private var filterGeneration: UInt64 = 0
-    @State private var selectedCollectionFilter: CollectionSelection = .all
-    @State private var selectedRecordID: BackupRecordEntry.ID?
-    @State private var inspectorTab: InspectorTab = .manifest
-    @State private var recordDisplayMode: RecordDisplayMode = .tree
-    @State private var expandedJSONNodes = Set<String>()
+    @State private var baselineLoadTask: Task<Void, Never>? = nil
+    @State private var liveLoadTask: Task<Void, Never>? = nil
+
+    // Filtering, sorting & selection state
+    @State private var selectedCollectionFilter: CollectionFilter = .all
+    @State private var diffFilter: BackupDiffFilter = .all
     @State private var searchText: String = ""
-    @State private var sortOrder: [KeyPathComparator<BackupRecordEntry>] = [
-        KeyPathComparator(\.collection, order: .forward),
-        KeyPathComparator(\.rkey, order: .forward),
-    ]
-    @State private var verificationReport: BackupVerificationReport?
+    @State private var sortColumn: SortColumn = .collection
+    @State private var sortAscending: Bool = true
+    @State private var checkedRecordIDs: Set<BackupRecordEntry.ID> = []
+    @State private var focusedRecordID: BackupRecordEntry.ID? = nil
+    @State private var hoveredRecordID: BackupRecordEntry.ID? = nil
+
+    // Inspector & chrome state
+    @State private var inspectorMode: InspectorMode = .tree
+    @State private var expandedJSONNodes = Set<String>()
+    @State private var showingMetadataPopover: Bool = false
+    @State private var verificationReport: BackupVerificationReport? = nil
     @State private var isVerifying: Bool = false
-    @State private var verificationError: String?
-    @State private var copiedBadgeText: String?
+    @State private var verificationError: String? = nil
+    @State private var transientStatusText: String? = nil
+    @State private var exportError: String? = nil
 
     public init(
         package: BackupPackageSummary,
@@ -212,6 +250,7 @@ public struct LocalBackupBrowserView: View {
         self.backupStore = backupStore
         self.service = service
         self.onBack = onBack
+        self._activePackage = State(initialValue: package)
     }
 
     nonisolated public static func filterRecords(
@@ -311,18 +350,143 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
-    private var selectedRecord: BackupRecordEntry? {
-        guard let selectedRecordID else { return nil }
-        return recordsByID[selectedRecordID]
+    nonisolated private static func buildCollectionGroups(
+        from diff: BackupSnapshotDiff
+    ) -> [CollectionGroup] {
+        let grouped = Dictionary(grouping: diff.entries, by: \.collection)
+        return grouped.keys.sorted().map { nsid in
+            let entries = grouped[nsid] ?? []
+            let blobCount = entries.reduce(0) { $0 + $1.referencedBlobs.count }
+            return CollectionGroup(nsid: nsid, entries: entries, blobCount: blobCount)
+        }
+    }
+
+    nonisolated private static func buildEntriesByID(
+        from diff: BackupSnapshotDiff
+    ) -> [BackupRecordEntry.ID: BackupRecordDiffEntry] {
+        var lookup: [BackupRecordEntry.ID: BackupRecordDiffEntry] = [:]
+        lookup.reserveCapacity(diff.entries.count)
+        for entry in diff.entries where lookup[entry.id] == nil {
+            lookup[entry.id] = entry
+        }
+        return lookup
+    }
+
+    nonisolated private static func filterAndSortDiffEntries(
+        _ diff: BackupSnapshotDiff,
+        collection: String?,
+        deltaFilter: BackupDiffFilter,
+        query: String,
+        sortColumn: SortColumn,
+        sortAscending: Bool
+    ) -> [BackupRecordDiffEntry] {
+        let base = diff.filtered(
+            collection: collection,
+            deltaFilter: deltaFilter,
+            query: query
+        )
+        return base.sorted { lhs, rhs in
+            let ordered: Bool
+            switch sortColumn {
+            case .collection:
+                ordered = lhs.collection != rhs.collection
+                    ? lhs.collection < rhs.collection
+                    : lhs.rkey < rhs.rkey
+            case .rkey:
+                ordered = lhs.rkey != rhs.rkey
+                    ? lhs.rkey < rhs.rkey
+                    : lhs.collection < rhs.collection
+            case .cid:
+                ordered = lhs.cid < rhs.cid
+            case .delta:
+                ordered = deltaSortRank(lhs.status) < deltaSortRank(rhs.status)
+            }
+            return sortAscending ? ordered : !ordered
+        }
+    }
+
+    nonisolated private static func buildDerivedDiffSnapshot(
+        diff: BackupSnapshotDiff,
+        collection: String?,
+        deltaFilter: BackupDiffFilter,
+        query: String,
+        sortColumn: SortColumn,
+        sortAscending: Bool
+    ) -> DerivedDiffSnapshot {
+        DerivedDiffSnapshot(
+            diff: diff,
+            entriesByID: buildEntriesByID(from: diff),
+            collectionGroups: buildCollectionGroups(from: diff),
+            filtered: filterAndSortDiffEntries(
+                diff,
+                collection: collection,
+                deltaFilter: deltaFilter,
+                query: query,
+                sortColumn: sortColumn,
+                sortAscending: sortAscending
+            )
+        )
+    }
+
+    // MARK: - Derived Data
+
+    private var timelinePackages: [BackupPackageSummary] {
+        if let backupStore {
+            return backupStore.timelinePackages(matching: activePackage)
+        }
+        return [activePackage]
+    }
+
+    private var isComparing: Bool {
+        comparisonState != .singleSnapshot
+    }
+
+    private var focusedEntry: BackupRecordDiffEntry? {
+        guard let focusedRecordID else { return nil }
+        return entriesByID[focusedRecordID]
+    }
+
+    private var checkedEntries: [BackupRecordDiffEntry] {
+        activeSnapshotDiff.entries.filter { checkedRecordIDs.contains($0.id) }
+    }
+
+    private var checkedByteSize: Int64 {
+        checkedEntries.reduce(0) { $0 + $1.estimatedExportBytes }
+    }
+
+    private var checkedBlobCount: Int {
+        checkedEntries.reduce(0) { $0 + $1.referencedBlobs.count }
     }
 
     private var activeVerificationReport: BackupVerificationReport? {
-        verificationReport ?? backupStore?.verificationReports[package.id]
+        verificationReport ?? backupStore?.verificationReports[activePackage.id]
     }
+
+    private var liveAnchorTitle: String {
+        activePackage.manifest.isSpaceBackup ? "Live Space" : "Live Repository"
+    }
+
+    private var snapshotTitleDate: String {
+        activePackage.manifest.createdAt.formatted(.dateTime.month(.abbreviated).day())
+    }
+
+    private var activeAccountForLiveSpace: AccountStore.Account? {
+        guard let accountStore else { return nil }
+        if let exact = accountStore.account(for: activePackage.manifest.did) {
+            return exact
+        }
+        return accountStore.accounts.first
+    }
+
+    // MARK: - Body
 
     public var body: some View {
         VStack(spacing: 0) {
-            unifiedToolbar
+            topToolbar
+            Divider()
+            metadataHeaderStrip
+            Divider()
+            timelineScrubberBar
             Divider()
 
             if let loadError {
@@ -338,87 +502,122 @@ public struct LocalBackupBrowserView: View {
             } else {
                 HSplitView {
                     collectionsSidebar
-                        .frame(minWidth: 180, idealWidth: 210, maxWidth: 280, maxHeight: .infinity)
+                        .frame(minWidth: 185, idealWidth: 210, maxWidth: 280, maxHeight: .infinity)
 
                     recordsTablePane
-                        .frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
 
                     inspectorPane
-                        .frame(minWidth: 300, idealWidth: 360, maxWidth: 520, maxHeight: .infinity)
+                        .frame(minWidth: 300, idealWidth: 350, maxWidth: 500, maxHeight: .infinity)
                 }
             }
+
+            Divider()
+            bottomStatusBar
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: LoadRequest(packageID: package.id, attempt: reloadAttempt)) {
-            await loadOfflineRecords(for: package)
+            await initializeSnapshotView(for: package)
         }
         .onChange(of: selectedCollectionFilter) { _, _ in
+            scheduleFilterUpdate(debounced: false)
+        }
+        .onChange(of: diffFilter) { _, _ in
             scheduleFilterUpdate(debounced: false)
         }
         .onChange(of: searchText) { _, newValue in
             scheduleFilterUpdate(debounced: !newValue.isEmpty)
         }
-        .onChange(of: sortOrder) { _, _ in
+        .onChange(of: sortColumn) { _, _ in
             scheduleFilterUpdate(debounced: false)
         }
-        .onChange(of: selectedRecordID) { _, newID in
-            if let newID, let record = recordsByID[newID] {
-                inspectorTab = .record
-                let parsed = BackupJSONTreeNode.parse(jsonString: record.prettyJSON)
+        .onChange(of: sortAscending) { _, _ in
+            scheduleFilterUpdate(debounced: false)
+        }
+        .onChange(of: focusedRecordID) { _, newID in
+            if let newID, let entry = entriesByID[newID] {
+                let parsed = BackupJSONTreeNode.parse(jsonString: entry.prettyJSON)
                 expandedJSONNodes = Set(parsed.filter(\.isContainer).map(\.id))
             }
         }
         .onDisappear {
             filterTask?.cancel()
             filterTask = nil
+            baselineLoadTask?.cancel()
+            baselineLoadTask = nil
+            liveLoadTask?.cancel()
+            liveLoadTask = nil
+        }
+        .alert(
+            "Export Failed",
+            isPresented: Binding(
+                get: { exportError != nil },
+                set: { if !$0 { exportError = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { exportError = nil }
+        } message: {
+            if let exportError {
+                Text(exportError)
+            }
         }
     }
 
-    private var unifiedToolbar: some View {
+    // MARK: - Top Toolbar
+
+    private var topToolbar: some View {
         HStack(spacing: 10) {
             if let onBack {
                 Button {
                     onBack()
                 } label: {
-                    Label("Repository Snapshots", systemImage: "chevron.backward")
+                    Image(systemName: "chevron.backward")
+                        .font(.body.weight(.medium))
                 }
                 .buttonStyle(.borderless)
-                .controlSize(.small)
+                .help("Back to Repository Snapshots")
             }
 
-            VStack(alignment: .leading, spacing: 1) {
-                Text(package.manifest.displayTarget)
-                    .font(.headline)
+            // Breadcrumb: Repository Snapshots > @handle > Dec 27 Snapshot
+            HStack(spacing: 5) {
+                Text("Repository Snapshots")
+                    .foregroundStyle(.secondary)
+                    .onTapGesture { onBack?() }
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                Text(activePackage.manifest.displayTarget)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
-
-                HStack(spacing: 5) {
-                    Text(package.manifest.shortOriginBadge)
-                    Text("·")
-                    Text("\(cachedFilteredRecords.count == records.count ? "\(records.count)" : "\(cachedFilteredRecords.count)/\(records.count)") \(records.count == 1 ? "record" : "records")")
-                    Text("·")
-                    Text(ByteCountFormatter.string(fromByteCount: package.manifest.carByteCount, countStyle: .file))
-                    if let rev = package.manifest.commitRev, !rev.isEmpty {
-                        Text("·")
-                        Text("rev \(rev)")
-                            .font(.system(.caption2, design: .monospaced))
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-                .lineLimit(1)
+                Image(systemName: "chevron.right")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                Text("\(snapshotTitleDate) Snapshot")
+                    .fontWeight(.semibold)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
             }
+            .font(.callout)
             .layoutPriority(1)
 
             Spacer(minLength: 8)
 
+            if let transientStatusText {
+                Text(transientStatusText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .transition(.opacity)
+            }
+
+            // Capsule search field
             HStack(spacing: 6) {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                TextField("Search records, CIDs, JSON…", text: $searchText)
+                TextField("Search records, CIDs…", text: $searchText)
                     .textFieldStyle(.plain)
+                    .font(.callout)
                 if !searchText.isEmpty {
                     Button {
                         searchText = ""
@@ -431,24 +630,26 @@ public struct LocalBackupBrowserView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .frame(minWidth: 160, idealWidth: 220, maxWidth: 260)
+            .frame(minWidth: 160, idealWidth: 215, maxWidth: 260)
             .background(.quaternary.opacity(0.65), in: Capsule())
 
-            if let copiedBadgeText {
-                Text(copiedBadgeText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .transition(.opacity)
-            }
-
+            // Primary selective export button
             Button {
-                inspectorTab = .manifest
+                exportCheckedRecords()
             } label: {
-                compactVerificationReadout
+                if checkedRecordIDs.isEmpty {
+                    Text("Export Selected…")
+                } else {
+                    Text("Export Selected (\(checkedRecordIDs.count))")
+                        .monospacedDigit()
+                }
             }
-            .buttonStyle(.plain)
-            .help("Show Package Manifest & Verification Details")
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(checkedRecordIDs.isEmpty)
+            .help("Export checked records and blob references to a folder")
 
+            // Overflow actions preserving verification, Reveal, whole-package export, SHA-256
             Menu {
                 Button {
                     Task { await runVerification(policy: .onlineCryptographic) }
@@ -457,7 +658,7 @@ public struct LocalBackupBrowserView: View {
                 }
                 .disabled(isVerifying)
 
-                if !package.manifest.isSpaceBackup {
+                if !activePackage.manifest.isSpaceBackup {
                     Button {
                         Task { await runVerification(policy: .offlineStructuralOnly) }
                     } label: {
@@ -470,16 +671,22 @@ public struct LocalBackupBrowserView: View {
 
                 Button {
                     if let backupStore {
-                        backupStore.revealInFinder(package: package)
+                        backupStore.revealInFinder(package: activePackage)
                     } else {
-                        NSWorkspace.shared.activateFileViewerSelecting([package.packageURL])
+                        NSWorkspace.shared.activateFileViewerSelecting([activePackage.packageURL])
                     }
                 } label: {
                     Label("Reveal in Finder", systemImage: "folder")
                 }
 
                 Button {
-                    copyToPasteboard(package.manifest.carSHA256, label: "Copied SHA-256")
+                    exportWholePackage()
+                } label: {
+                    Label("Export Full Package…", systemImage: "square.and.arrow.up")
+                }
+
+                Button {
+                    copyToPasteboard(activePackage.manifest.carSHA256, label: "Copied SHA-256")
                 } label: {
                     Label("Copy Archive SHA-256", systemImage: "doc.on.doc")
                 }
@@ -497,6 +704,174 @@ public struct LocalBackupBrowserView: View {
         .padding(.vertical, 10)
     }
 
+    // MARK: - Hairline Metadata Header Strip (Replaces GroupBox)
+
+    private var metadataHeaderStrip: some View {
+        HStack(spacing: 12) {
+            Text(activePackage.manifest.originLabel)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
+
+            verticalHairline
+
+            HStack(spacing: 4) {
+                Text("Commit")
+                    .foregroundStyle(.secondary)
+                Text(activePackage.manifest.commitRev ?? "—")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.primary)
+            }
+
+            verticalHairline
+
+            HStack(spacing: 4) {
+                Text("Archive")
+                    .foregroundStyle(.secondary)
+                Text(ByteCountFormatter.string(fromByteCount: activePackage.manifest.carByteCount, countStyle: .file))
+                    .foregroundStyle(.primary)
+                    .monospacedDigit()
+            }
+
+            if let handle = activePackage.manifest.handle, !handle.isEmpty {
+                verticalHairline
+                Text("@\(handle)")
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                showingMetadataPopover.toggle()
+            } label: {
+                compactVerificationReadout
+            }
+            .buttonStyle(.plain)
+            .help("Inspect SHA-256, signing key, and cryptographic verification details")
+            .popover(isPresented: $showingMetadataPopover, arrowEdge: .bottom) {
+                metadataDetailPopover
+            }
+        }
+        .font(.caption)
+        .padding(.horizontal, 16)
+        .frame(height: 30)
+        .background(Color.secondary.opacity(0.05))
+    }
+
+    private var verticalHairline: some View {
+        Rectangle()
+            .fill(Color.secondary.opacity(0.28))
+            .frame(width: 1, height: 12)
+    }
+
+    private var metadataDetailPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Snapshot Verification & Manifest")
+                    .font(.headline)
+                Spacer()
+                compactVerificationReadout
+            }
+
+            Divider()
+
+            if let verificationError {
+                Label(verificationError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            if let report = activeVerificationReport, !report.issues.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(report.issues, id: \.self) { issue in
+                        Text("• \(issue)")
+                            .font(.caption2)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+
+            if let report = activeVerificationReport, !report.notices.isEmpty {
+                VStack(alignment: .leading, spacing: 3) {
+                    ForEach(report.notices, id: \.self) { notice in
+                        Text("• \(notice)")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    popoverField("Origin", value: activePackage.manifest.originLabel)
+                    popoverField("DID", value: activePackage.manifest.did, monospaced: true)
+                    if let handle = activePackage.manifest.handle, !handle.isEmpty {
+                        popoverField("Handle", value: "@\(handle)")
+                    }
+                    if let spaceURI = activePackage.manifest.spaceURI, !spaceURI.isEmpty {
+                        popoverField("Space URI", value: spaceURI, monospaced: true)
+                    }
+                    popoverField("PDS URL", value: activePackage.manifest.pdsURL.absoluteString, monospaced: true)
+                    if let rev = activePackage.manifest.commitRev, !rev.isEmpty {
+                        popoverField("Commit Rev", value: rev, monospaced: true)
+                    }
+                    if let cid = activePackage.manifest.commitCID, !cid.isEmpty {
+                        popoverField("Commit CID", value: cid, monospaced: true)
+                    }
+                    popoverField("Archive File", value: activePackage.manifest.carFilename, monospaced: true)
+                    popoverField(
+                        "Archive Size",
+                        value: ByteCountFormatter.string(fromByteCount: activePackage.manifest.carByteCount, countStyle: .file)
+                    )
+                    popoverField("Archive SHA-256", value: activePackage.manifest.carSHA256, monospaced: true)
+                    popoverField("Verification Tier", value: manifestVerificationTierLabel)
+                    if let key = activePackage.manifest.verifiedSigningKeyMultibase, !key.isEmpty {
+                        popoverField("Verified #atproto Key", value: key, monospaced: true)
+                    }
+                    popoverField("Summary", value: activePackage.manifest.verificationSummary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 280)
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Button {
+                    copyToPasteboard(activePackage.manifest.carSHA256, label: "Copied SHA-256")
+                } label: {
+                    Label("Copy SHA-256", systemImage: "doc.on.doc")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer()
+
+                Button {
+                    Task { await runVerification(policy: .onlineCryptographic) }
+                } label: {
+                    Label("Verify Integrity", systemImage: "checkmark.shield")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(isVerifying)
+            }
+        }
+        .padding(14)
+        .frame(width: 400)
+    }
+
+    private func popoverField(_ label: String, value: String, monospaced: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(monospaced ? .system(.caption, design: .monospaced) : .caption)
+                .textSelection(.enabled)
+        }
+    }
+
     @ViewBuilder
     private var compactVerificationReadout: some View {
         if isVerifying {
@@ -507,13 +882,13 @@ public struct LocalBackupBrowserView: View {
                     .foregroundStyle(.secondary)
             }
         } else if verificationError != nil {
-            Label("Error", systemImage: "exclamationmark.triangle.fill")
+            Label("Verification Error", systemImage: "exclamationmark.triangle.fill")
                 .font(.caption.weight(.medium))
                 .foregroundStyle(.red)
         } else if let report = activeVerificationReport {
             switch report.tier {
             case .cryptographicallyVerified where report.isValid:
-                Label("Verified", systemImage: "checkmark.seal.fill")
+                Label("Cryptographically Verified", systemImage: "checkmark.shield.fill")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.green)
             case .structurallyVerifiedOffline where report.isValid:
@@ -521,17 +896,17 @@ public struct LocalBackupBrowserView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.orange)
             default:
-                Label("Failed", systemImage: "exclamationmark.triangle.fill")
+                Label("Integrity Failed", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.red)
             }
-        } else if package.manifest.isCryptographicallyVerifiedInManifest {
-            Label("Verified", systemImage: "checkmark.seal")
-                .font(.caption)
+        } else if activePackage.manifest.isCryptographicallyVerifiedInManifest {
+            Label("Cryptographically Verified", systemImage: "checkmark.shield.fill")
+                .font(.caption.weight(.medium))
                 .foregroundStyle(.green)
-        } else if package.manifest.effectiveVerificationTier == .structurallyVerifiedOffline {
+        } else if activePackage.manifest.effectiveVerificationTier == .structurallyVerifiedOffline {
             Label("Offline Structural", systemImage: "checkmark.shield")
-                .font(.caption)
+                .font(.caption.weight(.medium))
                 .foregroundStyle(.orange)
         } else {
             Label("Unverified", systemImage: "questionmark.circle")
@@ -540,57 +915,368 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
+    // MARK: - Horizontal Timeline Snapshot Scrubber
+
+    private var timelineScrubberBar: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 16) {
+                Text("Timeline")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+
+                timelineTrack
+                    .frame(maxWidth: .infinity)
+
+                deltaFilterControl
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+
+            if let liveComparisonError {
+                Divider()
+                HStack(spacing: 8) {
+                    Image(systemName: "wifi.exclamationmark")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Text(liveComparisonError)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Dismiss") {
+                        self.liveComparisonError = nil
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 5)
+                .background(Color.orange.opacity(0.08))
+            }
+        }
+    }
+
+    private var timelineTrack: some View {
+        let packages = timelinePackages
+        let totalStops = packages.count + 1 // local snapshots + Live anchor
+        let activeRange = activeComparisonStopIndices(in: packages)
+
+        return GeometryReader { proxy in
+            let width = max(proxy.size.width, 1)
+            let horizontalInset: CGFloat = 28
+            let usableWidth = max(width - (horizontalInset * 2), 1)
+            let stepWidth: CGFloat = totalStops > 1 ? usableWidth / CGFloat(totalStops - 1) : 0
+
+            ZStack(alignment: .leading) {
+                // Base hairline track
+                Rectangle()
+                    .fill(Color.secondary.opacity(0.32))
+                    .frame(width: totalStops > 1 ? usableWidth : 0, height: 1)
+                    .offset(x: horizontalInset, y: -7)
+
+                // Active blue comparison range connecting Snapshot A and Snapshot B / Live
+                if let range = activeRange, totalStops > 1 {
+                    let startX = horizontalInset + CGFloat(range.lowerBound) * stepWidth
+                    let endX = horizontalInset + CGFloat(range.upperBound) * stepWidth
+                    Rectangle()
+                        .fill(Color.accentColor)
+                        .frame(width: max(endX - startX, 2), height: 2)
+                        .offset(x: startX, y: -7)
+                }
+
+                // Chronological tick stops
+                HStack(spacing: 0) {
+                    ForEach(packages) { snapshot in
+                        timelineLocalStopButton(for: snapshot)
+                            .frame(maxWidth: .infinity)
+                    }
+                    timelineLiveAnchorButton
+                        .frame(maxWidth: .infinity)
+                }
+            }
+        }
+        .frame(height: 30)
+    }
+
+    private func activeComparisonStopIndices(in packages: [BackupPackageSummary]) -> ClosedRange<Int>? {
+        guard let targetIdx = packages.firstIndex(where: { $0.id == activePackage.id }) else {
+            return nil
+        }
+        switch comparisonState {
+        case .singleSnapshot:
+            return nil
+        case .localSnapshot(let baselineID):
+            guard let baseIdx = packages.firstIndex(where: { $0.id == baselineID }) else { return nil }
+            return min(baseIdx, targetIdx) ... max(baseIdx, targetIdx)
+        case .liveRemote:
+            let liveIdx = packages.count
+            return min(targetIdx, liveIdx) ... max(targetIdx, liveIdx)
+        }
+    }
+
+    private func timelineLocalStopButton(for snapshot: BackupPackageSummary) -> some View {
+        let isBaseline: Bool = {
+            if case .localSnapshot(let baseID) = comparisonState {
+                return baseID == snapshot.id
+            }
+            if case .liveRemote = comparisonState {
+                return snapshot.id == activePackage.id
+            }
+            return false
+        }()
+        let isTarget: Bool = {
+            switch comparisonState {
+            case .singleSnapshot, .localSnapshot:
+                return snapshot.id == activePackage.id
+            case .liveRemote:
+                return false
+            }
+        }()
+        let isHighlighted = isBaseline || isTarget
+        let shortDate = snapshot.manifest.createdAt.formatted(.dateTime.month(.abbreviated).day())
+        let labelText: String = {
+            if isBaseline && isComparing {
+                return "\(shortDate) (A)"
+            }
+            if isTarget && isComparing {
+                return "\(shortDate) (B)"
+            }
+            return shortDate
+        }()
+
+        return Button {
+            selectTimelineSnapshot(snapshot)
+        } label: {
+            VStack(spacing: 3) {
+                Circle()
+                    .fill(isHighlighted ? Color.accentColor : Color.secondary.opacity(0.65))
+                    .frame(width: isHighlighted ? 9 : 7, height: isHighlighted ? 9 : 7)
+                Text(labelText)
+                    .font(.caption2.weight(isHighlighted ? .semibold : .regular))
+                    .foregroundStyle(isHighlighted ? Color.accentColor : .secondary)
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.plain)
+        .help(
+            isBaseline
+                ? "Click to clear comparison and inspect single snapshot"
+                : "Compare against snapshot from \(snapshot.manifest.createdAt.formatted(date: .abbreviated, time: .shortened))"
+        )
+    }
+
+    private var timelineLiveAnchorButton: some View {
+        let isLiveActive = comparisonState == .liveRemote
+        return Button {
+            toggleLiveComparison()
+        } label: {
+            VStack(spacing: 3) {
+                if isLoadingLive {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .frame(width: 9, height: 9)
+                } else {
+                    Circle()
+                        .strokeBorder(isLiveActive ? Color.accentColor : Color.secondary.opacity(0.75), lineWidth: 1.5)
+                        .background(Circle().fill(isLiveActive ? Color.accentColor : Color.clear))
+                        .frame(width: isLiveActive ? 9 : 7, height: isLiveActive ? 9 : 7)
+                }
+                Text(isLiveActive ? "\(liveAnchorTitle) (B)" : liveAnchorTitle)
+                    .font(.caption2.weight(isLiveActive ? .semibold : .regular))
+                    .foregroundStyle(isLiveActive ? Color.accentColor : .secondary)
+                    .lineLimit(1)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(isLoadingLive)
+        .help("Compare this snapshot against \(liveAnchorTitle)")
+    }
+
+    private var deltaFilterControl: some View {
+        let diff = activeSnapshotDiff
+        return HStack(spacing: 2) {
+            ForEach(BackupDiffFilter.allCases) { filter in
+                let isSelected = (isComparing ? diffFilter : .all) == filter
+                let count = diff.count(for: filter)
+                let isDisabled = !isComparing && filter != .all
+                Button {
+                    diffFilter = filter
+                } label: {
+                    Text("\(filter.rawValue) \(count)")
+                        .font(.caption.weight(isSelected ? .medium : .regular))
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            isDisabled
+                                ? AnyShapeStyle(.tertiary)
+                                : (isSelected ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+                        )
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(
+                            isSelected ? Color.secondary.opacity(0.22) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 5)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(isDisabled)
+            }
+        }
+        .padding(2)
+        .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 7))
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .strokeBorder(Color.secondary.opacity(0.22), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Left Collections Sidebar
+
     private var collectionsSidebar: some View {
-        List(selection: $selectedCollectionFilter) {
-            HStack {
-                Label("All Collections", systemImage: "tray.full")
-                    .fontWeight(selectedCollectionFilter == .all ? .semibold : .regular)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Collections")
+                    .font(.headline)
                 Spacer()
-                Text("\(records.count)")
+                Text("\(collectionGroups.count) \(collectionGroups.count == 1 ? "collection" : "collections")")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
             }
-            .tag(CollectionSelection.all)
+            .padding(.horizontal, 12)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
 
-            if !cachedCollectionEntries.isEmpty {
-                Section("Collections") {
-                    ForEach(cachedCollectionEntries) { item in
-                        HStack(spacing: 6) {
-                            Image(systemName: "folder")
-                                .foregroundStyle(.secondary)
-                            VStack(alignment: .leading, spacing: 1) {
-                                if let friendly = KnownCollectionNames.title(for: item.nsid) {
-                                    Text(friendly)
-                                        .font(.body)
-                                        .lineLimit(1)
-                                    Text(item.nsid)
-                                        .font(.system(.caption2, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                } else {
-                                    Text(item.nsid)
-                                        .font(.system(.caption, design: .monospaced))
-                                        .lineLimit(1)
-                                }
-                            }
-                            Spacer()
-                            Text("\(item.count)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                        }
-                        .tag(CollectionSelection.collection(item.nsid))
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    allCollectionsSidebarRow
+
+                    ForEach(collectionGroups) { group in
+                        collectionSidebarRow(group)
                     }
                 }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 10)
             }
         }
-        .listStyle(.sidebar)
+        .background(Color.secondary.opacity(0.04))
     }
+
+    private var allCollectionsSidebarRow: some View {
+        let allIDs = activeSnapshotDiff.entries.map(\.id)
+        let state = BackupSelectionCoordinator.selectionState(for: allIDs, checkedIDs: checkedRecordIDs)
+        let isSelected = selectedCollectionFilter == .all
+
+        return HStack(spacing: 7) {
+            Button {
+                BackupSelectionCoordinator.toggleGroup(memberIDs: allIDs, in: &checkedRecordIDs)
+            } label: {
+                Image(systemName: state.systemImageName)
+                    .foregroundStyle(state == .off ? Color.secondary : Color.accentColor)
+                    .font(.callout)
+            }
+            .buttonStyle(.plain)
+            .help(state == .on ? "Deselect all records" : "Select all records")
+
+            Image(systemName: "tray.full")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Text("All Collections")
+                .font(.callout.weight(isSelected ? .semibold : .regular))
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            Text("\(activeSnapshotDiff.totalCount)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 6)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            selectedCollectionFilter = .all
+        }
+    }
+
+    private func collectionSidebarRow(
+        _ group: CollectionGroup
+    ) -> some View {
+        let memberIDs = group.entries.map(\.id)
+        let state = BackupSelectionCoordinator.selectionState(for: memberIDs, checkedIDs: checkedRecordIDs)
+        let isSelected = selectedCollectionFilter == .collection(group.nsid)
+        let dragRecords = group.entries.map(\.displayRecord)
+
+        return HStack(spacing: 7) {
+            Button {
+                BackupSelectionCoordinator.toggleGroup(memberIDs: memberIDs, in: &checkedRecordIDs)
+            } label: {
+                Image(systemName: state.systemImageName)
+                    .foregroundStyle(state == .off ? Color.secondary : Color.accentColor)
+                    .font(.callout)
+            }
+            .buttonStyle(.plain)
+            .help(state == .on ? "Deselect \(group.nsid)" : "Select all records in \(group.nsid)")
+
+            Image(systemName: "folder.fill")
+                .font(.caption)
+                .foregroundStyle(.cyan.gradient)
+
+            Text(group.nsid)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer(minLength: 4)
+
+            if group.blobCount > 0 {
+                HStack(spacing: 2) {
+                    Image(systemName: "paperclip")
+                        .font(.caption2)
+                    Text("\(group.blobCount)")
+                        .font(.caption2)
+                        .monospacedDigit()
+                }
+                .foregroundStyle(.tertiary)
+                .help("\(group.blobCount) referenced \(group.blobCount == 1 ? "blob" : "blobs")")
+            }
+
+            Text("\(group.entries.count)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            isSelected ? Color.accentColor.opacity(0.16) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 6)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture {
+            selectedCollectionFilter = (selectedCollectionFilter == .collection(group.nsid))
+                ? .all
+                : .collection(group.nsid)
+        }
+        .draggable(BackupRecordDragItem(records: dragRecords, suggestedName: group.nsid)) {
+            Label("\(group.nsid) (\(dragRecords.count))", systemImage: "folder.fill")
+                .font(.caption)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+        }
+    }
+
+    // MARK: - Center Records Table
 
     private var recordsTablePane: some View {
         Group {
-            if isLoadingRecords && records.isEmpty {
+            if isLoadingRecords && activeSnapshotDiff.entries.isEmpty {
                 VStack(spacing: 8) {
                     ProgressView()
                     Text("Loading records…")
@@ -598,50 +1284,33 @@ public struct LocalBackupBrowserView: View {
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if records.isEmpty {
+            } else if activeSnapshotDiff.entries.isEmpty {
                 ContentUnavailableView(
-                    "No Records in Backup",
+                    "No Records in Snapshot",
                     systemImage: "doc.text",
                     description: Text("This verified backup snapshot contains zero records.")
                 )
-            } else if cachedFilteredRecords.isEmpty {
-                ContentUnavailableView.search(text: searchText)
-            } else {
-                Table(cachedFilteredRecords, selection: $selectedRecordID, sortOrder: $sortOrder) {
-                    TableColumn("Collection", value: \.collection) { entry in
-                        Text(entry.collection)
-                            .font(.system(.body, design: .monospaced))
-                            .lineLimit(1)
-                    }
-                    .width(min: 140, ideal: 210)
-
-                    TableColumn("Record Key", value: \.rkey) { entry in
-                        Text(entry.rkey)
-                            .font(.system(.body, design: .monospaced))
-                            .lineLimit(1)
-                    }
-                    .width(min: 100, ideal: 140)
-
-                    TableColumn("CID", value: \.cid) { entry in
-                        Text(entry.cid)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    .width(min: 120, ideal: 200)
+            } else if filteredEntries.isEmpty {
+                if !searchText.isEmpty {
+                    ContentUnavailableView.search(text: searchText)
+                } else {
+                    ContentUnavailableView(
+                        "No Matching Records",
+                        systemImage: "line.3.horizontal.decrease.circle",
+                        description: Text("No records match the current collection and delta filter.")
+                    )
                 }
-                .contextMenu(forSelectionType: BackupRecordEntry.ID.self) { selection in
-                    if let id = selection.first,
-                       let entry = recordsByID[id] {
-                        Button("Copy Record Path") {
-                            copyToPasteboard(entry.id, label: "Copied path")
-                        }
-                        Button("Copy CID") {
-                            copyToPasteboard(entry.cid, label: "Copied CID")
-                        }
-                        Button("Copy JSON") {
-                            copyToPasteboard(entry.prettyJSON, label: "Copied JSON")
+            } else {
+                VStack(spacing: 0) {
+                    recordsTableHeader
+                    Divider()
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(filteredEntries) { entry in
+                                recordRow(entry)
+                                Divider()
+                                    .opacity(0.45)
+                            }
                         }
                     }
                 }
@@ -649,130 +1318,451 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
+    private var recordsTableHeader: some View {
+        let visibleIDs = filteredEntries.map(\.id)
+        let headerState = BackupSelectionCoordinator.selectionState(for: visibleIDs, checkedIDs: checkedRecordIDs)
+
+        return HStack(spacing: 8) {
+            Button {
+                BackupSelectionCoordinator.toggleGroup(memberIDs: visibleIDs, in: &checkedRecordIDs)
+            } label: {
+                Image(systemName: headerState.systemImageName)
+                    .foregroundStyle(headerState == .off ? Color.secondary : Color.accentColor)
+                    .font(.callout)
+            }
+            .buttonStyle(.plain)
+            .frame(width: 20)
+            .help(headerState == .on ? "Deselect visible records" : "Select all visible records")
+
+            // Spacer for hover drag handle column
+            Color.clear.frame(width: 14, height: 1)
+
+            sortableHeaderButton("Collection", column: .collection)
+                .frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
+
+            sortableHeaderButton("Record Key", column: .rkey)
+                .frame(width: 128, alignment: .leading)
+
+            sortableHeaderButton("CID", column: .cid)
+                .frame(minWidth: 110, maxWidth: 155, alignment: .leading)
+
+            if isComparing {
+                sortableHeaderButton("Delta", column: .delta, alignment: .trailing)
+                    .frame(width: 72, alignment: .trailing)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color.secondary.opacity(0.05))
+    }
+
+    private func sortableHeaderButton(
+        _ title: String,
+        column: SortColumn,
+        alignment: Alignment = .leading
+    ) -> some View {
+        Button {
+            if sortColumn == column {
+                sortAscending.toggle()
+            } else {
+                sortColumn = column
+                sortAscending = true
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if alignment == .trailing { Spacer(minLength: 0) }
+                Text(title)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                if sortColumn == column {
+                    Image(systemName: sortAscending ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func recordRow(_ entry: BackupRecordDiffEntry) -> some View {
+        let isChecked = checkedRecordIDs.contains(entry.id)
+        let isFocused = focusedRecordID == entry.id
+        let isHovered = hoveredRecordID == entry.id
+        let dragRecords: [BackupRecordEntry] = isChecked && checkedEntries.count > 1
+            ? checkedEntries.map(\.displayRecord)
+            : [entry.displayRecord]
+
+        return HStack(spacing: 8) {
+            Button {
+                BackupSelectionCoordinator.toggleRecord(entry.id, in: &checkedRecordIDs)
+            } label: {
+                Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(isChecked ? Color.accentColor : Color.secondary)
+                    .font(.callout)
+            }
+            .buttonStyle(.plain)
+            .frame(width: 20)
+
+            Image(systemName: "line.3.horizontal")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .opacity(isHovered || isFocused ? 0.9 : 0.0)
+                .frame(width: 14)
+
+            HStack(spacing: 5) {
+                Text(entry.collection)
+                    .font(.system(.callout, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if !entry.referencedBlobs.isEmpty {
+                    HStack(spacing: 2) {
+                        Image(systemName: "paperclip")
+                            .font(.caption2)
+                        Text("\(entry.referencedBlobs.count)")
+                            .font(.caption2)
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(.secondary)
+                    .help("\(entry.referencedBlobs.count) referenced \(entry.referencedBlobs.count == 1 ? "blob" : "blobs")")
+                }
+            }
+            .frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
+
+            Text(entry.rkey)
+                .font(.system(.callout, design: .monospaced))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(width: 128, alignment: .leading)
+
+            Text(truncatedCID(entry.cid))
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(minWidth: 110, maxWidth: 155, alignment: .leading)
+
+            if isComparing {
+                Text(entry.status.rawValue)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(deltaColor(for: entry.status))
+                    .frame(width: 72, alignment: .trailing)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            isFocused
+                ? Color.accentColor.opacity(0.18)
+                : (isHovered ? Color.secondary.opacity(0.08) : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering {
+                hoveredRecordID = entry.id
+            } else if hoveredRecordID == entry.id {
+                hoveredRecordID = nil
+            }
+        }
+        .onTapGesture {
+            focusedRecordID = entry.id
+        }
+        .draggable(BackupRecordDragItem(records: dragRecords)) {
+            Label(
+                dragRecords.count == 1 ? "\(entry.rkey).json" : "\(dragRecords.count) records",
+                systemImage: dragRecords.count == 1 ? "doc.text" : "folder.fill"
+            )
+            .font(.caption)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+        .contextMenu {
+            Button(isChecked ? "Deselect Record" : "Select Record for Export") {
+                BackupSelectionCoordinator.toggleRecord(entry.id, in: &checkedRecordIDs)
+            }
+
+            Button("Export Record…") {
+                exportRecords([entry.displayRecord])
+            }
+
+            Divider()
+
+            Button("Copy Record Path") {
+                copyToPasteboard(entry.id, label: "Copied path")
+            }
+
+            Button("Copy CID") {
+                copyToPasteboard(entry.cid, label: "Copied CID")
+            }
+
+            Button("Copy JSON") {
+                copyToPasteboard(entry.prettyJSON, label: "Copied JSON")
+            }
+        }
+    }
+
+    // MARK: - Right Inspector Pane
+
     private var inspectorPane: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
-                Picker("Inspector", selection: $inspectorTab) {
-                    ForEach(InspectorTab.allCases, id: \.self) { tab in
-                        Text(tab.rawValue).tag(tab)
+                Text(focusedEntry?.rkey ?? "Inspector")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 6)
+
+                Picker("Inspector Mode", selection: $inspectorMode) {
+                    ForEach(InspectorMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
                     }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 176)
-
-                Spacer()
-
-                if inspectorTab == .record, let record = selectedRecord {
-                    Button {
-                        copyToPasteboard(record.prettyJSON, label: "Copied JSON")
-                    } label: {
-                        Label("Copy JSON", systemImage: "doc.on.doc")
-                    }
-                    .buttonStyle(.borderless)
-                    .controlSize(.small)
-                }
+                .frame(width: 184)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
 
             Divider()
 
-            if inspectorTab == .record, let record = selectedRecord {
-                recordInspectorContent(record)
-            } else if inspectorTab == .record {
+            if let entry = focusedEntry {
+                switch inspectorMode {
+                case .diff:
+                    diffInspectorContent(entry)
+                case .tree:
+                    treeInspectorContent(entry)
+                case .raw:
+                    rawJSONInspectorContent(entry)
+                }
+
+                if !entry.referencedBlobs.isEmpty {
+                    Divider()
+                    referencedBlobsFooter(entry.referencedBlobs)
+                }
+
+                Divider()
+                inspectorDragFooter(for: entry)
+            } else {
                 ContentUnavailableView(
                     "No Record Selected",
-                    systemImage: "doc.text",
-                    description: Text("Select a record from the table to inspect its JSON tree, or switch to Manifest to review snapshot metadata.")
+                    systemImage: "doc.text.magnifyingglass",
+                    description: Text("Select a record from the table to inspect its JSON diff, tree, or raw payload.")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                manifestInspectorContent
+            }
+        }
+        .background(Color.secondary.opacity(0.04))
+    }
+
+    @ViewBuilder
+    private func diffInspectorContent(_ entry: BackupRecordDiffEntry) -> some View {
+        if !isComparing {
+            ContentUnavailableView {
+                Label("Single Snapshot Mode", systemImage: "timeline.selection")
+            } description: {
+                Text("Select another snapshot or \(liveAnchorTitle) on the timeline above to view field-level JSON diffs.")
+            } actions: {
+                HStack(spacing: 8) {
+                    if let previous = previousTimelineSnapshot(before: activePackage) {
+                        Button("Compare with \(previous.manifest.createdAt.formatted(.dateTime.month(.abbreviated).day()))") {
+                            selectTimelineSnapshot(previous)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    Button("Compare with \(liveAnchorTitle)") {
+                        toggleLiveComparison()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            let lines = BackupJSONDiffEngine.unifiedDiff(
+                baselineJSON: entry.baselineRecord?.prettyJSON,
+                targetJSON: entry.targetRecord?.prettyJSON
+            )
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 1) {
+                    ForEach(lines) { line in
+                        Text(line.text)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(diffLineForeground(line.kind))
+                            .textSelection(.enabled)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(diffLineBackground(line.kind))
+                    }
+                }
+                .padding(.vertical, 8)
             }
         }
     }
 
-    private func recordInspectorContent(_ record: BackupRecordEntry) -> some View {
-        let parsedNodes = BackupJSONTreeNode.parse(jsonString: record.prettyJSON)
+    private func treeInspectorContent(_ entry: BackupRecordDiffEntry) -> some View {
+        let parsedNodes = BackupJSONTreeNode.parse(jsonString: entry.prettyJSON)
 
         return VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Text(record.collection)
-                        .font(.headline)
-                        .lineLimit(1)
-                    Text("/ \(record.rkey)")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Spacer()
-                }
+            HStack(spacing: 8) {
+                Text(entry.collection)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
 
-                HStack(spacing: 6) {
-                    Text("CID:")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    Text(record.cid)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
+                Spacer()
 
-                HStack(spacing: 8) {
-                    Picker("Format", selection: $recordDisplayMode) {
-                        ForEach(RecordDisplayMode.allCases, id: \.self) { mode in
-                            Text(mode.rawValue).tag(mode)
-                        }
+                if !parsedNodes.isEmpty {
+                    Button("Expand All") {
+                        expandedJSONNodes = BackupJSONTreeNode.allExpandableIDs(in: parsedNodes)
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(width: 152)
+                    .buttonStyle(.borderless)
+                    .font(.caption2)
 
-                    Spacer()
-
-                    if recordDisplayMode == .tree && !parsedNodes.isEmpty {
-                        Button("Expand All") {
-                            expandedJSONNodes = BackupJSONTreeNode.allExpandableIDs(in: parsedNodes)
-                        }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-
-                        Button("Collapse All") {
-                            expandedJSONNodes = []
-                        }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
+                    Button("Collapse All") {
+                        expandedJSONNodes = []
                     }
+                    .buttonStyle(.borderless)
+                    .font(.caption2)
                 }
+
+                Button {
+                    copyToPasteboard(entry.prettyJSON, label: "Copied JSON")
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.caption)
+                }
+                .buttonStyle(.borderless)
+                .help("Copy JSON")
             }
-            .padding(12)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
 
             Divider()
 
-            if recordDisplayMode == .tree && !parsedNodes.isEmpty {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        ForEach(parsedNodes) { node in
-                            jsonTreeNodeView(node, depth: 0)
-                        }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    ForEach(parsedNodes) { node in
+                        jsonTreeNodeView(node, depth: 0)
                     }
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-            } else {
-                ScrollView {
-                    Text(record.prettyJSON)
-                        .font(.system(.callout, design: .monospaced))
-                        .textSelection(.enabled)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                .padding(12)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
+
+    private func rawJSONInspectorContent(_ entry: BackupRecordDiffEntry) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Text(entry.cid)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+
+                Spacer()
+
+                Button {
+                    copyToPasteboard(entry.prettyJSON, label: "Copied JSON")
+                } label: {
+                    Label("Copy JSON", systemImage: "doc.on.doc")
+                        .font(.caption2)
+                }
+                .buttonStyle(.borderless)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+
+            Divider()
+
+            ScrollView {
+                Text(entry.prettyJSON)
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func referencedBlobsFooter(_ blobs: [BackupReferencedBlob]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Referenced Blobs (\(blobs.count))")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            ForEach(Array(blobs.prefix(4).enumerated()), id: \.offset) { _, blob in
+                HStack(spacing: 6) {
+                    Image(systemName: "paperclip")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(truncatedCID(blob.cid))
+                        .font(.system(.caption2, design: .monospaced))
+                    if let mime = blob.mimeType {
+                        Text(mime)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if let size = blob.declaredSize {
+                        Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private func inspectorDragFooter(for entry: BackupRecordDiffEntry) -> some View {
+        let dragRecords: [BackupRecordEntry] = checkedEntries.isEmpty
+            ? [entry.displayRecord]
+            : checkedEntries.map(\.displayRecord)
+
+        return HStack {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.up.forward.square")
+                    .font(.caption)
+                Text("Drag to Finder or Export")
+                    .font(.caption)
+            }
+            .foregroundStyle(.secondary)
+            .draggable(BackupRecordDragItem(records: dragRecords)) {
+                Label(
+                    dragRecords.count == 1 ? "\(entry.rkey).json" : "\(dragRecords.count) records",
+                    systemImage: dragRecords.count == 1 ? "doc.text" : "folder.fill"
+                )
+                .font(.caption)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+            }
+            .onTapGesture {
+                exportRecords(dragRecords)
+            }
+
+            Spacer()
+
+            Text(ByteCountFormatter.string(fromByteCount: entry.estimatedExportBytes, countStyle: .file))
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    // MARK: - JSON Tree Node Rendering
 
     private func jsonTreeNodeView(_ node: BackupJSONTreeNode, depth: Int) -> AnyView {
         let isExpanded = expandedJSONNodes.contains(node.id)
@@ -868,180 +1858,199 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
-    private var manifestInspectorContent: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Label("Package Manifest", systemImage: "doc.badge.gearshape")
-                        .font(.headline)
-                    Text("Select any record from the table to inspect its collapsible JSON tree.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+    // MARK: - Pinned Bottom Hairline Status Bar
+
+    private var bottomStatusBar: some View {
+        let diff = activeSnapshotDiff
+        let sizeText = ByteCountFormatter.string(fromByteCount: checkedByteSize, countStyle: .file)
+
+        return HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                if isComparing {
+                    Text("\(diff.changedCount) changed")
+                } else {
+                    Text("\(diff.totalCount) \(diff.totalCount == 1 ? "record" : "records")")
                 }
-
-                if let verificationError {
-                    HStack(alignment: .top, spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.red)
-                        Text(verificationError)
-                            .font(.caption)
-                            .foregroundStyle(.red)
-                    }
-                }
-
-                if let report = activeVerificationReport {
-                    VStack(alignment: .leading, spacing: 4) {
-                        switch report.tier {
-                        case .cryptographicallyVerified where report.isValid:
-                            Label(
-                                "Cryptographically verified: signature, SHA-256, manifest, and \(report.recordCount) records intact.",
-                                systemImage: "checkmark.seal.fill"
-                            )
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.green)
-                        case .structurallyVerifiedOffline where report.isValid:
-                            Label(
-                                "Structurally intact offline: SHA-256, CARv1/MST, and \(report.recordCount) records intact.",
-                                systemImage: "checkmark.shield"
-                            )
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.orange)
-                        default:
-                            Label(
-                                "Integrity check failed (\(report.issues.count) \(report.issues.count == 1 ? "issue" : "issues"))",
-                                systemImage: "exclamationmark.triangle.fill"
-                            )
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.red)
-                        }
-
-                        ForEach(report.notices, id: \.self) { notice in
-                            Text("• \(notice)")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                        }
-
-                        ForEach(report.issues, id: \.self) { issue in
-                            Text("• \(issue)")
-                                .font(.caption2)
-                                .foregroundStyle(.red)
-                        }
-                    }
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                }
-
-                GroupBox("Snapshot Metadata") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        manifestRow("Origin", value: package.manifest.originLabel)
-                        manifestRow("DID", value: package.manifest.did, monospaced: true)
-                        if let handle = package.manifest.handle, !handle.isEmpty {
-                            manifestRow("Handle", value: "@\(handle)")
-                        }
-                        if let spaceURI = package.manifest.spaceURI, !spaceURI.isEmpty {
-                            manifestRow("Space URI", value: spaceURI, monospaced: true)
-                        }
-                        manifestRow("PDS URL", value: package.manifest.pdsURL.absoluteString, monospaced: true)
-                        if let rev = package.manifest.commitRev, !rev.isEmpty {
-                            manifestRow("Commit Rev", value: rev, monospaced: true)
-                        }
-                        if let cid = package.manifest.commitCID, !cid.isEmpty {
-                            manifestRow("Commit CID", value: cid, monospaced: true)
-                        }
-                        manifestRow("Schema Version", value: "v\(package.manifest.schemaVersion)")
-                        manifestRow("Archive File", value: package.manifest.carFilename, monospaced: true)
-                        manifestRow("Archive Size", value: ByteCountFormatter.string(fromByteCount: package.manifest.carByteCount, countStyle: .file))
-                        manifestRow("SHA-256", value: package.manifest.carSHA256, monospaced: true)
-                        manifestRow("Verification Tier", value: manifestVerificationTierLabel)
-                        if let keyMultibase = package.manifest.verifiedSigningKeyMultibase, !keyMultibase.isEmpty {
-                            manifestRow("Verified #atproto Key", value: keyMultibase, monospaced: true)
-                        }
-                        manifestRow("Verification", value: package.manifest.verificationSummary)
-                    }
-                    .padding(6)
-                }
-
-                HStack(spacing: 8) {
-                    Button {
-                        copyToPasteboard(package.manifest.carSHA256, label: "Copied SHA-256")
-                    } label: {
-                        Label("Copy Archive SHA-256", systemImage: "doc.on.doc")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    Button {
-                        Task { await runVerification(policy: .onlineCryptographic) }
-                    } label: {
-                        Label("Verify Integrity", systemImage: "checkmark.shield")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(isVerifying)
+                Text("·")
+                    .foregroundStyle(.tertiary)
+                if checkedRecordIDs.isEmpty {
+                    Text("0 selected")
+                } else if checkedBlobCount > 0 {
+                    Text("\(checkedRecordIDs.count) selected (\(sizeText) · \(checkedBlobCount) \(checkedBlobCount == 1 ? "blob" : "blobs"))")
+                } else {
+                    Text("\(checkedRecordIDs.count) selected (\(sizeText))")
                 }
             }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+
+            Spacer()
+
+            Text(
+                comparisonState == .liveRemote
+                    ? "Comparing read-only snapshot against \(liveAnchorTitle)"
+                    : "Read-only offline snapshot"
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            Button("Verify Integrity") {
+                Task { await runVerification(policy: .onlineCryptographic) }
+            }
+            .buttonStyle(.borderless)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(Color.accentColor)
+            .disabled(isVerifying)
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 28)
+        .background(Color.secondary.opacity(0.05))
+    }
+
+    // MARK: - Styling Helpers
+
+    private func deltaColor(for status: BackupRecordDeltaStatus) -> Color {
+        switch status {
+        case .added:
+            return .green
+        case .modified:
+            return .orange
+        case .removed:
+            return .red
+        case .unchanged:
+            return .secondary
         }
     }
 
-    private func manifestRow(_ label: String, value: String, monospaced: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(label)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(monospaced ? .system(.caption, design: .monospaced) : .caption)
-                .textSelection(.enabled)
+    nonisolated private static func deltaSortRank(_ status: BackupRecordDeltaStatus) -> Int {
+        switch status {
+        case .modified: return 0
+        case .added: return 1
+        case .removed: return 2
+        case .unchanged: return 3
         }
     }
 
-    private func loadOfflineRecords(for targetPackage: BackupPackageSummary) async {
+    private func diffLineForeground(_ kind: BackupJSONDiffLine.Kind) -> Color {
+        switch kind {
+        case .context:
+            return .primary
+        case .added:
+            return .green
+        case .removed:
+            return .red
+        case .modified:
+            return .orange
+        }
+    }
+
+    private func diffLineBackground(_ kind: BackupJSONDiffLine.Kind) -> Color {
+        switch kind {
+        case .context:
+            return .clear
+        case .added:
+            return Color.green.opacity(0.11)
+        case .removed:
+            return Color.red.opacity(0.11)
+        case .modified:
+            return Color.orange.opacity(0.11)
+        }
+    }
+
+    private func truncatedCID(_ cid: String) -> String {
+        guard cid.count > 16 else { return cid }
+        return "\(cid.prefix(8))…\(cid.suffix(5))"
+    }
+
+    private var manifestVerificationTierLabel: String {
+        switch activePackage.manifest.effectiveVerificationTier {
+        case .cryptographicallyVerified:
+            return "Cryptographically Verified"
+        case .structurallyVerifiedOffline:
+            return "Structurally Intact (Offline)"
+        case .failed:
+            return "Failed"
+        case nil:
+            return "Unverified (Legacy Manifest)"
+        }
+    }
+
+    // MARK: - Actions & Data Loading
+
+    private func initializeSnapshotView(for initialPackage: BackupPackageSummary) async {
         filterTask?.cancel()
         filterTask = nil
+        baselineLoadTask?.cancel()
+        baselineLoadTask = nil
+        liveLoadTask?.cancel()
+        liveLoadTask = nil
         filterGeneration &+= 1
 
+        activePackage = initialPackage
         selectedCollectionFilter = .all
-        selectedRecordID = nil
-        inspectorTab = .manifest
+        checkedRecordIDs = []
+        focusedRecordID = nil
         expandedJSONNodes = []
         searchText = ""
         verificationReport = nil
         verificationError = nil
-        records = []
-        recordsByID = [:]
-        cachedCollectionEntries = []
-        cachedFilteredRecords = []
+        targetRecords = []
+        baselineRecords = nil
+        liveRecords = nil
+        comparisonState = .singleSnapshot
+        activeSnapshotDiff = .singleSnapshot([])
+        entriesByID = [:]
+        collectionGroups = []
+        filteredEntries = []
+        liveComparisonError = nil
         loadError = nil
         isLoadingRecords = true
 
-        let initialSortDescriptors = Self.sortDescriptors(from: sortOrder)
-        let store = backupStore
-        let localService = service
-        let packageURL = targetPackage.packageURL
+        let initialSortColumn = sortColumn
+        let initialSortAscending = sortAscending
 
         do {
-            let loaded: [BackupRecordEntry]
-            if let store {
-                loaded = try await store.loadRecords(for: targetPackage)
-            } else {
-                loaded = try await Self.runOffMainActor {
-                    try localService.loadRecords(at: packageURL)
-                }
-            }
+            let loadedTarget = try await loadRecords(for: initialPackage)
             try Task.checkCancellation()
 
+            // Automatically activate comparison with the previous chronological snapshot when available.
+            let previous = previousTimelineSnapshot(before: initialPackage)
+            var loadedBaseline: [BackupRecordEntry]? = nil
+            if let previous {
+                loadedBaseline = try? await loadRecords(for: previous)
+                try Task.checkCancellation()
+            }
+
+            let nextComparisonState: ComparisonState
+            let nextDiffFilter: BackupDiffFilter
+            let nextInspectorMode: InspectorMode
+            if let previous, loadedBaseline != nil {
+                nextComparisonState = .localSnapshot(baselineID: previous.id)
+                nextDiffFilter = .changed
+                nextInspectorMode = .diff
+            } else {
+                nextComparisonState = .singleSnapshot
+                nextDiffFilter = .all
+                nextInspectorMode = .tree
+            }
+
+            let capturedBaseline = loadedBaseline
             let derived = try await Self.runOffMainActor {
-                DerivedRecordsSnapshot(
-                    collections: Self.buildCollectionEntries(from: loaded),
-                    byID: Self.buildRecordsByID(from: loaded),
-                    filtered: Self.filterAndSortRecords(
-                        loaded,
-                        collection: nil,
-                        query: "",
-                        sortDescriptors: initialSortDescriptors
-                    )
+                let diff: BackupSnapshotDiff
+                if let capturedBaseline {
+                    diff = BackupSnapshotDiff.compute(baseline: capturedBaseline, target: loadedTarget)
+                } else {
+                    diff = BackupSnapshotDiff.singleSnapshot(loadedTarget)
+                }
+                let effectiveDeltaFilter: BackupDiffFilter = (capturedBaseline != nil) ? nextDiffFilter : .all
+                return Self.buildDerivedDiffSnapshot(
+                    diff: diff,
+                    collection: nil,
+                    deltaFilter: effectiveDeltaFilter,
+                    query: "",
+                    sortColumn: initialSortColumn,
+                    sortAscending: initialSortAscending
                 )
             }
             guard !Task.isCancelled else { return }
@@ -1050,25 +2059,40 @@ public struct LocalBackupBrowserView: View {
             filterTask = nil
             filterGeneration &+= 1
 
-            records = loaded
-            recordsByID = derived.byID
-            cachedCollectionEntries = derived.collections
-            cachedFilteredRecords = derived.filtered
+            targetRecords = loadedTarget
+            baselineRecords = loadedBaseline
+            comparisonState = nextComparisonState
+            diffFilter = nextDiffFilter
+            inspectorMode = nextInspectorMode
+            activeSnapshotDiff = derived.diff
+            entriesByID = derived.entriesByID
+            collectionGroups = derived.collectionGroups
+            filteredEntries = derived.filtered
             loadError = nil
             isLoadingRecords = false
 
-            let currentDescriptors = Self.sortDescriptors(from: sortOrder)
-            if selectedCollectionFilter != .all || !searchText.isEmpty || currentDescriptors != initialSortDescriptors {
+            if let first = derived.filtered.first ?? derived.diff.entries.first {
+                focusedRecordID = first.id
+            }
+
+            if selectedCollectionFilter != .all
+                || !searchText.isEmpty
+                || sortColumn != initialSortColumn
+                || sortAscending != initialSortAscending
+            {
                 scheduleFilterUpdate(debounced: false)
             }
         } catch is CancellationError {
             return
         } catch {
             guard !Task.isCancelled else { return }
-            records = []
-            recordsByID = [:]
-            cachedCollectionEntries = []
-            cachedFilteredRecords = []
+            targetRecords = []
+            baselineRecords = nil
+            comparisonState = .singleSnapshot
+            activeSnapshotDiff = .singleSnapshot([])
+            entriesByID = [:]
+            collectionGroups = []
+            filteredEntries = []
             loadError = error.localizedDescription
             isLoadingRecords = false
         }
@@ -1079,15 +2103,17 @@ public struct LocalBackupBrowserView: View {
         filterGeneration &+= 1
         let generation = filterGeneration
 
-        let currentRecords = records
-        guard !currentRecords.isEmpty else {
-            cachedFilteredRecords = []
+        let currentDiff = activeSnapshotDiff
+        guard !currentDiff.entries.isEmpty else {
+            filteredEntries = []
             return
         }
 
         let collection = selectedCollectionFilter.collectionNSID
+        let effectiveDeltaFilter: BackupDiffFilter = isComparing ? diffFilter : .all
         let query = searchText
-        let descriptors = Self.sortDescriptors(from: sortOrder)
+        let currentSortColumn = sortColumn
+        let currentSortAscending = sortAscending
 
         filterTask = Task {
             if debounced {
@@ -1097,15 +2123,17 @@ public struct LocalBackupBrowserView: View {
 
             do {
                 let filtered = try await Self.runOffMainActor {
-                    Self.filterAndSortRecords(
-                        currentRecords,
+                    Self.filterAndSortDiffEntries(
+                        currentDiff,
                         collection: collection,
+                        deltaFilter: effectiveDeltaFilter,
                         query: query,
-                        sortDescriptors: descriptors
+                        sortColumn: currentSortColumn,
+                        sortAscending: currentSortAscending
                     )
                 }
                 guard !Task.isCancelled, generation == filterGeneration else { return }
-                cachedFilteredRecords = filtered
+                filteredEntries = filtered
             } catch is CancellationError {
                 return
             } catch {
@@ -1114,16 +2142,286 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
-    private var manifestVerificationTierLabel: String {
-        switch package.manifest.effectiveVerificationTier {
-        case .cryptographicallyVerified:
-            return "Cryptographically Verified"
-        case .structurallyVerifiedOffline:
-            return "Structurally Intact (Offline)"
-        case .failed:
-            return "Failed"
-        case nil:
-            return "Unverified (Legacy Manifest)"
+    private func resetToSingleSnapshot() {
+        baselineLoadTask?.cancel()
+        baselineLoadTask = nil
+        liveLoadTask?.cancel()
+        liveLoadTask = nil
+        filterTask?.cancel()
+        filterTask = nil
+        filterGeneration &+= 1
+
+        comparisonState = .singleSnapshot
+        baselineRecords = nil
+        diffFilter = .all
+        if inspectorMode == .diff { inspectorMode = .tree }
+
+        let currentTarget = targetRecords
+        let collection = selectedCollectionFilter.collectionNSID
+        let query = searchText
+        let currentSortColumn = sortColumn
+        let currentSortAscending = sortAscending
+
+        baselineLoadTask = Task {
+            do {
+                let derived = try await Self.runOffMainActor {
+                    let diff = BackupSnapshotDiff.singleSnapshot(currentTarget)
+                    return Self.buildDerivedDiffSnapshot(
+                        diff: diff,
+                        collection: collection,
+                        deltaFilter: .all,
+                        query: query,
+                        sortColumn: currentSortColumn,
+                        sortAscending: currentSortAscending
+                    )
+                }
+                guard !Task.isCancelled else { return }
+                activeSnapshotDiff = derived.diff
+                entriesByID = derived.entriesByID
+                collectionGroups = derived.collectionGroups
+                filteredEntries = derived.filtered
+            } catch is CancellationError {
+                return
+            } catch {
+                return
+            }
+        }
+    }
+
+    private func previousTimelineSnapshot(before target: BackupPackageSummary) -> BackupPackageSummary? {
+        let packages = timelinePackages
+        guard let idx = packages.firstIndex(where: { $0.id == target.id }), idx > 0 else {
+            return nil
+        }
+        return packages[idx - 1]
+    }
+
+    private func selectTimelineSnapshot(_ snapshot: BackupPackageSummary) {
+        liveComparisonError = nil
+
+        if snapshot.id == activePackage.id {
+            // Clicking the active snapshot clears live comparison or exits comparison mode.
+            if comparisonState != .singleSnapshot {
+                resetToSingleSnapshot()
+            }
+            return
+        }
+
+        if case .localSnapshot(let currentBaselineID) = comparisonState, currentBaselineID == snapshot.id {
+            // Clicking the active baseline again toggles back to single snapshot view.
+            resetToSingleSnapshot()
+            return
+        }
+
+        baselineLoadTask?.cancel()
+        baselineLoadTask = nil
+        liveLoadTask?.cancel()
+        liveLoadTask = nil
+        filterTask?.cancel()
+        filterTask = nil
+        filterGeneration &+= 1
+
+        let currentTarget = targetRecords
+        let currentCollection = selectedCollectionFilter.collectionNSID
+        let currentDiffFilter = diffFilter
+        let currentQuery = searchText
+        let currentSortColumn = sortColumn
+        let currentSortAscending = sortAscending
+
+        baselineLoadTask = Task {
+            do {
+                let loadedBaseline = try await loadRecords(for: snapshot)
+                try Task.checkCancellation()
+
+                let computedDiff = try await Self.runOffMainActor {
+                    BackupSnapshotDiff.compute(baseline: loadedBaseline, target: currentTarget)
+                }
+                try Task.checkCancellation()
+
+                let nextDiffFilter: BackupDiffFilter = (currentDiffFilter == .all && computedDiff.changedCount > 0)
+                    ? .changed
+                    : currentDiffFilter
+
+                let derived = try await Self.runOffMainActor {
+                    Self.buildDerivedDiffSnapshot(
+                        diff: computedDiff,
+                        collection: currentCollection,
+                        deltaFilter: nextDiffFilter,
+                        query: currentQuery,
+                        sortColumn: currentSortColumn,
+                        sortAscending: currentSortAscending
+                    )
+                }
+                guard !Task.isCancelled else { return }
+
+                baselineRecords = loadedBaseline
+                comparisonState = .localSnapshot(baselineID: snapshot.id)
+                diffFilter = nextDiffFilter
+                inspectorMode = .diff
+                activeSnapshotDiff = derived.diff
+                entriesByID = derived.entriesByID
+                collectionGroups = derived.collectionGroups
+                filteredEntries = derived.filtered
+                if let first = derived.filtered.first ?? derived.diff.entries.first {
+                    focusedRecordID = first.id
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                liveComparisonError = "Unable to load comparison snapshot: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func toggleLiveComparison() {
+        if comparisonState == .liveRemote {
+            liveComparisonError = nil
+            resetToSingleSnapshot()
+            return
+        }
+
+        baselineLoadTask?.cancel()
+        baselineLoadTask = nil
+        liveLoadTask?.cancel()
+        liveLoadTask = nil
+        filterTask?.cancel()
+        filterTask = nil
+        filterGeneration &+= 1
+
+        isLoadingLive = true
+        liveComparisonError = nil
+        let targetPkg = activePackage
+        let account = activeAccountForLiveSpace
+        let currentTarget = targetRecords
+        let currentCollection = selectedCollectionFilter.collectionNSID
+        let currentQuery = searchText
+        let currentSortColumn = sortColumn
+        let currentSortAscending = sortAscending
+
+        liveLoadTask = Task {
+            defer { isLoadingLive = false }
+            do {
+                let fetched: [BackupRecordEntry]
+                if let backupStore {
+                    fetched = try await backupStore.fetchLiveRecords(for: targetPkg, account: account)
+                } else {
+                    fetched = try await service.fetchLiveRecords(for: targetPkg.manifest, account: account)
+                }
+                try Task.checkCancellation()
+
+                let computedDiff = try await Self.runOffMainActor {
+                    BackupSnapshotDiff.compute(baseline: currentTarget, target: fetched)
+                }
+                try Task.checkCancellation()
+
+                let nextDiffFilter: BackupDiffFilter = computedDiff.changedCount > 0 ? .changed : .all
+                let derived = try await Self.runOffMainActor {
+                    Self.buildDerivedDiffSnapshot(
+                        diff: computedDiff,
+                        collection: currentCollection,
+                        deltaFilter: nextDiffFilter,
+                        query: currentQuery,
+                        sortColumn: currentSortColumn,
+                        sortAscending: currentSortAscending
+                    )
+                }
+                guard !Task.isCancelled else { return }
+
+                liveRecords = fetched
+                comparisonState = .liveRemote
+                diffFilter = nextDiffFilter
+                inspectorMode = .diff
+                activeSnapshotDiff = derived.diff
+                entriesByID = derived.entriesByID
+                collectionGroups = derived.collectionGroups
+                filteredEntries = derived.filtered
+                if let first = derived.filtered.first ?? derived.diff.entries.first {
+                    focusedRecordID = first.id
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                liveComparisonError = "\(liveAnchorTitle) unavailable offline: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func loadRecords(for pkg: BackupPackageSummary) async throws -> [BackupRecordEntry] {
+        if let backupStore {
+            return try await backupStore.loadRecords(for: pkg)
+        }
+        let localService = service
+        let packageURL = pkg.packageURL
+        return try await Self.runOffMainActor {
+            try localService.loadRecords(at: packageURL)
+        }
+    }
+
+    private func exportCheckedRecords() {
+        let recordsToExport = checkedEntries.map(\.displayRecord)
+        exportRecords(recordsToExport)
+    }
+
+    private func exportRecords(_ recordsToExport: [BackupRecordEntry]) {
+        guard !recordsToExport.isEmpty else { return }
+        let targetPkg = activePackage
+        let store = backupStore
+        let localService = service
+        Task {
+            do {
+                let summary: BackupSelectiveExportSummary?
+                if let store {
+                    summary = try await store.exportSelectedRecordsToFolder(recordsToExport, from: targetPkg)
+                } else {
+                    let savePanel = NSSavePanel()
+                    savePanel.title = "Export Selected Records"
+                    savePanel.nameFieldStringValue = "selected-records-\(recordsToExport.count)"
+                    savePanel.canCreateDirectories = true
+                    guard savePanel.runModal() == .OK, let targetURL = savePanel.url else { return }
+                    summary = try await Self.runOffMainActor {
+                        try localService.exportSelectedRecords(
+                            recordsToExport,
+                            from: targetPkg.packageURL,
+                            to: targetURL
+                        )
+                    }
+                }
+                if let summary {
+                    showTransientStatus("Exported \(summary.exportedRecordCount) \(summary.exportedRecordCount == 1 ? "record" : "records")")
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                exportError = error.localizedDescription
+            }
+        }
+    }
+
+    private func exportWholePackage() {
+        let targetPkg = activePackage
+        let store = backupStore
+        let localService = service
+        Task {
+            do {
+                if let store {
+                    _ = try await store.exportToFolder(package: targetPkg)
+                } else {
+                    let savePanel = NSSavePanel()
+                    savePanel.title = "Export Backup Package"
+                    savePanel.nameFieldStringValue = targetPkg.packageURL.lastPathComponent
+                    savePanel.canCreateDirectories = true
+                    guard savePanel.runModal() == .OK, let targetURL = savePanel.url else { return }
+                    _ = try await Self.runOffMainActor {
+                        try localService.copyPackage(from: targetPkg.packageURL, to: targetURL)
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                exportError = error.localizedDescription
+            }
         }
     }
 
@@ -1136,9 +2434,9 @@ public struct LocalBackupBrowserView: View {
 
         do {
             if let backupStore {
-                verificationReport = try await backupStore.verify(package: package, policy: policy)
+                verificationReport = try await backupStore.verify(package: activePackage, policy: policy)
             } else {
-                verificationReport = try await service.verifyPackage(at: package.packageURL, policy: policy)
+                verificationReport = try await service.verifyPackage(at: activePackage.packageURL, policy: policy)
             }
         } catch {
             verificationError = error.localizedDescription
@@ -1148,11 +2446,15 @@ public struct LocalBackupBrowserView: View {
     private func copyToPasteboard(_ string: String, label: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(string, forType: .string)
-        copiedBadgeText = label
+        showTransientStatus(label)
+    }
+
+    private func showTransientStatus(_ label: String) {
+        transientStatusText = label
         Task {
-            try? await Task.sleep(for: .seconds(1.8))
-            if copiedBadgeText == label {
-                copiedBadgeText = nil
+            try? await Task.sleep(for: .seconds(2.0))
+            if transientStatusText == label {
+                transientStatusText = nil
             }
         }
     }
