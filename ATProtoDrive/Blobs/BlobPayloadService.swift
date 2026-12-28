@@ -686,8 +686,8 @@ public actor BlobPayloadService {
         _ data: Data,
         to destinationURL: URL,
         applyQuarantine: QuarantineApplier,
-        writeSiblingStage: SiblingStageWriter = Self.defaultWriteSiblingStage,
-        createReplacementDirectory: ReplacementDirectoryProvider = Self.defaultCreateReplacementDirectory
+        writeSiblingStage: SiblingStageWriter = BlobPayloadService.defaultWriteSiblingStage,
+        createReplacementDirectory: ReplacementDirectoryProvider = BlobPayloadService.defaultCreateReplacementDirectory
     ) throws {
         let didStartAccessing = destinationURL.startAccessingSecurityScopedResource()
         defer {
