@@ -193,12 +193,6 @@ actor DriveDomainStateStore {
         try saveState(state)
     }
 
-    func hasSnapshot(forGeneration generation: Int, stateVersion: Int) -> Bool {
-        reloadFromDisk().snapshots.contains {
-            $0.generation == generation && $0.stateVersion == stateVersion
-        }
-    }
-
     func snapshot(forGeneration generation: Int, stateVersion: Int? = nil) -> [UUID: DriveItemStamp]? {
         let snapshots = reloadFromDisk().snapshots
         if let stateVersion,

@@ -484,11 +484,7 @@ actor DriveFileProviderEngine {
             hiddenIDs: hiddenIDs
         )
         let anchor = await stateStore.currentAnchor(generation: snapshot.catalog.revision)
-        let shouldRecordSnapshot = pageOffset == 0
-            || !(await stateStore.hasSnapshot(forGeneration: snapshot.catalog.revision, stateVersion: anchor.stateVersion))
-        if shouldRecordSnapshot {
-            try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, stateVersion: anchor.stateVersion, items: stamps)
-        }
+        try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, stateVersion: anchor.stateVersion, items: stamps)
 
         var entries: [(depth: Int, item: DriveItem)] = []
         for item in snapshot.catalog.items.values {
