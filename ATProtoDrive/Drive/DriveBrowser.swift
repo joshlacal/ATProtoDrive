@@ -247,6 +247,18 @@ struct DriveInlineRename: Equatable {
     let itemID: UUID
     let surface: DriveInlineRenameSurface
 }
+
+enum PendingStageTransition: Equatable {
+    case close
+    case edit(DriveItem)
+    case quickLook(DriveItem)
+    case newTextDocument
+    case railSelect(DriveItem)
+    case railOpen(DriveItem)
+    case railSpace(DriveItem)
+    case sessionNavigation(BrowserSession.NavigationTransition)
+}
+
 @MainActor @Observable
 final class DriveBrowser {
     let windowID = UUID()
@@ -288,6 +300,8 @@ final class DriveBrowser {
     var onTeamLocalChange: (@MainActor (_ spaceURI: String) -> Void)?
     var onTeamVaultUnlocked: (@MainActor (_ spaceURI: String) -> Void)?
     var onTeamVaultLocked: (@MainActor (_ spaceURI: String) async -> Void)?
+    var onOpenFolder: (@MainActor (_ folder: DriveItem) -> Void)?
+    var onSessionNavigation: (@MainActor (_ transition: BrowserSession.NavigationTransition) -> Void)?
     private(set) var visible: [DriveItem] = []
     private(set) var catalogIndex = DriveCatalogIndex.empty
     private(set) var catalog = DriveCatalog() {
@@ -399,7 +413,16 @@ final class DriveBrowser {
     private(set) var isMeasuringUsage = false
     @ObservationIgnored private var usageTask: Task<Void, Never>?
     var stage: DriveWorkspaceStage?
-    var popOutPreview: URL?
+    var pendingStageTransition: PendingStageTransition?
+    var popOutPreview: URL? {
+        didSet {
+            if popOutPreview == nil, let popOutPreviewDirectory {
+                try? FileManager.default.removeItem(at: popOutPreviewDirectory)
+                self.popOutPreviewDirectory = nil
+            }
+        }
+    }
+    private(set) var popOutPreviewDirectory: URL?
     var movePopoverPresented = false
     var preview: URL?
     private(set) var previewDirectory: URL?
@@ -1081,7 +1104,12 @@ final class DriveBrowser {
         try await cloud?.storedRecoveryCode()
     }
 
-    func run(_ label: String, retainingResult: Bool = false, _ operation: @escaping @MainActor () async throws -> Void) {
+    func run(
+        _ label: String,
+        retainingResult: Bool = false,
+        afterSuccess: (@MainActor () -> Void)? = nil,
+        _ operation: @escaping @MainActor () async throws -> Void
+    ) {
         guard busy == nil else { return }
         loadingID = UUID()
         busy = label
@@ -1089,8 +1117,10 @@ final class DriveBrowser {
         problem = nil
         notice = nil
         task = Task {
+            var succeeded = false
             do {
                 try await operation()
+                succeeded = true
             } catch is CancellationError {
                 if !vaultLocked {
                     notice = "Cancelled"
@@ -1107,11 +1137,16 @@ final class DriveBrowser {
             job = nil
             task = nil
             busy = nil
-            if !loaded && !setupRequired && !vaultLocked && !rolledBack && problem == nil { await load() }
-            else if syncAfterWrite {
-                syncAfterWrite = false
-                if !catalogLevelOfflineConflict && !Task.isCancelled && !vaultLocked { sync() }
-            } else if pendingReload && dialog == nil && comparison == nil && !hasActiveEditorStage && !vaultLocked { await load(synchronize: false) }
+            if succeeded, !vaultLocked, let afterSuccess {
+                afterSuccess()
+            }
+            if busy == nil {
+                if !loaded && !setupRequired && !vaultLocked && !rolledBack && problem == nil { await load() }
+                else if syncAfterWrite {
+                    syncAfterWrite = false
+                    if !catalogLevelOfflineConflict && !Task.isCancelled && !vaultLocked { sync() }
+                } else if pendingReload && dialog == nil && comparison == nil && !hasActiveEditorStage && !vaultLocked { await load(synchronize: false) }
+            }
         }
     }
 
@@ -1206,11 +1241,19 @@ final class DriveBrowser {
             usageTask?.cancel()
             usageTask = nil
             isMeasuringUsage = false
+            if busy == "Preparing preview" {
+                previewRead?.cancel()
+            }
+            clearPopOutPreview()
             refreshOfflineAvailability()
         case .vault:
             usageTask?.cancel()
             usageTask = nil
             isMeasuringUsage = false
+            if busy == "Preparing preview" {
+                previewRead?.cancel()
+            }
+            clearPopOutPreview()
         }
     }
 
@@ -1218,6 +1261,10 @@ final class DriveBrowser {
         usageTask?.cancel()
         usageTask = nil
         isMeasuringUsage = false
+        if busy == "Preparing preview" {
+            previewRead?.cancel()
+        }
+        clearPopOutPreview()
         offlineAvailabilityTask?.cancel()
         offlineAvailabilityTask = nil
         activeLens = nil
@@ -1234,6 +1281,10 @@ final class DriveBrowser {
             usageTask?.cancel()
             usageTask = nil
             isMeasuringUsage = false
+            if busy == "Preparing preview" {
+                previewRead?.cancel()
+            }
+            clearPopOutPreview()
         }
     }
 
@@ -1777,6 +1828,11 @@ final class DriveBrowser {
 
     func newTextDocument() {
         guard canAdd, dialog == nil, !hasActiveEditorStage else { return }
+        openNewTextDocument()
+    }
+
+    private func openNewTextDocument() {
+        guard canAdd, dialog == nil else { return }
         problem = nil
         invalidateQuickLook()
         stage = .document(DriveTextDraft(item: nil, value: ""))
@@ -1802,11 +1858,11 @@ final class DriveBrowser {
         }
     }
 
-    func saveText(_ text: String, name: String, id: UUID?) {
+    func saveText(_ text: String, name: String, id: UUID?, afterSuccess: (@MainActor () -> Void)? = nil) {
         guard !readOnly else { return }
         let folder = query.folder, snapshot = catalog, target = storage
         let pending = id == nil ? (ResultKind.added, interaction) : nil
-        run("Saving document") {
+        run("Saving document", afterSuccess: afterSuccess) {
             let change = try await DriveFiles.text(text, named: name, parent: folder, catalog: snapshot, storage: target, replacing: id)
             let builtIndex = await Self.buildIndex(for: change.catalog)
             self.apply(change, index: builtIndex, reveal: pending)
@@ -1878,12 +1934,192 @@ final class DriveBrowser {
         }
     }
 
+    // MARK: - Guarded Stage Transitions
+
+    func requestCloseStage() {
+        if stage?.isDirty == true {
+            pendingStageTransition = .close
+        } else {
+            closeStage()
+        }
+    }
+
+    func requestEdit(_ item: DriveItem) {
+        guard !item.isFolder, !readOnly, query.section != .trash, dialog == nil, item.current != nil else { return }
+        if case .document(let draft) = stage, draft.item?.id == item.id {
+            selection = [item.id]
+            return
+        }
+        if stage?.isDirty == true {
+            pendingStageTransition = .edit(item)
+            return
+        }
+        selection = [item.id]
+        edit(item)
+    }
+
+    @discardableResult
+    func requestQuickLook(_ item: DriveItem) -> Bool {
+        if isShowingStorageLens {
+            return quickLookPopOut(item)
+        }
+        guard !item.isFolder, query.section != .trash, dialog == nil,
+              busy == nil || preparingPreview else { return false }
+        if stage?.isDirty == true {
+            pendingStageTransition = .quickLook(item)
+            return true
+        }
+        if selection != [item.id] {
+            selection = [item.id]
+        }
+        return quickLook(item)
+    }
+
+    func requestNewTextDocument() {
+        guard canAdd, dialog == nil else { return }
+        if stage?.isDirty == true {
+            pendingStageTransition = .newTextDocument
+            return
+        }
+        openNewTextDocument()
+    }
+
+    func requestRailSelect(_ item: DriveItem) {
+        if case .document = stage {
+            if item.isFolder || item.fileExtension == DriveArchive.fileExtension || stage?.itemID == item.id {
+                selection = [item.id]
+                return
+            }
+        }
+        if stage?.isDirty == true {
+            pendingStageTransition = .railSelect(item)
+            return
+        }
+        applyRailSelect(item)
+    }
+
+    func requestRailOpen(_ item: DriveItem) {
+        guard query.section != .trash, busy == nil else { return }
+        if case .document(let draft) = stage, draft.item?.id == item.id {
+            selection = [item.id]
+            return
+        }
+        if stage?.isDirty == true {
+            pendingStageTransition = .railOpen(item)
+            return
+        }
+        applyRailOpen(item)
+    }
+
+    func requestRailSpace(_ item: DriveItem) {
+        guard !item.isFolder, query.section != .trash, dialog == nil,
+              busy == nil || preparingPreview else { return }
+        if stage?.isDirty == true {
+            pendingStageTransition = .railSpace(item)
+            return
+        }
+        selection = [item.id]
+        quickLook(item)
+    }
+
+    func requestSessionNavigation(_ transition: BrowserSession.NavigationTransition) -> Bool {
+        guard stage?.isDirty == true else { return true }
+        pendingStageTransition = .sessionNavigation(transition)
+        return false
+    }
+
+    func cancelPendingStageTransition() {
+        pendingStageTransition = nil
+    }
+
+    func discardAndContinuePendingStageTransition() {
+        guard let transition = pendingStageTransition else { return }
+        pendingStageTransition = nil
+        performStageTransition(transition)
+    }
+
+    func saveAndContinuePendingStageTransition() {
+        guard !readOnly,
+              case .document(let draft) = stage,
+              draft.canSave,
+              let transition = pendingStageTransition else { return }
+        pendingStageTransition = nil
+        saveText(draft.text, name: draft.filename, id: draft.item?.id) { [weak self] in
+            self?.performStageTransition(transition)
+        }
+    }
+
+    private func performStageTransition(_ transition: PendingStageTransition) {
+        switch transition {
+        case .close:
+            closeStage()
+        case .edit(let item):
+            selection = [item.id]
+            edit(item)
+        case .quickLook(let item):
+            selection = [item.id]
+            quickLook(item)
+        case .newTextDocument:
+            openNewTextDocument()
+        case .railSelect(let item):
+            applyRailSelect(item)
+        case .railOpen(let item):
+            applyRailOpen(item)
+        case .railSpace(let item):
+            selection = [item.id]
+            quickLook(item)
+        case .sessionNavigation(let transition):
+            closeStage()
+            onSessionNavigation?(transition)
+        }
+    }
+
+    private func applyRailSelect(_ item: DriveItem) {
+        selection = [item.id]
+        if case .quickPreview = stage {
+            openInlinePreview(for: item)
+        } else if case .document = stage {
+            guard !item.isFolder else { return }
+            if item.fileExtension == DriveArchive.fileExtension { return }
+            if item.canEditText {
+                if stage?.itemID != item.id {
+                    edit(item)
+                }
+            } else {
+                openInlinePreview(for: item)
+            }
+        }
+    }
+
+    private func applyRailOpen(_ item: DriveItem) {
+        guard query.section != .trash, busy == nil else { return }
+        if item.isFolder {
+            closeStage()
+            if let onOpenFolder {
+                onOpenFolder(item)
+            } else {
+                navigate(to: item.id, section: .files)
+            }
+        } else {
+            selection = [item.id]
+            if item.fileExtension == DriveArchive.fileExtension {
+                dialog = .openBackup(item)
+            } else if item.canEditText {
+                edit(item)
+            } else {
+                openInlinePreview(for: item)
+            }
+        }
+    }
+
     /// A second Space toggles the same preview off, even before the first read starts.
     /// Selection changes cancel only the preview read, never an import or another job.
     @discardableResult
     func quickLook(_ item: DriveItem) -> Bool {
-        let allowed = isShowingStorageLens ? !catalogIndex.isTrashed(item) : query.section != .trash
-        guard !item.isFolder, selected == item, allowed, dialog == nil,
+        if isShowingStorageLens {
+            return quickLookPopOut(item)
+        }
+        guard !item.isFolder, selected == item, query.section != .trash, dialog == nil,
               busy == nil || preparingPreview else { return false }
         if preview != nil || pendingPreview != nil {
             invalidateQuickLook()
@@ -1891,6 +2127,50 @@ final class DriveBrowser {
             return true
         }
         return startInlinePreview(for: item)
+    }
+
+    /// Exports a file to a private temporary preview file and opens it in system Quick Look
+    /// (`popOutPreview`) without mutating `stage` or the inline `preview`.
+    @discardableResult
+    func quickLookPopOut(_ item: DriveItem) -> Bool {
+        guard !item.isFolder, !catalogIndex.isTrashed(item), dialog == nil, busy == nil else { return false }
+        if let version = item.current, version.size > DriveFormat.maximumQuickLookBytes {
+            problem = DriveError.previewTooLarge.localizedDescription
+            return false
+        }
+        clearPopOutPreview()
+        run("Preparing preview") {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-popout-preview-\(UUID().uuidString)")
+            let snapshot = self.catalog, source = self.storage
+            let read = Task {
+                try Task.checkCancellation()
+                let subset = try snapshot.projection(of: [item.id])
+                if subset.byteCount > DriveFormat.maximumQuickLookBytes {
+                    throw DriveError.previewTooLarge
+                }
+                _ = try subset.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
+                try DiskDriveStorage.makePrivateDirectory(directory)
+                return try await DriveFiles.export(
+                    subset,
+                    from: source,
+                    to: directory,
+                    maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
+                )
+            }
+            self.previewRead = read
+            let result = await read.result
+            self.previewRead = nil
+            defer {
+                if self.popOutPreviewDirectory != directory { try? FileManager.default.removeItem(at: directory) }
+            }
+            try Task.checkCancellation()
+            guard !self.vaultLocked else { throw DriveError.vaultLocked }
+            guard self.isShowingStorageLens, self.dialog == nil else { return }
+            let file = try result.get()
+            self.popOutPreviewDirectory = directory
+            self.popOutPreview = file
+        }
+        return true
     }
 
     /// Opens or updates the inline Quick-Preview Stage for the given item without toggling it off.
@@ -1963,12 +2243,20 @@ final class DriveBrowser {
     }
 
     func closeStage() {
+        pendingStageTransition = nil
         stage = nil
-        popOutPreview = nil
+        clearPopOutPreview()
         invalidateQuickLook()
     }
 
     private func invalidateQuickLook() {
+        if isShowingStorageLens {
+            if busy == "Preparing preview" {
+                previewRead?.cancel()
+            }
+            clearPopOutPreview()
+            return
+        }
         pendingPreview = nil
         previewRead?.cancel()
         if previewDirectory != nil || preview != nil { clearPreview() }
@@ -1994,9 +2282,17 @@ final class DriveBrowser {
         }
     }
 
+    func clearPopOutPreview() {
+        popOutPreview = nil
+        if let popOutPreviewDirectory {
+            try? FileManager.default.removeItem(at: popOutPreviewDirectory)
+        }
+        popOutPreviewDirectory = nil
+    }
+
     func clearPreview() {
         preview = nil
-        popOutPreview = nil
+        clearPopOutPreview()
         if let previewDirectory { try? FileManager.default.removeItem(at: previewDirectory) }
         previewDirectory = nil
     }

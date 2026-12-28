@@ -1154,16 +1154,16 @@ public struct SpaceDetailView: View {
         Button(action: action) {
             Text(title)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(isActive ? Color.white : Color.secondary)
+                .foregroundStyle(isActive ? DriveTheme.onAccentForeground : Color.secondary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background {
                     if isActive {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(Color.accentColor)
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                            .fill(DriveTheme.systemAccent)
                     } else {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(.quaternary.opacity(0.65))
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                            .fill(DriveTheme.elevatedControlFill)
                     }
                 }
         }
