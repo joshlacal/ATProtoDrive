@@ -336,6 +336,86 @@ struct DriveV3CommitTests {
         }
         #expect(await host.requests == ["policy"])
     }
+
+    @Test func incrementalItemSyncReadsConcurrentlyAndPropagatesCancellation() async throws {
+        let (author, store, _) = try await created()
+        let base = try await store.sync(from: nil)
+        #expect(base.rev != nil)
+        let added = (0..<8).map { DriveV3Author.folder("Folder-\($0)") }
+        try await author.put(added)
+
+        await host.clearRequests()
+        await host.resetReadStats()
+        await host.requireReadOverlap(2)
+        await host.setReadDelay(.milliseconds(20))
+        let synced = try await store.sync(from: base)
+        #expect(synced.entries.count == 8)
+        for folder in added {
+            #expect(synced.entries[folder.id] == .item(folder))
+        }
+        #expect(await host.requests.contains("changes"))
+        #expect(await host.mostReadsAtOnce > 1)
+        #expect(await host.mostReadsAtOnce <= DriveBlockRunner.defaultMaxConcurrency)
+
+        // Cancellation stops queued item reads promptly.
+        let more = (8..<16).map { DriveV3Author.folder("Folder-\($0)") }
+        try await author.put(more)
+        await host.resetReadStats()
+        await host.setReadDelay(.seconds(5))
+        let task = Task { try await store.sync(from: synced) }
+        await host.waitForReadsStarted(2)
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected cancellation propagation.
+        }
+        #expect(await host.startedReads <= DriveBlockRunner.defaultMaxConcurrency)
+    }
+
+    @Test func reconcileProbesContentsAndDropsConcurrentlyAndPropagatesCancellation() async throws {
+        let (author, store, state) = try await created()
+        let (item, contents) = try await file(6, blocks: 2, author.keys)
+        // Pre-store one content record so the first apply fails and triggers reconcile across all 6 keys.
+        try await host.apply([.create(.content, key: contents[0].key, contents[0].record)])
+
+        await host.resetReadStats()
+        await host.requireReadOverlap(2)
+        await host.setReadDelay(.milliseconds(20))
+        let after = try await store.commit(edits([item], contents: contents), on: state)
+        #expect(after.entries[item.id] == .item(item))
+        #expect(await host.stored(.content).count == 6)
+        #expect(await host.mostReadsAtOnce > 1)
+        #expect(await host.mostReadsAtOnce <= DriveBlockRunner.defaultMaxConcurrency)
+
+        // Dropping multiple content records when one is already gone also reconciles concurrently.
+        try await host.apply([.delete(.content, key: contents[1].key)])
+        await host.resetReadStats()
+        await host.requireReadOverlap(2)
+        await host.setReadDelay(.milliseconds(20))
+        let empty = try await store.commit(edits(remove: [item.id], drop: Set(contents.map(\.key))), on: after)
+        #expect(empty.entries.isEmpty)
+        #expect(await host.stored(.content).isEmpty)
+        #expect(await host.mostReadsAtOnce > 1)
+        #expect(await host.mostReadsAtOnce <= DriveBlockRunner.defaultMaxConcurrency)
+
+        // Cancellation during reconcile stops queued probes promptly.
+        let (item2, contents2) = try await file(6, blocks: 2, author.keys)
+        try await host.apply([.create(.content, key: contents2[0].key, contents2[0].record)])
+        await host.resetReadStats()
+        await host.setReadDelay(.seconds(5))
+        let task = Task { try await store.commit(edits([item2], contents: contents2), on: empty) }
+        await host.waitForReadsStarted(2)
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected cancellation propagation.
+        }
+        #expect(await host.startedReads <= DriveBlockRunner.defaultMaxConcurrency)
+    }
 }
 
 /// Stores the next batch, runs `then`, and reports a lost connection.
@@ -345,7 +425,7 @@ private struct DriveV3Interruption: DriveV3Host {
 
     func checkPolicy() async throws { try await host.checkPolicy() }
     func list(_ kind: DriveV3Kind, values: Bool) async throws -> [DriveV3Listed] { await host.list(kind, values: values) }
-    func read(_ kind: DriveV3Kind, key: String) async throws -> ATProtocolUnknown? { await host.read(kind, key: key) }
+    func read(_ kind: DriveV3Kind, key: String) async throws -> ATProtocolUnknown? { try await host.read(kind, key: key) }
     func changes(since rev: String) async throws -> Set<String>? { await host.changes(since: rev) }
     func latestRev() async throws -> String? { try await host.latestRev() }
     func upload(_ bytes: Data) async throws -> Blob { try await host.upload(bytes) }
