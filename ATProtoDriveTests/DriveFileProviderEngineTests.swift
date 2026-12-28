@@ -1,4 +1,8 @@
 import AppKit
+import AVFoundation
+import CoreGraphics
+import CoreMedia
+import CoreVideo
 import FileProvider
 import Foundation
 import Testing
@@ -641,5 +645,118 @@ struct DriveFileProviderEngineTests {
         #expect(page2.items.count == 2)
         #expect(page2.syncAnchor.generation == catalog.revision)
         #expect(await stateStore.hasSnapshot(forGeneration: catalog.revision, stateVersion: page2.syncAnchor.stateVersion))
+    }
+
+    @Test func fetchThumbnailSupportsPDFVideoCorruptedFallbackAndCacheHit() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, _) = makeLocalEngine(dir)
+
+        // PDF thumbnail
+        let pdfData = try Self.makeTestPDFData(width: 400, height: 200)
+        let pdfURL = try dir.file("spec.pdf", bytes: pdfData)
+        let pdfItem = try await engine.createItem(
+            basedOn: TestItemTemplate(name: "spec.pdf", type: .pdf, size: Int64(pdfData.count)),
+            fields: [.filename, .contents],
+            contents: pdfURL
+        )
+        let pdfThumb1 = try await engine.fetchThumbnail(for: pdfItem.itemIdentifier, requestedSize: CGSize(width: 128, height: 128))
+        #expect(pdfThumb1 != nil && (pdfThumb1?.count ?? 0) > 100)
+        // Second fetch hits thumbnailCache and returns identical PNG bytes.
+        let pdfThumb2 = try await engine.fetchThumbnail(for: pdfItem.itemIdentifier, requestedSize: CGSize(width: 128, height: 128))
+        #expect(pdfThumb2 == pdfThumb1)
+
+        // Corrupted PDF returns nil cleanly without throwing.
+        let brokenBytes = Data("corrupted-pdf-bytes".utf8)
+        let brokenURL = try dir.file("broken.pdf", bytes: brokenBytes)
+        let brokenItem = try await engine.createItem(
+            basedOn: TestItemTemplate(name: "broken.pdf", type: .pdf, size: Int64(brokenBytes.count)),
+            fields: [.filename, .contents],
+            contents: brokenURL
+        )
+        let brokenThumb = try await engine.fetchThumbnail(for: brokenItem.itemIdentifier, requestedSize: CGSize(width: 128, height: 128))
+        #expect(brokenThumb == nil)
+
+        // Video thumbnail
+        let mp4Data = try await Self.makeTestMP4Data(in: dir.root)
+        let mp4URL = try dir.file("demo.mp4", bytes: mp4Data)
+        let mp4Item = try await engine.createItem(
+            basedOn: TestItemTemplate(name: "demo.mp4", type: .mpeg4Movie, size: Int64(mp4Data.count)),
+            fields: [.filename, .contents],
+            contents: mp4URL
+        )
+        let videoThumb = try await engine.fetchThumbnail(for: mp4Item.itemIdentifier, requestedSize: CGSize(width: 128, height: 128))
+        #expect(videoThumb != nil && (videoThumb?.count ?? 0) > 100)
+    }
+
+    private static func makeTestPDFData(width: CGFloat = 400, height: CGFloat = 200) throws -> Data {
+        let data = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: width, height: height)
+        guard let consumer = CGDataConsumer(data: data as CFMutableData),
+              let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            throw DriveError.invalidData
+        }
+        context.beginPDFPage(nil)
+        context.setFillColor(CGColor(red: 0.1, green: 0.5, blue: 0.3, alpha: 1))
+        context.fill(CGRect(x: 16, y: 16, width: max(1, width - 32), height: max(1, height - 32)))
+        context.endPDFPage()
+        context.closePDF()
+        return data as Data
+    }
+
+    private static func makePixelBuffer(width: Int, height: Int, attributes: [String: Any]) throws -> CVPixelBuffer {
+        var pixelBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault, width, height,
+            kCVPixelFormatType_32BGRA, attributes as CFDictionary, &pixelBuffer
+        )
+        guard status == kCVReturnSuccess, let buffer = pixelBuffer else { throw DriveError.invalidData }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let base = CVPixelBufferGetBaseAddress(buffer) {
+            memset(base, 0x70, CVPixelBufferGetBytesPerRow(buffer) * height)
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        return buffer
+    }
+
+    private static func makeTestMP4Data(in directory: URL, width: Int = 160, height: Int = 90) async throws -> Data {
+        let url = directory.appendingPathComponent("fp-fixture-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        input.expectsMediaDataInRealTime = false
+        let attributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: attributes
+        )
+        guard writer.canAdd(input) else { throw DriveError.invalidData }
+        writer.add(input)
+        guard writer.startWriting() else { throw writer.error ?? DriveError.invalidData }
+        writer.startSession(atSourceTime: .zero)
+
+        for frame in 0..<2 {
+            while !input.isReadyForMoreMediaData {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let buffer = try makePixelBuffer(width: width, height: height, attributes: attributes)
+            let time = CMTime(value: CMTimeValue(frame), timescale: 2)
+            guard adaptor.append(buffer, withPresentationTime: time) else {
+                throw writer.error ?? DriveError.invalidData
+            }
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw writer.error ?? DriveError.invalidData }
+        return try Data(contentsOf: url)
     }
 }

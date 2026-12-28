@@ -42,6 +42,21 @@ struct DriveComparisonCanvas: View {
         VStack(spacing: 0) {
             headerBar
             hairlineHorizontal
+            if case .finderUpdate = mode,
+               let notice = DriveUploadNotice.finderUpdateNotice(isCloud: model.account != nil, isEncrypted: model.isEncrypted) {
+                HStack(spacing: 8) {
+                    Image(systemName: notice.systemImage)
+                        .foregroundStyle(model.isEncrypted ? Color.green : Color.secondary)
+                    Text(notice.message)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 8)
+                .background(.quaternary.opacity(0.25))
+                hairlineHorizontal
+            }
             if let problem = model.problem {
                 inlineBanner(problem, tint: .red, symbol: "exclamationmark.triangle.fill")
                 hairlineHorizontal

@@ -1,4 +1,8 @@
 import AppKit
+import AVFoundation
+import CoreGraphics
+import CoreMedia
+import CoreVideo
 import Foundation
 import Testing
 @testable import ATProtoDrive
@@ -365,5 +369,231 @@ struct DriveLibraryTests {
             )
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
+    }
+
+    @Test func thumbnailSupportIncludesPDFVideoAndOfficeAndRendersPDFAndVideo() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+
+        let sampleVersion = DriveVersion(size: 1024, blocks: [])
+        #expect(DriveThumbnails.supports(version: sampleVersion, fileExtension: "pdf"))
+        #expect(DriveThumbnails.supports(version: sampleVersion, fileExtension: "mp4"))
+        #expect(DriveThumbnails.supports(version: sampleVersion, fileExtension: "mov"))
+        #expect(DriveThumbnails.supports(version: sampleVersion, fileExtension: "docx"))
+        #expect(DriveThumbnails.supports(version: sampleVersion, fileExtension: "xlsx"))
+        #expect(DriveThumbnails.supports(version: sampleVersion, fileExtension: "pptx"))
+        #expect(DriveThumbnails.supports(version: sampleVersion, fileExtension: "pages"))
+        #expect(DriveThumbnails.supports(version: sampleVersion, fileExtension: "numbers"))
+        #expect(DriveThumbnails.supports(version: sampleVersion, fileExtension: "key"))
+        #expect(!DriveThumbnails.supports(version: sampleVersion, fileExtension: "svg"))
+        #expect(!DriveThumbnails.supports(version: DriveVersion(size: 17 * 1024 * 1024, blocks: []), fileExtension: "pdf"))
+
+        let pdfData = try Self.makeTestPDFData(width: 400, height: 200)
+        let pdfURL = try folder.file("report.pdf", bytes: pdfData)
+        let pdfImported = try await DriveFiles.importItems([pdfURL], into: nil, catalog: DriveCatalog(), storage: folder.disk)
+        let pdfItem = try #require(pdfImported.catalog.items.values.first)
+
+        let loader = DriveThumbnails()
+        let pdfThumb = try await loader.image(pdfItem, from: folder.disk)
+        #expect(pdfThumb != nil)
+        #expect((pdfThumb?.width ?? 0) == 320)
+        #expect((pdfThumb?.height ?? 0) == 160)
+        #expect(await loader.hasCachedImage(for: pdfItem))
+
+        // Corrupted PDF must return nil cleanly without throwing.
+        let badPDFURL = try folder.file("broken.pdf", bytes: Data("not-a-pdf".utf8))
+        let badImported = try await DriveFiles.importItems([badPDFURL], into: nil, catalog: DriveCatalog(), storage: folder.disk)
+        let badItem = try #require(badImported.catalog.items.values.first)
+        #expect(try await loader.image(badItem, from: folder.disk) == nil)
+
+        // Video poster frame generation.
+        let mp4Data = try await Self.makeTestMP4Data(in: folder.root)
+        let mp4URL = try folder.file("clip.mp4", bytes: mp4Data)
+        let mp4Imported = try await DriveFiles.importItems([mp4URL], into: nil, catalog: DriveCatalog(), storage: folder.disk)
+        let mp4Item = try #require(mp4Imported.catalog.items.values.first)
+        let videoThumb = try await loader.image(mp4Item, from: folder.disk)
+        #expect(videoThumb != nil)
+        #expect((videoThumb?.width ?? 0) > 0)
+        #expect((videoThumb?.height ?? 0) > 0)
+    }
+
+    @Test func onlineOnlyThumbnailsDeduplicateCacheBoundConcurrencyAndCancelCleanly() async throws {
+        let storage = OnlineOnlyThumbnailStorage(delay: .milliseconds(40))
+        let pdfData = try Self.makeTestPDFData(width: 320, height: 240)
+        let key = DriveFormat.digest(pdfData)
+        await storage.seed(key: key, data: pdfData)
+
+        let versionA = DriveVersion(size: Int64(pdfData.count), blocks: [key])
+        let versionB = DriveVersion(size: Int64(pdfData.count), blocks: [key])
+        let itemA = DriveItem(name: "first.pdf", kind: .file, versions: [versionA])
+        let itemB = DriveItem(name: "copy.pdf", kind: .file, versions: [versionB])
+
+        let loader = DriveThumbnails(maxConcurrentFetches: 2)
+
+        // Concurrent requests for identical blocks deduplicate to a single storage read.
+        async let firstThumb = loader.image(itemA, from: storage)
+        async let secondThumb = loader.image(itemB, from: storage)
+        let (a, b) = try await (firstThumb, secondThumb)
+        #expect(a != nil && b != nil)
+        #expect(await storage.readCount == 1)
+
+        // Subsequent request hits the in-memory cache with zero additional storage reads.
+        let cached = try await loader.image(itemA, from: storage)
+        #expect(cached != nil)
+        #expect(await storage.readCount == 1)
+
+        // Bounded concurrency across 5 distinct versions never exceeds maxConcurrentFetches (2).
+        var distinctItems: [DriveItem] = []
+        for idx in 0..<5 {
+            let data = try Self.makeTestPDFData(width: CGFloat(200 + idx * 10), height: 150)
+            let blockKey = DriveFormat.digest(data)
+            await storage.seed(key: blockKey, data: data)
+            let ver = DriveVersion(size: Int64(data.count), blocks: [blockKey])
+            distinctItems.append(DriveItem(name: "doc-\(idx).pdf", kind: .file, versions: [ver]))
+        }
+        await storage.resetMetrics()
+        try await withThrowingTaskGroup(of: CGImage?.self) { group in
+            for item in distinctItems {
+                group.addTask { try await loader.image(item, from: storage) }
+            }
+            var renderedCount = 0
+            for try await img in group where img != nil {
+                renderedCount += 1
+            }
+            #expect(renderedCount == distinctItems.count)
+        }
+        #expect(await storage.maxConcurrent <= 2)
+
+        // Cancelling an in-flight request throws CancellationError and leaves slots healthy.
+        let slowStorage = OnlineOnlyThumbnailStorage(delay: .milliseconds(300))
+        let slowData = try Self.makeTestPDFData(width: 260, height: 180)
+        let slowKey = DriveFormat.digest(slowData)
+        await slowStorage.seed(key: slowKey, data: slowData)
+        let slowItem = DriveItem(name: "slow.pdf", kind: .file, versions: [DriveVersion(size: Int64(slowData.count), blocks: [slowKey])])
+        let cancelLoader = DriveThumbnails(maxConcurrentFetches: 1)
+        let cancelledTask = Task { try await cancelLoader.image(slowItem, from: slowStorage) }
+        try await Task.sleep(for: .milliseconds(25))
+        cancelledTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelledTask.value
+        }
+
+        // After cancellation, a fresh request succeeds immediately without deadlocking the slot.
+        let recovered = try await cancelLoader.image(itemA, from: storage)
+        #expect(recovered != nil)
+    }
+
+    private static func makeTestPDFData(width: CGFloat = 400, height: CGFloat = 200) throws -> Data {
+        let data = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: width, height: height)
+        guard let consumer = CGDataConsumer(data: data as CFMutableData),
+              let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            throw DriveError.invalidData
+        }
+        context.beginPDFPage(nil)
+        context.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1))
+        context.fill(CGRect(x: 20, y: 20, width: max(1, width - 40), height: max(1, height - 40)))
+        context.endPDFPage()
+        context.closePDF()
+        return data as Data
+    }
+
+    private static func makePixelBuffer(width: Int, height: Int, attributes: [String: Any]) throws -> CVPixelBuffer {
+        var pixelBuffer: CVPixelBuffer?
+        let status = CVPixelBufferCreate(
+            kCFAllocatorDefault, width, height,
+            kCVPixelFormatType_32BGRA, attributes as CFDictionary, &pixelBuffer
+        )
+        guard status == kCVReturnSuccess, let buffer = pixelBuffer else { throw DriveError.invalidData }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        if let base = CVPixelBufferGetBaseAddress(buffer) {
+            memset(base, 0x80, CVPixelBufferGetBytesPerRow(buffer) * height)
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        return buffer
+    }
+
+    private static func makeTestMP4Data(in directory: URL, width: Int = 160, height: Int = 90) async throws -> Data {
+        let url = directory.appendingPathComponent("fixture-\(UUID().uuidString).mp4")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height,
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        input.expectsMediaDataInRealTime = false
+        let attributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: input,
+            sourcePixelBufferAttributes: attributes
+        )
+        guard writer.canAdd(input) else { throw DriveError.invalidData }
+        writer.add(input)
+        guard writer.startWriting() else { throw writer.error ?? DriveError.invalidData }
+        writer.startSession(atSourceTime: .zero)
+
+        for frame in 0..<2 {
+            while !input.isReadyForMoreMediaData {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let buffer = try makePixelBuffer(width: width, height: height, attributes: attributes)
+            let time = CMTime(value: CMTimeValue(frame), timescale: 2)
+            guard adaptor.append(buffer, withPresentationTime: time) else {
+                throw writer.error ?? DriveError.invalidData
+            }
+        }
+        input.markAsFinished()
+        await writer.finishWriting()
+        guard writer.status == .completed else { throw writer.error ?? DriveError.invalidData }
+        return try Data(contentsOf: url)
+    }
+}
+
+private actor OnlineOnlyThumbnailStorage: DriveStorage {
+    private var blocksByKey: [String: Data] = [:]
+    private let delay: Duration
+    private(set) var readCount = 0
+    private var activeReads = 0
+    private(set) var maxConcurrent = 0
+
+    init(delay: Duration = .zero) {
+        self.delay = delay
+    }
+
+    func seed(key: String, data: Data) {
+        blocksByKey[key] = data
+    }
+
+    func resetMetrics() {
+        readCount = 0
+        activeReads = 0
+        maxConcurrent = 0
+    }
+
+    func get(_ block: DriveBlock) async throws -> Data {
+        try Task.checkCancellation()
+        readCount += 1
+        activeReads += 1
+        maxConcurrent = max(maxConcurrent, activeReads)
+        defer { activeReads -= 1 }
+        if delay > .zero {
+            try await Task.sleep(for: delay)
+        }
+        try Task.checkCancellation()
+        guard let data = blocksByKey[block.key] else { throw DriveError.invalidBlock }
+        return data
+    }
+
+    func load() async throws -> DriveCatalog { DriveCatalog() }
+
+    func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                progress: @escaping DriveProgress) async throws -> DriveCatalog {
+        catalog
     }
 }

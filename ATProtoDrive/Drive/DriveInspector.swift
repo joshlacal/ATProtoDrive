@@ -425,7 +425,7 @@ struct DriveItemDetails: View {
 
     @ViewBuilder
     private var previewStage: some View {
-        let supportsThumbnail = DriveThumbnails.supports(item) && (model.storage is DiskDriveStorage || model.offlineStatus != nil)
+        let supportsThumbnail = !model.vaultLocked && DriveThumbnails.supports(item)
         Button {
             if item.isFolder {
                 openFolder(item)

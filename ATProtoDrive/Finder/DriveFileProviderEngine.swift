@@ -1,8 +1,11 @@
+import AVFoundation
 import CoreGraphics
 import Darwin
 import FileProvider
 import Foundation
 import ImageIO
+import PDFKit
+import QuickLookThumbnailing
 import UniformTypeIdentifiers
 
 private struct ProgressBox: @unchecked Sendable {
@@ -90,16 +93,46 @@ actor DriveFileProviderEngine {
     private var backgroundSyncTask: Task<Void, Never>?
     private var backgroundSyncNeedsAnotherPass = false
     private var backgroundSyncForcePending = false
-    private static let supportedThumbnailTypes: Set<String> = [
-        UTType.png.identifier,
-        UTType.jpeg.identifier,
-        UTType.heic.identifier,
-        UTType.heif.identifier,
-        UTType.webP.identifier,
-        UTType.gif.identifier,
-        UTType.tiff.identifier,
-        UTType.bmp.identifier,
+    private let thumbnailCache = NSCache<NSString, NSData>()
+    private static let rasterThumbnailTypes: Set<String> = {
+        var types: Set<String> = [
+            UTType.png.identifier,
+            UTType.jpeg.identifier,
+            UTType.heic.identifier,
+            UTType.heif.identifier,
+            UTType.webP.identifier,
+            UTType.gif.identifier,
+            UTType.tiff.identifier,
+            UTType.bmp.identifier,
+        ]
+        if let avif = UTType(filenameExtension: "avif")?.identifier {
+            types.insert(avif)
+        }
+        return types
+    }()
+    private static let videoThumbnailTypes: Set<String> = {
+        var types: Set<String> = [
+            UTType.mpeg4Movie.identifier,
+            UTType.quickTimeMovie.identifier,
+            UTType.movie.identifier,
+            UTType.mpeg.identifier,
+            UTType.mpeg2Video.identifier,
+        ]
+        if let m4v = UTType(filenameExtension: "m4v")?.identifier {
+            types.insert(m4v)
+        }
+        return types
+    }()
+    private static let officeThumbnailExtensions: Set<String> = [
+        "doc", "docx", "key", "numbers", "pages", "ppt", "pptx", "xls", "xlsx"
     ]
+    private static let officeThumbnailTypes: Set<String> = Set(
+        officeThumbnailExtensions.compactMap { UTType(filenameExtension: $0)?.identifier }
+    )
+    static let supportedThumbnailTypes: Set<String> = rasterThumbnailTypes
+        .union([UTType.pdf.identifier])
+        .union(videoThumbnailTypes)
+        .union(officeThumbnailTypes)
     private static let maxThumbnailInputBytes = 16 * 1024 * 1024
 
     init(
@@ -118,6 +151,8 @@ actor DriveFileProviderEngine {
         self.configStore = configStore
         self.vaultStore = vaultStore
         self.onNotifyChange = onNotifyChange
+        thumbnailCache.countLimit = 160
+        thumbnailCache.totalCostLimit = 24 * 1024 * 1024
     }
 
     var accountDID: String? {
@@ -221,6 +256,7 @@ actor DriveFileProviderEngine {
         cachedRemoteStorage = nil
         remoteStorageLoadTask = nil
         remoteStorageGeneration &+= 1
+        thumbnailCache.removeAllObjects()
         if case .cloud(let did, _, _, _) = backend {
             await DriveSharedAuthClient.invalidateCachedStorage(for: did)
         }
@@ -1231,6 +1267,31 @@ actor DriveFileProviderEngine {
 
     // MARK: - Thumbnails
 
+    nonisolated static func supportsThumbnail(for contentType: UTType, fileExtension: String) -> Bool {
+        let ext = fileExtension.lowercased()
+        if supportedThumbnailTypes.contains(contentType.identifier) {
+            return true
+        }
+        if contentType.conforms(to: .pdf) || contentType.conforms(to: .movie) || contentType.conforms(to: .video) {
+            return true
+        }
+        return officeThumbnailExtensions.contains(ext)
+    }
+
+    private nonisolated static func thumbnailCacheKey(
+        for version: DriveVersion,
+        fileExtension: String,
+        maxPixel: Int
+    ) -> NSString {
+        let contentKey: String
+        if let blocks = version.blocks, !blocks.isEmpty {
+            contentKey = blocks.joined(separator: ",")
+        } else {
+            contentKey = version.id.uuidString
+        }
+        return "\(fileExtension.lowercased()):\(maxPixel):\(contentKey)" as NSString
+    }
+
     func fetchThumbnail(for identifier: NSFileProviderItemIdentifier, requestedSize: CGSize) async throws -> Data? {
         guard let uuid = UUID(uuidString: identifier.rawValue) else { return nil }
         let snapshot = try await loadLocalSnapshot()
@@ -1239,34 +1300,129 @@ actor DriveFileProviderEngine {
               let version = item.current,
               version.size > 0,
               version.size <= Self.maxThumbnailInputBytes,
-              Self.supportedThumbnailTypes.contains(item.contentType.identifier)
+              Self.supportsThumbnail(for: item.contentType, fileExtension: item.fileExtension)
         else { return nil }
 
-        // Finder asks for many of these at once, so they wait for the server's limit to end.
-        if case .cloud(_, let replica, _, _) = backend, limitEnds() != nil, await !replica.contains(version) {
-            throw NSFileProviderError(.serverUnreachable)
+        let maxPixel = max(64, min(512, Int(max(requestedSize.width, requestedSize.height).rounded())))
+        let cacheKey = Self.thumbnailCacheKey(for: version, fileExtension: item.fileExtension, maxPixel: maxPixel)
+        if let cached = thumbnailCache.object(forKey: cacheKey) {
+            return Data(referencing: cached)
         }
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-thumb-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-        let fetched = try await fetchContents(for: identifier, destinationDirectory: tempDir)
-        try Task.checkCancellation()
-        return Self.renderThumbnail(from: fetched.url, requestedSize: requestedSize)
+
+        let rendered: Data?
+        switch backend {
+        case .local(let disk):
+            if await disk.contains(version) {
+                let data = try await DriveFiles.read(version, from: disk, maximum: Self.maxThumbnailInputBytes)
+                try Task.checkCancellation()
+                rendered = try await Self.renderThumbnail(
+                    data: data,
+                    contentType: item.contentType,
+                    fileExtension: item.fileExtension,
+                    requestedSize: requestedSize
+                )
+            } else {
+                rendered = nil
+            }
+        case .cloud(_, let replica, _, _):
+            if await replica.contains(version) {
+                let data = try await DriveFiles.read(version, from: replica, maximum: Self.maxThumbnailInputBytes)
+                try Task.checkCancellation()
+                rendered = try await Self.renderThumbnail(
+                    data: data,
+                    contentType: item.contentType,
+                    fileExtension: item.fileExtension,
+                    requestedSize: requestedSize
+                )
+            } else {
+                // Finder asks for many of these at once, so they wait for the server's limit to end.
+                if limitEnds() != nil {
+                    throw NSFileProviderError(.serverUnreachable)
+                }
+                let tempDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("ATD-thumb-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: tempDir) }
+                let fetched = try await fetchContents(for: identifier, destinationDirectory: tempDir)
+                try Task.checkCancellation()
+                let renderURL: URL
+                let ext = item.fileExtension.lowercased()
+                if !ext.isEmpty && fetched.url.pathExtension.lowercased() != ext {
+                    let typedURL = tempDir.appendingPathComponent("source.\(ext)")
+                    try FileManager.default.moveItem(at: fetched.url, to: typedURL)
+                    renderURL = typedURL
+                } else {
+                    renderURL = fetched.url
+                }
+                rendered = try await Self.renderThumbnail(
+                    from: renderURL,
+                    contentType: item.contentType,
+                    fileExtension: ext,
+                    requestedSize: requestedSize
+                )
+            }
+        }
+
+        if let rendered {
+            thumbnailCache.setObject(rendered as NSData, forKey: cacheKey, cost: rendered.count)
+        }
+        return rendered
     }
 
-    private nonisolated static func renderThumbnail(from url: URL, requestedSize: CGSize) -> Data? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
-            return nil
-        }
+    private nonisolated static func renderThumbnail(
+        data: Data,
+        contentType: UTType,
+        fileExtension: String,
+        requestedSize: CGSize
+    ) async throws -> Data? {
+        try Task.checkCancellation()
         let maxPixel = max(64, min(512, Int(max(requestedSize.width, requestedSize.height).rounded())))
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-            kCGImageSourceShouldCacheImmediately: true,
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
-            return nil
+        let ext = fileExtension.lowercased()
+        let image: CGImage?
+        if rasterThumbnailTypes.contains(contentType.identifier) {
+            image = renderRasterThumbnail(data: data, maxPixel: maxPixel)
+        } else if contentType.conforms(to: .pdf) || ext == "pdf" {
+            image = renderPDFThumbnail(data: data, maxPixel: maxPixel)
+        } else if contentType.conforms(to: .movie) || contentType.conforms(to: .video) || videoThumbnailTypes.contains(contentType.identifier) {
+            image = try await withTemporaryFile(data: data, fileExtension: ext.isEmpty ? "mp4" : ext) { url in
+                try await renderVideoThumbnail(from: url, maxPixel: maxPixel)
+            }
+        } else if officeThumbnailTypes.contains(contentType.identifier) || officeThumbnailExtensions.contains(ext) {
+            image = try await withTemporaryFile(data: data, fileExtension: ext.isEmpty ? "dat" : ext) { url in
+                try await renderQuickLookThumbnail(from: url, maxPixel: maxPixel)
+            }
+        } else {
+            image = nil
         }
+        guard let image else { return nil }
+        return encodePNG(image)
+    }
+
+    private nonisolated static func renderThumbnail(
+        from url: URL,
+        contentType: UTType,
+        fileExtension: String,
+        requestedSize: CGSize
+    ) async throws -> Data? {
+        try Task.checkCancellation()
+        let maxPixel = max(64, min(512, Int(max(requestedSize.width, requestedSize.height).rounded())))
+        let ext = fileExtension.lowercased()
+        let image: CGImage?
+        if rasterThumbnailTypes.contains(contentType.identifier) {
+            image = renderRasterThumbnail(from: url, maxPixel: maxPixel)
+        } else if contentType.conforms(to: .pdf) || ext == "pdf" {
+            image = renderPDFThumbnail(from: url, maxPixel: maxPixel)
+        } else if contentType.conforms(to: .movie) || contentType.conforms(to: .video) || videoThumbnailTypes.contains(contentType.identifier) {
+            image = try await renderVideoThumbnail(from: url, maxPixel: maxPixel)
+        } else if officeThumbnailTypes.contains(contentType.identifier) || officeThumbnailExtensions.contains(ext) {
+            image = try await renderQuickLookThumbnail(from: url, maxPixel: maxPixel)
+        } else {
+            image = nil
+        }
+        guard let image else { return nil }
+        return encodePNG(image)
+    }
+
+    private nonisolated static func encodePNG(_ image: CGImage) -> Data? {
         let output = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else {
             return nil
@@ -1274,6 +1430,127 @@ actor DriveFileProviderEngine {
         CGImageDestinationAddImage(dest, image, nil)
         guard CGImageDestinationFinalize(dest) else { return nil }
         return output as Data
+    }
+
+    private nonisolated static func renderRasterThumbnail(data: Data, maxPixel: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        return rasterThumbnail(from: source, maxPixel: maxPixel)
+    }
+
+    private nonisolated static func renderRasterThumbnail(from url: URL, maxPixel: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+            return nil
+        }
+        return rasterThumbnail(from: source, maxPixel: maxPixel)
+    }
+
+    private nonisolated static func rasterThumbnail(from source: CGImageSource, maxPixel: Int) -> CGImage? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+
+    private nonisolated static func renderPDFThumbnail(data: Data, maxPixel: Int) -> CGImage? {
+        guard let document = PDFDocument(data: data) else { return nil }
+        return renderPDFThumbnail(document: document, maxPixel: maxPixel)
+    }
+
+    private nonisolated static func renderPDFThumbnail(from url: URL, maxPixel: Int) -> CGImage? {
+        guard let document = PDFDocument(url: url) else { return nil }
+        return renderPDFThumbnail(document: document, maxPixel: maxPixel)
+    }
+
+    private nonisolated static func renderPDFThumbnail(document: PDFDocument, maxPixel: Int) -> CGImage? {
+        guard !document.isLocked, let page = document.page(at: 0) else { return nil }
+        let pageRect = page.bounds(for: .mediaBox)
+        guard pageRect.width > 0, pageRect.height > 0 else { return nil }
+        let scale = min(CGFloat(maxPixel) / pageRect.width, CGFloat(maxPixel) / pageRect.height)
+        let width = max(1, Int((pageRect.width * scale).rounded()))
+        let height = max(1, Int((pageRect.height * scale).rounded()))
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.scaleBy(x: CGFloat(width) / pageRect.width, y: CGFloat(height) / pageRect.height)
+        context.translateBy(x: -pageRect.origin.x, y: -pageRect.origin.y)
+        page.draw(with: .mediaBox, to: context)
+        return context.makeImage()
+    }
+
+    private nonisolated static func withTemporaryFile<T>(
+        data: Data,
+        fileExtension: String,
+        body: (URL) async throws -> T
+    ) async throws -> T {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ATD-thumb-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let fileURL = tempDir.appendingPathComponent("source.\(fileExtension)")
+        try data.write(to: fileURL, options: .atomic)
+        return try await body(fileURL)
+    }
+
+    private nonisolated static func renderVideoThumbnail(from url: URL, maxPixel: Int) async throws -> CGImage? {
+        try Task.checkCancellation()
+        let asset = AVURLAsset(url: url)
+        let videoTracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
+        guard !videoTracks.isEmpty else { return nil }
+        try Task.checkCancellation()
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxPixel, height: maxPixel)
+        let duration = (try? await asset.load(.duration)) ?? .zero
+        let targetSeconds: Double = if duration.isNumeric && duration.seconds.isFinite && duration.seconds > 0 {
+            min(1.0, duration.seconds * 0.1)
+        } else {
+            0
+        }
+        let targetTime = CMTime(seconds: targetSeconds, preferredTimescale: 600)
+        do {
+            let (image, _) = try await generator.image(at: targetTime)
+            return image
+        } catch {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            guard targetSeconds > 0 else { return nil }
+            do {
+                let (image, _) = try await generator.image(at: .zero)
+                return image
+            } catch {
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                return nil
+            }
+        }
+    }
+
+    private nonisolated static func renderQuickLookThumbnail(from url: URL, maxPixel: Int) async throws -> CGImage? {
+        try Task.checkCancellation()
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: CGSize(width: maxPixel, height: maxPixel),
+            scale: 1.0,
+            representationTypes: .thumbnail
+        )
+        do {
+            let representation = try await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)
+            return representation.cgImage
+        } catch {
+            if Task.isCancelled || error is CancellationError { throw CancellationError() }
+            return nil
+        }
     }
 
     /// Fetches thumbnails for `itemIdentifiers` with bounded concurrency, invoking

@@ -121,4 +121,32 @@ struct DriveFinderUpdateTests {
         let backup = try await DriveFiles.finderSnapshot([left, right])
         #expect(backup.0.items.count == 2)
     }
+
+    @Test func uploadNoticeGatesPlaintextWarningOnEncryptionState() {
+        // Local (On My Mac) shows no cloud upload warning.
+        #expect(DriveUploadNotice.filePickerMessage(isCloud: false, isEncrypted: false) == nil)
+        #expect(DriveUploadNotice.filePickerMessage(isCloud: false, isEncrypted: true) == nil)
+        #expect(DriveUploadNotice.finderUpdateNotice(isCloud: false, isEncrypted: false) == nil)
+        #expect(DriveUploadNotice.finderUpdateNotice(isCloud: false, isEncrypted: true) == nil)
+
+        // Unencrypted cloud account displays plaintext server-readable warnings.
+        let unencryptedPicker = DriveUploadNotice.filePickerMessage(isCloud: true, isEncrypted: false)
+        #expect(unencryptedPicker == "The server can read these files. Uploaded folders include hidden files. Use Backups to encrypt a folder before uploading.")
+        let unencryptedFinder = DriveUploadNotice.finderUpdateNotice(isCloud: true, isEncrypted: false)
+        #expect(unencryptedFinder == DriveUploadNotice(
+            message: "Your server can read the files you upload. Check hidden files before continuing.",
+            systemImage: "icloud"
+        ))
+
+        // Encrypted cloud account never claims the server can read uploaded files.
+        let encryptedPicker = DriveUploadNotice.filePickerMessage(isCloud: true, isEncrypted: true)
+        #expect(encryptedPicker == "Files are encrypted before upload. Uploaded folders include hidden files.")
+        #expect(encryptedPicker?.localizedCaseInsensitiveContains("server can read") == false)
+        let encryptedFinder = DriveUploadNotice.finderUpdateNotice(isCloud: true, isEncrypted: true)
+        #expect(encryptedFinder == DriveUploadNotice(
+            message: "Files are encrypted before upload. Check hidden files before continuing.",
+            systemImage: "lock.shield"
+        ))
+        #expect(encryptedFinder?.message.localizedCaseInsensitiveContains("server can read") == false)
+    }
 }

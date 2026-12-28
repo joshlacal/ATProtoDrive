@@ -27,6 +27,33 @@ enum DrivePanels {
     }
 }
 
+struct DriveUploadNotice: Equatable, Sendable {
+    let message: String
+    let systemImage: String
+
+    static func filePickerMessage(isCloud: Bool, isEncrypted: Bool) -> String? {
+        guard isCloud else { return nil }
+        if isEncrypted {
+            return "Files are encrypted before upload. Uploaded folders include hidden files."
+        }
+        return "The server can read these files. Uploaded folders include hidden files. Use Backups to encrypt a folder before uploading."
+    }
+
+    static func finderUpdateNotice(isCloud: Bool, isEncrypted: Bool) -> DriveUploadNotice? {
+        guard isCloud else { return nil }
+        if isEncrypted {
+            return DriveUploadNotice(
+                message: "Files are encrypted before upload. Check hidden files before continuing.",
+                systemImage: "lock.shield"
+            )
+        }
+        return DriveUploadNotice(
+            message: "Your server can read the files you upload. Check hidden files before continuing.",
+            systemImage: "icloud"
+        )
+    }
+}
+
 extension DriveWorkspace {
     func chooseFiles(replacing id: UUID? = nil, compare: Bool = false) {
         let panel = NSOpenPanel()
@@ -40,8 +67,8 @@ extension DriveWorkspace {
             panel.message = "Select the same files or folders you brought into this folder earlier. You can review changes, including hidden files, before applying them."
         } else if let id, let item = model.catalog.items[id] {
             panel.message = "Choose the new contents of “\(item.name)”. The original version will be kept."
-        } else if model.account != nil {
-            panel.message = "The server can read these files. Uploaded folders include hidden files. Use Backups to encrypt a folder before uploading."
+        } else if let message = DriveUploadNotice.filePickerMessage(isCloud: model.account != nil, isEncrypted: model.isEncrypted) {
+            panel.message = message
         }
         guard panel.runModal() == .OK else { return }
         if compare { model.compareFinderFiles(panel.urls) }
