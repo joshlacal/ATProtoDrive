@@ -729,4 +729,169 @@ struct PublicBrowserPresentationTests {
         )
         #expect(refreshed.isEmpty)
     }
+
+    @Test("shared ISO-8601 parser handles fractional, standard, and invalid timestamps consistently")
+    func sharedISO8601DateParsing() {
+        let fractional = RecordTimestampProjection.parseDate(from: "2026-08-23T12:34:56.789Z")
+        let standard = RecordTimestampProjection.parseDate(from: "2026-08-23T12:34:56Z")
+        let offset = RecordTimestampProjection.parseDate(from: "2026-08-23T14:34:56+02:00")
+        let invalid = RecordTimestampProjection.parseDate(from: "not-a-timestamp")
+
+        #expect(fractional != nil)
+        #expect(standard != nil)
+        #expect(offset == standard)
+        #expect(invalid == nil)
+        // Repeated calls through the shared parser return identical timestamps
+        #expect(RecordTimestampProjection.parseDate(from: "2026-08-23T12:34:56.789Z") == fractional)
+        #expect(RecordTimestampProjection.parseDate(from: "2026-08-23T12:34:56Z") == standard)
+    }
+
+    @Test("precomputed item search matching preserves all text and token semantics")
+    func precomputedItemSearchMatching() {
+        let repo = ResolvedRepository(
+            did: ResolvedRepository.fixture.did,
+            handle: ResolvedRepository.fixture.handle,
+            pdsURL: ResolvedRepository.fixture.pdsURL,
+            connectedAccountDID: ResolvedRepository.fixture.did
+        )
+        let post = RecordRow.fixture(
+            uri: "at://\(repo.did)/app.bsky.feed.post/one",
+            collection: "app.bsky.feed.post",
+            rkey: "one",
+            cid: "bafyPOST1",
+            json: #"{"text":"ATProto Drive Search","createdAt":"2026-08-23T10:00:00Z"}"#
+        )
+        let profile = RecordRow.fixture(
+            uri: "at://\(repo.did)/app.bsky.actor.profile/self",
+            collection: "app.bsky.actor.profile",
+            rkey: "self",
+            cid: "bafyPROF1",
+            json: #"{"displayName":"Drive Profile"}"#
+        )
+        let items = [post, profile].map { PublicRecordItem(record: $0, repository: repo) }
+
+        let query = SearchQuery(
+            text: "  DRIVE  ",
+            tokens: [
+                .collection("app.bsky.feed.post"),
+                .owner(repo.did),
+                .source("public"),
+                .kind("record"),
+                .account(repo.did)
+            ]
+        )
+        #expect(items.filter { query.matches(item: $0, repository: repo) } == [items[0]])
+        #expect(PublicRecordPresentation.surface(items: items, repository: repo, query: query) == .rows([items[0]]))
+
+        let missingQuery = SearchQuery(text: "nonexistent")
+        #expect(PublicRecordPresentation.surface(items: items, repository: repo, query: missingQuery) == .noMatches)
+        #expect(PublicRecordPresentation.surface(items: [], repository: repo, query: SearchQuery()) == .emptyCollection)
+    }
+
+    @Test("selection pruning with prebuilt items preserves cross-collection references and prunes stale CIDs")
+    func selectionPruningWithPrebuiltItems() {
+        let repo = ResolvedRepository.fixture
+        let r1Old = RecordRow.fixture(uri: "at://\(repo.did)/app.test/1", collection: "app.test", rkey: "1", cid: "cid-old")
+        let r1New = RecordRow.fixture(uri: "at://\(repo.did)/app.test/1", collection: "app.test", rkey: "1", cid: "cid-new")
+        let r2 = RecordRow.fixture(uri: "at://\(repo.did)/app.test/2", collection: "app.test", rkey: "2", cid: "cid-2")
+        let otherCollection = RecordRow.fixture(uri: "at://\(repo.did)/app.other/9", collection: "app.other", rkey: "9", cid: "cid-9")
+
+        let item1Old = PublicRecordItem(record: r1Old, repository: repo)
+        let item1New = PublicRecordItem(record: r1New, repository: repo)
+        let item2 = PublicRecordItem(record: r2, repository: repo)
+        let otherItem = PublicRecordItem(record: otherCollection, repository: repo)
+
+        let currentRefs: [String: ResourceReference] = [
+            item1Old.id: item1Old.reference,
+            item2.id: item2.reference,
+            otherItem.id: otherItem.reference
+        ]
+
+        let prunedByItems = PublicRecordPresentation.prunedSelection(
+            currentSelectedReferences: currentRefs,
+            refreshedItems: [item1New, item2],
+            repository: repo,
+            collection: "app.test"
+        )
+        let prunedByRows = PublicRecordPresentation.prunedSelection(
+            currentSelectedReferences: currentRefs,
+            refreshedRows: [r1New, r2],
+            repository: repo,
+            collection: "app.test"
+        )
+
+        #expect(prunedByItems == [item2.reference, otherItem.reference])
+        #expect(prunedByRows == prunedByItems)
+    }
+
+    @MainActor
+    @Test("PublicRecordTableCache reuses snapshot on unrelated reads and avoids re-filtering on sort-only changes")
+    func tableSnapshotCacheReuseAndInvalidation() async {
+        let repo = ResolvedRepository.fixture
+        let r1 = RecordRow.fixture(
+            uri: "at://\(repo.did)/app.test/1",
+            collection: "app.test",
+            rkey: "b",
+            cid: "cid-1",
+            json: #"{"updatedAt":"2026-08-24T10:00:00Z","createdAt":"2026-08-23T10:00:00Z"}"#
+        )
+        let r2 = RecordRow.fixture(
+            uri: "at://\(repo.did)/app.test/2",
+            collection: "app.test",
+            rkey: "a",
+            cid: "cid-2",
+            json: #"{"createdAt":"2026-08-23T12:00:00Z"}"#
+        )
+        let r3 = RecordRow.fixture(
+            uri: "at://\(repo.did)/app.test/3",
+            collection: "app.test",
+            rkey: "c",
+            cid: "cid-3",
+            json: #"{"archivedAt":"2026-08-25T08:00:00Z"}"#
+        )
+        let service = ScriptedPublicRepositoryService(pages: [
+            nil: .init(records: [r1, r2], cursor: "p2"),
+            "p2": .init(records: [r3], cursor: nil)
+        ])
+        let store = PublicRecordStore(service: service, repository: repo, collection: "app.test")
+        await store.loadFirstPage()
+
+        let cache = PublicRecordTableCache()
+        let query = SearchQuery()
+        let rkeyAsc = BrowserSort(field: "rkey", ascending: true)
+
+        let first = cache.snapshot(store: store, query: query, sort: rkeyAsc)
+        #expect(cache.filterEvaluationCount == 1)
+        #expect(cache.sortEvaluationCount == 1)
+        #expect(first.sortedItems.map(\.record.rkey) == ["a", "b"])
+        #expect(first.timestampColumns == ["createdAt", "updatedAt"])
+
+        // Second read with identical inputs (e.g. unrelated state update) hits cache with zero work
+        let cached = cache.snapshot(store: store, query: query, sort: rkeyAsc)
+        #expect(cached == first)
+        #expect(cache.filterEvaluationCount == 1)
+        #expect(cache.sortEvaluationCount == 1)
+
+        // Sort-only change re-sorts without re-filtering or recomputing timestamp columns
+        let createdDesc = BrowserSort(field: "createdAt", ascending: false)
+        let resorted = cache.snapshot(store: store, query: query, sort: createdDesc)
+        #expect(cache.filterEvaluationCount == 1)
+        #expect(cache.sortEvaluationCount == 2)
+        #expect(resorted.sortedItems.map(\.record.uri) == [r2.uri, r1.uri])
+        #expect(resorted.timestampColumns == ["createdAt", "updatedAt"])
+
+        // Query change triggers one filter and one sort evaluation
+        let filtered = cache.snapshot(store: store, query: SearchQuery(text: "updatedat"), sort: createdDesc)
+        #expect(cache.filterEvaluationCount == 2)
+        #expect(cache.sortEvaluationCount == 3)
+        #expect(filtered.sortedItems.map(\.record.uri) == [r1.uri])
+
+        // Loading another page advances itemsRevision and refreshes snapshot and timestamp columns
+        await store.loadNextPage()
+        let afterPage2 = cache.snapshot(store: store, query: SearchQuery(), sort: rkeyAsc)
+        #expect(cache.filterEvaluationCount == 3)
+        #expect(cache.sortEvaluationCount == 4)
+        #expect(afterPage2.sortedItems.map(\.record.rkey) == ["a", "b", "c"])
+        #expect(afterPage2.timestampColumns == ["archivedAt", "createdAt", "updatedAt"])
+    }
 }
