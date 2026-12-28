@@ -30,17 +30,43 @@ enum DriveSharedContainer {
         return first
     }
 
-    static func isTestingOrFixtureEnvironment() -> Bool {
-        let env = ProcessInfo.processInfo.environment
-        if env["XCTestConfigurationFilePath"] != nil || env["XCTestSessionIdentifier"] != nil {
-            return true
-        }
+    static func isTestingEnvironment() -> Bool {
         #if DEBUG
-        if env["ATPROTODRIVE_FIXTURE_MODE"] == "public-browser" || env["ATPROTODRIVE_FIXTURE_MODE"] == "drive" {
+        return isTestingEnvironment(environment: ProcessInfo.processInfo.environment)
+        #else
+        return false
+        #endif
+    }
+
+    static func isTestingEnvironment(environment: [String: String]) -> Bool {
+        #if DEBUG
+        return environment["XCTestConfigurationFilePath"] != nil
+            || environment["XCTestSessionIdentifier"] != nil
+        #else
+        _ = environment
+        return false
+        #endif
+    }
+
+    static func isTestingOrFixtureEnvironment() -> Bool {
+        #if DEBUG
+        return isTestingOrFixtureEnvironment(environment: ProcessInfo.processInfo.environment)
+        #else
+        return false
+        #endif
+    }
+
+    static func isTestingOrFixtureEnvironment(environment: [String: String]) -> Bool {
+        #if DEBUG
+        if isTestingEnvironment(environment: environment) {
             return true
         }
-        #endif
+        return environment["ATPROTODRIVE_FIXTURE_MODE"] == "public-browser"
+            || environment["ATPROTODRIVE_FIXTURE_MODE"] == "drive"
+        #else
+        _ = environment
         return false
+        #endif
     }
 
     static func sharedRootURL() -> URL {
