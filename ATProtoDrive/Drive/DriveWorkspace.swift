@@ -341,7 +341,7 @@ struct DriveWorkspace: View {
                     if let problem = model.problem { banner(problem, failed: true) { model.problem = nil } }
                     if model.rolledBack { repairBanner }
                     if let result = model.hiddenResult {
-                        banner(result.title(in: model.catalog, root: location), failed: false, result: result.target) {
+                        banner(result.title(in: model.catalogIndex, root: location), failed: false, result: result.target) {
                             model.dismissResult()
                         }
                     } else if let notice = model.notice {
@@ -863,7 +863,7 @@ struct DriveWorkspace: View {
                 }
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                    TextField(searchPrompt, text: $model.query.search)
+                    TextField(searchPrompt, text: $model.searchText)
                         .textFieldStyle(.plain).focused($searching)
                         .accessibilityHint("Press Down Arrow to select the first result.")
                         .onKeyPress(.downArrow, phases: .down) { press in
@@ -877,9 +877,9 @@ struct DriveWorkspace: View {
                             filesFocused = true
                             return .handled
                         }
-                        .onExitCommand { model.query.search = ""; searching = false }
-                    if !model.query.search.isEmpty {
-                        Button("Clear", systemImage: "xmark.circle.fill") { model.query.search = "" }
+                        .onExitCommand { model.clearSearch(); searching = false }
+                    if !model.searchText.isEmpty {
+                        Button("Clear", systemImage: "xmark.circle.fill") { model.clearSearch() }
                             .labelStyle(.iconOnly).buttonStyle(.plain).foregroundStyle(.secondary)
                     }
                 }
@@ -1028,7 +1028,7 @@ struct DriveWorkspace: View {
                 Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                 Text(model.query.section.rawValue).fontWeight(.medium)
             } else if let folder = model.query.folder.flatMap({ model.catalog.items[$0] }) {
-                let chain = model.catalog.ancestors(of: folder)
+                let chain = model.catalogIndex.ancestors(of: folder)
                 if chain.count > 2 {
                     Menu("…") {
                         ForEach(chain.dropLast(2)) { parent in Button(parent.name) { followBreadcrumb(parent.id) } }
@@ -1308,7 +1308,7 @@ struct DriveFolderPrompt: View {
 
     private var currentPath: String {
         guard let folder = model.query.folder.flatMap({ model.catalog.items[$0] }) else { return "/" }
-        return "/" + (model.catalog.ancestors(of: folder) + [folder]).map(\.name).joined(separator: "/")
+        return "/" + (model.catalogIndex.ancestors(of: folder) + [folder]).map(\.name).joined(separator: "/")
     }
 
     var body: some View {
