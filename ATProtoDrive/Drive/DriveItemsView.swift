@@ -330,11 +330,6 @@ struct DriveDrag: Codable, Transferable, Sendable {
     }
 }
 
-extension Color {
-    static let driveAccentBlue = Color(red: 10.0 / 255.0, green: 132.0 / 255.0, blue: 1.0)
-    static let driveStarGold = Color(red: 1.0, green: 214.0 / 255.0, blue: 10.0 / 255.0)
-}
-
 enum DriveMarqueeSelection {
     static func rect(from start: CGPoint, to current: CGPoint) -> CGRect {
         CGRect(
@@ -388,7 +383,7 @@ struct DriveInlineNameField: View {
             .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 4))
             .overlay(
                 RoundedRectangle(cornerRadius: 4)
-                    .strokeBorder(Color.driveAccentBlue, lineWidth: 1.5)
+                    .strokeBorder(DriveTheme.systemAccent, lineWidth: 1.5)
             )
             .focused($isFocused)
             .onAppear {
@@ -439,7 +434,7 @@ struct DriveStarButton: View {
             Button(action: action) {
                 Image(systemName: starred ? "star.fill" : "star")
                     .font(font)
-                    .foregroundStyle(starred ? Color.driveStarGold : Color.secondary.opacity(isButtonHovered ? 0.9 : 0.55))
+                    .foregroundStyle(starred ? DriveTheme.starGold : Color.secondary.opacity(isButtonHovered ? 0.9 : 0.55))
                     .opacity(starred || showOutline ? 1 : 0)
                     .frame(width: 20, height: 20)
                     .contentShape(.rect)
@@ -451,7 +446,7 @@ struct DriveStarButton: View {
         } else if starred {
             Image(systemName: "star.fill")
                 .font(font)
-                .foregroundStyle(Color.driveStarGold)
+                .foregroundStyle(DriveTheme.starGold)
                 .accessibilityLabel("Starred")
         }
     }
@@ -532,7 +527,7 @@ extension DriveBrowser {
     }
 
     func selectFirstSearchResult() -> UUID? {
-        guard acceptsFileCommands, !query.term.isEmpty, let item = visible.first else { return nil }
+        guard acceptsFileCommands, !isSearching, !query.term.isEmpty, let item = visible.first else { return nil }
         selection = [item.id]
         return item.id
     }
@@ -648,7 +643,7 @@ extension DriveWorkspace {
                 )
             }.width(min: 145, ideal: 210)
             TableColumn("Kind", sortUsing: DriveOrder(field: .kind)) { item in
-                let label = item.typeLabel
+                let label = model.catalogIndex.typeLabel(for: item)
                 ViewThatFits(in: .horizontal) {
                     Text(verbatim: label).fixedSize()
                     Text(verbatim: item.compactKindLabel)
@@ -742,9 +737,8 @@ extension DriveWorkspace {
     }
 
     private func path(for item: DriveItem) -> String {
-        let parent = model.catalog.ancestors(of: item).map(\.name).joined(separator: "  ›  ")
         let root = model.teamDrive?.displayTitle ?? (model.readOnly ? "Shared copy" : model.account == nil ? "On My Mac" : "My Drive")
-        return parent.isEmpty ? root : parent
+        return model.catalogIndex.locationPath(for: item, root: root)
     }
 
     private var emptyView: some View {
@@ -780,14 +774,28 @@ extension DriveWorkspace {
                 if model.query.hasFilters {
                     Button("Clear Filters") { model.query.clearFilters() }
                 } else {
-                    Button("Clear Search") { model.query.search = "" }
+                    Button("Clear Search") { model.clearSearch() }
                 }
             } else if model.canAdd {
-                HStack {
-                    Button(model.account == nil ? "Choose Files…" : "Upload Files…") { chooseFiles() }.buttonStyle(.borderedProminent)
-                    Button("New Folder…") { model.dialog = .newFolder }
-                    if model.account == nil && model.query.folder == nil {
-                        Button("Restore Backup…") { model.dialog = .recover }
+                let showAccountSignIn = model.account == nil && model.query.folder == nil && model.query.section == .files && accounts.accounts.isEmpty
+                VStack(spacing: 10) {
+                    if showAccountSignIn {
+                        Button("Sign In to ATProto Account") {
+                            session.isAddAccountSheetPresented = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    HStack {
+                        if showAccountSignIn {
+                            Button("Choose Files…") { chooseFiles() }
+                        } else {
+                            Button(model.account == nil ? "Choose Files…" : "Upload Files…") { chooseFiles() }
+                                .buttonStyle(.borderedProminent)
+                        }
+                        Button("New Folder…") { model.dialog = .newFolder }
+                        if model.account == nil && model.query.folder == nil {
+                            Button("Restore Backup…") { model.dialog = .recover }
+                        }
                     }
                 }
             }
@@ -814,16 +822,22 @@ extension DriveWorkspace {
                 Spacer()
                 if model.account != nil && !model.readOnly {
                     Button {
-                        model.dialog = .encryption
+                        if model.activeLens == .vault {
+                            model.closeLens()
+                        } else {
+                            model.openLens(.vault)
+                        }
                     } label: {
                         if model.isEncrypted {
                             Label("Encrypted", systemImage: "lock.shield.fill")
-                                .foregroundStyle(.green)
+                                .foregroundStyle(model.activeLens == .vault ? Color.accentColor : Color.green)
                         } else {
                             Label("Encrypt…", systemImage: "lock.open")
+                                .foregroundStyle(model.activeLens == .vault ? Color.accentColor : Color.secondary)
                         }
                     }
                     .buttonStyle(.link)
+                    .accessibilityAddTraits(model.activeLens == .vault ? [.isSelected] : [])
                     .help(model.isEncrypted ? "Labyrinth end-to-end encryption is active for My Drive" : "Encrypt My Drive end-to-end with Labyrinth")
                     Divider().frame(height: 14)
                     if model.offlineConflict {
@@ -837,16 +851,35 @@ extension DriveWorkspace {
                         }
                         .buttonStyle(.link)
                     } else if let status = model.offlineStatus {
-                        Button(status.pending ? "Changes pending" : "Available offline", systemImage: status.pending ? "icloud.and.arrow.up" : "checkmark.icloud") {
-                            model.dialog = .offline
+                        Button {
+                            if model.activeLens == .offlineSync {
+                                model.closeLens()
+                            } else {
+                                model.openLens(.offlineSync)
+                            }
+                        } label: {
+                            Label(status.pending ? "Changes pending" : "Available offline",
+                                  systemImage: status.pending ? "icloud.and.arrow.up" : "checkmark.icloud")
+                                .foregroundStyle(model.activeLens == .offlineSync ? Color.accentColor : Color.secondary)
                         }
                         .help("Last synced " + status.lastSync.formatted())
                         .buttonStyle(.link)
+                        .accessibilityAddTraits(model.activeLens == .offlineSync ? [.isSelected] : [])
                         Button("Sync Now", systemImage: "arrow.triangle.2.circlepath") { model.sync() }
                             .labelStyle(.iconOnly).buttonStyle(.borderless).help("Sync My Drive")
                     } else {
-                        Button("Keep Offline…", systemImage: "icloud.and.arrow.down") { model.dialog = .offline }
-                            .buttonStyle(.link)
+                        Button {
+                            if model.activeLens == .offlineSync {
+                                model.closeLens()
+                            } else {
+                                model.openLens(.offlineSync)
+                            }
+                        } label: {
+                            Label("Keep Offline…", systemImage: "icloud.and.arrow.down")
+                                .foregroundStyle(model.activeLens == .offlineSync ? Color.accentColor : Color.secondary)
+                        }
+                        .buttonStyle(.link)
+                        .accessibilityAddTraits(model.activeLens == .offlineSync ? [.isSelected] : [])
                     }
                     Divider().frame(height: 14)
                 }
@@ -923,10 +956,10 @@ private struct DriveDropTargetModifier: ViewModifier {
             .overlay {
                 if isFolderDropHighlighted {
                     RoundedRectangle(cornerRadius: cornerRadius)
-                        .fill(Color.driveAccentBlue.opacity(0.12))
+                        .fill(DriveTheme.dropTargetFill)
                         .overlay(
                             RoundedRectangle(cornerRadius: cornerRadius)
-                                .strokeBorder(Color.driveAccentBlue, lineWidth: 2)
+                                .strokeBorder(DriveTheme.systemAccent, lineWidth: 2)
                         )
                         .allowsHitTesting(false)
                 }
@@ -1076,8 +1109,8 @@ private struct DriveGridTileView<ContextMenuContent: View>: View {
         }
         .frame(maxWidth: .infinity)
         .padding(12)
-        .background(selected ? Color.driveAccentBlue.opacity(0.14) : Color.secondary.opacity(0.06), in: .rect(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(selected ? Color.driveAccentBlue : Color.clear))
+        .background(selected ? DriveTheme.selectionFill : DriveTheme.subtleSurfaceFill, in: .rect(cornerRadius: DriveTheme.Radius.tile))
+        .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.tile).strokeBorder(selected ? DriveTheme.systemAccent : Color.clear))
         .contentShape(.rect)
         .onHover { isHovered = $0 }
         .onTapGesture(count: 2) {
@@ -1175,10 +1208,10 @@ private struct DriveGridCanvasView<ContextMenuContent: View>: View {
 
                         if let rect = marqueeRect {
                             Rectangle()
-                                .fill(Color.driveAccentBlue.opacity(0.16))
+                                .fill(DriveTheme.marqueeFill)
                                 .overlay(
                                     Rectangle()
-                                        .strokeBorder(Color.driveAccentBlue, lineWidth: 1)
+                                        .strokeBorder(DriveTheme.systemAccent, lineWidth: 1)
                                 )
                                 .frame(width: rect.width, height: rect.height)
                                 .offset(x: rect.minX, y: rect.minY)

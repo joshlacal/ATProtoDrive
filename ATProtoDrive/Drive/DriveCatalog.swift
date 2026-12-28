@@ -13,6 +13,12 @@ enum DriveError: LocalizedError, Equatable {
     case paused(until: Date)
     case expansionLimitExceeded, previewTooLarge
     case insufficientDiskSpace(required: Int64, available: Int64)
+    case sharingIdentityRequired
+    case recipientSharingNotEnabled(did: String)
+    case sharingKeyChanged(did: String)
+    case tooManyEditors
+    case folderKeyOmitted
+    case memberRemovalIncomplete
 
     var errorDescription: String? {
         switch self {
@@ -38,7 +44,7 @@ enum DriveError: LocalizedError, Equatable {
         case .invalidCode: "Enter the 40-character offline recovery code that came with this backup."
         case .unsupportedArchive: "Choose an ATProtoDrive encrypted backup in a supported format."
         case .noSelection: "Select a file or folder first."
-        case .unsupportedServer: "Your server could not complete this Space request. Check its Spaces support and your account permissions."
+        case .unsupportedServer: "Your account server could not complete this Space request. My Drive requires an AT Protocol Spaces host (#atproto_space_host and #atproto_kem) and Space permissions."
         case .offlineConflict: "This Mac and the server have conflicting changes. Both copies are intact."
         case .syncInProgress: "Another window is syncing this drive. Try again when it finishes."
         case .pendingChanges: "Sync your changes or preserve them in On My Mac before removing the offline copy."
@@ -53,6 +59,18 @@ enum DriveError: LocalizedError, Equatable {
         case .previewTooLarge: "This file is too large for Quick Look preview. Save it to Finder to open it."
         case .insufficientDiskSpace(let required, let available):
             "Not enough free space at the destination. At least \(ByteCountFormatter.string(fromByteCount: required, countStyle: .file)) is required, but only \(ByteCountFormatter.string(fromByteCount: available, countStyle: .file)) is available."
+        case .sharingIdentityRequired:
+            "Enable your Labyrinth sharing identity before creating or joining encrypted shared folders."
+        case .recipientSharingNotEnabled(let did):
+            "\(did) has not enabled ATProtoDrive sharing yet. Ask them to turn on sharing in ATProtoDrive, or use Share a Copy for a static snapshot."
+        case .sharingKeyChanged(let did):
+            "The sharing key for \(did) has changed since you last shared with them. Verify their safety number and confirm the new key before sharing."
+        case .tooManyEditors:
+            "A shared folder supports at most 20 editors and 100 members total."
+        case .folderKeyOmitted:
+            "Another editor has seen a newer folder key than the host returned. Drive stopped writing to protect your files."
+        case .memberRemovalIncomplete:
+            "Some files from the removed editor could not be copied yet. Drive will retry automatically."
         }
     }
 
@@ -168,7 +186,7 @@ struct DriveBlock: Sendable {
 }
 
 struct DriveItem: Codable, Hashable, Identifiable, Sendable {
-    enum Kind: String, Codable, Sendable { case file, folder }
+    enum Kind: String, Codable, Sendable { case file, folder, shared }
 
     let id: UUID
     var parent: UUID?
@@ -179,9 +197,10 @@ struct DriveItem: Codable, Hashable, Identifiable, Sendable {
     var starred: Bool
     var trashedAt: Date?
     var versions: [DriveVersion]
+    var sharedMount: DriveSharedMount?
 
     init(id: UUID = UUID(), parent: UUID? = nil, name: String, kind: Kind,
-         date: Date = Date(), versions: [DriveVersion] = []) {
+         date: Date = Date(), versions: [DriveVersion] = [], sharedMount: DriveSharedMount? = nil) {
         self.id = id
         self.parent = parent
         self.name = name
@@ -190,6 +209,7 @@ struct DriveItem: Codable, Hashable, Identifiable, Sendable {
         self.modified = date
         self.starred = false
         self.versions = versions
+        self.sharedMount = sharedMount
     }
 
     /// Pending restores from older clients can point to other pending restores. Resolve each
@@ -222,7 +242,8 @@ struct DriveItem: Codable, Hashable, Identifiable, Sendable {
         return item
     }
 
-    var isFolder: Bool { kind == .folder }
+    var isFolder: Bool { kind == .folder || kind == .shared }
+    var isSharedFolder: Bool { kind == .shared }
     var current: DriveVersion? { versions.last }
     var fileExtension: String { (name as NSString).pathExtension.lowercased() }
     var contentType: UTType {
@@ -230,6 +251,7 @@ struct DriveItem: Codable, Hashable, Identifiable, Sendable {
     }
 
     var typeLabel: String {
+        if kind == .shared { return "Shared Folder" }
         if isFolder { return "Folder" }
         if contentType == .data || contentType.isDynamic { return fileExtension.isEmpty ? "File" : "\(fileExtension.uppercased()) file" }
         return contentType.localizedDescription ?? "File"

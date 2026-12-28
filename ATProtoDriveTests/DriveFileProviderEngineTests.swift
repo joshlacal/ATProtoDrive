@@ -492,6 +492,190 @@ struct DriveFileProviderEngineTests {
         #expect(try manyAnchor.encoded().count < 500)
     }
 
+    @Test func stageFileContentPipelinesDeduplicatesPreservesOrderAndPropagatesCancellation() async throws {
+        final class ProgressRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Int64] = []
+            func record(_ value: Int64) { lock.withLock { values.append(value) } }
+            var recorded: [Int64] { lock.withLock { values } }
+        }
+
+        actor TrackedStageStorage: DriveBlockStorage {
+            private let inner: DiskDriveStorage
+            private var delay: Duration = .milliseconds(25)
+            private var activePuts = 0
+            private var peakPuts = 0
+            private var putCount = 0
+            private var waitTarget = 0
+            private var waitContinuation: CheckedContinuation<Void, Never>?
+
+            init(inner: DiskDriveStorage) { self.inner = inner }
+
+            func setDelay(_ delay: Duration) { self.delay = delay }
+            func resetStats() { activePuts = 0; peakPuts = 0; putCount = 0 }
+            func stats() -> (putCount: Int, peakPuts: Int) { (putCount, peakPuts) }
+
+            func waitForPuts(_ target: Int) async {
+                if putCount >= target { return }
+                waitTarget = target
+                await withCheckedContinuation { continuation in
+                    if putCount >= target {
+                        continuation.resume()
+                    } else {
+                        waitContinuation = continuation
+                    }
+                }
+            }
+
+            func load() async throws -> DriveCatalog { try await inner.load() }
+            func holds(_ key: String) async -> Bool { await inner.holds(key) }
+            func get(_ key: String) async throws -> Data { try await inner.get(key) }
+            func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                        progress: @escaping DriveProgress) async throws -> DriveCatalog {
+                try await inner.commit(catalog, replacing: before, from: source, progress: progress)
+            }
+
+            func put(_ data: Data, key: String) async throws {
+                putCount += 1
+                activePuts += 1
+                peakPuts = max(peakPuts, activePuts)
+                if waitTarget > 0, putCount >= waitTarget, let continuation = waitContinuation {
+                    waitContinuation = nil
+                    waitTarget = 0
+                    continuation.resume()
+                }
+                defer { activePuts -= 1 }
+                try await Task.sleep(for: delay)
+                try await inner.put(data, key: key)
+            }
+        }
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let dupA = Data(repeating: 0xAA, count: DriveFormat.blockSize)
+        let dupB = Data(repeating: 0xBB, count: DriveFormat.blockSize)
+        let chunks: [Data] = [
+            Data(repeating: 0x01, count: DriveFormat.blockSize),
+            dupA,
+            Data(repeating: 0x02, count: DriveFormat.blockSize),
+            dupB,
+            Data(repeating: 0x03, count: DriveFormat.blockSize),
+            dupA,
+            Data(repeating: 0x04, count: DriveFormat.blockSize),
+            dupB,
+            Data(repeating: 0x05, count: 99)
+        ]
+        let payload = chunks.reduce(into: Data()) { $0.append($1) }
+        let expectedKeys = chunks.map(DriveFormat.digest)
+        let fileURL = try dir.file("Staged.bin", bytes: payload)
+
+        let tracked = TrackedStageStorage(inner: dir.disk)
+        let progress = ProgressRecorder()
+        let staged = try await DriveFileProviderEngine.stageFileContent(
+            from: fileURL,
+            into: tracked,
+            progress: { done, _ in progress.record(done) }
+        )
+        let stats = await tracked.stats()
+        #expect(staged.size == Int64(payload.count))
+        #expect(staged.blocks == expectedKeys)
+        // 9 total chunks with 2 duplicates -> exactly 7 unique puts.
+        #expect(stats.putCount == 7)
+        #expect(stats.peakPuts > 1)
+        #expect(stats.peakPuts <= DriveBlockRunner.defaultMaxConcurrency)
+        #expect(progress.recorded.last == Int64(payload.count))
+        #expect(zip(progress.recorded, progress.recorded.dropFirst()).allSatisfy { $0 <= $1 })
+
+        // Cancellation propagates promptly and bounds started puts.
+        await tracked.resetStats()
+        await tracked.setDelay(.seconds(5))
+        let task = Task {
+            try await DriveFileProviderEngine.stageFileContent(from: fileURL, into: tracked)
+        }
+        await tracked.waitForPuts(2)
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected cancellation propagation.
+        }
+        #expect(await tracked.stats().putCount <= DriveBlockRunner.defaultMaxConcurrency)
+    }
+
+    @Test func domainStateStoreCachesAcrossReadsInvalidatesAcrossInstancesAndDeduplicatesSnapshots() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let domainID = "cache-test-domain"
+
+        let writer = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        let reader = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+
+        let itemID = UUID()
+        let stamp = DriveItemStamp(
+            parentRawID: NSFileProviderItemIdentifier.rootContainer.rawValue,
+            name: "Doc.txt",
+            contentVersion: Data("v1".utf8),
+            metadataVersion: Data("m1".utf8),
+            isTrashed: false,
+            isFolder: false,
+            isHidden: false
+        )
+
+        // First write persists snapshot; repeating identical snapshot skips disk serialization.
+        try await writer.recordSnapshot(generation: 1, stateVersion: 1, items: [itemID: stamp])
+        #expect(await writer.diskWriteCount == 1)
+        try await writer.recordSnapshot(generation: 1, stateVersion: 1, items: [itemID: stamp])
+        #expect(await writer.diskWriteCount == 1)
+
+        // Reader decodes once across multiple reads while file on disk is unchanged.
+        #expect(await reader.diskDecodeCount == 0)
+        _ = await reader.currentAnchor(generation: 1)
+        _ = await reader.conflictItemIDs()
+        _ = await reader.hiddenTrashIDs()
+        _ = await reader.snapshot(forGeneration: 1, stateVersion: 1)
+        #expect(await reader.diskDecodeCount == 1)
+
+        // Cross-process write from writer invalidates reader cache on next read.
+        let conflictChanged = try await writer.setConflictItemIDs([itemID])
+        #expect(conflictChanged == true)
+        #expect(await reader.conflictItemIDs() == [itemID])
+        #expect(await reader.diskDecodeCount == 2)
+
+        // Deleting the file clears cache instead of returning stale conflict IDs.
+        try await writer.clear()
+        #expect(await reader.conflictItemIDs().isEmpty)
+    }
+
+    @Test func multiPageEnumerationWritesDomainSnapshotAtMostOncePerGeneration() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, stateStore) = makeLocalEngine(dir)
+
+        var catalog = DriveCatalog()
+        let empty = DriveVersion(size: 0, blocks: [])
+        for i in 1...1050 {
+            try catalog.insert(DriveItem(parent: nil, name: "Item-\(i).txt", kind: .file, versions: [empty]))
+        }
+        _ = try await dir.disk.save(catalog)
+
+        var collected = 0
+        var offset = 0
+        var pageCount = 0
+        while true {
+            let page = try await engine.enumerateItems(container: .rootContainer, pageOffset: offset, pageSize: 500)
+            collected += page.items.count
+            pageCount += 1
+            guard let next = page.nextOffset else { break }
+            offset = next
+        }
+
+        #expect(collected == 1050)
+        #expect(pageCount == 3)
+        #expect(await stateStore.diskWriteCount == 1)
+    }
+
     @Test func makeStampMatchesDriveFileProviderItemStamp() async throws {
         var catalog = DriveCatalog()
         let projectsID = try catalog.createFolder(named: "Projects", parent: nil)

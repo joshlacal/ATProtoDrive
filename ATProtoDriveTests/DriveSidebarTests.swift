@@ -5,11 +5,34 @@ import SwiftUI
 
 @Suite("Drive sidebar")
 struct DriveSidebarTests {
-    @Test("public repository utility remains available with no accounts")
+    @Test("public repository utility remains available with no accounts and addAccount is promoted out of utilities")
     func noAccountUtilities() {
         let rows = DriveSidebarProjection.rows(accounts: [], openedRepositories: [])
         #expect(rows.contains { $0.source == .global(.openPublicRepository) })
-        #expect(rows.contains { $0.source == .global(.addAccount) })
+        #expect(rows.contains { $0.source == .global(.openSpace) })
+        #expect(!rows.contains { $0.source == .global(.addAccount) })
+    }
+
+    @Test("account destinations split into primary drive rows and Protocol & Diagnostics")
+    func accountDestinationGrouping() {
+        let primary = AccountDestination.allCases.filter { DriveSidebarProjection.accountGroup(for: $0) == .primary }
+        let diagnostics = AccountDestination.allCases.filter { DriveSidebarProjection.accountGroup(for: $0) == .protocolAndDiagnostics }
+
+        #expect(Set(primary) == [.drive, .sharedDrive, .teamDrives, .backups, .activity])
+        #expect(Set(diagnostics) == [.overview, .publicRecords, .publicBlobs, .spaces, .privateAppState, .serverAndAccount])
+        #expect(diagnostics.count == 6)
+        #expect(DriveSidebarProjection.isDiagnosticDestination(.serverAndAccount) == true)
+        #expect(DriveSidebarProjection.isDiagnosticDestination(.drive) == false)
+    }
+
+    @MainActor
+    @Test("goToLocation(.global(.addAccount)) opens the sign-in sheet directly without replacing selectedSource")
+    func addAccountOpensSheetDirectly() {
+        let session = BrowserSession(selectedSource: .global(.localDrive))
+        #expect(session.isAddAccountSheetPresented == false)
+        session.goToLocation(.global(.addAccount))
+        #expect(session.isAddAccountSheetPresented == true)
+        #expect(session.selectedSource == .global(.localDrive))
     }
 
     @Test("each account has all eleven stable product destinations")
@@ -25,6 +48,18 @@ struct DriveSidebarTests {
         let teamRow = accountRows.first { $0.accountDestination == .teamDrives }
         #expect(teamRow?.title == "Team Drives")
         #expect(teamRow?.symbolName == "person.3")
+    }
+
+    @Test("reconnect-required accounts remain visible in sidebar with Reconnect Required annotation")
+    func reconnectRequiredAccountRow() {
+        let did = ResolvedRepository.fixture.did
+        let rows = DriveSidebarProjection.rows(
+            accounts: [.init(did: did, handle: "alice.test", needsReconnect: true)],
+            openedRepositories: []
+        )
+        let serverRow = rows.first { $0.source == .account(did: did, destination: .serverAndAccount) }
+        #expect(serverRow?.title == "Server & Account")
+        #expect(serverRow?.subtitle == "Reconnect Required")
     }
 
     @Test("opened repositories have a visible recent row")

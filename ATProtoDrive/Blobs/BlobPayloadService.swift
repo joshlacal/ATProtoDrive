@@ -38,7 +38,7 @@ public enum BlobPayloadError: Error, LocalizedError, Equatable, Sendable {
         case .payloadTooLarge(let maxBytes):
             return "Blob payload exceeded the maximum allowed size of \(maxBytes) bytes."
         case .quarantineFailed(let path, let reason):
-            return "Could not apply macOS quarantine attribute to preview file (\(path)): \(reason)."
+            return "Could not apply macOS quarantine attribute to file (\(path)): \(reason)."
         case .transportError(let summary):
             return "Blob transport error: \(summary)"
         }
@@ -154,12 +154,16 @@ public actor BlobPayloadService {
     public static let quarantineAttributeName = "com.apple.quarantine"
 
     typealias QuarantineApplier = @Sendable (URL) throws -> Void
+    typealias QuarantineChecker = @Sendable (URL) -> Bool
+    typealias SiblingStageWriter = @Sendable (Data, URL) throws -> Void
+    typealias ReplacementDirectoryProvider = @Sendable (URL) throws -> URL
 
     private let customTransport: BlobPayloadTransport?
     private let previewRootDirectory: URL
     private let allowLocalhostDevelopment: Bool
     private let maxBlobBytes: Int
     private let applyQuarantine: QuarantineApplier
+    private let hasQuarantine: QuarantineChecker
 
     public init(
         previewRootDirectory: URL = BlobPayloadService.defaultPreviewRootDirectory,
@@ -172,6 +176,7 @@ public actor BlobPayloadService {
         self.maxBlobBytes = maxBlobBytes
         self.customTransport = transport
         self.applyQuarantine = BlobPayloadService.applyQuarantineAttribute(to:)
+        self.hasQuarantine = BlobPayloadService.hasQuarantineAttribute(at:)
     }
 
     init(
@@ -179,6 +184,7 @@ public actor BlobPayloadService {
         allowLocalhostDevelopment: Bool = false,
         maxBlobBytes: Int = BlobPayloadService.defaultMaxBlobBytes,
         applyQuarantine: @escaping QuarantineApplier,
+        hasQuarantine: @escaping QuarantineChecker = BlobPayloadService.hasQuarantineAttribute(at:),
         transport: BlobPayloadTransport? = nil
     ) {
         self.previewRootDirectory = previewRootDirectory
@@ -186,6 +192,7 @@ public actor BlobPayloadService {
         self.maxBlobBytes = maxBlobBytes
         self.customTransport = transport
         self.applyQuarantine = applyQuarantine
+        self.hasQuarantine = hasQuarantine
     }
 
     /// Creates a policy-validated, DNS-guarded, redirect-constrained, size-bounded streaming
@@ -350,6 +357,43 @@ public actor BlobPayloadService {
             .appendingPathComponent(filename, isDirectory: false)
     }
 
+    /// Resolves and validates the effective safe-preview MIME type against the allowlist.
+    ///
+    /// Both untrusted record metadata (`declaredMIMEType`, when present) and the verified
+    /// server `Content-Type` header (`verifiedContentType`, when present) must be allowlisted
+    /// and agree on canonical type. When `requireVerifiedContentType` is `true`, an absent
+    /// server `Content-Type` fails closed with `.activeFormatDownloadOnly(mimeType: "unknown")`.
+    static func resolveSafePreviewMIMEType(
+        declaredMIMEType: String?,
+        verifiedContentType: String?,
+        requireVerifiedContentType: Bool = true
+    ) throws -> String {
+        let requestedMIME = Self.normalizedMIMEType(declaredMIMEType)
+        if let requestedMIME, !Self.isSafePreviewFormat(mimeType: requestedMIME) {
+            throw BlobPayloadError.activeFormatDownloadOnly(mimeType: requestedMIME)
+        }
+
+        let verifiedMIME = Self.normalizedMIMEType(verifiedContentType)
+        if let verifiedMIME {
+            guard Self.isSafePreviewFormat(mimeType: verifiedMIME) else {
+                throw BlobPayloadError.activeFormatDownloadOnly(mimeType: verifiedMIME)
+            }
+            if let requestedMIME,
+               Self.canonicalPreviewMIMEType(requestedMIME) != Self.canonicalPreviewMIMEType(verifiedMIME) {
+                throw BlobPayloadError.activeFormatDownloadOnly(mimeType: verifiedMIME)
+            }
+            return verifiedMIME
+        }
+
+        if requireVerifiedContentType {
+            throw BlobPayloadError.activeFormatDownloadOnly(mimeType: "unknown")
+        }
+        guard let requestedMIME, Self.isSafePreviewFormat(mimeType: requestedMIME) else {
+            throw BlobPayloadError.activeFormatDownloadOnly(mimeType: requestedMIME ?? "unknown")
+        }
+        return requestedMIME
+    }
+
     /// Fetches, CID-verifies, quarantines, and atomically writes a public blob into the qualified preview directory.
     ///
     /// Only allowlisted passive formats (`isSafePreviewFormat(mimeType:)`) are previewable by default;
@@ -374,6 +418,17 @@ public actor BlobPayloadService {
             throw BlobPayloadError.activeFormatDownloadOnly(mimeType: requestedMIME)
         }
 
+        let effectiveMaxBytes = maxBytes ?? maxBlobBytes
+        if let cached = try reusablePreviewFromDisk(
+            for: locator,
+            requestedMIME: requestedMIME,
+            allowActiveFormats: allowActiveFormats,
+            effectiveMaxBytes: effectiveMaxBytes,
+            onProgress: onProgress
+        ) {
+            return cached
+        }
+
         let verified = try await fetchVerifiedBlob(locator, maxBytes: maxBytes, onProgress: onProgress)
         let verifiedMIME = verified.contentType
 
@@ -381,33 +436,15 @@ public actor BlobPayloadService {
         if allowActiveFormats {
             effectiveMIME = verifiedMIME ?? requestedMIME
         } else {
-            guard let verifiedMIME, Self.isSafePreviewFormat(mimeType: verifiedMIME) else {
-                throw BlobPayloadError.activeFormatDownloadOnly(mimeType: verifiedMIME ?? "unknown")
-            }
-            if let requestedMIME,
-               Self.canonicalPreviewMIMEType(requestedMIME) != Self.canonicalPreviewMIMEType(verifiedMIME) {
-                throw BlobPayloadError.activeFormatDownloadOnly(mimeType: verifiedMIME)
-            }
-            effectiveMIME = verifiedMIME
+            effectiveMIME = try Self.resolveSafePreviewMIMEType(
+                declaredMIMEType: requestedMIME,
+                verifiedContentType: verifiedMIME,
+                requireVerifiedContentType: true
+            )
         }
 
         let targetURL = try previewFileURL(for: locator, mimeType: effectiveMIME)
-        let parentDirectory = targetURL.deletingLastPathComponent()
-        if !FileManager.default.fileExists(atPath: parentDirectory.path) {
-            try FileManager.default.createDirectory(
-                at: parentDirectory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-        }
-        try verified.data.write(to: targetURL, options: [.atomic])
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: targetURL.path)
-        do {
-            try applyQuarantine(targetURL)
-        } catch {
-            try? FileManager.default.removeItem(at: targetURL)
-            throw error
-        }
+        try writeQuarantinedPreviewFile(verified.data, to: targetURL, removeEmptyParentOnFailure: false)
 
         return BlobPreviewResult(
             locator: locator,
@@ -417,7 +454,246 @@ public actor BlobPayloadService {
         )
     }
 
-    /// Applies the standard macOS `com.apple.quarantine` extended attribute to a materialized preview file
+    private func reusablePreviewFromDisk(
+        for locator: BlobLocator,
+        requestedMIME: String?,
+        allowActiveFormats: Bool,
+        effectiveMaxBytes: Int,
+        onProgress: (@Sendable (TransferState, Int64, Int64?) -> Void)?
+    ) throws -> BlobPreviewResult? {
+        guard let candidate = try existingPreviewCandidate(
+            for: locator,
+            requestedMIME: requestedMIME,
+            allowActiveFormats: allowActiveFormats
+        ) else {
+            return nil
+        }
+
+        let candidateURL = candidate.fileURL
+        let resourceValues = try? candidateURL.resourceValues(
+            forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        )
+        guard resourceValues?.isRegularFile == true,
+              resourceValues?.isSymbolicLink != true
+        else {
+            try? FileManager.default.removeItem(at: candidateURL)
+            return nil
+        }
+
+        if let fileSize = resourceValues?.fileSize, fileSize > effectiveMaxBytes {
+            try? FileManager.default.removeItem(at: candidateURL)
+            return nil
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: candidateURL)
+        } catch {
+            try? FileManager.default.removeItem(at: candidateURL)
+            return nil
+        }
+
+        guard data.count <= effectiveMaxBytes else {
+            try? FileManager.default.removeItem(at: candidateURL)
+            return nil
+        }
+
+        let verification: BlobVerificationResult
+        do {
+            verification = try Self.verify(data: data, expectedCID: locator.cid)
+        } catch {
+            try? FileManager.default.removeItem(at: candidateURL)
+            return nil
+        }
+
+        if !hasQuarantine(candidateURL) {
+            do {
+                try applyQuarantine(candidateURL)
+            } catch {
+                try? FileManager.default.removeItem(at: candidateURL)
+                throw error
+            }
+        }
+
+        try Task.checkCancellation()
+        onProgress?(.verifying, verification.byteCount, verification.byteCount)
+        return BlobPreviewResult(
+            locator: locator,
+            fileURL: candidateURL,
+            contentType: candidate.contentType,
+            verification: verification
+        )
+    }
+
+    private func existingPreviewCandidate(
+        for locator: BlobLocator,
+        requestedMIME: String?,
+        allowActiveFormats: Bool
+    ) throws -> (fileURL: URL, contentType: String?)? {
+        guard case .publicRepository(let did, _) = locator.scope else {
+            throw BlobPayloadError.unsupportedScope
+        }
+
+        if let requestedMIME {
+            let expectedURL = try previewFileURL(for: locator, mimeType: requestedMIME)
+            guard FileManager.default.fileExists(atPath: expectedURL.path) else {
+                return nil
+            }
+            return (expectedURL, Self.canonicalPreviewMIMEType(requestedMIME))
+        }
+
+        let didDirectory = previewRootDirectory.appendingPathComponent(
+            Self.sanitizedPathComponent(did),
+            isDirectory: true
+        )
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: didDirectory,
+            includingPropertiesForKeys: nil
+        ) else {
+            return nil
+        }
+
+        let sanitizedCID = Self.sanitizedPathComponent(locator.cid)
+        for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let ext = entry.pathExtension.lowercased()
+            if !ext.isEmpty,
+               entry.deletingPathExtension().lastPathComponent == sanitizedCID,
+               let inferredMIME = Self.safePreviewMIMETypeByExtension[ext] {
+                return (entry, inferredMIME)
+            }
+            if allowActiveFormats, entry.lastPathComponent == sanitizedCID {
+                return (entry, nil)
+            }
+        }
+        return nil
+    }
+
+    /// Validates, CID-verifies, quarantines, and atomically materializes an already-fetched blob payload
+    /// (for permissioned/record blobs or public blobs) into an isolated `0o700` app-private preview
+    /// directory with `0o600` file permissions and a verified `com.apple.quarantine` attribute.
+    ///
+    /// Never performs network I/O; always verifies `data` against canonical raw CIDv1 SHA-256 `locator.cid`,
+    /// enforces `isSafePreviewFormat(mimeType:)` and `safePreviewFileExtension(forMIMEType:)`, and fails
+    /// closed if quarantine cannot be applied.
+    public func materializeVerifiedPreview(
+        for locator: BlobLocator,
+        data: Data,
+        declaredMIMEType: String? = nil,
+        verifiedContentType: String? = nil,
+        requireVerifiedContentType: Bool = true
+    ) throws -> BlobPreviewResult {
+        let verification = try Self.verify(data: data, expectedCID: locator.cid)
+        let effectiveMIME = try Self.resolveSafePreviewMIMEType(
+            declaredMIMEType: declaredMIMEType,
+            verifiedContentType: verifiedContentType,
+            requireVerifiedContentType: requireVerifiedContentType
+        )
+
+        let targetURL: URL
+        let isIsolatedRecordPreview: Bool
+        switch locator.scope {
+        case .publicRepository:
+            targetURL = try previewFileURL(for: locator, mimeType: effectiveMIME)
+            isIsolatedRecordPreview = false
+        case .permissionedSpace(_, let writerDID, _):
+            let sanitizedWriter = Self.sanitizedPathComponent(writerDID)
+            let sanitizedCID = Self.sanitizedPathComponent(locator.cid)
+            let filename: String
+            if let ext = Self.safePreviewFileExtension(forMIMEType: effectiveMIME), !ext.isEmpty {
+                filename = "\(sanitizedCID).\(ext)"
+            } else {
+                filename = sanitizedCID
+            }
+            targetURL = previewRootDirectory
+                .appendingPathComponent("Records", isDirectory: true)
+                .appendingPathComponent(sanitizedWriter, isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+                .appendingPathComponent(filename, isDirectory: false)
+            isIsolatedRecordPreview = true
+        }
+
+        try writeQuarantinedPreviewFile(
+            data,
+            to: targetURL,
+            removeEmptyParentOnFailure: isIsolatedRecordPreview
+        )
+
+        return BlobPreviewResult(
+            locator: locator,
+            fileURL: targetURL,
+            contentType: effectiveMIME,
+            verification: verification
+        )
+    }
+
+    private func writeQuarantinedPreviewFile(
+        _ data: Data,
+        to targetURL: URL,
+        removeEmptyParentOnFailure: Bool
+    ) throws {
+        let parentDirectory = targetURL.deletingLastPathComponent()
+        try PrivateFileStorage.createPrivateDirectory(at: previewRootDirectory, withIntermediateDirectories: true)
+        try PrivateFileStorage.createPrivateDirectory(at: parentDirectory, withIntermediateDirectories: true)
+        try data.write(to: targetURL, options: [.atomic])
+        try FileManager.default.setAttributes(
+            [.posixPermissions: PrivateFileStorage.filePermissions],
+            ofItemAtPath: targetURL.path
+        )
+        try? PrivateFileStorage.excludeFromBackup(targetURL)
+        do {
+            try applyQuarantine(targetURL)
+        } catch {
+            try? FileManager.default.removeItem(at: targetURL)
+            if removeEmptyParentOnFailure {
+                try? FileManager.default.removeItem(at: parentDirectory)
+            }
+            throw error
+        }
+    }
+
+    /// Deterministically removes a materialized preview file and, if it lived inside an isolated
+    /// per-preview subdirectory under `Records/`, removes the now-empty parent directory as well.
+    public static func cleanupPreviewFile(at fileURL: URL) {
+        let fm = FileManager.default
+        try? fm.removeItem(at: fileURL)
+        let parentDir = fileURL.deletingLastPathComponent()
+        let grandparentDir = parentDir.deletingLastPathComponent()
+        let recordsDir = grandparentDir.deletingLastPathComponent()
+        if recordsDir.lastPathComponent == "Records",
+           let remaining = try? fm.contentsOfDirectory(atPath: parentDir.path),
+           remaining.isEmpty {
+            try? fm.removeItem(at: parentDir)
+        }
+    }
+
+    /// Sweeps stale preview directories left behind in `rootDirectory` from previous sessions.
+    public static func sweepStalePreviewDirectories(
+        in rootDirectory: URL = BlobPayloadService.defaultPreviewRootDirectory
+    ) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: rootDirectory.path) else { return }
+        guard let entries = try? fm.contentsOfDirectory(
+            at: rootDirectory,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) else {
+            return
+        }
+        for entry in entries {
+            try? fm.removeItem(at: entry)
+        }
+    }
+
+    /// Returns `true` when `com.apple.quarantine` is present and non-empty on `fileURL`.
+    public static func hasQuarantineAttribute(at fileURL: URL) -> Bool {
+        let xattrSize = fileURL.withUnsafeFileSystemRepresentation { path -> Int in
+            guard let path else { return -1 }
+            return getxattr(path, quarantineAttributeName, nil, 0, 0, 0)
+        }
+        return xattrSize > 0
+    }
+
+    /// Applies the standard macOS `com.apple.quarantine` extended attribute to a materialized file
     /// using LaunchServices `quarantineProperties` (sandbox-compatible) and verifies persistence.
     public static func applyQuarantineAttribute(to fileURL: URL) throws {
         var targetURL = fileURL
@@ -452,8 +728,8 @@ public actor BlobPayloadService {
         }
     }
 
-    /// Fetches, CID-verifies, and atomically writes a public blob to a user-selected `destinationURL`
-    /// with balanced security-scoped resource access.
+    /// Fetches, CID-verifies, quarantines, and atomically writes a public blob to a user-selected
+    /// `destinationURL` with balanced security-scoped resource access.
     public func downloadBlob(
         _ locator: BlobLocator,
         to destinationURL: URL,
@@ -476,7 +752,7 @@ public actor BlobPayloadService {
         let verified = try await fetchVerifiedBlob(locator, maxBytes: maxBytes, onProgress: onProgress)
         try Task.checkCancellation()
         try await publication?.begin()
-        try Self.writeVerifiedDataAtomically(verified.data, to: destinationURL)
+        try writeQuarantinedDownload(verified.data, to: destinationURL)
         return BlobDownloadResult(
             locator: locator,
             destinationURL: destinationURL,
@@ -485,11 +761,72 @@ public actor BlobPayloadService {
         )
     }
 
+    /// Atomically writes already-verified download bytes to a user-selected `destinationURL`
+    /// inside balanced security-scoped access and enforces fail-closed `com.apple.quarantine` tagging.
+    public func writeQuarantinedDownload(
+        _ data: Data,
+        to destinationURL: URL
+    ) throws {
+        try Self.writeVerifiedDataAtomically(
+            data,
+            to: destinationURL,
+            applyQuarantine: applyQuarantine
+        )
+    }
+
+    /// Writes a verified blob into an already-opened private batch staging directory (`openat` with
+    /// `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`), verifies stage ownership, and applies
+    /// `com.apple.quarantine` fail-closed (unlinking the file on any failure).
+    func writeQuarantinedStagedFile(
+        _ data: Data,
+        named name: String,
+        inStageFD folder: Int32,
+        parentFD parent: Int32,
+        stageName stage: String,
+        stageDirectoryURL: URL
+    ) throws {
+        let fd = openat(folder, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw DriveError.cannotWrite }
+        do {
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            try handle.write(contentsOf: data)
+            try handle.close()
+
+            var opened = stat(), current = stat()
+            guard fstat(folder, &opened) == 0,
+                  fstatat(parent, stage, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                  opened.st_dev == current.st_dev,
+                  opened.st_ino == current.st_ino else {
+                throw DriveError.cannotWrite
+            }
+
+            let stagedFileURL = stageDirectoryURL.appendingPathComponent(name, isDirectory: false)
+            try applyQuarantine(stagedFileURL)
+        } catch {
+            unlinkat(folder, name, 0)
+            throw error
+        }
+    }
+
     /// Atomically writes already-verified bytes to a user-selected URL while balancing
-    /// App Sandbox security-scoped resource access.
+    /// App Sandbox security-scoped resource access and enforcing fail-closed `com.apple.quarantine`.
     public static func writeVerifiedDataAtomically(
         _ data: Data,
         to destinationURL: URL
+    ) throws {
+        try writeVerifiedDataAtomically(
+            data,
+            to: destinationURL,
+            applyQuarantine: Self.applyQuarantineAttribute(to:)
+        )
+    }
+
+    static func writeVerifiedDataAtomically(
+        _ data: Data,
+        to destinationURL: URL,
+        applyQuarantine: QuarantineApplier,
+        writeSiblingStage: SiblingStageWriter = BlobPayloadService.defaultWriteSiblingStage,
+        createReplacementDirectory: ReplacementDirectoryProvider = BlobPayloadService.defaultCreateReplacementDirectory
     ) throws {
         let didStartAccessing = destinationURL.startAccessingSecurityScopedResource()
         defer {
@@ -504,7 +841,159 @@ public actor BlobPayloadService {
                 withIntermediateDirectories: true
             )
         }
-        try data.write(to: destinationURL, options: [.atomic])
+
+        // Stage in the destination directory first so quarantine is applied and verified
+        // BEFORE atomic rename into place. If quarantine fails, any pre-existing file at
+        // `destinationURL` remains untouched and no unquarantined payload is published.
+        let stageURL = parentDirectory.appendingPathComponent(
+            ".\(destinationURL.lastPathComponent).\(UUID().uuidString).tmp",
+            isDirectory: false
+        )
+        let stagedSibling: Bool
+        do {
+            try writeSiblingStage(data, stageURL)
+            stagedSibling = true
+        } catch where isPermissionError(error) {
+            // In strict App Sandbox single-file Powerbox grants (`NSSavePanel`), creating
+            // an arbitrary sibling filename in `parentDirectory` may fail with EPERM while
+            // item-replacement staging or creating a brand-new `destinationURL` is permitted.
+            stagedSibling = false
+        }
+
+        if stagedSibling {
+            do {
+                try applyQuarantine(stageURL)
+            } catch {
+                try? FileManager.default.removeItem(at: stageURL)
+                throw error
+            }
+            let renameResult = stageURL.withUnsafeFileSystemRepresentation { src in
+                destinationURL.withUnsafeFileSystemRepresentation { dst in
+                    guard let src, let dst else {
+                        errno = EINVAL
+                        return Int32(-1)
+                    }
+                    return rename(src, dst)
+                }
+            }
+            guard renameResult == 0 else {
+                let err = errno
+                try? FileManager.default.removeItem(at: stageURL)
+                throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+            }
+            return
+        }
+
+        // Fallback 1: stage inside a system item-replacement directory and apply quarantine
+        // BEFORE atomically replacing `destinationURL`. Works with App Sandbox single-file
+        // Powerbox grants while preserving any existing destination file on failure.
+        let replacementDirectory: URL?
+        do {
+            replacementDirectory = try createReplacementDirectory(destinationURL)
+        } catch where isPermissionError(error) || isUnsupportedFeatureError(error) {
+            replacementDirectory = nil
+        }
+
+        if let replacementDirectory {
+            defer {
+                try? FileManager.default.removeItem(at: replacementDirectory)
+            }
+            let fileName = destinationURL.lastPathComponent.isEmpty
+                ? UUID().uuidString
+                : destinationURL.lastPathComponent
+            let replacementStageURL = replacementDirectory.appendingPathComponent(
+                fileName,
+                isDirectory: false
+            )
+            try data.write(to: replacementStageURL, options: [.withoutOverwriting])
+            try applyQuarantine(replacementStageURL)
+            _ = try FileManager.default.replaceItemAt(
+                destinationURL,
+                withItemAt: replacementStageURL
+            )
+            return
+        }
+
+        // Fallback 2: safe staging is unavailable. Decline the overwrite before touching an
+        // existing destination so a failed quarantine can never destroy or corrupt prior bytes.
+        guard !pathExistsOrInaccessible(at: destinationURL) else {
+            throw BlobPayloadError.quarantineFailed(
+                path: destinationURL.path,
+                reason: "Safe staging is unavailable; refusing to overwrite existing file without pre-commit quarantine."
+            )
+        }
+
+        // Destination does not exist yet: `.withoutOverwriting` enforces O_CREAT | O_EXCL so
+        // an existing file can never be clobbered, and cleanup on quarantine failure only
+        // removes the file created here.
+        try data.write(to: destinationURL, options: [.withoutOverwriting])
+        do {
+            try applyQuarantine(destinationURL)
+        } catch {
+            try? FileManager.default.removeItem(at: destinationURL)
+            throw error
+        }
+    }
+
+    static func defaultWriteSiblingStage(_ data: Data, to stageURL: URL) throws {
+        try data.write(to: stageURL, options: [.withoutOverwriting])
+    }
+
+    static func defaultCreateReplacementDirectory(for destinationURL: URL) throws -> URL {
+        try FileManager.default.url(
+            for: .itemReplacementDirectory,
+            in: .userDomainMask,
+            appropriateFor: destinationURL,
+            create: true
+        )
+    }
+
+    private static func pathExistsOrInaccessible(at url: URL) -> Bool {
+        var st = stat()
+        let lstatResult = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else {
+                errno = EINVAL
+                return -1
+            }
+            return lstat(path, &st)
+        }
+        if lstatResult == 0 {
+            return true
+        }
+        return errno != ENOENT
+    }
+
+    private static func isPermissionError(_ error: Error) -> Bool {
+        if let cocoa = error as? CocoaError,
+           cocoa.code == .fileWriteNoPermission || cocoa.code == .fileReadNoPermission {
+            return true
+        }
+        if let posix = error as? POSIXError, posix.code == .EPERM || posix.code == .EACCES {
+            return true
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain
+            && (nsError.code == NSFileWriteNoPermissionError || nsError.code == NSFileReadNoPermissionError) {
+            return true
+        }
+        if nsError.domain == NSPOSIXErrorDomain
+            && (nsError.code == Int(EPERM) || nsError.code == Int(EACCES)) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError,
+           underlying.domain == NSPOSIXErrorDomain
+            && (underlying.code == Int(EPERM) || underlying.code == Int(EACCES)) {
+            return true
+        }
+        return false
+    }
+
+    private static func isUnsupportedFeatureError(_ error: Error) -> Bool {
+        if let cocoa = error as? CocoaError, cocoa.code == .featureUnsupported {
+            return true
+        }
+        let nsError = error as NSError
+        return nsError.domain == NSCocoaErrorDomain && nsError.code == NSFeatureUnsupportedError
     }
 
     /// Verifies raw blob bytes against a canonical lowercase base32 CIDv1 (`b...`)
@@ -632,6 +1121,26 @@ public actor BlobPayloadService {
         "video/mp4": "mp4",
         "video/quicktime": "mov",
         "video/webm": "webm"
+    ]
+
+    private static let safePreviewMIMETypeByExtension: [String: String] = [
+        "png": "image/png",
+        "jpg": "image/jpeg",
+        "gif": "image/gif",
+        "webp": "image/webp",
+        "tiff": "image/tiff",
+        "bmp": "image/bmp",
+        "heic": "image/heic",
+        "avif": "image/avif",
+        "pdf": "application/pdf",
+        "txt": "text/plain",
+        "mp3": "audio/mpeg",
+        "wav": "audio/wav",
+        "ogg": "audio/ogg",
+        "m4a": "audio/mp4",
+        "mp4": "video/mp4",
+        "mov": "video/quicktime",
+        "webm": "video/webm"
     ]
 
     public static func isSafePreviewFormat(mimeType: String?) -> Bool {
