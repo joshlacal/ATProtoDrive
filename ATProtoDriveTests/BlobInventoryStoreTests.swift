@@ -852,4 +852,116 @@ struct BlobInventoryStoreTests {
             }
         }
     }
+
+    @Test("reference scan throttles progress updates and retries cleanly after failure")
+    func throttledReferenceProgressAndRetry() async {
+        actor MultiPageRecordService: PublicRepositoryServing {
+            let collections = ["app.test.first", "app.test.second"]
+            var failure: BrowserFailure?
+            let blobCID: String
+
+            init(blobCID: String) { self.blobCID = blobCID }
+            func setFailure(_ failure: BrowserFailure?) { self.failure = failure }
+            func resolve(target: RepositoryTarget) async throws -> ResolvedRepository { .fixture }
+            func describe(_ repository: ResolvedRepository) async throws -> RepositoryDescription {
+                if let failure { throw failure }
+                return .init(repository: repository, collections: collections)
+            }
+            func listRecords(
+                in repository: ResolvedRepository,
+                collection: String,
+                cursor: String?,
+                limit: Int,
+                reverse: Bool
+            ) async throws -> RepositoryRecordPage {
+                if let failure { throw failure }
+                let pageIndex = cursor == nil ? 0 : 1
+                let rows = (0..<10).map { offset in
+                    let rkey = "r\(pageIndex)-\(offset)"
+                    return RecordRow.fixture(
+                        uri: "at://\(repository.did)/\(collection)/\(rkey)",
+                        collection: collection,
+                        rkey: rkey,
+                        cid: "cid-\(collection)-\(rkey)",
+                        json: #"{"image":{"$type":"blob","ref":{"$link":"\#(blobCID)"},"mimeType":"image/png","size":42}}"#
+                    )
+                }
+                return .init(records: rows, cursor: cursor == nil ? "page-2" : nil)
+            }
+            func getRecord(
+                in repository: ResolvedRepository,
+                collection: String,
+                rkey: String,
+                cid: String?
+            ) async throws -> RecordRow {
+                throw BrowserFailure.notFound(resource: rkey)
+            }
+        }
+
+        let referenced = "bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a"
+        let blobs = InventoryBlobService([nil: .init(cids: [referenced], cursor: nil)])
+        let records = MultiPageRecordService(blobCID: referenced)
+        let store = BlobInventoryStore(
+            repository: .fixture,
+            blobService: blobs,
+            recordService: records,
+            maxConcurrentCollections: 2,
+            referenceProgressInterval: .seconds(60)
+        )
+        await store.reload()
+
+        await records.setFailure(.offline)
+        await store.scanReferences()
+        #expect(store.referenceFailure == .offline)
+        #expect(store.isScanningReferences == false)
+        #expect(store.snapshot.referenceScanComplete == false)
+
+        await records.setFailure(nil)
+        await store.scanReferences()
+        #expect(store.referenceFailure == nil)
+        #expect(store.isScanningReferences == false)
+        #expect(store.snapshot.referenceScanComplete == true)
+        #expect(store.referenceProgress == BlobReferenceScanProgress(
+            collectionsScanned: 2,
+            recordsScanned: 40,
+            referencesFound: 40
+        ))
+        #expect(store.references(to: .init(scope: ResolvedRepository.fixture.scope, cid: referenced)).count == 40)
+    }
+
+    @Test("BlobTableItem caches suggestedFilename and sorts deterministically")
+    func cachedSuggestedFilenameSorting() {
+        let scope = ResolvedRepository.fixture.scope
+        let png = BlobTableItem(blob: BlobDescriptor(
+            locator: BlobLocator(scope: scope, cid: "bafkreib"),
+            mimeType: "image/png",
+            referenceCount: 1,
+            referenceIndexComplete: true,
+            availability: .unknown,
+            verification: .notVerified
+        ))
+        let pdf = BlobTableItem(blob: BlobDescriptor(
+            locator: BlobLocator(scope: scope, cid: "bafkreia"),
+            mimeType: "application/pdf",
+            referenceCount: 1,
+            referenceIndexComplete: true,
+            availability: .unknown,
+            verification: .notVerified
+        ))
+        let unknown = BlobTableItem(blob: BlobDescriptor(
+            locator: BlobLocator(scope: scope, cid: "bafkreic"),
+            mimeType: nil,
+            referenceCount: 0,
+            referenceIndexComplete: true,
+            availability: .unknown,
+            verification: .notVerified
+        ))
+
+        #expect(png.suggestedFilename == png.blob.suggestedFilename)
+        #expect(pdf.suggestedFilename == pdf.blob.suggestedFilename)
+        #expect(unknown.suggestedFilename == "bafkreic")
+
+        let sorted = [unknown, png, pdf].sorted(by: BrowserSort(field: "suggested name", ascending: true))
+        #expect(sorted.map(\.cid) == ["bafkreia", "bafkreib", "bafkreic"])
+    }
 }
