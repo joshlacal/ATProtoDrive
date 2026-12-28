@@ -213,7 +213,7 @@ extension DriveBrowser {
     }
 
     func selectFirstSearchResult() -> UUID? {
-        guard acceptsFileCommands, !query.term.isEmpty, let item = visible.first else { return nil }
+        guard acceptsFileCommands, !isSearching, !query.term.isEmpty, let item = visible.first else { return nil }
         selection = [item.id]
         return item.id
     }
@@ -326,7 +326,7 @@ extension DriveWorkspace {
                 )
             }.width(min: 145, ideal: 210)
             TableColumn("Kind", sortUsing: DriveOrder(field: .kind)) { item in
-                let label = item.typeLabel
+                let label = model.catalogIndex.typeLabel(for: item)
                 ViewThatFits(in: .horizontal) {
                     Text(verbatim: label).fixedSize()
                     Text(verbatim: item.compactKindLabel)
@@ -420,9 +420,8 @@ extension DriveWorkspace {
     }
 
     private func path(for item: DriveItem) -> String {
-        let parent = model.catalog.ancestors(of: item).map(\.name).joined(separator: "  ›  ")
         let root = model.teamDrive?.displayTitle ?? (model.readOnly ? "Shared copy" : model.account == nil ? "On My Mac" : "My Drive")
-        return parent.isEmpty ? root : parent
+        return model.catalogIndex.locationPath(for: item, root: root)
     }
 
     private var emptyView: some View {
@@ -458,7 +457,7 @@ extension DriveWorkspace {
                 if model.query.hasFilters {
                     Button("Clear Filters") { model.query.clearFilters() }
                 } else {
-                    Button("Clear Search") { model.query.search = "" }
+                    Button("Clear Search") { model.clearSearch() }
                 }
             } else if model.canAdd {
                 let showAccountSignIn = model.account == nil && model.query.folder == nil && model.query.section == .files && accounts.accounts.isEmpty
