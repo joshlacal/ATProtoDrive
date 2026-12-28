@@ -819,12 +819,10 @@ struct BlobPayloadServiceTests {
         #expect(third.contentType == "image/png")
         #expect(await recorder.urls.count == 1)
 
-        // Strip com.apple.quarantine -> re-applied on disk hit without network I/O
-        let removeStatus = first.fileURL.withUnsafeFileSystemRepresentation { path -> Int32 in
-            guard let path else { return -1 }
-            return removexattr(path, BlobPayloadService.quarantineAttributeName, 0)
-        }
-        #expect(removeStatus == 0)
+        // Recreate as a fresh unquarantined file (App Sandbox forbids removexattr on com.apple.quarantine)
+        // -> quarantine is re-applied on disk hit without network I/O
+        try FileManager.default.removeItem(at: first.fileURL)
+        try payload.write(to: first.fileURL)
         #expect(!BlobPayloadService.hasQuarantineAttribute(at: first.fileURL))
 
         let reQuarantined = try await service.materializePreview(for: locator, mimeType: "image/png")
@@ -849,10 +847,9 @@ struct BlobPayloadServiceTests {
         // Missing quarantine on disk fails closed when quarantine cannot be re-applied
         let restored = try await service.materializePreview(for: locator, mimeType: "image/png")
         #expect(await recorder.urls.count == 4)
-        _ = restored.fileURL.withUnsafeFileSystemRepresentation { path -> Int32 in
-            guard let path else { return -1 }
-            return removexattr(path, BlobPayloadService.quarantineAttributeName, 0)
-        }
+        try FileManager.default.removeItem(at: restored.fileURL)
+        try payload.write(to: restored.fileURL)
+        #expect(!BlobPayloadService.hasQuarantineAttribute(at: restored.fileURL))
         let failRecorder = TransportCallRecorder()
         let failingQuarantineService = BlobPayloadService(
             previewRootDirectory: root,
