@@ -290,7 +290,7 @@ extension DriveWorkspace {
         }
         .onKeyPress(.space) {
             guard !searching, model.inlineRename == nil, let item = model.selected, !item.isFolder, model.query.section != .trash else { return .ignored }
-            return model.quickLook(item) ? .handled : .ignored
+            return model.requestQuickLook(item) ? .handled : .ignored
         }
         .onKeyPress(.return) {
             guard !searching, model.inlineRename == nil else { return .ignored }
