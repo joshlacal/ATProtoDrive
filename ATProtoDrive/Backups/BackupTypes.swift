@@ -259,6 +259,53 @@ public struct VerifiedCARSnapshot: Hashable, Sendable {
     }
 }
 
+/// Metadata for a public CAR archive streamed directly to a temporary staging file on disk.
+public struct DownloadedPublicCARFile: Equatable, Sendable {
+    public let fileURL: URL
+    public let byteCount: Int64
+    public let sha256Hex: String
+
+    public init(
+        fileURL: URL,
+        byteCount: Int64,
+        sha256Hex: String
+    ) {
+        self.fileURL = fileURL
+        self.byteCount = byteCount
+        self.sha256Hex = sha256Hex
+    }
+}
+
+/// Lightweight archive verification result containing commit metadata and record/collection counts
+/// without decoding or formatting record payloads to pretty-printed JSON.
+public struct VerifiedArchiveMetadata: Hashable, Sendable {
+    public let commitRev: String?
+    public let commitCID: String?
+    public let recordCount: Int
+    public let collectionCounts: [String: Int]
+    public let verificationSummary: String
+    public let verificationTier: BackupVerificationTier
+    public let verifiedSigningKeyMultibase: String?
+
+    public init(
+        commitRev: String?,
+        commitCID: String?,
+        recordCount: Int,
+        collectionCounts: [String: Int] = [:],
+        verificationSummary: String,
+        verificationTier: BackupVerificationTier = .cryptographicallyVerified,
+        verifiedSigningKeyMultibase: String? = nil
+    ) {
+        self.commitRev = commitRev
+        self.commitCID = commitCID
+        self.recordCount = recordCount
+        self.collectionCounts = collectionCounts
+        self.verificationSummary = verificationSummary
+        self.verificationTier = verificationTier
+        self.verifiedSigningKeyMultibase = verifiedSigningKeyMultibase
+    }
+}
+
 public enum BackupError: LocalizedError, Equatable, Sendable {
     case invalidURL(String)
     case invalidIdentifier(String)
