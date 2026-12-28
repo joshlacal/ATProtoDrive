@@ -266,6 +266,23 @@ private func makeIsolatedTempDirectory(prefix: String = "ATProtoDriveBackupTests
     return dir
 }
 
+private func regularFiles(under root: URL) throws -> [URL] {
+    let enumerator = try #require(
+        FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey]
+        )
+    )
+    var files: [URL] = []
+    for case let fileURL as URL in enumerator {
+        let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey])
+        if values.isRegularFile == true {
+            files.append(fileURL)
+        }
+    }
+    return files
+}
+
 private enum StubBackupProtocolAction: Sendable {
     case response(statusCode: Int, headers: [String: String], chunks: [Data])
     case hangBeforeResponse(onStarted: @Sendable () -> Void)
@@ -1615,15 +1632,8 @@ struct BackupServiceTests {
         #expect(Set(manifest.records.map { $0.relativePath.lowercased() }).count == collidingRecords.count)
 
         let fm = FileManager.default
-        let enumerator = try #require(fm.enumerator(at: selectiveDest, includingPropertiesForKeys: [.isRegularFileKey]))
-        var exportedRecordFiles: [URL] = []
-        for case let fileURL as URL in enumerator {
-            let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey])
-            guard values.isRegularFile == true else { continue }
-            if fileURL.lastPathComponent == "export-manifest.json" || fileURL.lastPathComponent == "blobs-manifest.json" {
-                continue
-            }
-            exportedRecordFiles.append(fileURL)
+        let exportedRecordFiles = try regularFiles(under: selectiveDest).filter { fileURL in
+            fileURL.lastPathComponent != "export-manifest.json" && fileURL.lastPathComponent != "blobs-manifest.json"
         }
         #expect(exportedRecordFiles.count == collidingRecords.count)
 
@@ -1646,14 +1656,7 @@ struct BackupServiceTests {
         let stagedDragFolder = try BackupService.stageDragExport(records: collidingRecords)
         defer { try? fm.removeItem(at: stagedDragFolder.deletingLastPathComponent()) }
 
-        let dragEnumerator = try #require(fm.enumerator(at: stagedDragFolder, includingPropertiesForKeys: [.isRegularFileKey]))
-        var draggedFiles: [URL] = []
-        for case let fileURL as URL in dragEnumerator {
-            let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey])
-            if values.isRegularFile == true {
-                draggedFiles.append(fileURL)
-            }
-        }
+        let draggedFiles = try regularFiles(under: stagedDragFolder)
         #expect(draggedFiles.count == collidingRecords.count)
 
         for item in sharedPlan {
