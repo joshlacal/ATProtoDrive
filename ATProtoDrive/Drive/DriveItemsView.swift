@@ -461,11 +461,25 @@ extension DriveWorkspace {
                     Button("Clear Search") { model.query.search = "" }
                 }
             } else if model.canAdd {
-                HStack {
-                    Button(model.account == nil ? "Choose Files…" : "Upload Files…") { chooseFiles() }.buttonStyle(.borderedProminent)
-                    Button("New Folder…") { model.dialog = .newFolder }
-                    if model.account == nil && model.query.folder == nil {
-                        Button("Restore Backup…") { model.dialog = .recover }
+                let showAccountSignIn = model.account == nil && model.query.folder == nil && model.query.section == .files && accounts.accounts.isEmpty
+                VStack(spacing: 10) {
+                    if showAccountSignIn {
+                        Button("Sign In to ATProto Account") {
+                            session.isAddAccountSheetPresented = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    HStack {
+                        if showAccountSignIn {
+                            Button("Choose Files…") { chooseFiles() }
+                        } else {
+                            Button(model.account == nil ? "Choose Files…" : "Upload Files…") { chooseFiles() }
+                                .buttonStyle(.borderedProminent)
+                        }
+                        Button("New Folder…") { model.dialog = .newFolder }
+                        if model.account == nil && model.query.folder == nil {
+                            Button("Restore Backup…") { model.dialog = .recover }
+                        }
                     }
                 }
             }

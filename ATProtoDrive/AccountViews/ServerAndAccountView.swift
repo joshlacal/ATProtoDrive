@@ -240,9 +240,12 @@ public struct ServerAndAccountView: View {
                 HStack(spacing: 10) {
                     Text(formattedHandle(account.handle.isEmpty ? account.id : account.handle))
                         .font(.body.weight(.medium))
-                    Text(status.displayTitle)
+                    Label(status.displayTitle, systemImage: status.symbolName)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(statusColor(status))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(statusColor(status).opacity(0.14), in: Capsule())
                 }
             }
 
@@ -296,6 +299,10 @@ public struct ServerAndAccountView: View {
                         Text("Exact DID verified")
                             .font(.body.weight(.medium))
                             .foregroundStyle(.green)
+                    } else if snapshot.status == .connectedNoSpaces && snapshot.did == account.id {
+                        Text("Exact DID verified (No Spaces)")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.orange)
                     } else if snapshot.status == .reconnecting {
                         Text("Reconnecting…")
                             .font(.body.weight(.medium))
@@ -1237,6 +1244,7 @@ public struct ServerAndAccountView: View {
     private func statusColor(_ status: AccountConnectionStatus) -> Color {
         switch status {
         case .connected: .green
+        case .connectedNoSpaces: .orange
         case .reconnecting: .accentColor
         case .needsAttention: .orange
         case .disconnected: .secondary

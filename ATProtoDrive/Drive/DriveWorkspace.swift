@@ -82,6 +82,60 @@ enum DriveBannerRecovery: Equatable {
     }
 }
 
+struct DriveUnavailableView: View {
+    let title: String
+    let error: String
+    let account: AccountStore.Account?
+    let session: BrowserSession
+    let onRetry: () -> Void
+
+    @State private var statusModel = AccountStatusModel()
+
+    private var missingCapabilitiesNote: String? {
+        guard let account, let snapshot = statusModel.snapshot(for: account.id) else { return nil }
+        let missing = snapshot.missingSpacesCapabilities
+        guard !missing.isEmpty else { return nil }
+        return "This account’s DID document is missing \(missing.joined(separator: " and ")), which My Drive requires for AT Protocol Spaces."
+    }
+
+    var body: some View {
+        ContentUnavailableView {
+            Label(title, systemImage: "icloud.slash")
+        } description: {
+            VStack(spacing: 8) {
+                if let missingCapabilitiesNote {
+                    Text(missingCapabilitiesNote)
+                        .foregroundStyle(.primary)
+                }
+                Text(error)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: 460)
+        } actions: {
+            HStack(spacing: 10) {
+                if let account {
+                    Button("Open Server & Account") {
+                        session.goToLocation(.account(did: account.id, destination: .serverAndAccount))
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                if session.selectedSource != .global(.localDrive) {
+                    Button("Use On My Mac") {
+                        session.goToLocation(.global(.localDrive))
+                    }
+                }
+                Button("Try Again", action: onRetry)
+            }
+        }
+        .task(id: account?.id) {
+            guard let account else { return }
+            await statusModel.load(account: account)
+        }
+    }
+}
+
 struct DriveWorkspace: View {
     @Bindable var session: BrowserSession
     let refreshToken: Int
@@ -410,13 +464,13 @@ struct DriveWorkspace: View {
             } else if model.rolledBack {
                 unloadedRollbackRepairView
             } else if let error = model.problem {
-                ContentUnavailableView {
-                    Label("Drive unavailable", systemImage: "icloud.slash")
-                } description: {
-                    Text(error)
-                } actions: {
-                    Button("Try Again") { Task { await model.load() } }
-                }
+                DriveUnavailableView(
+                    title: "Drive unavailable",
+                    error: error,
+                    account: model.account,
+                    session: session,
+                    onRetry: { Task { await model.load() } }
+                )
             } else {
                 ProgressView(model.waitingLabel ?? "Opening \(location)…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }

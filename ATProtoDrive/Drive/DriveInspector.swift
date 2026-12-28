@@ -414,11 +414,60 @@ struct DriveItemDetails: View {
             DriveInfoRow("Modified", item.modified.formatted(date: .abbreviated, time: .omitted))
         }
         Divider()
+        sharingAndEncryptionSection
+        Divider()
         VStack(alignment: .leading, spacing: 6) {
             Text("Location").foregroundStyle(.secondary)
             ancestorBreadcrumbs
             if !trash && model.query.showsLocation {
                 Button("Show in Folder", systemImage: "folder") { reveal(item) }.buttonStyle(.link)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var sharingAndEncryptionSection: some View {
+        let mount = item.sharedMount
+        let isServerReadableLegacyShare = model.readOnly && model.teamDrive == nil && mount == nil
+        let isItemEncrypted = if let mount {
+            mount.isEncrypted
+        } else {
+            !isServerReadableLegacyShare && model.isEncrypted
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Sharing & Privacy").foregroundStyle(.secondary)
+            if let mount {
+                DriveInfoRow("Sharing", "Shared · \(mount.memberCount) \(mount.memberCount == 1 ? "person" : "people")")
+                DriveInfoRow("Your role", mount.role.label)
+            } else if isServerReadableLegacyShare {
+                DriveInfoRow("Sharing", "Shared copy (read only)")
+            } else {
+                DriveInfoRow("Sharing", "Not shared")
+            }
+
+            HStack(spacing: 6) {
+                Label(
+                    isItemEncrypted ? "Labyrinth E2EE" : "Server-readable (unencrypted)",
+                    systemImage: isItemEncrypted ? "lock.shield.fill" : "exclamationmark.triangle.fill"
+                )
+                .font(.callout)
+                .foregroundStyle(isItemEncrypted ? Color.green : Color.orange)
+                Spacer(minLength: 0)
+            }
+
+            if !model.readOnly && model.account != nil {
+                if item.isSharedFolder {
+                    Button("Manage Access…", systemImage: "person.2") {
+                        model.dialog = .manageSharedFolder(item)
+                    }
+                    .buttonStyle(.link)
+                } else if item.isFolder {
+                    Button("Share Folder…", systemImage: "folder.badge.person.crop") {
+                        model.dialog = .shareFolder(item)
+                    }
+                    .buttonStyle(.link)
+                }
             }
         }
     }
