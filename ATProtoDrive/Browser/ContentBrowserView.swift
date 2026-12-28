@@ -128,7 +128,6 @@ public struct ContentBrowserView: View {
         rootDirectory: FileManager.default.temporaryDirectory
             .appendingPathComponent("ATProtoDrive-PreviewBackups", isDirectory: true)
     )
-    @State private var showingAddAccountSheet = false
     @State private var showingOpenRepoSheet = false
     @State private var pendingOpenSpaceURI: String?
     @Environment(DriveLibrary.self) private var driveLibrary
@@ -332,19 +331,22 @@ public struct ContentBrowserView: View {
                                 session.selectSource(.account(did: accountDID, destination: .spaces))
                             },
                             onAddAccount: {
-                                showingAddAccountSheet = true
+                                session.isAddAccountSheetPresented = true
                             }
                         )
                     case .addAccount:
                         ContentUnavailableView {
-                            Label("Add Account", systemImage: "person.badge.plus")
+                            Label("Sign In to ATProto Account", systemImage: "person.badge.plus")
                         } description: {
-                            Text("Sign in with your ATProto account to manage Spaces and records.")
+                            Text("Sign in with your ATProto account to manage My Drive, Spaces, and records.")
                         } actions: {
-                            Button("Add Account…") {
-                                showingAddAccountSheet = true
+                            Button("Sign In to ATProto Account…") {
+                                session.isAddAccountSheetPresented = true
                             }
                             .buttonStyle(.borderedProminent)
+                        }
+                        .onAppear {
+                            session.isAddAccountSheetPresented = true
                         }
                     }
                 }
@@ -397,9 +399,11 @@ public struct ContentBrowserView: View {
                 .disabled(!session.supportsInspector)
             }
         }
-        .sheet(isPresented: $showingAddAccountSheet) {
-            AddAccountView()
-                .environment(accountStore)
+        .sheet(isPresented: $session.isAddAccountSheetPresented) {
+            AddAccountView { did, destination in
+                session.goToLocation(.account(did: did, destination: destination))
+            }
+            .environment(accountStore)
         }
         .sheet(isPresented: $showingOpenRepoSheet) {
             OpenPublicRepositorySheet(

@@ -9,20 +9,41 @@ struct AddAccountView: View {
     @Environment(AccountStore.self) private var accountStore
     @Environment(\.dismiss) private var dismiss
 
+    var onSignedIn: (@MainActor (String, AccountDestination) -> Void)? = nil
+
     @State private var handle: String = ""
     @State private var isLoading: Bool = false
+    @State private var loadingMessage: String = "Waiting for authentication…"
     @State private var errorMessage: String?
     @State private var loginTask: Task<Void, Never>?
 
+    nonisolated static func postSignInDestination(for snapshot: AccountDiagnosticsSnapshot?) -> AccountDestination {
+        guard let snapshot else { return .drive }
+        switch snapshot.status {
+        case .connected:
+            return .drive
+        case .connectedNoSpaces, .needsAttention, .reconnecting, .disconnected:
+            return .overview
+        }
+    }
+
     var body: some View {
-        VStack(spacing: 20) {
-            Text("Add ATProto Account")
+        VStack(spacing: 18) {
+            Text("Sign In to ATProto Account")
                 .font(.headline)
 
-            Text("Enter your Bluesky or ATProto handle (e.g. alice.bsky.social, bob.example.com):")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
+            VStack(spacing: 6) {
+                Text("Enter your ATProto handle (e.g. alice.example.com or alice.bsky.social):")
+                    .font(.subheadline)
+                    .foregroundStyle(.primary)
+                    .multilineTextAlignment(.center)
+
+                Text("My Drive requires an AT Protocol server with Spaces host support. Standard Bluesky handles support public browsing, backups, and local files in On My Mac.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
 
             TextField("Handle", text: $handle)
                 .textFieldStyle(.roundedBorder)
@@ -42,7 +63,7 @@ struct AddAccountView: View {
             if isLoading {
                 VStack(spacing: 8) {
                     ProgressView()
-                    Text("Waiting for authentication…")
+                    Text(loadingMessage)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -57,7 +78,7 @@ struct AddAccountView: View {
                 }
                 .keyboardShortcut(.cancelAction)
 
-                Button("Log In") {
+                Button("Sign In") {
                     startLogin()
                 }
                 .keyboardShortcut(.defaultAction)
@@ -65,7 +86,7 @@ struct AddAccountView: View {
             }
         }
         .padding(24)
-        .frame(width: 380)
+        .frame(width: 400)
         .onDisappear {
             loginTask?.cancel()
             loginTask = nil
@@ -77,6 +98,7 @@ struct AddAccountView: View {
         guard !trimmed.isEmpty, !isLoading else { return }
 
         isLoading = true
+        loadingMessage = "Waiting for authentication…"
         errorMessage = nil
 
         loginTask = Task {
@@ -84,16 +106,26 @@ struct AddAccountView: View {
                 isLoading = false
                 loginTask = nil
             }
+            let account: AccountStore.Account
             do {
-                try await accountStore.signIn(handle: trimmed)
-                dismiss()
+                account = try await accountStore.signIn(handle: trimmed)
             } catch DriveOAuthError.userCancelled {
                 errorMessage = DriveOAuthError.userCancelled.errorDescription
+                return
             } catch is CancellationError {
                 errorMessage = DriveOAuthError.userCancelled.errorDescription
+                return
             } catch {
                 errorMessage = "Sign-in failed: \(error.localizedDescription)"
+                return
             }
+
+            loadingMessage = "Checking account capabilities…"
+            let statusModel = AccountStatusModel()
+            await statusModel.load(account: account)
+            let destination = Self.postSignInDestination(for: statusModel.snapshot(for: account.id))
+            onSignedIn?(account.id, destination)
+            dismiss()
         }
     }
 }

@@ -17,6 +17,11 @@ public enum DriveSidebarSection: Hashable, Sendable {
     case utilities
 }
 
+public enum AccountSidebarGroup: Hashable, Sendable {
+    case primary
+    case protocolAndDiagnostics
+}
+
 public struct DriveSidebarRow: Identifiable, Hashable, Sendable {
     public var id: String { source.stableID }
     public let source: BrowserSource
@@ -63,6 +68,19 @@ public struct DriveSidebarRow: Identifiable, Hashable, Sendable {
 }
 
 public enum DriveSidebarProjection {
+    public static func accountGroup(for destination: AccountDestination) -> AccountSidebarGroup {
+        switch destination {
+        case .drive, .sharedDrive, .teamDrives, .backups, .activity:
+            return .primary
+        case .overview, .publicRecords, .publicBlobs, .spaces, .privateAppState, .serverAndAccount:
+            return .protocolAndDiagnostics
+        }
+    }
+
+    public static func isDiagnosticDestination(_ destination: AccountDestination) -> Bool {
+        accountGroup(for: destination) == .protocolAndDiagnostics
+    }
+
     static func matching(_ rows: [DriveSidebarRow], query: String) -> [DriveSidebarRow] {
         let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !terms.isEmpty else { return rows }
@@ -136,13 +154,6 @@ public enum DriveSidebarProjection {
             symbolName: "square.and.arrow.down",
             section: utilSection
         ))
-        result.append(DriveSidebarRow(
-            source: .global(.addAccount),
-            title: "Add Account…",
-            subtitle: nil,
-            symbolName: "person.badge.plus",
-            section: utilSection
-        ))
 
         return result
     }
@@ -192,6 +203,7 @@ public struct DriveSidebarView: View {
     @Bindable var session: BrowserSession
     let recentRepositoryStore: RecentRepositoryStore
     @Environment(AccountStore.self) private var accountStore
+    @State private var expandedDiagnosticsAccountDIDs: Set<String> = []
 
     public init(session: BrowserSession, recentRepositoryStore: RecentRepositoryStore) {
         self.session = session
@@ -230,12 +242,49 @@ public struct DriveSidebarView: View {
                 }
             }
 
-            // Group by account if any
-            ForEach(accountSummaries, id: \.did) { account in
-                let accountRows = rows.filter { $0.section == .account(account.did) }
-                Section(header: Text(account.handle.isEmpty ? account.did : account.handle)) {
-                    ForEach(accountRows) { row in
-                        rowView(for: row)
+            // Accounts section: inline sign-in when empty, grouped rows per account when connected
+            if accountSummaries.isEmpty {
+                Section {
+                    Button {
+                        session.isAddAccountSheetPresented = true
+                    } label: {
+                        Label("Sign In to ATProto", systemImage: "person.badge.plus")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                    .padding(.vertical, 2)
+                } header: {
+                    accountsHeader(title: "Accounts", showAddButton: true)
+                }
+            } else {
+                ForEach(Array(accountSummaries.enumerated()), id: \.element.did) { index, account in
+                    let accountRows = rows.filter { $0.section == .account(account.did) }
+                    let primaryRows = accountRows.filter { row in
+                        row.accountDestination.map { DriveSidebarProjection.accountGroup(for: $0) == .primary } ?? true
+                    }
+                    let diagnosticRows = accountRows.filter { row in
+                        row.accountDestination.map { DriveSidebarProjection.accountGroup(for: $0) == .protocolAndDiagnostics } ?? false
+                    }
+                    Section {
+                        ForEach(primaryRows) { row in
+                            rowView(for: row)
+                        }
+                        if !diagnosticRows.isEmpty {
+                            DisclosureGroup(
+                                "Protocol & Diagnostics",
+                                isExpanded: diagnosticsExpansionBinding(for: account.did)
+                            ) {
+                                ForEach(diagnosticRows) { row in
+                                    rowView(for: row)
+                                }
+                            }
+                        }
+                    } header: {
+                        accountsHeader(
+                            title: account.handle.isEmpty ? account.did : account.handle,
+                            showAddButton: index == 0
+                        )
                     }
                 }
             }
@@ -259,6 +308,12 @@ public struct DriveSidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .onChange(of: session.selectedSource, initial: true) { _, selectedSource in
+            if case .account(let did, let destination) = selectedSource,
+               DriveSidebarProjection.isDiagnosticDestination(destination) {
+                expandedDiagnosticsAccountDIDs.insert(did)
+            }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 Divider()
@@ -280,6 +335,39 @@ public struct DriveSidebarView: View {
             }
             .background(.bar)
         }
+    }
+
+    @ViewBuilder
+    private func accountsHeader(title: String, showAddButton: Bool) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+            if showAddButton {
+                Button {
+                    session.isAddAccountSheetPresented = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.borderless)
+                .help("Sign In to ATProto Account…")
+                .accessibilityLabel("Add ATProto Account")
+            }
+        }
+    }
+
+    private func diagnosticsExpansionBinding(for accountDID: String) -> Binding<Bool> {
+        Binding(
+            get: { expandedDiagnosticsAccountDIDs.contains(accountDID) },
+            set: { isExpanded in
+                if isExpanded {
+                    expandedDiagnosticsAccountDIDs.insert(accountDID)
+                } else {
+                    expandedDiagnosticsAccountDIDs.remove(accountDID)
+                }
+            }
+        )
     }
 
     @ViewBuilder

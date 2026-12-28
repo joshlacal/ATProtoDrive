@@ -38,7 +38,7 @@ enum DriveError: LocalizedError, Equatable {
         case .invalidCode: "Enter the 40-character offline recovery code that came with this backup."
         case .unsupportedArchive: "Choose an ATProtoDrive encrypted backup in a supported format."
         case .noSelection: "Select a file or folder first."
-        case .unsupportedServer: "Your server could not complete this Space request. Check its Spaces support and your account permissions."
+        case .unsupportedServer: "Your account server could not complete this Space request. My Drive requires an AT Protocol Spaces host (#atproto_space_host and #atproto_kem) and Space permissions."
         case .offlineConflict: "This Mac and the server have conflicting changes. Both copies are intact."
         case .syncInProgress: "Another window is syncing this drive. Try again when it finishes."
         case .pendingChanges: "Sync your changes or preserve them in On My Mac before removing the offline copy."

@@ -222,12 +222,13 @@ public final class AccountStore {
     }
 
     /// Runs the complete interactive OAuth sign-in flow using `ASWebAuthenticationSession`.
+    @discardableResult
     public func signIn(
         handle: String,
         using presenter: any OAuthSessionPresenting = ASWebAuthenticationSessionCoordinator.shared
-    ) async throws {
+    ) async throws -> Account {
         let challenge = try await beginLoginChallenge(handle: handle)
-        try await completeInteractiveLogin(challenge: challenge, using: presenter)
+        return try await completeInteractiveLogin(challenge: challenge, using: presenter)
     }
 
     /// Runs the complete interactive OAuth reconnection flow for an existing DID using `ASWebAuthenticationSession`.
@@ -242,10 +243,11 @@ public final class AccountStore {
     /// Presents an already-started OAuth challenge via `presenter` and completes token exchange.
     /// Removes the corresponding `PendingLogin` entry immediately if validation, presentation,
     /// cancellation, or callback handling fails.
+    @discardableResult
     public func completeInteractiveLogin(
         challenge: OAuthLoginChallenge,
         using presenter: any OAuthSessionPresenting = ASWebAuthenticationSessionCoordinator.shared
-    ) async throws {
+    ) async throws -> Account {
         let validURL: URL
         do {
             validURL = try DriveOAuthConfiguration.validateAuthorizationURL(challenge.authorizationURL)
@@ -266,7 +268,7 @@ public final class AccountStore {
         }
 
         do {
-            try await handleCallback(callbackURL)
+            return try await handleCallback(callbackURL)
         } catch {
             cancelPendingLogin(state: challenge.state)
             throw error
@@ -365,7 +367,8 @@ public final class AccountStore {
 
 
     /// Complete OAuth from an `ASWebAuthenticationSession` callback URL.
-    public func handleCallback(_ url: URL) async throws {
+    @discardableResult
+    public func handleCallback(_ url: URL) async throws -> Account {
         let referenceDate = now()
         let state = try DriveOAuthConfiguration.validateCallbackURL(url)
 
@@ -380,10 +383,10 @@ public final class AccountStore {
             throw DriveOAuthError.unknownPendingLogin
         }
 
-        try await completeLogin(pending: pending, url: url)
+        return try await completeLogin(pending: pending, url: url)
     }
 
-    private func completeLogin(pending: PendingLogin, url: URL) async throws {
+    private func completeLogin(pending: PendingLogin, url: URL) async throws -> Account {
         try await pending.client.handleOAuthCallback(url: url)
         let (storedDID, storedHandle, _) = await pending.client.getActiveAccountInfo()
         guard let did = storedDID ?? (pending.did.isEmpty ? nil : pending.did) else {
@@ -416,6 +419,7 @@ public final class AccountStore {
 
         savePersistedAccounts()
         await onAccountAuthenticated?(did)
+        return account
     }
 
     /// Restore persisted sessions on launch (namespace per DID: "atprotodrive.<did>").
