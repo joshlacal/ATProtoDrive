@@ -1055,6 +1055,17 @@ struct DriveArchiveSheet: View {
             }
             code = ""
             output = url
+            if local, case .drive(let catalog, _) = source,
+               let digest = try? DriveFormat.digest(catalog.encoded()) {
+                let sourceLibraryID = accounts.first ?? DriveScheduledBackupConfig.localLibraryID
+                try? await shelf.recordSnapshot(
+                    for: url,
+                    sourceLibraryID: sourceLibraryID,
+                    catalogRevision: catalog.revision,
+                    catalogDigest: digest,
+                    origin: .manual
+                )
+            }
             library.backupsChanged()
             let reminder = local
                 ? "Copy it to another device to protect against loss of this Mac."

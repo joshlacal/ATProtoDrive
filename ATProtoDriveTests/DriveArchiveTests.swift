@@ -584,6 +584,162 @@ struct DriveArchiveTests {
         #expect(selection.contains(newID))
     }
 
+    private final class InMemoryScheduledBackupKeyStore: DriveScheduledBackupKeyStore, @unchecked Sendable {
+        private let lock = NSLock()
+        private var storedCode: String?
+
+        init(code: String? = nil) {
+            self.storedCode = code
+        }
+
+        func recoveryCode() throws -> String? {
+            lock.withLock { storedCode }
+        }
+
+        func setRecoveryCode(_ code: String) throws {
+            lock.withLock { storedCode = code }
+        }
+
+        func clearRecoveryCode() throws {
+            lock.withLock { storedCode = nil }
+        }
+    }
+
+    @Test func shelfMetadataFreshnessTrashAndScheduledOnlyPruning() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let saved = try await DriveFiles.text("v1", named: "Plan.txt", parent: nil, catalog: DriveCatalog(), storage: dir.disk)
+        let v1Catalog = saved.catalog
+        let v1Digest = DriveFormat.digest(try v1Catalog.encoded())
+
+        let shelfRoot = dir.root.appendingPathComponent("Shelf", isDirectory: true)
+        let shelf = DriveBackupShelf(root: shelfRoot)
+        let code = try LabyrinthFrames.generateCode()
+
+        // Manual backup is recorded and makes freshness clean.
+        let manualURL = try await DriveArchive.export(.drive(v1Catalog, dir.disk), code: code, to: shelfRoot)
+        try await shelf.recordSnapshot(
+            for: manualURL,
+            sourceLibraryID: DriveScheduledBackupConfig.localLibraryID,
+            catalogRevision: v1Catalog.revision,
+            catalogDigest: v1Digest,
+            origin: .manual,
+            createdAt: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+
+        let fresh = await shelf.freshness(
+            for: DriveScheduledBackupConfig.localLibraryID,
+            currentRevision: v1Catalog.revision,
+            currentDigest: v1Digest
+        )
+        #expect(fresh.lastBackupAt != nil)
+        #expect(!fresh.hasUnbackedUpChanges)
+
+        // Mutating the catalog marks freshness stale.
+        let updated = try await DriveFiles.text("v2", named: "Plan2.txt", parent: nil, catalog: v1Catalog, storage: dir.disk)
+        let v2Digest = DriveFormat.digest(try updated.catalog.encoded())
+        let stale = await shelf.freshness(
+            for: DriveScheduledBackupConfig.localLibraryID,
+            currentRevision: updated.catalog.revision,
+            currentDigest: v2Digest
+        )
+        #expect(stale.hasUnbackedUpChanges)
+
+        // Add 3 scheduled snapshots and prune keeping 1: only 2 oldest scheduled snapshots are removed; manual stays intact.
+        var scheduledURLs: [URL] = []
+        for idx in 1...3 {
+            let url = shelfRoot.appendingPathComponent("Scheduled-\(idx).\(DriveArchive.fileExtension)")
+            try await DriveScheduledBackupArchiveWriter.writeDriveArchive(
+                catalog: updated.catalog,
+                storage: dir.disk,
+                code: code,
+                destination: url
+            )
+            try await shelf.recordSnapshot(
+                for: url,
+                sourceLibraryID: DriveScheduledBackupConfig.localLibraryID,
+                catalogRevision: updated.catalog.revision,
+                catalogDigest: v2Digest,
+                origin: .scheduled,
+                createdAt: Date(timeIntervalSince1970: 1_700_000_000 + Double(idx * 60))
+            )
+            scheduledURLs.append(url)
+        }
+
+        let pruned = try await shelf.pruneScheduledSnapshots(
+            for: DriveScheduledBackupConfig.localLibraryID,
+            keeping: 1
+        )
+        #expect(pruned.count == 2)
+        #expect(FileManager.default.fileExists(atPath: manualURL.path))
+        #expect(FileManager.default.fileExists(atPath: scheduledURLs[2].path))
+        #expect(!FileManager.default.fileExists(atPath: scheduledURLs[0].path))
+        #expect(!FileManager.default.fileExists(atPath: scheduledURLs[1].path))
+
+        // Listing exposes origin and ignores .backup-metadata.json.
+        let entries = try await shelf.list()
+        #expect(entries.count == 2)
+        #expect(entries.contains { $0.url == manualURL && $0.origin == .manual })
+        #expect(entries.contains { $0.url == scheduledURLs[2] && $0.origin == .scheduled })
+
+        // Deleting an entry moves it to Finder Trash and removes it from shelf listing.
+        let toDelete = try #require(entries.first { $0.url == scheduledURLs[2] })
+        try await shelf.delete(entry: toDelete)
+        #expect(!FileManager.default.fileExists(atPath: scheduledURLs[2].path))
+        #expect(try await shelf.list().map(\.url) == [manualURL])
+    }
+
+    @Test func scheduledBackupRunnerRespectsOptInCreatesVerifiableArchiveAndSkipsUnchanged() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let stateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
+        let locksRoot = dir.root.appendingPathComponent("Locks", isDirectory: true)
+        let destinationRoot = dir.root.appendingPathComponent("ScheduledShelf", isDirectory: true)
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let code = try LabyrinthFrames.generateCode()
+        let keyStore = InMemoryScheduledBackupKeyStore(code: code)
+
+        _ = try await DriveFiles.text("hello scheduled", named: "Memo.txt", parent: nil, catalog: DriveCatalog(), storage: dir.disk)
+
+        // Default config is disabled and unconfirmed -> runner does nothing.
+        let runner = DriveScheduledBackupRunner(
+            configStore: configStore,
+            keyStore: keyStore,
+            libraryRoot: dir.disk.root,
+            offlineRoot: dir.root.appendingPathComponent("Offline", isDirectory: true),
+            locksRoot: locksRoot
+        )
+        #expect(await runner.runIfDue(force: true) == nil)
+
+        // Enabled without recoveryCodeConfirmed -> still refuses to run.
+        var unconfirmed = DriveScheduledBackupConfig()
+        unconfirmed.isEnabled = true
+        unconfirmed.recoveryCodeConfirmed = false
+        unconfirmed.destinationFolderPath = destinationRoot.path
+        try await configStore.saveScheduledBackupConfig(unconfirmed)
+        #expect(await runner.runIfDue(force: true) == nil)
+
+        // Opt-in + confirmed -> creates a verified .atdlock snapshot readable by DriveArchive.inspect.
+        var enabled = unconfirmed
+        enabled.recoveryCodeConfirmed = true
+        enabled.retentionLimit = 2
+        try await configStore.saveScheduledBackupConfig(enabled)
+
+        let firstRun = try #require(await runner.runIfDue(force: true))
+        #expect(firstRun.errorsByLibrary.isEmpty)
+        let snapshotURL = try #require(firstRun.createdSnapshots[DriveScheduledBackupConfig.localLibraryID])
+        let summary = try await DriveArchive.inspect(snapshotURL, code: code)
+        #expect(summary.count == 1)
+        #expect(configStore.loadScheduledBackupConfig().lastRunAt != nil)
+
+        // Running again with unchanged catalog skips creating a redundant snapshot.
+        let secondRun = try #require(await runner.runIfDue(force: true))
+        #expect(secondRun.createdSnapshots.isEmpty)
+        #expect(secondRun.skippedUnchangedLibraries.contains(DriveScheduledBackupConfig.localLibraryID))
+    }
+
     private struct UnverifiedUpload: DriveStorage {
         let disk: DiskDriveStorage
         func load() async throws -> DriveCatalog { try await disk.load() }

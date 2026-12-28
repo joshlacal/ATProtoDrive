@@ -279,7 +279,9 @@ public struct ContentBrowserView: View {
                             refreshToken: backupsRefreshToken
                         )
                     case .activity:
-                        ActivityView(transferQueue: activeTransferQueue)
+                        ActivityView(transferQueue: activeTransferQueue) { descriptor in
+                            openTransferSource(descriptor)
+                        }
                     case .serverAndAccount:
                         ServerAndAccountView(
                             accountDID: did,
@@ -313,7 +315,9 @@ public struct ContentBrowserView: View {
                     case .recovery:
                         DriveRecoveryView(library: driveLibrary, store: activeBackupStore, queue: activeTransferQueue, session: session)
                     case .localActivity:
-                        ActivityView(transferQueue: activeTransferQueue)
+                        ActivityView(transferQueue: activeTransferQueue) { descriptor in
+                            openTransferSource(descriptor)
+                        }
                     case .openPublicRepository:
                         ContentUnavailableView {
                             Label("Open Public Repository", systemImage: "globe")
@@ -481,6 +485,18 @@ public struct ContentBrowserView: View {
                     owningAccount: owningAccount
                 )
             }
+        }
+    }
+
+    private func openTransferSource(_ descriptor: TransferRetryDescriptor) {
+        if let accountDID = descriptor.sourceAccountDID {
+            if descriptor.sourceTeamSpaceURI != nil {
+                session.selectSource(.account(did: accountDID, destination: .teamDrives))
+            } else {
+                session.selectSource(.account(did: accountDID, destination: .drive))
+            }
+        } else {
+            session.selectSource(.global(.localDrive))
         }
     }
 }

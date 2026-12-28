@@ -105,16 +105,28 @@ private actor DriveOutcome<Value: Sendable> {
 
 extension TransferQueue {
     /// Use the existing account-parking fence, cancellation and Activity view for
-    /// file operations. A retry needs a fresh catalog and user-selected access.
+    /// file operations. Safe non-secret operations pass `allowRetry: true` and a
+    /// `TransferRetryDescriptor` so transient failures retry automatically and
+    /// interrupted jobs remain retryable after app relaunch. Secret-bearing backup
+    /// and recovery flows keep `allowRetry: false` and never persist descriptors.
     @MainActor
     func driveOperation<Value: Sendable>(
         _ title: String, accounts: Set<String> = [], kind: TransferKind = .custom,
-        recordDestination: Bool = false, onStart: (UUID) -> Void = { _ in },
+        recordDestination: Bool = false,
+        allowRetry: Bool = false,
+        retryDescriptor: TransferRetryDescriptor? = nil,
+        onStart: (UUID) -> Void = { _ in },
         perform: @escaping @Sendable (@escaping DriveProgress) async throws -> Value
     ) async throws -> Value {
         try Task.checkCancellation()
         let result = DriveOutcome<Value>()
-        let id = enqueueAndRun(kind: kind, title: title, requiredAccountDIDs: accounts, allowRetry: false) { report in
+        let id = enqueueAndRun(
+            kind: kind,
+            title: title,
+            requiredAccountDIDs: accounts,
+            allowRetry: allowRetry,
+            retryDescriptor: allowRetry ? retryDescriptor : nil
+        ) { report in
             do {
                 report(.running, 0, nil)
                 let value = try await perform { count, total in report(.running, count, total) }
@@ -136,5 +148,215 @@ extension TransferQueue {
         try Task.checkCancellation()
         if let state = job(id: id)?.state, state == .cancelled || state == .interrupted { throw CancellationError() }
         return try await result.value()
+    }
+
+    /// Registers a persistent Drive descriptor replayer backed by `DriveLibrary` and `AccountStore`.
+    @MainActor
+    func registerDriveDescriptorReplayer(library: DriveLibrary, accountStore: AccountStore) {
+        registerDescriptorReplayer { [weak library, weak accountStore] _, descriptor in
+            guard let library, let accountStore else { return nil }
+            return DriveTransferReplayer.operation(
+                for: descriptor,
+                library: library,
+                accountStore: accountStore
+            )
+        }
+    }
+}
+
+/// Reconstructs non-secret Drive `TransferOperation` closures from persisted
+/// `TransferRetryDescriptor` values after app relaunch.
+@MainActor
+enum DriveTransferReplayer {
+    static func operation(
+        for descriptor: TransferRetryDescriptor,
+        library: DriveLibrary,
+        accountStore: AccountStore
+    ) -> TransferOperation? {
+        switch descriptor {
+        case .driveUpload(let accountDID, let teamSpaceURI, let sourcePaths, let destinationFolderID, let replacingItemID, let starImported):
+            guard teamSpaceURI == nil, !sourcePaths.isEmpty else { return nil }
+            let account: AccountStore.Account?
+            if let accountDID {
+                guard let resolved = accountStore.account(for: accountDID) else { return nil }
+                account = resolved
+            } else {
+                account = nil
+            }
+            let urls = sourcePaths.map { URL(fileURLWithPath: $0) }
+            let disk = library.disk
+            return { report in
+                report(.running, 0, nil)
+                let target: any DriveStorage
+                if let account {
+                    target = try await library.cloudDrive(for: account)
+                } else {
+                    target = disk
+                }
+                let latest = try await target.load()
+                var result = try await DriveFiles.importItems(
+                    urls,
+                    into: destinationFolderID,
+                    catalog: latest,
+                    storage: target,
+                    replacing: replacingItemID
+                ) { done, total in
+                    report(.running, done, total)
+                }
+                if starImported && !result.selection.isEmpty {
+                    var starred = result.catalog
+                    try starred.star(result.selection, value: true)
+                    let saved = try await target.save(starred, replacing: result.catalog)
+                    result = DriveChange(saved, result.selection)
+                }
+                await MainActor.run { library.changed(accountDID) }
+                return nil
+            }
+
+        case .driveExport(let accountDID, let teamSpaceURI, let itemIDs, let destinationDirectoryPath, let versionID):
+            guard teamSpaceURI == nil, !itemIDs.isEmpty else { return nil }
+            let account: AccountStore.Account?
+            if let accountDID {
+                guard let resolved = accountStore.account(for: accountDID) else { return nil }
+                account = resolved
+            } else {
+                account = nil
+            }
+            let destination = URL(fileURLWithPath: destinationDirectoryPath, isDirectory: true)
+            let disk = library.disk
+            return { report in
+                report(.running, 0, nil)
+                let source: any DriveStorage
+                if let account {
+                    source = try await library.cloudDrive(for: account)
+                } else {
+                    source = disk
+                }
+                let catalog = try await source.load()
+                if let versionID, let itemID = itemIDs.first,
+                   let item = catalog.items[itemID],
+                   let version = item.versions.first(where: { $0.id == versionID }) {
+                    var single = DriveCatalog()
+                    try single.insert(DriveItem(parent: nil, name: item.name, kind: .file, date: version.date, versions: [version]))
+                    return try await DriveFiles.export(single, from: source, to: destination) { done, total in
+                        report(.running, done, total)
+                    }
+                }
+                return try await DriveFiles.export(catalog.projection(of: Set(itemIDs)), from: source, to: destination) { done, total in
+                    report(.running, done, total)
+                }
+            }
+
+        case .driveOfflineSync(let accountDID, let teamSpaceURI, let enable, let preserve):
+            guard teamSpaceURI == nil, let accountDID, let account = accountStore.account(for: accountDID) else {
+                return nil
+            }
+            let replica = library.replica(for: accountDID)
+            let owner = replica.ownerKey
+            let disk = library.disk
+            return { report in
+                report(.running, 0, nil)
+                let remote = try await library.cloudDrive(for: account)
+                if preserve {
+                    _ = try await replica.preserveAndRefresh(with: remote, owner: owner, library: disk) { done, total in
+                        report(.running, done, total)
+                    }
+                    await MainActor.run { library.changed() }
+                } else {
+                    _ = try await replica.sync(with: remote, owner: owner, enable: enable) { done, total in
+                        report(.running, done, total)
+                    }
+                }
+                await MainActor.run { library.changed(accountDID) }
+                return nil
+            }
+
+        case .driveVerifyOffline(let accountDID, let teamSpaceURI):
+            guard teamSpaceURI == nil, let accountDID, let account = accountStore.account(for: accountDID) else {
+                return nil
+            }
+            let replica = library.replica(for: accountDID)
+            let owner = replica.ownerKey
+            return { report in
+                report(.running, 0, nil)
+                let remote = try await library.cloudDrive(for: account)
+                _ = try await replica.verifyOfflineFiles(with: remote, owner: owner) { done, total in
+                    report(.running, done, total)
+                }
+                return nil
+            }
+
+        case .driveFinderCompare(let accountDID, let teamSpaceURI, let sourcePaths, let folderID):
+            guard teamSpaceURI == nil, !sourcePaths.isEmpty else { return nil }
+            let account: AccountStore.Account?
+            if let accountDID {
+                guard let resolved = accountStore.account(for: accountDID) else { return nil }
+                account = resolved
+            } else {
+                account = nil
+            }
+            let urls = sourcePaths.map { URL(fileURLWithPath: $0) }
+            let disk = library.disk
+            return { report in
+                report(.running, 0, nil)
+                let source: any DriveStorage
+                if let account {
+                    source = try await library.cloudDrive(for: account)
+                } else {
+                    source = disk
+                }
+                let latest = try await source.load()
+                _ = try await DriveFinderUpdate.compare(urls, into: folderID, catalog: latest, storage: source) { done, total in
+                    report(.running, done, total)
+                }
+                return nil
+            }
+
+        case .driveCopy(let sourceAccountDID, let sourceTeamSpaceURI, let destinationAccountDID, let itemIDs):
+            guard sourceTeamSpaceURI == nil, !itemIDs.isEmpty else { return nil }
+            let sourceAccount: AccountStore.Account?
+            if let sourceAccountDID {
+                guard let resolved = accountStore.account(for: sourceAccountDID) else { return nil }
+                sourceAccount = resolved
+            } else {
+                sourceAccount = nil
+            }
+            let destinationAccount: AccountStore.Account?
+            if let destinationAccountDID {
+                guard let resolved = accountStore.account(for: destinationAccountDID) else { return nil }
+                destinationAccount = resolved
+            } else {
+                destinationAccount = nil
+            }
+            let disk = library.disk
+            return { report in
+                report(.running, 0, nil)
+                let source: any DriveStorage
+                if let sourceAccount {
+                    source = try await library.cloudDrive(for: sourceAccount)
+                } else {
+                    source = disk
+                }
+                let target: any DriveStorage
+                if let destinationAccount {
+                    target = try await library.cloudDrive(for: destinationAccount)
+                } else {
+                    target = disk
+                }
+                let snapshot = try await source.load()
+                let base = try await target.load()
+                _ = try await DriveCopy.transfer(
+                    snapshot.projection(of: Set(itemIDs), currentOnly: false),
+                    from: source,
+                    to: target,
+                    catalog: base,
+                    parent: nil
+                ) { done, total in
+                    report(.running, done, total)
+                }
+                await MainActor.run { library.changed(destinationAccountDID) }
+                return nil
+            }
+        }
     }
 }

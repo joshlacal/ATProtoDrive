@@ -28,6 +28,7 @@ struct DriveRecoveryView: View {
     let store: BackupStore
     let queue: TransferQueue
     let session: BrowserSession
+    @Environment(AccountStore.self) private var accountStore: AccountStore?
     @State private var exporting: BackupPackageSummary?
     @State private var browsing: BackupPackageSummary?
     private struct BackupRequest: Identifiable {
@@ -48,6 +49,22 @@ struct DriveRecoveryView: View {
     @State private var problem: String?
     @State private var isDropTargeted = false
 
+    // Freshness & scheduled backups state
+    @State private var localFreshness: DriveBackupFreshness?
+    @State private var scheduleConfig = DriveScheduledBackupConfig()
+    @State private var showingScheduleSetupSheet = false
+    @State private var pendingGeneratedCode = ""
+    @State private var confirmedCodeSaved = false
+    @State private var copiedSetupCode = false
+    @State private var isRunningScheduledBackup = false
+
+    // Trash confirmations
+    @State private var entryToTrash: DriveBackupShelf.Entry?
+    @State private var packageToTrash: BackupPackageSummary?
+
+    private let sharedConfigStore = DriveSharedConfigStore()
+    private let scheduledKeyStore = KeychainDriveScheduledBackupKeyStore()
+
     var body: some View {
         Group {
             if let browsing {
@@ -67,6 +84,8 @@ struct DriveRecoveryView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+
+                        freshnessBanner
 
                         HStack(spacing: 10) {
                             Button("Back Up Local Files…", systemImage: "lock.doc") {
@@ -117,6 +136,8 @@ struct DriveRecoveryView: View {
                         }
 
                         Divider()
+                        scheduledBackupsSection
+                        Divider()
                         localBackups
                         Divider()
                         localRepositoryBackups
@@ -132,13 +153,19 @@ struct DriveRecoveryView: View {
             }
         }
         .navigationTitle("Backups")
-        .task { await store.reload() }
+        .task {
+            await store.reload()
+            scheduleConfig = sharedConfigStore.loadScheduledBackupConfig()
+            await refreshFreshness()
+        }
         .task(id: library.backupGeneration) {
             do {
                 backups = try await library.backups.list()
                 listingProblem = nil
             } catch is CancellationError {}
             catch { listingProblem = DriveBrowser.describe(error) }
+            scheduleConfig = sharedConfigStore.loadScheduledBackupConfig()
+            await refreshFreshness()
         }
         .onChange(of: scenePhase) { if scenePhase == .active { library.backupsChanged() } }
         .sheet(item: $creating) { request in
@@ -151,6 +178,408 @@ struct DriveRecoveryView: View {
         }
         .sheet(item: $exporting) { package in
             DriveArchiveSheet(source: .repository(package, store.service), library: library, store: store, queue: queue)
+        }
+        .sheet(isPresented: $showingScheduleSetupSheet) {
+            scheduledBackupSetupSheet
+        }
+        .confirmationDialog(
+            "Move Encrypted Backup to Trash",
+            isPresented: Binding(
+                get: { entryToTrash != nil },
+                set: { if !$0 { entryToTrash = nil } }
+            ),
+            presenting: entryToTrash
+        ) { entry in
+            Button("Move to Trash", role: .destructive) {
+                Task {
+                    do {
+                        try await library.backups.delete(entry: entry)
+                        library.backupsChanged()
+                    } catch {
+                        problem = DriveBrowser.describe(error)
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { entry in
+            Text("Move “\(entry.url.lastPathComponent)” to Finder Trash? You can still recover it from Trash until you empty Trash.")
+        }
+        .confirmationDialog(
+            "Move Backup to Trash",
+            isPresented: Binding(
+                get: { packageToTrash != nil },
+                set: { if !$0 { packageToTrash = nil } }
+            ),
+            presenting: packageToTrash
+        ) { package in
+            Button("Move to Trash", role: .destructive) {
+                Task {
+                    do {
+                        try await store.trash(package: package)
+                        if browsing?.id == package.id {
+                            browsing = nil
+                        }
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        problem = error.localizedDescription
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { package in
+            Text(
+                "Move \"\(package.packageURL.lastPathComponent)\" to the macOS Trash? This only removes the local backup package on this Mac and does not modify your remote repository."
+            )
+        }
+    }
+
+    @ViewBuilder
+    private var freshnessBanner: some View {
+        if let freshness = localFreshness {
+            HStack(spacing: 12) {
+                Image(systemName: freshness.hasUnbackedUpChanges ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(freshness.hasUnbackedUpChanges ? Color.orange : Color.green)
+                VStack(alignment: .leading, spacing: 2) {
+                    if let lastBackupAt = freshness.lastBackupAt {
+                        Text(freshness.hasUnbackedUpChanges
+                             ? "On My Mac has changes since the last backup"
+                             : "On My Mac backup is up to date")
+                            .font(.callout.weight(.medium))
+                        Text("Last backed up \(lastBackupAt.formatted(.relative(presentation: .named))) (\(lastBackupAt.formatted(date: .abbreviated, time: .shortened)))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("On My Mac has not been backed up yet")
+                            .font(.callout.weight(.medium))
+                        Text("Create a manual backup or enable scheduled backups to protect your files.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 8)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(
+                (freshness.hasUnbackedUpChanges ? Color.orange : Color.green).opacity(0.08),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+        }
+    }
+
+    private var scheduledBackupsSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Scheduled Backups")
+                        .font(.headline)
+                    Text("Opt-in encrypted snapshots run automatically in the background via ATProtoDriveSyncAgent when files change.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 12)
+                Toggle("Enable Scheduled Backups", isOn: Binding(
+                    get: { scheduleConfig.isEnabled && scheduleConfig.recoveryCodeConfirmed },
+                    set: { newValue in
+                        if newValue {
+                            beginEnableScheduledBackups()
+                        } else {
+                            disableScheduledBackups()
+                        }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .accessibilityLabel("Enable Scheduled Backups")
+            }
+
+            if scheduleConfig.isEnabled && scheduleConfig.recoveryCodeConfirmed {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 16) {
+                        Picker("Cadence", selection: Binding(
+                            get: { scheduleConfig.cadence },
+                            set: { cadence in
+                                updateSchedule { $0.cadence = cadence }
+                            }
+                        )) {
+                            ForEach(DriveBackupCadence.allCases) { cadence in
+                                Text(cadence.displayLabel).tag(cadence)
+                            }
+                        }
+                        .frame(maxWidth: 220)
+
+                        Stepper(
+                            "Keep last \(scheduleConfig.clampedRetentionLimit) scheduled \(scheduleConfig.clampedRetentionLimit == 1 ? "snapshot" : "snapshots")",
+                            value: Binding(
+                                get: { scheduleConfig.clampedRetentionLimit },
+                                set: { limit in
+                                    updateSchedule { $0.retentionLimit = limit }
+                                }
+                            ),
+                            in: DriveScheduledBackupConfig.minRetentionLimit...DriveScheduledBackupConfig.maxRetentionLimit
+                        )
+                    }
+                    .font(.callout)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Libraries")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 16) {
+                            Toggle("On My Mac", isOn: Binding(
+                                get: { scheduleConfig.targetLibraryIDs.contains(DriveScheduledBackupConfig.localLibraryID) },
+                                set: { include in
+                                    updateSchedule { config in
+                                        if include {
+                                            config.targetLibraryIDs.insert(DriveScheduledBackupConfig.localLibraryID)
+                                        } else {
+                                            config.targetLibraryIDs.remove(DriveScheduledBackupConfig.localLibraryID)
+                                        }
+                                    }
+                                }
+                            ))
+                            if let accounts = accountStore?.accounts {
+                                ForEach(accounts) { account in
+                                    Toggle("My Drive · \(account.handle)", isOn: Binding(
+                                        get: { scheduleConfig.targetLibraryIDs.contains(account.id) },
+                                        set: { include in
+                                            updateSchedule { config in
+                                                if include {
+                                                    config.targetLibraryIDs.insert(account.id)
+                                                } else {
+                                                    config.targetLibraryIDs.remove(account.id)
+                                                }
+                                            }
+                                        }
+                                    ))
+                                }
+                            }
+                        }
+                        .font(.callout)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Destination Folder")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Image(systemName: "folder")
+                                .foregroundStyle(.secondary)
+                            Text(scheduleConfig.destinationFolderPath ?? "Backups on This Mac (Default Shelf)")
+                                .font(.callout)
+                                .foregroundStyle(scheduleConfig.destinationFolderPath == nil ? .secondary : .primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer(minLength: 8)
+                            if scheduleConfig.destinationFolderPath != nil {
+                                Button("Use Default") {
+                                    updateSchedule { $0.destinationFolderPath = nil }
+                                }
+                                .controlSize(.small)
+                            }
+                            Button("Choose Folder…") {
+                                let panel = NSOpenPanel()
+                                panel.canChooseFiles = false
+                                panel.canChooseDirectories = true
+                                panel.canCreateDirectories = true
+                                panel.allowsMultipleSelection = false
+                                panel.prompt = "Choose"
+                                panel.message = "Choose a local folder for scheduled encrypted backups."
+                                if panel.runModal() == .OK, let url = panel.url {
+                                    let chosenPath = url.path
+                                    updateSchedule { $0.destinationFolderPath = chosenPath }
+                                }
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            runScheduledBackupNow()
+                        } label: {
+                            if isRunningScheduledBackup {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Label("Back Up Now", systemImage: "clock.arrow.circlepath")
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(isRunningScheduledBackup || scheduleConfig.targetLibraryIDs.isEmpty)
+
+                        if let lastRunAt = scheduleConfig.lastRunAt {
+                            Text("Last scheduled check \(lastRunAt.formatted(.relative(presentation: .named)))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Manual .atdlock backups are never pruned automatically.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if let scheduleError = scheduleConfig.lastError, !scheduleError.isEmpty {
+                        Text(scheduleError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+                .padding(14)
+                .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+            }
+        }
+    }
+
+    private var scheduledBackupSetupSheet: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                Image(systemName: "key.fill")
+                    .font(.title2)
+                    .foregroundStyle(.indigo)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Save Your Scheduled Backup Recovery Code")
+                        .font(.headline)
+                    Text("This 40-character Labyrinth recovery code unlocks your scheduled .atdlock snapshots on any Mac.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text(pendingGeneratedCode)
+                    .font(.system(.body, design: .monospaced).weight(.medium))
+                    .textSelection(.enabled)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+
+                Button(copiedSetupCode ? "Copied to Clipboard" : "Copy Recovery Code", systemImage: copiedSetupCode ? "checkmark" : "doc.on.doc") {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(pendingGeneratedCode, forType: .string)
+                    copiedSetupCode = true
+                }
+                .controlSize(.small)
+            }
+
+            Toggle("I have saved this 40-character recovery code in a safe place", isOn: $confirmedCodeSaved)
+                .font(.callout)
+
+            Text("After confirmation, the key is stored in the shared macOS Keychain so ATProtoDriveSyncAgent can encrypt scheduled snapshots unattended.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    pendingGeneratedCode = ""
+                    confirmedCodeSaved = false
+                    copiedSetupCode = false
+                    showingScheduleSetupSheet = false
+                }
+                Button("Enable Scheduled Backups") {
+                    confirmAndEnableScheduledBackups()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!confirmedCodeSaved || pendingGeneratedCode.isEmpty)
+            }
+        }
+        .padding(22)
+        .frame(width: 500)
+    }
+
+    private func beginEnableScheduledBackups() {
+        do {
+            problem = nil
+            if scheduleConfig.recoveryCodeConfirmed,
+               let existing = try scheduledKeyStore.recoveryCode(),
+               !existing.isEmpty {
+                updateSchedule {
+                    $0.isEnabled = true
+                    $0.recoveryCodeConfirmed = true
+                }
+                return
+            }
+            pendingGeneratedCode = try LabyrinthFrames.generateCode()
+            confirmedCodeSaved = false
+            copiedSetupCode = false
+            showingScheduleSetupSheet = true
+        } catch {
+            problem = DriveBrowser.describe(error)
+        }
+    }
+
+    private func confirmAndEnableScheduledBackups() {
+        let codeToStore = pendingGeneratedCode
+        guard confirmedCodeSaved, !codeToStore.isEmpty else { return }
+        do {
+            try scheduledKeyStore.setRecoveryCode(codeToStore)
+            pendingGeneratedCode = ""
+            confirmedCodeSaved = false
+            copiedSetupCode = false
+            showingScheduleSetupSheet = false
+            updateSchedule {
+                $0.recoveryCodeConfirmed = true
+                $0.isEnabled = true
+                $0.lastError = nil
+            }
+        } catch {
+            problem = DriveBrowser.describe(error)
+        }
+    }
+
+    private func disableScheduledBackups() {
+        updateSchedule { $0.isEnabled = false }
+    }
+
+    private func updateSchedule(_ mutate: @escaping @Sendable (inout DriveScheduledBackupConfig) -> Void) {
+        Task {
+            do {
+                let updated = try await sharedConfigStore.updateScheduledBackupConfig(mutate)
+                scheduleConfig = updated
+                DriveDistributedSignals.post(DriveDistributedSignals.configDidChange)
+            } catch {
+                problem = DriveBrowser.describe(error)
+            }
+        }
+    }
+
+    private func runScheduledBackupNow() {
+        guard !isRunningScheduledBackup else { return }
+        isRunningScheduledBackup = true
+        problem = nil
+        let runner = DriveScheduledBackupRunner(
+            configStore: sharedConfigStore,
+            keyStore: scheduledKeyStore,
+            libraryRoot: library.disk.root
+        )
+        Task {
+            defer { isRunningScheduledBackup = false }
+            let outcome = await runner.runIfDue(force: true)
+            scheduleConfig = sharedConfigStore.loadScheduledBackupConfig()
+            if let errors = outcome?.errorsByLibrary, !errors.isEmpty {
+                problem = errors.values.sorted().joined(separator: " ")
+            }
+            library.backupsChanged()
+        }
+    }
+
+    private func refreshFreshness() async {
+        do {
+            let catalog = try await library.disk.load()
+            let digest = DriveFormat.digest(try catalog.encoded())
+            localFreshness = await library.backups.freshness(
+                for: DriveScheduledBackupConfig.localLibraryID,
+                currentRevision: catalog.revision,
+                currentDigest: digest
+            )
+        } catch {
+            localFreshness = nil
         }
     }
 
@@ -237,10 +666,20 @@ struct DriveRecoveryView: View {
                                 .font(.title2)
                                 .foregroundStyle(.indigo.gradient)
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(entry.url.lastPathComponent)
-                                    .font(.body.weight(.medium))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
+                                HStack(spacing: 6) {
+                                    Text(entry.url.lastPathComponent)
+                                        .font(.body.weight(.medium))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    if entry.origin == .scheduled {
+                                        Text("Scheduled")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(.indigo)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.indigo.opacity(0.12), in: Capsule())
+                                    }
+                                }
                                 HStack(spacing: 8) {
                                     Text(entry.modified.formatted(date: .abbreviated, time: .shortened))
                                     Text("·")
@@ -267,6 +706,12 @@ struct DriveRecoveryView: View {
                             .labelStyle(.iconOnly)
                             .buttonStyle(.borderless)
                             .help("Reveal in Finder")
+                            Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                                entryToTrash = entry
+                            }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.borderless)
+                            .help("Move to Trash")
                             Button("Verify or Restore…") {
                                 recovering = RecoveryRequest(url: entry.url)
                             }
@@ -301,55 +746,117 @@ struct DriveRecoveryView: View {
             } else {
                 VStack(spacing: 0) {
                     ForEach(Array(store.packages.enumerated()), id: \.element.id) { index, package in
-                        HStack(spacing: 12) {
-                            Image(systemName: package.manifest.isSpaceBackup ? "externaldrive" : "globe")
-                                .font(.title3)
-                                .foregroundStyle(.secondary)
-                                .frame(width: 24)
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(package.manifest.displayTarget)
-                                    .font(.body.weight(.medium))
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                HStack(spacing: 6) {
-                                    Text(package.manifest.did)
-                                        .font(.system(.caption, design: .monospaced))
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                    Text("·")
-                                    Text(package.manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
-                                    Text("·")
-                                    Text("\(package.manifest.recordCount) \(package.manifest.recordCount == 1 ? "record" : "records")")
-                                    if let rev = package.manifest.commitRev, !rev.isEmpty {
+                        let report = store.verificationReports[package.id]
+                        let isVerifying = store.verifyingPackageIDs.contains(package.id)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 12) {
+                                Image(systemName: package.manifest.isSpaceBackup ? "externaldrive" : "globe")
+                                    .font(.title3)
+                                    .foregroundStyle(.secondary)
+                                    .frame(width: 24)
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 8) {
+                                        Text(package.manifest.displayTarget)
+                                            .font(.body.weight(.medium))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
                                         Text("·")
-                                        Text("rev \(rev)")
-                                            .font(.system(.caption2, design: .monospaced))
+                                            .font(.caption)
+                                            .foregroundStyle(.tertiary)
+                                        repositoryVerificationStatus(for: package, report: report, isVerifying: isVerifying)
+                                    }
+                                    HStack(spacing: 6) {
+                                        Text(package.manifest.did)
+                                            .font(.system(.caption, design: .monospaced))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Text("·")
+                                        Text(package.manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
+                                        Text("·")
+                                        Text("\(package.manifest.recordCount) \(package.manifest.recordCount == 1 ? "record" : "records")")
+                                        if let rev = package.manifest.commitRev, !rev.isEmpty {
+                                            Text("·")
+                                            Text("rev \(rev)")
+                                                .font(.system(.caption2, design: .monospaced))
+                                        }
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                                    .lineLimit(1)
+                                }
+                                Spacer(minLength: 10)
+                                Button("Inspect Offline") {
+                                    browsing = package
+                                }
+                                .controlSize(.small)
+                                Menu {
+                                    Button("Verify Integrity", systemImage: "checkmark.shield") {
+                                        verifyRepositoryPackage(package, policy: .onlineCryptographic)
+                                    }
+                                    .disabled(isVerifying)
+
+                                    Button("Verify Offline (Structure Only)", systemImage: "shield") {
+                                        verifyRepositoryPackage(package, policy: .offlineStructuralOnly)
+                                    }
+                                    .disabled(isVerifying)
+
+                                    Divider()
+
+                                    Button("Encrypt Copy…", systemImage: "lock") {
+                                        exporting = package
+                                    }
+                                    Button("Reveal in Finder", systemImage: "folder") {
+                                        store.revealInFinder(package: package)
+                                    }
+                                    Button("Export Copy…", systemImage: "square.and.arrow.up") {
+                                        Task {
+                                            do {
+                                                problem = nil
+                                                _ = try await store.exportToFolder(package: package)
+                                            } catch is CancellationError {
+                                                return
+                                            } catch {
+                                                problem = error.localizedDescription
+                                            }
+                                        }
+                                    }
+
+                                    Divider()
+
+                                    Button("Move to Trash", systemImage: "trash", role: .destructive) {
+                                        packageToTrash = package
+                                    }
+                                } label: {
+                                    Image(systemName: "ellipsis.circle")
+                                }
+                                .menuStyle(.borderlessButton)
+                                .menuIndicator(.hidden)
+                                .fixedSize()
+                                .help("More actions")
+                            }
+
+                            if let report, report.tier == .structurallyVerifiedOffline, !report.notices.isEmpty {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ForEach(report.notices, id: \.self) { notice in
+                                        Label(notice, systemImage: "info.circle.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.orange)
                                     }
                                 }
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .monospacedDigit()
-                                .lineLimit(1)
+                                .padding(.leading, 36)
                             }
-                            Spacer(minLength: 10)
-                            Button("Inspect Offline") {
-                                browsing = package
-                            }
-                            .controlSize(.small)
-                            Menu {
-                                Button("Encrypt Copy…", systemImage: "lock") {
-                                    exporting = package
+
+                            if let report, !report.isValid, !report.issues.isEmpty {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ForEach(report.issues, id: \.self) { issue in
+                                        Label(issue, systemImage: "exclamationmark.triangle.fill")
+                                            .font(.caption2)
+                                            .foregroundStyle(.red)
+                                    }
                                 }
-                                Button("Reveal in Finder", systemImage: "folder") {
-                                    store.revealInFinder(package: package)
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
+                                .padding(.leading, 36)
                             }
-                            .menuStyle(.borderlessButton)
-                            .menuIndicator(.hidden)
-                            .fixedSize()
-                            .help("More actions")
                         }
                         .padding(.vertical, 10)
 
@@ -359,6 +866,66 @@ struct DriveRecoveryView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func verifyRepositoryPackage(
+        _ package: BackupPackageSummary,
+        policy: BackupVerificationPolicy
+    ) {
+        Task {
+            do {
+                problem = nil
+                _ = try await store.verify(package: package, policy: policy)
+            } catch is CancellationError {
+                return
+            } catch {
+                problem = error.localizedDescription
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func repositoryVerificationStatus(
+        for package: BackupPackageSummary,
+        report: BackupVerificationReport?,
+        isVerifying: Bool
+    ) -> some View {
+        if isVerifying {
+            HStack(spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("Verifying…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else if let report {
+            switch report.tier {
+            case .cryptographicallyVerified where report.isValid:
+                Label("Verified", systemImage: "checkmark.seal.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            case .structurallyVerifiedOffline where report.isValid:
+                Label("Offline Intact", systemImage: "checkmark.shield")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            default:
+                Label("Integrity Failed", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+        } else if package.manifest.isCryptographicallyVerifiedInManifest {
+            Label("Verified", systemImage: "checkmark.seal")
+                .font(.caption)
+                .foregroundStyle(.green)
+        } else if package.manifest.effectiveVerificationTier == .structurallyVerifiedOffline {
+            Label("Offline Structural", systemImage: "checkmark.shield")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        } else {
+            Label("Unverified", systemImage: "questionmark.circle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 }

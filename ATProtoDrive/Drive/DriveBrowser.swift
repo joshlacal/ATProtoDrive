@@ -932,8 +932,18 @@ final class DriveBrowser {
         let owner = replica.ownerKey
         let involved = accounts
         dialog = nil
+        let descriptor = TransferRetryDescriptor.driveVerifyOffline(
+            accountDID: account?.id,
+            teamSpaceURI: teamDrive?.spaceURI
+        )
         run("Checking offline files") {
-            let count = try await self.queue.driveOperation("Checking offline files", accounts: involved, onStart: { self.job = $0 }) { report in
+            let count = try await self.queue.driveOperation(
+                "Checking offline files",
+                accounts: involved,
+                allowRetry: true,
+                retryDescriptor: descriptor,
+                onStart: { self.job = $0 }
+            ) { report in
                 try await replica.verifyOfflineFiles(with: remote, owner: owner, progress: report)
             }
             self.notice = count == 0 ? "All offline files verified." : "Verified all offline files and replaced \(count) damaged or missing parts."
@@ -974,10 +984,22 @@ final class DriveBrowser {
         let driveLabel = teamDrive?.displayTitle ?? "My Drive"
         let title = enable ? "Downloading \(driveLabel)" : preserve ? "Preserving offline edits" : "Syncing \(driveLabel)"
         dialog = nil
+        let descriptor = TransferRetryDescriptor.driveOfflineSync(
+            accountDID: account?.id,
+            teamSpaceURI: teamDrive?.spaceURI,
+            enable: enable,
+            preserve: preserve
+        )
         run(title, retainingResult: !enable && !preserve) {
             defer { if preserve { self.library.changed() } }
             do {
-                let result = try await self.queue.driveOperation(title, accounts: involved, onStart: { self.job = $0 }) { report in
+                let result = try await self.queue.driveOperation(
+                    title,
+                    accounts: involved,
+                    allowRetry: true,
+                    retryDescriptor: descriptor,
+                    onStart: { self.job = $0 }
+                ) { report in
                     if preserve {
                         return try await replica.preserveAndRefresh(with: remote, owner: owner, library: local, progress: report)
                     }
@@ -1289,8 +1311,22 @@ final class DriveBrowser {
         let snapshot = catalog, target = storage
         let pending = id == nil ? (ResultKind.added, interaction) : nil
         let label = id != nil ? "Uploading new version" : (account == nil ? "Importing files" : "Uploading files")
+        let descriptor = TransferRetryDescriptor.driveUpload(
+            accountDID: account?.id,
+            teamSpaceURI: teamDrive?.spaceURI,
+            sourcePaths: urls.map(\.path),
+            destinationFolderID: folder,
+            replacingItemID: id,
+            starImported: starImported
+        )
         run(label) {
-            var result = try await self.queue.driveOperation(label, accounts: self.accounts, onStart: { self.job = $0 }) { report in
+            var result = try await self.queue.driveOperation(
+                label,
+                accounts: self.accounts,
+                allowRetry: true,
+                retryDescriptor: descriptor,
+                onStart: { self.job = $0 }
+            ) { report in
                 try await DriveFiles.importItems(urls, into: folder, catalog: snapshot, storage: target, replacing: id, progress: report)
             }
             if starImported && !result.selection.isEmpty {
@@ -1308,9 +1344,20 @@ final class DriveBrowser {
     func compareFinderFiles(_ urls: [URL]) {
         guard canAdd, dialog == nil else { return }
         let folder = query.folder, snapshot = catalog, source = storage
+        let descriptor = TransferRetryDescriptor.driveFinderCompare(
+            accountDID: account?.id,
+            teamSpaceURI: teamDrive?.spaceURI,
+            sourcePaths: urls.map(\.path),
+            folderID: folder
+        )
         run("Comparing Finder files") {
-            let plan = try await self.queue.driveOperation("Comparing Finder files", accounts: self.accounts,
-                                                           onStart: { self.job = $0 }) { report in
+            let plan = try await self.queue.driveOperation(
+                "Comparing Finder files",
+                accounts: self.accounts,
+                allowRetry: true,
+                retryDescriptor: descriptor,
+                onStart: { self.job = $0 }
+            ) { report in
                 try await DriveFinderUpdate.compare(urls, into: folder, catalog: snapshot, storage: source, progress: report)
             }
             guard self.query.folder == folder, self.query.section == .files, self.dialog == nil, self.comparison == nil else { throw CancellationError() }
@@ -1398,9 +1445,23 @@ final class DriveBrowser {
 
     func export(to directory: URL) {
         let ids = selection, snapshot = catalog, source = storage
+        let descriptor = TransferRetryDescriptor.driveExport(
+            accountDID: account?.id,
+            teamSpaceURI: teamDrive?.spaceURI,
+            itemIDs: Array(ids),
+            destinationDirectoryPath: directory.path,
+            versionID: nil
+        )
         run("Saving to Finder") {
-            let url = try await self.queue.driveOperation("Save to Finder", accounts: self.accounts,
-                                                          kind: .blobDownload, recordDestination: true, onStart: { self.job = $0 }) { report in
+            let url = try await self.queue.driveOperation(
+                "Save to Finder",
+                accounts: self.accounts,
+                kind: .blobDownload,
+                recordDestination: true,
+                allowRetry: true,
+                retryDescriptor: descriptor,
+                onStart: { self.job = $0 }
+            ) { report in
                 try await DriveFiles.export(snapshot.projection(of: ids), from: source, to: directory, progress: report)
             }
             self.notice = "Saved \(url.lastPathComponent) to \(directory.lastPathComponent)"
@@ -1410,9 +1471,23 @@ final class DriveBrowser {
     func exportVersion(_ version: DriveVersion, of item: DriveItem, to directory: URL) {
         guard !readOnly, item.versions.contains(version), catalog.items[item.id] == item else { return }
         let source = storage
+        let descriptor = TransferRetryDescriptor.driveExport(
+            accountDID: account?.id,
+            teamSpaceURI: teamDrive?.spaceURI,
+            itemIDs: [item.id],
+            destinationDirectoryPath: directory.path,
+            versionID: version.id
+        )
         run("Saving version") {
-            let url = try await self.queue.driveOperation("Save version to Finder", accounts: self.accounts,
-                                                          kind: .blobDownload, recordDestination: true, onStart: { self.job = $0 }) { report in
+            let url = try await self.queue.driveOperation(
+                "Save version to Finder",
+                accounts: self.accounts,
+                kind: .blobDownload,
+                recordDestination: true,
+                allowRetry: true,
+                retryDescriptor: descriptor,
+                onStart: { self.job = $0 }
+            ) { report in
                 var snapshot = DriveCatalog()
                 try snapshot.insert(DriveItem(parent: nil, name: item.name, kind: .file, date: version.date, versions: [version]))
                 return try await DriveFiles.export(snapshot, from: source, to: directory, progress: report)
@@ -1426,8 +1501,20 @@ final class DriveBrowser {
         let ids = selection, snapshot = catalog, source = storage, library = library, disk = library.disk
         let involved = accounts.union(destination.map { [$0.id] } ?? [])
         let title = destination == nil ? "Copying to this Mac" : "Copying to My Drive"
+        let descriptor = TransferRetryDescriptor.driveCopy(
+            sourceAccountDID: account?.id,
+            sourceTeamSpaceURI: teamDrive?.spaceURI,
+            destinationAccountDID: destination?.id,
+            itemIDs: Array(ids)
+        )
         run(title) {
-            _ = try await self.queue.driveOperation(title, accounts: involved, onStart: { self.job = $0 }) { report in
+            _ = try await self.queue.driveOperation(
+                title,
+                accounts: involved,
+                allowRetry: true,
+                retryDescriptor: descriptor,
+                onStart: { self.job = $0 }
+            ) { report in
                 let target: any DriveStorage
                 if let destination { target = try await library.cloudDrive(for: destination) } else { target = disk }
                 let base = try await target.load()

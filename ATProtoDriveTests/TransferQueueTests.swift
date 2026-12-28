@@ -798,4 +798,184 @@ struct TransferQueueTests {
         let longETA = TransferTelemetry(bytesPerSecond: 1_000_000, estimatedSecondsRemaining: 3_665)
         #expect(longETA.formattedETA == "1:01:05")
     }
+
+    private struct SimulatedHTTPStatusError: TransferHTTPStatusError, LocalizedError, Sendable {
+        let statusCode: Int
+        let message: String
+
+        var transferHTTPStatusCode: Int? { statusCode }
+        var errorDescription: String? { message }
+    }
+
+    private actor RecordedDelays {
+        private var values: [Duration] = []
+        func append(_ duration: Duration) { values.append(duration) }
+        func snapshot() -> [Duration] { values }
+    }
+
+    @Test("Persisted retryDescriptor survives relaunch normalization and replays via registered replayer")
+    func persistentRetryDescriptorSurvivesRelaunch() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-retry-relaunch")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let descriptor = TransferRetryDescriptor(
+            operation: .driveSync,
+            accountDID: "did:plc:alice",
+            sourceLibraryID: "did:plc:alice"
+        )
+        let inFlight = TransferJobRecord(
+            kind: .driveSync,
+            title: "Sync My Drive",
+            state: .running,
+            requiredAccountDIDs: ["did:plc:alice"],
+            retryDescriptor: descriptor
+        )
+        try TransferStore(fileURL: fileURL).save([inFlight])
+
+        // Simulate app relaunch: TransferStore normalizes .running -> .interrupted while keeping retryDescriptor.
+        let queue = TransferQueue(store: TransferStore(fileURL: fileURL))
+        let restored = try #require(queue.job(id: inFlight.id))
+        #expect(restored.state == .interrupted)
+        #expect(restored.retryDescriptor == descriptor)
+        #expect(!queue.canRetry(jobID: inFlight.id))
+
+        let replayedCount = AttemptCounter()
+        queue.registerDescriptorReplayer { candidate, _ in
+            guard candidate.operation == .driveSync, candidate.accountDID == "did:plc:alice" else {
+                return nil
+            }
+            return { report in
+                _ = await replayedCount.increment()
+                report(.running, 10, 10)
+                return nil
+            }
+        }
+
+        #expect(queue.canRetry(jobID: inFlight.id))
+        queue.retry(jobID: inFlight.id)
+        await queue.waitForJob(id: inFlight.id)
+
+        #expect(queue.job(id: inFlight.id)?.state == .completed)
+        #expect(await replayedCount.increment() == 2)
+    }
+
+    @Test("Bounded automatic retry backs off exponentially on transient URLError and HTTP 429/5xx")
+    func automaticRetryWithExponentialBackoff() async throws {
+        let delays = RecordedDelays()
+        let attempts = AttemptCounter()
+        let policy = TransferRetryPolicy(
+            maxAutomaticRetries: 2,
+            baseDelay: .milliseconds(100),
+            maxDelay: .seconds(1)
+        )
+        let queue = TransferQueue.inMemory(retryPolicy: policy) { duration in
+            await delays.append(duration)
+        }
+
+        // Transient URLError then HTTP 503 then success on 3rd attempt (2 automatic retries).
+        let successID = queue.enqueueAndRun(kind: .driveSync, title: "Sync") { report in
+            let attempt = await attempts.increment()
+            if attempt == 1 {
+                throw URLError(.networkConnectionLost)
+            }
+            if attempt == 2 {
+                throw SimulatedHTTPStatusError(statusCode: 503, message: "Service Unavailable")
+            }
+            report(.running, 100, 100)
+            return nil
+        }
+        await queue.waitForJob(id: successID)
+        #expect(queue.job(id: successID)?.state == .completed)
+        #expect(await delays.snapshot() == [.milliseconds(100), .milliseconds(200)])
+
+        // HTTP 429 exhausting all automatic retries ends in .failed with manual retry available.
+        let exhaustedDelays = RecordedDelays()
+        let exhaustedAttempts = AttemptCounter()
+        let exhaustedQueue = TransferQueue.inMemory(retryPolicy: policy) { duration in
+            await exhaustedDelays.append(duration)
+        }
+        let failedID = exhaustedQueue.enqueueAndRun(kind: .blobUpload, title: "Upload") { _ in
+            _ = await exhaustedAttempts.increment()
+            throw SimulatedHTTPStatusError(statusCode: 429, message: "Rate limited")
+        }
+        await exhaustedQueue.waitForJob(id: failedID)
+        #expect(exhaustedQueue.job(id: failedID)?.state == .failed)
+        #expect(exhaustedQueue.canRetry(jobID: failedID))
+        #expect(await exhaustedAttempts.increment() == 4) // 1 initial + 2 retries = 3 prior
+        #expect(await exhaustedDelays.snapshot() == [.milliseconds(100), .milliseconds(200)])
+
+        // Non-transient HTTP 403 does not automatically retry.
+        let nonTransientDelays = RecordedDelays()
+        let nonTransientAttempts = AttemptCounter()
+        let nonTransientQueue = TransferQueue.inMemory(retryPolicy: policy) { duration in
+            await nonTransientDelays.append(duration)
+        }
+        let forbiddenID = nonTransientQueue.enqueueAndRun(kind: .blobDownload, title: "Forbidden") { _ in
+            _ = await nonTransientAttempts.increment()
+            throw SimulatedHTTPStatusError(statusCode: 403, message: "Forbidden")
+        }
+        await nonTransientQueue.waitForJob(id: forbiddenID)
+        #expect(nonTransientQueue.job(id: forbiddenID)?.state == .failed)
+        #expect(await nonTransientAttempts.increment() == 2) // 1 prior attempt only
+        #expect(await nonTransientDelays.snapshot().isEmpty)
+    }
+
+    @Test("markAccountsUnavailable clears persisted retryDescriptor and revokes descriptor replay")
+    func markAccountsUnavailableClearsPersistedRetryDescriptor() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-descriptor-revoke")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let descriptor = TransferRetryDescriptor(
+            operation: .driveSync,
+            accountDID: "did:plc:removed",
+            sourceLibraryID: "did:plc:removed"
+        )
+        let failedJob = TransferJobRecord(
+            kind: .driveSync,
+            title: "Sync Removed Account",
+            state: .failed,
+            requiredAccountDIDs: ["did:plc:removed"],
+            retryDescriptor: descriptor
+        )
+        try TransferStore(fileURL: fileURL).save([failedJob])
+
+        let queue = TransferQueue(store: TransferStore(fileURL: fileURL))
+        queue.registerDescriptorReplayer { candidate, _ in
+            guard candidate.operation == .driveSync else { return nil }
+            return { _ in nil }
+        }
+        #expect(queue.canRetry(jobID: failedJob.id))
+
+        _ = await queue.markAccountsUnavailable(["did:plc:removed"])
+        #expect(!queue.canRetry(jobID: failedJob.id))
+        #expect(queue.job(id: failedJob.id)?.retryDescriptor == nil)
+
+        let reloaded = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        #expect(reloaded.first(where: { $0.id == failedJob.id })?.retryDescriptor == nil)
+    }
+
+    @Test("Full untruncated error messages are preserved with secret redaction and per-item dismiss removes finished rows")
+    func fullErrorPreservationAndPerItemDismiss() async throws {
+        struct LongSecretError: Error, LocalizedError, Sendable {
+            var errorDescription: String? {
+                let padding = String(repeating: "diagnostic-detail ", count: 25)
+                return "Bearer super-secret-jwt-token failed: \(padding)tail-marker"
+            }
+        }
+
+        let queue = TransferQueue.inMemory(retryPolicy: .none)
+        let jobID = queue.enqueueAndRun(kind: .blobUpload, title: "Long Error Job") { _ in
+            throw LongSecretError()
+        }
+        await queue.waitForJob(id: jobID)
+
+        let message = try #require(queue.job(id: jobID)?.errorMessage)
+        #expect(message.count > 300)
+        #expect(message.contains("tail-marker"))
+        #expect(!message.contains("super-secret-jwt-token"))
+        #expect(message.contains("Bearer [REDACTED]"))
+
+        queue.dismiss(jobID: jobID)
+        #expect(queue.job(id: jobID) == nil)
+    }
 }

@@ -246,6 +246,7 @@ struct ATProtoDriveApp: App {
                         await finderController?.handleAccountReconnected(did: did)
                     }
                     await accountStore.restore()
+                    transferQueue.registerDriveDescriptorReplayer(library: driveLibrary, accountStore: accountStore)
                     await finderController.syncAccountsManifest(accountStore.accounts)
                     await finderController.refresh()
                     await backupStore.reload()

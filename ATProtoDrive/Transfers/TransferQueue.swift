@@ -14,6 +14,13 @@ public typealias TransferOperation = @Sendable (
     _ report: @escaping TransferProgressHandler
 ) async throws -> URL?
 
+/// Reconstructs an executable `TransferOperation` from a persisted `TransferRetryDescriptor`
+/// after app relaunch. Returns `nil` when the descriptor cannot be replayed in the current session.
+public typealias TransferDescriptorReplayHandler = @MainActor @Sendable (
+    _ record: TransferJobRecord,
+    _ descriptor: TransferRetryDescriptor
+) -> TransferOperation?
+
 /// Serialize the final cancellation check with cancel(jobID:). Once a public
 /// file or folder can become visible, only the filesystem result can settle it.
 @MainActor @Observable
@@ -65,9 +72,14 @@ public final class TransferQueue {
     @ObservationIgnored private let store: TransferStore
     @ObservationIgnored private let persistChanges: Bool
     @ObservationIgnored private let now: @Sendable () -> Date
+    @ObservationIgnored private let defaultRetryPolicy: TransferRetryPolicy
+    @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
     @ObservationIgnored private var activeTasks: [UUID: ActiveTaskHandle] = [:]
     @ObservationIgnored private var executionGenerations: [UUID: UInt64] = [:]
     @ObservationIgnored private var progressSamples: [UUID: ProgressSample] = [:]
+    @ObservationIgnored private var retryPoliciesByJobID: [UUID: TransferRetryPolicy] = [:]
+    @ObservationIgnored private var descriptorReplayers: [TransferDescriptorReplayHandler] = []
+    private var descriptorRegistryRevision: Int = 0
     // Removing an account can revoke retry/resume without changing a finished job's state.
     private var retryOperations: [UUID: TransferOperation] = [:]
     private var resumableOperations: [UUID: TransferOperation] = [:]
@@ -76,11 +88,15 @@ public final class TransferQueue {
         store: TransferStore = TransferStore(),
         restoreOnInit: Bool = true,
         persistChanges: Bool = true,
-        now: @escaping @Sendable () -> Date = Date.init
+        retryPolicy: TransferRetryPolicy = .default,
+        now: @escaping @Sendable () -> Date = Date.init,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) {
         self.store = store
         self.persistChanges = persistChanges
+        self.defaultRetryPolicy = retryPolicy
         self.now = now
+        self.sleep = sleep
         if restoreOnInit {
             reloadFromStore()
         }
@@ -89,7 +105,9 @@ public final class TransferQueue {
     /// Creates an ephemeral in-memory queue that never reads from or writes to disk.
     /// Useful for SwiftUI previews, fixtures, and isolated tests.
     public static func inMemory(
-        now: @escaping @Sendable () -> Date = Date.init
+        retryPolicy: TransferRetryPolicy = .default,
+        now: @escaping @Sendable () -> Date = Date.init,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) -> TransferQueue {
         TransferQueue(
             store: TransferStore(
@@ -98,8 +116,17 @@ public final class TransferQueue {
             ),
             restoreOnInit: false,
             persistChanges: false,
-            now: now
+            retryPolicy: retryPolicy,
+            now: now,
+            sleep: sleep
         )
+    }
+
+    /// Registers a descriptor replayer used to reconstruct operations for persisted jobs
+    /// across app relaunches.
+    public func registerDescriptorReplayer(_ replayer: @escaping TransferDescriptorReplayHandler) {
+        descriptorReplayers.append(replayer)
+        descriptorRegistryRevision &+= 1
     }
 
     /// Reloads persisted job records from disk, normalizing any stale in-flight
@@ -133,9 +160,13 @@ public final class TransferQueue {
         requiredAccountDIDs: Set<String> = [],
         destinationPath: String? = nil,
         allowRetry: Bool = true,
+        retryDescriptor: TransferRetryDescriptor? = nil,
+        retryPolicy: TransferRetryPolicy? = nil,
         operation: @escaping TransferOperation
     ) -> UUID {
         let timestamp = now()
+        let persistedDescriptor = allowRetry ? retryDescriptor : nil
+        let effectivePolicy = allowRetry ? (retryPolicy ?? defaultRetryPolicy) : .none
         let record = TransferJobRecord(
             id: UUID(),
             kind: kind,
@@ -148,16 +179,23 @@ public final class TransferQueue {
             destinationPath: destinationPath,
             errorMessage: nil,
             createdAt: timestamp,
-            updatedAt: timestamp
+            updatedAt: timestamp,
+            retryDescriptor: persistedDescriptor
         )
         jobs.insert(record, at: 0)
         // One-shot operations may contain ephemeral recovery codes or scoped permissions.
         if allowRetry {
             retryOperations[record.id] = operation
             resumableOperations[record.id] = operation
+            retryPoliciesByJobID[record.id] = effectivePolicy
         }
         persistCurrentJobs()
-        startTask(for: record.id, requiredAccountDIDs: requiredAccountDIDs, operation: operation)
+        startTask(
+            for: record.id,
+            requiredAccountDIDs: requiredAccountDIDs,
+            retryPolicy: effectivePolicy,
+            operation: operation
+        )
         return record.id
     }
 
@@ -237,7 +275,12 @@ public final class TransferQueue {
         clearTelemetry(for: jobID)
         persistCurrentJobs()
 
-        startTask(for: jobID, requiredAccountDIDs: requiredDIDs, operation: operation)
+        startTask(
+            for: jobID,
+            requiredAccountDIDs: requiredDIDs,
+            retryPolicy: retryPoliciesByJobID[jobID] ?? defaultRetryPolicy,
+            operation: operation
+        )
     }
 
     /// Reorders jobs in the queue by moving offsets and persisting explicit priority order.
@@ -295,28 +338,81 @@ public final class TransferQueue {
         persistCurrentJobs()
     }
 
-    /// Whether the given job can be retried using an in-memory retry closure.
+    /// Whether the given job can be retried using either an in-memory closure or a
+    /// persisted `TransferRetryDescriptor` backed by a registered replayer.
     public func canRetry(jobID: UUID) -> Bool {
+        _ = descriptorRegistryRevision
         guard let record = jobs.first(where: { $0.id == jobID }) else { return false }
-        return record.state.isRetryable && retryOperations[jobID] != nil
+        guard record.state.isRetryable else { return false }
+        if retryOperations[jobID] != nil {
+            return true
+        }
+        guard let descriptor = record.retryDescriptor else { return false }
+        return resolveOperation(for: record, descriptor: descriptor) != nil
     }
 
-    /// Re-runs a failed, interrupted, or cancelled job if its in-memory operation closure is available.
+    /// Re-runs a failed, interrupted, or cancelled job using its in-memory operation closure
+    /// or a persisted `TransferRetryDescriptor` resolved through the replay registry.
     public func retry(jobID: UUID) {
         guard let index = jobs.firstIndex(where: { $0.id == jobID }) else { return }
-        guard jobs[index].state.isRetryable, let operation = retryOperations[jobID] else { return }
+        guard jobs[index].state.isRetryable else { return }
+
+        let resolvedOperation: TransferOperation?
+        if let inMemory = retryOperations[jobID] {
+            resolvedOperation = inMemory
+        } else if let descriptor = jobs[index].retryDescriptor {
+            resolvedOperation = resolveOperation(for: jobs[index], descriptor: descriptor)
+        } else {
+            resolvedOperation = nil
+        }
+        guard let operation = resolvedOperation else { return }
 
         activeTasks[jobID]?.task.cancel()
         jobs[index].state = .queued
         jobs[index].bytesCompleted = 0
         jobs[index].errorMessage = nil
         jobs[index].updatedAt = now()
+        retryOperations[jobID] = operation
         resumableOperations[jobID] = operation
+        let policy = retryPoliciesByJobID[jobID] ?? defaultRetryPolicy
+        retryPoliciesByJobID[jobID] = policy
         clearTelemetry(for: jobID)
         let requiredDIDs = jobs[index].requiredAccountDIDs
         persistCurrentJobs()
 
-        startTask(for: jobID, requiredAccountDIDs: requiredDIDs, operation: operation)
+        startTask(
+            for: jobID,
+            requiredAccountDIDs: requiredDIDs,
+            retryPolicy: policy,
+            operation: operation
+        )
+    }
+
+    private func resolveOperation(
+        for record: TransferJobRecord,
+        descriptor: TransferRetryDescriptor
+    ) -> TransferOperation? {
+        for replayer in descriptorReplayers.reversed() {
+            if let op = replayer(record, descriptor) {
+                return op
+            }
+        }
+        return nil
+    }
+
+    /// Dismisses a single finished (non-active) job from the queue and persists the remaining jobs.
+    public func dismiss(jobID: UUID) {
+        guard let index = jobs.firstIndex(where: { $0.id == jobID }) else { return }
+        guard jobs[index].state.isFinished else { return }
+        jobs.remove(at: index)
+        retryOperations.removeValue(forKey: jobID)
+        resumableOperations.removeValue(forKey: jobID)
+        retryPoliciesByJobID.removeValue(forKey: jobID)
+        clearTelemetry(for: jobID)
+        if activeTasks[jobID] == nil {
+            executionGenerations.removeValue(forKey: jobID)
+        }
+        persistCurrentJobs()
     }
 
     /// Removes all finished (non-active) jobs from the queue and persists the remaining jobs.
@@ -327,6 +423,7 @@ public final class TransferQueue {
         for id in finishedIDs {
             retryOperations.removeValue(forKey: id)
             resumableOperations.removeValue(forKey: id)
+            retryPoliciesByJobID.removeValue(forKey: id)
             clearTelemetry(for: id)
             if activeTasks[id] == nil {
                 executionGenerations.removeValue(forKey: id)
@@ -366,7 +463,13 @@ public final class TransferQueue {
             let jobID = jobs[index].id
             retryOperations.removeValue(forKey: jobID)
             resumableOperations.removeValue(forKey: jobID)
+            retryPoliciesByJobID.removeValue(forKey: jobID)
             clearTelemetry(for: jobID)
+
+            if jobs[index].retryDescriptor != nil {
+                jobs[index].retryDescriptor = nil
+                mutated = true
+            }
 
             if jobs[index].state.isActive {
                 executionGenerations[jobID] = (executionGenerations[jobID] ?? 0) &+ 1
@@ -416,10 +519,12 @@ public final class TransferQueue {
     private func startTask(
         for jobID: UUID,
         requiredAccountDIDs: Set<String>,
+        retryPolicy: TransferRetryPolicy,
         operation: @escaping TransferOperation
     ) {
         let generation = (executionGenerations[jobID] ?? 0) &+ 1
         executionGenerations[jobID] = generation
+        let sleepFn = self.sleep
 
         let report: TransferProgressHandler = { [weak self] newState, bytesCompleted, totalBytes in
             Task { @MainActor [weak self] in
@@ -435,13 +540,36 @@ public final class TransferQueue {
 
         let task = Task.detached(priority: .userInitiated) { [weak self] in
             let outcome: Result<URL?, any Error>
-            do {
-                try Task.checkCancellation()
-                let finalURL = try await operation(report)
-                try Task.checkCancellation()
-                outcome = .success(finalURL)
-            } catch {
-                outcome = .failure(error)
+            var attempt = 0
+            loop: while true {
+                do {
+                    try Task.checkCancellation()
+                    let finalURL = try await operation(report)
+                    try Task.checkCancellation()
+                    outcome = .success(finalURL)
+                    break loop
+                } catch {
+                    if error is CancellationError || Task.isCancelled {
+                        outcome = .failure(CancellationError())
+                        break loop
+                    }
+                    if attempt < retryPolicy.maxAutomaticRetries, Self.isTransientRetryableError(error) {
+                        attempt += 1
+                        let delay = retryPolicy.delay(forAttempt: attempt)
+                        do {
+                            if delay > .zero {
+                                try await sleepFn(delay)
+                            }
+                            try Task.checkCancellation()
+                            continue loop
+                        } catch {
+                            outcome = .failure(CancellationError())
+                            break loop
+                        }
+                    }
+                    outcome = .failure(error)
+                    break loop
+                }
             }
             await self?.finishExecution(
                 jobID: jobID,
@@ -455,6 +583,51 @@ public final class TransferQueue {
             requiredAccountDIDs: requiredAccountDIDs,
             task: task
         )
+    }
+
+    /// Identifies transient network and server errors eligible for bounded automatic retry.
+    nonisolated public static func isTransientRetryableError(_ error: any Error) -> Bool {
+        if error is CancellationError {
+            return false
+        }
+        if let httpError = error as? any TransferHTTPStatusError,
+           let status = httpError.transferHTTPStatusCode {
+            return status == 429 || (500...599).contains(status)
+        }
+        if let serverError = error as? any DriveV3ServerError {
+            return serverError.statusCode == 429 || (500...599).contains(serverError.statusCode)
+        }
+        if let urlError = error as? URLError {
+            return isTransientURLErrorCode(urlError.code)
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            return isTransientURLErrorCode(URLError.Code(rawValue: nsError.code))
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? any Error {
+            return isTransientRetryableError(underlying)
+        }
+        return false
+    }
+
+    nonisolated private static func isTransientURLErrorCode(_ code: URLError.Code) -> Bool {
+        switch code {
+        case .timedOut,
+             .cannotFindHost,
+             .cannotConnectToHost,
+             .networkConnectionLost,
+             .dnsLookupFailed,
+             .notConnectedToInternet,
+             .internationalRoamingOff,
+             .callIsActive,
+             .dataNotAllowed,
+             .secureConnectionFailed,
+             .cannotLoadFromNetwork,
+             .resourceUnavailable:
+            return true
+        default:
+            return false
+        }
     }
 
     private func applyProgress(
@@ -601,16 +774,12 @@ public final class TransferQueue {
     private static func redactedErrorMessage(for error: any Error) -> String {
         let raw = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return "Transfer failed." }
-        let stripped = raw
+        return raw
             .replacingOccurrences(
                 of: #"(?i)\b(bearer|dpop)\s+[A-Za-z0-9._~+/=-]+"#,
                 with: "$1 [redacted]",
                 options: .regularExpression
             )
-        if stripped.count <= 300 {
-            return stripped
-        }
-        return String(stripped.prefix(297)) + "…"
     }
 }
 

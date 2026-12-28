@@ -97,6 +97,100 @@ struct DriveFinderConfig: Codable, Equatable, Sendable {
     }
 }
 
+/// Cadence for opt-in scheduled encrypted backups executed by `ATProtoDriveSyncAgent`.
+enum DriveBackupCadence: String, Codable, CaseIterable, Identifiable, Sendable {
+    case hourly
+    case daily
+    case weekly
+
+    var id: String { rawValue }
+
+    var displayLabel: String {
+        switch self {
+        case .hourly: "Every Hour"
+        case .daily: "Daily"
+        case .weekly: "Weekly"
+        }
+    }
+
+    var intervalSeconds: TimeInterval {
+        switch self {
+        case .hourly: 3_600
+        case .daily: 86_400
+        case .weekly: 604_800
+        }
+    }
+}
+
+/// Opt-in scheduled encrypted backup policy shared through the App Group container.
+///
+/// Security invariant:
+/// - Off by default (`isEnabled == false`).
+/// - Unattended backups never run unless `recoveryCodeConfirmed == true`.
+/// - Never stores the 40-character recovery code; the key lives in the shared Keychain.
+struct DriveScheduledBackupConfig: Codable, Equatable, Sendable {
+    static let localLibraryID = "local"
+    static let minRetentionLimit = 1
+    static let maxRetentionLimit = 50
+
+    var isEnabled: Bool = false
+    var recoveryCodeConfirmed: Bool = false
+    var cadence: DriveBackupCadence = .daily
+    var retentionLimit: Int = 5
+    var targetLibraryIDs: Set<String> = [DriveScheduledBackupConfig.localLibraryID]
+    /// Optional custom destination directory path. When `nil`, snapshots are saved on `DriveBackupShelf`.
+    var customDestinationPath: String? = nil
+    var lastRunAt: Date? = nil
+    var lastError: String? = nil
+
+    init(
+        isEnabled: Bool = false,
+        recoveryCodeConfirmed: Bool = false,
+        cadence: DriveBackupCadence = .daily,
+        retentionLimit: Int = 5,
+        targetLibraryIDs: Set<String> = [DriveScheduledBackupConfig.localLibraryID],
+        customDestinationPath: String? = nil,
+        lastRunAt: Date? = nil,
+        lastError: String? = nil
+    ) {
+        self.isEnabled = isEnabled
+        self.recoveryCodeConfirmed = recoveryCodeConfirmed
+        self.cadence = cadence
+        self.retentionLimit = retentionLimit
+        self.targetLibraryIDs = targetLibraryIDs
+        self.customDestinationPath = customDestinationPath
+        self.lastRunAt = lastRunAt
+        self.lastError = lastError
+        sanitize()
+    }
+
+    var clampedRetentionLimit: Int {
+        min(max(retentionLimit, Self.minRetentionLimit), Self.maxRetentionLimit)
+    }
+
+    var canRunUnattended: Bool {
+        isEnabled && recoveryCodeConfirmed && !targetLibraryIDs.isEmpty
+    }
+
+    func isDue(now: Date = Date()) -> Bool {
+        guard canRunUnattended else { return false }
+        guard let lastRunAt else { return true }
+        return now.timeIntervalSince(lastRunAt) >= cadence.intervalSeconds
+    }
+
+    mutating func sanitize() {
+        retentionLimit = clampedRetentionLimit
+        if !recoveryCodeConfirmed {
+            isEnabled = false
+        }
+        if let path = customDestinationPath?.trimmingCharacters(in: .whitespacesAndNewlines), !path.isEmpty {
+            customDestinationPath = path
+        } else {
+            customDestinationPath = nil
+        }
+    }
+}
+
 enum DriveTransferDirection: String, Codable, Equatable, Hashable, Sendable {
     case upload
     case download
@@ -379,6 +473,7 @@ struct DriveSharedConfigStore: Sendable {
     private var lockURL: URL { root.appendingPathComponent("config.lock") }
     private var accountsURL: URL { root.appendingPathComponent("accounts.json") }
     private var configURL: URL { root.appendingPathComponent("finder-config.json") }
+    private var scheduledBackupConfigURL: URL { root.appendingPathComponent("backup-schedule.json") }
     private var statusDirectory: URL { root.appending(path: "domain-status", directoryHint: .isDirectory) }
 
     private func statusURL(for domainID: String) -> URL {
@@ -480,6 +575,51 @@ struct DriveSharedConfigStore: Sendable {
 
     func removeStatus(for domainID: String) {
         try? FileManager.default.removeItem(at: statusURL(for: domainID))
+    }
+
+    func loadScheduledBackupConfig() -> DriveScheduledBackupConfig {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let data = try? DiskDriveStorage.readBounded(scheduledBackupConfigURL, maximum: Self.maxFileBytes),
+              var config = try? decoder.decode(DriveScheduledBackupConfig.self, from: data)
+        else { return DriveScheduledBackupConfig() }
+        config.sanitize()
+        return config
+    }
+
+    func saveScheduledBackupConfig(_ config: DriveScheduledBackupConfig) async throws {
+        var sanitized = config
+        sanitized.sanitize()
+        try await DriveCrossProcessLock.withLock(at: lockURL) {
+            try DiskDriveStorage.makePrivateDirectory(root)
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            let data = try encoder.encode(sanitized)
+            guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
+            try data.write(to: scheduledBackupConfigURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: scheduledBackupConfigURL.path)
+        }
+    }
+
+    @discardableResult
+    func updateScheduledBackupConfig(
+        _ mutate: @Sendable (inout DriveScheduledBackupConfig) -> Void
+    ) async throws -> DriveScheduledBackupConfig {
+        try await DriveCrossProcessLock.withLock(at: lockURL) {
+            try DiskDriveStorage.makePrivateDirectory(root)
+            var current = loadScheduledBackupConfig()
+            mutate(&current)
+            current.sanitize()
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            let data = try encoder.encode(current)
+            guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
+            try data.write(to: scheduledBackupConfigURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: scheduledBackupConfigURL.path)
+            return current
+        }
     }
 }
 

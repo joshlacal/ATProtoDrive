@@ -58,4 +58,9 @@ enum DriveCrossProcessLock {
         let key = DriveFormat.digest(Data(TeamDriveMetadata.replicaKey(for: spaceURI).utf8))
         return locksRoot.appendingPathComponent("\(key).remote.lock")
     }
+
+    static func backupLockURL(forLibraryID libraryID: String, locksRoot: URL = DriveSharedContainer.locksRootURL()) -> URL {
+        let key = DriveFormat.digest(Data("backup|\(libraryID)".utf8))
+        return locksRoot.appendingPathComponent("\(key).backup.lock")
+    }
 }

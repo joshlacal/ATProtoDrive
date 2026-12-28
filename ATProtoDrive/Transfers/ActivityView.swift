@@ -111,6 +111,7 @@ public struct ActivityView: View {
     @Environment(AccountStore.self) private var accountStore: AccountStore?
     @Environment(TransferQueue.self) private var environmentQueue: TransferQueue?
     private let explicitQueue: TransferQueue?
+    private let onOpenSource: ((TransferRetryDescriptor) -> Void)?
 
     @State private var selectedFilter: ActivityFilter = .all
     @State private var find = ActivityFind()
@@ -118,8 +119,12 @@ public struct ActivityView: View {
     @State private var confirmingClear = false
     @FocusState private var searching: Bool
 
-    public init(transferQueue: TransferQueue? = nil) {
+    public init(
+        transferQueue: TransferQueue? = nil,
+        onOpenSource: ((TransferRetryDescriptor) -> Void)? = nil
+    ) {
         self.explicitQueue = transferQueue
+        self.onOpenSource = onOpenSource
     }
 
     private var queue: TransferQueue? {
@@ -198,6 +203,7 @@ public struct ActivityView: View {
                         let canRetry = job.state.isRetryable && !missing && queue.canRetry(jobID: job.id)
                         let canPause = queue.canPause(jobID: job.id)
                         let canResume = queue.canResume(jobID: job.id)
+                        let canOpenSource = Self.canOpenSource(for: job, hasSourceNavigator: onOpenSource != nil)
                         ActivityJobRow(
                             job: job,
                             telemetry: queue.telemetry(for: job.id),
@@ -205,11 +211,15 @@ public struct ActivityView: View {
                             canPause: canPause,
                             canResume: canResume,
                             canRetry: canRetry,
+                            canOpenSource: canOpenSource,
                             recoveryHint: job.recoveryHint(canRetry: canRetry, accountMissing: missing),
                             onPause: { queue.pause(jobID: job.id) },
                             onResume: { queue.resume(jobID: job.id) },
                             onCancel: { queue.cancel(jobID: job.id) },
                             onRetry: { queue.retry(jobID: job.id) },
+                            onDismiss: { queue.dismiss(jobID: job.id) },
+                            onCopyError: copyErrorToPasteboard,
+                            onOpenSource: { openSource(for: job) },
                             onRevealInFinder: revealInFinder
                         )
                         .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
@@ -321,6 +331,40 @@ public struct ActivityView: View {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
+
+    private func copyErrorToPasteboard(_ message: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(message, forType: .string)
+    }
+
+    private static func canOpenSource(for job: TransferJobRecord, hasSourceNavigator: Bool) -> Bool {
+        if let path = job.retryDescriptor?.sourceLocationPath,
+           FileManager.default.fileExists(atPath: path) {
+            return true
+        }
+        if let destination = job.destinationPath,
+           FileManager.default.fileExists(atPath: destination) {
+            return true
+        }
+        return job.retryDescriptor != nil && hasSourceNavigator
+    }
+
+    private func openSource(for job: TransferJobRecord) {
+        if let path = job.retryDescriptor?.sourceLocationPath,
+           FileManager.default.fileExists(atPath: path) {
+            revealInFinder(path: path)
+            return
+        }
+        if let descriptor = job.retryDescriptor, let onOpenSource {
+            onOpenSource(descriptor)
+            return
+        }
+        if let destination = job.destinationPath,
+           FileManager.default.fileExists(atPath: destination) {
+            revealInFinder(path: destination)
+        }
+    }
 }
 
 private struct ActivityJobRow: View {
@@ -330,12 +374,19 @@ private struct ActivityJobRow: View {
     let canPause: Bool
     let canResume: Bool
     let canRetry: Bool
+    let canOpenSource: Bool
     let recoveryHint: String?
     let onPause: () -> Void
     let onResume: () -> Void
     let onCancel: () -> Void
     let onRetry: () -> Void
+    let onDismiss: () -> Void
+    let onCopyError: (String) -> Void
+    let onOpenSource: () -> Void
     let onRevealInFinder: (String) -> Void
+
+    @State private var isErrorExpanded = false
+    @State private var copiedError = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -427,11 +478,59 @@ private struct ActivityJobRow: View {
             }
 
             if let error = job.errorMessage, !error.isEmpty {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(job.state == .failed ? Color.red : Color.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, 38)
+                let isLongError = error.count > 160 || error.contains("\n")
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(job.state == .failed ? Color.red : Color.orange)
+                        .lineLimit(isErrorExpanded || !isLongError ? nil : 2)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+
+                    HStack(spacing: 12) {
+                        if isLongError {
+                            Button(isErrorExpanded ? "Show Less" : "Show More") {
+                                isErrorExpanded.toggle()
+                            }
+                            .buttonStyle(.borderless)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        }
+
+                        Button(copiedError ? "Copied" : "Copy Error") {
+                            onCopyError(error)
+                            copiedError = true
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(1.5))
+                                copiedError = false
+                            }
+                        }
+                        .accessibilityLabel("Copy error for \(job.title)")
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+
+                        if canOpenSource {
+                            Button("Open Source") {
+                                onOpenSource()
+                            }
+                            .accessibilityLabel("Open source for \(job.title)")
+                            .buttonStyle(.borderless)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                        }
+                    }
+                }
+                .padding(.leading, 38)
+            } else if (job.state == .failed || job.state == .interrupted), canOpenSource {
+                Button("Open Source") {
+                    onOpenSource()
+                }
+                .accessibilityLabel("Open source for \(job.title)")
+                .buttonStyle(.borderless)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.accentColor)
+                .padding(.leading, 38)
             }
 
             if let hint = recoveryHint {
@@ -507,6 +606,15 @@ private struct ActivityJobRow: View {
                 .buttonStyle(.borderless)
                 .font(.caption.weight(.medium))
                 .foregroundStyle(Color.accentColor)
+            }
+            if job.state == .failed || job.state == .interrupted || job.state == .cancelled {
+                Button("Dismiss") {
+                    onDismiss()
+                }
+                .accessibilityLabel("Dismiss \(job.title)")
+                .buttonStyle(.borderless)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
             }
         }
     }

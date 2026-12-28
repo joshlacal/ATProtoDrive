@@ -17,6 +17,7 @@ actor DriveBackgroundSyncRunner {
     let storageFactory: @Sendable (String) async throws -> any DriveStorage
     let teamStorageFactory: @Sendable (DrivePersistedTeamDriveRecord) async throws -> any DriveStorage
     let signalDomain: @Sendable (NSFileProviderDomain) async -> Void
+    let scheduledBackupRunner: DriveScheduledBackupRunner
 
     private struct AccountSyncOutcome: Sendable {
         let index: Int
@@ -59,7 +60,8 @@ actor DriveBackgroundSyncRunner {
                 try? await manager.signalEnumerator(for: .workingSet)
             }
             DriveDistributedSignals.post(DriveDistributedSignals.driveDidChange, domainID: domain.identifier.rawValue)
-        }
+        },
+        scheduledBackupRunner: DriveScheduledBackupRunner? = nil
     ) {
         self.configStore = configStore
         self.offlineRoot = offlineRoot
@@ -69,6 +71,13 @@ actor DriveBackgroundSyncRunner {
         self.storageFactory = storageFactory
         self.teamStorageFactory = teamStorageFactory
         self.signalDomain = signalDomain
+        self.scheduledBackupRunner = scheduledBackupRunner ?? DriveScheduledBackupRunner(
+            configStore: configStore,
+            libraryRoot: offlineRoot.deletingLastPathComponent(),
+            offlineRoot: offlineRoot,
+            locksRoot: locksRoot,
+            cloudStorageFactory: storageFactory
+        )
     }
 
     private enum SyncWorkItem: Sendable {
@@ -98,6 +107,7 @@ actor DriveBackgroundSyncRunner {
 
         guard !workItems.isEmpty else {
             consecutiveFailures = 0
+            _ = await scheduledBackupRunner.runIfDue(force: force)
             return []
         }
 
@@ -168,6 +178,7 @@ actor DriveBackgroundSyncRunner {
         let results = sortedOutcomes.compactMap(\.status)
 
         consecutiveFailures = sawTransientFailure ? min(consecutiveFailures + 1, 6) : 0
+        _ = await scheduledBackupRunner.runIfDue(force: force)
         return results
     }
 
