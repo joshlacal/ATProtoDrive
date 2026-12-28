@@ -1857,11 +1857,14 @@ public final class RecordListModel {
         account: AccountStore.Account,
         clientGetBlob: (@Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?))? = nil
     ) async throws -> Data {
-        let wrappedClientGetBlob: (@Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?, contentType: String?))? = clientGetBlob.map { handler in
-            { blobCID in
+        let wrappedClientGetBlob: (@Sendable (_ cid: String) async throws -> (responseCode: Int, data: Data?, contentType: String?))?
+        if let handler = clientGetBlob {
+            wrappedClientGetBlob = { @Sendable (blobCID: String) async throws -> (responseCode: Int, data: Data?, contentType: String?) in
                 let (code, data) = try await handler(blobCID)
-                return (code, data, nil)
+                return (responseCode: code, data: data, contentType: nil)
             }
+        } else {
+            wrappedClientGetBlob = nil
         }
         let result = try await getBlobWithMetadata(
             space: space,
