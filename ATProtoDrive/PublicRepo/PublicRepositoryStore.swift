@@ -12,6 +12,7 @@ public final class PublicRepositoryStore {
     public private(set) var state: LoadState<RepositoryDescription> = .idle
     public private(set) var target: RepositoryTarget?
     public var cachedCollectionCount: Int { recordStores.count }
+    public var repositoryService: any PublicRepositoryServing { service }
 
     private let service: any PublicRepositoryServing
     private let blobService: any PublicBlobServing

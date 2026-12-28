@@ -68,8 +68,23 @@ public final class BrowserSession {
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
+    public var pendingOpenSpaceURI: String?
+    public var omniPaletteIntent: OmniPaletteIntent = .general
     var isLocationPickerPresented = false
+    public var isAddAccountSheetPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
+    var activeDriveLens: DriveWorkspaceLens?
+    var requestedDriveLens: DriveWorkspaceLens?
+    private(set) var requestedDriveLensToken = 0
+
+    func requestDriveLens(_ lens: DriveWorkspaceLens, for accountDID: String) {
+        let driveSource = BrowserSource.account(did: accountDID, destination: .drive)
+        if selectedSource != driveSource {
+            goToLocation(driveSource)
+        }
+        requestedDriveLens = lens
+        requestedDriveLensToken &+= 1
+    }
     public var isInspectorPresented: Bool {
         didSet {
             if !isInspectorPresented {
@@ -226,9 +241,25 @@ public final class BrowserSession {
         }
     }
 
+    /// Present the unified Omni-Palette with an optional intent hint.
+    public func presentOmniPalette(intent: OmniPaletteIntent = .general) {
+        omniPaletteIntent = intent
+        isLocationPickerPresented = true
+    }
+
+    /// Dismiss the unified Omni-Palette and reset the intent hint.
+    public func dismissOmniPalette() {
+        isLocationPickerPresented = false
+        omniPaletteIntent = .general
+    }
+
     /// Keep local folder history across jumps, but never revive an account
     /// or a public repository from another source's navigation stack.
     func goToLocation(_ source: BrowserSource) {
+        if source == .global(.addAccount) {
+            isAddAccountSheetPresented = true
+            return
+        }
         if let current = selectedSource, current.isDrive, source.isDrive,
            (current == source || (current.isLocalDrive && source.isLocalDrive)) {
             navigate(to: BrowserPath(source: source))

@@ -10,6 +10,7 @@ actor DriveBackgroundSyncRunner {
     static let defaultMaxConcurrentAccounts = 4
 
     let configStore: DriveSharedConfigStore
+    let signalLedger: DriveSignalLedger
     let offlineRoot: URL
     let locksRoot: URL
     let vaultStore: any DriveVaultKeyStore
@@ -17,6 +18,7 @@ actor DriveBackgroundSyncRunner {
     let storageFactory: @Sendable (String) async throws -> any DriveStorage
     let teamStorageFactory: @Sendable (DrivePersistedTeamDriveRecord) async throws -> any DriveStorage
     let signalDomain: @Sendable (NSFileProviderDomain) async -> Void
+    let invalidateAuthCache: @Sendable (String?) async -> Void
 
     private struct AccountSyncOutcome: Sendable {
         let index: Int
@@ -26,12 +28,14 @@ actor DriveBackgroundSyncRunner {
 
     private var consecutiveFailures = 0
     private var monitor: NWPathMonitor?
-    private var notificationTokens: [NSObjectProtocol] = []
+    private var signalTokens: [DriveSignalObserverToken] = []
+    private var workspaceTokens: [NSObjectProtocol] = []
     private var wakeupTask: Task<Void, Never>?
     private var wakeupWaiter: CheckedContinuation<Void, Never>?
 
     init(
         configStore: DriveSharedConfigStore = DriveSharedConfigStore(),
+        signalLedger: DriveSignalLedger? = nil,
         offlineRoot: URL = DriveSharedContainer.offlineRootURL(),
         locksRoot: URL = DriveSharedContainer.locksRootURL(),
         vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
@@ -54,21 +58,31 @@ actor DriveBackgroundSyncRunner {
                 )
             )
         },
-        signalDomain: @escaping @Sendable (NSFileProviderDomain) async -> Void = { domain in
-            if let manager = NSFileProviderManager(for: domain) {
-                try? await manager.signalEnumerator(for: .workingSet)
+        signalDomain: (@Sendable (NSFileProviderDomain) async -> Void)? = nil,
+        invalidateAuthCache: @escaping @Sendable (String?) async -> Void = { accountDID in
+            if let accountDID {
+                await DriveSharedAuthClient.invalidateCachedStorage(for: accountDID)
+            } else {
+                await DriveSharedAuthClient.invalidateAllCachedStorage()
             }
-            DriveDistributedSignals.post(DriveDistributedSignals.driveDidChange, domainID: domain.identifier.rawValue)
         }
     ) {
+        let resolvedLedger = signalLedger ?? DriveSignalLedger(root: configStore.root)
         self.configStore = configStore
+        self.signalLedger = resolvedLedger
         self.offlineRoot = offlineRoot
         self.locksRoot = locksRoot
         self.vaultStore = vaultStore
         self.maxConcurrentAccounts = max(1, maxConcurrentAccounts)
         self.storageFactory = storageFactory
         self.teamStorageFactory = teamStorageFactory
-        self.signalDomain = signalDomain
+        self.signalDomain = signalDomain ?? { domain in
+            if let manager = NSFileProviderManager(for: domain) {
+                try? await manager.signalEnumerator(for: .workingSet)
+            }
+            resolvedLedger.record(.driveDidChange, scope: .domain(domain.identifier.rawValue))
+        }
+        self.invalidateAuthCache = invalidateAuthCache
     }
 
     private enum SyncWorkItem: Sendable {
@@ -197,6 +211,7 @@ actor DriveBackgroundSyncRunner {
             do {
                 try vaultStore.requireNotLocked(for: spaceURI)
             } catch {
+                SpaceVaultLockRegistry.shared.lockSpace(spaceURI)
                 await DriveSharedAuthClient.invalidateCachedStorage(for: did)
                 let status = DriveDomainSyncStatus(
                     domainID: domainID,
@@ -219,10 +234,10 @@ actor DriveBackgroundSyncRunner {
         }
 
         if syncPaused && !force {
-            let snap = try? await replica.snapshot()
-            let pendingIDs = (try? await replica.pendingItemIDs()) ?? []
+            let local = try? await replica.readState()
+            let pendingIDs = local?.pendingItemIDs ?? []
             let transferItems = DriveFileProviderEngine.makeTransferItems(
-                from: snap?.catalog,
+                from: local?.snapshot.catalog,
                 pendingIDs: pendingIDs,
                 state: .pending
             )
@@ -234,8 +249,8 @@ actor DriveBackgroundSyncRunner {
                 lastCheckedAt: Date(),
                 lastSyncedAt: priorStatus?.lastSyncedAt,
                 pendingChangesCount: pendingIDs.count,
-                remoteRevision: try? await replica.baseRevision(),
-                localGeneration: snap?.catalog.revision,
+                remoteRevision: local?.baseRevision,
+                localGeneration: local?.snapshot.catalog.revision,
                 transferItems: transferItems
             )
             try? configStore.saveStatus(status)
@@ -318,6 +333,7 @@ actor DriveBackgroundSyncRunner {
         do {
             try vaultStore.requireNotLocked(for: teamRecord.spaceURI)
         } catch {
+            SpaceVaultLockRegistry.shared.lockSpace(teamRecord.spaceURI)
             let status = DriveDomainSyncStatus(
                 domainID: domainID,
                 accountDID: teamRecord.accountDID,
@@ -338,10 +354,10 @@ actor DriveBackgroundSyncRunner {
         }
 
         if syncPaused && !force {
-            let snap = try? await replica.snapshot()
-            let pendingIDs = (try? await replica.pendingItemIDs()) ?? []
+            let local = try? await replica.readState()
+            let pendingIDs = local?.pendingItemIDs ?? []
             let transferItems = DriveFileProviderEngine.makeTransferItems(
-                from: snap?.catalog,
+                from: local?.snapshot.catalog,
                 pendingIDs: pendingIDs,
                 state: .pending
             )
@@ -353,8 +369,8 @@ actor DriveBackgroundSyncRunner {
                 lastCheckedAt: Date(),
                 lastSyncedAt: priorStatus?.lastSyncedAt,
                 pendingChangesCount: pendingIDs.count,
-                remoteRevision: try? await replica.baseRevision(),
-                localGeneration: snap?.catalog.revision,
+                remoteRevision: local?.baseRevision,
+                localGeneration: local?.snapshot.catalog.revision,
                 transferItems: transferItems
             )
             try? configStore.saveStatus(status)
@@ -456,14 +472,56 @@ actor DriveBackgroundSyncRunner {
         return min(max(base, 30) * multiplier, 300)
     }
 
+    func handleVerifiedSignal(_ entry: DriveSignalEntry) async {
+        switch entry.kind {
+        case .authResolved:
+            switch entry.scope {
+            case .global:
+                await invalidateAuthCache(nil)
+            case .domain(let domainID):
+                if let accountDID = resolveAccountDID(forDomainID: domainID) {
+                    await invalidateAuthCache(accountDID)
+                }
+            }
+            triggerWakeup()
+        case .syncRequested, .configDidChange:
+            triggerWakeup()
+        case .driveDidChange:
+            break
+        }
+    }
+
+    private func resolveAccountDID(forDomainID domainID: String) -> String? {
+        if let matched = configStore.loadAccounts().first(where: {
+            DriveDomainDescriptor.domainRawID(forAccountDID: $0.id) == domainID
+        }) {
+            return matched.id
+        }
+        let config = configStore.loadConfig()
+        if let matched = config.enabledAccountDIDs.first(where: {
+            DriveDomainDescriptor.domainRawID(forAccountDID: $0) == domainID
+        }) {
+            return matched
+        }
+        if let team = config.enabledTeamDrives.first(where: {
+            DriveDomainDescriptor.domainRawID(forTeamSpaceURI: $0.spaceURI) == domainID
+        }) {
+            return team.accountDID
+        }
+        return configStore.loadStatus(for: domainID)?.accountDID
+    }
+
     func stop() {
         monitor?.cancel()
         monitor = nil
-        for token in notificationTokens {
-            DriveDistributedSignals.removeObserver(token)
+        for token in signalTokens {
+            token.invalidate()
+        }
+        signalTokens.removeAll()
+        for token in workspaceTokens {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
         }
-        notificationTokens.removeAll()
+        workspaceTokens.removeAll()
         wakeupTask?.cancel()
         wakeupTask = nil
         clearWakeupWaiter()
@@ -478,18 +536,13 @@ actor DriveBackgroundSyncRunner {
         pathMonitor.start(queue: DispatchQueue(label: "blue.catbird.atprotodrive.syncagent.network"))
         self.monitor = pathMonitor
 
-        for name in [DriveDistributedSignals.syncRequested, DriveDistributedSignals.configDidChange, DriveDistributedSignals.authResolved] {
-            let token = DriveDistributedSignals.observe(name) { [weak self] _ in
-                guard let self else { return }
-                Task {
-                    if name == DriveDistributedSignals.authResolved {
-                        await DriveSharedAuthClient.invalidateAllCachedStorage()
-                    }
-                    await self.triggerWakeup()
-                }
+        let signalToken = signalLedger.observe(kinds: [.syncRequested, .configDidChange, .authResolved]) { [weak self] entry in
+            guard let self else { return }
+            Task {
+                await self.handleVerifiedSignal(entry)
             }
-            notificationTokens.append(token)
         }
+        signalTokens.append(signalToken)
 
         let wakeToken = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
@@ -499,7 +552,7 @@ actor DriveBackgroundSyncRunner {
             guard let self else { return }
             Task { await self.triggerWakeup() }
         }
-        notificationTokens.append(wakeToken)
+        workspaceTokens.append(wakeToken)
 
         defer { stop() }
 
