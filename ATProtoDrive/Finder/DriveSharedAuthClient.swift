@@ -199,12 +199,12 @@ enum DriveSharedAuthClient {
         let authMode: String
     }
 
-    static let cabClientId = "https://atprotodrive.catbird.blue/oauth-client-metadata.json"
-    static let publicClientId = "https://atprotodrive.catbird.blue/public-client-metadata.json"
-    static let cabBackendURL = URL(string: "https://atprotodrive.catbird.blue")!
-    static let redirectUri = "blue.catbird.atprotodrive:/callback"
+    static let cabClientId = DriveOAuthConfiguration.cabClientId
+    static let publicClientId = DriveOAuthConfiguration.publicClientId
+    static let cabBackendURL = DriveOAuthConfiguration.cabBackendURL
+    static let redirectUri = DriveOAuthConfiguration.redirectUri
     /// Every sign-in asks for this. Both client metadata documents must list all of it, or servers refuse the sign-in.
-    static let scope = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete blob:application/octet-stream"
+    static let scope = DriveOAuthConfiguration.scope
 
     /// Whether these granted scopes let Drive upload files.
     static func canUpload(_ granted: Set<String>) -> Bool {
@@ -216,7 +216,7 @@ enum DriveSharedAuthClient {
     })
 
     static func namespace(for did: String) -> String {
-        "atprotodrive.\(did)"
+        DriveOAuthConfiguration.namespace(for: did)
     }
 
     /// The account's drive, in whichever format it has. When the server's limit is reached this storage stops
@@ -285,6 +285,40 @@ enum DriveSharedAuthClient {
             storage = try SpaceDriveStorage.personal(client: client, did: did)
         }
         return CachedPersonalStorage(client: client, storage: storage, authMode: record.authMode)
+    }
+
+    static func makeTeamDriveStorage(
+        spaceURI: String,
+        groupDID: String,
+        accountDID: String,
+        replica: DriveReplica? = nil,
+        configStore: DriveSharedConfigStore = DriveSharedConfigStore()
+    ) async throws -> TeamDriveStorage {
+        guard let record = configStore.loadAccounts().first(where: { $0.id == accountDID }) else {
+            throw DriveSyncAuthError.accountNotFound
+        }
+        let ref = try SpaceRef(uriString: spaceURI)
+        guard ref.spaceType == DriveV3GroupHost.teamDriveSpaceType, ref.spaceDID == groupDID else {
+            throw DriveError.wrongPolicy
+        }
+        let isCAB = record.authMode == "cab"
+        let client = try await ATProtoClient(
+            oauthConfig: OAuthConfig(
+                clientId: isCAB ? cabClientId : publicClientId,
+                redirectUri: redirectUri,
+                scope: scope
+            ),
+            namespace: namespace(for: accountDID),
+            authMode: isCAB ? .cab(backendURL: cabBackendURL) : .publicOAuth,
+            accessGroup: DriveSharedContainer.keychainAccessGroup,
+            accountSelectionMode: .pinned(did: accountDID)
+        )
+        let (storedDID, _, _) = await client.getActiveAccountInfo()
+        guard storedDID == accountDID else {
+            throw DriveSyncAuthError.authenticationRequired
+        }
+        let calls = DriveV3ClientCalls(client: client, did: accountDID)
+        return try TeamDriveStorage(space: ref, groupDID: groupDID, calls: calls, replica: replica)
     }
 
     static func isAuthError(_ error: Error) -> Bool {

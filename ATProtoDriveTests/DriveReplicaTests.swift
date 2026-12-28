@@ -136,23 +136,85 @@ struct DriveReplicaTests {
         var base = DriveCatalog()
         let folder = try base.createFolder(named: "Archive", parent: nil)
         var left = base
-        _ = try left.createFolder(named: "Added offline", parent: folder)
+        let leftChild = try left.createFolder(named: "Added offline", parent: folder)
         var right = base
         _ = try right.createFolder(named: "ADDED OFFLINE", parent: folder)
-        #expect(throws: DriveError.offlineConflict) {
-            try DriveCatalog.merge(base: base, local: left, remote: right.nextRevision())
-        }
+        let duplicateResult = try DriveCatalog.mergeWithConflicts(base: base, local: left, remote: right.nextRevision())
+        #expect(duplicateResult.hasConflicts)
+        #expect(duplicateResult.conflicts.contains(where: { $0.id == leftChild && $0.reason == .nameCollision }))
+
         var deleted = base
         try deleted.trash([folder])
+        let remoteTrashResult = try DriveCatalog.mergeWithConflicts(base: base, local: left, remote: deleted.nextRevision())
+        #expect(remoteTrashResult.hasConflicts)
+        #expect(remoteTrashResult.conflicts.contains(where: { $0.reason == .trashVersusEdit }))
+
+        let localTrashResult = try DriveCatalog.mergeWithConflicts(base: base, local: deleted, remote: left.nextRevision())
+        #expect(localTrashResult.hasConflicts)
+        #expect(localTrashResult.conflicts.contains(where: { $0.reason == .trashVersusEdit }))
+
         #expect(throws: DriveError.offlineConflict) {
-            try DriveCatalog.merge(base: base, local: left, remote: deleted.nextRevision())
+            _ = try DriveCatalog.mergeWithConflicts(base: base.nextRevision(), local: left, remote: base)
         }
-        #expect(throws: DriveError.offlineConflict) {
-            try DriveCatalog.merge(base: base, local: deleted, remote: left.nextRevision())
-        }
-        #expect(throws: DriveError.offlineConflict) {
-            try DriveCatalog.merge(base: base.nextRevision(), local: left, remote: base)
-        }
+    }
+
+    @Test func perFileConflictResolutionAppliesKeepLocalKeepRemoteAndKeepBothWithoutDuplicatingUntouchedFiles() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let server = DriveTestSpace().drive()
+        let a = try await DriveFiles.text("base-a", named: "Alpha.md", parent: nil, catalog: DriveCatalog(), storage: server)
+        let aID = try #require(a.selection.first)
+        let b = try await DriveFiles.text("base-b", named: "Beta.md", parent: nil, catalog: a.catalog, storage: server)
+        let bID = try #require(b.selection.first)
+        let c = try await DriveFiles.text("base-c", named: "Gamma.md", parent: nil, catalog: b.catalog, storage: server)
+        let cID = try #require(c.selection.first)
+        let untouched = try await DriveFiles.text("steady", named: "Untouched.txt", parent: nil, catalog: c.catalog, storage: server)
+        let untouchedID = try #require(untouched.selection.first)
+
+        let mac = DriveReplica(root: folder.root, account: owner)
+        let initial = try await mac.sync(with: server, owner: owner, enable: true)
+
+        // Edit Alpha, Beta, Gamma on both sides
+        let l1 = try await DriveFiles.text("local-a", named: "Alpha.md", parent: nil, catalog: initial.catalog, storage: mac, replacing: aID)
+        let l2 = try await DriveFiles.text("local-b", named: "Beta.md", parent: nil, catalog: l1.catalog, storage: mac, replacing: bID)
+        _ = try await DriveFiles.text("local-c", named: "Gamma.md", parent: nil, catalog: l2.catalog, storage: mac, replacing: cID)
+
+        let r1 = try await DriveFiles.text("remote-a", named: "Alpha.md", parent: nil, catalog: untouched.catalog, storage: server, replacing: aID)
+        let r2 = try await DriveFiles.text("remote-b", named: "Beta.md", parent: nil, catalog: r1.catalog, storage: server, replacing: bID)
+        _ = try await DriveFiles.text("remote-c", named: "Gamma.md", parent: nil, catalog: r2.catalog, storage: server, replacing: cID)
+
+        let synced = try await mac.sync(with: server, owner: owner)
+        #expect(synced.status.hasConflicts)
+        #expect(synced.status.conflictItemIDs == Set([aID, bID, cID]))
+        #expect(synced.status.conflicts.allSatisfy { $0.reason == .concurrentEdit })
+
+        let resolved = try await mac.resolveConflicts([
+            aID: .keepLocal,
+            bID: .keepRemote,
+            cID: .keepBoth
+        ], with: server, owner: owner)
+        #expect(!resolved.status.pending)
+        #expect(!resolved.status.hasConflicts)
+
+        // Untouched file is never duplicated
+        #expect(resolved.catalog.items.values.filter { $0.name == "Untouched.txt" }.count == 1)
+        #expect(resolved.catalog.items[untouchedID] != nil)
+
+        // Alpha kept local as current while preserving remote version in history
+        let alphaCurrent = try #require(resolved.catalog.items[aID]?.current)
+        #expect(try await DriveFiles.read(alphaCurrent, from: mac, maximum: 32) == Data("local-a".utf8))
+        #expect((resolved.catalog.items[aID]?.versions.count ?? 0) >= 3)
+
+        // Beta kept remote
+        let betaCurrent = try #require(resolved.catalog.items[bID]?.current)
+        #expect(try await DriveFiles.read(betaCurrent, from: mac, maximum: 32) == Data("remote-b".utf8))
+
+        // Gamma kept both: original ID has remote, copy has local
+        let gammaRemote = try #require(resolved.catalog.items[cID]?.current)
+        #expect(try await DriveFiles.read(gammaRemote, from: mac, maximum: 32) == Data("remote-c".utf8))
+        let gammaCopy = try #require(resolved.catalog.items.values.first { $0.id != cID && $0.name.hasPrefix("Gamma") })
+        let gammaCopyCurrent = try #require(gammaCopy.current)
+        #expect(try await DriveFiles.read(gammaCopyCurrent, from: mac, maximum: 32) == Data("local-c".utf8))
     }
 
     @Test func replicaStateAndDirectoryArePrivateAndExcludedFromBackup() async throws {

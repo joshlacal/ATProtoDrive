@@ -252,10 +252,20 @@ enum DriveConflictReason: String, Codable, Hashable, Sendable {
     }
 }
 
-enum DriveConflictResolution: String, Codable, Hashable, Sendable {
+enum DriveConflictResolution: String, CaseIterable, Identifiable, Codable, Hashable, Sendable {
     case keepLocal
     case keepRemote
     case keepBoth
+
+    var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .keepLocal: "Keep Local"
+        case .keepRemote: "Keep Remote"
+        case .keepBoth: "Keep Both"
+        }
+    }
 }
 
 struct DriveConflictItem: Codable, Hashable, Identifiable, Sendable {
@@ -264,6 +274,10 @@ struct DriveConflictItem: Codable, Hashable, Identifiable, Sendable {
     let reason: DriveConflictReason
     let localItem: DriveItem?
     let remoteItem: DriveItem?
+
+    var displayItem: DriveItem? { localItem ?? remoteItem }
+    var localVersion: DriveVersion? { localItem?.current }
+    var remoteVersion: DriveVersion? { remoteItem?.current }
 
     var displayName: String {
         localItem?.name ?? remoteItem?.name ?? id.uuidString

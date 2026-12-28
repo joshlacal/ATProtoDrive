@@ -15,6 +15,10 @@ struct DriveMenuBarView: View {
         finderController.config.enabledAccountDIDs.sorted()
     }
 
+    private var enabledTeams: [DrivePersistedTeamDriveRecord] {
+        finderController.config.enabledTeamDrives.sorted { $0.displayName < $1.displayName }
+    }
+
     private var allPaused: Bool {
         finderController.config.syncPaused ||
             (!enabledDIDs.isEmpty && enabledDIDs.allSatisfy { finderController.config.pausedAccountDIDs.contains($0) })
@@ -107,14 +111,14 @@ struct DriveMenuBarView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(enabledDIDs.isEmpty)
+                    .disabled(enabledDIDs.isEmpty && enabledTeams.isEmpty)
 
                     Button("Sync Now") {
                         Task { await finderController.syncAllNow(accounts: accountStore.accounts) }
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(enabledDIDs.isEmpty)
+                    .disabled(enabledDIDs.isEmpty && enabledTeams.isEmpty)
                 }
             }
         }
@@ -181,7 +185,11 @@ struct DriveMenuBarView: View {
                 accountDomainRow(for: did)
             }
 
-            if !finderController.config.localDriveEnabled && enabledDIDs.isEmpty {
+            ForEach(enabledTeams) { team in
+                teamDomainRow(for: team)
+            }
+
+            if !finderController.config.localDriveEnabled && enabledDIDs.isEmpty && enabledTeams.isEmpty {
                 Text("No drives mounted in Finder")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -213,6 +221,38 @@ struct DriveMenuBarView: View {
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
             .help("Open On My Mac in Finder")
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 5)
+    }
+
+    private func teamDomainRow(for team: DrivePersistedTeamDriveRecord) -> some View {
+        let domainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
+        let isPaused = finderController.isPaused(accountDID: team.accountDID)
+        let status = finderController.statuses[domainID]
+        let effectiveState: DriveSyncHealthState = isPaused ? .paused : (status?.state ?? .upToDate)
+
+        return HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(team.displayName)
+                    .font(.callout.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(domainSubtitle(state: effectiveState, pendingCount: status?.pendingChangesCount ?? 0))
+                    .font(.caption)
+                    .foregroundStyle(statusColor(for: effectiveState))
+                    .monospacedDigit()
+            }
+            Spacer(minLength: 4)
+            Button {
+                Task { await finderController.openInFinder(domainID: domainID) }
+            } label: {
+                Image(systemName: "arrow.up.forward.square")
+                    .font(.callout)
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(.secondary)
+            .help("Open \(team.displayName) in Finder")
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 5)

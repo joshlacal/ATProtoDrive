@@ -7,6 +7,108 @@ import AppKit
 import Foundation
 import SwiftUI
 
+/// Parsed node in a collapsible JSON outline tree for offline record inspection.
+public struct BackupJSONTreeNode: Identifiable, Sendable {
+    public enum ValueKind: Equatable, Sendable {
+        case object(count: Int)
+        case array(count: Int)
+        case string(String)
+        case number(String)
+        case bool(Bool)
+        case null
+    }
+
+    public let id: String
+    public let key: String?
+    public let kind: ValueKind
+    public let copyValue: String
+    public let children: [BackupJSONTreeNode]
+
+    public var isContainer: Bool { !children.isEmpty }
+
+    public static func parse(jsonString: String) -> [BackupJSONTreeNode] {
+        guard let data = jsonString.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+            return []
+        }
+        return makeNodes(from: object, path: "$")
+    }
+
+    public static func allExpandableIDs(in nodes: [BackupJSONTreeNode]) -> Set<String> {
+        var ids = Set<String>()
+        func visit(_ node: BackupJSONTreeNode) {
+            if node.isContainer {
+                ids.insert(node.id)
+                for child in node.children { visit(child) }
+            }
+        }
+        for node in nodes { visit(node) }
+        return ids
+    }
+
+    private static func makeNodes(from value: Any, path: String) -> [BackupJSONTreeNode] {
+        if let dict = value as? [String: Any] {
+            return dict.keys.sorted().map { key in
+                makeNode(key: key, value: dict[key] ?? NSNull(), path: "\(path).\(key)")
+            }
+        }
+        if let array = value as? [Any] {
+            return array.enumerated().map { index, element in
+                makeNode(key: "[\(index)]", value: element, path: "\(path)[\(index)]")
+            }
+        }
+        return [makeNode(key: nil, value: value, path: path)]
+    }
+
+    private static func makeNode(key: String?, value: Any, path: String) -> BackupJSONTreeNode {
+        if let dict = value as? [String: Any] {
+            let children = dict.keys.sorted().map { childKey in
+                makeNode(key: childKey, value: dict[childKey] ?? NSNull(), path: "\(path).\(childKey)")
+            }
+            return BackupJSONTreeNode(
+                id: path,
+                key: key,
+                kind: .object(count: dict.count),
+                copyValue: serializedCopy(value),
+                children: children
+            )
+        }
+        if let array = value as? [Any] {
+            let children = array.enumerated().map { index, element in
+                makeNode(key: "[\(index)]", value: element, path: "\(path)[\(index)]")
+            }
+            return BackupJSONTreeNode(
+                id: path,
+                key: key,
+                kind: .array(count: array.count),
+                copyValue: serializedCopy(value),
+                children: children
+            )
+        }
+        if let string = value as? String {
+            return BackupJSONTreeNode(id: path, key: key, kind: .string(string), copyValue: string, children: [])
+        }
+        if let number = value as? NSNumber {
+            if CFGetTypeID(number) == CFBooleanGetTypeID() {
+                let flag = number.boolValue
+                return BackupJSONTreeNode(id: path, key: key, kind: .bool(flag), copyValue: flag ? "true" : "false", children: [])
+            }
+            let text = number.stringValue
+            return BackupJSONTreeNode(id: path, key: key, kind: .number(text), copyValue: text, children: [])
+        }
+        return BackupJSONTreeNode(id: path, key: key, kind: .null, copyValue: "null", children: [])
+    }
+
+    private static func serializedCopy(_ value: Any) -> String {
+        guard JSONSerialization.isValidJSONObject(value),
+              let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else {
+            return String(describing: value)
+        }
+        return text
+    }
+}
+
 public struct LocalBackupBrowserView: View {
     public let package: BackupPackageSummary
     public let backupStore: BackupStore?
@@ -27,10 +129,23 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
+    private enum InspectorTab: String, CaseIterable {
+        case manifest = "Manifest"
+        case record = "Record"
+    }
+
+    private enum RecordDisplayMode: String, CaseIterable {
+        case tree = "Tree"
+        case raw = "Raw JSON"
+    }
+
     @State private var records: [BackupRecordEntry] = []
     @State private var loadError: String?
     @State private var selectedCollectionFilter: CollectionSelection = .all
     @State private var selectedRecordID: BackupRecordEntry.ID?
+    @State private var inspectorTab: InspectorTab = .manifest
+    @State private var recordDisplayMode: RecordDisplayMode = .tree
+    @State private var expandedJSONNodes = Set<String>()
     @State private var searchText: String = ""
     @State private var sortOrder: [KeyPathComparator<BackupRecordEntry>] = [
         KeyPathComparator(\.collection, order: .forward),
@@ -94,28 +209,8 @@ public struct LocalBackupBrowserView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            headerBar
+            unifiedToolbar
             Divider()
-
-            if let report = activeVerificationReport {
-                verificationBanner(report: report)
-                Divider()
-            } else if let verificationError {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                    Text(verificationError)
-                        .font(.caption)
-                    Spacer()
-                    Button("Dismiss") { self.verificationError = nil }
-                        .buttonStyle(.borderless)
-                        .font(.caption)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(Color.red.opacity(0.08))
-                Divider()
-            }
 
             if let loadError {
                 ContentUnavailableView {
@@ -128,18 +223,15 @@ public struct LocalBackupBrowserView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                searchBar
-                Divider()
-
                 HSplitView {
                     collectionsSidebar
-                        .frame(minWidth: 190, idealWidth: 230, maxWidth: 320, maxHeight: .infinity)
+                        .frame(minWidth: 180, idealWidth: 210, maxWidth: 280, maxHeight: .infinity)
 
                     recordsTablePane
-                        .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
 
-                    recordInspectorPane
-                        .frame(minWidth: 280, idealWidth: 360, maxWidth: 540, maxHeight: .infinity)
+                    inspectorPane
+                        .frame(minWidth: 300, idealWidth: 360, maxWidth: 520, maxHeight: .infinity)
                 }
             }
         }
@@ -150,67 +242,81 @@ public struct LocalBackupBrowserView: View {
         .onChange(of: package.id) { _, _ in
             selectedCollectionFilter = .all
             selectedRecordID = nil
+            inspectorTab = .manifest
+            expandedJSONNodes = []
             searchText = ""
             verificationReport = nil
             verificationError = nil
             loadOfflineRecords()
         }
+        .onChange(of: selectedRecordID) { _, newID in
+            if let newID, let record = records.first(where: { $0.id == newID }) {
+                inspectorTab = .record
+                let parsed = BackupJSONTreeNode.parse(jsonString: record.prettyJSON)
+                expandedJSONNodes = Set(parsed.filter(\.isContainer).map(\.id))
+            }
+        }
     }
 
-    private var headerBar: some View {
-        HStack(spacing: 12) {
+    private var unifiedToolbar: some View {
+        HStack(spacing: 10) {
             if let onBack {
                 Button {
                     onBack()
                 } label: {
                     Label("Backups", systemImage: "chevron.backward")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderless)
                 .controlSize(.small)
             }
 
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Label("Local Backup (Offline)", systemImage: "internaldrive")
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(Color.teal.opacity(0.16), in: Capsule())
-                        .foregroundStyle(.teal)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(package.manifest.displayTarget)
+                    .font(.headline)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
 
+                HStack(spacing: 5) {
                     Text(package.manifest.shortOriginBadge)
-                        .font(.caption.weight(.semibold))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(
-                            (package.manifest.isSpaceBackup ? Color.purple : Color.blue).opacity(0.14),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(package.manifest.isSpaceBackup ? .purple : .blue)
-
-                    Text(package.manifest.displayTarget)
-                        .font(.headline)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                }
-
-                HStack(spacing: 10) {
-                    Text(package.manifest.createdAt.formatted(date: .abbreviated, time: .shortened))
-                    Text("•")
-                    Text("\(package.manifest.recordCount) \(package.manifest.recordCount == 1 ? "record" : "records")")
-                    Text("•")
+                    Text("·")
+                    Text("\(filteredRecords.count == records.count ? "\(records.count)" : "\(filteredRecords.count)/\(records.count)") \(records.count == 1 ? "record" : "records")")
+                    Text("·")
                     Text(ByteCountFormatter.string(fromByteCount: package.manifest.carByteCount, countStyle: .file))
                     if let rev = package.manifest.commitRev, !rev.isEmpty {
-                        Text("•")
+                        Text("·")
                         Text("rev \(rev)")
-                            .font(.system(.caption, design: .monospaced))
+                            .font(.system(.caption2, design: .monospaced))
                     }
                 }
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .lineLimit(1)
             }
+            .layoutPriority(1)
 
-            Spacer()
+            Spacer(minLength: 8)
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("Search records, CIDs, JSON…", text: $searchText)
+                    .textFieldStyle(.plain)
+                if !searchText.isEmpty {
+                    Button {
+                        searchText = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .frame(minWidth: 160, idealWidth: 220, maxWidth: 260)
+            .background(.quaternary.opacity(0.65), in: Capsule())
 
             if let copiedBadgeText {
                 Text(copiedBadgeText)
@@ -220,129 +326,102 @@ public struct LocalBackupBrowserView: View {
             }
 
             Button {
-                Task { await runVerification(policy: .onlineCryptographic) }
+                inspectorTab = .manifest
             } label: {
-                if isVerifying {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Label("Verify Integrity", systemImage: "checkmark.shield")
-                }
+                compactVerificationReadout
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(isVerifying)
+            .buttonStyle(.plain)
+            .help("Show Package Manifest & Verification Details")
 
-            if !package.manifest.isSpaceBackup {
+            Menu {
                 Button {
-                    Task { await runVerification(policy: .offlineStructuralOnly) }
+                    Task { await runVerification(policy: .onlineCryptographic) }
                 } label: {
-                    Label("Verify Offline", systemImage: "shield")
+                    Label("Verify Integrity (Online)", systemImage: "checkmark.shield")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
                 .disabled(isVerifying)
-            }
 
-            Button {
-                if let backupStore {
-                    backupStore.revealInFinder(package: package)
-                } else {
-                    NSWorkspace.shared.activateFileViewerSelecting([package.packageURL])
+                if !package.manifest.isSpaceBackup {
+                    Button {
+                        Task { await runVerification(policy: .offlineStructuralOnly) }
+                    } label: {
+                        Label("Verify Offline (Structure Only)", systemImage: "shield")
+                    }
+                    .disabled(isVerifying)
+                }
+
+                Divider()
+
+                Button {
+                    if let backupStore {
+                        backupStore.revealInFinder(package: package)
+                    } else {
+                        NSWorkspace.shared.activateFileViewerSelecting([package.packageURL])
+                    }
+                } label: {
+                    Label("Reveal in Finder", systemImage: "folder")
+                }
+
+                Button {
+                    copyToPasteboard(package.manifest.carSHA256, label: "Copied SHA-256")
+                } label: {
+                    Label("Copy Archive SHA-256", systemImage: "doc.on.doc")
                 }
             } label: {
-                Label("Reveal in Finder", systemImage: "folder")
+                Image(systemName: "ellipsis.circle")
+                    .font(.body)
+                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Snapshot actions")
         }
-        .padding(.horizontal, 14)
+        .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.bar)
     }
 
     @ViewBuilder
-    private func verificationBanner(report: BackupVerificationReport) -> some View {
-        let bannerColor: Color = switch report.tier {
-        case .cryptographicallyVerified where report.isValid:
-            .green
-        case .structurallyVerifiedOffline where report.isValid:
-            .orange
-        default:
-            .red
-        }
-
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                switch report.tier {
-                case .cryptographicallyVerified where report.isValid:
-                    Image(systemName: "checkmark.seal.fill")
-                        .foregroundStyle(.green)
-                    Text("Cryptographically verified: signature, SHA-256, manifest, and \(report.recordCount) records intact.")
-                        .font(.caption.weight(.medium))
-                case .structurallyVerifiedOffline where report.isValid:
-                    Image(systemName: "checkmark.shield")
-                        .foregroundStyle(.orange)
-                    Text("Structurally intact (offline — commit signature not verified online): SHA-256, CARv1/MST, and \(report.recordCount) records intact.")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.orange)
-                default:
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
-                    Text("Integrity check failed (\(report.issues.count) \(report.issues.count == 1 ? "issue" : "issues"))")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.red)
-                }
-                Spacer()
-                Text("SHA-256: \(package.manifest.carSHA256.prefix(16))…")
-                    .font(.system(.caption2, design: .monospaced))
+    private var compactVerificationReadout: some View {
+        if isVerifying {
+            HStack(spacing: 5) {
+                ProgressView().controlSize(.mini)
+                Text("Verifying…")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
-
-            if !report.notices.isEmpty {
-                ForEach(report.notices, id: \.self) { notice in
-                    Text("• \(notice)")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                }
+        } else if verificationError != nil {
+            Label("Error", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.red)
+        } else if let report = activeVerificationReport {
+            switch report.tier {
+            case .cryptographicallyVerified where report.isValid:
+                Label("Verified", systemImage: "checkmark.seal.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.green)
+            case .structurallyVerifiedOffline where report.isValid:
+                Label("Offline Intact", systemImage: "checkmark.shield")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+            default:
+                Label("Failed", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.red)
             }
-
-            if !report.issues.isEmpty {
-                ForEach(report.issues, id: \.self) { issue in
-                    Text("• \(issue)")
-                        .font(.caption2)
-                        .foregroundStyle(.red)
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(bannerColor.opacity(0.08))
-    }
-
-    private var searchBar: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .foregroundStyle(.secondary)
-            TextField("Search collections, record keys, CIDs, or JSON content offline…", text: $searchText)
-                .textFieldStyle(.plain)
-            if !searchText.isEmpty {
-                Button {
-                    searchText = ""
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-            }
-            Spacer()
-            Text("Showing \(filteredRecords.count) of \(records.count)")
+        } else if package.manifest.isCryptographicallyVerifiedInManifest {
+            Label("Verified", systemImage: "checkmark.seal")
+                .font(.caption)
+                .foregroundStyle(.green)
+        } else if package.manifest.effectiveVerificationTier == .structurallyVerifiedOffline {
+            Label("Offline Structural", systemImage: "checkmark.shield")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        } else {
+            Label("Unverified", systemImage: "questionmark.circle")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
-        .background(Color(NSColor.controlBackgroundColor))
     }
 
     private var collectionsSidebar: some View {
@@ -446,95 +525,320 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
-    @ViewBuilder
-    private var recordInspectorPane: some View {
-        if let record = selectedRecord {
-            VStack(alignment: .leading, spacing: 0) {
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(record.collection)
-                            .font(.headline)
-                            .lineLimit(1)
-                        Text("/ \(record.rkey)")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer()
-                        Button {
-                            copyToPasteboard(record.prettyJSON, label: "Copied JSON")
-                        } label: {
-                            Label("Copy JSON", systemImage: "doc.on.doc")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-
-                    HStack(spacing: 6) {
-                        Text("CID:")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                        Text(record.cid)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+    private var inspectorPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 8) {
+                Picker("Inspector", selection: $inspectorTab) {
+                    ForEach(InspectorTab.allCases, id: \.self) { tab in
+                        Text(tab.rawValue).tag(tab)
                     }
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(NSColor.controlBackgroundColor))
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 176)
 
-                Divider()
+                Spacer()
 
+                if inspectorTab == .record, let record = selectedRecord {
+                    Button {
+                        copyToPasteboard(record.prettyJSON, label: "Copied JSON")
+                    } label: {
+                        Label("Copy JSON", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            Divider()
+
+            if inspectorTab == .record, let record = selectedRecord {
+                recordInspectorContent(record)
+            } else if inspectorTab == .record {
+                ContentUnavailableView(
+                    "No Record Selected",
+                    systemImage: "doc.text",
+                    description: Text("Select a record from the table to inspect its JSON tree, or switch to Manifest to review snapshot metadata.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                manifestInspectorContent
+            }
+        }
+    }
+
+    private func recordInspectorContent(_ record: BackupRecordEntry) -> some View {
+        let parsedNodes = BackupJSONTreeNode.parse(jsonString: record.prettyJSON)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(record.collection)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Text("/ \(record.rkey)")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+
+                HStack(spacing: 6) {
+                    Text("CID:")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Text(record.cid)
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+
+                HStack(spacing: 8) {
+                    Picker("Format", selection: $recordDisplayMode) {
+                        ForEach(RecordDisplayMode.allCases, id: \.self) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 152)
+
+                    Spacer()
+
+                    if recordDisplayMode == .tree && !parsedNodes.isEmpty {
+                        Button("Expand All") {
+                            expandedJSONNodes = BackupJSONTreeNode.allExpandableIDs(in: parsedNodes)
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+
+                        Button("Collapse All") {
+                            expandedJSONNodes = []
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                    }
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Divider()
+
+            if recordDisplayMode == .tree && !parsedNodes.isEmpty {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(parsedNodes) { node in
+                            jsonTreeNodeView(node, depth: 0)
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            } else {
                 ScrollView {
                     Text(record.prettyJSON)
-                        .font(.system(.body, design: .monospaced))
+                        .font(.system(.callout, design: .monospaced))
                         .textSelection(.enabled)
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-        } else {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Label("Package Manifest", systemImage: "doc.badge.gearshape")
-                            .font(.headline)
-                        Text("Select any record from the table to inspect its offline JSON payload.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func jsonTreeNodeView(_ node: BackupJSONTreeNode, depth: Int) -> AnyView {
+        let isExpanded = expandedJSONNodes.contains(node.id)
+
+        return AnyView(
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if depth > 0 {
+                        Color.clear.frame(width: CGFloat(depth) * 14, height: 1)
                     }
 
-                    GroupBox("Snapshot Metadata") {
-                        VStack(alignment: .leading, spacing: 6) {
-                            manifestRow("Origin", value: package.manifest.originLabel)
-                            manifestRow("DID", value: package.manifest.did, monospaced: true)
-                            if let handle = package.manifest.handle, !handle.isEmpty {
-                                manifestRow("Handle", value: "@\(handle)")
+                    if node.isContainer {
+                        Button {
+                            if isExpanded {
+                                expandedJSONNodes.remove(node.id)
+                            } else {
+                                expandedJSONNodes.insert(node.id)
                             }
-                            if let spaceURI = package.manifest.spaceURI, !spaceURI.isEmpty {
-                                manifestRow("Space URI", value: spaceURI, monospaced: true)
-                            }
-                            manifestRow("PDS URL", value: package.manifest.pdsURL.absoluteString, monospaced: true)
-                            if let rev = package.manifest.commitRev, !rev.isEmpty {
-                                manifestRow("Commit Rev", value: rev, monospaced: true)
-                            }
-                            if let cid = package.manifest.commitCID, !cid.isEmpty {
-                                manifestRow("Commit CID", value: cid, monospaced: true)
-                            }
-                            manifestRow("Schema Version", value: "v\(package.manifest.schemaVersion)")
-                            manifestRow("Archive File", value: package.manifest.carFilename, monospaced: true)
-                            manifestRow("Archive Size", value: ByteCountFormatter.string(fromByteCount: package.manifest.carByteCount, countStyle: .file))
-                            manifestRow("SHA-256", value: package.manifest.carSHA256, monospaced: true)
-                            manifestRow("Verification Tier", value: manifestVerificationTierLabel)
-                            if let keyMultibase = package.manifest.verifiedSigningKeyMultibase, !keyMultibase.isEmpty {
-                                manifestRow("Verified #atproto Key", value: keyMultibase, monospaced: true)
-                            }
-                            manifestRow("Verification", value: package.manifest.verificationSummary)
+                        } label: {
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 10)
                         }
-                        .padding(6)
+                        .buttonStyle(.plain)
+                    } else {
+                        Color.clear.frame(width: 10, height: 1)
                     }
 
+                    if let key = node.key {
+                        Text(key)
+                            .font(.system(.caption, design: .monospaced).weight(.medium))
+                            .foregroundStyle(.cyan)
+                        Text(":")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+
+                    jsonValueLabel(node.kind)
+                        .textSelection(.enabled)
+
+                    Spacer(minLength: 4)
+
+                    Button {
+                        copyToPasteboard(node.copyValue, label: "Copied value")
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy node value")
+                }
+                .padding(.vertical, 2)
+
+                if node.isContainer && isExpanded {
+                    ForEach(node.children) { child in
+                        jsonTreeNodeView(child, depth: depth + 1)
+                    }
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func jsonValueLabel(_ kind: BackupJSONTreeNode.ValueKind) -> some View {
+        switch kind {
+        case .object(let count):
+            Text("{\(count) \(count == 1 ? "key" : "keys")}")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+        case .array(let count):
+            Text("[\(count) \(count == 1 ? "item" : "items")]")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+        case .string(let text):
+            Text("\"\(text)\"")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+        case .number(let num):
+            Text(num)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.indigo)
+        case .bool(let flag):
+            Text(flag ? "true" : "false")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.orange)
+        case .null:
+            Text("null")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.tertiary)
+        }
+    }
+
+    private var manifestInspectorContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("Package Manifest", systemImage: "doc.badge.gearshape")
+                        .font(.headline)
+                    Text("Select any record from the table to inspect its collapsible JSON tree.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let verificationError {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                        Text(verificationError)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                if let report = activeVerificationReport {
+                    VStack(alignment: .leading, spacing: 4) {
+                        switch report.tier {
+                        case .cryptographicallyVerified where report.isValid:
+                            Label(
+                                "Cryptographically verified: signature, SHA-256, manifest, and \(report.recordCount) records intact.",
+                                systemImage: "checkmark.seal.fill"
+                            )
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.green)
+                        case .structurallyVerifiedOffline where report.isValid:
+                            Label(
+                                "Structurally intact offline: SHA-256, CARv1/MST, and \(report.recordCount) records intact.",
+                                systemImage: "checkmark.shield"
+                            )
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.orange)
+                        default:
+                            Label(
+                                "Integrity check failed (\(report.issues.count) \(report.issues.count == 1 ? "issue" : "issues"))",
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.red)
+                        }
+
+                        ForEach(report.notices, id: \.self) { notice in
+                            Text("• \(notice)")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+
+                        ForEach(report.issues, id: \.self) { issue in
+                            Text("• \(issue)")
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                }
+
+                GroupBox("Snapshot Metadata") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        manifestRow("Origin", value: package.manifest.originLabel)
+                        manifestRow("DID", value: package.manifest.did, monospaced: true)
+                        if let handle = package.manifest.handle, !handle.isEmpty {
+                            manifestRow("Handle", value: "@\(handle)")
+                        }
+                        if let spaceURI = package.manifest.spaceURI, !spaceURI.isEmpty {
+                            manifestRow("Space URI", value: spaceURI, monospaced: true)
+                        }
+                        manifestRow("PDS URL", value: package.manifest.pdsURL.absoluteString, monospaced: true)
+                        if let rev = package.manifest.commitRev, !rev.isEmpty {
+                            manifestRow("Commit Rev", value: rev, monospaced: true)
+                        }
+                        if let cid = package.manifest.commitCID, !cid.isEmpty {
+                            manifestRow("Commit CID", value: cid, monospaced: true)
+                        }
+                        manifestRow("Schema Version", value: "v\(package.manifest.schemaVersion)")
+                        manifestRow("Archive File", value: package.manifest.carFilename, monospaced: true)
+                        manifestRow("Archive Size", value: ByteCountFormatter.string(fromByteCount: package.manifest.carByteCount, countStyle: .file))
+                        manifestRow("SHA-256", value: package.manifest.carSHA256, monospaced: true)
+                        manifestRow("Verification Tier", value: manifestVerificationTierLabel)
+                        if let keyMultibase = package.manifest.verifiedSigningKeyMultibase, !keyMultibase.isEmpty {
+                            manifestRow("Verified #atproto Key", value: keyMultibase, monospaced: true)
+                        }
+                        manifestRow("Verification", value: package.manifest.verificationSummary)
+                    }
+                    .padding(6)
+                }
+
+                HStack(spacing: 8) {
                     Button {
                         copyToPasteboard(package.manifest.carSHA256, label: "Copied SHA-256")
                     } label: {
@@ -542,10 +846,19 @@ public struct LocalBackupBrowserView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+
+                    Button {
+                        Task { await runVerification(policy: .onlineCryptographic) }
+                    } label: {
+                        Label("Verify Integrity", systemImage: "checkmark.shield")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(isVerifying)
                 }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -568,9 +881,6 @@ public struct LocalBackupBrowserView: View {
                 records = try service.loadRecords(at: package.packageURL)
             }
             loadError = nil
-            if selectedRecordID == nil {
-                selectedRecordID = filteredRecords.first?.id
-            }
         } catch {
             records = []
             loadError = error.localizedDescription

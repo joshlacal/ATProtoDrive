@@ -148,8 +148,8 @@ actor DriveV3TeamDriveStorage: DriveStorage {
         try await backing.unlock(with: recoveryCode)
     }
 
-    nonisolated func storedRecoveryCode() -> String? {
-        vaultStore.recoveryCode(for: spaceRef.uriString())
+    nonisolated func storedRecoveryCode() throws -> String? {
+        try vaultStore.recoveryCode(for: spaceRef.uriString())
     }
 
     func lockLocally() async throws {

@@ -7,7 +7,7 @@ protocol DriveCloudStorage: DriveStorage {
     func unlock(with recoveryCode: String) async throws
     func lockLocally() async throws
     nonisolated func invalidateUnlockedCache()
-    func storedRecoveryCode() async -> String?
+    func storedRecoveryCode() async throws -> String?
     /// The server's current revision, without reading file lists when it matches what is known.
     func latestRevision() async throws -> Int
 }
@@ -69,7 +69,7 @@ actor DriveV3Storage: DriveCloudStorage {
 
     func unlock(with recoveryCode: String) async throws { try await store.unlock(recoveryCode: recoveryCode) }
 
-    func storedRecoveryCode() -> String? { vaultStore.recoveryCode(for: spaceURI) }
+    func storedRecoveryCode() throws -> String? { try vaultStore.recoveryCode(for: spaceURI) }
 
     func lockLocally() async throws {
         try vaultStore.removeRecoveryCode(for: spaceURI)

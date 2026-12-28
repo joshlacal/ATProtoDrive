@@ -35,6 +35,7 @@ public final class TransferQueue {
 
     public private(set) var jobs: [TransferJobRecord] = []
     public private(set) var lastPersistenceError: String?
+    public private(set) var telemetryByJobID: [UUID: TransferTelemetry] = [:]
 
     public var activeCount: Int {
         jobs.filter(\.state.isActive).count
@@ -44,6 +45,10 @@ public final class TransferQueue {
         jobs.filter(\.state.isFinished).count
     }
 
+    public func telemetry(for jobID: UUID) -> TransferTelemetry? {
+        telemetryByJobID[jobID]
+    }
+
     private struct ActiveTaskHandle {
         let generation: UInt64
         let requiredAccountDIDs: Set<String>
@@ -51,13 +56,21 @@ public final class TransferQueue {
         var publication: PublicFilePublication?
     }
 
+    private struct ProgressSample {
+        let bytesCompleted: Int64
+        let timestamp: Date
+        let smoothedBytesPerSecond: Double?
+    }
+
     @ObservationIgnored private let store: TransferStore
     @ObservationIgnored private let persistChanges: Bool
     @ObservationIgnored private let now: @Sendable () -> Date
     @ObservationIgnored private var activeTasks: [UUID: ActiveTaskHandle] = [:]
     @ObservationIgnored private var executionGenerations: [UUID: UInt64] = [:]
-    // Removing an account can revoke retry without changing a finished job's state.
+    @ObservationIgnored private var progressSamples: [UUID: ProgressSample] = [:]
+    // Removing an account can revoke retry/resume without changing a finished job's state.
     private var retryOperations: [UUID: TransferOperation] = [:]
+    private var resumableOperations: [UUID: TransferOperation] = [:]
 
     public init(
         store: TransferStore = TransferStore(),
@@ -139,7 +152,10 @@ public final class TransferQueue {
         )
         jobs.insert(record, at: 0)
         // One-shot operations may contain ephemeral recovery codes or scoped permissions.
-        if allowRetry { retryOperations[record.id] = operation }
+        if allowRetry {
+            retryOperations[record.id] = operation
+            resumableOperations[record.id] = operation
+        }
         persistCurrentJobs()
         startTask(for: record.id, requiredAccountDIDs: requiredAccountDIDs, operation: operation)
         return record.id
@@ -172,9 +188,111 @@ public final class TransferQueue {
         jobs[index].state = .cancelled
         jobs[index].errorMessage = nil
         jobs[index].updatedAt = now()
+        resumableOperations.removeValue(forKey: jobID)
+        clearTelemetry(for: jobID)
         persistCurrentJobs()
 
         activeTasks[jobID]?.task.cancel()
+    }
+
+    /// Whether an active job can be paused in place.
+    public func canPause(jobID: UUID) -> Bool {
+        guard let record = jobs.first(where: { $0.id == jobID }) else { return false }
+        return record.state.isActive
+            && record.state != .paused
+            && !isPublishing(jobID: jobID)
+            && resumableOperations[jobID] != nil
+    }
+
+    /// Pauses an active job, cancelling its in-flight task while preserving progress and resume eligibility.
+    public func pause(jobID: UUID) {
+        guard let index = jobs.firstIndex(where: { $0.id == jobID }) else { return }
+        guard canPause(jobID: jobID) else { return }
+
+        executionGenerations[jobID] = (executionGenerations[jobID] ?? 0) &+ 1
+        jobs[index].state = .paused
+        jobs[index].updatedAt = now()
+        clearTelemetry(for: jobID)
+        persistCurrentJobs()
+
+        activeTasks[jobID]?.task.cancel()
+    }
+
+    /// Whether a paused job can be resumed.
+    public func canResume(jobID: UUID) -> Bool {
+        guard let record = jobs.first(where: { $0.id == jobID }) else { return false }
+        return record.state == .paused && resumableOperations[jobID] != nil
+    }
+
+    /// Resumes a paused job and re-launches its operation.
+    public func resume(jobID: UUID) {
+        guard let index = jobs.firstIndex(where: { $0.id == jobID }) else { return }
+        guard canResume(jobID: jobID), let operation = resumableOperations[jobID] else { return }
+
+        activeTasks[jobID]?.task.cancel()
+        jobs[index].state = .queued
+        jobs[index].errorMessage = nil
+        jobs[index].updatedAt = now()
+        let requiredDIDs = jobs[index].requiredAccountDIDs
+        clearTelemetry(for: jobID)
+        persistCurrentJobs()
+
+        startTask(for: jobID, requiredAccountDIDs: requiredDIDs, operation: operation)
+    }
+
+    /// Reorders jobs in the queue by moving offsets and persisting explicit priority order.
+    public func moveJobs(fromOffsets source: IndexSet, toOffset destination: Int) {
+        guard !source.isEmpty else { return }
+        var reordered = jobs
+        let moving = source.sorted().map { reordered[$0] }
+        let removedBeforeDestination = source.filter { $0 < destination }.count
+        for index in source.sorted(by: >) {
+            reordered.remove(at: index)
+        }
+        let targetIndex = max(0, min(destination - removedBeforeDestination, reordered.count))
+        reordered.insert(contentsOf: moving, at: targetIndex)
+        applyManualPriorityOrder(reordered)
+    }
+
+    /// Reorders jobs based on a filtered/visible subset of IDs (e.g., from `ActivityView` `.onMove`).
+    public func reorder(visibleJobIDs: [UUID], fromOffsets source: IndexSet, toOffset destination: Int) {
+        guard !source.isEmpty, !visibleJobIDs.isEmpty else { return }
+        var updatedVisible = visibleJobIDs
+        let moving = source.sorted().compactMap { $0 < updatedVisible.count ? updatedVisible[$0] : nil }
+        guard !moving.isEmpty else { return }
+        let removedBeforeDestination = source.filter { $0 < destination }.count
+        for index in source.sorted(by: >) where index < updatedVisible.count {
+            updatedVisible.remove(at: index)
+        }
+        let targetIndex = max(0, min(destination - removedBeforeDestination, updatedVisible.count))
+        updatedVisible.insert(contentsOf: moving, at: targetIndex)
+
+        let visibleSet = Set(updatedVisible)
+        let byID = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
+        var visibleIterator = updatedVisible.makeIterator()
+        var reordered: [TransferJobRecord] = []
+        reordered.reserveCapacity(jobs.count)
+
+        for job in jobs {
+            if visibleSet.contains(job.id) {
+                if let nextID = visibleIterator.next(), let nextJob = byID[nextID] {
+                    reordered.append(nextJob)
+                }
+            } else {
+                reordered.append(job)
+            }
+        }
+
+        applyManualPriorityOrder(reordered)
+    }
+
+    private func applyManualPriorityOrder(_ reordered: [TransferJobRecord]) {
+        jobs = reordered.enumerated().map { index, job in
+            var updated = job
+            updated.priorityOrder = index
+            return updated
+        }
+        persistCurrentJobs()
     }
 
     /// Whether the given job can be retried using an in-memory retry closure.
@@ -193,6 +311,8 @@ public final class TransferQueue {
         jobs[index].bytesCompleted = 0
         jobs[index].errorMessage = nil
         jobs[index].updatedAt = now()
+        resumableOperations[jobID] = operation
+        clearTelemetry(for: jobID)
         let requiredDIDs = jobs[index].requiredAccountDIDs
         persistCurrentJobs()
 
@@ -206,6 +326,8 @@ public final class TransferQueue {
         jobs.removeAll { finishedIDs.contains($0.id) }
         for id in finishedIDs {
             retryOperations.removeValue(forKey: id)
+            resumableOperations.removeValue(forKey: id)
+            clearTelemetry(for: id)
             if activeTasks[id] == nil {
                 executionGenerations.removeValue(forKey: id)
             }
@@ -243,6 +365,8 @@ public final class TransferQueue {
             }
             let jobID = jobs[index].id
             retryOperations.removeValue(forKey: jobID)
+            resumableOperations.removeValue(forKey: jobID)
+            clearTelemetry(for: jobID)
 
             if jobs[index].state.isActive {
                 executionGenerations[jobID] = (executionGenerations[jobID] ?? 0) &+ 1
@@ -345,16 +469,73 @@ public final class TransferQueue {
         guard jobs[index].state.isActive else { return }
 
         let previousState = jobs[index].state
+        let clampedBytes = max(0, bytesCompleted)
+        let timestamp = now()
         jobs[index].state = state
-        jobs[index].bytesCompleted = max(0, bytesCompleted)
+        jobs[index].bytesCompleted = clampedBytes
         if let totalBytes {
             jobs[index].totalBytes = max(0, totalBytes)
         }
-        jobs[index].updatedAt = now()
+        jobs[index].updatedAt = timestamp
+        updateTelemetry(
+            for: jobID,
+            bytesCompleted: clampedBytes,
+            totalBytes: jobs[index].totalBytes,
+            timestamp: timestamp
+        )
 
         if previousState != state {
             persistCurrentJobs()
         }
+    }
+
+    private func updateTelemetry(
+        for jobID: UUID,
+        bytesCompleted: Int64,
+        totalBytes: Int64?,
+        timestamp: Date
+    ) {
+        if let previous = progressSamples[jobID] {
+            let deltaTime = timestamp.timeIntervalSince(previous.timestamp)
+            let deltaBytes = bytesCompleted - previous.bytesCompleted
+            if deltaTime >= 0.05 && deltaBytes > 0 {
+                let instantRate = Double(deltaBytes) / deltaTime
+                let smoothed: Double
+                if let priorRate = previous.smoothedBytesPerSecond {
+                    smoothed = (priorRate * 0.6) + (instantRate * 0.4)
+                } else {
+                    smoothed = instantRate
+                }
+                let eta: TimeInterval?
+                if let totalBytes, totalBytes > bytesCompleted, smoothed > 0 {
+                    eta = TimeInterval(totalBytes - bytesCompleted) / smoothed
+                } else if let totalBytes, totalBytes <= bytesCompleted {
+                    eta = 0
+                } else {
+                    eta = nil
+                }
+                progressSamples[jobID] = ProgressSample(
+                    bytesCompleted: bytesCompleted,
+                    timestamp: timestamp,
+                    smoothedBytesPerSecond: smoothed
+                )
+                telemetryByJobID[jobID] = TransferTelemetry(
+                    bytesPerSecond: smoothed,
+                    estimatedSecondsRemaining: eta
+                )
+            }
+        } else {
+            progressSamples[jobID] = ProgressSample(
+                bytesCompleted: bytesCompleted,
+                timestamp: timestamp,
+                smoothedBytesPerSecond: nil
+            )
+        }
+    }
+
+    private func clearTelemetry(for jobID: UUID) {
+        progressSamples.removeValue(forKey: jobID)
+        telemetryByJobID.removeValue(forKey: jobID)
     }
 
     private func finishExecution(
@@ -402,6 +583,8 @@ public final class TransferQueue {
             jobs[index].updatedAt = now()
         }
 
+        resumableOperations.removeValue(forKey: jobID)
+        clearTelemetry(for: jobID)
         persistCurrentJobs()
     }
 
@@ -436,13 +619,27 @@ extension TransferQueue {
     /// Sample history for the isolated public-browser fixture. No files, accounts or network operations.
     func seedActivitySample() {
         guard !persistChanges, jobs.isEmpty else { return }
+        let backup = TransferJobRecord(
+            kind: .backupExport,
+            title: "December backup",
+            state: .running,
+            bytesCompleted: 144_000_000,
+            totalBytes: 240_000_000
+        )
+        let queued = TransferJobRecord(
+            kind: .blobDownload,
+            title: "Project archive.tar.zst",
+            state: .queued,
+            bytesCompleted: 0,
+            totalBytes: 64_000_000
+        )
         let failed = TransferJobRecord(kind: .blobPreview, title: "Coastline.jpg", state: .failed,
                                        bytesCompleted: 2_000_000, totalBytes: 8_000_000,
                                        errorMessage: "The connection was lost during the preview.",
                                        updatedAt: Date.now.addingTimeInterval(-120))
         jobs = [
-            TransferJobRecord(kind: .backupExport, title: "December backup", state: .running,
-                              bytesCompleted: 144_000_000, totalBytes: 240_000_000),
+            backup,
+            queued,
             failed,
             TransferJobRecord(kind: .blobDownload, title: "Field recordings.aiff", state: .interrupted,
                               errorMessage: TransferStore.relaunchInterruptionMessage,
@@ -452,6 +649,18 @@ extension TransferQueue {
             TransferJobRecord(kind: .blobDownload, title: "Field notes.pdf", state: .cancelled,
                               updatedAt: Date.now.addingTimeInterval(-7200))
         ]
+        telemetryByJobID[backup.id] = TransferTelemetry(
+            bytesPerSecond: 18_400_000,
+            estimatedSecondsRemaining: 5
+        )
+        resumableOperations[backup.id] = { report in
+            report(.running, 240_000_000, 240_000_000)
+            return nil
+        }
+        resumableOperations[queued.id] = { report in
+            report(.running, 64_000_000, 64_000_000)
+            return nil
+        }
         retryOperations[failed.id] = { report in
             report(.running, 8_000_000, 8_000_000)
             return nil

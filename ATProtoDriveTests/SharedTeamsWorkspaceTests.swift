@@ -5,7 +5,7 @@ import Testing
 
 @Suite("Shared & Teams Workspace")
 struct SharedTeamsWorkspaceTests {
-    @Test("sidebar renames sharedDrive destination to Shared & Teams while keeping 10 account rows")
+    @Test("sidebar renames sharedDrive destination to Shared & Teams while keeping all account rows")
     func sidebarSharedAndTeamsLabel() {
         let did = "did:plc:alice000000000000000000"
         let rows = DriveSidebarProjection.rows(
@@ -13,7 +13,7 @@ struct SharedTeamsWorkspaceTests {
             openedRepositories: []
         )
         let accountRows = rows.filter { $0.accountDID == did }
-        #expect(accountRows.count == 10)
+        #expect(accountRows.count == AccountDestination.allCases.count)
         let sharedRow = accountRows.first { $0.accountDestination == .sharedDrive }
         #expect(sharedRow?.title == "Shared & Teams")
         #expect(sharedRow?.symbolName == "person.2")

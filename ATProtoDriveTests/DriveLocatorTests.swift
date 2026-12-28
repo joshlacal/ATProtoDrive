@@ -173,8 +173,8 @@ struct DriveLocatorTests {
         let vaults = desk.mac.vaults, current = try DriveLocator.currentSpace(Self.did).uriString()
         try vaults.setRecoveryCode(code, for: current)
         DriveLocator.forgetCodes(for: Self.did, in: vaults)
-        #expect(vaults.recoveryCode(for: current) == nil)
-        #expect(vaults.recoveryCode(for: DriveV3Mac.space) == nil)
+        #expect(try vaults.recoveryCode(for: current) == nil)
+        #expect(try vaults.recoveryCode(for: DriveV3Mac.space) == nil)
         #expect(try await locator().locate() == .v3)
         await #expect(throws: DriveError.vaultLocked) { try await desk.storage().load() }
     }

@@ -75,7 +75,7 @@ private actor SpaceVaultCache {
         }
         self.unlocked = nil
         guard !spaceURI.isEmpty,
-              let code = vaultStore.recoveryCode(for: spaceURI)
+              let code = try vaultStore.recoveryCode(for: spaceURI)
         else { throw DriveError.vaultLocked }
         do {
             try DriveSpaceCipher.verify(descriptor: descriptor, spaceURI: spaceURI, recoveryCode: code)
@@ -455,9 +455,9 @@ struct SpaceDriveStorage: DriveBlockStorage {
         try vaultStore.removeRecoveryCode(for: spaceURI)
         try vaultStore.setVaultState(nil, for: spaceURI)
     }
-    func storedRecoveryCode() -> String? {
+    func storedRecoveryCode() throws -> String? {
         guard !spaceURI.isEmpty else { return nil }
-        return vaultStore.recoveryCode(for: spaceURI)
+        return try vaultStore.recoveryCode(for: spaceURI)
     }
 
     private func requireUnlocked(_ descriptor: DriveSpaceVaultDescriptor) async throws -> String {

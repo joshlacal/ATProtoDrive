@@ -305,6 +305,7 @@ struct AccountStatusDiagnosticsTests {
     @Test("parses and summarizes OAuth scopes cleanly")
     func scopeParsingAndSummarization() {
         let parsed = AccountStatusModel.parseScopes(from: AccountStore.scope)
+        #expect(parsed == DriveOAuthConfiguration.requestedScopes)
         #expect(parsed == [
             "atproto",
             "space:*?authority=*&collection=*&manage=create&manage=update&manage=delete",
@@ -323,6 +324,84 @@ struct AccountStatusDiagnosticsTests {
         #expect(AccountStatusModel.summarizeScope("repo:app.example.note?action=create").category == "Repository")
         #expect(AccountStatusModel.summarizeScope("blob:image/png").category == "Blobs")
         #expect(AccountStatusModel.summarizeScope("rpc:app.bsky.actor.getPreferences?aud=did:web:api.bsky.app%23bsky_appview").category == "RPC")
+    }
+
+    @Test("diffs requested and granted OAuth scopes into matched, missing, and extra entries")
+    func oauthScopeDiffing() {
+        let requested = [
+            "atproto",
+            "space:*?authority=*&collection=*&manage=create&manage=update&manage=delete",
+            "repo:app.bsky.feed.post?action=create"
+        ]
+        let granted = [
+            "atproto",
+            "blob:image/png"
+        ]
+
+        let diff = AccountStatusModel.diffScopes(requested: requested, granted: granted)
+        #expect(diff.grantedScopesReported == true)
+        #expect(diff.matchedCount == 1)
+        #expect(diff.missingCount == 2)
+        #expect(diff.extraCount == 1)
+        #expect(diff.hasMissingGrants == true)
+        #expect(diff.entries.first(where: { $0.rawScope == "atproto" })?.status == .matched)
+        #expect(diff.entries.first(where: { $0.rawScope == "repo:app.bsky.feed.post?action=create" })?.status == .missing)
+        #expect(diff.entries.first(where: { $0.rawScope == "blob:image/png" })?.status == .extra)
+
+        let unreported = AccountStatusModel.diffScopes(requested: requested, granted: [])
+        #expect(unreported.grantedScopesReported == false)
+        #expect(unreported.missingCount == requested.count)
+        #expect(unreported.matchedCount == 0)
+    }
+
+    @MainActor
+    @Test("live probes report PDS HTTP status, KEM key presence, Space Host status, and latency")
+    func liveDiagnosticProbes() async throws {
+        let account = await makeTestAccount(did: fixtureAliceDID, handle: "alice.spaces-alpha.bsky.network", authMode: .cab)
+        let doc = DIDDocument(
+            id: fixtureAliceDID,
+            alsoKnownAs: ["at://alice.spaces-alpha.bsky.network"],
+            verificationMethod: [
+                VerificationMethod(
+                    id: "#atproto_kem",
+                    type: "EcdsaSecp256r1VerificationKey2019",
+                    controller: fixtureAliceDID,
+                    publicKeyMultibase: validLegacyP256Multibase
+                )
+            ],
+            service: [
+                Service(
+                    id: "#atproto_pds",
+                    type: "AtprotoPersonalDataServer",
+                    serviceEndpoint: "https://spaces-alpha.host.bsky.network"
+                )
+            ]
+        )
+        let payload = try encodeDIDDocument(doc)
+
+        let model = AccountStatusModel(
+            fetchDocument: { _ in (200, payload) },
+            sessionInspector: { _ in AccountSessionDiagnosticInfo(activeDID: fixtureAliceDID) },
+            probeEndpoint: { url in
+                #expect(url.absoluteString == "https://spaces-alpha.host.bsky.network/xrpc/_health")
+                return 200
+            }
+        )
+
+        await model.probeAll(for: account)
+
+        let pdsProbe = try #require(model.probeResult(for: fixtureAliceDID, target: .pds))
+        #expect(pdsProbe.isHealthy == true)
+        #expect(pdsProbe.outcome.statusSummary == "HTTP 200")
+        #expect(pdsProbe.latencyMilliseconds >= 0)
+
+        let kemProbe = try #require(model.probeResult(for: fixtureAliceDID, target: .kem))
+        #expect(kemProbe.isHealthy == true)
+        #expect(kemProbe.outcome.statusSummary == "Key Verified")
+
+        let spaceHostProbe = try #require(model.probeResult(for: fixtureAliceDID, target: .spaceHost))
+        #expect(spaceHostProbe.isHealthy == false)
+        #expect(spaceHostProbe.outcome.statusSummary == "Not Published")
     }
 }
 
@@ -544,6 +623,49 @@ struct PrivateAppStateTests {
                 accountDID: fixtureAliceDID
             )
         )
+    }
+
+    @Test("PrivateAppStateFilter live-filters both structured preference items and raw JSON lines")
+    func filtersStructuredAndRawJSONPreferences() {
+        let items = [
+            PreferenceSummaryItem(
+                id: "0-adult",
+                typeIdentifier: "app.bsky.actor.defs#adultContentPref",
+                title: "Adult Content",
+                symbolName: "eye",
+                subtitle: "Enabled",
+                details: ["Adult content visibility: Enabled"],
+                rawItemJSON: #"{"$type":"app.bsky.actor.defs#adultContentPref","enabled":true}"#
+            ),
+            PreferenceSummaryItem(
+                id: "1-muted",
+                typeIdentifier: "app.bsky.actor.defs#mutedWordsPref",
+                title: "Muted Words",
+                symbolName: "speaker.slash",
+                subtitle: "1 muted word",
+                details: ["spoilers (content, tag)"],
+                rawItemJSON: #"{"$type":"app.bsky.actor.defs#mutedWordsPref","items":[{"value":"spoilers"}]}"#
+            )
+        ]
+
+        #expect(PrivateAppStateFilter.filterItems(items, query: "").count == 2)
+        #expect(PrivateAppStateFilter.filterItems(items, query: "spoilers").map(\.id) == ["1-muted"])
+        #expect(PrivateAppStateFilter.filterItems(items, query: "adultContentPref").map(\.id) == ["0-adult"])
+        #expect(PrivateAppStateFilter.filterItems(items, query: "nonexistent").isEmpty)
+
+        let rawJSON = """
+        [
+          {
+            "$type": "app.bsky.actor.defs#mutedWordsPref",
+            "value": "spoilers"
+          }
+        ]
+        """
+        let filtered = PrivateAppStateFilter.filterJSONLines(rawJSON, query: "spoilers")
+        #expect(filtered.totalMatches == 1)
+        #expect(filtered.lines.count == 1)
+        #expect(filtered.lines.first?.lineNumber == 4)
+        #expect(filtered.lines.first?.text.contains("spoilers") == true)
     }
 }
 

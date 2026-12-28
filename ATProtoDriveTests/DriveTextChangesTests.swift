@@ -154,4 +154,22 @@ struct DriveTextChangesTests {
         let stillNew = await disk.inspectorDocument(new)
         #expect(stillNew == common + "New text")
     }
+
+    @Test func sideBySideDiffPairsChangedBlocksAndFormatsByteDeltas() throws {
+        let diff = try DriveSideBySideDiff(left: "Alpha\nOld line\nGamma\n", right: "Alpha\nNew line\nExtra\nGamma\n")
+        #expect(diff.removals == 1)
+        #expect(diff.insertions == 2)
+        #expect(diff.rows.count == 4)
+        #expect(diff.rows[0].leftText == "Alpha" && diff.rows[0].rightText == "Alpha" && !diff.rows[0].changed)
+        #expect(diff.rows[1].leftText == "Old line" && diff.rows[1].leftRemoved)
+        #expect(diff.rows[1].rightText == "New line" && diff.rows[1].rightAdded)
+        #expect(diff.rows[2].leftText == nil && diff.rows[2].rightText == "Extra" && diff.rows[2].rightAdded)
+        #expect(diff.rows[3].leftText == "Gamma" && diff.rows[3].rightText == "Gamma")
+
+        #expect(DriveByteDelta.format(0) == "0 B")
+        #expect(DriveByteDelta.format(88) == "+88 B")
+        #expect(DriveByteDelta.format(-320) == "−320 B")
+        #expect(DriveByteDelta.format(1_400).hasPrefix("+"))
+        #expect(DriveByteDelta.format(-2_500).hasPrefix("−"))
+    }
 }

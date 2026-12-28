@@ -11,6 +11,7 @@ public struct RecordTableView: View {
     let repo: RepoEntry
     let account: AccountStore.Account?
     let refreshToken: Int
+    let session: BrowserSession?
     var onBack: (() -> Void)?
 
     @State private var model = RecordListModel()
@@ -23,12 +24,14 @@ public struct RecordTableView: View {
         repo: RepoEntry,
         account: AccountStore.Account?,
         refreshToken: Int = 0,
+        session: BrowserSession? = nil,
         onBack: (() -> Void)? = nil
     ) {
         self.space = space
         self.repo = repo
         self.account = account
         self.refreshToken = refreshToken
+        self.session = session
         self.onBack = onBack
     }
 
@@ -40,90 +43,111 @@ public struct RecordTableView: View {
     private var isOwnRepo: Bool {
         repo.did == account?.id
     }
+
+    private func syncInspectorSelection(openDrawer: Bool = false) {
+        guard let session else { return }
+        if let record = selectedRecord {
+            session.inspectedSpaceRecord = SpaceRecordInspection(
+                record: record,
+                commit: model.commit,
+                space: space,
+                repo: repo,
+                account: account,
+                model: model
+            )
+            if openDrawer {
+                session.isInspectorPresented = true
+            }
+        } else {
+            session.inspectedSpaceRecord = nil
+        }
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             recordHeaderBar
             Divider()
-            HSplitView {
-                // Main Records Table
-                VStack(spacing: 0) {
-                    if model.isLoading && model.rows.isEmpty {
-                        ProgressView("Loading records…")
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if let errorState = model.errorState {
-                        errorView(errorState)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if model.rows.isEmpty {
-                        ContentUnavailableView {
-                            Label("No Records", systemImage: "tablecells")
-                        } description: {
-                            Text("No records found in this repository.")
-                        } actions: {
-                            if account != nil && isOwnRepo {
-                                Button {
-                                    editorMode = .create()
-                                } label: {
-                                    Label("New Record", systemImage: "plus")
-                                }
-                                .buttonStyle(.borderedProminent)
-                            }
-                        }
+
+            // Main Records Table (single pane; inspector is hosted by MainWindowView)
+            VStack(spacing: 0) {
+                if model.isLoading && model.rows.isEmpty {
+                    ProgressView("Loading records…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        Table(model.rows, selection: $selectedRecordID, sortOrder: $model.sortOrder) {
-                            TableColumn("Collection", value: \.collection) { row in
-                                Text(row.collection)
-                                    .font(.system(.body, design: .monospaced))
+                } else if let errorState = model.errorState {
+                    errorView(errorState)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if model.rows.isEmpty {
+                    ContentUnavailableView {
+                        Label("No Records", systemImage: "tablecells")
+                    } description: {
+                        Text("No records found in this repository.")
+                    } actions: {
+                        if account != nil && isOwnRepo {
+                            Button {
+                                editorMode = .create()
+                            } label: {
+                                Label("New Record", systemImage: "plus")
                             }
-                            .width(min: 150, ideal: 220)
-
-                            TableColumn("Record Key", value: \.rkey) { row in
-                                Text(row.rkey)
-                                    .font(.system(.body, design: .monospaced))
-                            }
-                            .width(min: 120, ideal: 160)
-
-                            TableColumn("CID", value: \.cid) { row in
-                                Text(row.cid)
-                                    .font(.system(.caption, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                            }
-                            .width(min: 180, ideal: 260)
+                            .buttonStyle(.borderedProminent)
                         }
-                        .contextMenu(forSelectionType: RecordRow.ID.self) { selectedIDs in
-                            recordContextMenu(for: selectedIDs)
-                        } primaryAction: { selectedIDs in
-                            if let targetID = selectedIDs.first {
-                                selectedRecordID = targetID
-                            }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Table(model.rows, selection: $selectedRecordID, sortOrder: $model.sortOrder) {
+                        TableColumn("Collection", value: \.collection) { row in
+                            Text(row.collection)
+                                .font(.system(.body, design: .monospaced))
+                        }
+                        .width(min: 150, ideal: 220)
+
+                        TableColumn("Record Key", value: \.rkey) { row in
+                            Text(row.rkey)
+                                .font(.system(.body, design: .monospaced))
+                        }
+                        .width(min: 120, ideal: 160)
+
+                        TableColumn("CID", value: \.cid) { row in
+                            Text(row.cid)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .width(min: 180, ideal: 260)
+                    }
+                    .tableStyle(.inset(alternatesRowBackgrounds: false))
+                    .contextMenu(forSelectionType: RecordRow.ID.self) { selectedIDs in
+                        recordContextMenu(for: selectedIDs)
+                    } primaryAction: { selectedIDs in
+                        if let targetID = selectedIDs.first {
+                            selectedRecordID = targetID
+                            syncInspectorSelection(openDrawer: true)
                         }
                     }
                 }
-                .frame(minWidth: 340, maxWidth: .infinity, maxHeight: .infinity)
-
-                // Right Inspector Panel
-                RecordInspectorView(
-                    record: selectedRecord,
-                    commit: model.commit,
-                    space: space,
-                    repo: repo,
-                    account: account,
-                    model: model
-                )
-                .frame(minWidth: 260, idealWidth: 320, maxWidth: 500, maxHeight: .infinity)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .navigationTitle("\(space.skey) / \(repo.did)")
         .task(id: "\(space.id)-\(repo.did)-\(repo.rev)-\(repo.hash)-\(account?.id ?? "")-\(refreshToken)") {
             if let account = account {
                 await model.load(space: space, repo: repo, account: account)
+                syncInspectorSelection()
             }
+        }
+        .onChange(of: selectedRecordID) { _, newID in
+            syncInspectorSelection(openDrawer: newID != nil)
+        }
+        .onChange(of: model.rows) { _, _ in
+            syncInspectorSelection()
+        }
+        .onDisappear {
+            session?.inspectedSpaceRecord = nil
         }
         .refreshable {
             if let account = account {
                 await model.load(space: space, repo: repo, account: account)
+                syncInspectorSelection()
             }
         }
         .sheet(item: $editorMode) { mode in

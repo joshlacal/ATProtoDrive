@@ -455,6 +455,135 @@ struct DriveArchiveTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: b.root.path).count == 3)
     }
 
+    @Test func shelfPersistsVerificationMetadataAndInvalidatesModifiedFiles() async throws {
+        let source = try DriveTestDirectory()
+        defer { source.cleanUp() }
+        let shelf = DriveBackupShelf(root: source.root.appendingPathComponent("Backups"))
+        let folder = try await shelf.directory()
+        let saved = try await DriveFiles.text("vault payload", named: "Secret.txt", parent: nil, catalog: DriveCatalog(), storage: source.disk)
+        let code = try LabyrinthFrames.generateCode()
+        let url = try await DriveArchive.export(.drive(saved.catalog, source.disk), code: code, to: folder)
+
+        // Initially unverified — listing never claims verification without a recorded check.
+        let before = try await shelf.list()
+        #expect(before.count == 1)
+        #expect(before.first?.verification == nil)
+
+        // After recording verification, listing surfaces the persisted metadata.
+        let summary = try await DriveArchive.inspect(url, code: code)
+        let verifiedAt = Date(timeIntervalSince1970: 1_740_000_000)
+        try await shelf.recordVerification(for: url, summary: summary, verifiedAt: verifiedAt)
+
+        let after = try await shelf.list()
+        let record = try #require(after.first?.verification)
+        #expect(record.itemCount == 1)
+        #expect(record.kind == .drive)
+        #expect(abs(record.verifiedAt.timeIntervalSince(verifiedAt)) < 1)
+
+        // Modifying the file's modification timestamp invalidates the stored verification.
+        let bumpedDate = Date(timeIntervalSince1970: 1_740_000_500)
+        try FileManager.default.setAttributes([.modificationDate: bumpedDate], ofItemAtPath: url.path)
+        let afterTouch = try await shelf.list()
+        #expect(afterTouch.first?.verification == nil)
+
+        // Re-record and then mutate size to confirm size changes also invalidate verification.
+        try await shelf.recordVerification(for: url, summary: summary, verifiedAt: verifiedAt)
+        #expect(try await shelf.list().first?.verification != nil)
+        var modifiedBytes = try Data(contentsOf: url)
+        modifiedBytes.append(0x00)
+        try modifiedBytes.write(to: url, options: .atomic)
+        #expect(try await shelf.list().first?.verification == nil)
+    }
+
+    @Test func quickLookPreviewExtractsSingleFileIntoPrivateScratchDirectory() async throws {
+        let source = try DriveTestDirectory()
+        defer { source.cleanUp() }
+        let saved = try await DriveFiles.text("previewable note", named: "Preview.txt", parent: nil, catalog: DriveCatalog(), storage: source.disk)
+        let fileID = try #require(saved.selection.first)
+        let code = try LabyrinthFrames.generateCode()
+        let archive = try await DriveArchive.export(.drive(saved.catalog, source.disk), code: code, to: source.root)
+        let summary = try await DriveArchive.inspect(archive, code: code)
+
+        let preview = try await DriveArchive.extractPreviewFile(archive, code: code, verified: summary, itemID: fileID)
+        defer { try? FileManager.default.removeItem(at: preview.directory) }
+
+        #expect(preview.file.lastPathComponent == "Preview.txt")
+        #expect(try Data(contentsOf: preview.file) == Data("previewable note".utf8))
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: preview.directory.path)
+        let dirMode = (dirAttrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(dirMode == 0o700)
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: preview.file.path)
+        let fileMode = (fileAttrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(fileMode == 0o600)
+    }
+
+    @Test func archiveTreeGroupsFilesAndTrashCascadesSelectionAndDetectsCollisions() async throws {
+        let archiveDir = try DriveTestDirectory()
+        let localDir = try DriveTestDirectory()
+        defer { archiveDir.cleanUp(); localDir.cleanUp() }
+
+        // Build archive catalog: Project/{Identical.txt, Changed.txt, OnlyInArchive.txt} + Trash/Old.txt
+        var archiveCat = DriveCatalog()
+        let projectFolder = try archiveCat.createFolder(named: "Project", parent: nil)
+        let step1 = try await DriveFiles.text("same bytes", named: "Identical.txt", parent: projectFolder, catalog: archiveCat, storage: archiveDir.disk)
+        let identicalID = try #require(step1.selection.first)
+        let step2 = try await DriveFiles.text("archive version", named: "Changed.txt", parent: projectFolder, catalog: step1.catalog, storage: archiveDir.disk)
+        let changedID = try #require(step2.selection.first)
+        let step3 = try await DriveFiles.text("brand new", named: "OnlyInArchive.txt", parent: projectFolder, catalog: step2.catalog, storage: archiveDir.disk)
+        let newID = try #require(step3.selection.first)
+        let step4 = try await DriveFiles.text("trashed", named: "Old.txt", parent: nil, catalog: step3.catalog, storage: archiveDir.disk)
+        let trashedID = try #require(step4.selection.first)
+        var finalArchive = step4.catalog
+        try finalArchive.trash([trashedID])
+
+        // Build local catalog: Project/{Identical.txt (same bytes), Changed.txt (newer bytes)}
+        var localCat = DriveCatalog()
+        let localProject = try localCat.createFolder(named: "Project", parent: nil)
+        let local1 = try await DriveFiles.text("same bytes", named: "Identical.txt", parent: localProject, catalog: localCat, storage: localDir.disk)
+        // Sleep briefly so local modification timestamp is strictly newer than archive's Changed.txt
+        try await Task.sleep(nanoseconds: 20_000_000)
+        let local2 = try await DriveFiles.text("newer local version", named: "Changed.txt", parent: localProject, catalog: local1.catalog, storage: localDir.disk)
+
+        let tree = DriveArchiveTree.build(archive: finalArchive, local: local2.catalog)
+        #expect(tree.filesRoots.count == 1)
+        #expect(tree.filesRoots.first?.id == projectFolder)
+        #expect(tree.filesRoots.first?.collision == .folderExists)
+        #expect(tree.filesRoots.first?.hasDescendantConflict == true)
+        #expect(tree.trashRoots.map(\.id) == [trashedID])
+        #expect(tree.conflictCount == 1)
+
+        // Check collision states on children
+        let children = tree.filesRoots.first?.children ?? []
+        let byID = Dictionary(uniqueKeysWithValues: children.map { ($0.id, $0.collision) })
+        #expect(byID[identicalID] == .identical)
+        #expect(byID[newID] == .new)
+        if case .newerOnMac = byID[changedID] {
+            // Expected
+        } else {
+            Issue.record("Expected .newerOnMac for Changed.txt, got \(String(describing: byID[changedID]))")
+        }
+
+        // Flattening with search query expands ancestors automatically
+        let filtered = tree.flattenedRows(section: .files, expanded: [], filter: "OnlyInArchive")
+        #expect(filtered.map(\.id) == [projectFolder, newID])
+        #expect(filtered.first?.isExpanded == true)
+
+        // Cascading folder selection & child deselection
+        var selection: Set<UUID> = []
+        tree.toggleSelection(of: projectFolder, in: &selection)
+        #expect(tree.selectionState(for: projectFolder, in: selection) == .all)
+        #expect(selection.contains(identicalID))
+        #expect(selection.contains(changedID))
+        #expect(selection.contains(newID))
+
+        tree.toggleSelection(of: changedID, in: &selection)
+        #expect(tree.selectionState(for: projectFolder, in: selection) == .partial)
+        #expect(!selection.contains(projectFolder))
+        #expect(!selection.contains(changedID))
+        #expect(selection.contains(identicalID))
+        #expect(selection.contains(newID))
+    }
+
     private struct UnverifiedUpload: DriveStorage {
         let disk: DiskDriveStorage
         func load() async throws -> DriveCatalog { try await disk.load() }

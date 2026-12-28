@@ -127,8 +127,16 @@ actor DriveFileProviderEngine {
 
     // MARK: - Initialization & Storage Access
 
+    private func vaultSpaceURI(for accountDID: String) -> String? {
+        if case .cloud(_, let replica, _, _) = backend,
+           replica.ownerKey.hasPrefix("team|") {
+            return String(replica.ownerKey.dropFirst("team|".count))
+        }
+        return try? SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
+    }
+
     private func requireVaultUnlocked(for accountDID: String) async throws {
-        guard let spaceURI = try? SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID) else {
+        guard let spaceURI = vaultSpaceURI(for: accountDID) else {
             return
         }
         do {
@@ -232,7 +240,7 @@ actor DriveFileProviderEngine {
         do {
             _ = try await replica.sync(
                 with: remote,
-                owner: did,
+                owner: replica.ownerKey,
                 enable: true,
                 downloadAllBlocks: false,
                 waitForLock: .seconds(10)
@@ -1589,7 +1597,7 @@ actor DriveFileProviderEngine {
             do {
                 let result = try await replica.sync(
                     with: remote,
-                    owner: did,
+                    owner: replica.ownerKey,
                     enable: beforeSnap == nil,
                     downloadAllBlocks: existingMode == .fullOffline,
                     waitForLock: .seconds(10)
@@ -1720,6 +1728,14 @@ actor DriveFileProviderEngine {
             case .unsupportedFile: return NSFileProviderError(.excludedFromSync)
             case .disconnected, .accountChanged, .vaultLocked: return NSFileProviderError(.notAuthenticated)
             default: return NSFileProviderError(.cannotSynchronize)
+            }
+        }
+        if let keychainError = error as? DriveKeychainError {
+            switch keychainError {
+            case .locked, .authenticationFailed:
+                return NSFileProviderError(.notAuthenticated)
+            case .entitlementMissing, .invalidPayload, .unexpectedStatus:
+                return NSFileProviderError(.cannotSynchronize)
             }
         }
         return error

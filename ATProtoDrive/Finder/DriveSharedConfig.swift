@@ -11,9 +11,21 @@ struct DrivePersistedAccountRecord: Codable, Equatable, Hashable, Sendable {
     let authMode: String // "cab" or "publicOAuth"
 }
 
+/// Non-secret Team Shared Drive descriptor persisted for Finder File Provider mounting
+/// and background synchronization. Keys and recovery codes are never stored here.
+struct DrivePersistedTeamDriveRecord: Codable, Equatable, Hashable, Identifiable, Sendable {
+    let spaceURI: String
+    let groupDID: String
+    let accountDID: String
+    let displayName: String
+
+    var id: String { spaceURI }
+}
+
 struct DriveFinderConfig: Codable, Equatable, Sendable {
     var enabledAccountDIDs: Set<String> = []
     var accountHandles: [String: String] = [:]
+    var enabledTeamDrives: [DrivePersistedTeamDriveRecord] = []
     var localDriveEnabled: Bool = false
     var backgroundSyncEnabled: Bool = true
     var showMenuBarExtra: Bool = true
@@ -24,6 +36,7 @@ struct DriveFinderConfig: Codable, Equatable, Sendable {
     init(
         enabledAccountDIDs: Set<String> = [],
         accountHandles: [String: String] = [:],
+        enabledTeamDrives: [DrivePersistedTeamDriveRecord] = [],
         localDriveEnabled: Bool = false,
         backgroundSyncEnabled: Bool = true,
         showMenuBarExtra: Bool = true,
@@ -33,6 +46,7 @@ struct DriveFinderConfig: Codable, Equatable, Sendable {
     ) {
         self.enabledAccountDIDs = enabledAccountDIDs
         self.accountHandles = accountHandles
+        self.enabledTeamDrives = enabledTeamDrives
         self.localDriveEnabled = localDriveEnabled
         self.backgroundSyncEnabled = backgroundSyncEnabled
         self.showMenuBarExtra = showMenuBarExtra
@@ -44,6 +58,7 @@ struct DriveFinderConfig: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case enabledAccountDIDs
         case accountHandles
+        case enabledTeamDrives
         case localDriveEnabled
         case backgroundSyncEnabled
         case showMenuBarExtra
@@ -56,6 +71,7 @@ struct DriveFinderConfig: Codable, Equatable, Sendable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         enabledAccountDIDs = try container.decodeIfPresent(Set<String>.self, forKey: .enabledAccountDIDs) ?? []
         accountHandles = try container.decodeIfPresent([String: String].self, forKey: .accountHandles) ?? [:]
+        enabledTeamDrives = try container.decodeIfPresent([DrivePersistedTeamDriveRecord].self, forKey: .enabledTeamDrives) ?? []
         localDriveEnabled = try container.decodeIfPresent(Bool.self, forKey: .localDriveEnabled) ?? false
         backgroundSyncEnabled = try container.decodeIfPresent(Bool.self, forKey: .backgroundSyncEnabled) ?? true
         showMenuBarExtra = try container.decodeIfPresent(Bool.self, forKey: .showMenuBarExtra) ?? true
@@ -267,9 +283,15 @@ enum DriveDomainDescriptor: Equatable, Hashable, Sendable {
     static let localDisplayName = "On My Mac"
     static let userInfoKindKey = "kind"
     static let userInfoAccountDIDKey = "accountDID"
+    static let userInfoSpaceURIKey = "spaceURI"
+    static let userInfoGroupDIDKey = "groupDID"
 
     static func domainRawID(forAccountDID did: String) -> String {
         "account-\(DriveFormat.digest(Data(did.utf8)).prefix(32))"
+    }
+
+    static func domainRawID(forTeamSpaceURI spaceURI: String) -> String {
+        "team-\(DriveFormat.digest(Data(spaceURI.utf8)).prefix(32))"
     }
 
     static func displayName(forAccountHandle handle: String, did: String) -> String {
@@ -284,6 +306,20 @@ enum DriveDomainDescriptor: Equatable, Hashable, Sendable {
         }
         let suffix = String(did.suffix(8)).replacingOccurrences(of: ":", with: "-")
         return "My Drive - \(suffix)"
+    }
+
+    static func displayName(forTeamDrive name: String, groupDID: String) -> String {
+        let stripped = name
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .components(separatedBy: .controlCharacters)
+            .joined()
+        if !stripped.isEmpty {
+            return "Team Drive - \(stripped)"
+        }
+        let suffix = String(groupDID.suffix(8)).replacingOccurrences(of: ":", with: "-")
+        return "Team Drive - \(suffix)"
     }
 
     #if canImport(FileProvider)
@@ -306,6 +342,26 @@ enum DriveDomainDescriptor: Equatable, Hashable, Sendable {
         domain.userInfo = [
             userInfoKindKey: "account",
             userInfoAccountDIDKey: did,
+        ]
+        return domain
+    }
+
+    static func makeTeamDomain(
+        spaceURI: String,
+        groupDID: String,
+        accountDID: String,
+        displayName: String
+    ) -> NSFileProviderDomain {
+        let domain = NSFileProviderDomain(
+            identifier: NSFileProviderDomainIdentifier(rawValue: domainRawID(forTeamSpaceURI: spaceURI)),
+            displayName: Self.displayName(forTeamDrive: displayName, groupDID: groupDID)
+        )
+        domain.supportsSyncingTrash = true
+        domain.userInfo = [
+            userInfoKindKey: "team",
+            userInfoSpaceURIKey: spaceURI,
+            userInfoGroupDIDKey: groupDID,
+            userInfoAccountDIDKey: accountDID,
         ]
         return domain
     }

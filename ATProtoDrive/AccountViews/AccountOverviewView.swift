@@ -32,16 +32,36 @@ public struct AccountOverviewView: View {
             if let account = accountStore.account(for: accountDID) {
                 let spaceModel = accountStore.spaceModel(for: account.id)
                 let snapshot = statusModel.snapshot(for: account.id)
+                let isRefreshing = statusModel.isLoading(for: account.id)
+                let isProbingAny = statusModel.isProbingAny(for: account.id)
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 20) {
-                        accountHeaderCard(account: account, snapshot: snapshot, spaceModel: spaceModel)
-                        quickNavigationSection(spaceModel: spaceModel)
+                    VStack(alignment: .leading, spacing: 24) {
+                        accountSummarySection(
+                            account: account,
+                            snapshot: snapshot,
+                            spaceModel: spaceModel,
+                            isRefreshing: isRefreshing
+                        )
+
+                        liveDiagnosticsSection(
+                            account: account,
+                            snapshot: snapshot,
+                            isRefreshing: isRefreshing,
+                            isProbingAny: isProbingAny
+                        )
+
+                        oauthSummarySection(
+                            account: account,
+                            snapshot: snapshot
+                        )
                     }
-                    .padding(20)
-                    .frame(maxWidth: 960, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 18)
+                    .frame(maxWidth: 920, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
+                .background(Color(NSColor.windowBackgroundColor))
                 .navigationTitle(displayHandle(for: account, snapshot: snapshot))
                 .task(id: "\(account.id)-\(refreshToken)") {
                     await statusModel.load(account: account)
@@ -60,59 +80,21 @@ public struct AccountOverviewView: View {
         }
     }
 
-    // MARK: - Account Header Card
+    // MARK: - Flat Hairline Account Summary
 
     @ViewBuilder
-    private func accountHeaderCard(
+    private func accountSummarySection(
         account: AccountStore.Account,
         snapshot: AccountDiagnosticsSnapshot?,
-        spaceModel: SpaceListModel
+        spaceModel: SpaceListModel,
+        isRefreshing: Bool
     ) -> some View {
-        let isRefreshing = statusModel.isLoading(for: account.id)
         let status = snapshot?.status ?? .connected
 
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "person.crop.circle.fill")
-                    .font(.system(size: 36))
-                    .foregroundStyle(.tint)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Text(displayHandle(for: account, snapshot: snapshot))
-                            .font(.title2.bold())
-                            .lineLimit(1)
-
-                        statusPill(status)
-                    }
-
-                    HStack(spacing: 6) {
-                        Text(account.id)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-
-                        Button {
-                            copyToClipboard(account.id)
-                            copiedDID = true
-                            Task {
-                                try? await Task.sleep(for: .seconds(1.5))
-                                copiedDID = false
-                            }
-                        } label: {
-                            Label(
-                                copiedDID ? "Copied" : "Copy DID",
-                                systemImage: copiedDID ? "checkmark" : "doc.on.doc"
-                            )
-                            .labelStyle(.iconOnly)
-                            .font(.caption)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Copy Account DID")
-                    }
-                }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                Text("Account Summary")
+                    .font(.headline)
 
                 Spacer()
 
@@ -129,242 +111,398 @@ public struct AccountOverviewView: View {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderless)
                 .controlSize(.small)
+                .foregroundStyle(Color.accentColor)
                 .disabled(isRefreshing)
                 .help("Refresh account diagnostics and spaces")
+            }
+            .padding(.bottom, 8)
+
+            Divider()
+
+            summaryRow(label: "Identity") {
+                HStack(spacing: 10) {
+                    Text(displayHandle(for: account, snapshot: snapshot))
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
+                    Text(status.displayTitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(statusColor(status))
+                }
             }
 
             Divider()
 
-            FlowBadgesRow {
-                metadataPill(
-                    title: authModeTitle(for: account.authMode),
-                    systemImage: account.authMode == .cab ? "lock.shield" : "key",
-                    tint: .blue
-                )
+            summaryRow(label: "Account DID") {
+                HStack(spacing: 6) {
+                    Text(account.id)
+                        .font(.system(.body, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
 
-                if let pdsHost = snapshot?.resolvedPDSURL?.host ?? snapshot?.resolvedPDSURL?.absoluteString {
-                    metadataPill(
-                        title: pdsHost,
-                        systemImage: "server.rack",
-                        tint: .secondary
-                    )
-                } else if isRefreshing {
-                    metadataPill(
-                        title: "Resolving PDS…",
-                        systemImage: "server.rack",
-                        tint: .secondary
-                    )
-                } else {
-                    metadataPill(
-                        title: "PDS Unavailable",
-                        systemImage: "exclamationmark.triangle",
-                        tint: .orange
-                    )
+                    Button {
+                        copyToClipboard(account.id)
+                        copiedDID = true
+                        Task {
+                            try? await Task.sleep(for: .seconds(1.5))
+                            copiedDID = false
+                        }
+                    } label: {
+                        Label(
+                            copiedDID ? "Copied" : "Copy DID",
+                            systemImage: copiedDID ? "checkmark" : "doc.on.doc"
+                        )
+                        .labelStyle(.iconOnly)
+                        .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("Copy Account DID")
                 }
+            }
 
-                if let snapshot {
-                    metadataPill(
-                        title: snapshot.hasSpaceKEMKey ? "Space KEM Ready" : "No Space KEM Key",
-                        systemImage: snapshot.hasSpaceKEMKey ? "checkmark.seal.fill" : "key.slash",
-                        tint: snapshot.hasSpaceKEMKey ? .green : .orange
-                    )
-                } else if isRefreshing {
-                    metadataPill(
-                        title: "Checking Space KEM…",
-                        systemImage: "key",
-                        tint: .secondary
-                    )
+            Divider()
+
+            summaryRow(label: "OAuth Mode") {
+                Text(authModeTitle(for: account.authMode))
+                    .font(.body)
+                    .foregroundStyle(.primary)
+            }
+
+            Divider()
+
+            summaryRow(label: "Spaces") {
+                HStack(spacing: 10) {
+                    Text(spacesSummaryText(spaceModel: spaceModel))
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+
+                    Button("Open Spaces") {
+                        onNavigate(.spaces)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
                 }
             }
 
             if let note = snapshot?.diagnosticNote, !note.isEmpty {
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: status == .needsAttention ? "exclamationmark.triangle.fill" : "info.circle.fill")
-                        .foregroundStyle(status == .needsAttention ? Color.orange : Color.secondary)
+                Divider()
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Image(systemName: status == .needsAttention ? "exclamationmark.triangle" : "info.circle")
                         .font(.caption)
+                        .foregroundStyle(status == .needsAttention ? Color.orange : Color.secondary)
                     Text(note)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(status == .needsAttention ? Color.orange : Color.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    (status == .needsAttention ? Color.orange : Color.secondary).opacity(0.08),
-                    in: .rect(cornerRadius: 8)
-                )
+                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                .padding(.vertical, 6)
             }
-        }
-        .padding(16)
-        .background(Color(NSColor.controlBackgroundColor), in: .rect(cornerRadius: 12))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(Color.secondary.opacity(0.18), lineWidth: 1)
-        )
-    }
 
-    // MARK: - Quick Navigation Cards
-
-    private var navigationCards: [(destination: AccountDestination, title: String, subtitle: String, symbol: String, tint: Color)] {
-        [
-            (
-                .drive,
-                "My Drive",
-                "Organize files in your account’s personal Space.",
-                "icloud",
-                .blue
-            ),
-            (
-                .sharedDrive,
-                "Shared & Teams",
-                "Collaborate in encrypted Team Drives and read-only shared copies.",
-                "person.2",
-                .indigo
-            ),
-            (
-                .publicRecords,
-                "Public Records",
-                "Browse world-readable collections and records stored on your PDS.",
-                "doc.text",
-                .blue
-            ),
-            (
-                .publicBlobs,
-                "Public Files",
-                "Inspect, preview, and download CID-verified public blobs.",
-                "doc.on.doc",
-                .teal
-            ),
-            (
-                .spaces,
-                "Spaces",
-                "Browse permissioned access-controlled Spaces and writer repositories.",
-                "square.stack.3d.up",
-                .indigo
-            ),
-            (
-                .privateAppState,
-                "Private App State",
-                "Read-only Bluesky preferences when supported by your server.",
-                "lock",
-                .purple
-            ),
-            (
-                .backups,
-                "Backups",
-                "Create, verify, and browse offline .atprotodrivebackup packages.",
-                "arrow.clockwise.icloud",
-                .green
-            ),
-            (
-                .activity,
-                "Activity",
-                "Track active downloads, backup exports, and transfer history.",
-                "waveform.path.ecg",
-                .orange
-            ),
-            (
-                .serverAndAccount,
-                "Server & Account",
-                "Inspect exact-DID diagnostics, OAuth scopes, reconnect, or remove locally.",
-                "server.rack",
-                .secondary
-            )
-        ]
-    }
-
-    @ViewBuilder
-    private func quickNavigationSection(spaceModel: SpaceListModel) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Destinations")
-                .font(.headline)
-
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 230, maximum: 340), spacing: 12)],
-                spacing: 12
-            ) {
-                ForEach(navigationCards, id: \.destination) { card in
-                    destinationCardButton(
-                        destination: card.destination,
-                        title: card.title,
-                        subtitle: card.subtitle,
-                        symbolName: card.symbol,
-                        tint: card.tint,
-                        badge: badgeText(for: card.destination, spaceModel: spaceModel)
-                    )
-                }
-            }
+            Divider()
         }
     }
 
+    // MARK: - Live Diagnostic Checklist
+
     @ViewBuilder
-    private func destinationCardButton(
-        destination: AccountDestination,
-        title: String,
-        subtitle: String,
-        symbolName: String,
-        tint: Color,
-        badge: String?
+    private func liveDiagnosticsSection(
+        account: AccountStore.Account,
+        snapshot: AccountDiagnosticsSnapshot?,
+        isRefreshing: Bool,
+        isProbingAny: Bool
     ) -> some View {
-        Button {
-            onNavigate(destination)
-        } label: {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(alignment: .center, spacing: 8) {
-                    Image(systemName: symbolName)
-                        .font(.title3)
-                        .foregroundStyle(tint)
-                        .frame(width: 24, height: 24)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                Text("DID Service & Key Probes")
+                    .font(.headline)
 
-                    Text(title)
-                        .font(.headline)
-                        .foregroundStyle(.primary)
+                Spacer()
 
-                    Spacer()
-
-                    if let badge {
-                        Text(badge)
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(tint.opacity(0.14), in: Capsule())
-                            .foregroundStyle(tint)
-                    }
-
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+                if let checkedAt = snapshot?.checkedAt {
+                    Text("Checked \(checkedAt.formatted(date: .omitted, time: .shortened))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
                 }
 
-                Text(subtitle)
+                Button("Probe All") {
+                    Task {
+                        await statusModel.probeAll(for: account)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.accentColor)
+                .disabled(isProbingAny || isRefreshing)
+            }
+            .padding(.bottom, 8)
+
+            Divider()
+
+            ForEach(AccountDiagnosticProbeTarget.allCases) { target in
+                diagnosticProbeRow(
+                    account: account,
+                    target: target,
+                    snapshot: snapshot,
+                    isRefreshing: isRefreshing
+                )
+                Divider()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func diagnosticProbeRow(
+        account: AccountStore.Account,
+        target: AccountDiagnosticProbeTarget,
+        snapshot: AccountDiagnosticsSnapshot?,
+        isRefreshing: Bool
+    ) -> some View {
+        let probeResult = statusModel.probeResult(for: account.id, target: target)
+        let isProbing = statusModel.isProbing(did: account.id, target: target)
+        let isPresent = isTargetPresent(target, in: snapshot)
+        let stateText = diagnosticStateText(target: target, snapshot: snapshot, probeResult: probeResult, isRefreshing: isRefreshing)
+        let stateColor = diagnosticStateColor(target: target, isPresent: isPresent, probeResult: probeResult, isRefreshing: isRefreshing)
+        let detailText = diagnosticDetailText(target: target, snapshot: snapshot, probeResult: probeResult, isRefreshing: isRefreshing)
+
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text(target.rawValue)
+                        .font(.system(.body, design: .monospaced).weight(.medium))
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+
+                    Text(target.label)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Text(detailText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.leading)
-                    .lineLimit(2)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
             }
-            .padding(14)
-            .frame(maxWidth: .infinity, minHeight: 92, alignment: .topLeading)
-            .background(Color(NSColor.controlBackgroundColor), in: .rect(cornerRadius: 10))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(Color.secondary.opacity(0.16), lineWidth: 1)
-            )
+
+            Spacer(minLength: 12)
+
+            Text(stateText)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(stateColor)
+                .fixedSize()
+
+            Text(probeResult?.latencyText ?? "—")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+                .frame(width: 58, alignment: .trailing)
+
+            Button {
+                Task {
+                    _ = await statusModel.probe(target: target, for: account)
+                }
+            } label: {
+                if isProbing {
+                    ProgressView()
+                        .controlSize(.small)
+                        .frame(width: 44)
+                } else {
+                    Text("Probe")
+                        .font(.caption.weight(.medium))
+                        .frame(width: 44, alignment: .trailing)
+                }
+            }
+            .buttonStyle(.borderless)
+            .foregroundStyle(Color.accentColor)
+            .disabled(isProbing)
+            .help("Run live diagnostic probe for \(target.rawValue)")
         }
-        .buttonStyle(.plain)
+        .frame(minHeight: 38)
+        .padding(.vertical, 6)
+    }
+
+    // MARK: - OAuth Readiness Row
+
+    @ViewBuilder
+    private func oauthSummarySection(
+        account: AccountStore.Account,
+        snapshot: AccountDiagnosticsSnapshot?
+    ) -> some View {
+        let requested = snapshot?.requestedScopes ?? AccountStatusModel.parseScopes(from: AccountStore.scope)
+        let granted = snapshot?.grantedScopes ?? []
+        let diff = AccountStatusModel.diffScopes(requested: requested, granted: granted)
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                Text("OAuth Scope Health")
+                    .font(.headline)
+
+                Spacer()
+
+                Button("Inspect Scopes & Controls") {
+                    onNavigate(.serverAndAccount)
+                }
+                .buttonStyle(.borderless)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.accentColor)
+            }
+            .padding(.bottom, 8)
+
+            Divider()
+
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(
+                        diff.grantedScopesReported
+                            ? "\(diff.matchedCount) of \(requested.count) requested scopes granted"
+                            : "Granted scopes not reported by this OAuth mode"
+                    )
+                    .font(.body)
+                    .monospacedDigit()
+
+                    Text(
+                        diff.hasMissingGrants
+                            ? "\(diff.missingCount) missing \(diff.missingCount == 1 ? "grant" : "grants") — open Server & Account to re-consent."
+                            : "All requested scopes are active for this session."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(diff.hasMissingGrants ? Color.orange : Color.secondary)
+                    .monospacedDigit()
+                }
+
+                Spacer()
+
+                Text(diff.hasMissingGrants ? "Attention" : "Verified")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(diff.hasMissingGrants ? Color.orange : Color.green)
+            }
+            .frame(minHeight: 38)
+            .padding(.vertical, 6)
+
+            Divider()
+        }
     }
 
     // MARK: - Helpers
 
-    private func badgeText(for destination: AccountDestination, spaceModel: SpaceListModel) -> String? {
-        guard destination == .spaces else { return nil }
+    @ViewBuilder
+    private func summaryRow<Value: View>(
+        label: String,
+        @ViewBuilder value: () -> Value
+    ) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(label)
+                .font(.body)
+                .foregroundStyle(.secondary)
+                .frame(width: 140, alignment: .leading)
+
+            value()
+
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: 38)
+        .padding(.vertical, 4)
+    }
+
+    private func isTargetPresent(
+        _ target: AccountDiagnosticProbeTarget,
+        in snapshot: AccountDiagnosticsSnapshot?
+    ) -> Bool {
+        guard let snapshot else { return false }
+        switch target {
+        case .pds:
+            return snapshot.hasValidPDSService
+        case .kem:
+            return snapshot.hasSpaceKEMKey
+        case .spaceHost:
+            return snapshot.hasSpaceHostService
+        }
+    }
+
+    private func diagnosticStateText(
+        target: AccountDiagnosticProbeTarget,
+        snapshot: AccountDiagnosticsSnapshot?,
+        probeResult: AccountDiagnosticProbeResult?,
+        isRefreshing: Bool
+    ) -> String {
+        if let probeResult {
+            return probeResult.outcome.statusSummary
+        }
+        if isRefreshing && snapshot == nil {
+            return "Checking…"
+        }
+        if isTargetPresent(target, in: snapshot) {
+            return "Verified"
+        }
+        return target.isRequired ? "Missing" : "Not Published"
+    }
+
+    private func diagnosticStateColor(
+        target: AccountDiagnosticProbeTarget,
+        isPresent: Bool,
+        probeResult: AccountDiagnosticProbeResult?,
+        isRefreshing: Bool
+    ) -> Color {
+        if let probeResult {
+            switch probeResult.outcome {
+            case .reachable, .verifiedKey:
+                return .green
+            case .missing:
+                return target.isRequired ? .orange : .secondary
+            case .unreachable:
+                return .orange
+            }
+        }
+        if isRefreshing {
+            return .secondary
+        }
+        if isPresent {
+            return .green
+        }
+        return target.isRequired ? .orange : .secondary
+    }
+
+    private func diagnosticDetailText(
+        target: AccountDiagnosticProbeTarget,
+        snapshot: AccountDiagnosticsSnapshot?,
+        probeResult: AccountDiagnosticProbeResult?,
+        isRefreshing: Bool
+    ) -> String {
+        if let probeResult {
+            return probeResult.outcome.detail
+        }
+        if isRefreshing && snapshot == nil {
+            return "Checking DID document…"
+        }
+        switch target {
+        case .pds:
+            return snapshot?.resolvedPDSURL?.absoluteString ?? "Missing or invalid #atproto_pds endpoint"
+        case .kem:
+            return (snapshot?.hasSpaceKEMKey == true)
+                ? "Published and controlled by this DID"
+                : "Not published in DID document"
+        case .spaceHost:
+            return snapshot?.spaceHostURL?.absoluteString
+                ?? "Not published (November 12, 2026 alpha uses #atproto_pds)"
+        }
+    }
+
+    private func spacesSummaryText(spaceModel: SpaceListModel) -> String {
         if spaceModel.isLoading && spaceModel.spaces.isEmpty {
             return "Loading…"
         }
         let count = spaceModel.spaces.count
-        return "\(count) \(count == 1 ? "space" : "spaces")"
+        return "\(count) \(count == 1 ? "space" : "spaces") loaded"
     }
 
     private func displayHandle(
@@ -389,51 +527,18 @@ public struct AccountOverviewView: View {
         }
     }
 
-    @ViewBuilder
-    private func statusPill(_ status: AccountConnectionStatus) -> some View {
-        let tint: Color = switch status {
+    private func statusColor(_ status: AccountConnectionStatus) -> Color {
+        switch status {
         case .connected: .green
-        case .reconnecting: .blue
+        case .reconnecting: .accentColor
         case .needsAttention: .orange
         case .disconnected: .secondary
         }
-        Label(status.displayTitle, systemImage: status.symbolName)
-            .font(.caption.weight(.medium))
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
-            .background(tint.opacity(0.14), in: Capsule())
-            .foregroundStyle(tint)
-    }
-
-    @ViewBuilder
-    private func metadataPill(title: String, systemImage: String, tint: Color) -> some View {
-        Label(title, systemImage: systemImage)
-            .font(.caption.weight(.medium))
-            .padding(.horizontal, 9)
-            .padding(.vertical, 4)
-            .background(tint.opacity(0.12), in: Capsule())
-            .foregroundStyle(tint == .secondary ? Color.secondary : tint)
-            .lineLimit(1)
     }
 
     private func copyToClipboard(_ value: String) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(value, forType: .string)
-    }
-}
-
-private struct FlowBadgesRow<Content: View>: View {
-    @ViewBuilder let content: Content
-
-    var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                content
-            }
-            VStack(alignment: .leading, spacing: 6) {
-                content
-            }
-        }
     }
 }

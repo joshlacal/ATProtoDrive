@@ -113,6 +113,168 @@ public struct ScopeSummaryItem: Identifiable, Hashable, Sendable {
     }
 }
 
+public enum ScopeDiffStatus: String, Hashable, Sendable {
+    case matched
+    case missing
+    case extra
+
+    public var displayTitle: String {
+        switch self {
+        case .matched:
+            return "Granted"
+        case .missing:
+            return "Missing"
+        case .extra:
+            return "Extra"
+        }
+    }
+}
+
+public struct ScopeDiffEntry: Identifiable, Hashable, Sendable {
+    public var id: String { rawScope }
+    public let rawScope: String
+    public let summary: ScopeSummaryItem
+    public let status: ScopeDiffStatus
+    public let isRequested: Bool
+    public let isGranted: Bool
+
+    public init(
+        rawScope: String,
+        summary: ScopeSummaryItem,
+        status: ScopeDiffStatus,
+        isRequested: Bool,
+        isGranted: Bool
+    ) {
+        self.rawScope = rawScope
+        self.summary = summary
+        self.status = status
+        self.isRequested = isRequested
+        self.isGranted = isGranted
+    }
+}
+
+public struct OAuthScopeDiff: Hashable, Sendable {
+    public let entries: [ScopeDiffEntry]
+    public let grantedScopesReported: Bool
+
+    public init(entries: [ScopeDiffEntry], grantedScopesReported: Bool) {
+        self.entries = entries
+        self.grantedScopesReported = grantedScopesReported
+    }
+
+    public var matchedCount: Int {
+        entries.filter { $0.status == .matched }.count
+    }
+
+    public var missingCount: Int {
+        entries.filter { $0.status == .missing }.count
+    }
+
+    public var extraCount: Int {
+        entries.filter { $0.status == .extra }.count
+    }
+
+    public var hasMissingGrants: Bool {
+        missingCount > 0
+    }
+}
+
+// MARK: - Live Diagnostic Probes
+
+public enum AccountDiagnosticProbeTarget: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case pds = "#atproto_pds"
+    case kem = "#atproto_kem"
+    case spaceHost = "#atproto_space_host"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .pds:
+            return "Personal Data Server Service"
+        case .kem:
+            return "Spaces Author P-256 KEM Key"
+        case .spaceHost:
+            return "Dedicated Space Host Service"
+        }
+    }
+
+    public var isRequired: Bool {
+        self == .pds
+    }
+}
+
+public enum AccountProbeOutcome: Hashable, Sendable {
+    case reachable(statusCode: Int, detail: String)
+    case verifiedKey(detail: String)
+    case missing(detail: String)
+    case unreachable(statusCode: Int?, detail: String)
+
+    public var isHealthy: Bool {
+        switch self {
+        case .reachable, .verifiedKey:
+            return true
+        case .missing, .unreachable:
+            return false
+        }
+    }
+
+    public var statusSummary: String {
+        switch self {
+        case .reachable(let statusCode, _):
+            return "HTTP \(statusCode)"
+        case .verifiedKey:
+            return "Key Verified"
+        case .missing:
+            return "Not Published"
+        case .unreachable(let statusCode, _):
+            if let statusCode {
+                return "HTTP \(statusCode)"
+            }
+            return "Unreachable"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .reachable(_, let detail),
+             .verifiedKey(let detail),
+             .missing(let detail),
+             .unreachable(_, let detail):
+            return detail
+        }
+    }
+}
+
+public struct AccountDiagnosticProbeResult: Hashable, Sendable {
+    public let target: AccountDiagnosticProbeTarget
+    public let outcome: AccountProbeOutcome
+    public let latencyMilliseconds: Int
+    public let probedAt: Date
+
+    public init(
+        target: AccountDiagnosticProbeTarget,
+        outcome: AccountProbeOutcome,
+        latencyMilliseconds: Int,
+        probedAt: Date = Date()
+    ) {
+        self.target = target
+        self.outcome = outcome
+        self.latencyMilliseconds = max(0, latencyMilliseconds)
+        self.probedAt = probedAt
+    }
+
+    public var isHealthy: Bool {
+        outcome.isHealthy
+    }
+
+    public var latencyText: String {
+        "\(latencyMilliseconds) ms"
+    }
+}
+
+public typealias EndpointProbeTransport = @Sendable (URL) async throws -> Int
+
 // MARK: - Diagnostics Snapshot
 
 public struct AccountDiagnosticsSnapshot: Hashable, Sendable {
@@ -221,9 +383,12 @@ public final class AccountStatusModel {
     public private(set) var currentAccountDID: String?
     public private(set) var loadingDIDs: Set<String> = []
     public private(set) var errorByDID: [String: String] = [:]
+    public private(set) var probeResultsByDID: [String: [AccountDiagnosticProbeTarget: AccountDiagnosticProbeResult]] = [:]
+    public private(set) var probingTargetsByDID: [String: Set<AccountDiagnosticProbeTarget>] = [:]
 
     private let fetchDocument: DIDDocumentFetch
     private let sessionInspector: AccountSessionInspector
+    private let probeEndpoint: EndpointProbeTransport
     private let allowLocalhostDevelopment: Bool
     private let now: @Sendable () -> Date
     private var generationByDID: [String: Int] = [:]
@@ -257,9 +422,28 @@ public final class AccountStatusModel {
         errorByDID[did]
     }
 
+    public func probeResult(
+        for did: String,
+        target: AccountDiagnosticProbeTarget
+    ) -> AccountDiagnosticProbeResult? {
+        probeResultsByDID[did]?[target]
+    }
+
+    public func isProbing(
+        did: String,
+        target: AccountDiagnosticProbeTarget
+    ) -> Bool {
+        probingTargetsByDID[did]?.contains(target) == true
+    }
+
+    public func isProbingAny(for did: String) -> Bool {
+        !(probingTargetsByDID[did]?.isEmpty ?? true)
+    }
+
     public init(
         fetchDocument: DIDDocumentFetch? = nil,
         sessionInspector: AccountSessionInspector? = nil,
+        probeEndpoint: EndpointProbeTransport? = nil,
         allowLocalhostDevelopment: Bool = false,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
@@ -268,7 +452,20 @@ public final class AccountStatusModel {
             allowLocalhostDevelopment: allowLocalhostDevelopment
         )
         self.sessionInspector = sessionInspector ?? Self.liveSessionInspector
+        self.probeEndpoint = probeEndpoint ?? Self.liveEndpointProbe
         self.now = now
+    }
+
+    nonisolated public static let liveEndpointProbe: EndpointProbeTransport = { url in
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 8
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        let (_, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+        return http.statusCode
     }
 
     nonisolated public static let liveSessionInspector: AccountSessionInspector = { account in
@@ -412,7 +609,7 @@ public final class AccountStatusModel {
             spaceProtocolProfile: existing?.spaceProtocolProfile ?? AccountDiagnosticsSnapshot.currentSpaceProtocolProfile,
             status: .reconnecting,
             checkedAt: now(),
-            diagnosticNote: "Waiting for OAuth re-authentication in your browser…"
+            diagnosticNote: "Waiting for OAuth re-authentication…"
         )
     }
 
@@ -441,7 +638,229 @@ public final class AccountStatusModel {
         )
     }
 
+    // MARK: - Live Endpoint & Key Probing
+
+    public func probe(
+        target: AccountDiagnosticProbeTarget,
+        for account: AccountStore.Account
+    ) async -> AccountDiagnosticProbeResult {
+        let did = account.id
+        var active = probingTargetsByDID[did] ?? []
+        active.insert(target)
+        probingTargetsByDID[did] = active
+
+        defer {
+            var remaining = probingTargetsByDID[did] ?? []
+            remaining.remove(target)
+            if remaining.isEmpty {
+                probingTargetsByDID.removeValue(forKey: did)
+            } else {
+                probingTargetsByDID[did] = remaining
+            }
+        }
+
+        if snapshotsByDID[did] == nil {
+            await load(account: account)
+        }
+
+        let snapshot = snapshotsByDID[did]
+        let result: AccountDiagnosticProbeResult
+
+        switch target {
+        case .pds:
+            if let pdsURL = snapshot?.resolvedPDSURL {
+                result = await runHTTPProbe(
+                    target: .pds,
+                    baseURL: pdsURL
+                )
+            } else {
+                result = AccountDiagnosticProbeResult(
+                    target: .pds,
+                    outcome: .missing(detail: "Missing or invalid #atproto_pds endpoint in DID document"),
+                    latencyMilliseconds: 0,
+                    probedAt: now()
+                )
+            }
+
+        case .kem:
+            result = await runKEMProbe(for: did)
+
+        case .spaceHost:
+            if let spaceHostURL = snapshot?.spaceHostURL {
+                result = await runHTTPProbe(
+                    target: .spaceHost,
+                    baseURL: spaceHostURL
+                )
+            } else {
+                result = AccountDiagnosticProbeResult(
+                    target: .spaceHost,
+                    outcome: .missing(detail: "Not published (uses #atproto_pds)"),
+                    latencyMilliseconds: 0,
+                    probedAt: now()
+                )
+            }
+        }
+
+        var results = probeResultsByDID[did] ?? [:]
+        results[target] = result
+        probeResultsByDID[did] = results
+        return result
+    }
+
+    public func probeAll(for account: AccountStore.Account) async {
+        if snapshotsByDID[account.id] == nil {
+            await load(account: account)
+        }
+        for target in AccountDiagnosticProbeTarget.allCases {
+            _ = await probe(target: target, for: account)
+        }
+    }
+
+    private func runHTTPProbe(
+        target: AccountDiagnosticProbeTarget,
+        baseURL: URL
+    ) async -> AccountDiagnosticProbeResult {
+        let probeURL = baseURL.appendingPathComponent("xrpc").appendingPathComponent("_health")
+        let clock = ContinuousClock()
+        let start = clock.now
+
+        do {
+            let statusCode = try await probeEndpoint(probeURL)
+            let elapsedMs = Self.milliseconds(since: start, on: clock)
+            if (200 ... 399).contains(statusCode) {
+                return AccountDiagnosticProbeResult(
+                    target: target,
+                    outcome: .reachable(statusCode: statusCode, detail: "\(baseURL.absoluteString) responded HTTP \(statusCode)"),
+                    latencyMilliseconds: elapsedMs,
+                    probedAt: now()
+                )
+            } else {
+                return AccountDiagnosticProbeResult(
+                    target: target,
+                    outcome: .unreachable(statusCode: statusCode, detail: "\(baseURL.absoluteString) returned HTTP \(statusCode)"),
+                    latencyMilliseconds: elapsedMs,
+                    probedAt: now()
+                )
+            }
+        } catch {
+            let elapsedMs = Self.milliseconds(since: start, on: clock)
+            let failure = BrowserFailure.normalize(error)
+            return AccountDiagnosticProbeResult(
+                target: target,
+                outcome: .unreachable(statusCode: nil, detail: failure.errorDescription ?? error.localizedDescription),
+                latencyMilliseconds: elapsedMs,
+                probedAt: now()
+            )
+        }
+    }
+
+    private func runKEMProbe(for did: String) async -> AccountDiagnosticProbeResult {
+        let clock = ContinuousClock()
+        let start = clock.now
+
+        do {
+            let documentURL = try DIDDocumentPDSResolver.documentURL(
+                for: did,
+                allowLocalhostDevelopment: allowLocalhostDevelopment
+            )
+            let (statusCode, data) = try await fetchDocument(documentURL)
+            let elapsedMs = Self.milliseconds(since: start, on: clock)
+
+            guard (200 ... 299).contains(statusCode) else {
+                return AccountDiagnosticProbeResult(
+                    target: .kem,
+                    outcome: .unreachable(statusCode: statusCode, detail: "DID document lookup returned HTTP \(statusCode)"),
+                    latencyMilliseconds: elapsedMs,
+                    probedAt: now()
+                )
+            }
+            guard let data, !data.isEmpty,
+                  let document = try? JSONDecoder().decode(DIDDocument.self, from: data) else {
+                return AccountDiagnosticProbeResult(
+                    target: .kem,
+                    outcome: .unreachable(statusCode: statusCode, detail: "Failed to decode DID document"),
+                    latencyMilliseconds: elapsedMs,
+                    probedAt: now()
+                )
+            }
+
+            do {
+                _ = try SpaceHostResolver.authorKEMKey(from: document, expectedDID: did)
+                return AccountDiagnosticProbeResult(
+                    target: .kem,
+                    outcome: .verifiedKey(detail: "Self-controlled P-256 KEM key verified in DID document"),
+                    latencyMilliseconds: elapsedMs,
+                    probedAt: now()
+                )
+            } catch {
+                return AccountDiagnosticProbeResult(
+                    target: .kem,
+                    outcome: .missing(detail: "No valid #atproto_kem key published in DID document"),
+                    latencyMilliseconds: elapsedMs,
+                    probedAt: now()
+                )
+            }
+        } catch {
+            let elapsedMs = Self.milliseconds(since: start, on: clock)
+            let failure = BrowserFailure.normalize(error)
+            return AccountDiagnosticProbeResult(
+                target: .kem,
+                outcome: .unreachable(statusCode: nil, detail: failure.errorDescription ?? error.localizedDescription),
+                latencyMilliseconds: elapsedMs,
+                probedAt: now()
+            )
+        }
+    }
+
+    nonisolated private static func milliseconds(
+        since start: ContinuousClock.Instant,
+        on clock: ContinuousClock
+    ) -> Int {
+        let duration = clock.now - start
+        let secondsMs = duration.components.seconds * 1_000
+        let fracMs = duration.components.attoseconds / 1_000_000_000_000_000
+        return max(0, Int(secondsMs + fracMs))
+    }
+
     // MARK: - Pure Document & Scope Evaluation
+
+    nonisolated public static func diffScopes(
+        requested: [String],
+        granted: [String]
+    ) -> OAuthScopeDiff {
+        let grantedReported = !granted.isEmpty
+        let grantedSet = Set(granted)
+        let requestedSet = Set(requested)
+        var entries: [ScopeDiffEntry] = []
+        var seen = Set<String>()
+
+        for scope in requested where seen.insert(scope).inserted {
+            let isGranted = grantedSet.contains(scope)
+            entries.append(
+                ScopeDiffEntry(
+                    rawScope: scope,
+                    summary: summarizeScope(scope),
+                    status: isGranted ? .matched : .missing,
+                    isRequested: true,
+                    isGranted: isGranted
+                )
+            )
+        }
+
+        for scope in granted where !requestedSet.contains(scope) && seen.insert(scope).inserted {
+            entries.append(
+                ScopeDiffEntry(
+                    rawScope: scope,
+                    summary: summarizeScope(scope),
+                    status: .extra,
+                    isRequested: false,
+                    isGranted: true
+                )
+            )
+        }
+
+        return OAuthScopeDiff(entries: entries, grantedScopesReported: grantedReported)
+    }
 
     nonisolated public static func parseScopes(from scopeString: String) -> [String] {
         var seen = Set<String>()

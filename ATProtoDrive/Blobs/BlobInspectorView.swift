@@ -150,7 +150,7 @@ public struct BlobInspectorView: View {
     @State private var verifiedByteCount: Int64?
     @State private var statusMessage: String?
     @State private var errorMessage: String?
-    @State private var copiedCID = false
+    @State private var copiedField: String?
     @State private var referenceStart = 0
 
     public init(
@@ -200,14 +200,17 @@ public struct BlobInspectorView: View {
 
     public var body: some View {
         ScrollView {
-            LazyVStack(alignment: .leading, spacing: 18) {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                inlinePreviewStage
                 fileHeader
                 if let session, session.filteredInspectorFile == blob.locator {
                     HStack {
                         Text(session.searchQuery.matches(blob: blob) ? "File matches again" : "Hidden by verification filter")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button("Reveal") { session.revealInspectorFile(blob) }
+                            .controlSize(.small)
                             .help("Show this file in the list by removing the verification filter")
                     }
                 }
@@ -220,35 +223,32 @@ public struct BlobInspectorView: View {
                         .textSelection(.enabled)
                 }
 
-                if isLoadingPreview || previewImage != nil || previewResult != nil || errorMessage != nil || statusMessage != nil {
-                    previewSection
+                if isLoadingPreview || previewResult != nil || errorMessage != nil || statusMessage != nil {
+                    Divider()
+                    previewStatusSection
                 }
 
-                referenceSection
-
-                inspectorSection("Identity & Location") {
-                    metadataRow("CID", blob.locator.cid, lines: 3)
-                    metadataRow("Owner DID", blob.ownerDID, lines: 2)
-                    metadataRow("Data Plane", blob.dataPlaneLabel, monospaced: false)
-                    if case .publicRepository(_, let pdsURL) = blob.locator.scope {
-                        metadataRow("PDS", pdsURL.absoluteString, lines: 3)
-                    }
-                }
-
-                inspectorSection("Metadata") {
+                Divider()
+                inspectorSection("Details") {
                     metadataRow("MIME Type", blob.displayMIMEType)
-                    metadataRow("Declared Size", BlobTableItem(blob: blob).declaredSizeLabel, monospaced: false)
+                    tabularRow("Declared Size", BlobTableItem(blob: blob).declaredSizeLabel)
                     if let verifiedByteCount = effectiveByteCount {
-                        metadataRow(
+                        tabularRow(
                             "Verified Size",
-                            ByteCountFormatter.string(fromByteCount: verifiedByteCount, countStyle: .file),
-                            monospaced: false
+                            ByteCountFormatter.string(fromByteCount: verifiedByteCount, countStyle: .file)
                         )
                     }
-                    metadataRow("Availability", availabilityLabel, monospaced: false)
-                    metadataRow("Verification", effectiveVerificationLabel, monospaced: false)
+                    tabularRow("References", "\(references.count)")
+                    tabularRow("Availability", availabilityLabel)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text("Verification")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        verificationBadge
+                    }
                     if case .hashVerified(let sha256) = effectiveVerification {
-                        metadataRow("SHA-256 Digest", sha256, lines: 3)
+                        copyableMetadataRow("SHA-256", sha256, fieldKey: "sha256", lines: 2)
                         note("Downloaded bytes matched the CIDv1 SHA-256 digest.")
                     } else if case .failed(let reason) = effectiveVerification {
                         note("Verification failed: \(reason)")
@@ -257,22 +257,30 @@ public struct BlobInspectorView: View {
                     }
                 }
 
-                inspectorSection("Access") {
-                    metadataRow("Classification", isPublicBlob ? "Public" : blob.dataPlaneLabel, monospaced: false)
+                Divider()
+                inspectorSection("Identity & Access") {
+                    copyableMetadataRow("CID", blob.locator.cid, fieldKey: "cid", lines: 3)
+                    copyableMetadataRow("Owner DID", blob.ownerDID, fieldKey: "did", lines: 2)
+                    if case .publicRepository(_, let pdsURL) = blob.locator.scope {
+                        metadataRow("PDS", pdsURL.absoluteString, lines: 2)
+                    }
+                    tabularRow("Classification", isPublicBlob ? "Public Repository" : blob.dataPlaneLabel)
                     note(
                         isPublicBlob
-                            ? "This file is listed by a public AT Protocol repository and fetched anonymously without credentials."
-                            : "This file belongs to a permissioned Space and never falls back to anonymous public sync endpoints."
+                            ? "Listed by a public AT Protocol repository and fetched anonymously without credentials."
+                            : "Belongs to a permissioned Space and never falls back to anonymous public sync endpoints."
                     )
                 }
+
+                Divider()
+                referenceSection
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .background {
-            // In a Files window the table presents Quick Look for both views.
-            if session == nil { Color.clear.quickLookPreview($standalonePreviewURL) }
+            Color.clear.quickLookPreview($standalonePreviewURL)
         }
         .onDisappear { resetTransientState() }
         .onChange(of: blob.id) { _, _ in
@@ -293,21 +301,83 @@ public struct BlobInspectorView: View {
         }
     }
 
+    @ViewBuilder
+    private var inlinePreviewStage: some View {
+        let stage = ZStack(alignment: .topTrailing) {
+            RoundedRectangle(cornerRadius: 10)
+                .fill(.quaternary.opacity(0.65))
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: 112, maxHeight: 220)
+                .overlay {
+                    if let previewImage {
+                        Image(nsImage: previewImage)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: .infinity, maxHeight: 204)
+                            .clipShape(.rect(cornerRadius: 6))
+                            .padding(8)
+                    } else if PublicBlobThumbnailCache.supportsThumbnail(for: blob) {
+                        PublicBlobThumbnailView(
+                            blob: blob,
+                            payloadService: payloadService,
+                            maxHeight: 204,
+                            symbolFont: .system(size: 36, weight: .regular)
+                        )
+                        .padding(8)
+                    } else {
+                        Image(systemName: blob.fileSymbolName)
+                            .font(.system(size: 36, weight: .regular))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+            if case .hashVerified = effectiveVerification {
+                Image(systemName: "checkmark.shield.fill")
+                    .font(.callout)
+                    .foregroundStyle(.green)
+                    .padding(8)
+                    .help("CIDv1 SHA-256 verified")
+            }
+        }
+
+        if isPublicBlob {
+            stage
+                .draggable(PublicBlobDragItem(blob: blob, payloadService: payloadService))
+                .help("Drag to Finder to export verified file")
+        } else {
+            stage
+        }
+    }
+
     private var fileHeader: some View {
-        HStack(alignment: .top, spacing: 12) {
-            Image(systemName: blob.fileSymbolName)
-                .font(.title2)
-                .foregroundStyle(.tint)
-                .frame(width: 28, height: 28)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(blob.suggestedFilename)
-                    .font(.headline)
-                    .lineLimit(3)
-                    .truncationMode(.middle)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Text("Suggested filename")
+        VStack(alignment: .leading, spacing: 3) {
+            Text(blob.suggestedFilename)
+                .font(.headline)
+                .lineLimit(3)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 6) {
+                Text(blob.displayMIMEType)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                if let size = effectiveByteCount {
+                    Text("·")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                } else if blob.declaredSize != nil {
+                    Text("·")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                    Text(BlobTableItem(blob: blob).declaredSizeLabel)
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -324,7 +394,7 @@ public struct BlobInspectorView: View {
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(!isPublicBlob || isLoadingPreview || isActiveDownloadOnly)
-                .help("Verify this file and preview it here or in Quick Look")
+                .help("Verify this file and preview it inline or in Quick Look")
 
                 Button {
                     downloadBlob()
@@ -336,9 +406,9 @@ public struct BlobInspectorView: View {
                 .disabled(!isPublicBlob || isDownloading)
 
                 Button {
-                    copyCID()
+                    copyValue(blob.locator.cid, fieldKey: "cid")
                 } label: {
-                    Label(copiedCID ? "Copied" : "Copy CID", systemImage: copiedCID ? "checkmark" : "doc.on.doc")
+                    Label(copiedField == "cid" ? "Copied" : "Copy CID", systemImage: copiedField == "cid" ? "checkmark" : "doc.on.doc")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -350,7 +420,7 @@ public struct BlobInspectorView: View {
         }
     }
 
-    private var previewSection: some View {
+    private var previewStatusSection: some View {
         inspectorSection("Preview & Integrity") {
             if isLoadingPreview {
                 HStack(spacing: 8) {
@@ -360,14 +430,6 @@ public struct BlobInspectorView: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-            }
-
-            if let previewImage {
-                Image(nsImage: previewImage)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .frame(maxWidth: .infinity, maxHeight: 220)
-                    .clipShape(.rect(cornerRadius: 6))
             }
 
             if let previewResult {
@@ -380,20 +442,25 @@ public struct BlobInspectorView: View {
 
                 HStack(spacing: 8) {
                     Button {
-                        NSWorkspace.shared.open(previewResult.fileURL)
+                        standalonePreviewURL = previewResult.fileURL
                     } label: {
-                        Label("Open in Default App", systemImage: "arrow.up.forward.app")
+                        Label("Quick Look", systemImage: "eye")
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button {
-                        NSWorkspace.shared.activateFileViewerSelecting([previewResult.fileURL])
+                    Menu {
+                        Button("Open Externally", systemImage: "arrow.up.forward.app") {
+                            NSWorkspace.shared.open(previewResult.fileURL)
+                        }
+                        Button("Reveal in Finder", systemImage: "folder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([previewResult.fileURL])
+                        }
                     } label: {
-                        Label("Reveal in Finder", systemImage: "folder")
+                        Label("More", systemImage: "ellipsis.circle")
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
                 }
             }
 
@@ -420,6 +487,24 @@ public struct BlobInspectorView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var verificationBadge: some View {
+        switch effectiveVerification {
+        case .hashVerified:
+            Label("Hash Verified", systemImage: "checkmark.shield.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.green)
+        case .failed:
+            Label("Verification Failed", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.red)
+        case .notVerified:
+            Text("Not Verified")
+                .font(.callout)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -564,15 +649,15 @@ public struct BlobInspectorView: View {
         }
     }
 
-    private func copyCID() {
+    private func copyValue(_ value: String, fieldKey: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(blob.locator.cid, forType: .string)
-        copiedCID = true
+        NSPasteboard.general.setString(value, forType: .string)
+        copiedField = fieldKey
         let request = inspectionID
         Task {
             try? await Task.sleep(for: .seconds(1.5))
-            if inspectionID == request {
-                copiedCID = false
+            if inspectionID == request && copiedField == fieldKey {
+                copiedField = nil
             }
         }
     }
@@ -592,22 +677,70 @@ public struct BlobInspectorView: View {
         verifiedByteCount = nil
         statusMessage = nil
         errorMessage = nil
-        copiedCID = false
+        copiedField = nil
     }
 
     private func inspectorSection<Content: View>(
         _ title: String,
         @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             Text(title)
-                .font(.headline)
-            VStack(alignment: .leading, spacing: 12) {
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+            VStack(alignment: .leading, spacing: 10) {
                 content()
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(.background.secondary, in: RoundedRectangle(cornerRadius: 9))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func tabularRow(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            Text(value)
+                .font(.callout)
+                .monospacedDigit()
+                .multilineTextAlignment(.trailing)
+                .textSelection(.enabled)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func copyableMetadataRow(
+        _ label: String,
+        _ value: String,
+        fieldKey: String,
+        lines: Int = 2
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                Text(label)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                Button {
+                    copyValue(value, fieldKey: fieldKey)
+                } label: {
+                    Image(systemName: copiedField == fieldKey ? "checkmark" : "doc.on.doc")
+                        .font(.caption2)
+                        .foregroundStyle(copiedField == fieldKey ? Color.green : Color.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Copy \(label)")
+                .accessibilityLabel("Copy \(label)")
+            }
+            Text(value)
+                .font(.system(.caption, design: .monospaced))
+                .lineLimit(lines)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -623,7 +756,7 @@ public struct BlobInspectorView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Text(value)
-                .font(monospaced ? .system(.callout, design: .monospaced) : .callout)
+                .font(monospaced ? .system(.caption, design: .monospaced) : .callout)
                 .lineLimit(lines)
                 .truncationMode(.middle)
                 .textSelection(.enabled)
