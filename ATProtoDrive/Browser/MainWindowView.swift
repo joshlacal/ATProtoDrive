@@ -217,4 +217,3 @@ private struct ReferencedRecordSheet: View {
         }
     }
 }
-
