@@ -2,14 +2,14 @@
 name = "drive-labyrinth"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 publish = false
 
 [lib]
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-labyrinth = { path = "../../labyrinth", default-features = false }
+labyrinth = { git = "https://github.com/joshlacal/labyrinth.git", rev = "165081ed8057afd15f609adc51a6c29f554f70a0", default-features = false }
 zeroize = "1.9"
 rpassword = { version = "7.5", optional = true }
 rustix = { version = "1.1", features = ["fs"], optional = true }
@@ -18,6 +18,18 @@ serde_json = { version = "1", optional = true }
 sha2 = { version = "0.10", optional = true }
 tempfile = { version = "3.27", optional = true }
 uuid = { version = "1", features = ["serde"], optional = true }
+
+# Upstream labyrinth and catbird-atproto currently declare sibling path
+# dependencies; pin their transitive crates to exact git commits here so
+# clean-clone builds resolve without sibling checkouts.
+[patch."https://github.com/joshlacal/labyrinth.git"]
+atproto-spaces = { git = "https://github.com/joshlacal/catbird-atproto.git", rev = "0bb157717dec797afc0f720380ff2561b9dd0acb" }
+petrel-spaces = { git = "https://github.com/joshlacal/Petrel.git", rev = "fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3" }
+petrel-crypto = { git = "https://github.com/joshlacal/Petrel.git", rev = "fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3" }
+
+[patch."https://github.com/joshlacal/catbird-atproto.git"]
+petrel-core = { git = "https://github.com/joshlacal/Petrel.git", rev = "fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3" }
+petrel-api = { git = "https://github.com/joshlacal/Petrel.git", rev = "fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3" }
 
 [profile.dev]
 debug = 0

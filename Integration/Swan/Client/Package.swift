@@ -5,7 +5,7 @@ import PackageDescription
 let package = Package(
     name: "DriveClient",
     platforms: [.macOS(.v15)],
-    dependencies: [.package(path: "../../../Petrel")],
+    dependencies: [.package(url: "https://github.com/joshlacal/Petrel.git", revision: "fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3")],
     targets: [
         .executableTarget(
             name: "DriveRoundTrip",
