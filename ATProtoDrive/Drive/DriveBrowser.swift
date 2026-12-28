@@ -171,10 +171,27 @@ enum DriveDialog: Identifiable {
     }
 }
 
+enum DriveWorkspaceLens: String, CaseIterable, Identifiable, Hashable, Sendable {
+    case offlineSync = "Offline Sync"
+    case vault = "Labyrinth Vault"
+    case storage = "Storage"
+
+    var id: Self { self }
+
+    var symbolName: String {
+        switch self {
+        case .offlineSync: "icloud.and.arrow.down"
+        case .vault: "lock.shield.fill"
+        case .storage: "internaldrive"
+        }
+    }
+}
+
 enum DriveComparisonMode: Identifiable {
     case versionHistory(DriveItem)
     case finderUpdate(DriveFinderUpdate)
     case offlineConflicts([DriveConflictItem])
+    case serverRollback(DriveRepair)
 
     var id: String {
         switch self {
@@ -182,6 +199,8 @@ enum DriveComparisonMode: Identifiable {
         case .finderUpdate: "finderUpdate"
         case .offlineConflicts(let conflicts):
             "offlineConflicts-" + conflicts.map(\.id.uuidString).joined(separator: ",")
+        case .serverRollback(let plan):
+            "serverRollback-\(plan.localRevision ?? -1)-\(plan.missing.count)-\(plan.outdated.count)-\(plan.lost.count)"
         }
     }
 }
@@ -313,7 +332,20 @@ final class DriveBrowser {
     var notice: String?
     var dialog: DriveDialog?
     var deletion: DriveDeletion?
-    var isShowingStorageLens = false
+    var activeLens: DriveWorkspaceLens?
+    var isShowingStorageLens: Bool {
+        get { activeLens == .storage }
+        set {
+            if newValue {
+                activeLens = .storage
+            } else if activeLens == .storage {
+                activeLens = nil
+            }
+        }
+    }
+    private(set) var pinnedOfflineItemIDs: Set<UUID> = []
+    private(set) var togglingOfflineItemIDs: Set<UUID> = []
+    @ObservationIgnored private var offlineAvailabilityTask: Task<Void, Never>?
     private(set) var usage: DriveUsage?
     private(set) var isMeasuringUsage = false
     @ObservationIgnored private var usageTask: Task<Void, Never>?
@@ -371,6 +403,9 @@ final class DriveBrowser {
         }
         if isShowingStorageLens {
             refreshUsage()
+        }
+        if activeLens == .offlineSync {
+            refreshOfflineAvailability()
         }
     }
 
@@ -646,19 +681,49 @@ final class DriveBrowser {
 
     private var canRepair: Bool { source is DriveV3Storage && !readOnly }
 
-    func planRepair() {
+    func planRepair(openComparison: Bool = false) {
         guard canRepair, rolledBack, let drive = source as? DriveV3Storage else { return }
         let replica = replica
         run("Checking the server’s copy") {
-            do { self.repairPlan = try await drive.planRepair(from: replica) } catch DriveError.conflict {
+            do {
+                let plan = try await drive.planRepair(from: replica)
+                self.repairPlan = plan
+                if openComparison {
+                    self.closeLens()
+                    self.dialog = nil
+                    self.comparison = .serverRollback(plan)
+                }
+            } catch DriveError.conflict {
                 // Another Mac has repaired it.
                 self.finishRepair()
             }
         }
     }
 
-    func repair() {
-        guard canRepair, let plan = repairPlan, let drive = source as? DriveV3Storage else { return }
+    func openServerRollbackRepair() {
+        guard canRepair, rolledBack else { return }
+        closeLens()
+        dialog = nil
+        if let plan = repairPlan {
+            comparison = .serverRollback(plan)
+        } else {
+            planRepair(openComparison: true)
+        }
+    }
+
+    func repair(selectedIDs: Set<UUID>? = nil) {
+        guard canRepair, let basePlan = repairPlan, let drive = source as? DriveV3Storage else { return }
+        let plan: DriveRepair
+        if let selectedIDs {
+            do {
+                plan = try basePlan.selecting(selectedIDs)
+            } catch {
+                problem = Self.describe(error)
+                return
+            }
+        } else {
+            plan = basePlan
+        }
         let replica = replica, title = "Repairing My Drive"
         run(title) {
             // After a failure too, what is left is for a sync or a new check to find.
@@ -671,6 +736,7 @@ final class DriveBrowser {
 
     private func finishRepair() {
         (rolledBack, repairPlan, dialog) = (false, nil, nil)
+        if case .serverRollback = comparison { comparison = nil }
         pendingReload = true
         library.changed(account?.id)
         lastToken = library.token(account?.id)
@@ -839,6 +905,8 @@ final class DriveBrowser {
         offlineStatus = nil
         offlineConflicts = []
         catalogLevelOfflineConflict = false
+        pinnedOfflineItemIDs = []
+        togglingOfflineItemIDs = []
         dropped = []
         syncAfterWrite = false
         pendingReload = false
@@ -853,7 +921,7 @@ final class DriveBrowser {
         repairPlan = nil
         problem = nil
         notice = nil
-        closeStorageLens()
+        closeLens()
         closeStage()
         clearPreview()
         loaded = false
@@ -966,21 +1034,121 @@ final class DriveBrowser {
         }
     }
 
-    func showUsage() {
-        guard loaded else { return }
-        isShowingStorageLens = true
-        refreshUsage()
+    var supportsSyncAndVaultLenses: Bool {
+        (account != nil || teamDrive != nil) && !readOnly
     }
 
-    func closeStorageLens() {
+    func openLens(_ lens: DriveWorkspaceLens) {
+        guard loaded else { return }
+        if (lens == .offlineSync || lens == .vault) && !supportsSyncAndVaultLenses {
+            return
+        }
+        dialog = nil
+        comparison = nil
+        activeLens = lens
+        switch lens {
+        case .storage:
+            refreshUsage()
+        case .offlineSync:
+            usageTask?.cancel()
+            usageTask = nil
+            isMeasuringUsage = false
+            if busy == "Preparing preview" {
+                previewRead?.cancel()
+            }
+            clearPopOutPreview()
+            refreshOfflineAvailability()
+        case .vault:
+            usageTask?.cancel()
+            usageTask = nil
+            isMeasuringUsage = false
+            if busy == "Preparing preview" {
+                previewRead?.cancel()
+            }
+            clearPopOutPreview()
+        }
+    }
+
+    func closeLens() {
         usageTask?.cancel()
         usageTask = nil
         isMeasuringUsage = false
-        isShowingStorageLens = false
         if busy == "Preparing preview" {
             previewRead?.cancel()
         }
         clearPopOutPreview()
+        offlineAvailabilityTask?.cancel()
+        offlineAvailabilityTask = nil
+        activeLens = nil
+    }
+
+    func showUsage() {
+        openLens(.storage)
+    }
+
+    func closeStorageLens() {
+        if activeLens == .storage {
+            closeLens()
+        } else {
+            usageTask?.cancel()
+            usageTask = nil
+            isMeasuringUsage = false
+            if busy == "Preparing preview" {
+                previewRead?.cancel()
+            }
+            clearPopOutPreview()
+        }
+    }
+
+    func refreshOfflineAvailability() {
+        guard loaded, let replica, offlineStatus != nil else {
+            pinnedOfflineItemIDs = []
+            return
+        }
+        offlineAvailabilityTask?.cancel()
+        let snapshot = catalog
+        offlineAvailabilityTask = Task {
+            let available = await replica.offlineItemAvailability(for: snapshot)
+            guard !Task.isCancelled, !self.vaultLocked else { return }
+            self.pinnedOfflineItemIDs = available
+        }
+    }
+
+    func setOfflinePinned(_ pinned: Bool, for item: DriveItem) {
+        guard loaded, let replica, !readOnly, busy == nil, !togglingOfflineItemIDs.contains(item.id) else { return }
+        guard offlineStatus != nil else {
+            if pinned {
+                sync(enable: true)
+            }
+            return
+        }
+        let remote = source
+        let snapshot = catalog
+        togglingOfflineItemIDs.insert(item.id)
+        problem = nil
+        Task {
+            defer { self.togglingOfflineItemIDs.remove(item.id) }
+            do {
+                if pinned {
+                    try await replica.pinItem(item, in: snapshot, from: remote)
+                    guard !self.vaultLocked else { return }
+                    self.notice = "Pinned “\(item.name)” for offline use."
+                } else {
+                    _ = try await replica.evictItem(item, in: snapshot)
+                    guard !self.vaultLocked else { return }
+                    self.notice = "Evicted “\(item.name)” from local offline cache."
+                }
+                let updated = await replica.offlineItemAvailability(for: self.catalog)
+                guard !self.vaultLocked else { return }
+                self.pinnedOfflineItemIDs = updated
+            } catch {
+                if error as? DriveError == .vaultLocked, self.isCloudVault {
+                    self.handleVaultLocked()
+                } else if !self.vaultLocked {
+                    self.problem = Self.describe(error)
+                }
+            }
+        }
     }
 
     func refreshUsage() {
@@ -1165,17 +1333,21 @@ final class DriveBrowser {
 
     func openVersionHistory(_ item: DriveItem) {
         guard !item.isFolder else { return }
+        closeLens()
         dialog = nil
         comparison = .versionHistory(item)
     }
 
     func openOfflineConflicts() {
-        guard !offlineConflicts.isEmpty else {
-            dialog = .offline
-            return
-        }
+        closeLens()
         dialog = nil
-        comparison = .offlineConflicts(offlineConflicts)
+        if !offlineConflicts.isEmpty {
+            comparison = .offlineConflicts(offlineConflicts)
+        } else if catalogLevelOfflineConflict {
+            comparison = .offlineConflicts([])
+        } else {
+            openLens(.offlineSync)
+        }
     }
 
     func closeComparison() {
@@ -1265,6 +1437,7 @@ final class DriveBrowser {
             self.offlineStatus = nil
             self.offlineConflicts = []
             self.catalogLevelOfflineConflict = false
+            self.pinnedOfflineItemIDs = []
             self.comparison = nil
             self.library.changed(key)
             self.pendingReload = true

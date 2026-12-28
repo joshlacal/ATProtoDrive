@@ -181,8 +181,15 @@ struct DriveWorkspace: View {
             .onChange(of: model.loaded) { _, loaded in
                 if loaded {
                     clearTransientVaultBuffers()
+                    applyRequestedDriveLens()
                 }
                 syncSidebarDropTarget()
+            }
+            .onChange(of: session.requestedDriveLensToken) {
+                applyRequestedDriveLens()
+            }
+            .onChange(of: model.activeLens, initial: true) { _, lens in
+                session.activeDriveLens = lens
             }
             .onChange(of: model.query.section) { _, _ in
                 syncSidebarDropTarget()
@@ -193,6 +200,7 @@ struct DriveWorkspace: View {
             .onAppear {
                 syncSidebarDropTarget()
                 registerStageHooks()
+                applyRequestedDriveLens()
             }
             .onDisappear {
                 if session.activeDriveDropTarget?.windowID == model.windowID {
@@ -200,6 +208,9 @@ struct DriveWorkspace: View {
                 }
                 if session.navigationGuard?.ownerID == model.windowID {
                     session.navigationGuard = nil
+                }
+                if session.activeDriveLens != nil {
+                    session.activeDriveLens = nil
                 }
                 clearTransientVaultBuffers()
                 model.clearPreview()
@@ -229,16 +240,16 @@ struct DriveWorkspace: View {
                     ?? (model.library.isSample ? "Temporary library" : "Local files")
             )
             .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
-            .focusedSceneValue(\.folderBrowser, model.loaded && model.busy == nil && model.dialog == nil && model.comparison == nil && model.preview == nil ? model : nil)
+            .focusedSceneValue(\.folderBrowser, model.loaded && model.busy == nil && model.dialog == nil && model.comparison == nil && model.activeLens == nil && model.preview == nil ? model : nil)
             .onChange(of: session.driveFindToken) { searching = true }
-            .focusedSceneValue(\.enclosingFolderSession, canGoUp ? session : nil)
+            .focusedSceneValue(\.enclosingFolderSession, canGoUp && model.activeLens == nil ? session : nil)
             .onChange(of: session.enclosingFolderToken) {
                 guard canGoUp, let child = model.enclosingFolderChild else { return }
                 navigate(child.parent, selecting: child.id)
             }
             .quickLookPreview($model.popOutPreview)
             .onChange(of: model.selection) { _, _ in
-                guard !model.isShowingStorageLens,
+                guard model.activeLens == nil,
                       case .quickPreview(let current) = model.stage,
                       let selected = model.selected,
                       selected.id != current.id else { return }
@@ -285,7 +296,8 @@ struct DriveWorkspace: View {
                 primaryPane
                     .frame(minWidth: DriveInspectorLayout.fileMinimum, maxWidth: .infinity, maxHeight: .infinity)
                     .onGeometryChange(for: Bool.self) { $0.size.width < 640 } action: { compactControls = $0 }
-                if session.isInspectorPresented, model.loaded, model.comparison == nil {
+                if session.isInspectorPresented, model.loaded, model.comparison == nil,
+                   model.activeLens != .offlineSync, model.activeLens != .vault {
                     if layout.stacked {
                         Rectangle()
                             .fill(.separator)
@@ -327,19 +339,51 @@ struct DriveWorkspace: View {
                 if let comparison = model.comparison {
                     DriveComparisonCanvas(mode: comparison, location: location, model: model) {
                         model.closeComparison()
+                        filesFocused = true
                     }
-                } else if model.isShowingStorageLens {
+                } else if let activeLens = model.activeLens {
                     if let problem = model.problem { banner(problem, failed: true) { model.problem = nil } }
                     if let notice = model.notice { banner(notice, failed: false) { model.notice = nil } }
-                    DriveStorageLensView(
-                        model: model,
-                        location: model.readOnly ? "Shared copy" : location,
-                        close: { model.closeStorageLens() },
-                        reveal: { item in
-                            model.closeStorageLens()
-                            navigate(item.parent, selecting: item.id)
-                        }
-                    )
+                    switch activeLens {
+                    case .offlineSync:
+                        DriveOfflineSyncLensView(
+                            model: model,
+                            location: location,
+                            close: {
+                                model.closeLens()
+                                filesFocused = true
+                            },
+                            reveal: { item in
+                                model.closeLens()
+                                navigate(item.parent, selecting: item.id)
+                                filesFocused = true
+                            }
+                        )
+                    case .vault:
+                        DriveLabyrinthVaultLensView(
+                            model: model,
+                            location: location,
+                            close: {
+                                model.closeLens()
+                                filesFocused = true
+                            }
+                        )
+                    case .storage:
+                        DriveStorageLensView(
+                            model: model,
+                            location: model.readOnly ? "Shared copy" : location,
+                            showLensSwitcher: model.supportsSyncAndVaultLenses,
+                            close: {
+                                model.closeLens()
+                                filesFocused = true
+                            },
+                            reveal: { item in
+                                model.closeLens()
+                                navigate(item.parent, selecting: item.id)
+                                filesFocused = true
+                            }
+                        )
+                    }
                     Divider()
                     statusBar
                 } else {
@@ -365,7 +409,7 @@ struct DriveWorkspace: View {
             } else if model.setupRequired {
                 setup
             } else if model.rolledBack {
-                DriveRepairView(model: model).frame(maxHeight: .infinity)
+                unloadedRollbackRepairView
             } else if let error = model.problem {
                 ContentUnavailableView {
                     Label("Drive unavailable", systemImage: "icloud.slash")
@@ -377,6 +421,42 @@ struct DriveWorkspace: View {
             } else {
                 ProgressView(model.waitingLabel ?? "Opening \(location)…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }
+        }
+    }
+
+    @ViewBuilder
+    private var unloadedRollbackRepairView: some View {
+        Group {
+            if let plan = model.repairPlan {
+                DriveComparisonCanvas(mode: .serverRollback(plan), location: location, model: model) {
+                    Task { await model.load() }
+                }
+            } else if let error = model.problem {
+                ContentUnavailableView {
+                    Label("Server Rollback Detected", systemImage: "exclamationmark.triangle")
+                } description: {
+                    Text(error)
+                } actions: {
+                    Button("Try Again") { model.planRepair(openComparison: false) }
+                        .disabled(model.busy != nil)
+                }
+            } else {
+                ProgressView(model.waitingLabel ?? "Comparing local history with server…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .task(id: model.rolledBack) {
+            if model.repairPlan == nil && model.busy == nil {
+                model.planRepair(openComparison: false)
+            }
+        }
+    }
+
+    private func applyRequestedDriveLens() {
+        guard model.loaded, let lens = session.requestedDriveLens else { return }
+        session.requestedDriveLens = nil
+        if lens == .storage || model.supportsSyncAndVaultLenses {
+            model.openLens(lens)
         }
     }
 
@@ -425,8 +505,8 @@ struct DriveWorkspace: View {
 
     private func handleSessionPathChange(previous: BrowserPath?, path: BrowserPath?) {
         guard let path, path.source.isDrive, path.source == session.selectedSource else { return }
-        if previous != nil && previous != path && model.isShowingStorageLens {
-            model.closeStorageLens()
+        if previous != nil && previous != path && model.activeLens != nil {
+            model.closeLens()
         }
         // A catalog repair already updated the query. Navigating again would
         // discard the search, filters and sort that led to the deletion.
@@ -730,7 +810,7 @@ struct DriveWorkspace: View {
                 + (model.offlineStatus == nil ? "Changes can't be saved until it is repaired." : "Syncing is paused. Your offline copy hasn't changed."))
                 .lineLimit(3)
             Spacer()
-            Button("Repair…") { model.dialog = .repair }.disabled(model.busy != nil)
+            Button("Repair…") { model.openServerRollbackRepair() }.disabled(model.busy != nil)
         }
         .padding(.horizontal, 16).padding(.vertical, 8)
         .background(.quaternary.opacity(0.5))
@@ -739,11 +819,11 @@ struct DriveWorkspace: View {
     private func performBannerRecovery(_ recovery: DriveBannerRecovery) {
         switch recovery {
         case .resolveConflicts:
-            model.dialog = .offline
+            model.openOfflineConflicts()
         case .syncNow:
             model.sync()
         case .openEncryption:
-            model.dialog = .encryption
+            model.openLens(.vault)
         case .refresh:
             Task { await model.load() }
         case .saveToFinder:
@@ -859,6 +939,16 @@ struct DriveWorkspace: View {
                 }
                 .menuStyle(.button).fixedSize().help("Create, verify or restore an encrypted backup")
                 .disabled(model.busy != nil)
+                if model.supportsSyncAndVaultLenses {
+                    Button {
+                        model.openLens(.offlineSync)
+                    } label: {
+                        toolbarLabel("Sync & Vault", symbol: model.isEncrypted ? "lock.icloud" : "icloud")
+                    }
+                    .fixedSize()
+                    .disabled(model.busy != nil)
+                    .help("Open inline Offline Sync and Labyrinth Vault workspace")
+                }
                 Spacer(minLength: 0)
                 if model.account != nil, !model.readOnly {
                     Picker("Show", selection: Binding(get: { model.query.section }, set: { navigate(nil, section: $0) })) {

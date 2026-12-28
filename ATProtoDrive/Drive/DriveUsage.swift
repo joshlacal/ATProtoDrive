@@ -161,6 +161,7 @@ struct DriveUsage: Equatable, Sendable {
 struct DriveStorageLensView: View {
     @Bindable var model: DriveBrowser
     let location: String
+    var showLensSwitcher: Bool = false
     let close: () -> Void
     let reveal: (DriveItem) -> Void
 
@@ -172,9 +173,19 @@ struct DriveStorageLensView: View {
     @AccessibilityFocusState private var focusedCategory: DriveUsageCategory?
 
     private var usage: DriveUsage { model.usage ?? DriveUsage() }
+    private var showsSharedHeaderBar: Bool { showLensSwitcher && model.supportsSyncAndVaultLenses }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if showsSharedHeaderBar {
+                DriveWorkspaceLensHeaderBar(
+                    model: model,
+                    activeLens: .storage,
+                    location: location,
+                    close: close
+                )
+                Divider()
+            }
             header
                 .padding(.horizontal, 22)
                 .padding(.top, 18)
@@ -217,15 +228,17 @@ struct DriveStorageLensView: View {
 
     private var header: some View {
         HStack(alignment: .center, spacing: 14) {
-            Button {
-                close()
-            } label: {
-                Label("Back to Files", systemImage: "chevron.left")
-            }
-            .buttonStyle(.borderless)
-            .help("Return to file browser (Esc)")
+            if !showsSharedHeaderBar {
+                Button {
+                    close()
+                } label: {
+                    Label("Back to Files", systemImage: "chevron.left")
+                }
+                .buttonStyle(.borderless)
+                .help("Return to file browser (Esc)")
 
-            Divider().frame(height: 18)
+                Divider().frame(height: 18)
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 Label("Storage", systemImage: model.account == nil ? "internaldrive" : "icloud")
