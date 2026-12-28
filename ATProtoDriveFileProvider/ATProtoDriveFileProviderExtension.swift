@@ -178,6 +178,7 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
                         guard !resolvedDID.isEmpty else { throw DriveSyncAuthError.accountNotFound }
                         return try await DriveSharedAuthClient.makePersonalStorage(
                             for: resolvedDID,
+                            replica: replica,
                             configStore: configStore,
                             acquireAuthLock: false
                         )

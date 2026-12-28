@@ -347,7 +347,7 @@ private struct DriveV3Interruption: DriveV3Host {
     func list(_ kind: DriveV3Kind, values: Bool) async throws -> [DriveV3Listed] { await host.list(kind, values: values) }
     func read(_ kind: DriveV3Kind, key: String) async throws -> ATProtocolUnknown? { await host.read(kind, key: key) }
     func changes(since rev: String) async throws -> Set<String>? { await host.changes(since: rev) }
-    func latestRev() async throws -> String? { await host.latestRev() }
+    func latestRev() async throws -> String? { try await host.latestRev() }
     func upload(_ bytes: Data) async throws -> Blob { try await host.upload(bytes) }
     func download(_ cid: String) async throws -> Data { try await host.download(cid) }
 

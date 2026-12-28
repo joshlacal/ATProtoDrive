@@ -147,7 +147,7 @@ enum DriveDialog: Identifiable {
     case goToFolder
     case compare(DriveItem)
     case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, encryption
-    case finderUpdate(DriveFinderUpdate)
+    case finderUpdate(DriveFinderUpdate), repair
     var id: String {
         switch self {
         case .newFolder: "newFolder"
@@ -165,6 +165,7 @@ enum DriveDialog: Identifiable {
         case .backupSelection: "backupSelection"
         case .finderUpdate: "finderUpdate"
         case .recover: "recover"
+        case .repair: "repair"
         case .openBackup: "openBackup"
         }
     }
@@ -189,9 +190,16 @@ final class DriveBrowser {
     let account: AccountStore.Account?
     let queue: TransferQueue
     let readOnly: Bool
+    var cloud: (any DriveCloudStorage)? { source as? any DriveCloudStorage }
+    /// A drive in the format before storage v3, which can still be encrypted in place.
     private let locksRoot: URL
     private let syncStateRoot: URL
     var spaceStorage: SpaceDriveStorage? { source as? SpaceDriveStorage }
+    private var newerItems = 0
+    /// The server has an older copy than this Mac has seen.
+    private(set) var rolledBack = false
+    private(set) var repairPlan: DriveRepair?
+    private var dropped: [String] = []
     var onLocalChange: (@MainActor (_ accountID: String?) -> Void)?
     var onVaultUnlocked: (@MainActor (_ accountID: String?) -> Void)?
     var onVaultLocked: (@MainActor (_ accountID: String?) async -> Void)?
@@ -252,6 +260,7 @@ final class DriveBrowser {
     var problem: String?
     var notice: String?
     var dialog: DriveDialog?
+    var deletion: DriveDeletion?
     var isShowingStorageLens = false
     private(set) var usage: DriveUsage?
     private(set) var isMeasuringUsage = false
@@ -268,6 +277,7 @@ final class DriveBrowser {
     var job: UUID?
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var loadingID = UUID()
+    @ObservationIgnored private var resume: Task<Void, Never>?
     @ObservationIgnored private var lastToken = 0
     @ObservationIgnored private var pendingReload = false
     @ObservationIgnored private var pendingSelection: UUID?
@@ -318,6 +328,33 @@ final class DriveBrowser {
     var selected: DriveItem? { selection.count == 1 ? selection.first.flatMap { catalog.items[$0] } : nil }
     var canAdd: Bool { !readOnly && query.section == .files && query.term.isEmpty && loaded && busy == nil }
     var progress: TransferJobRecord? { job.flatMap { queue.job(id: $0) } }
+    var waitingLabel: String? { library.waits(account?.id).map { "Waiting for your server until \(DriveError.time($0))" } }
+    var busyLabel: String? { busy.map { waitingLabel ?? $0 } }
+
+    var newerItemsNote: String? {
+        switch newerItems {
+        case 0: nil
+        case 1: "1 item was made with a newer version of ATProtoDrive. Update the app to see it."
+        default: "\(newerItems) items were made with a newer version of ATProtoDrive. Update the app to see them."
+        }
+    }
+
+    var droppedNote: String? {
+        guard !dropped.isEmpty else { return nil }
+        let shown = dropped.count > 4 ? dropped.prefix(3) + ["\(dropped.count - 3) other files"] : dropped[...]
+        let names = Array(shown).formatted(.list(type: .and))
+        return dropped.count == 1
+            ? "The latest version of \(names) is no longer on the server or on this Mac, so it could not be kept."
+            : "The latest versions of \(names) are no longer on the server or on this Mac, so they could not be kept."
+    }
+
+    func dismissDropped() async {
+        do {
+            try await replica?.acknowledgeDropped()
+            dropped = []
+        } catch { problem = Self.describe(error) }
+    }
+
     var selectedAreStarred: Bool { selection.allSatisfy { catalog.items[$0]?.starred == true } }
 
     init(storage: any DriveStorage, library: DriveLibrary, account: AccountStore.Account? = nil,
@@ -391,24 +428,23 @@ final class DriveBrowser {
             let latest: DriveCatalog
             if let snapshot {
                 latest = snapshot.catalog
-                if let space = spaceStorage, !readOnly {
-                    isEncrypted = (try? await space.isEncrypted()) ?? isEncrypted
-                }
+                if let cloud, !readOnly { isEncrypted = (try? await cloud.isEncrypted()) ?? isEncrypted }
             } else {
                 latest = try await source.load()
-                if let space = spaceStorage, !readOnly {
-                    isEncrypted = (try? await space.isEncrypted()) ?? false
-                }
+                if let cloud, !readOnly { isEncrypted = (try? await cloud.isEncrypted()) ?? false }
+                await countNewerItems()
             }
             guard loadingID == token, !Task.isCancelled else { return }
             guard dialog == nil, !hasActiveEditorStage else { pendingReload = true; return }
             lastToken = generation
             offlineStatus = snapshot?.status
+            dropped = snapshot?.dropped ?? []
             offlineConflicts = snapshot?.status.conflicts ?? []
             if offlineStatus?.pending != true && offlineConflicts.isEmpty { catalogLevelOfflineConflict = false }
             install(latest)
             loaded = true
             vaultLocked = false
+            if snapshot == nil { (rolledBack, repairPlan) = (false, nil) }
             selectDestination()
             setupRequired = false
             if snapshot != nil && synchronize && !catalogLevelOfflineConflict && (offlineConflicts.isEmpty || snapshot?.status.pending == true) {
@@ -425,9 +461,11 @@ final class DriveBrowser {
                 offlineConflicts = []
                 catalogLevelOfflineConflict = false
                 problem = nil
-            } else if error as? DriveError == .notConfigured, account != nil, !readOnly {
+            } else if error as? DriveError == .notConfigured, source is DriveV3Storage, account != nil, !readOnly {
                 setupRequired = true
                 vaultLocked = false
+            } else if error as? DriveError == .rolledBack, canRepair {
+                rolledBack = true
             } else {
                 problem = Self.describe(error)
             }
@@ -439,20 +477,62 @@ final class DriveBrowser {
         }
     }
 
-    func createPersonal(encrypted: Bool = false, recoveryCode: String? = nil) {
-        guard let account, !readOnly else { return }
-        run(encrypted ? "Creating encrypted My Drive" : "Creating My Drive") {
-            _ = try await DriveSpaces(account: account).createPersonal(encrypted: encrypted, recoveryCode: recoveryCode)
+    /// Uses what the drive has just read, without another request.
+    private func countNewerItems() async {
+        guard let drive = source as? DriveV3Storage else { return }
+        newerItems = (try? await drive.newerItems()) ?? newerItems
+    }
+
+    // MARK: Repairing
+
+    private var canRepair: Bool { source is DriveV3Storage && !readOnly }
+
+    func planRepair() {
+        guard canRepair, rolledBack, let drive = source as? DriveV3Storage else { return }
+        let replica = replica
+        run("Checking the server’s copy") {
+            do { self.repairPlan = try await drive.planRepair(from: replica) } catch DriveError.conflict {
+                // Another Mac has repaired it.
+                self.finishRepair()
+            }
+        }
+    }
+
+    func repair() {
+        guard canRepair, let plan = repairPlan, let drive = source as? DriveV3Storage else { return }
+        let replica = replica, title = "Repairing My Drive"
+        run(title) {
+            // After a failure too, what is left is for a sync or a new check to find.
+            defer { self.finishRepair() }
+            _ = try await self.queue.driveOperation(title, accounts: self.account.map { [$0.id] } ?? [], onStart: { self.job = $0 }) { report in
+                try await drive.repair(plan, from: replica, progress: report)
+            }
+        }
+    }
+
+    private func finishRepair() {
+        (rolledBack, repairPlan, dialog) = (false, nil, nil)
+        pendingReload = true
+        library.changed(account?.id)
+        lastToken = library.token(account?.id)
+        onLocalChange?(account?.id)
+    }
+
+    func createPersonal(recoveryCode: String) {
+        guard let account, let drive = source as? DriveV3Storage, !readOnly else { return }
+        run("Creating My Drive") {
+            try await DriveSpaces(account: account).createPersonal(drive, recoveryCode: recoveryCode)
+            self.library.keep(drive, for: account)
             self.setupRequired = false
             self.vaultLocked = false
-            self.isEncrypted = encrypted
+            self.isEncrypted = true
         }
     }
 
     func unlockVault(recoveryCode: String) {
-        guard let space = spaceStorage, !readOnly else { return }
+        guard let cloud, !readOnly else { return }
         run("Unlocking My Drive") {
-            try await space.unlock(with: recoveryCode)
+            try await cloud.unlock(with: recoveryCode)
             self.vaultLocked = false
             self.isEncrypted = true
             self.onVaultUnlocked?(self.account?.id)
@@ -490,7 +570,7 @@ final class DriveBrowser {
 
     @discardableResult
     func lockVaultLocally(discardingPendingEdits: Bool = false) async -> Bool {
-        guard let space = spaceStorage, !readOnly, busy == nil else { return false }
+        guard let cloud, !readOnly, busy == nil else { return false }
         if !discardingPendingEdits, await hasPendingOfflineEdits() {
             problem = DriveError.pendingChanges.localizedDescription
             return false
@@ -517,23 +597,24 @@ final class DriveBrowser {
                         try await replica.purgePermanently(
                             discardingPendingEdits: discardingPendingEdits,
                             waitForLock: .seconds(10),
-                            beforeRemove: { try space.lockLocally() }
+                            beforeRemove: { try await cloud.lockLocally() }
                         )
                     } else {
-                        try space.lockLocally()
+                        try await cloud.lockLocally()
                     }
                     let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
                     let stateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
                     try? await stateStore.clear()
                 }
             } else {
-                try space.lockLocally()
+                try await cloud.lockLocally()
             }
 
             await thumbnails.clear()
             offlineStatus = nil
             offlineConflicts = []
             catalogLevelOfflineConflict = false
+            dropped = []
             syncAfterWrite = false
             pendingReload = false
             hiddenResult = nil
@@ -556,8 +637,8 @@ final class DriveBrowser {
         }
     }
 
-    func storedRecoveryCode() throws -> String? {
-        try spaceStorage?.storedRecoveryCode()
+    func storedRecoveryCode() async throws -> String? {
+        try await cloud?.storedRecoveryCode()
     }
 
     func run(_ label: String, retainingResult: Bool = false, _ operation: @escaping @MainActor () async throws -> Void) {
@@ -572,16 +653,32 @@ final class DriveBrowser {
                 try await operation()
             } catch is CancellationError {
                 notice = "Cancelled"
-            } catch { problem = Self.describe(error) }
+                await showWhatWasSaved()
+            } catch {
+                if error as? DriveError == .rolledBack, canRepair { rolledBack = true } else { problem = Self.describe(error) }
+                await showWhatWasSaved()
+            }
             job = nil
             task = nil
             busy = nil
-            if !loaded && !setupRequired && !vaultLocked && problem == nil { await load() }
+            if !loaded && !setupRequired && !vaultLocked && !rolledBack && problem == nil { await load() }
             else if syncAfterWrite {
                 syncAfterWrite = false
                 if !catalogLevelOfflineConflict && !Task.isCancelled { sync() }
             } else if pendingReload && dialog == nil && !hasActiveEditorStage { await load(synchronize: false) }
         }
+    }
+
+    /// A storage v3 drive saves in steps, so work that failed or was cancelled may be partly done.
+    private func showWhatWasSaved() async {
+        guard loaded, !readOnly, offlineStatus == nil, let drive = source as? DriveV3Storage,
+              let saved = await drive.lastSeen(), saved.revision != catalog.revision else { return }
+        // An open draft keeps the revision it was started from.
+        guard dialog == nil else { pendingReload = true; return }
+        catalog = saved
+        library.changed(account?.id)
+        lastToken = library.token(account?.id)
+        onLocalChange?(account?.id)
     }
 
     func cancel() {
@@ -591,6 +688,7 @@ final class DriveBrowser {
     }
 
     static func describe(_ error: any Error) -> String {
+        if let error = error as? DriveImportError { return "\(error.progress) \(describe(error.reason))" }
         if let error = error as? DriveError { return error.localizedDescription }
         if let error = error as? DriveKeychainError { return error.localizedDescription }
         if let error = error as? CocoaError { return error.localizedDescription }
@@ -657,13 +755,17 @@ final class DriveBrowser {
     }
 
     func emptyTrash() {
+        if canDelete {
+            deletePermanently(trashed)
+            return
+        }
         guard !readOnly, loaded else { return }
         let before = catalog, target = storage
         run("Emptying Trash") {
             var draft = before
             let removed = try draft.emptyTrash()
             guard removed > 0 else { return }
-            let after = try await target.save(draft)
+            let after = try await target.save(draft, replacing: before)
             self.apply(DriveChange(after, []))
             self.notice = removed == 1 ? "Emptied 1 item from Trash." : "Emptied \(removed.formatted()) items from Trash."
         }
@@ -676,7 +778,7 @@ final class DriveBrowser {
             var draft = before
             let pruned = try draft.prunePreviousVersions()
             guard pruned > 0 else { return }
-            let after = try await target.save(draft)
+            let after = try await target.save(draft, replacing: before)
             self.apply(DriveChange(after, []))
             self.notice = pruned == 1 ? "Pruned 1 previous version." : "Pruned \(pruned.formatted()) previous versions."
         }
@@ -736,6 +838,9 @@ final class DriveBrowser {
                 let changed = self.catalog.revision != result.catalog.revision || self.offlineStatus != result.status
                 self.install(result.catalog)
                 self.offlineStatus = result.status
+                self.dropped = result.dropped
+                (self.rolledBack, self.repairPlan) = (false, nil)
+                await self.countNewerItems()
                 self.offlineConflicts = result.status.conflicts
                 self.catalogLevelOfflineConflict = false
                 await self.syncFinderConflictState(owner: owner, snapshot: result)
@@ -753,15 +858,39 @@ final class DriveBrowser {
                         : "Synced unaffected files. \(count) conflicts need your review."
                 }
             } catch DriveError.offlineConflict {
+                await self.showOfflineCopy()
                 self.catalogLevelOfflineConflict = true
                 throw DriveError.offlineConflict
+            } catch DriveError.rolledBack where self.canRepair {
+                self.rolledBack = true
             } catch is CancellationError {
+                await self.showOfflineCopy()
                 throw CancellationError()
             } catch {
+                await self.showOfflineCopy()
+                if case DriveError.paused(let until) = error, !preserve { self.syncAgain(at: until) }
                 if self.offlineStatus != nil {
                     self.problem = "Sync paused. The offline copy is still available. " + Self.describe(error)
                 } else { throw error }
             }
+        }
+    }
+
+    /// A sync that stopped may already have merged what other Macs did.
+    private func showOfflineCopy() async {
+        guard offlineStatus != nil, let snapshot = try? await replica?.snapshot() else { return }
+        (catalog, offlineStatus, dropped) = (snapshot.catalog, snapshot.status, snapshot.dropped)
+        offlineConflicts = snapshot.status.conflicts
+        if let id = query.folder, (try? catalog.folder(id)) == nil { query.folder = nil }
+    }
+
+    /// The offline copy stays usable until the server takes requests again.
+    private func syncAgain(at date: Date) {
+        resume?.cancel()
+        resume = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(1, date.timeIntervalSinceNow)))
+            guard !Task.isCancelled, let self else { return }
+            if self.busy == nil { self.sync() } else { self.syncAfterWrite = true }
         }
     }
 
@@ -829,7 +958,6 @@ final class DriveBrowser {
             throw error
         }
     }
-
     func stopKeepingOffline() {
         guard let replica, let owner = account?.id, offlineStatus?.pending == false, offlineConflicts.isEmpty, busy == nil else { return }
         dialog = nil
@@ -850,7 +978,7 @@ final class DriveBrowser {
         run(label) {
             var draft = before
             let selected = try change(&draft)
-            let after = try await target.save(draft)
+            let after = try await target.save(draft, replacing: before)
             if case .group = self.dialog { self.query.clearFilters() }
             self.apply(DriveChange(after, selected), reveal: pending)
             self.dialog = nil
@@ -941,11 +1069,11 @@ final class DriveBrowser {
 
     func compareFinderFiles(_ urls: [URL]) {
         guard canAdd, dialog == nil else { return }
-        let folder = query.folder, snapshot = catalog
+        let folder = query.folder, snapshot = catalog, source = storage
         run("Comparing Finder files") {
             let plan = try await self.queue.driveOperation("Comparing Finder files", accounts: self.accounts,
                                                            onStart: { self.job = $0 }) { report in
-                try await DriveFinderUpdate.compare(urls, into: folder, catalog: snapshot, progress: report)
+                try await DriveFinderUpdate.compare(urls, into: folder, catalog: snapshot, storage: source, progress: report)
             }
             guard self.query.folder == folder, self.query.section == .files, self.dialog == nil else { throw CancellationError() }
             self.dialog = .finderUpdate(plan)
@@ -1056,13 +1184,13 @@ final class DriveBrowser {
     }
 
     func copy(to destination: AccountStore.Account?) {
-        let ids = selection, snapshot = catalog, source = storage, disk = library.disk
+        let ids = selection, snapshot = catalog, source = storage, library = library, disk = library.disk
         let involved = accounts.union(destination.map { [$0.id] } ?? [])
         let title = destination == nil ? "Copying to this Mac" : "Copying to My Drive"
         run(title) {
             _ = try await self.queue.driveOperation(title, accounts: involved, onStart: { self.job = $0 }) { report in
                 let target: any DriveStorage
-                if let destination { target = try DriveSpaces(account: destination).personal() } else { target = disk }
+                if let destination { target = try await library.cloudDrive(for: destination) } else { target = disk }
                 let base = try await target.load()
                 return try await DriveCopy.transfer(snapshot.projection(of: ids, currentOnly: false), from: source, to: target,
                                                     catalog: base, parent: nil, progress: report)

@@ -26,7 +26,6 @@ struct AccountStoreTests {
         #expect(AccountStore.publicClientId == "https://atprotodrive.catbird.blue/public-client-metadata.json")
         #expect(AccountStore.cabBackendURL == URL(string: "https://atprotodrive.catbird.blue")!)
         #expect(AccountStore.redirectUri == "blue.catbird.atprotodrive:/callback")
-        #expect(AccountStore.scope == "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete")
 
         // Private-use URI scheme redirect URI for discoverable client metadata must be the FQDN reversed
         let cabHost = try #require(URL(string: AccountStore.cabClientId)?.host)
@@ -39,6 +38,26 @@ struct AccountStoreTests {
 
         #expect(redirectScheme == expectedScheme)
         #expect(redirectScheme == publicExpectedScheme)
+    }
+
+    @Test func bothSignInPathsAskForTheSameScope() {
+        let wanted = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete blob:application/octet-stream"
+        #expect(AccountStore.scope == wanted)
+        #expect(DriveSharedAuthClient.scope == wanted)
+    }
+
+    @Test func grantsDecideWhetherDriveCanUpload() {
+        let asked = Set(AccountStore.scope.split(separator: " ").map(String.init))
+        #expect(DriveSharedAuthClient.canUpload(asked))
+        #expect(DriveSharedAuthClient.canUpload(["atproto", "blob:*/*"]))
+        #expect(!DriveSharedAuthClient.canUpload(asked.filter { !$0.hasPrefix("blob:") }))
+        #expect(!DriveSharedAuthClient.canUpload(["atproto", "blob:image/*"]))
+        // Sessions from before Petrel kept the grants.
+        #expect(!DriveSharedAuthClient.canUpload([]))
+    }
+
+    @MainActor @Test func anUnknownAccountCannotUpload() async {
+        #expect(await !AccountStore().canUpload("did:plc:nobody"))
     }
 
     @MainActor
@@ -219,8 +238,10 @@ struct AccountStoreTests {
         store.setAccountsForTesting([alice, bob])
         store.activeAccountID = aliceDID
 
-        let alicePersonalRef = try SpaceRef(spaceDID: aliceDID, spaceType: SpaceDriveStorage.personalType, skey: "self")
-        let bobPersonalRef = try SpaceRef(spaceDID: bobDID, spaceType: SpaceDriveStorage.personalType, skey: "self")
+        let alicePersonalRef = try DriveLocator.currentSpace(aliceDID)
+        let aliceV3PersonalRef = try DriveLocator.v3Space(aliceDID)
+        let bobPersonalRef = try DriveLocator.currentSpace(bobDID)
+        let bobV3PersonalRef = try DriveLocator.v3Space(bobDID)
         let aliceOnlyTeamRef = try SpaceRef(spaceDID: "did:plc:team-a", spaceType: "blue.catbird.drive.team", skey: "alpha")
         let aliceOnlyCustomRef = try SpaceRef(spaceDID: "did:plc:team-b", spaceType: "blue.catbird.drive.team", skey: "beta")
         let sharedTeamRef = try SpaceRef(spaceDID: "did:plc:team-shared", spaceType: "blue.catbird.drive.team", skey: "shared")
@@ -245,7 +266,9 @@ struct AccountStoreTests {
         let code = try DriveSpaceCipher.generateRecoveryCode()
         let allURIs = [
             alicePersonalRef.uriString(),
+            aliceV3PersonalRef.uriString(),
             bobPersonalRef.uriString(),
+            bobV3PersonalRef.uriString(),
             aliceOnlyTeamRef.uriString(),
             aliceOnlyCustomRef.uriString(),
             sharedTeamRef.uriString(),
@@ -262,13 +285,13 @@ struct AccountStoreTests {
         await store.remove(aliceDID)
 
         // Exclusive Alice spaces are deleted from both Data Protection and legacy Keychains.
-        for uri in [alicePersonalRef.uriString(), aliceOnlyTeamRef.uriString(), aliceOnlyCustomRef.uriString()] {
+        for uri in [alicePersonalRef.uriString(), aliceV3PersonalRef.uriString(), aliceOnlyTeamRef.uriString(), aliceOnlyCustomRef.uriString()] {
             #expect(try vaultStore.recoveryCode(for: uri) == nil)
             #expect(backend.legacyItem(service: KeychainDriveVaultKeyStore.service, account: uri, accessGroup: accessGroup) == nil)
         }
 
-        // Bob's personal Space and shared Spaces still referenced by Bob remain intact.
-        for uri in [bobPersonalRef.uriString(), sharedTeamRef.uriString(), sharedCustomRef.uriString()] {
+        // Bob's personal Spaces and shared Spaces still referenced by Bob remain intact.
+        for uri in [bobPersonalRef.uriString(), bobV3PersonalRef.uriString(), sharedTeamRef.uriString(), sharedCustomRef.uriString()] {
             #expect(try vaultStore.recoveryCode(for: uri) == code)
         }
 

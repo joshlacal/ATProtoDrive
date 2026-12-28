@@ -83,12 +83,12 @@ struct DriveEncryptionSheet: View {
         .interactiveDismissDisabled(model.busy != nil)
         .task {
             descriptor = try? await model.spaceStorage?.encryptionDescriptor()
-            refreshStoredKeychainStatus()
+            await refreshStoredKeychainStatus()
         }
         .onChange(of: model.isEncrypted) { _, encrypted in
             if encrypted {
                 clearPendingUpgradeBuffers()
-                refreshStoredKeychainStatus()
+                Task { await refreshStoredKeychainStatus() }
             }
         }
         .onDisappear {
@@ -126,9 +126,9 @@ struct DriveEncryptionSheet: View {
         }
     }
 
-    private func refreshStoredKeychainStatus() {
+    private func refreshStoredKeychainStatus() async {
         do {
-            hasStoredKeychainCode = try model.storedRecoveryCode() != nil
+            hasStoredKeychainCode = try await model.storedRecoveryCode() != nil
         } catch {
             hasStoredKeychainCode = false
             model.problem = DriveBrowser.describe(error)
@@ -188,7 +188,7 @@ struct DriveEncryptionSheet: View {
         Text("Every file, folder name, version history entry, and catalog revision stored in your personal Space is encrypted on this Mac before upload using Labyrinth v1.1 (AES-256-DNDK-GCM) with keyed record identifiers.")
             .foregroundStyle(.secondary)
 
-        if let space = model.spaceStorage {
+        if let space = model.cloud {
             VStack(alignment: .leading, spacing: 6) {
                 LabeledContent("Suite", value: DriveSpaceVaultDescriptor.suiteName)
                 LabeledContent("Space") {
@@ -246,14 +246,16 @@ struct DriveEncryptionSheet: View {
         } else {
             HStack(spacing: 10) {
                 Button("Reveal Recovery Code", systemImage: "key") {
-                    do {
-                        model.problem = nil
-                        revealedCode = try model.storedRecoveryCode()
-                        showingVerify = false
-                        verifyCode.clear()
-                        verificationStatus = nil
-                    } catch {
-                        model.problem = DriveBrowser.describe(error)
+                    Task {
+                        do {
+                            model.problem = nil
+                            revealedCode = try await model.storedRecoveryCode()
+                            showingVerify = false
+                            verifyCode.clear()
+                            verificationStatus = nil
+                        } catch {
+                            model.problem = DriveBrowser.describe(error)
+                        }
                     }
                 }
                 Button(

@@ -1030,7 +1030,7 @@ struct BackupServiceTests {
 
         let listed = try service.listPackages(in: rootDir)
         #expect(listed.count == 1)
-        #expect(listed.first?.packageURL == realPackage.packageURL)
+        #expect(listed.first?.packageURL.resolvingSymlinksInPath() == realPackage.packageURL.resolvingSymlinksInPath())
 
         #expect(throws: BackupError.self) {
             _ = try service.loadManifest(at: symlinkRootURL)

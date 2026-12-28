@@ -191,7 +191,7 @@ struct DriveEncryptedSpaceTests {
             #expect(fields["format"]?.intValue == 2)
         }
         let rawBlockKeys = await server.rawCreatedKeys.filter { $0.collection == SpaceDriveStorage.blockCollection }.map(\.key)
-        for plainKey in version.blocks {
+        for plainKey in version.blocks ?? [] {
             #expect(!rawBlockKeys.contains(plainKey))
         }
         for json in try await server.allRawJSONStrings() {
@@ -1044,7 +1044,7 @@ struct DriveEncryptedSpaceTests {
         let code = try DriveSpaceCipher.generateRecoveryCode()
         try await storage.initializeEncryption(recoveryCode: code)
         let saved = try await DriveFiles.text("secret", named: "Note.txt", parent: nil, catalog: storage.load(), storage: storage)
-        let blockKey = try #require(saved.catalog.items.values.first?.current?.blocks.first)
+        let blockKey = try #require(saved.catalog.items.values.first?.current?.blocks?.first)
 
         // Warm the unlocked vault cache.
         _ = try await storage.get(blockKey)

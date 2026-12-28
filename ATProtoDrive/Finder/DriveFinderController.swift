@@ -185,6 +185,7 @@ final class DriveFinderController {
         if activeStatuses.contains(where: { $0.state == .vaultLocked }) { return .vaultLocked }
         if activeStatuses.contains(where: { $0.state == .authRequired }) { return .authRequired }
         if activeStatuses.contains(where: { $0.state == .error }) { return .error }
+        if activeStatuses.contains(where: { $0.state == .limited }) { return .limited }
         if activeStatuses.contains(where: { $0.state == .syncing }) { return .syncing }
         if activeStatuses.contains(where: { $0.state == .pendingUpload }) { return .pendingUpload }
         if activeStatuses.contains(where: { $0.state == .offline }) { return .offline }
@@ -263,7 +264,7 @@ final class DriveFinderController {
                 // Ensure the account replica exists in on-demand mode before mounting in Finder.
                 let replica = library.replica(for: account.id)
                 if try await replica.snapshot() == nil {
-                    let remote = try DriveSpaces(account: account).personal()
+                    let remote = try await library.finderDrive(for: account)
                     try await DriveCrossProcessLock.withLock(at: DriveCrossProcessLock.remoteLockURL(forAccountDID: account.id)) {
                         _ = try await replica.sync(with: remote, owner: account.id, enable: true, downloadAllBlocks: false, waitForLock: .seconds(10))
                     }
@@ -493,7 +494,7 @@ final class DriveFinderController {
             defer { busyDomainIDs.remove(id) }
             let replica = library.replica(for: account.id)
             do {
-                let remote = try DriveSpaces(account: account).personal()
+                let remote = try await library.finderDrive(for: account)
                 let stateStore = DriveDomainStateStore(domainID: id, root: configStore.root)
                 let domain = DriveDomainDescriptor.makeAccountDomain(did: account.id, handle: account.handle)
                 let engine = DriveFileProviderEngine(
