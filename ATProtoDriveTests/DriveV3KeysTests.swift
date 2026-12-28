@@ -1,3 +1,4 @@
+import DriveLabyrinth
 import Foundation
 import Testing
 @testable import ATProtoDrive
@@ -63,5 +64,32 @@ struct DriveV3KeysTests {
         #expect(throws: DriveError.invalidData) { try keysA.openJournal(sealed, version: versionB) }
         #expect(throws: DriveError.invalidData) { try keysB.openJournal(sealed, version: versionA) }
         #expect(throws: DriveError.invalidData) { try otherDrive.openJournal(sealed, version: versionA) }
+    }
+
+    @Test func vaultRejectsOversizedRecoveryCodes() throws {
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let keys = DriveV3Keys.generate(space: spaceA)
+        let vault = try keys.vault(recoveryCode: code)
+        let oversized = String(repeating: "A", count: 512)
+
+        #expect(throws: DriveError.invalidCode) { try keys.vault(recoveryCode: oversized) }
+        #expect(throws: DriveError.invalidCode) { try vault.open(space: spaceA, recoveryCode: oversized) }
+    }
+
+    @Test func partRejectsNon32ByteKeys() throws {
+        let plain = Data("hello".utf8)
+        let validKey = Data(repeating: 3, count: 32)
+        let sealed = try DriveV3Part.seal(plain, key: validKey)
+
+        for invalidKey in [Data(), Data(repeating: 3, count: 31), Data(repeating: 3, count: 33)] {
+            #expect(throws: DriveError.invalidData) { try DriveV3Part.seal(plain, key: invalidKey) }
+            #expect(throws: DriveError.invalidData) { try DriveV3Part.open(sealed, key: invalidKey) }
+        }
+    }
+
+    @Test func labyrinthClearScrubsBuffersLargerThan256Bytes() {
+        var buffer = [UInt8](repeating: 0x5A, count: 512)
+        buffer.withUnsafeMutableBufferPointer { atd_labyrinth_clear($0.baseAddress, $0.count) }
+        #expect(buffer.allSatisfy { $0 == 0 })
     }
 }
