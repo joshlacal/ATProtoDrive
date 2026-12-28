@@ -420,13 +420,11 @@ public final class AccountStore {
 
     /// Restore persisted sessions on launch (namespace per DID: "atprotodrive.<did>").
     public func restore() async {
-        let env = ProcessInfo.processInfo.environment
-        if env["XCTestConfigurationFilePath"] != nil
-            || env["XCTestSessionIdentifier"] != nil {
+        if DriveSharedContainer.isTestingEnvironment() {
             return
         }
         #if DEBUG
-        if env["ATPROTODRIVE_FIXTURE_MODE"] == "public-browser" {
+        if ProcessInfo.processInfo.environment["ATPROTODRIVE_FIXTURE_MODE"] == "public-browser" {
             return
         }
         #endif

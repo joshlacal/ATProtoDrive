@@ -6,6 +6,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import os
 import Petrel
 import PetrelCrypto
 import Testing
@@ -263,6 +264,83 @@ private func makeIsolatedTempDirectory(prefix: String = "ATProtoDriveBackupTests
         .appendingPathComponent("\(prefix)-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     return dir
+}
+
+private enum StubBackupProtocolAction: Sendable {
+    case response(statusCode: Int, headers: [String: String], chunks: [Data])
+    case hangBeforeResponse(onStarted: @Sendable () -> Void)
+    case hangAfterFirstChunk(statusCode: Int, headers: [String: String], firstChunk: Data, onChunkDelivered: @Sendable () -> Void)
+}
+
+private final class StubBackupURLProtocol: URLProtocol, @unchecked Sendable {
+    private static let state = OSAllocatedUnfairLock(
+        initialState: [String: StubBackupProtocolAction]()
+    )
+
+    static func register(routeKey: String, action: StubBackupProtocolAction) {
+        state.withLock { $0[routeKey] = action }
+    }
+
+    static func clear(routeKeys: [String]) {
+        state.withLock { routes in
+            for key in routeKeys {
+                routes.removeValue(forKey: key)
+            }
+        }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        true
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        let action = Self.state.withLock { $0[url.absoluteString] }
+        guard let action else {
+            client?.urlProtocol(self, didFailWithError: URLError(.fileDoesNotExist))
+            return
+        }
+
+        switch action {
+        case .response(let statusCode, let headers, let chunks):
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            for chunk in chunks {
+                client?.urlProtocol(self, didLoad: chunk)
+            }
+            client?.urlProtocolDidFinishLoading(self)
+
+        case .hangBeforeResponse(let onStarted):
+            onStarted()
+            // Intentionally leave request open before response headers until cancelled via stopLoading().
+
+        case .hangAfterFirstChunk(let statusCode, let headers, let firstChunk, let onChunkDelivered):
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: statusCode,
+                httpVersion: "HTTP/1.1",
+                headerFields: headers
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: firstChunk)
+            onChunkDelivered()
+            // Intentionally leave request open until cancelled via stopLoading().
+        }
+    }
+
+    override func stopLoading() {}
 }
 
 // MARK: - Tests
@@ -1698,6 +1776,512 @@ struct BackupServiceTests {
             options: []
         )
         #expect(remainingEntries.map(\.lastPathComponent) == ["existing-export"])
+    }
+
+
+    // MARK: - Streaming Download Cleanup, Chunked Hashing, Lightweight Verification & Cooperative Cancellation
+
+    @Test("Streaming public CAR download writes chunks to disk with incremental SHA-256 and cleans up on limit, HTTP error, or cancel")
+    func testStreamingPublicCARDownloadAndCleanup() async throws {
+        let tempDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveStreamDownloadTests")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pdsURL = try #require(URL(string: "https://stream.pds.example"))
+        let config = AnonymousHTTPTransport.makeEphemeralConfiguration(
+            protocolClasses: [StubBackupURLProtocol.self]
+        )
+        let publicDNS: HostIPAddressResolver = { _ in ["93.184.216.34"] }
+
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let fullCAR = fixture.carData
+        let midpoint = fullCAR.count / 2
+        let chunk1 = fullCAR.prefix(midpoint)
+        let chunk2 = fullCAR.suffix(from: midpoint)
+
+        let successURL = try BackupService.makePublicGetRepoURL(pdsURL: pdsURL, did: Self.aliceDID).absoluteString
+        let overLimitDID = "did:plc:aaaaaaaaaaaaaaaaaaaaaaaa"
+        let overLimitURL = try BackupService.makePublicGetRepoURL(pdsURL: pdsURL, did: overLimitDID).absoluteString
+        let httpErrorDID = "did:plc:bbbbbbbbbbbbbbbbbbbbbbbb"
+        let httpErrorURL = try BackupService.makePublicGetRepoURL(pdsURL: pdsURL, did: httpErrorDID).absoluteString
+        let cancelDID = "did:plc:cccccccccccccccccccccccc"
+        let cancelURL = try BackupService.makePublicGetRepoURL(pdsURL: pdsURL, did: cancelDID).absoluteString
+
+        defer {
+            StubBackupURLProtocol.clear(routeKeys: [successURL, overLimitURL, httpErrorURL, cancelURL])
+        }
+
+        // 1. Multi-chunk success: streams directly to disk and computes exact SHA-256
+        StubBackupURLProtocol.register(
+            routeKey: successURL,
+            action: .response(
+                statusCode: 200,
+                headers: ["Content-Type": "application/vnd.ipld.car"],
+                chunks: [Data(chunk1), Data(chunk2)]
+            )
+        )
+
+        let destSuccess = tempDir.appendingPathComponent("success.car.tmp")
+        let downloaded = try await BackupService.liveDownloadPublicRepoCAR(
+            pdsURL: pdsURL,
+            did: Self.aliceDID,
+            destinationURL: destSuccess,
+            maxBytes: fullCAR.count + 64,
+            dnsResolver: publicDNS,
+            sessionConfiguration: config,
+            progress: nil
+        )
+        #expect(downloaded.fileURL == destSuccess)
+        #expect(downloaded.byteCount == Int64(fullCAR.count))
+        #expect(downloaded.sha256Hex == BackupCoding.sha256Hex(of: fullCAR))
+        #expect(try Data(contentsOf: destSuccess) == fullCAR)
+
+        // 2. Exceeding byte limit mid-stream fails with archiveTooLarge and removes temp file
+        StubBackupURLProtocol.register(
+            routeKey: overLimitURL,
+            action: .response(
+                statusCode: 200,
+                headers: ["Content-Type": "application/vnd.ipld.car"],
+                chunks: [Data(repeating: 0xAA, count: 64), Data(repeating: 0xBB, count: 64)]
+            )
+        )
+        let destOverLimit = tempDir.appendingPathComponent("overlimit.car.tmp")
+        await #expect(throws: BackupError.archiveTooLarge(maxBytes: 100)) {
+            _ = try await BackupService.liveDownloadPublicRepoCAR(
+                pdsURL: pdsURL,
+                did: overLimitDID,
+                destinationURL: destOverLimit,
+                maxBytes: 100,
+                dnsResolver: publicDNS,
+                sessionConfiguration: config,
+                progress: nil
+            )
+        }
+        #expect(!FileManager.default.fileExists(atPath: destOverLimit.path))
+
+        // 3. Non-2xx HTTP status removes temp file and surfaces BackupError.httpError
+        StubBackupURLProtocol.register(
+            routeKey: httpErrorURL,
+            action: .response(
+                statusCode: 404,
+                headers: ["Content-Type": "application/json"],
+                chunks: [Data("{\"error\":\"RepoNotFound\",\"message\":\"Not found\"}".utf8)]
+            )
+        )
+        let destHTTPError = tempDir.appendingPathComponent("httperror.car.tmp")
+        await #expect(throws: BackupError.self) {
+            _ = try await BackupService.liveDownloadPublicRepoCAR(
+                pdsURL: pdsURL,
+                did: httpErrorDID,
+                destinationURL: destHTTPError,
+                maxBytes: 1024,
+                dnsResolver: publicDNS,
+                sessionConfiguration: config,
+                progress: nil
+            )
+        }
+        #expect(!FileManager.default.fileExists(atPath: destHTTPError.path))
+
+        // 4. Canceling an in-flight download propagates CancellationError and removes temp file
+        let (firstChunkStream, firstChunkContinuation) = AsyncStream<Void>.makeStream()
+        StubBackupURLProtocol.register(
+            routeKey: cancelURL,
+            action: .hangAfterFirstChunk(
+                statusCode: 200,
+                headers: ["Content-Type": "application/vnd.ipld.car"],
+                firstChunk: Data(repeating: 0xCC, count: 32),
+                onChunkDelivered: {
+                    firstChunkContinuation.yield(())
+                    firstChunkContinuation.finish()
+                }
+            )
+        )
+        let destCancel = tempDir.appendingPathComponent("cancel.car.tmp")
+        let downloadTask = Task {
+            try await BackupService.liveDownloadPublicRepoCAR(
+                pdsURL: pdsURL,
+                did: cancelDID,
+                destinationURL: destCancel,
+                maxBytes: 1024,
+                dnsResolver: publicDNS,
+                sessionConfiguration: config,
+                progress: nil
+            )
+        }
+        for await _ in firstChunkStream {
+            break
+        }
+        downloadTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await downloadTask.value
+        }
+        #expect(!FileManager.default.fileExists(atPath: destCancel.path))
+    }
+
+    @Test("Streaming public CAR download preserves pre-existing destination files on rejection or cancellation")
+    func testStreamingPublicCARDownloadPreservesPreExistingDestination() async throws {
+        let tempDir = try makeIsolatedTempDirectory(prefix: "ATProtoDrivePreserveDestinationTests")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let pdsURL = try #require(URL(string: "https://preserve.pds.example"))
+        let config = AnonymousHTTPTransport.makeEphemeralConfiguration(
+            protocolClasses: [StubBackupURLProtocol.self]
+        )
+        let publicDNS: HostIPAddressResolver = { _ in ["93.184.216.34"] }
+        let sentinelData = Data("pre-existing-destination-contents-must-not-change".utf8)
+
+        let rejectedDNSDID = "did:plc:dddddddddddddddddddddddd"
+        let oversizedHeaderDID = "did:plc:eeeeeeeeeeeeeeeeeeeeeeee"
+        let collisionDID = "did:plc:ffffffffffffffffffffffff"
+        let cancelBeforeCreateDID = "did:plc:gggggggggggggggggggggggg"
+
+        let oversizedHeaderURL = try BackupService.makePublicGetRepoURL(pdsURL: pdsURL, did: oversizedHeaderDID).absoluteString
+        let collisionURL = try BackupService.makePublicGetRepoURL(pdsURL: pdsURL, did: collisionDID).absoluteString
+        let cancelBeforeCreateURL = try BackupService.makePublicGetRepoURL(pdsURL: pdsURL, did: cancelBeforeCreateDID).absoluteString
+
+        defer {
+            StubBackupURLProtocol.clear(routeKeys: [oversizedHeaderURL, collisionURL, cancelBeforeCreateURL])
+        }
+
+        // 1. Pre-flight DNS/restricted-IP rejection leaves pre-existing destination untouched
+        let existingDNSURL = tempDir.appendingPathComponent("existing-dns.car")
+        try sentinelData.write(to: existingDNSURL)
+        await #expect(throws: BackupError.self) {
+            _ = try await BackupService.liveDownloadPublicRepoCAR(
+                pdsURL: pdsURL,
+                did: rejectedDNSDID,
+                destinationURL: existingDNSURL,
+                maxBytes: 1024,
+                dnsResolver: { _ in ["127.0.0.1"] },
+                sessionConfiguration: config,
+                progress: nil
+            )
+        }
+        #expect(FileManager.default.fileExists(atPath: existingDNSURL.path))
+        #expect(try Data(contentsOf: existingDNSURL) == sentinelData)
+
+        // 2. Response rejected via Content-Length > maxBytes before opening destination preserves existing file
+        StubBackupURLProtocol.register(
+            routeKey: oversizedHeaderURL,
+            action: .response(
+                statusCode: 200,
+                headers: [
+                    "Content-Type": "application/vnd.ipld.car",
+                    "Content-Length": "4096",
+                ],
+                chunks: [Data(repeating: 0x11, count: 64)]
+            )
+        )
+        let existingOversizedURL = tempDir.appendingPathComponent("existing-oversized.car")
+        try sentinelData.write(to: existingOversizedURL)
+        await #expect(throws: BackupError.archiveTooLarge(maxBytes: 100)) {
+            _ = try await BackupService.liveDownloadPublicRepoCAR(
+                pdsURL: pdsURL,
+                did: oversizedHeaderDID,
+                destinationURL: existingOversizedURL,
+                maxBytes: 100,
+                dnsResolver: publicDNS,
+                sessionConfiguration: config,
+                progress: nil
+            )
+        }
+        #expect(FileManager.default.fileExists(atPath: existingOversizedURL.path))
+        #expect(try Data(contentsOf: existingOversizedURL) == sentinelData)
+
+        // 3. Destination collision (O_CREAT | O_EXCL -> EEXIST) preserves existing file
+        StubBackupURLProtocol.register(
+            routeKey: collisionURL,
+            action: .response(
+                statusCode: 200,
+                headers: ["Content-Type": "application/vnd.ipld.car"],
+                chunks: [Data(repeating: 0x22, count: 32)]
+            )
+        )
+        let existingCollisionURL = tempDir.appendingPathComponent("existing-collision.car")
+        try sentinelData.write(to: existingCollisionURL)
+        do {
+            _ = try await BackupService.liveDownloadPublicRepoCAR(
+                pdsURL: pdsURL,
+                did: collisionDID,
+                destinationURL: existingCollisionURL,
+                maxBytes: 1024,
+                dnsResolver: publicDNS,
+                sessionConfiguration: config,
+                progress: nil
+            )
+            Issue.record("Expected POSIXError(.EEXIST) when destination already exists")
+        } catch let posixError as POSIXError {
+            #expect(posixError.code == .EEXIST)
+        }
+        #expect(FileManager.default.fileExists(atPath: existingCollisionURL.path))
+        #expect(try Data(contentsOf: existingCollisionURL) == sentinelData)
+
+        // 4. Cancellation before file creation preserves pre-existing destination
+        let (requestStartedStream, requestStartedContinuation) = AsyncStream<Void>.makeStream()
+        StubBackupURLProtocol.register(
+            routeKey: cancelBeforeCreateURL,
+            action: .hangBeforeResponse(onStarted: {
+                requestStartedContinuation.yield(())
+                requestStartedContinuation.finish()
+            })
+        )
+        let existingCancelledURL = tempDir.appendingPathComponent("existing-cancelled.car")
+        try sentinelData.write(to: existingCancelledURL)
+
+        let cancelledTask = Task {
+            try await BackupService.liveDownloadPublicRepoCAR(
+                pdsURL: pdsURL,
+                did: cancelBeforeCreateDID,
+                destinationURL: existingCancelledURL,
+                maxBytes: 1024,
+                dnsResolver: publicDNS,
+                sessionConfiguration: config,
+                progress: nil
+            )
+        }
+        for await _ in requestStartedStream {
+            break
+        }
+        cancelledTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelledTask.value
+        }
+        #expect(FileManager.default.fileExists(atPath: existingCancelledURL.path))
+        #expect(try Data(contentsOf: existingCancelledURL) == sentinelData)
+    }
+
+    @Test("createPublicBackup moves staged download file into final package and cleans up on failure")
+    func testCreatePublicBackupMovesStagedFileAndCleansUp() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveStagedMoveTests")
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+
+        let service = BackupService(operations: .init(
+            downloadPublicRepoCAR: { _, _, destinationURL, progress in
+                try BackupService.writeStagedDownloadFile(fixture.carData, to: destinationURL)
+                let sha256 = BackupCoding.sha256Hex(of: fixture.carData)
+                progress?(Int64(fixture.carData.count), Int64(fixture.carData.count))
+                return DownloadedPublicCARFile(
+                    fileURL: destinationURL,
+                    byteCount: Int64(fixture.carData.count),
+                    sha256Hex: sha256
+                )
+            },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+
+        let summary = try await service.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+
+        let children = try FileManager.default.contentsOfDirectory(at: rootDir, includingPropertiesForKeys: nil, options: [])
+        #expect(children.count == 1)
+        #expect(children.first?.lastPathComponent == summary.packageURL.lastPathComponent)
+        #expect(children.allSatisfy { !$0.lastPathComponent.hasPrefix(".download-") && !$0.lastPathComponent.hasPrefix(".staging-") })
+
+        let report = try await service.verifyPackage(at: summary.packageURL)
+        #expect(report.isValid == true)
+        #expect(report.carSHA256Matches == true)
+    }
+
+    @Test("Chunked hashBoundedRegularFile matches full SHA-256 and enforces size, symlink, and cancellation guards")
+    func testChunkedHashBoundedRegularFile() async throws {
+        let tempDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveChunkedHashTests")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let payload = Data((0 ..< 4096).map { UInt8($0 & 0xFF) })
+        let fileURL = tempDir.appendingPathComponent("sample.car")
+        try payload.write(to: fileURL)
+
+        // Small chunk size forces many chunk iterations and cooperative yields
+        let digest = try await BackupService.hashBoundedRegularFile(
+            fileURL,
+            maximumBytes: payload.count,
+            chunkSize: 137
+        )
+        #expect(digest.byteCount == Int64(payload.count))
+        #expect(digest.sha256Hex == BackupCoding.sha256Hex(of: payload))
+
+        // Exceeding maximumBytes fails with archiveTooLarge
+        await #expect(throws: BackupError.archiveTooLarge(maxBytes: payload.count - 1)) {
+            _ = try await BackupService.hashBoundedRegularFile(
+                fileURL,
+                maximumBytes: payload.count - 1,
+                chunkSize: 137
+            )
+        }
+
+        // Symlink is rejected via O_NOFOLLOW
+        let symlinkURL = tempDir.appendingPathComponent("link.car")
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: fileURL)
+        await #expect(throws: BackupError.self) {
+            _ = try await BackupService.hashBoundedRegularFile(
+                symlinkURL,
+                maximumBytes: payload.count,
+                chunkSize: 137
+            )
+        }
+
+        // Pre-canceled task propagates CancellationError
+        let canceledTask = Task {
+            try await BackupService.hashBoundedRegularFile(
+                fileURL,
+                maximumBytes: payload.count,
+                chunkSize: 16
+            )
+        }
+        canceledTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await canceledTask.value
+        }
+    }
+
+    @Test("verifyPackage uses lightweight metadata verification without invoking pretty JSON record extraction")
+    func testVerifyPackageSkipsPrettyJSONFormatting() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveLightweightVerifyTests")
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let publicFixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let spaceURI = "at:space/\(Self.aliceDID)/app.bsky.bookmarks/shared"
+        let spaceFixture = try TestSTARFixtureHelper.makeFixture(authorDID: Self.aliceDID, spaceURI: spaceURI)
+
+        let createService = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in publicFixture.carData },
+            resolveAtprotoSigningKey: { _ in publicFixture.resolvedSigningKey }
+        ))
+        let publicPackage = try await createService.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+        let spacePackage = try await createService.createSpaceBackup(
+            space: SpaceItem(ref: spaceFixture.spaceRef, accountDID: Self.aliceDID),
+            repo: RepoEntry(did: Self.aliceDID, rev: TestCARFixtureHelper.revision, hash: ""),
+            accountDID: Self.aliceDID,
+            fallbackOwnPDSURL: pdsURL,
+            rootDirectory: rootDir,
+            clientGetRepo: { _, _ in (200, spaceFixture.archive) },
+            resolveDIDToPDS: { _ in pdsURL },
+            credentialGet: { _, _ in throw DriveError.unsupportedServer }
+        )
+
+        // Verification service whose full pretty-JSON extractors ALWAYS fail if called
+        let lightweightOnlyService = BackupService(operations: .init(
+            resolveAtprotoSigningKey: { _ in publicFixture.resolvedSigningKey },
+            verifyPublicCAR: { _, _ in
+                Issue.record("Full verifyPublicCAR (pretty JSON) must not be called by verifyPackage")
+                throw BackupError.verificationFailed("Unexpected full public CAR extraction")
+            },
+            verifySignedPublicCAR: { _, _, _ in
+                Issue.record("Full verifySignedPublicCAR (pretty JSON) must not be called by verifyPackage")
+                throw BackupError.verificationFailed("Unexpected full signed public CAR extraction")
+            },
+            verifySpaceArchive: { _, _, _ in
+                Issue.record("Full verifySpaceArchive (pretty JSON) must not be called by verifyPackage")
+                throw BackupError.verificationFailed("Unexpected full Space STAR extraction")
+            }
+        ))
+
+        let onlineReport = try await lightweightOnlyService.verifyPackage(
+            at: publicPackage.packageURL,
+            policy: .onlineCryptographic
+        )
+        #expect(onlineReport.isValid == true)
+        #expect(onlineReport.tier == .cryptographicallyVerified)
+        #expect(onlineReport.carSHA256Matches == true)
+        #expect(onlineReport.recordCount == 2)
+        #expect(onlineReport.issues.isEmpty)
+
+        let offlineReport = try await lightweightOnlyService.verifyPackage(
+            at: publicPackage.packageURL,
+            policy: .offlineStructuralOnly
+        )
+        #expect(offlineReport.isValid == true)
+        #expect(offlineReport.tier == .structurallyVerifiedOffline)
+        #expect(offlineReport.carSHA256Matches == true)
+        #expect(offlineReport.recordCount == 2)
+        #expect(offlineReport.issues.isEmpty)
+
+        let spaceReport = try await lightweightOnlyService.verifyPackage(at: spacePackage.packageURL)
+        #expect(spaceReport.isValid == true)
+        #expect(spaceReport.tier == .cryptographicallyVerified)
+        #expect(spaceReport.carSHA256Matches == true)
+        #expect(spaceReport.recordCount == 2)
+        #expect(spaceReport.issues.isEmpty)
+
+        // Direct lightweight metadata verifier checks
+        let publicMeta = try BackupService.verifySignedPublicCARMetadata(
+            data: publicFixture.carData,
+            expectedDID: Self.aliceDID,
+            signingKey: publicFixture.resolvedSigningKey
+        )
+        #expect(publicMeta.recordCount == 2)
+        #expect(publicMeta.commitCID == publicFixture.commitCID.string)
+        #expect(publicMeta.collectionCounts == [
+            "app.bsky.actor.profile": 1,
+            "app.bsky.feed.post": 1,
+        ])
+
+        let spaceMeta = try BackupService.verifySpaceSTARMetadata(
+            data: spaceFixture.archive,
+            space: spaceFixture.spaceRef,
+            repoDID: Self.aliceDID
+        )
+        #expect(spaceMeta.recordCount == 2)
+        #expect(spaceMeta.commitRev == TestCARFixtureHelper.revision)
+    }
+
+    @Test("Canceling verifyPackage stops promptly and propagates CancellationError")
+    func testVerifyPackageCooperativeCancellation() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveCancelVerifyTests")
+        defer { try? FileManager.default.removeItem(at: rootDir) }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let createService = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+        let package = try await createService.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+
+        // 1. Pre-canceled task propagates CancellationError immediately
+        let preCanceledTask = Task {
+            try await createService.verifyPackage(at: package.packageURL, policy: .offlineStructuralOnly)
+        }
+        preCanceledTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await preCanceledTask.value
+        }
+
+        // 2. Mid-flight cancellation during online verification propagates CancellationError (not swallowed as report issue)
+        let (resolverEnteredStream, resolverEnteredContinuation) = AsyncStream<Void>.makeStream()
+        let suspendingService = BackupService(operations: .init(
+            resolveAtprotoSigningKey: { _ in
+                resolverEnteredContinuation.yield(())
+                resolverEnteredContinuation.finish()
+                try await Task.sleep(nanoseconds: 10_000_000_000)
+                return fixture.resolvedSigningKey
+            }
+        ))
+
+        let verifyTask = Task {
+            try await suspendingService.verifyPackage(at: package.packageURL, policy: .onlineCryptographic)
+        }
+        for await _ in resolverEnteredStream {
+            break
+        }
+        verifyTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await verifyTask.value
+        }
     }
 
     // MARK: - Async Offloading, Cancellation & Browser Cache Parity
