@@ -1137,7 +1137,7 @@ struct DriveArchiveSheet: View {
                 restoredFiles = true
                 success = "Your files and version history are now in On My Mac. Deleted items are in Trash."
             case .repository(let package):
-                store.reload()
+                await store.reload()
                 output = package.packageURL
                 success = "The verified repository is available in Backups on this Mac."
             }
