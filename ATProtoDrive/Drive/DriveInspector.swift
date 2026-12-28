@@ -189,7 +189,7 @@ struct DriveInspector: View {
                         batchActionButton(
                             model.selectedAreStarred ? "Unstar" : "Star",
                             systemImage: model.selectedAreStarred ? "star.slash" : "star.fill",
-                            tint: model.selectedAreStarred ? .secondary : Color.driveStarGold
+                            tint: model.selectedAreStarred ? .secondary : DriveTheme.starGold
                         ) {
                             model.toggleStars()
                         }
@@ -327,7 +327,7 @@ struct DriveItemDetails: View {
                     Text(item.name).font(.headline).textSelection(.enabled)
                         .lineLimit(3).truncationMode(.middle).help(item.name)
                 }
-                Text(item.typeLabel).foregroundStyle(.secondary).lineLimit(2)
+                Text(model.catalogIndex.typeLabel(for: item)).foregroundStyle(.secondary).lineLimit(2)
             }
             Spacer(minLength: 0)
             if !model.readOnly && !trash {
@@ -336,7 +336,7 @@ struct DriveItemDetails: View {
                 } label: {
                     Image(systemName: item.starred ? "star.fill" : "star")
                         .font(.title3)
-                        .foregroundStyle(item.starred ? Color.driveStarGold : Color.secondary)
+                        .foregroundStyle(item.starred ? DriveTheme.starGold : Color.secondary)
                         .frame(width: 24, height: 28)
                 }
                 .buttonStyle(.plain)
@@ -384,10 +384,9 @@ struct DriveItemDetails: View {
         Divider()
         VStack(spacing: 10) {
             if item.isFolder {
-                let children = model.catalog.items.values.filter { $0.parent == item.id && $0.trashedAt == nil }
-                let summary = DriveInspectorSummary(children)
-                DriveInfoRow("Files", summary.files.formatted())
-                DriveInfoRow("Folders", summary.folders.formatted())
+                let counts = model.catalogIndex.counts(in: item.id)
+                DriveInfoRow("Files", counts.files.formatted())
+                DriveInfoRow("Folders", counts.folders.formatted())
             } else {
                 DriveInfoRow("Current size", item.displaySize)
                 if !model.readOnly && !trash {
@@ -506,8 +505,8 @@ struct DriveItemDetails: View {
 
     @ViewBuilder
     private var ancestorBreadcrumbs: some View {
-        let ancestors = model.catalog.ancestors(of: item)
         if let openAncestor {
+            let ancestors = model.catalogIndex.ancestors(of: item)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 4) {
                     Button(title) {
@@ -528,7 +527,8 @@ struct DriveItemDetails: View {
                 }
             }
         } else {
-            Text(([title] + ancestors.map(\.name)).joined(separator: "  ›  "))
+            let parentPath = model.catalogIndex.parentLocationPath(for: item)
+            Text(parentPath.isEmpty ? title : "\(title)  ›  \(parentPath)")
                 .textSelection(.enabled)
         }
     }

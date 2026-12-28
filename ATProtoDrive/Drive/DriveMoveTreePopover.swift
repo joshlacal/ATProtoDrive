@@ -25,12 +25,33 @@ struct DriveMoveTreeRow: Identifiable, Sendable, Hashable {
 
 /// Result of constructing the valid folder tree for a given selection.
 struct DriveMoveTreeBuild: Sendable {
+    let token = UUID()
     let root: DriveMoveTreeNode?
     let conflictingName: String?
     let selectableCount: Int
 
-    static func build(in catalog: DriveCatalog, selection: Set<UUID>, rootName: String) -> Self {
-        guard let sources = try? catalog.roots(of: selection), !sources.contains(where: catalog.isTrashed) else {
+    static func build(
+        in catalog: DriveCatalog,
+        index: DriveCatalogIndex? = nil,
+        selection: Set<UUID>,
+        rootName: String
+    ) -> Self {
+        guard !selection.isEmpty else {
+            return Self(root: nil, conflictingName: nil, selectableCount: 0)
+        }
+        let resolvedIndex = index ?? DriveCatalogIndex(catalog: catalog)
+        var sources: [DriveItem] = []
+        sources.reserveCapacity(selection.count)
+        for id in selection {
+            guard let item = catalog.items[id] else {
+                return Self(root: nil, conflictingName: nil, selectableCount: 0)
+            }
+            if !resolvedIndex.ancestors(of: item).contains(where: { selection.contains($0.id) }) {
+                sources.append(item)
+            }
+        }
+        sources.sort { $0.id.uuidString < $1.id.uuidString }
+        guard !sources.isEmpty, !sources.contains(where: { resolvedIndex.isTrashed($0) }) else {
             return Self(root: nil, conflictingName: nil, selectableCount: 0)
         }
         var names = Set<String>()
@@ -42,26 +63,15 @@ struct DriveMoveTreeBuild: Sendable {
         let parents = Set(sources.map(\.parent))
         let singleLocation = parents.count == 1
 
-        // Collect all active, non-trashed folders that are neither selected nor inside a selected folder.
-        var childrenByParent: [UUID?: [DriveItem]] = [:]
-        for item in catalog.items.values {
-            guard item.isFolder, item.trashedAt == nil, !selection.contains(item.id) else { continue }
-            let ancestors = catalog.ancestors(of: item)
-            guard !ancestors.contains(where: { $0.trashedAt != nil || selection.contains($0.id) }) else { continue }
-            childrenByParent[item.parent, default: []].append(item)
-        }
-
-        for key in childrenByParent.keys {
-            childrenByParent[key]?.sort { lhs, rhs in
-                let order = lhs.name.localizedStandardCompare(rhs.name)
-                return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
-            }
-        }
-
         var selectableTotal = 0
         func makeChildren(of parentID: UUID?, parentPath: String, depth: Int) -> [DriveMoveTreeNode] {
-            guard let list = childrenByParent[parentID] else { return [] }
-            return list.map { folder in
+            let folders = resolvedIndex.folderChildren(of: parentID)
+                .filter { !selection.contains($0.id) }
+                .sorted { lhs, rhs in
+                    let order = lhs.name.localizedStandardCompare(rhs.name)
+                    return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
+                }
+            return folders.map { folder in
                 let path = parentPath.isEmpty ? folder.name : "\(parentPath)/\(folder.name)"
                 let canSelect = !(singleLocation && parents.contains(folder.id))
                 if canSelect { selectableTotal += 1 }
@@ -156,6 +166,8 @@ struct DriveMoveTreePopover: View {
     @State private var filter = ""
     @State private var build: DriveMoveTreeBuild?
     @State private var expanded: Set<String> = [DriveMoveTreeNode.rootID]
+    @State private var visibleRows: [DriveMoveTreeRow] = []
+    @State private var visibleRowsKey: VisibleRowsKey?
     @State private var highlightedID: String?
     @FocusState private var filterFocused: Bool
 
@@ -164,23 +176,20 @@ struct DriveMoveTreePopover: View {
         let selection: Set<UUID>
     }
 
+    private struct VisibleRowsKey: Equatable {
+        let buildToken: UUID
+        let expanded: Set<String>
+        let filter: String
+    }
+
     private var rootName: String {
         if model.account != nil { return "My Drive" }
         return model.library.isSample ? "On My Mac · Sample" : "On My Mac"
     }
 
-    private var visibleRows: [DriveMoveTreeRow] {
-        build?.flattenedVisible(expanded: expanded, filter: filter) ?? []
-    }
-
-    private var highlightedRow: DriveMoveTreeRow? {
-        guard let highlightedID else { return nil }
-        return visibleRows.first(where: { $0.id == highlightedID })
-    }
-
     var body: some View {
         let rows = visibleRows
-        let activeRow = highlightedRow
+        let activeRow = highlightedID.flatMap { id in rows.first(where: { $0.id == id }) }
         let canConfirm = activeRow?.node.isSelectable == true && model.busy == nil
 
         VStack(alignment: .leading, spacing: 0) {
@@ -336,30 +345,54 @@ struct DriveMoveTreePopover: View {
         }
         .task(id: SourceKey(revision: model.catalog.revision, selection: selection)) {
             let catalog = model.catalog
+            let index = model.catalogIndex
             let ids = selection
             let rootTitle = rootName
             let currentFolder = model.query.folder
             let built = await Task.detached(priority: .userInitiated) {
-                DriveMoveTreeBuild.build(in: catalog, selection: ids, rootName: rootTitle)
+                DriveMoveTreeBuild.build(in: catalog, index: index, selection: ids, rootName: rootTitle)
             }.value
             guard !Task.isCancelled else { return }
             build = built
             var initialExpanded: Set<String> = [DriveMoveTreeNode.rootID]
             if let currentFolder, let folderItem = catalog.items[currentFolder] {
-                for ancestor in catalog.ancestors(of: folderItem) {
+                for ancestor in index.ancestors(of: folderItem) {
                     initialExpanded.insert(ancestor.id.uuidString)
                 }
                 initialExpanded.insert(currentFolder.uuidString)
             }
             expanded = initialExpanded
-            let visible = built.flattenedVisible(expanded: initialExpanded, filter: filter)
-            highlightedID = visible.first(where: { $0.node.isSelectable })?.id
+            updateVisibleRows(for: built, expanded: initialExpanded, filter: filter, preservingHighlight: false)
         }
         .onChange(of: filter) {
-            let visible = visibleRows
-            if let current = highlightedID, visible.contains(where: { $0.id == current }) { return }
-            highlightedID = visible.first(where: { $0.node.isSelectable })?.id
+            updateVisibleRows(for: build, expanded: expanded, filter: filter, preservingHighlight: true)
         }
+        .onChange(of: expanded) {
+            updateVisibleRows(for: build, expanded: expanded, filter: filter, preservingHighlight: true)
+        }
+    }
+
+    private func updateVisibleRows(
+        for built: DriveMoveTreeBuild?,
+        expanded: Set<String>,
+        filter: String,
+        preservingHighlight: Bool
+    ) {
+        guard let built else {
+            visibleRowsKey = nil
+            visibleRows = []
+            highlightedID = nil
+            return
+        }
+        let key = VisibleRowsKey(buildToken: built.token, expanded: expanded, filter: filter)
+        guard visibleRowsKey != key else { return }
+        visibleRowsKey = key
+        let rows = built.flattenedVisible(expanded: expanded, filter: filter)
+        visibleRows = rows
+        if preservingHighlight, let current = highlightedID, rows.contains(where: { $0.id == current }) {
+            return
+        }
+        highlightedID = rows.first(where: { $0.node.isSelectable })?.id
     }
 
     private func treeRow(_ row: DriveMoveTreeRow) -> some View {
@@ -372,7 +405,7 @@ struct DriveMoveTreePopover: View {
                 } label: {
                     Image(systemName: row.isExpanded ? "chevron.down" : "chevron.right")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(isHighlighted ? Color.white.opacity(0.85) : Color.secondary)
+                        .foregroundStyle(isHighlighted ? DriveTheme.onAccentSecondaryForeground : Color.secondary)
                         .frame(width: 14, height: 18)
                 }
                 .buttonStyle(.plain)
@@ -384,8 +417,8 @@ struct DriveMoveTreePopover: View {
                 .font(.callout)
                 .foregroundStyle(
                     isHighlighted
-                        ? AnyShapeStyle(Color.white)
-                        : (isRoot ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.cyan.gradient))
+                        ? AnyShapeStyle(DriveTheme.onAccentForeground)
+                        : (isRoot ? AnyShapeStyle(DriveTheme.systemAccent) : AnyShapeStyle(DriveTheme.folderCyanGradient))
                 )
                 .frame(width: 16)
 
@@ -394,7 +427,7 @@ struct DriveMoveTreePopover: View {
                 .fontWeight(isHighlighted ? .medium : .regular)
                 .foregroundStyle(
                     isHighlighted
-                        ? Color.white
+                        ? DriveTheme.onAccentForeground
                         : (row.node.isSelectable ? Color.primary : Color.secondary)
                 )
                 .lineLimit(1)
@@ -405,7 +438,7 @@ struct DriveMoveTreePopover: View {
             if !row.node.isSelectable {
                 Text("Current")
                     .font(.caption2)
-                    .foregroundStyle(isHighlighted ? Color.white.opacity(0.75) : Color.secondary)
+                    .foregroundStyle(isHighlighted ? DriveTheme.onAccentSecondaryForeground : Color.secondary)
             }
         }
         .padding(.leading, CGFloat(row.node.depth) * 14 + 4)
@@ -413,7 +446,7 @@ struct DriveMoveTreePopover: View {
         .frame(height: 26)
         .background(
             isHighlighted
-                ? AnyShapeStyle(Color.accentColor)
+                ? AnyShapeStyle(DriveTheme.systemAccent)
                 : AnyShapeStyle(Color.clear),
             in: RoundedRectangle(cornerRadius: 5)
         )
