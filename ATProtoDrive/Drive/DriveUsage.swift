@@ -500,7 +500,7 @@ struct DriveStorageLensView: View {
                 if !item.isFolder && !isTrashed {
                     Button {
                         model.selection = [item.id]
-                        model.quickLook(item)
+                        model.requestQuickLook(item)
                     } label: {
                         Image(systemName: "eye")
                     }

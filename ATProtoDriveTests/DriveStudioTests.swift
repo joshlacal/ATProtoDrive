@@ -148,4 +148,179 @@ struct DriveStudioTests {
         browser.closeStage()
         #expect(browser.stage == nil)
     }
+
+    @MainActor @Test func dirtyDraftGuardsEditQuickLookNewDocumentAndRailSpaceOnActiveItem() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+        let first = try await DriveFiles.text("# Draft", named: "README.md", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let readme = try #require(first.catalog.items.values.first)
+        let second = try await DriveFiles.text("# Notes", named: "NOTES.md", parent: nil, catalog: first.catalog, storage: disk)
+        let notes = try #require(second.selection.first.flatMap { second.catalog.items[$0] })
+
+        let browser = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.requestEdit(readme)
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        guard case .document(let draft) = browser.stage else {
+            Issue.record("Expected inline Document Studio stage")
+            return
+        }
+        draft.text = "# Draft with unsaved changes"
+        #expect(browser.stage?.isDirty == true)
+
+        // Guard edit of another document
+        browser.requestEdit(notes)
+        #expect(browser.pendingStageTransition == .edit(notes))
+        #expect(browser.stage == .document(draft))
+        browser.cancelPendingStageTransition()
+        #expect(browser.pendingStageTransition == nil)
+
+        // Guard Quick Look of another document
+        #expect(browser.requestQuickLook(notes))
+        #expect(browser.pendingStageTransition == .quickLook(notes))
+        #expect(browser.stage == .document(draft))
+        browser.cancelPendingStageTransition()
+
+        // Guard New -> Text Document…
+        browser.requestNewTextDocument()
+        #expect(browser.pendingStageTransition == .newTextDocument)
+        #expect(browser.stage == .document(draft))
+        browser.cancelPendingStageTransition()
+
+        // Guard pressing Space on the currently edited active item
+        browser.requestRailSpace(readme)
+        #expect(browser.pendingStageTransition == .railSpace(readme))
+        #expect(browser.stage == .document(draft))
+
+        // Discarding completes the pending Quick-Preview transition
+        browser.discardAndContinuePendingStageTransition()
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(browser.pendingStageTransition == nil)
+        #expect(browser.stage == .quickPreview(readme))
+        browser.closeStage()
+    }
+
+    @MainActor @Test func saveAndContinuePersistsDraftBeforeCompletingStageTransition() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+        let first = try await DriveFiles.text("# Draft", named: "README.md", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let readme = try #require(first.catalog.items.values.first)
+        let second = try await DriveFiles.text("# Notes", named: "NOTES.md", parent: nil, catalog: first.catalog, storage: disk)
+        let notes = try #require(second.selection.first.flatMap { second.catalog.items[$0] })
+
+        let browser = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.requestEdit(readme)
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .document(let draft) = browser.stage else {
+            Issue.record("Expected Document Studio stage for README.md")
+            return
+        }
+        draft.text = "# Saved before switching"
+        browser.requestEdit(notes)
+        #expect(browser.pendingStageTransition == .edit(notes))
+
+        browser.saveAndContinuePendingStageTransition()
+        while (browser.busy != nil || browser.stage?.itemID != notes.id) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(browser.pendingStageTransition == nil)
+        #expect(browser.stage?.itemID == notes.id)
+        #expect(browser.catalog.items[readme.id]?.versions.count == 2)
+        browser.closeStage()
+    }
+
+    @MainActor @Test func requestNewTextDocumentReplacesCleanEditorStageImmediately() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+        let seeded = try await DriveFiles.text("# Clean", named: "README.md", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let readme = try #require(seeded.catalog.items.values.first)
+
+        let browser = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.requestEdit(readme)
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(browser.stage?.isDirty == false)
+
+        browser.requestNewTextDocument()
+        #expect(browser.pendingStageTransition == nil)
+        guard case .document(let newDraft) = browser.stage else {
+            Issue.record("Expected fresh untitled Document Studio stage")
+            return
+        }
+        #expect(newDraft.item == nil)
+        #expect(newDraft.text.isEmpty)
+        browser.closeStage()
+    }
+
+    @MainActor @Test func dirtyDraftInterceptsSidebarSourceSwitchViaBrowserSession() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+        let seeded = try await DriveFiles.text("# Draft", named: "README.md", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let readme = try #require(seeded.catalog.items.values.first)
+
+        let session = BrowserSession(selectedSource: .global(.localDrive))
+        let browser = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        browser.onSwitchSource = { [weak session] nextSource in
+            session?.selectSource(nextSource)
+        }
+        session.sourceChangeGuard = BrowserSession.SourceChangeGuard(ownerID: browser.windowID) { [weak browser] nextSource in
+            guard let browser else { return true }
+            return browser.requestSourceSwitch(to: nextSource)
+        }
+
+        await browser.load()
+        browser.requestEdit(readme)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .document(let draft) = browser.stage else {
+            Issue.record("Expected Document Studio stage")
+            return
+        }
+        draft.text = "# Unsaved before sidebar switch"
+
+        // Switching sidebar source is intercepted while dirty
+        session.selectSource(.global(.recovery))
+        #expect(session.selectedSource == .global(.localDrive))
+        #expect(browser.pendingStageTransition == .switchSource(.global(.recovery)))
+        #expect(browser.stage == .document(draft))
+
+        // Cancelling keeps both the source and dirty draft intact
+        browser.cancelPendingStageTransition()
+        #expect(session.selectedSource == .global(.localDrive))
+        #expect(browser.stage == .document(draft))
+
+        // Confirming discard closes the stage and completes the source switch
+        session.selectSource(.global(.recovery))
+        browser.discardAndContinuePendingStageTransition()
+        #expect(browser.stage == nil)
+        #expect(browser.pendingStageTransition == nil)
+        #expect(session.selectedSource == .global(.recovery))
+    }
 }

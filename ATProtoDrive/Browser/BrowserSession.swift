@@ -65,8 +65,15 @@ public final class BrowserSession {
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]
+    @MainActor
+    struct SourceChangeGuard {
+        let ownerID: UUID
+        let shouldAllow: @MainActor (BrowserSource?) -> Bool
+    }
+
     var isLocationPickerPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
+    var sourceChangeGuard: SourceChangeGuard?
     public var isInspectorPresented: Bool {
         didSet {
             if !isInspectorPresented {
@@ -275,6 +282,9 @@ public final class BrowserSession {
 
     public func selectSource(_ source: BrowserSource?) {
         guard selectedSource != source else { return }
+        if let sourceChangeGuard, !sourceChangeGuard.shouldAllow(source) {
+            return
+        }
         publicFilePreview.dismiss()
         clearInspectorChecks()
         inspectedSpaceRecord = nil
