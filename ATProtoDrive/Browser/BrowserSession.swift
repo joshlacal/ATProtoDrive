@@ -83,6 +83,7 @@ public final class BrowserSession {
     }
 
     var isLocationPickerPresented = false
+    public var isAddAccountSheetPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
     var navigationGuard: NavigationGuard?
     var activeDriveLens: DriveWorkspaceLens?
@@ -269,6 +270,10 @@ public final class BrowserSession {
     /// Keep local folder history across jumps, but never revive an account
     /// or a public repository from another source's navigation stack.
     func goToLocation(_ source: BrowserSource) {
+        if source == .global(.addAccount) {
+            isAddAccountSheetPresented = true
+            return
+        }
         if let current = selectedSource, current.isDrive, source.isDrive,
            (current == source || (current.isLocalDrive && source.isLocalDrive)) {
             let target = BrowserPath(source: source)
