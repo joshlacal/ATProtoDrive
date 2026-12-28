@@ -1,3 +1,4 @@
+import FileProvider
 import Foundation
 import XCTest
 @testable import ATProtoDrive
@@ -118,6 +119,74 @@ final class DriveScaleTests: XCTestCase {
         """
         let attachment = XCTAttachment(string: report)
         attachment.name = "Drive transfer \(full ? "full" : "smoke")"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    func testLargeCatalogMultiPageWorkingSetEnumeration() async throws {
+        let scale = ProcessInfo.processInfo.environment["ATPROTODRIVE_SCALE"]
+        let full = scale == "full"
+        let folderCount = full ? 1_000 : 250
+        let filesPerFolder = 4
+        let expectedTotal = folderCount * (1 + filesPerFolder)
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        var catalog = DriveCatalog()
+        let empty = DriveVersion(size: 0, blocks: [])
+        var folderIDs: [UUID] = []
+        folderIDs.reserveCapacity(folderCount)
+        for f in 0..<folderCount {
+            let folderID = try catalog.createFolder(named: "Folder-\(f)", parent: nil)
+            folderIDs.append(folderID)
+            for i in 0..<filesPerFolder {
+                try catalog.insert(DriveItem(parent: folderID, name: "File-\(f)-\(i).txt", kind: .file, versions: [empty]))
+            }
+        }
+        _ = try await dir.disk.save(catalog)
+
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let stateStore = DriveDomainStateStore(domainID: "scale-local-drive", root: stateRoot)
+        let engine = DriveFileProviderEngine(
+            domainID: "scale-local-drive",
+            displayName: "Scale Test",
+            backend: .local(disk: dir.disk),
+            stateStore: stateStore,
+            configStore: configStore
+        )
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        var enumerated: [DriveFileProviderItem] = []
+        enumerated.reserveCapacity(expectedTotal)
+        var offset = 0
+        var pageCount = 0
+        while true {
+            let page = try await engine.enumerateItems(container: .workingSet, pageOffset: offset, pageSize: 200)
+            pageCount += 1
+            enumerated.append(contentsOf: page.items.compactMap { $0 as? DriveFileProviderItem })
+            guard let next = page.nextOffset else { break }
+            offset = next
+        }
+        let elapsed = start.duration(to: clock.now)
+
+        XCTAssertEqual(enumerated.count, expectedTotal)
+        XCTAssertGreaterThan(pageCount, 1)
+
+        let folderSet = Set(folderIDs)
+        var checkedFolders = 0
+        for item in enumerated where folderSet.contains(item.driveItemID) {
+            XCTAssertEqual(item.childItemCount?.intValue, filesPerFolder)
+            checkedFolders += 1
+        }
+        XCTAssertEqual(checkedFolders, folderCount)
+        XCTAssertLessThan(elapsed, .seconds(full ? 30 : 10))
+
+        let report = "Enumerated \(expectedTotal) items (\(folderCount) folders) across \(pageCount) pages in \(elapsed)"
+        let attachment = XCTAttachment(string: report)
+        attachment.name = "Working set multi-page enumeration"
         attachment.lifetime = .keepAlways
         add(attachment)
     }

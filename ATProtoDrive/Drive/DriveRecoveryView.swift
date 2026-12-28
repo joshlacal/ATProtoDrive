@@ -132,7 +132,7 @@ struct DriveRecoveryView: View {
             }
         }
         .navigationTitle("Backups")
-        .task { store.reload() }
+        .task { await store.reload() }
         .task(id: library.backupGeneration) {
             do {
                 backups = try await library.backups.list()
