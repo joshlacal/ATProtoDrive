@@ -385,8 +385,10 @@ public struct ContentBrowserView: View {
             }
         }
         .sheet(isPresented: $session.isAddAccountSheetPresented) {
-            AddAccountView()
-                .environment(accountStore)
+            AddAccountView { did, destination in
+                session.goToLocation(.account(did: did, destination: destination))
+            }
+            .environment(accountStore)
         }
         .sheet(isPresented: $session.isOpenPublicRepositorySheetPresented) {
             OpenPublicRepositorySheet(

@@ -179,13 +179,13 @@ private struct DrivePersonalView: View {
                 DriveWorkspace(session: session, refreshToken: refreshToken, storage: storage, library: library,
                                queue: queue, account: account)
             } else if let problem {
-                ContentUnavailableView {
-                    Label("Cannot Open My Drive", systemImage: "icloud.slash")
-                } description: {
-                    Text(problem)
-                } actions: {
-                    Button("Try Again") { retries += 1 }
-                }
+                DriveUnavailableView(
+                    title: "Cannot Open My Drive",
+                    error: problem,
+                    account: account,
+                    session: session,
+                    onRetry: { retries += 1 }
+                )
             } else {
                 ProgressView("Opening My Drive…").frame(maxWidth: .infinity, maxHeight: .infinity)
             }

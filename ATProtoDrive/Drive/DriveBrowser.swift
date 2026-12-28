@@ -146,7 +146,9 @@ enum DriveDialog: Identifiable {
     case group(Set<UUID>, parent: UUID?)
     case goToFolder
     case compare(DriveItem)
-    case share, backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, encryption
+    case share, shareFolder(DriveItem), manageSharedFolder(DriveItem), sharingIdentitySetup
+    case safetyNumber(did: String, handle: String?, localKey: DriveSharingPublicKey, remoteKey: DriveSharingPublicKey)
+    case backup, backupSelection(DriveCatalog), recover, openBackup(DriveItem), offline, encryption
     case finderUpdate(DriveFinderUpdate), repair
     var id: String {
         switch self {
@@ -159,6 +161,10 @@ enum DriveDialog: Identifiable {
         case .goToFolder: "goToFolder"
         case .compare: "compare"
         case .share: "share"
+        case .shareFolder(let item): "shareFolder-\(item.id.uuidString)"
+        case .manageSharedFolder(let item): "manageSharedFolder-\(item.id.uuidString)"
+        case .sharingIdentitySetup: "sharingIdentitySetup"
+        case .safetyNumber(let did, _, _, _): "safetyNumber-\(did)"
         case .offline: "offline"
         case .encryption: "encryption"
         case .backup: "backup"
@@ -972,6 +978,23 @@ final class DriveBrowser {
         if let error = error as? URLError { return error.localizedDescription }
         if let error = error as? BackupError { return error.localizedDescription }
         if let error = error as? SpaceAdminError { return error.localizedDescription }
+
+        let detail = ((error as? any LocalizedError)?.errorDescription ?? error.localizedDescription)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = detail.lowercased()
+        if lower.contains("atproto_kem") || lower.contains("kem key") || lower.contains("kem") {
+            return detail.isEmpty
+                ? "My Drive requires an #atproto_kem key in your account’s DID document."
+                : "My Drive requires an #atproto_kem key in your account’s DID document. (\(detail))"
+        }
+        if lower.contains("atproto_space_host") || lower.contains("space_host") || lower.contains("space host") {
+            return detail.isEmpty
+                ? "My Drive requires an #atproto_space_host service in your account’s DID document."
+                : "My Drive requires an #atproto_space_host service in your account’s DID document. (\(detail))"
+        }
+        if !detail.isEmpty {
+            return "\(DriveError.unsupportedServer.localizedDescription) (\(detail))"
+        }
         return DriveError.unsupportedServer.localizedDescription
     }
 

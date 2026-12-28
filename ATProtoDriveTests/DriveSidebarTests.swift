@@ -17,6 +17,28 @@ struct DriveSidebarTests {
         #expect(defaultRows.contains { $0.source == .global(.localActivity) })
     }
 
+    @Test("account destinations split into primary drive rows and Protocol & Diagnostics")
+    func accountDestinationGrouping() {
+        let primary = AccountDestination.allCases.filter { DriveSidebarProjection.accountGroup(for: $0) == .primary }
+        let diagnostics = AccountDestination.allCases.filter { DriveSidebarProjection.accountGroup(for: $0) == .protocolAndDiagnostics }
+
+        #expect(Set(primary) == [.drive, .sharedDrive, .teamDrives, .backups, .activity])
+        #expect(Set(diagnostics) == [.overview, .publicRecords, .publicBlobs, .spaces, .privateAppState, .serverAndAccount])
+        #expect(diagnostics.count == 6)
+        #expect(DriveSidebarProjection.isDiagnosticDestination(.serverAndAccount) == true)
+        #expect(DriveSidebarProjection.isDiagnosticDestination(.drive) == false)
+    }
+
+    @MainActor
+    @Test("goToLocation(.global(.addAccount)) opens the sign-in sheet directly without replacing selectedSource")
+    func addAccountOpensSheetDirectly() {
+        let session = BrowserSession(selectedSource: .global(.localDrive))
+        #expect(session.isAddAccountSheetPresented == false)
+        session.goToLocation(.global(.addAccount))
+        #expect(session.isAddAccountSheetPresented == true)
+        #expect(session.selectedSource == .global(.localDrive))
+    }
+
     @Test("default sidebar renders 10 or fewer rows for one account and hides developer destinations")
     func defaultAccountDestinations() {
         let did = ResolvedRepository.fixture.did
