@@ -153,6 +153,9 @@ struct ATProtoDriveApp: App {
     init() {
         let env = ProcessInfo.processInfo.environment
         let isTesting = env["XCTestConfigurationFilePath"] != nil || env["XCTestSessionIdentifier"] != nil
+        if !isTesting {
+            BlobPayloadService.sweepStalePreviewDirectories()
+        }
 
         #if DEBUG
         let driveSample = env["ATPROTODRIVE_FIXTURE_MODE"] == "drive"
