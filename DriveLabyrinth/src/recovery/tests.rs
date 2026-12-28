@@ -37,7 +37,7 @@ fn archive(code: &[u8], value: Value, block: &[u8]) -> Vec<u8> {
         .chain(index.chunks(MAX_FRAME).map(|bytes| (2, bytes)))
         .chain([(3, block), (4, b"complete".as_slice())]);
     for (i, (kind, bytes)) in frames.enumerate() {
-        let frame = transform(false, code, &header, i as u64, kind, bytes).unwrap();
+        let frame = crate::transform(false, code, &header, i as u64, kind, bytes).unwrap();
         output.extend_from_slice(&(frame.len() as u32).to_be_bytes());
         output.extend_from_slice(&frame);
     }
@@ -253,20 +253,15 @@ fn preflight_free_space_check_rejects_before_creating_staging_dir() {
     fs::write(&input, &bytes).unwrap();
 
     let file = File::open(&input).unwrap();
-    let mut reader = Reader {
-        file,
-        header: [0; HEADER_LEN],
-        code,
-        ordinal: 0,
-    };
-    let plan = reader.verify().unwrap();
+    let mut reader = Reader::new(file, code);
+    let plan = reader.read_plan().unwrap();
 
     // Available space is 1 byte short of expanded_bytes + headroom.
     let short_space = plan.summary.bytes + FREE_SPACE_HEADROOM_BYTES - 1;
     let err = reader
-        .extract_with_limits(
+        .stream_and_finish(
             &plan,
-            &output,
+            Some(&output),
             MAX_EXPANDED_BYTES,
             EXPANSION_BASELINE_BYTES,
             MAX_EXPANSION_FACTOR,
@@ -292,19 +287,14 @@ fn write_loop_byte_accounting_aborts_and_cleans_up_staging_dir() {
     fs::write(&input, &bytes).unwrap();
 
     let file = File::open(&input).unwrap();
-    let mut reader = Reader {
-        file,
-        header: [0; HEADER_LEN],
-        code,
-        ordinal: 0,
-    };
-    let mut plan = reader.verify().unwrap();
+    let mut reader = Reader::new(file, code);
+    let mut plan = reader.read_plan().unwrap();
     // Simulate a runtime mismatch where summary.bytes is smaller than actual block bytes.
     plan.summary.bytes = 3;
     let err = reader
-        .extract_with_limits(
+        .stream_and_finish(
             &plan,
-            &output,
+            Some(&output),
             MAX_EXPANDED_BYTES,
             EXPANSION_BASELINE_BYTES,
             MAX_EXPANSION_FACTOR,
@@ -314,6 +304,138 @@ fn write_loop_byte_accounting_aborts_and_cleans_up_staging_dir() {
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(err.to_string().contains("maximum expanded output limit"));
+    assert!(!output.exists());
+    assert_eq!(root.path().read_dir().unwrap().count(), 1);
+}
+
+fn archive_blocks(code: &[u8], value: Value, blocks: &[&[u8]]) -> Vec<u8> {
+    let mut header = [0; HEADER_LEN];
+    header[..8].copy_from_slice(MAGIC);
+    let mut output = header.to_vec();
+    let index = serde_json::to_vec(&value).unwrap();
+    let desc = json!({"kind":"drive", "indexLength":index.len()}).to_string();
+    let mut sorted: Vec<([u8; 32], &[u8])> = blocks
+        .iter()
+        .map(|&b| (<[u8; 32]>::from(Sha256::digest(b)), b))
+        .collect();
+    sorted.sort_by_key(|(d, _)| *d);
+    let frames = std::iter::once((1u8, desc.as_bytes()))
+        .chain(index.chunks(MAX_FRAME).map(|bytes| (2u8, bytes)))
+        .chain(sorted.into_iter().map(|(_, b)| (3u8, b)))
+        .chain(std::iter::once((4u8, b"complete".as_slice())));
+    for (i, (kind, bytes)) in frames.enumerate() {
+        let frame = crate::transform(false, code, &header, i as u64, kind, bytes).unwrap();
+        output.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+        output.extend_from_slice(&frame);
+    }
+    output
+}
+
+#[test]
+fn single_pass_extract_decrypts_each_unique_block_once_across_deduped_files() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("dedup.atdlock");
+    let output = root.path().join("out");
+    let code = crate::code().unwrap();
+    let code = code.as_bytes();
+
+    let b1 = vec![0xAAu8; BLOCK];
+    let b2 = vec![0xBBu8; 17];
+    let d1 = format!("{:x}", Sha256::digest(&b1));
+    let d2 = format!("{:x}", Sha256::digest(&b2));
+    let catalog = json!({
+        "schema": 1, "revision": 1,
+        "items": [
+            {
+                "name": "file1.bin", "kind": "file", "modified": 0,
+                "id": Uuid::from_u128(100),
+                "versions": [{
+                    "date": 0, "size": BLOCK * 2 + 17, "id": Uuid::from_u128(101),
+                    "blocks": [d1, d1, d2]
+                }]
+            },
+            {
+                "name": "file2.bin", "kind": "file", "modified": 0,
+                "id": Uuid::from_u128(102),
+                "versions": [{
+                    "date": 0, "size": BLOCK + 17, "id": Uuid::from_u128(103),
+                    "blocks": [d1, d2]
+                }]
+            }
+        ]
+    });
+
+    let bytes = archive_blocks(code, catalog, &[&b1, &b2]);
+    fs::write(&input, &bytes).unwrap();
+
+    let file = File::open(&input).unwrap();
+    let mut reader = Reader::new(file, code);
+    let plan = reader.read_plan().unwrap();
+    assert_eq!(plan.parts.len(), 2);
+    reader
+        .stream_and_finish(
+            &plan,
+            Some(&output),
+            MAX_EXPANDED_BYTES,
+            EXPANSION_BASELINE_BYTES,
+            MAX_EXPANSION_FACTOR,
+            FREE_SPACE_HEADROOM_BYTES,
+            available_disk_space,
+        )
+        .unwrap();
+    // Each unique block must be decrypted exactly once despite 5 total references.
+    assert_eq!(reader.content_frames_decrypted, 2);
+
+    let mut expected1 = Vec::new();
+    expected1.extend_from_slice(&b1);
+    expected1.extend_from_slice(&b1);
+    expected1.extend_from_slice(&b2);
+    let mut expected2 = Vec::new();
+    expected2.extend_from_slice(&b1);
+    expected2.extend_from_slice(&b2);
+    assert_eq!(fs::read(output.join("file1.bin")).unwrap(), expected1);
+    assert_eq!(fs::read(output.join("file2.bin")).unwrap(), expected2);
+}
+
+#[test]
+fn single_pass_cleans_up_staging_on_late_tamper_or_missing_complete_marker() {
+    let root = tempfile::tempdir().unwrap();
+    let input = root.path().join("late-fail.atdlock");
+    let output = root.path().join("out");
+    let code = crate::code().unwrap();
+    let code = code.as_bytes();
+
+    let b1 = vec![0x11u8; BLOCK];
+    let b2 = vec![0x22u8; 32];
+    let d1 = format!("{:x}", Sha256::digest(&b1));
+    let d2 = format!("{:x}", Sha256::digest(&b2));
+    let catalog = json!({
+        "schema": 1, "revision": 1,
+        "items": [{
+            "name": "doc.bin", "kind": "file", "modified": 0,
+            "id": Uuid::from_u128(200),
+            "versions": [{
+                "date": 0, "size": BLOCK + 32, "id": Uuid::from_u128(201),
+                "blocks": [d1, d2]
+            }]
+        }]
+    });
+
+    let valid = archive_blocks(code, catalog, &[&b1, &b2]);
+    // 1. Missing "complete" end marker (truncated right before end frame: 4 + 8 + OVERHEAD bytes).
+    let without_complete = &valid[..valid.len() - (4 + 8 + OVERHEAD)];
+    fs::write(&input, without_complete).unwrap();
+    assert!(recover(&input, code, Some(&output)).is_err());
+    assert!(!output.exists());
+    assert_eq!(root.path().read_dir().unwrap().count(), 1);
+
+    // 2. Tampered second content block (after first block was already written to staging).
+    let mut tampered = valid.clone();
+    let end_frame_len = 4 + 8 + OVERHEAD;
+    let second_block_byte = tampered.len() - end_frame_len - 10;
+    tampered[second_block_byte] ^= 0x01;
+    fs::write(&input, &tampered).unwrap();
+    assert!(recover(&input, code, Some(&output)).is_err());
     assert!(!output.exists());
     assert_eq!(root.path().read_dir().unwrap().count(), 1);
 }

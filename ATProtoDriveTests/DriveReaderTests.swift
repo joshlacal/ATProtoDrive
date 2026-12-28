@@ -111,4 +111,101 @@ struct DriveReaderTests {
             try await access.publish(clean, from: folder.disk, to: target, readers: readers) { _ in Issue.record("Stale copy") }
         }
     }
+
+    @Test func resolveRunsConcurrentlyPreservesOrderRejectsDuplicatesAndPropagatesCancellation() async throws {
+        actor LookupTracker {
+            private var active = 0
+            private var peak = 0
+            private var started = 0
+            private var waitTarget = 0
+            private var waitContinuation: CheckedContinuation<Void, Never>?
+
+            func enter() -> Int {
+                started += 1
+                active += 1
+                peak = max(peak, active)
+                if waitTarget > 0, started >= waitTarget, let continuation = waitContinuation {
+                    waitContinuation = nil
+                    waitTarget = 0
+                    continuation.resume()
+                }
+                return started
+            }
+
+            func leave() { active -= 1 }
+            func stats() -> (peak: Int, started: Int) { (peak, started) }
+
+            func waitForStarted(_ target: Int) async {
+                if started >= target { return }
+                waitTarget = target
+                await withCheckedContinuation { continuation in
+                    if started >= target {
+                        continuation.resume()
+                    } else {
+                        waitContinuation = continuation
+                    }
+                }
+            }
+        }
+
+        let mapping: [(entered: String, handle: String, did: String)] = (0..<8).map { index in
+            let pad = String(repeating: Character(UnicodeScalar(97 + index)!), count: 24)
+            return ("@user\(index).test", "user\(index).test", "did:plc:\(pad)")
+        }
+        let didByHandle = Dictionary(uniqueKeysWithValues: mapping.map { ($0.handle, $0.did) })
+        let delayByHandle = Dictionary(uniqueKeysWithValues: mapping.enumerated().map { index, item in
+            // Earlier handles take longer so lookups finish out of order.
+            (item.handle, Duration.milliseconds(10 + (7 - index) * 8))
+        })
+
+        let tracker = LookupTracker()
+        let input = mapping.map(\.entered).joined(separator: ", ")
+        let resolved = try await DriveReaders.resolve(input, owner: Self.owner) { handle in
+            _ = await tracker.enter()
+            do {
+                try await Task.sleep(for: delayByHandle[handle] ?? .milliseconds(10))
+                await tracker.leave()
+                return didByHandle[handle] ?? ""
+            } catch {
+                await tracker.leave()
+                throw error
+            }
+        }
+        let stats = await tracker.stats()
+        #expect(stats.peak > 1)
+        #expect(stats.peak <= DriveBlockRunner.defaultMaxConcurrency)
+        #expect(resolved.people.map(\.entered) == mapping.map(\.entered))
+        #expect(resolved.people.map(\.did) == mapping.map(\.did))
+
+        // Duplicate DIDs resolved from distinct handles still fail with .invalidReaders.
+        await #expect(throws: DriveError.invalidReaders) {
+            try await DriveReaders.resolve("@a.test, @b.test", owner: Self.owner) { _ in Self.first }
+        }
+
+        // Invalid DIDs returned by lookup fail with .invalidReaders.
+        await #expect(throws: DriveError.invalidReaders) {
+            try await DriveReaders.resolve("@a.test, @b.test", owner: Self.owner) { handle in
+                handle == "a.test" ? Self.first : "not-a-did"
+            }
+        }
+
+        // Cancellation propagates promptly and stops queued lookups.
+        let cancelTracker = LookupTracker()
+        let task = Task {
+            try await DriveReaders.resolve(input, owner: Self.owner) { handle in
+                _ = await cancelTracker.enter()
+                try await Task.sleep(for: .seconds(5))
+                return didByHandle[handle] ?? ""
+            }
+        }
+        await cancelTracker.waitForStarted(2)
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected cancellation propagation.
+        }
+        #expect(await cancelTracker.stats().started <= DriveBlockRunner.defaultMaxConcurrency)
+    }
 }

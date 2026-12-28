@@ -550,12 +550,15 @@ dependencies = [
 name = "drive-labyrinth"
 version = "0.1.0"
 dependencies = [
+ "aes",
+ "aes-gcm",
  "labyrinth",
  "rpassword",
  "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "tempfile",
  "uuid",
  "zeroize",
