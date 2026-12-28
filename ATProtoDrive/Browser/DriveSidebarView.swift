@@ -231,7 +231,16 @@ public struct DriveSidebarView: View {
             set: { newSource in
                 guard newSource != session.selectedSource else { return }
                 if let newSource {
-                    session.goToLocation(newSource)
+                    switch newSource {
+                    case .global(.openPublicRepository):
+                        session.presentOmniPalette(intent: .openPublicRepository)
+                    case .global(.openSpace):
+                        session.presentOmniPalette(intent: .openSpace)
+                    case .global(.addAccount):
+                        session.presentOmniPalette(intent: .addAccount)
+                    default:
+                        session.goToLocation(newSource)
+                    }
                 } else {
                     session.selectSource(nil)
                 }
@@ -294,7 +303,7 @@ public struct DriveSidebarView: View {
             VStack(spacing: 0) {
                 Divider()
                 Button {
-                    session.isLocationPickerPresented = true
+                    session.presentOmniPalette()
                 } label: {
                     HStack(spacing: 8) {
                         Label("Go to Location…", systemImage: "arrow.right.circle")

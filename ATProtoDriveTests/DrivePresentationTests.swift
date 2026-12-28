@@ -888,7 +888,7 @@ extension DrivePresentationTests {
             accounts: [.init(did: "did:plc:example", handle: "demo.example")],
             openedRepositories: []
         )
-        let root = BrowserLocationList(rows: locations, current: .global(.localDrive)) { _ in }
+        let root = OmniLocationPaletteView(rows: locations, current: .global(.localDrive)) { _ in }
         let view = NSHostingView(rootView: root)
         let window = NSWindow(contentRect: .init(origin: .zero, size: view.fittingSize),
                               styleMask: [.borderless], backing: .buffered, defer: false)

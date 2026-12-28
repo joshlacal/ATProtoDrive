@@ -267,6 +267,23 @@ private func makeIsolatedTempDirectory(prefix: String = "ATProtoDriveBackupTests
     return dir
 }
 
+private func regularFiles(under root: URL) throws -> [URL] {
+    let enumerator = try #require(
+        FileManager.default.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isRegularFileKey]
+        )
+    )
+    var files: [URL] = []
+    for case let fileURL as URL in enumerator {
+        let values = try fileURL.resourceValues(forKeys: [.isRegularFileKey])
+        if values.isRegularFile == true {
+            files.append(fileURL)
+        }
+    }
+    return files
+}
+
 private enum StubBackupProtocolAction: Sendable {
     case response(statusCode: Int, headers: [String: String], chunks: [Data])
     case hangBeforeResponse(onStarted: @Sendable () -> Void)
@@ -1284,6 +1301,488 @@ struct BackupServiceTests {
         #expect(!expandable.contains("$.text"))
     }
 
+    @Test("BackupSnapshotDiff classifies added, modified, removed, and unchanged records accurately")
+    func snapshotDiffClassifiesRecordsAndFilters() throws {
+        let baseline: [BackupRecordEntry] = [
+            BackupRecordEntry(
+                collection: "app.bsky.actor.profile",
+                rkey: "self",
+                cid: "bafyreia111",
+                prettyJSON: #"{"displayName":"Alice"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "keep1",
+                cid: "bafyreik111",
+                prettyJSON: #"{"text":"Unchanged"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "edit1",
+                cid: "bafyreie111",
+                prettyJSON: #"{"text":"Before"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "drop1",
+                cid: "bafyreid111",
+                prettyJSON: #"{"text":"Removed"}"#
+            ),
+        ]
+
+        let target: [BackupRecordEntry] = [
+            BackupRecordEntry(
+                collection: "app.bsky.actor.profile",
+                rkey: "self",
+                cid: "bafyreia111",
+                prettyJSON: #"{"displayName":"Alice"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "keep1",
+                cid: "bafyreik111",
+                prettyJSON: #"{"text":"Unchanged"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "edit1",
+                cid: "bafyreie222",
+                prettyJSON: #"{"text":"After"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "add1",
+                cid: "bafyreia999",
+                prettyJSON: #"{"text":"Added"}"#
+            ),
+        ]
+
+        let diff = BackupSnapshotDiff.compute(baseline: baseline, target: target)
+        #expect(diff.totalCount == 5)
+        #expect(diff.addedCount == 1)
+        #expect(diff.modifiedCount == 1)
+        #expect(diff.removedCount == 1)
+        #expect(diff.unchangedCount == 2)
+        #expect(diff.changedCount == 3)
+
+        let changed = diff.filtered(collection: nil, deltaFilter: .changed, query: "")
+        #expect(Set(changed.map(\.rkey)) == ["edit1", "add1", "drop1"])
+
+        let addedOnly = diff.filtered(collection: "app.bsky.feed.post", deltaFilter: .added, query: "")
+        #expect(addedOnly.map(\.rkey) == ["add1"])
+
+        let removedOnly = diff.filtered(collection: nil, deltaFilter: .removed, query: "Removed")
+        #expect(removedOnly.map(\.rkey) == ["drop1"])
+        #expect(removedOnly.first?.displayRecord.cid == "bafyreid111")
+    }
+
+    @Test("BackupJSONDiffEngine computes field-level unified diff lines")
+    func jsonUnifiedDiffHighlightsChanges() {
+        let oldJSON = """
+        {
+          "$type": "app.bsky.feed.post",
+          "text": "Original notes",
+          "reply": null
+        }
+        """
+        let newJSON = """
+        {
+          "$type": "app.bsky.feed.post",
+          "text": "Updated notes",
+          "langs": ["en"]
+        }
+        """
+
+        let lines = BackupJSONDiffEngine.unifiedDiff(baselineJSON: oldJSON, targetJSON: newJSON)
+        #expect(lines.contains(where: { $0.kind == .modified && $0.text.contains("Updated notes") }))
+        #expect(lines.contains(where: { $0.kind == .added && $0.text.contains("\"langs\"") }))
+        #expect(lines.contains(where: { $0.kind == .removed && $0.text.contains("\"reply\"") }))
+        #expect(lines.contains(where: { $0.kind == .context && $0.text.contains("\"$type\"") }))
+    }
+
+    @Test("BackupBlobReferenceExtractor extracts referenced ATProto blobs and sizes")
+    func blobReferenceExtractionFindsBlobs() {
+        let json = """
+        {
+          "$type": "app.bsky.feed.post",
+          "embed": {
+            "$type": "app.bsky.embed.images",
+            "images": [
+              {
+                "alt": "Photo",
+                "image": {
+                  "$type": "blob",
+                  "ref": { "$link": "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku" },
+                  "mimeType": "image/jpeg",
+                  "size": 42000
+                }
+              }
+            ]
+          }
+        }
+        """
+        let blobs = BackupBlobReferenceExtractor.extract(from: json)
+        #expect(blobs.count == 1)
+        #expect(blobs.first?.cid == "bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku")
+        #expect(blobs.first?.mimeType == "image/jpeg")
+        #expect(blobs.first?.declaredSize == 42000)
+        #expect(blobs.first?.jsonPointer == "/embed/images/0/image")
+    }
+
+    @Test("BackupSelectionCoordinator cascades tri-state checkbox transitions accurately")
+    func triStateSelectionCoordinatorTransitions() {
+        let members = ["app.bsky.feed.post/1", "app.bsky.feed.post/2", "app.bsky.feed.post/3"]
+        var checked = Set<String>()
+
+        #expect(BackupSelectionCoordinator.selectionState(for: members, checkedIDs: checked) == .off)
+
+        BackupSelectionCoordinator.toggleRecord("app.bsky.feed.post/1", in: &checked)
+        #expect(BackupSelectionCoordinator.selectionState(for: members, checkedIDs: checked) == .mixed)
+
+        // Toggling a mixed group selects all members
+        BackupSelectionCoordinator.toggleGroup(memberIDs: members, in: &checked)
+        #expect(BackupSelectionCoordinator.selectionState(for: members, checkedIDs: checked) == .on)
+        #expect(checked.count == 3)
+
+        // Toggling a fully selected group clears all members
+        BackupSelectionCoordinator.toggleGroup(memberIDs: members, in: &checked)
+        #expect(BackupSelectionCoordinator.selectionState(for: members, checkedIDs: checked) == .off)
+        #expect(checked.isEmpty)
+    }
+
+    @Test("Selective export writes only chosen JSON records and leaves source package untouched")
+    @MainActor
+    func selectiveExportAndOfflineDiff() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveSelectiveRoot")
+        let exportDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveSelectiveOut")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture1 = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID, rev: "3l3vbfz2zsk22")
+        let fixture2 = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID, rev: "3l3vbfz2zsk99")
+
+        let service1 = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture1.carData },
+            resolveAtprotoSigningKey: { _ in fixture1.resolvedSigningKey }
+        ))
+        let service2 = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture2.carData },
+            resolveAtprotoSigningKey: { _ in fixture2.resolvedSigningKey }
+        ))
+
+        let snapA = try await service1.createPublicBackup(
+            did: Self.aliceDID,
+            handle: "alice.bsky.social",
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+        let snapB = try await service2.createPublicBackup(
+            did: Self.aliceDID,
+            handle: "alice.bsky.social",
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+
+        // Offline store whose network transport throws proves diff & selective export require zero network calls
+        let offlineService = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in
+                throw BackupError.verificationFailed("Network must not be called for offline diff/export")
+            },
+            resolveAtprotoSigningKey: { _ in fixture2.resolvedSigningKey }
+        ))
+        let store = BackupStore(rootDirectory: rootDir, service: offlineService)
+        await store.reload()
+
+        let timeline = store.timelinePackages(matching: snapB)
+        #expect(timeline.count == 2)
+        #expect(timeline.first?.manifest.createdAt ?? .distantFuture <= timeline.last?.manifest.createdAt ?? .distantPast)
+
+        let diff = try store.computeDiff(baseline: snapA, target: snapB)
+        #expect(diff.totalCount == 2)
+        #expect(diff.changedCount == 0)
+
+        let loadedRecords = try await store.loadRecords(for: snapB)
+        let postOnly = try #require(loadedRecords.first(where: { $0.collection == "app.bsky.feed.post" }))
+
+        let selectiveDest = exportDir.appendingPathComponent("posts-only-export", isDirectory: true)
+        let exportSummary = try await store.exportSelectedRecords([postOnly], from: snapB, to: selectiveDest)
+        #expect(exportSummary.exportedRecordCount == 1)
+        #expect(exportSummary.totalBytesWritten > 0)
+
+        let exportedPostURL = selectiveDest
+            .appendingPathComponent("app.bsky.feed.post", isDirectory: true)
+            .appendingPathComponent("3kpost1.json", isDirectory: false)
+        #expect(FileManager.default.fileExists(atPath: exportedPostURL.path))
+        #expect(FileManager.default.fileExists(atPath: selectiveDest.appendingPathComponent("export-manifest.json").path))
+        // Full CAR must NOT be copied into selective export
+        #expect(!FileManager.default.fileExists(atPath: selectiveDest.appendingPathComponent("repo.car").path))
+
+        // Drag staging writes a single valid JSON file for 1 record
+        let stagedSingleURL = try BackupService.stageDragExport(records: [postOnly])
+        defer { try? FileManager.default.removeItem(at: stagedSingleURL.deletingLastPathComponent()) }
+        #expect(stagedSingleURL.pathExtension == "json")
+        #expect(try String(contentsOf: stagedSingleURL, encoding: .utf8).contains("Offline backup verification post"))
+
+        // Source package remains intact and cryptographically verified
+        let verifyAfter = try await offlineService.verifyPackage(at: snapB.packageURL, policy: .offlineStructuralOnly)
+        #expect(verifyAfter.isValid == true)
+    }
+
+    @Test("Collision-safe naming preserves distinct bodies, files, and manifest paths across selective export and drag-out")
+    func testCollisionSafeExportAndDragOutPreservesAllRecords() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveCollisionRoot")
+        let exportDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveCollisionOut")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+        let snap = try await service.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+
+        let sharedPrefix64 = String(repeating: "k", count: 64)
+        let collidingRecords: [BackupRecordEntry] = [
+            // Trailing hyphen collapses under sanitizeFilenameComponent: "one" vs "one-"
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "one",
+                cid: "bafyreione1",
+                prettyJSON: #"{"text":"body-for-one"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "one-",
+                cid: "bafyreione2",
+                prettyJSON: #"{"text":"body-for-one-dash"}"#
+            ),
+            // Keys sharing the same first 64 characters
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: sharedPrefix64 + "alpha",
+                cid: "bafyreilong1",
+                prettyJSON: #"{"text":"body-for-long-alpha"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: sharedPrefix64 + "beta",
+                cid: "bafyreilong2",
+                prettyJSON: #"{"text":"body-for-long-beta"}"#
+            ),
+            // Case-only record key collision (unsafe on case-insensitive APFS/HFS+ without disambiguation)
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "CaseKey",
+                cid: "bafyreicase1",
+                prettyJSON: #"{"text":"body-for-upper-case-key"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "casekey",
+                cid: "bafyreicase2",
+                prettyJSON: #"{"text":"body-for-lower-case-key"}"#
+            ),
+            // Case-only collection collision
+            BackupRecordEntry(
+                collection: "com.example.Notes",
+                rkey: "note1",
+                cid: "bafyreinote1",
+                prettyJSON: #"{"text":"body-for-upper-collection"}"#
+            ),
+            BackupRecordEntry(
+                collection: "com.example.notes",
+                rkey: "note1",
+                cid: "bafyreinote2",
+                prettyJSON: #"{"text":"body-for-lower-collection"}"#
+            ),
+        ]
+
+        // Shared plan must be case-insensitively collision-free
+        let sharedPlan = BackupService.makeCollisionSafeExportPlan(for: collidingRecords)
+        #expect(sharedPlan.count == collidingRecords.count)
+        #expect(Set(sharedPlan.map { $0.relativePath.lowercased() }).count == collidingRecords.count)
+
+        // 1. Selective export: verify manifest paths, actual files on disk, and distinct bodies
+        let selectiveDest = exportDir.appendingPathComponent("collision-selective", isDirectory: true)
+        let summary = try service.exportSelectedRecords(
+            collidingRecords,
+            from: snap.packageURL,
+            to: selectiveDest
+        )
+        #expect(summary.exportedRecordCount == collidingRecords.count)
+
+        let manifestURL = selectiveDest.appendingPathComponent("export-manifest.json", isDirectory: false)
+        let manifestData = try Data(contentsOf: manifestURL)
+        let manifest = try BackupCoding.makeDecoder().decode(
+            BackupService.SelectiveExportManifest.self,
+            from: manifestData
+        )
+        #expect(manifest.recordCount == collidingRecords.count)
+        #expect(manifest.records.count == collidingRecords.count)
+        #expect(Set(manifest.records.map { $0.relativePath.lowercased() }).count == collidingRecords.count)
+
+        let fm = FileManager.default
+        let exportedRecordFiles = try regularFiles(under: selectiveDest).filter { fileURL in
+            fileURL.lastPathComponent != "export-manifest.json" && fileURL.lastPathComponent != "blobs-manifest.json"
+        }
+        #expect(exportedRecordFiles.count == collidingRecords.count)
+
+        for record in collidingRecords {
+            let manifestEntry = try #require(
+                manifest.records.first(where: { $0.collection == record.collection && $0.rkey == record.rkey })
+            )
+            let plannedEntry = try #require(
+                sharedPlan.first(where: { $0.record.collection == record.collection && $0.record.rkey == record.rkey })
+            )
+            #expect(manifestEntry.relativePath == plannedEntry.relativePath)
+
+            let fileURL = selectiveDest.appendingPathComponent(manifestEntry.relativePath, isDirectory: false)
+            #expect(fm.fileExists(atPath: fileURL.path))
+            let body = try String(contentsOf: fileURL, encoding: .utf8)
+            #expect(body == record.prettyJSON)
+        }
+
+        // 2. Multi-record drag-out: uses the exact same collision-safe paths and preserves every body
+        let stagedDragFolder = try BackupService.stageDragExport(records: collidingRecords)
+        defer { try? fm.removeItem(at: stagedDragFolder.deletingLastPathComponent()) }
+
+        let draggedFiles = try regularFiles(under: stagedDragFolder)
+        #expect(draggedFiles.count == collidingRecords.count)
+
+        for item in sharedPlan {
+            let draggedFileURL = stagedDragFolder.appendingPathComponent(item.relativePath, isDirectory: false)
+            #expect(fm.fileExists(atPath: draggedFileURL.path))
+            let body = try String(contentsOf: draggedFileURL, encoding: .utf8)
+            #expect(body == item.record.prettyJSON)
+        }
+    }
+
+    @Test("Rejected destinations cannot replace, nest inside, or trash the source backup package")
+    func testSelectiveExportRejectsOverlappingDestinationAndPreservesSourcePackage() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveOverlapRoot")
+        let linkDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveOverlapLink")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: linkDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+        let snap = try await service.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+        let records = try service.loadRecords(at: snap.packageURL)
+        let postOnly = try #require(records.first)
+
+        // 1. Same path as source package
+        #expect(throws: BackupError.self) {
+            _ = try service.exportSelectedRecords([postOnly], from: snap.packageURL, to: snap.packageURL)
+        }
+
+        // 2. Destination nested inside source package
+        let nestedDest = snap.packageURL.appendingPathComponent("exported-records", isDirectory: true)
+        #expect(throws: BackupError.self) {
+            _ = try service.exportSelectedRecords([postOnly], from: snap.packageURL, to: nestedDest)
+        }
+
+        // 3. Destination is an ancestor directory containing source package
+        #expect(throws: BackupError.self) {
+            _ = try service.exportSelectedRecords([postOnly], from: snap.packageURL, to: rootDir)
+        }
+
+        // 4. Symlink destination pointing to source package
+        let symlinkDest = linkDir.appendingPathComponent("source-alias", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDest, withDestinationURL: snap.packageURL)
+        #expect(throws: BackupError.self) {
+            _ = try service.exportSelectedRecords([postOnly], from: snap.packageURL, to: symlinkDest)
+        }
+
+        // 5. Full package copy also rejects replacing the source package
+        #expect(throws: BackupError.self) {
+            _ = try service.copyPackage(from: snap.packageURL, to: snap.packageURL)
+        }
+
+        // Source package must remain completely intact and verifiable
+        #expect(FileManager.default.fileExists(atPath: snap.packageURL.appendingPathComponent(BackupManifest.manifestFilename).path))
+        #expect(FileManager.default.fileExists(atPath: snap.packageURL.appendingPathComponent(BackupManifest.recordsIndexFilename).path))
+        #expect(FileManager.default.fileExists(atPath: snap.packageURL.appendingPathComponent(snap.manifest.carFilename).path))
+        let report = try await service.verifyPackage(at: snap.packageURL, policy: .offlineStructuralOnly)
+        #expect(report.isValid == true)
+    }
+
+    @Test("Existing destination is preserved intact when staged export move fails")
+    func testSelectiveExportPreservesExistingDestinationWhenStagedMoveFails() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveMoveFailRoot")
+        let exportDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveMoveFailOut")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+        let snap = try await service.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+        let records = try service.loadRecords(at: snap.packageURL)
+        let postOnly = try #require(records.first)
+
+        // Prepare an existing destination with sentinel content
+        let existingDest = exportDir.appendingPathComponent("existing-export", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingDest, withIntermediateDirectories: true)
+        let sentinelURL = existingDest.appendingPathComponent("sentinel.txt", isDirectory: false)
+        try Data("preserve-existing-export".utf8).write(to: sentinelURL)
+
+        // Inject a failure during the staged move into destinationURL
+        #expect(throws: BackupError.self) {
+            _ = try service.exportSelectedRecords(
+                [postOnly],
+                from: snap.packageURL,
+                to: existingDest,
+                moveStagedItem: { _, _ in
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+            )
+        }
+
+        // Pre-existing destination and its contents must still be intact
+        #expect(FileManager.default.fileExists(atPath: existingDest.path))
+        #expect(FileManager.default.fileExists(atPath: sentinelURL.path))
+        #expect(try String(contentsOf: sentinelURL, encoding: .utf8) == "preserve-existing-export")
+
+        // No leftover staging or backup directories should remain in exportDir
+        let remainingEntries = try FileManager.default.contentsOfDirectory(
+            at: exportDir,
+            includingPropertiesForKeys: nil,
+            options: []
+        )
+        #expect(remainingEntries.map(\.lastPathComponent) == ["existing-export"])
+    }
+
+
     // MARK: - Streaming Download Cleanup, Chunked Hashing, Lightweight Verification & Cooperative Cancellation
 
     @Test("Streaming public CAR download writes chunks to disk with incremental SHA-256 and cleans up on limit, HTTP error, or cancel")
@@ -1839,6 +2338,81 @@ struct BackupServiceTests {
         // Loading records from a missing package throws BackupError
         await #expect(throws: BackupError.self) {
             _ = try await store.loadRecords(for: created)
+        }
+    }
+
+    @Test("BackupStore async exportSelectedRecords offloads work, propagates errors, and honors task cancellation")
+    @MainActor
+    func testBackupStoreAsyncSelectiveExportAndCancellation() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveAsyncSelectiveRoot")
+        let exportDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveAsyncSelectiveOut")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+
+        let store = BackupStore(rootDirectory: rootDir, service: service)
+        let created = try await store.createPublicBackup(did: Self.aliceDID, pdsURL: pdsURL)
+
+        let recordWithBlob = BackupRecordEntry(
+            collection: "app.bsky.feed.post",
+            rkey: "3kblobpost",
+            cid: "bafyreiblobpost1",
+            prettyJSON: """
+            {
+              "text": "Post with image attachment",
+              "embed": {
+                "image": {
+                  "$type": "blob",
+                  "ref": { "$link": "bafkreiasyncblobcid1" },
+                  "mimeType": "image/png",
+                  "size": 4096
+                }
+              }
+            }
+            """
+        )
+
+        // 1. Async store entry point writes record, blobs-manifest.json, and export-manifest.json off MainActor
+        let destURL = exportDir.appendingPathComponent("async-selective-export", isDirectory: true)
+        let summary = try await store.exportSelectedRecords([recordWithBlob], from: created, to: destURL)
+        #expect(summary.exportedRecordCount == 1)
+        #expect(summary.exportedBlobReferenceCount == 1)
+        #expect(summary.destinationURL == destURL)
+        #expect(FileManager.default.fileExists(atPath: destURL.appendingPathComponent("app.bsky.feed.post/3kblobpost.json").path))
+        #expect(FileManager.default.fileExists(atPath: destURL.appendingPathComponent("blobs-manifest.json").path))
+        #expect(FileManager.default.fileExists(atPath: destURL.appendingPathComponent("export-manifest.json").path))
+
+        // 2. Empty selection and overlapping destination propagate BackupError through the async store entry point
+        let emptyDest = exportDir.appendingPathComponent("empty-selective-export", isDirectory: true)
+        await #expect(throws: BackupError.self) {
+            _ = try await store.exportSelectedRecords([], from: created, to: emptyDest)
+        }
+        #expect(!FileManager.default.fileExists(atPath: emptyDest.path))
+
+        await #expect(throws: BackupError.self) {
+            _ = try await store.exportSelectedRecords([recordWithBlob], from: created, to: created.packageURL)
+        }
+        #expect(try await service.verifyPackage(at: created.packageURL, policy: .offlineStructuralOnly).isValid)
+
+        // 3. Cancelled task throws CancellationError without writing to destination
+        let cancelledDest = exportDir.appendingPathComponent("cancelled-selective-export", isDirectory: true)
+        let cancelledTask = Task {
+            try await store.exportSelectedRecords([recordWithBlob], from: created, to: cancelledDest)
+        }
+        cancelledTask.cancel()
+        do {
+            _ = try await cancelledTask.value
+            Issue.record("Expected CancellationError for cancelled async selective export")
+        } catch is CancellationError {
+            #expect(!FileManager.default.fileExists(atPath: cancelledDest.path))
         }
     }
 
