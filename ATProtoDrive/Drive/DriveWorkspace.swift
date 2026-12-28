@@ -326,7 +326,7 @@ struct DriveWorkspace: View {
                     if let notice = model.notice { banner(notice, failed: false) { model.notice = nil } }
                     DriveStorageLensView(
                         model: model,
-                        location: model.readOnly ? "Shared copy" : location,
+                        location: (model.readOnly && model.teamDrive == nil) ? "Shared copy" : location,
                         close: { model.closeStorageLens() },
                         reveal: { item in
                             model.closeStorageLens()
@@ -1013,7 +1013,7 @@ struct DriveWorkspace: View {
         let canDropOnAncestors = !model.readOnly && model.query.section == .files
         return HStack(spacing: 6) {
             DriveBreadcrumbDropSegment(
-                title: model.readOnly ? "Shared copy" : location,
+                title: (model.readOnly && model.teamDrive == nil) ? "Shared copy" : location,
                 targetFolder: nil,
                 font: .headline,
                 isDropEnabled: canDropOnAncestors && (model.query.folder != nil || !model.query.term.isEmpty),

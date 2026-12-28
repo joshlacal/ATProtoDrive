@@ -58,7 +58,7 @@ struct TeamDrivesAccountView: View {
                     library: library,
                     queue: queue,
                     account: account,
-                    readOnly: false,
+                    readOnly: !drive.canWrite,
                     teamDrive: drive
                 )
                 .id(uri)
@@ -84,6 +84,14 @@ struct TeamDrivesAccountView: View {
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(.green.opacity(0.12), in: .capsule)
+                    if !drive.canWrite {
+                        Label("Read-only", systemImage: "eye")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.secondary.opacity(0.12), in: .capsule)
+                    }
                 }
                 HStack(spacing: 8) {
                     Text("Authority: \(drive.groupDID)")
@@ -230,14 +238,22 @@ struct TeamDrivesAccountView: View {
     }
 
     private func teamDriveRow(_ drive: DiscoveredTeamDriveSpace) -> some View {
-        HStack(spacing: 12) {
+        let isValid = drive.inspectionStatus.isValid
+        let isRetrying = model.retryingSpaceURIs.contains(drive.spaceURI)
+        let iconColor: Color = switch drive.inspectionStatus {
+        case .valid: .accentColor
+        case .policyInvalid: .orange
+        case .fetchFailed: .red
+        }
+
+        return HStack(spacing: 12) {
             Button {
                 open(spaceURI: drive.spaceURI)
             } label: {
                 HStack(spacing: 12) {
                     Image(systemName: "person.3.fill")
                         .font(.title2)
-                        .foregroundStyle(drive.policyValid ? Color.accentColor : Color.orange)
+                        .foregroundStyle(iconColor)
                         .frame(width: 28)
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
@@ -247,10 +263,21 @@ struct TeamDrivesAccountView: View {
                             Label("Labyrinth E2EE", systemImage: "lock.shield.fill")
                                 .font(.caption2)
                                 .foregroundStyle(.green)
-                            if !drive.policyValid {
+                            switch drive.inspectionStatus {
+                            case .valid:
+                                if !drive.canWrite {
+                                    Label("Read-only", systemImage: "eye")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            case .policyInvalid:
                                 Label("Policy invalid", systemImage: "exclamationmark.triangle.fill")
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
+                            case .fetchFailed:
+                                Label("Unavailable", systemImage: "exclamationmark.icloud.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
                             }
                         }
                         Text("\(drive.groupDisplayName) · \(drive.groupDID)")
@@ -258,22 +285,35 @@ struct TeamDrivesAccountView: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        if !drive.roleGrants.isEmpty {
-                            Text("Roles: \(roleSummaryText(drive.roleGrants))")
+                        switch drive.inspectionStatus {
+                        case .valid:
+                            if !drive.roleGrants.isEmpty {
+                                Text("Roles: \(roleSummaryText(drive.roleGrants))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        case .policyInvalid(let reason):
+                            Text(reason)
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .foregroundStyle(.orange)
+                                .lineLimit(2)
+                        case .fetchFailed(let message):
+                            Text(message)
+                                .font(.caption)
+                                .foregroundStyle(.red)
+                                .lineLimit(2)
                         }
                     }
                 }
                 .contentShape(.rect)
             }
             .buttonStyle(.plain)
-            .disabled(!drive.policyValid)
+            .disabled(!isValid)
 
             Spacer(minLength: 8)
 
-            if let finderController, !finderController.isDisabled, drive.policyValid {
+            if let finderController, !finderController.isDisabled, isValid {
                 let mounted = finderController.isMounted(forTeamSpaceURI: drive.spaceURI)
                 Button(mounted ? "In Finder" : "Mount in Finder", systemImage: mounted ? "checkmark.circle.fill" : "folder.badge.plus") {
                     Task {
@@ -293,10 +333,23 @@ struct TeamDrivesAccountView: View {
                 .controlSize(.small)
             }
 
-            Button("Open") {
-                open(spaceURI: drive.spaceURI)
+            if case .fetchFailed = drive.inspectionStatus {
+                if isRetrying {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Button("Retry") {
+                        Task {
+                            await model.retryInspection(for: drive.spaceURI, account: account)
+                        }
+                    }
+                }
+            } else {
+                Button("Open") {
+                    open(spaceURI: drive.spaceURI)
+                }
+                .disabled(!isValid)
             }
-            .disabled(!drive.policyValid)
         }
         .padding(.vertical, 4)
     }
@@ -305,18 +358,25 @@ struct TeamDrivesAccountView: View {
         if let found = model.drive(for: spaceURI) {
             return found.metadata
         }
-        guard let ref = try? SpaceRef(uriString: spaceURI),
+        let normalized = TeamDriveLocalStore.normalizedSpaceURI(spaceURI)
+        guard let ref = try? SpaceRef(uriString: normalized),
               ref.spaceType == DriveV3GroupHost.teamDriveSpaceType
         else { return nil }
+        let savedName = TeamDriveLocalStore.resolvedDisplayName(
+            for: ref,
+            accountDID: account.id,
+            userDefaults: model.userDefaults
+        )
         return TeamDriveMetadata(
             spaceURI: ref.uriString(),
             groupDID: ref.spaceDID,
             groupHandle: nil,
             groupDisplayName: ref.spaceDID,
-            driveName: "Team Drive · \(ref.skey.prefix(8))",
+            driveName: savedName,
             roleGrants: [],
             publicRead: false,
-            unlisted: true
+            unlisted: true,
+            canWrite: false
         )
     }
 
@@ -364,6 +424,7 @@ struct CreateTeamDriveSheet: View {
     let onCreated: (DiscoveredTeamDriveSpace) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(AccountStore.self) private var accounts
     @State private var selectedGroupDID: String
     @State private var driveName = ""
     @State private var skey = UUID().uuidString.lowercased()
@@ -389,13 +450,26 @@ struct CreateTeamDriveSheet: View {
         model.groups.first { $0.did == selectedGroupDID }
     }
 
+    private var trimmedGroupDID: String {
+        selectedGroupDID.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var signingAccount: AccountStore.Account? {
+        TeamDrivesModel.resolveSigningAccount(
+            for: trimmedGroupDID,
+            currentAccount: account,
+            availableAccounts: accounts.accounts
+        )
+    }
+
     private var hasValidRoles: Bool {
         (try? TeamDriveRoleGrantDraft.validatedGrants(from: roleDrafts)) != nil
     }
 
     private var canSubmit: Bool {
         !isCreating
-            && selectedGroupDID.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("did:")
+            && trimmedGroupDID.hasPrefix("did:")
+            && signingAccount != nil
             && !skey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && hasValidRoles
             && recoveryCode != nil
@@ -432,6 +506,16 @@ struct CreateTeamDriveSheet: View {
                 Toggle("Unlisted Space", isOn: $unlisted)
             }
             .formStyle(.grouped)
+
+            if trimmedGroupDID.hasPrefix("did:"), signingAccount == nil {
+                Label(
+                    "Creating a Space under \(trimmedGroupDID) requires signing into that group authority account in ATProtoDrive.",
+                    systemImage: "exclamationmark.triangle.fill"
+                )
+                .font(.callout)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+            }
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -551,7 +635,8 @@ struct CreateTeamDriveSheet: View {
                     drafts: roleDrafts,
                     unlisted: unlisted,
                     recoveryCode: recoveryCode,
-                    account: account
+                    account: account,
+                    availableAccounts: accounts.accounts
                 )
                 isCreating = false
                 onCreated(created)

@@ -222,6 +222,7 @@ final class DriveBrowser {
     /// A drive in the format before storage v3, which can still be encrypted in place.
     private let locksRoot: URL
     private let syncStateRoot: URL
+    private let vaultKeyStore: any DriveVaultKeyStore
     var spaceStorage: SpaceDriveStorage? { source as? SpaceDriveStorage }
     var teamStorage: TeamDriveStorage? { source as? TeamDriveStorage }
     var libraryKey: String? { teamDrive.map { TeamDriveMetadata.replicaKey(for: $0.spaceURI) } ?? account?.id }
@@ -440,7 +441,8 @@ final class DriveBrowser {
     init(storage: any DriveStorage, library: DriveLibrary, account: AccountStore.Account? = nil,
          queue: TransferQueue, readOnly: Bool = false, teamDrive: TeamDriveMetadata? = nil,
          locksRoot: URL = DriveSharedContainer.locksRootURL(),
-         syncStateRoot: URL = DriveSharedContainer.syncStateRootURL()) {
+         syncStateRoot: URL = DriveSharedContainer.syncStateRootURL(),
+         vaultKeyStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore()) {
         self.source = storage
         self.teamDrive = teamDrive
         if readOnly {
@@ -457,6 +459,7 @@ final class DriveBrowser {
         self.isEncrypted = teamDrive != nil
         self.locksRoot = locksRoot
         self.syncStateRoot = syncStateRoot
+        self.vaultKeyStore = vaultKeyStore
     }
 
     /// In a folder, go up from the folder itself. In a flat list, reveal
@@ -509,20 +512,20 @@ final class DriveBrowser {
         do {
             if let space = spaceStorage, !readOnly {
                 try space.requireLocallyUnlocked()
-            } else if let teamDrive, !readOnly {
-                try KeychainDriveVaultKeyStore().requireNotLocked(for: teamDrive.spaceURI)
+            } else if let teamDrive {
+                try vaultKeyStore.requireNotLocked(for: teamDrive.spaceURI)
             } else if let account, !readOnly {
                 let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: account.id)
-                try KeychainDriveVaultKeyStore().requireNotLocked(for: spaceURI)
+                try vaultKeyStore.requireNotLocked(for: spaceURI)
             }
             let snapshot = try await replica?.snapshot()
             let latest: DriveCatalog
             if let snapshot {
                 latest = snapshot.catalog
-                if let cloud, !readOnly { isEncrypted = (try? await cloud.isEncrypted()) ?? isEncrypted }
+                if let cloud, (!readOnly || teamDrive != nil) { isEncrypted = (try? await cloud.isEncrypted()) ?? isEncrypted }
             } else {
                 latest = try await source.load()
-                if let cloud, !readOnly { isEncrypted = (try? await cloud.isEncrypted()) ?? (teamDrive != nil) }
+                if let cloud, (!readOnly || teamDrive != nil) { isEncrypted = (try? await cloud.isEncrypted()) ?? (teamDrive != nil) }
                 await countNewerItems()
             }
             guard loadingID == token, !Task.isCancelled else { return }
@@ -545,7 +548,7 @@ final class DriveBrowser {
             guard loadingID == token, !Task.isCancelled else { return }
             guard dialog == nil, comparison == nil, !hasActiveEditorStage else { pendingReload = true; return }
             let isCloud = account != nil || teamDrive != nil
-            if error as? DriveError == .vaultLocked, isCloud, !readOnly {
+            if error as? DriveError == .vaultLocked, isCloud, (!readOnly || teamDrive != nil) {
                 vaultLocked = true
                 isEncrypted = true
                 setupRequired = false
@@ -640,7 +643,7 @@ final class DriveBrowser {
     }
 
     func unlockVault(recoveryCode: String) {
-        guard let cloud, !readOnly else { return }
+        guard let cloud, (!readOnly || teamDrive != nil) else { return }
         let label = teamDrive != nil ? "Unlocking Team Drive" : "Unlocking My Drive"
         run(label) {
             try await cloud.unlock(with: recoveryCode)
@@ -685,7 +688,7 @@ final class DriveBrowser {
 
     @discardableResult
     func lockVaultLocally(discardingPendingEdits: Bool = false) async -> Bool {
-        guard let cloud, !readOnly, busy == nil else { return false }
+        guard let cloud, (!readOnly || teamDrive != nil), busy == nil else { return false }
         if !discardingPendingEdits, await hasPendingOfflineEdits() {
             problem = DriveError.pendingChanges.localizedDescription
             return false

@@ -1779,7 +1779,7 @@ actor DriveFileProviderEngine {
             case .offline, .paused: return NSFileProviderError(.serverUnreachable)
             case .offlineConflict, .conflict: return NSFileProviderError(.cannotSynchronize)
             case .unsupportedFile: return NSFileProviderError(.excludedFromSync)
-            case .disconnected, .accountChanged, .vaultLocked: return NSFileProviderError(.notAuthenticated)
+            case .disconnected, .accountChanged, .groupAuthorityRequired, .vaultLocked: return NSFileProviderError(.notAuthenticated)
             default: return NSFileProviderError(.cannotSynchronize)
             }
         }
