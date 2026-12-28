@@ -642,4 +642,58 @@ struct DriveFileProviderEngineTests {
         #expect(page2.syncAnchor.generation == catalog.revision)
         #expect(await stateStore.hasSnapshot(forGeneration: catalog.revision, stateVersion: page2.syncAnchor.stateVersion))
     }
+
+    @Test func isUploadingUpdatesMetadataVersionAndMatchesMakeStamp() throws {
+        var catalog = DriveCatalog()
+        let itemID = UUID()
+        let version = DriveVersion(size: 512, blocks: nil)
+        let item = DriveItem(id: itemID, parent: nil, name: "draft.txt", kind: .file, versions: [version])
+        try catalog.insert(item)
+
+        let idleItem = DriveFileProviderItem(
+            item: item,
+            catalog: catalog,
+            isPendingUpload: true,
+            isUploading: false
+        )
+        let uploadingItem = DriveFileProviderItem(
+            item: item,
+            catalog: catalog,
+            isPendingUpload: true,
+            isUploading: true
+        )
+        let uploadedItem = DriveFileProviderItem(
+            item: item,
+            catalog: catalog,
+            isPendingUpload: false,
+            isUploading: false
+        )
+
+        #expect(!idleItem.isUploading)
+        #expect(!idleItem.isUploaded)
+        #expect(uploadingItem.isUploading)
+        #expect(!uploadingItem.isUploaded)
+        #expect(!uploadedItem.isUploading)
+        #expect(uploadedItem.isUploaded)
+
+        #expect(idleItem.itemVersion.metadataVersion != uploadingItem.itemVersion.metadataVersion)
+        #expect(uploadingItem.itemVersion.metadataVersion != uploadedItem.itemVersion.metadataVersion)
+        #expect(idleItem.itemVersion.contentVersion == uploadingItem.itemVersion.contentVersion)
+
+        let uploadingStamp = DriveFileProviderItem.makeStamp(
+            item: item,
+            catalog: catalog,
+            isPendingUpload: true,
+            isUploading: true
+        )
+        let idleStamp = DriveFileProviderItem.makeStamp(
+            item: item,
+            catalog: catalog,
+            isPendingUpload: true,
+            isUploading: false
+        )
+        #expect(uploadingStamp == uploadingItem.stamp)
+        #expect(idleStamp == idleItem.stamp)
+        #expect(uploadingStamp != idleStamp)
+    }
 }

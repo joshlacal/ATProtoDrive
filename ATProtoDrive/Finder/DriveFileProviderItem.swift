@@ -95,6 +95,7 @@ final class DriveFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderI
         item: DriveItem,
         catalog: DriveCatalog,
         isPendingUpload: Bool,
+        isUploading: Bool = false,
         hasConflict: Bool
     ) -> StampMetadata {
         let parentItemIdentifier = parentItemIdentifier(for: item)
@@ -111,7 +112,7 @@ final class DriveFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderI
         }
 
         let modMillis = Int64((modDate.timeIntervalSinceReferenceDate * 1000.0).rounded())
-        let metaPayload = "\(item.name)|\(parentItemIdentifier.rawValue)|\(modMillis)|\(item.starred)|\(item.trashedAt != nil)|\(isPendingUpload)|\(hasConflict)"
+        let metaPayload = "\(item.name)|\(parentItemIdentifier.rawValue)|\(modMillis)|\(item.starred)|\(item.trashedAt != nil)|\(isPendingUpload)|\(isUploading)|\(hasConflict)"
         let metadataVersion = Data(SHA256.hash(data: Data(metaPayload.utf8)))
 
         return StampMetadata(
@@ -127,6 +128,7 @@ final class DriveFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderI
         item: DriveItem,
         catalog: DriveCatalog,
         isPendingUpload: Bool,
+        isUploading: Bool = false,
         conflictItemIDs: Set<UUID> = [],
         badgedConflictIDs: Set<UUID>? = nil
     ) -> DriveItemStamp {
@@ -136,6 +138,7 @@ final class DriveFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderI
             item: item,
             catalog: catalog,
             isPendingUpload: isPendingUpload,
+            isUploading: isUploading,
             hasConflict: hasConflict
         )
         return DriveItemStamp(
@@ -167,6 +170,7 @@ final class DriveFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderI
         item: DriveItem,
         catalog: DriveCatalog,
         isPendingUpload: Bool,
+        isUploading: Bool = false,
         conflictItemIDs: Set<UUID> = [],
         badgedConflictIDs: Set<UUID>? = nil,
         hiddenIDs: Set<UUID> = [],
@@ -178,6 +182,7 @@ final class DriveFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderI
             item: item,
             catalog: catalog,
             isPendingUpload: isPendingUpload,
+            isUploading: isUploading,
             hasConflict: hasConflict
         )
         self.driveItemID = item.id
@@ -210,7 +215,7 @@ final class DriveFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderI
         self.contentModificationDate = metadata.contentModificationDate
         self.isItemTrashed = metadata.isItemTrashed
         self.isUploaded = !isPendingUpload
-        self.isUploading = false
+        self.isUploading = isUploading
         self.itemVersion = NSFileProviderItemVersion(
             contentVersion: metadata.contentVersion,
             metadataVersion: metadata.metadataVersion
@@ -255,6 +260,7 @@ final class DriveFileProviderItem: NSObject, NSFileProviderItem, NSFileProviderI
         self.userInfo = [
             "atdStarred": item.starred,
             "atdPending": isPendingUpload,
+            "atdUploading": isUploading,
             "atdConflict": hasConflict,
         ]
 

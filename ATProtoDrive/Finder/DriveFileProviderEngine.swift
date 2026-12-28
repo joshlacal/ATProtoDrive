@@ -90,6 +90,9 @@ actor DriveFileProviderEngine {
     private var backgroundSyncTask: Task<Void, Never>?
     private var backgroundSyncNeedsAnotherPass = false
     private var backgroundSyncForcePending = false
+    private(set) var activeUploadingItemIDs: Set<UUID> = []
+    private var coalescedWorkingSetSignalTask: Task<Void, Never>?
+    private let workingSetSignalCoalesceDelay: Duration
     private static let supportedThumbnailTypes: Set<String> = [
         UTType.png.identifier,
         UTType.jpeg.identifier,
@@ -109,6 +112,7 @@ actor DriveFileProviderEngine {
         stateStore: DriveDomainStateStore,
         configStore: DriveSharedConfigStore,
         vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
+        workingSetSignalCoalesceDelay: Duration = .milliseconds(150),
         onNotifyChange: @escaping @Sendable (_ domainID: String, _ signalWorkingSet: Bool) -> Void = { _, _ in }
     ) {
         self.domainID = domainID
@@ -117,6 +121,7 @@ actor DriveFileProviderEngine {
         self.stateStore = stateStore
         self.configStore = configStore
         self.vaultStore = vaultStore
+        self.workingSetSignalCoalesceDelay = workingSetSignalCoalesceDelay
         self.onNotifyChange = onNotifyChange
     }
 
@@ -405,6 +410,7 @@ actor DriveFileProviderEngine {
             item: item,
             catalog: snapshot.catalog,
             isPendingUpload: snapshot.pendingIDs.contains(item.id),
+            isUploading: activeUploadingItemIDs.contains(item.id),
             conflictItemIDs: snapshot.conflictItemIDs,
             hiddenIDs: hiddenIDs
         ))
@@ -428,6 +434,7 @@ actor DriveFileProviderEngine {
                 item: item,
                 catalog: catalog,
                 isPendingUpload: pendingIDs.contains(item.id),
+                isUploading: activeUploadingItemIDs.contains(item.id),
                 badgedConflictIDs: resolvedBadgedIDs
             )
         }
@@ -558,6 +565,7 @@ actor DriveFileProviderEngine {
                 item: pair.item,
                 catalog: snapshot.catalog,
                 isPendingUpload: snapshot.pendingIDs.contains(pair.item.id),
+                isUploading: activeUploadingItemIDs.contains(pair.item.id),
                 badgedConflictIDs: badgedConflictIDs,
                 hiddenIDs: hiddenIDs,
                 childItemCount: pair.item.isFolder ? (childCounts[pair.item.id] ?? 0) : nil
@@ -644,6 +652,7 @@ actor DriveFileProviderEngine {
                 item: pair.item,
                 catalog: snapshot.catalog,
                 isPendingUpload: snapshot.pendingIDs.contains(pair.item.id),
+                isUploading: activeUploadingItemIDs.contains(pair.item.id),
                 badgedConflictIDs: badgedConflictIDs,
                 hiddenIDs: hiddenIDs,
                 childItemCount: pair.item.isFolder ? (childCounts[pair.item.id] ?? 0) : nil
@@ -788,6 +797,7 @@ actor DriveFileProviderEngine {
             item: item,
             catalog: snapshot.catalog,
             isPendingUpload: snapshot.pendingIDs.contains(item.id),
+            isUploading: activeUploadingItemIDs.contains(item.id),
             conflictItemIDs: snapshot.conflictItemIDs,
             hiddenIDs: hiddenIDs
         )
@@ -926,6 +936,7 @@ actor DriveFileProviderEngine {
                     item: existing,
                     catalog: snapshot.catalog,
                     isPendingUpload: snapshot.pendingIDs.contains(existing.id),
+                    isUploading: activeUploadingItemIDs.contains(existing.id),
                     conflictItemIDs: snapshot.conflictItemIDs
                 )
             }
@@ -959,6 +970,7 @@ actor DriveFileProviderEngine {
                         item: colliding,
                         catalog: draft,
                         isPendingUpload: snapshot.pendingIDs.contains(colliding.id),
+                        isUploading: activeUploadingItemIDs.contains(colliding.id),
                         conflictItemIDs: snapshot.conflictItemIDs
                     )
                 }
@@ -966,6 +978,7 @@ actor DriveFileProviderEngine {
                     item: colliding,
                     catalog: draft,
                     isPendingUpload: snapshot.pendingIDs.contains(colliding.id),
+                    isUploading: activeUploadingItemIDs.contains(colliding.id),
                     conflictItemIDs: snapshot.conflictItemIDs
                 )
                 throw NSError(
@@ -1001,6 +1014,7 @@ actor DriveFileProviderEngine {
                     item: newItem,
                     catalog: next,
                     isPendingUpload: postState.pendingIDs.contains(newID),
+                    isUploading: activeUploadingItemIDs.contains(newID),
                     conflictItemIDs: postState.conflictItemIDs
                 )
             } catch DriveError.conflict where attempt < 4 {
@@ -1128,6 +1142,7 @@ actor DriveFileProviderEngine {
                     item: updatedItem,
                     catalog: snapshot.catalog,
                     isPendingUpload: snapshot.pendingIDs.contains(uuid),
+                    isUploading: activeUploadingItemIDs.contains(uuid),
                     conflictItemIDs: snapshot.conflictItemIDs
                 )
             }
@@ -1144,6 +1159,7 @@ actor DriveFileProviderEngine {
                     item: updatedItem,
                     catalog: next,
                     isPendingUpload: postState.pendingIDs.contains(uuid),
+                    isUploading: activeUploadingItemIDs.contains(uuid),
                     conflictItemIDs: postState.conflictItemIDs
                 )
             } catch DriveError.conflict where attempt < 4 {
@@ -1168,6 +1184,7 @@ actor DriveFileProviderEngine {
                 item: colliding,
                 catalog: snapshot.catalog,
                 isPendingUpload: snapshot.pendingIDs.contains(colliding.id),
+                isUploading: activeUploadingItemIDs.contains(colliding.id),
                 conflictItemIDs: snapshot.conflictItemIDs
             )
             return NSError(
@@ -1395,11 +1412,67 @@ actor DriveFileProviderEngine {
         backgroundSyncTask = nil
         backgroundSyncNeedsAnotherPass = false
         backgroundSyncForcePending = false
+        coalescedWorkingSetSignalTask?.cancel()
+        coalescedWorkingSetSignalTask = nil
+        activeUploadingItemIDs.removeAll()
     }
 
     func waitForBackgroundSync() async {
         while let task = backgroundSyncTask {
             await task.value
+        }
+        while let signalTask = coalescedWorkingSetSignalTask {
+            await signalTask.value
+        }
+    }
+
+    private func scheduleCoalescedWorkingSetSignal() {
+        guard coalescedWorkingSetSignalTask == nil else { return }
+        let delay = workingSetSignalCoalesceDelay
+        coalescedWorkingSetSignalTask = Task { [weak self] in
+            if delay > .zero {
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+            }
+            await self?.flushCoalescedWorkingSetSignal()
+        }
+    }
+
+    private func flushCoalescedWorkingSetSignal() {
+        coalescedWorkingSetSignalTask = nil
+        guard !Task.isCancelled else { return }
+        onNotifyChange(domainID, true)
+    }
+
+    private func beginUploading(_ itemIDs: Set<UUID>) async {
+        guard !itemIDs.isEmpty else { return }
+        let previous = activeUploadingItemIDs
+        activeUploadingItemIDs.formUnion(itemIDs)
+        guard activeUploadingItemIDs != previous else { return }
+        try? await stateStore.bumpStateVersion()
+        scheduleCoalescedWorkingSetSignal()
+    }
+
+    private func endUploading(
+        _ itemIDs: Set<UUID>,
+        alreadyBumpedState: Bool,
+        willSignalWorkingSet: Bool
+    ) async {
+        guard !itemIDs.isEmpty else { return }
+        let previous = activeUploadingItemIDs
+        activeUploadingItemIDs.subtract(itemIDs)
+        guard activeUploadingItemIDs != previous else { return }
+        if !alreadyBumpedState {
+            try? await stateStore.bumpStateVersion()
+        }
+        if willSignalWorkingSet {
+            coalescedWorkingSetSignalTask?.cancel()
+            coalescedWorkingSetSignalTask = nil
+        } else {
+            scheduleCoalescedWorkingSetSignal()
         }
     }
 
@@ -1645,6 +1718,9 @@ actor DriveFileProviderEngine {
                 localGeneration: beforeSnap?.catalog.revision,
                 transferItems: activeItems
             )
+            if !pendingBefore.isEmpty {
+                await beginUploading(pendingBefore)
+            }
 
             let existingMode = (try? await replica.syncMode()) ?? .onDemand
             do {
@@ -1701,11 +1777,25 @@ actor DriveFileProviderEngine {
                     )
                 }
                 let shouldNotify = catalogChanged || conflictsChanged || pendingCleared
+                if !pendingBefore.isEmpty {
+                    await endUploading(
+                        pendingBefore,
+                        alreadyBumpedState: shouldNotify,
+                        willSignalWorkingSet: shouldNotify
+                    )
+                }
                 if shouldNotify {
                     onNotifyChange(domainID, true)
                 }
                 return shouldNotify
             } catch DriveError.offlineConflict {
+                if !pendingBefore.isEmpty {
+                    await endUploading(
+                        pendingBefore,
+                        alreadyBumpedState: false,
+                        willSignalWorkingSet: false
+                    )
+                }
                 lastRemoteCheckAt = Date()
                 let conflictItems = Self.makeTransferItems(
                     from: beforeSnap?.catalog,
@@ -1723,6 +1813,15 @@ actor DriveFileProviderEngine {
                     transferItems: conflictItems
                 )
                 throw DriveError.offlineConflict
+            } catch {
+                if !pendingBefore.isEmpty {
+                    await endUploading(
+                        pendingBefore,
+                        alreadyBumpedState: false,
+                        willSignalWorkingSet: false
+                    )
+                }
+                throw error
             }
         }
 

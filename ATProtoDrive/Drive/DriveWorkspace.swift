@@ -101,6 +101,9 @@ struct DriveWorkspace: View {
     @State private var setupFirstAnswer = ""
     @State private var setupSecondAnswer = ""
     @State private var setupHasRecordedCard = false
+    @State private var mountInFinderAfterSetup = true
+    @State var dismissedFinderApprovalStrip = false
+    @State var onboardingFinderMountAttempted = false
     @State private var unlockCode = LabyrinthRecoveryCode()
     @State private var unlockValidationMessage: String?
     @State private var stageRailWidth: CGFloat = 256
@@ -349,6 +352,7 @@ struct DriveWorkspace: View {
                     }
                     if let note = model.droppedNote { banner(note, failed: true) { Task { await model.dismissDropped() } } }
                     if let note = model.newerItemsNote { banner(note, failed: true, dismiss: nil) }
+                    finderApprovalStrip
                     workspaceContent
                     Divider()
                     statusBar
@@ -492,7 +496,17 @@ struct DriveWorkspace: View {
         if model.teamDrive != nil {
             model.initializeTeamVault(recoveryCode: canonical)
         } else {
-            model.createPersonal(recoveryCode: canonical)
+            let shouldMountInFinder = mountInFinderAfterSetup
+            let account = model.account
+            let controller = finderController
+            model.createPersonal(recoveryCode: canonical) {
+                guard shouldMountInFinder, let account, let controller, !controller.isDisabled else { return }
+                dismissedFinderApprovalStrip = false
+                onboardingFinderMountAttempted = true
+                Task { @MainActor in
+                    await controller.setAccountFinderEnabled(true, account: account)
+                }
+            }
         }
     }
 
@@ -617,6 +631,26 @@ struct DriveWorkspace: View {
                     }
 
                     if team == nil {
+                        if let finderController, !finderController.isDisabled, model.account != nil {
+                            Divider()
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Mount in Finder after setup")
+                                        .font(.callout.weight(.semibold))
+                                    Text("Add My Drive to Finder’s sidebar and enable background sync.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                                Toggle("Mount in Finder after setup", isOn: $mountInFinderAfterSetup)
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                                    .disabled(model.busy != nil)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
                         Text("Local files stay on this Mac until you choose to copy them.")
                             .font(.caption)
                             .foregroundStyle(.secondary)

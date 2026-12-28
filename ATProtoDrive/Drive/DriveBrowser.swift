@@ -612,7 +612,7 @@ final class DriveBrowser {
         onLocalChange?(account?.id)
     }
 
-    func createPersonal(recoveryCode: String) {
+    func createPersonal(recoveryCode: String, onCreated: (@MainActor () -> Void)? = nil) {
         guard let account, let drive = source as? DriveV3Storage, !readOnly else { return }
         run("Creating My Drive") {
             try await DriveSpaces(account: account).createPersonal(drive, recoveryCode: recoveryCode)
@@ -620,6 +620,7 @@ final class DriveBrowser {
             self.setupRequired = false
             self.vaultLocked = false
             self.isEncrypted = true
+            onCreated?()
         }
     }
 

@@ -89,6 +89,17 @@ final class DriveFinderController {
             }
         }
         localNotificationTokens.append(domainToken)
+
+        let activeToken = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refresh()
+            }
+        }
+        localNotificationTokens.append(activeToken)
     }
 
     private func accountDID(forDomainID domainID: String) -> String? {
@@ -144,6 +155,52 @@ final class DriveFinderController {
 
     var hasDisabledMountedDomains: Bool {
         registeredDomainIDs.contains { !userEnabledDomainIDs.contains($0) }
+    }
+
+    var needsLoginItemsApproval: Bool {
+        agentStatus == .requiresApproval
+    }
+
+    var needsApprovalAttention: Bool {
+        hasDisabledMountedDomains || needsLoginItemsApproval
+    }
+
+    var needsHelperRegistration: Bool {
+        config.backgroundSyncEnabled && (agentStatus == .notRegistered || agentStatus == .notFound)
+    }
+
+    nonisolated static func agentStatusSubtitle(for status: SMAppService.Status, backgroundSyncEnabled: Bool) -> String {
+        guard backgroundSyncEnabled else { return "Background sync off" }
+        switch status {
+        case .enabled:
+            return "Background sync active"
+        case .requiresApproval:
+            return "Background helper needs approval"
+        case .notRegistered:
+            return "Background helper not registered"
+        case .notFound:
+            return "Background helper unavailable"
+        @unknown default:
+            return "Background helper not registered"
+        }
+    }
+
+    func pollForApprovalWhilePending(
+        maxIterations: Int = 30,
+        interval: Duration = .seconds(2)
+    ) async {
+        guard !isDisabled else { return }
+        var checks = 0
+        while !Task.isCancelled && needsApprovalAttention && checks < maxIterations {
+            do {
+                try await Task.sleep(for: interval)
+            } catch {
+                break
+            }
+            guard !Task.isCancelled else { break }
+            checks += 1
+            await refresh()
+        }
     }
 
     struct AggregateTransferEntry: Identifiable, Equatable, Sendable {
@@ -505,11 +562,39 @@ final class DriveFinderController {
         }
     }
 
+    @discardableResult
+    func registerBackgroundAgent() -> Bool {
+        guard !isDisabled else { return false }
+        let service = SMAppService.agent(plistName: agentPlistName)
+        do {
+            try service.register()
+            agentStatus = service.status
+            if agentStatus == .enabled || agentStatus == .requiresApproval {
+                lastError = nil
+            }
+            return true
+        } catch {
+            agentStatus = service.status
+            lastError = "Could not register background helper: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func retryRegisterBackgroundAgent() async {
+        guard !isDisabled else { return }
+        lastError = nil
+        let succeeded = registerBackgroundAgent()
+        let registrationError = lastError
+        await refresh()
+        if !succeeded, lastError == nil {
+            lastError = registrationError
+        }
+    }
+
     private func registerBackgroundAgentIfNeeded() {
         let service = SMAppService.agent(plistName: agentPlistName)
         guard service.status == .notRegistered || service.status == .notFound else { return }
-        try? service.register()
-        agentStatus = service.status
+        _ = registerBackgroundAgent()
     }
 
     func openLoginItemsSettings() {

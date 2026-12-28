@@ -3,6 +3,7 @@ import Darwin
 import FileProvider
 import Foundation
 import Petrel
+import ServiceManagement
 import Testing
 import UniformTypeIdentifiers
 @testable import ATProtoDrive
@@ -1552,5 +1553,32 @@ struct DriveBackgroundSyncTests {
         """.utf8)
         let decodedStatus = try JSONDecoder().decode(DriveDomainSyncStatus.self, from: legacyStatusJSON)
         #expect(decodedStatus.transferItems.isEmpty)
+    }
+
+    @Test func agentStatusSubtitleDistinguishesUnregisteredAndUnavailableStates() {
+        #expect(
+            DriveFinderController.agentStatusSubtitle(for: .enabled, backgroundSyncEnabled: true)
+                == "Background sync active"
+        )
+        #expect(
+            DriveFinderController.agentStatusSubtitle(for: .requiresApproval, backgroundSyncEnabled: true)
+                == "Background helper needs approval"
+        )
+        #expect(
+            DriveFinderController.agentStatusSubtitle(for: .notRegistered, backgroundSyncEnabled: true)
+                == "Background helper not registered"
+        )
+        #expect(
+            DriveFinderController.agentStatusSubtitle(for: .notFound, backgroundSyncEnabled: true)
+                == "Background helper unavailable"
+        )
+        #expect(
+            DriveFinderController.agentStatusSubtitle(for: .notRegistered, backgroundSyncEnabled: false)
+                == "Background sync off"
+        )
+        #expect(
+            DriveFinderController.agentStatusSubtitle(for: .notFound, backgroundSyncEnabled: false)
+                == "Background sync off"
+        )
     }
 }

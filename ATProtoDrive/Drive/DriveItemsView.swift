@@ -558,6 +558,20 @@ extension DriveWorkspace {
     private var finderStatusControl: some View {
         DriveFinderStatusButton(model: model)
     }
+
+    @ViewBuilder
+    var finderApprovalStrip: some View {
+        if !model.readOnly && !(model.account == nil && model.library.isSample) && !dismissedFinderApprovalStrip {
+            DriveFinderApprovalStrip(
+                model: model,
+                onboardingMountAttempted: onboardingFinderMountAttempted,
+                dismiss: {
+                    dismissedFinderApprovalStrip = true
+                    onboardingFinderMountAttempted = false
+                }
+            )
+        }
+    }
 }
 
 private struct DriveDropTargetModifier: ViewModifier {
@@ -1028,5 +1042,101 @@ private struct DriveFinderStatusButton: View {
         case .syncing, .pendingUpload: .accentColor
         case .upToDate, .offline, .limited, .paused, .none: .secondary
         }
+    }
+}
+
+private struct DriveFinderApprovalStrip: View {
+    @Bindable var model: DriveBrowser
+    let onboardingMountAttempted: Bool
+    let dismiss: () -> Void
+    @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
+
+    var body: some View {
+        if let finderController, !finderController.isDisabled {
+            let teamURI = model.teamDrive?.spaceURI
+            let domainID = teamURI.map { finderController.domainID(forTeamSpaceURI: $0) }
+                ?? finderController.domainID(for: model.account?.id)
+            let isMounted = teamURI.map { finderController.isMounted(forTeamSpaceURI: $0) }
+                ?? finderController.isMounted(for: model.account?.id)
+            let isUserEnabled = teamURI.map { finderController.isUserEnabled(forTeamSpaceURI: $0) }
+                ?? finderController.isUserEnabled(for: model.account?.id)
+            let needsExtensionApproval = isMounted
+                && finderController.registeredDomainIDs.contains(domainID)
+                && !isUserEnabled
+            let needsLoginItemsApproval = isMounted
+                && model.account != nil
+                && finderController.needsLoginItemsApproval
+            let mountError = onboardingMountAttempted ? finderController.lastError : nil
+            let needsHelperRegistration = onboardingMountAttempted
+                && model.account != nil
+                && finderController.needsHelperRegistration
+
+            if needsExtensionApproval || needsLoginItemsApproval || needsHelperRegistration || (mountError?.isEmpty == false) {
+                HStack(spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(stripMessage(
+                        needsExtensionApproval: needsExtensionApproval,
+                        needsLoginItemsApproval: needsLoginItemsApproval,
+                        needsHelperRegistration: needsHelperRegistration,
+                        mountError: mountError
+                    ))
+                    .font(.callout)
+                    .lineLimit(2)
+                    Spacer(minLength: 0)
+                    if needsExtensionApproval {
+                        Button("Open Extensions Settings…") {
+                            finderController.openExtensionsSettings()
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
+                    if needsLoginItemsApproval {
+                        Button("Open Login Items…") {
+                            finderController.openLoginItemsSettings()
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
+                    if needsHelperRegistration && !needsLoginItemsApproval {
+                        Button("Register Helper") {
+                            Task { await finderController.retryRegisterBackgroundAgent() }
+                        }
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
+                    Button("Dismiss", systemImage: "xmark", action: dismiss)
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(.quaternary.opacity(0.5))
+            }
+        }
+    }
+
+    private func stripMessage(
+        needsExtensionApproval: Bool,
+        needsLoginItemsApproval: Bool,
+        needsHelperRegistration: Bool,
+        mountError: String?
+    ) -> String {
+        if needsExtensionApproval && needsLoginItemsApproval {
+            return "Approve ATProtoDrive in File Providers and Login Items in System Settings to finish Finder setup."
+        }
+        if needsExtensionApproval {
+            return "Enable ATProtoDrive in System Settings → Login Items & Extensions → File Providers to show this drive in Finder."
+        }
+        if needsLoginItemsApproval {
+            return "Allow ATProtoDrive in Login Items so My Drive keeps syncing when the app is closed."
+        }
+        if let mountError, !mountError.isEmpty {
+            return mountError
+        }
+        if needsHelperRegistration {
+            return "Background sync helper is not registered yet."
+        }
+        return ""
     }
 }

@@ -96,6 +96,10 @@ struct DriveFinderStatusPopover: View {
         .task {
             await finderController.refresh()
         }
+        .task(id: finderController.needsApprovalAttention) {
+            guard finderController.needsApprovalAttention else { return }
+            await finderController.pollForApprovalWhilePending()
+        }
         .onDisappear {
             recoveryCode = ""
             unlockError = nil
@@ -134,6 +138,23 @@ struct DriveFinderStatusPopover: View {
                         Spacer()
                         Button("Open Settings…") {
                             finderController.openLoginItemsSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                } else if finderController.needsHelperRegistration {
+                    HStack(spacing: 8) {
+                        Label(
+                            finderController.agentStatus == .notFound
+                                ? "Background helper unavailable"
+                                : "Background helper not registered",
+                            systemImage: "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        Spacer()
+                        Button("Register Helper") {
+                            Task { await finderController.retryRegisterBackgroundAgent() }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)

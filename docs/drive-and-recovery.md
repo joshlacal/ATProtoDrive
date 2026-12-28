@@ -22,7 +22,7 @@ You can use local files and recovery without signing in. A connected account nee
 2. Open **On My Mac → Files** and choose **Import** (⌘U), or drag the files and folders onto the file area. You can import nested and empty folders. A folder includes hidden files except `.DS_Store`. Review it before uploading or sharing. Links, aliases, macOS document packages and special files need to be removed from the selection or packaged into an ordinary archive first.
 3. Search for a known filename, open a text document, use Space for Quick Look, and save representative files back to a separate folder in Finder. Compare their contents with the originals. The app copies data and modification dates. It does not preserve Finder tags, ACLs, extended attributes, resource forks, executable bits or another provider’s revision history.
 4. To move chosen files online, connect the intended account, open **My Drive**, save the recovery code it shows and choose **Create My Drive**. Select files locally and use **Copy to My Drive**, or **Upload** from Finder in My Drive. Copying between your libraries preserves included versions. Sharing has a narrower scope.
-5. Keep the original export until you have verified the copy and completed a restore drill. There is no Google account connection, continuous Finder folder mirror, Finder File Provider volume, collaborative document editor or mobile client in this Mac app.
+5. Keep the original export until you have verified the copy and completed a restore drill. There is no Google account connection, collaborative document editor or mobile client in this Mac app. For mounting libraries in Finder and background syncing, see [Native Finder integration and background sync](#native-finder-integration-and-background-sync).
 
 ### Bring in a later export or edits made in other Mac apps
 
@@ -68,7 +68,7 @@ Other Macs with an offline copy add what only they still have when they next syn
 
 In My Drive choose **Keep Offline** to download the whole account library, including previous versions and Trash. The first download must finish before the offline catalog becomes available. Keep a separate encrypted backup if you need to protect against disk loss. **The offline copy stays on this Mac after sign-out.** To remove it, sync pending changes, open **Available offline**, then move the copy to Finder Trash before signing out.
 
-Edits are saved to the offline library first. Opening, editing or refreshing My Drive attempts a sync. **Changes pending** means this Mac still has work to publish. Use **Sync Now** when connectivity returns. The app runs these jobs while open. It does not provide a background synchronization daemon.
+Edits are saved to the offline library first. Opening, editing or refreshing My Drive attempts a sync. **Changes pending** means this Mac still has work to publish. Use **Sync Now** when connectivity returns. To keep syncing when ATProtoDrive is closed, enable Finder integration and background sync as described in [Native Finder integration and background sync](#native-finder-integration-and-background-sync).
 
 When two Macs edit different items the app can merge them. An incompatible change to the same item, colliding names, a missing item or hiding someone’s work in Trash can stop the sync. Use **Resolve Changes → Keep Both Copies** to preserve this Mac’s complete version in **On My Mac → Offline copy**, then load the server version. Compare the files and copy back the changes you want. **Save as Copy** protects an open text draft from a stale window.
 
@@ -175,7 +175,7 @@ ATProtoDrive includes a replicated macOS File Provider extension (`ATProtoDriveF
 
 ### Mount in Finder and complete macOS activation
 
-1. In **On My Mac** or an account’s **My Drive**, click **Show in Finder…** in the bottom status bar and turn on **Show in Finder**.
+1. When setting up a new **My Drive**, leave **Mount in Finder after setup** enabled to mount it automatically after creation. For an existing **On My Mac** library or **My Drive**, click **Show in Finder…** in the bottom status bar and turn on **Show in Finder**.
 2. macOS keeps newly registered third-party File Provider domains disabled (`userEnabled == false`, returning `NSFileProviderErrorDomain` `-2011`) until you approve them once. When ATProtoDrive shows **Enable in Settings…** in the status bar (or the amber banner inside the Finder sync sheet), open **System Settings → General → Login Items & Extensions → File Providers**, click the info button, and toggle **ATProtoDrive** on.
 3. For **My Drive** cloud accounts, turn on **Sync when ATProtoDrive is closed**. If macOS reports that approval is needed, click **Open Login Items Settings…** and allow the **ATProtoDrive** background item.
 

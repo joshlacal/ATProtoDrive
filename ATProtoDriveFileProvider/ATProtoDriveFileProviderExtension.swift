@@ -117,16 +117,20 @@ private final class DriveFileProviderEnumeratorAdapter: NSObject, NSFileProvider
 final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicatedExtension, NSFileProviderThumbnailing, NSFileProviderCustomAction, @unchecked Sendable {
     let domain: NSFileProviderDomain
     private let engine: DriveFileProviderEngine
+    private let configStore: DriveSharedConfigStore
     private let manager: NSFileProviderManager?
     private var pathMonitor: NWPathMonitor?
     private var notificationTokens: [NSObjectProtocol] = []
+    private let pollLock = NSLock()
     private var pollTask: Task<Void, Never>?
+    private var isInvalidated = false
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         let manager = NSFileProviderManager(for: domain)
         self.manager = manager
         let configStore = DriveSharedConfigStore()
+        self.configStore = configStore
         let domainID = domain.identifier.rawValue
         let domainDisplayName = domain.displayName
         let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
@@ -269,6 +273,14 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
             }
             notificationTokens.append(authToken)
 
+            let configToken = DriveDistributedSignals.observe(DriveDistributedSignals.configDidChange) { [weak self] targetDomainID in
+                guard let self else { return }
+                if targetDomainID == nil || targetDomainID == domainID {
+                    self.restartPollTask()
+                }
+            }
+            notificationTokens.append(configToken)
+
             let monitor = NWPathMonitor()
             monitor.pathUpdateHandler = { [weak self] path in
                 guard path.status == .satisfied, let self else { return }
@@ -282,22 +294,45 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
             monitor.start(queue: DispatchQueue(label: "blue.catbird.atprotodrive.fp.network"))
             self.pathMonitor = monitor
 
-            self.pollTask = Task.detached(priority: .utility) { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(60))
-                    guard !Task.isCancelled, let self else { break }
-                    let changed = (try? await self.engine.syncWithRemote(force: false)) ?? false
-                    if changed {
-                        self.manager?.signalEnumerator(for: .workingSet) { _ in }
-                    }
-                }
-            }
+            restartPollTask()
         }
     }
 
+    private func restartPollTask() {
+        let initialSeconds = configStore.loadConfig().clampedPollIntervalSeconds
+        pollLock.lock()
+        guard !isInvalidated else {
+            pollLock.unlock()
+            return
+        }
+        let previous = pollTask
+        let next = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                let seconds = self?.configStore.loadConfig().clampedPollIntervalSeconds ?? initialSeconds
+                do {
+                    try await Task.sleep(for: .seconds(seconds))
+                } catch {
+                    break
+                }
+                guard !Task.isCancelled, let self else { break }
+                let changed = (try? await self.engine.syncWithRemote(force: false)) ?? false
+                if changed {
+                    self.manager?.signalEnumerator(for: .workingSet) { _ in }
+                }
+            }
+        }
+        pollTask = next
+        pollLock.unlock()
+        previous?.cancel()
+    }
+
     func invalidate() {
-        pollTask?.cancel()
+        pollLock.lock()
+        isInvalidated = true
+        let activePollTask = pollTask
         pollTask = nil
+        pollLock.unlock()
+        activePollTask?.cancel()
         pathMonitor?.cancel()
         pathMonitor = nil
         for token in notificationTokens {

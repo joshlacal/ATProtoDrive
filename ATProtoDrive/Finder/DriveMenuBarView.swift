@@ -28,7 +28,9 @@ struct DriveMenuBarView: View {
         VStack(alignment: .leading, spacing: 0) {
             headerSection
 
-            if finderController.hasDisabledMountedDomains || finderController.agentStatus == .requiresApproval {
+            if finderController.hasDisabledMountedDomains
+                || finderController.agentStatus == .requiresApproval
+                || finderController.needsHelperRegistration {
                 Divider()
                 systemAttentionSection
             }
@@ -57,6 +59,10 @@ struct DriveMenuBarView: View {
         .frame(width: 340)
         .task {
             await finderController.refresh()
+        }
+        .task(id: finderController.needsApprovalAttention) {
+            guard finderController.needsApprovalAttention else { return }
+            await finderController.pollForApprovalWhilePending()
         }
         .onDisappear {
             recoveryCodes.removeAll()
@@ -165,6 +171,26 @@ struct DriveMenuBarView: View {
                     Spacer(minLength: 4)
                     Button("Login Items…") {
                         finderController.openLoginItemsSettings()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            } else if finderController.needsHelperRegistration {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.caption)
+                    Text(
+                        finderController.agentStatus == .notFound
+                            ? "Background sync helper is unavailable"
+                            : "Background sync helper is not registered"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("Register Helper") {
+                        Task { await finderController.retryRegisterBackgroundAgent() }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
@@ -553,10 +579,9 @@ struct DriveMenuBarView: View {
     }
 
     private var agentSubtitle: String {
-        switch finderController.agentStatus {
-        case .enabled: "Background sync active"
-        case .requiresApproval: "Background helper needs approval"
-        default: finderController.config.backgroundSyncEnabled ? "Background sync ready" : "Background sync off"
-        }
+        DriveFinderController.agentStatusSubtitle(
+            for: finderController.agentStatus,
+            backgroundSyncEnabled: finderController.config.backgroundSyncEnabled
+        )
     }
 }
