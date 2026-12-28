@@ -264,14 +264,14 @@ actor SpaceVaultCache {
     nonisolated func invalidateUnlocked() {
         unlockedEpoch.bump()
         activeSecretBox.clearAndTake()
-        Task { await self.purgeStaleUnlocked() }
+        Task { [weak self] in await self?.purgeStaleUnlocked() }
     }
 
     nonisolated func invalidateAll() {
         descriptorEpoch.bump()
         unlockedEpoch.bump()
         activeSecretBox.clearAndTake()
-        Task { await self.purgeStaleAll() }
+        Task { [weak self] in await self?.purgeStaleAll() }
     }
 }
 

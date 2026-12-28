@@ -87,10 +87,13 @@ private actor MockEncryptedSpaceServer {
         return result
     }
 
+    nonisolated let defaultSpaceURI = "at:space/did:plc:alice-\(UUID().uuidString.lowercased())/blue.catbird.drive.library/self"
+
     nonisolated func makeStorage(
-        spaceURI: String = "at:space/did:plc:alice/blue.catbird.drive.library/self",
+        spaceURI: String? = nil,
         vaultStore: any DriveVaultKeyStore,
-        access: SpaceDriveStorage.Access = .personal
+        access: SpaceDriveStorage.Access = .personal,
+        lockRegistry: SpaceVaultLockRegistry = .shared
     ) -> SpaceDriveStorage {
         SpaceDriveStorage(
             access: access,
@@ -105,8 +108,9 @@ private actor MockEncryptedSpaceServer {
                 },
                 vault: { await self.getVault() }
             ),
-            spaceURI: spaceURI,
-            vaultStore: vaultStore
+            spaceURI: spaceURI ?? defaultSpaceURI,
+            vaultStore: vaultStore,
+            lockRegistry: lockRegistry
         )
     }
 }
@@ -264,7 +268,7 @@ struct DriveEncryptedSpaceTests {
         let plain = Data("spoofed".utf8)
         let plainDigest = DriveFormat.digest(plain)
         let desc = try #require(try await storage.encryptionDescriptor())
-        let remoteKey = try DriveSpaceCipher.remoteBlockKey(plainDigest: plainDigest, descriptor: desc, spaceURI: Self.spaceURI, recoveryCode: code)
+        let remoteKey = try DriveSpaceCipher.remoteBlockKey(plainDigest: plainDigest, descriptor: desc, spaceURI: server.defaultSpaceURI, recoveryCode: code)
         await server.inject(SpaceDriveStorage.blockCollection, remoteKey, ATProtocolUnknown(data: .object([
             "$type": .string(SpaceDriveStorage.blockCollection),
             "data": .bytes(Bytes(data: plain)),
@@ -285,7 +289,7 @@ struct DriveEncryptedSpaceTests {
 
         let secret = Data("must never reach the host".utf8)
         for locked in [false, true] {
-            if locked { try store.removeRecoveryCode(for: Self.spaceURI) }
+            if locked { try store.removeRecoveryCode(for: server.defaultSpaceURI) }
             let relaunched = server.makeStorage(vaultStore: store)
             await #expect(throws: (any Error).self) { _ = try await relaunched.load() }
             await #expect(throws: (any Error).self) {
@@ -385,7 +389,7 @@ struct DriveEncryptedSpaceTests {
         defer { try? FileManager.default.removeItem(at: temp) }
 
         let configStore = DriveSharedConfigStore(root: temp.appendingPathComponent("SyncState"))
-        let accountDID = "did:plc:alice"
+        let accountDID = "did:plc:alice-\(UUID().uuidString.lowercased())"
         try await configStore.saveAccounts([DrivePersistedAccountRecord(id: accountDID, handle: "alice.test", authMode: "publicOAuth")])
         try await configStore.saveConfig(DriveFinderConfig(enabledAccountDIDs: [accountDID], accountHandles: [accountDID: "alice.test"], localDriveEnabled: false, backgroundSyncEnabled: true, showMenuBarExtra: false, syncPaused: false, pollIntervalSeconds: 60))
 
@@ -628,7 +632,7 @@ struct DriveEncryptedSpaceTests {
 
     @Test func finderEngineAndBackgroundRunnerFailClosedWhenLockedEvenWithStaleReplica() async throws {
         let server = MockEncryptedSpaceServer()
-        let accountDID = "did:plc:alice"
+        let accountDID = "did:plc:alice-\(UUID().uuidString.lowercased())"
         let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
         let sharedStore = InMemoryDriveVaultKeyStore()
         let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: sharedStore)
@@ -727,7 +731,7 @@ struct DriveEncryptedSpaceTests {
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temp) }
 
-        let accountDID = "did:plc:alice"
+        let accountDID = "did:plc:alice-\(UUID().uuidString.lowercased())"
         let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
         let server = MockEncryptedSpaceServer()
         let vaultStore = InMemoryDriveVaultKeyStore()
@@ -870,7 +874,7 @@ struct DriveEncryptedSpaceTests {
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temp) }
 
-        let accountDID = "did:plc:alice"
+        let accountDID = "did:plc:alice-\(UUID().uuidString.lowercased())"
         let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
         let server = MockEncryptedSpaceServer()
         let vaultStore = InMemoryDriveVaultKeyStore()
@@ -972,8 +976,8 @@ struct DriveEncryptedSpaceTests {
 
         // Fresh storage instance backed by a store that already holds the recovery code.
         let countingStore = CountingVaultKeyStore()
-        try countingStore.setVaultState(.encrypted, for: Self.spaceURI)
-        try countingStore.setRecoveryCode(code, for: Self.spaceURI)
+        try countingStore.setVaultState(.encrypted, for: server.defaultSpaceURI)
+        try countingStore.setRecoveryCode(code, for: server.defaultSpaceURI)
         let storage = server.makeStorage(vaultStore: countingStore)
 
         var blocks: [(key: String, data: Data)] = []
@@ -1062,7 +1066,7 @@ struct DriveEncryptedSpaceTests {
     @Test func invalidateUnlockedCacheEvictsCachedRecoveryCodeAfterExternalLock() async throws {
         let server = MockEncryptedSpaceServer()
         let store = InMemoryDriveVaultKeyStore()
-        let spaceURI = "at://did:plc:alice/blue.catbird.space.definition/personal"
+        let spaceURI = "at://did:plc:alice-\(UUID().uuidString.lowercased())/blue.catbird.space.definition/personal"
         let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: store)
         let code = try DriveSpaceCipher.generateRecoveryCode()
         try await storage.initializeEncryption(recoveryCode: code)
@@ -1086,7 +1090,7 @@ struct DriveEncryptedSpaceTests {
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temp) }
 
-        let accountDID = "did:plc:alice"
+        let accountDID = "did:plc:alice-\(UUID().uuidString.lowercased())"
         let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
         let server = MockEncryptedSpaceServer()
         let vaultStore = InMemoryDriveVaultKeyStore()
@@ -1326,6 +1330,9 @@ struct DriveEncryptedSpaceTests {
             #expect(throws: DriveError.vaultLocked) {
                 _ = try secret2.withBytes { $0.count }
             }
+        }
+        for _ in 0..<50 where registry.registeredCacheCount(for: spaceURI) != 0 {
+            try await Task.sleep(for: .milliseconds(10))
         }
         #expect(registry.registeredCacheCount(for: spaceURI) == 0)
     }
