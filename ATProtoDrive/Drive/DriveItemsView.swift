@@ -894,7 +894,7 @@ extension DriveWorkspace {
                     } label: {
                         HStack(spacing: 6) {
                             Circle()
-                                .fill(Color.driveAccentBlue)
+                                .fill(DriveTheme.systemAccent)
                                 .frame(width: 6, height: 6)
                             Text(pct.map { "\(count) \(count == 1 ? "transfer" : "transfers") · \($0)%" }
                                  ?? "\(count) \(count == 1 ? "transfer" : "transfers")")
@@ -906,10 +906,10 @@ extension DriveWorkspace {
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 3)
-                        .background(Color.driveAccentBlue.opacity(0.14), in: Capsule())
+                        .background(DriveTheme.selectionFill, in: Capsule())
                         .overlay(
                             Capsule()
-                                .strokeBorder(Color.driveAccentBlue.opacity(0.35), lineWidth: 1)
+                                .strokeBorder(DriveTheme.systemAccent.opacity(0.35), lineWidth: 1)
                         )
                     }
                     .buttonStyle(.plain)
@@ -1096,11 +1096,11 @@ private struct DriveActiveTransfersPopover: View {
                                 if let fraction = transfer.fractionCompleted {
                                     ProgressView(value: fraction)
                                         .progressViewStyle(.linear)
-                                        .tint(Color.driveAccentBlue)
+                                        .tint(DriveTheme.systemAccent)
                                 } else {
                                     ProgressView()
                                         .progressViewStyle(.linear)
-                                        .tint(Color.driveAccentBlue)
+                                        .tint(DriveTheme.systemAccent)
                                 }
                             }
                         }
