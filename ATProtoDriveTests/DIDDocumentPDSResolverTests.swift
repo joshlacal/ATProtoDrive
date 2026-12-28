@@ -6,6 +6,28 @@ import Petrel
 
 private let fixtureDID = "did:plc:4hqjfn7m6n5hno3doamuhgef"
 
+private actor DIDTestSignalGate {
+    private var isOpen = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        guard !isOpen else { return }
+        isOpen = true
+        let continuations = waiters
+        waiters.removeAll()
+        for continuation in continuations {
+            continuation.resume()
+        }
+    }
+
+    func wait() async {
+        guard !isOpen else { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+}
+
 private enum StubPooledRouteAction: Sendable {
     case response(statusCode: Int, headers: [String: String], chunks: [Data])
     case redirect(statusCode: Int, location: String)
@@ -840,6 +862,76 @@ struct DIDDocumentPDSResolverTests {
         let results = try await [first, second, third]
         #expect(results.allSatisfy { $0.did == fixtureDID })
         #expect(fetchCount.withLock { $0 } == 1)
+    }
+
+    @Test("clearCache detaches in-flight lookups and prevents stale completions from repopulating the cache")
+    func clearCacheDetachesInFlightLookupAndFencesStalePublication() async throws {
+        let firstStarted = DIDTestSignalGate()
+        let releaseFirst = DIDTestSignalGate()
+        let thirdStarted = DIDTestSignalGate()
+        let releaseThird = DIDTestSignalGate()
+        let fetchCount = OSAllocatedUnfairLock(initialState: 0)
+
+        let resolver = DIDDocumentPDSResolver(
+            fetchDocument: { url in
+                let attempt = fetchCount.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                let did = url.lastPathComponent
+                switch attempt {
+                case 1:
+                    await firstStarted.signal()
+                    await releaseFirst.wait()
+                    return (200, Self.makeDIDDocumentJSON(did: did, pdsEndpoint: "https://old-pds.example.com"))
+                case 2:
+                    return (200, Self.makeDIDDocumentJSON(did: did, pdsEndpoint: "https://fresh-pds.example.com"))
+                case 3:
+                    await thirdStarted.signal()
+                    await releaseThird.wait()
+                    return (200, Self.makeDIDDocumentJSON(did: did, pdsEndpoint: "https://stale-after-clear.example.com"))
+                default:
+                    return (200, Self.makeDIDDocumentJSON(did: did, pdsEndpoint: "https://post-clear-fresh.example.com"))
+                }
+            },
+            cacheTTL: 300,
+            maxCacheEntries: 16
+        )
+
+        // Start a lookup and wait until it is in flight, then clear the cache.
+        let oldLookup = Task { try await resolver.resolvePDS(for: fixtureDID) }
+        await firstStarted.wait()
+
+        await resolver.clearCache()
+
+        // First lookup after clear must fetch fresh data instead of reusing the pre-clear task.
+        let freshResult = try await resolver.resolvePDS(for: fixtureDID)
+        #expect(freshResult.pdsURL == URL(string: "https://fresh-pds.example.com")!)
+        #expect(fetchCount.withLock { $0 } == 2)
+
+        // Allow the old lookup to complete last; it must not overwrite the fresh cached document.
+        await releaseFirst.signal()
+        let oldResult = try await oldLookup.value
+        #expect(oldResult.pdsURL == URL(string: "https://old-pds.example.com")!)
+
+        let cachedAfterOldCompletes = try await resolver.resolvePDS(for: fixtureDID)
+        #expect(cachedAfterOldCompletes.pdsURL == URL(string: "https://fresh-pds.example.com")!)
+        #expect(fetchCount.withLock { $0 } == 2)
+
+        // If an old pre-clear lookup finishes before the next request starts, the cleared cache stays empty.
+        await resolver.clearCache()
+        let staleBeforeEmpty = Task { try await resolver.resolvePDS(for: fixtureDID) }
+        await thirdStarted.wait()
+
+        await resolver.clearCache()
+        await releaseThird.signal()
+        let staleResult = try await staleBeforeEmpty.value
+        #expect(staleResult.pdsURL == URL(string: "https://stale-after-clear.example.com")!)
+        #expect(await resolver.cachedDocumentCount == 0)
+
+        let postClearFresh = try await resolver.resolvePDS(for: fixtureDID)
+        #expect(postClearFresh.pdsURL == URL(string: "https://post-clear-fresh.example.com")!)
+        #expect(fetchCount.withLock { $0 } == 4)
     }
 
     // MARK: - Pooled AnonymousHTTPTransport Tests

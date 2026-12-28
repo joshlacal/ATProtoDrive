@@ -30,6 +30,7 @@ public actor PublicATProtoClientPool {
     private var entries: [URL: Entry] = [:]
     private var inFlightOriginTasks: [URL: Task<ATProtoClient, Never>] = [:]
     private var accessSequence: UInt64 = 0
+    private var poolGeneration: UInt64 = 0
 
     var cachedOriginCount: Int {
         entries.count
@@ -89,6 +90,7 @@ public actor PublicATProtoClientPool {
             return await existingTask.value
         }
 
+        let generation = poolGeneration
         let baseURL = ATProtoClient.defaultBaseURL
         let factory = makeClient
         let task = Task<ATProtoClient, Never> {
@@ -102,7 +104,9 @@ public actor PublicATProtoClientPool {
         }
 
         let client = await task.value
-        defaultHandleClient = client
+        if poolGeneration == generation && inFlightDefaultHandleTask == task {
+            defaultHandleClient = client
+        }
         return client
     }
 
@@ -126,6 +130,7 @@ public actor PublicATProtoClientPool {
             return await existingTask.value
         }
 
+        let generation = poolGeneration
         let factory = makeClient
         let task = Task<ATProtoClient, Never> {
             await factory(key)
@@ -138,9 +143,11 @@ public actor PublicATProtoClientPool {
         }
 
         let client = await task.value
-        accessSequence &+= 1
-        entries[key] = Entry(client: client, lastAccessedSequence: accessSequence)
-        evictIfNeeded()
+        if poolGeneration == generation && inFlightOriginTasks[key] == task {
+            accessSequence &+= 1
+            entries[key] = Entry(client: client, lastAccessedSequence: accessSequence)
+            evictIfNeeded()
+        }
         return client
     }
 
@@ -153,8 +160,11 @@ public actor PublicATProtoClientPool {
     }
 
     public func clear() {
+        poolGeneration &+= 1
         defaultHandleClient = nil
+        inFlightDefaultHandleTask = nil
         entries.removeAll()
+        inFlightOriginTasks.removeAll()
     }
 
     private func evictIfNeeded() {

@@ -189,6 +189,7 @@ public actor DIDDocumentPDSResolver: DIDDocumentPDSResolving {
     private var documentCache: [String: CacheEntry] = [:]
     private var inFlightDocumentTasks: [String: Task<DIDDocument, Error>] = [:]
     private var accessSequence: UInt64 = 0
+    private var cacheGeneration: UInt64 = 0
 
     var cachedDocumentCount: Int {
         documentCache.count
@@ -209,7 +210,9 @@ public actor DIDDocumentPDSResolver: DIDDocumentPDSResolving {
     }
 
     public func clearCache() {
+        cacheGeneration &+= 1
         documentCache.removeAll()
+        inFlightDocumentTasks.removeAll()
     }
 
     public static func documentURL(
@@ -463,6 +466,7 @@ public actor DIDDocumentPDSResolver: DIDDocumentPDSResolving {
             return try await existingTask.value
         }
 
+        let generation = cacheGeneration
         let fetchDocument = self.fetchDocument
         let task = Task<DIDDocument, Error> {
             let (statusCode, data) = try await fetchDocument(url)
@@ -497,7 +501,9 @@ public actor DIDDocumentPDSResolver: DIDDocumentPDSResolving {
         }
 
         let document = try await task.value
-        storeInCache(document, for: did)
+        if cacheGeneration == generation && inFlightDocumentTasks[did] == task {
+            storeInCache(document, for: did)
+        }
         return document
     }
 
