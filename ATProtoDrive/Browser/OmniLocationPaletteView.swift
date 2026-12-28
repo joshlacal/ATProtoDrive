@@ -246,7 +246,7 @@ public struct OmniLocationPaletteView: View {
             HStack(spacing: 12) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(isInputFocused ? Color.driveAccentBlue : .secondary)
+                    .foregroundStyle(isInputFocused ? DriveTheme.systemAccent : .secondary)
 
                 TextField(
                     model.intent.placeholder,
@@ -291,7 +291,7 @@ public struct OmniLocationPaletteView: View {
             .frame(height: 54)
 
             Rectangle()
-                .fill(isInputFocused ? Color.driveAccentBlue.opacity(0.85) : Color.primary.opacity(0.1))
+                .fill(isInputFocused ? DriveTheme.systemAccent.opacity(0.85) : Color.primary.opacity(0.1))
                 .frame(height: 1)
         }
     }
@@ -385,7 +385,7 @@ public struct OmniLocationPaletteView: View {
                 if row.source == current {
                     Image(systemName: "checkmark")
                         .font(.caption.bold())
-                        .foregroundStyle(Color.driveAccentBlue)
+                        .foregroundStyle(DriveTheme.systemAccent)
                         .accessibilityLabel("Current location")
                 }
 
@@ -405,7 +405,7 @@ public struct OmniLocationPaletteView: View {
             .frame(minHeight: 38)
             .contentShape(Rectangle())
             .background(
-                selected ? Color.driveAccentBlue.opacity(0.18) : Color.clear,
+                selected ? DriveTheme.selectionFill : Color.clear,
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
             )
         }
@@ -425,7 +425,7 @@ public struct OmniLocationPaletteView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "globe")
                         .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(selected ? Color.driveAccentBlue : .secondary)
+                        .foregroundStyle(selected ? DriveTheme.systemAccent : .secondary)
                         .frame(width: 20)
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -451,7 +451,7 @@ public struct OmniLocationPaletteView: View {
                 .padding(.vertical, 8)
                 .contentShape(Rectangle())
                 .background(
-                    selected ? Color.driveAccentBlue.opacity(0.18) : Color.clear,
+                    selected ? DriveTheme.selectionFill : Color.clear,
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                 )
             }
@@ -466,7 +466,7 @@ public struct OmniLocationPaletteView: View {
                 HStack(spacing: 10) {
                     Image(systemName: "key")
                         .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(selected ? Color.driveAccentBlue : .secondary)
+                        .foregroundStyle(selected ? DriveTheme.systemAccent : .secondary)
                         .frame(width: 20)
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -499,7 +499,7 @@ public struct OmniLocationPaletteView: View {
                 .padding(.vertical, 8)
                 .contentShape(Rectangle())
                 .background(
-                    selected ? Color.driveAccentBlue.opacity(0.18) : Color.clear,
+                    selected ? DriveTheme.selectionFill : Color.clear,
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                 )
             }
@@ -541,7 +541,7 @@ public struct OmniLocationPaletteView: View {
                 .padding(.vertical, 8)
                 .contentShape(Rectangle())
                 .background(
-                    selected ? Color.driveAccentBlue.opacity(0.18) : Color.clear,
+                    selected ? DriveTheme.selectionFill : Color.clear,
                     in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                 )
             }
@@ -616,7 +616,7 @@ public struct OmniLocationPaletteView: View {
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(Color.driveAccentBlue)
+                .foregroundStyle(DriveTheme.systemAccent)
             } else if model.isOpeningRepository || model.isOpeningSpace {
                 ProgressView()
                     .controlSize(.small)
@@ -692,7 +692,7 @@ public struct OmniLocationPaletteView: View {
             return Color.cyan
         case .account:
             if row.accountDestination == .spaces { return Color.indigo }
-            return Color.driveAccentBlue
+            return DriveTheme.systemAccent
         case .openedAndRecent:
             return Color.cyan
         case .utilities:

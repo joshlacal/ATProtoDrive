@@ -45,6 +45,9 @@ struct DriveQuickPreviewStage: View {
             footer
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .onExitCommand {
+            onClose()
+        }
     }
 
     private var header: some View {
@@ -60,7 +63,7 @@ struct DriveQuickPreviewStage: View {
 
             if !item.isFolder && item.canEditText && !model.readOnly {
                 Button("Edit", systemImage: "square.and.pencil") {
-                    model.edit(item)
+                    model.requestEdit(item)
                 }
                 .controlSize(.small)
                 .help("Open in Document Studio")
@@ -116,12 +119,12 @@ struct DriveQuickPreviewStage: View {
     @ViewBuilder
     private var content: some View {
         if item.isFolder {
-            let children = model.catalog.items.values.filter { $0.parent == item.id && $0.trashedAt == nil }
+            let childCount = model.catalogIndex.counts(in: item.id).total
             ContentUnavailableView {
                 Label(item.name, systemImage: "folder.fill")
                     .foregroundStyle(.cyan.gradient)
             } description: {
-                Text(children.count == 1 ? "1 item inside this folder" : "\(children.count.formatted()) items inside this folder")
+                Text(childCount == 1 ? "1 item inside this folder" : "\(childCount.formatted()) items inside this folder")
                     .monospacedDigit()
             } actions: {
                 Button("Open Folder") { onOpenFolder(item) }
@@ -131,7 +134,7 @@ struct DriveQuickPreviewStage: View {
             DriveQLPreviewRepresentable(url: url)
                 .id(url)
                 .padding(8)
-        } else if model.busy == "Preparing preview" {
+        } else if model.isPreparingPreview {
             ProgressView("Preparing preview…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
@@ -149,7 +152,7 @@ struct DriveQuickPreviewStage: View {
 
     private var footer: some View {
         HStack(spacing: 12) {
-            Text(item.typeLabel)
+            Text(model.catalogIndex.typeLabel(for: item))
                 .lineLimit(1)
             if !item.isFolder {
                 Text("·")

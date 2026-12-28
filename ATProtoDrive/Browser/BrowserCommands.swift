@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 @MainActor
@@ -18,6 +19,14 @@ public struct BrowserFocusSearchAction: Sendable {
     }
 }
 
+@MainActor
+struct DriveFileCommands: Sendable {
+    let duplicate: (@MainActor @Sendable () -> Void)?
+    let getInfo: (@MainActor @Sendable () -> Void)?
+    let copy: (@MainActor @Sendable () -> Void)?
+    let paste: (@MainActor @Sendable () -> Void)?
+}
+
 public extension FocusedValues {
     @Entry var browserRefreshAction: BrowserRefreshAction?
     @Entry var browserSession: BrowserSession?
@@ -26,6 +35,7 @@ public extension FocusedValues {
 
 extension FocusedValues {
     @Entry var driveOpen: DriveOpenAction?
+    @Entry var driveFileCommands: DriveFileCommands?
     @Entry var enclosingFolderSession: BrowserSession?
     @Entry var folderBrowser: DriveBrowser?
     @Entry var driveTextDraft: DriveTextDraft?
@@ -39,6 +49,7 @@ public struct BrowserCommands: Commands {
     @FocusedValue(\.browserRefreshAction) private var focusedRefreshAction
     @FocusedValue(\.browserSession) private var focusedSession
     @FocusedValue(\.browserFocusSearchAction) private var focusedSearchAction
+    @FocusedValue(\.driveFileCommands) private var focusedFileCommands
 
     @FocusedValue(\.driveComparisonPresented) private var comparing
 
@@ -47,15 +58,37 @@ public struct BrowserCommands: Commands {
     private var session: BrowserSession? { comparing == true ? nil : focusedSession }
     private var refreshAction: BrowserRefreshAction? { comparing == true ? nil : focusedRefreshAction }
     private var focusSearchAction: BrowserFocusSearchAction? { comparing == true ? nil : focusedSearchAction }
+    private var fileCommands: DriveFileCommands? { (comparing == true || editor != nil) ? nil : focusedFileCommands }
 
     @FocusedValue(\.driveOpen) private var driveOpen
     @FocusedValue(\.enclosingFolderSession) private var enclosingFolderSession
+
+    private var isTextResponderOrSheet: Bool {
+        guard let window = NSApp.keyWindow else { return true }
+        return window.sheetParent != nil || window.attachedSheet != nil || window.firstResponder is NSTextView
+    }
 
     public init() {}
 
     public var body: some Commands {
         SidebarCommands()
         CommandGroup(after: .newItem) {
+            if editor == nil {
+                Button("Duplicate") {
+                    guard !isTextResponderOrSheet else { return }
+                    fileCommands?.duplicate?()
+                }
+                .keyboardShortcut("d", modifiers: .command)
+                .disabled(fileCommands?.duplicate == nil)
+
+                Button("Get Info") {
+                    guard !isTextResponderOrSheet else { return }
+                    fileCommands?.getInfo?()
+                }
+                .keyboardShortcut("i", modifiers: .command)
+                .disabled(fileCommands?.getInfo == nil)
+            }
+
             Divider()
             Button("Add Account…") {
                 session?.isAddAccountSheetPresented = true
@@ -153,6 +186,36 @@ public struct BrowserCommands: Commands {
             Divider()
 
             Toggle("Show Developer Tools", isOn: $showDeveloperTools)
+        }
+
+        CommandGroup(replacing: .pasteboard) {
+            Button("Cut") {
+                NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: nil)
+            }
+            .keyboardShortcut("x", modifiers: .command)
+
+            Button("Copy") {
+                if !isTextResponderOrSheet, let copy = fileCommands?.copy {
+                    copy()
+                } else {
+                    NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil)
+                }
+            }
+            .keyboardShortcut("c", modifiers: .command)
+
+            Button("Paste") {
+                if !isTextResponderOrSheet, let paste = fileCommands?.paste {
+                    paste()
+                } else {
+                    NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil)
+                }
+            }
+            .keyboardShortcut("v", modifiers: .command)
+
+            Button("Select All") {
+                NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+            }
+            .keyboardShortcut("a", modifiers: .command)
         }
 
         CommandGroup(after: .pasteboard) {

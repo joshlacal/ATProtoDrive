@@ -120,13 +120,15 @@ public struct JSONTreeNode: Identifiable, Equatable, Sendable {
 /// Interactive, collapsible, syntax-tinted SF Mono JSON tree view for `BrowserInspectorView`.
 public struct JSONTreeView: View {
     public let rawJSON: String
+    public let onOpenATURI: ((String) -> Void)?
 
     @State private var expandedIDs: Set<String> = []
     @State private var initializedForJSON: String?
     @State private var copiedJSON = false
 
-    public init(rawJSON: String) {
+    public init(rawJSON: String, onOpenATURI: ((String) -> Void)? = nil) {
         self.rawJSON = rawJSON
+        self.onOpenATURI = onOpenATURI
     }
 
     private var rootNode: JSONTreeNode? {
@@ -167,14 +169,14 @@ public struct JSONTreeView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     if case .object(let children) = root.value, !children.isEmpty {
                         ForEach(children) { child in
-                            JSONTreeRowView(node: child, depth: 0, expandedIDs: $expandedIDs)
+                            JSONTreeRowView(node: child, depth: 0, expandedIDs: $expandedIDs, onOpenATURI: onOpenATURI)
                         }
                     } else if case .array(let children) = root.value, !children.isEmpty {
                         ForEach(children) { child in
-                            JSONTreeRowView(node: child, depth: 0, expandedIDs: $expandedIDs)
+                            JSONTreeRowView(node: child, depth: 0, expandedIDs: $expandedIDs, onOpenATURI: onOpenATURI)
                         }
                     } else {
-                        JSONTreeRowView(node: root, depth: 0, expandedIDs: $expandedIDs)
+                        JSONTreeRowView(node: root, depth: 0, expandedIDs: $expandedIDs, onOpenATURI: onOpenATURI)
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -221,6 +223,7 @@ private struct JSONTreeRowView: View {
     let node: JSONTreeNode
     let depth: Int
     @Binding var expandedIDs: Set<String>
+    let onOpenATURI: ((String) -> Void)?
 
     private var isExpanded: Bool {
         expandedIDs.contains(node.id)
@@ -265,7 +268,7 @@ private struct JSONTreeRowView: View {
 
             if node.isContainer && isExpanded {
                 ForEach(node.children) { child in
-                    JSONTreeRowView(node: child, depth: depth + 1, expandedIDs: $expandedIDs)
+                    JSONTreeRowView(node: child, depth: depth + 1, expandedIDs: $expandedIDs, onOpenATURI: onOpenATURI)
                 }
             }
         }
@@ -288,13 +291,33 @@ private struct JSONTreeRowView: View {
             }
             .buttonStyle(.plain)
         case .string(let text):
-            Text("\"\(text)\"")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.green)
-                .lineLimit(4)
-                .truncationMode(.tail)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            if let onOpenATURI, ParsedATURI.parse(text) != nil {
+                Button {
+                    onOpenATURI(text)
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("\"\(text)\"")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(Color.accentColor)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .multilineTextAlignment(.leading)
+                        Image(systemName: "arrow.right.circle")
+                            .font(.caption2)
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("Inspect referenced record \(text)")
+            } else {
+                Text("\"\(text)\"")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.green)
+                    .lineLimit(4)
+                    .truncationMode(.tail)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         case .number(let number):
             Text(number)
                 .font(.system(.caption, design: .monospaced))

@@ -3,7 +3,7 @@ import Foundation
 import Observation
 import UniformTypeIdentifiers
 
-enum DriveSection: String, CaseIterable, Identifiable {
+enum DriveSection: String, CaseIterable, Identifiable, Sendable {
     case files = "Files", recent = "Recent", starred = "Starred", trash = "Trash"
     var id: Self { self }
     var icon: String {
@@ -25,12 +25,12 @@ enum DriveSection: String, CaseIterable, Identifiable {
     }
 }
 
-enum DriveSort: String, CaseIterable, Identifiable {
+enum DriveSort: String, CaseIterable, Identifiable, Sendable {
     case name = "Name", date = "Date modified", size = "Size", kind = "Kind"
     var id: Self { self }
 }
 
-enum DriveFilter: String, CaseIterable, Identifiable {
+enum DriveFilter: String, CaseIterable, Identifiable, Sendable {
     case all = "All types", folders = "Folders", images = "Images", documents = "Documents", media = "Audio & video", archives = "Archives"
     var id: Self { self }
 
@@ -49,7 +49,7 @@ enum DriveFilter: String, CaseIterable, Identifiable {
     }
 }
 
-enum DriveCriterion: String, CaseIterable, Identifiable {
+enum DriveCriterion: String, CaseIterable, Identifiable, Sendable {
     case any = "Any item", starred = "Starred", versions = "With earlier versions", large = "10 MB or larger"
     var id: Self { self }
 
@@ -63,7 +63,7 @@ enum DriveCriterion: String, CaseIterable, Identifiable {
     }
 }
 
-struct DriveOrder: SortComparator {
+struct DriveOrder: SortComparator, Sendable {
     let field: DriveSort
     var order: SortOrder = .forward
 
@@ -80,9 +80,23 @@ struct DriveOrder: SortComparator {
         if result == .orderedSame || order == .forward { return result }
         return result == .orderedAscending ? .orderedDescending : .orderedAscending
     }
+
+    func compare(_ a: DriveItem, _ b: DriveItem, index: DriveCatalogIndex) -> ComparisonResult {
+        let result: ComparisonResult
+        switch field {
+        case .name: result = a.name.localizedStandardCompare(b.name)
+        case .date: result = (a.trashedAt ?? a.modified).compare(b.trashedAt ?? b.modified)
+        case .kind: result = index.typeLabel(for: a).localizedStandardCompare(index.typeLabel(for: b))
+        case .size:
+            let left = a.current?.size ?? 0, right = b.current?.size ?? 0
+            result = left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
+        }
+        if result == .orderedSame || order == .forward { return result }
+        return result == .orderedAscending ? .orderedDescending : .orderedAscending
+    }
 }
 
-struct DriveQuery: Equatable {
+struct DriveQuery: Equatable, Sendable {
     var folder: UUID?
     var section: DriveSection = .files
     var search = ""
@@ -113,27 +127,40 @@ struct DriveQuery: Equatable {
     }
 
     func results(in catalog: DriveCatalog) -> [DriveItem] {
+        results(in: catalog, index: DriveCatalogIndex(catalog: catalog))
+    }
+
+    func results(in catalog: DriveCatalog, index: DriveCatalogIndex) -> [DriveItem] {
         let text = term, scope = scopedFolder
-        let items = catalog.items.values.filter { item in
-            if !text.isEmpty && !item.name.localizedStandardContains(text) { return false }
-            switch section {
-            case .trash:
-                guard item.trashedAt != nil, !catalog.ancestors(of: item).contains(where: { $0.trashedAt != nil }) else { return false }
-            case .files, .recent, .starred:
-                if section == .files && text.isEmpty && item.parent != folder { return false }
-                if section == .starred && !item.starred { return false }
-                if section == .recent && item.isFolder { return false }
-                if item.trashedAt != nil { return false }
-                let ancestors = catalog.ancestors(of: item)
-                if let scope, !ancestors.contains(where: { $0.id == scope }) { return false }
-                if ancestors.contains(where: { $0.trashedAt != nil }) { return false }
+        let candidates: [DriveItem]
+        switch section {
+        case .trash:
+            candidates = index.topLevelTrashed
+        case .files:
+            if text.isEmpty {
+                if let folder, index.isTrashed(id: folder) {
+                    candidates = []
+                } else {
+                    candidates = index.children(of: folder)
+                }
+            } else if let scope {
+                candidates = index.activeDescendants(of: scope)
+            } else {
+                candidates = index.activeItems
             }
-            return criterion.matches(item) && filter.matches(item)
+        case .recent:
+            candidates = index.activeFiles
+        case .starred:
+            candidates = index.activeStarred
+        }
+        let items = candidates.filter { item in
+            if !text.isEmpty && !item.name.localizedStandardContains(text) { return false }
+            return criterion.matches(item) && index.matches(filter, item: item)
         }
         let comparator = DriveOrder(field: sort, order: ascending ? .forward : .reverse)
         return items.sorted { a, b in
             if section == .files && a.isFolder != b.isFolder { return a.isFolder }
-            let order = comparator.compare(a, b)
+            let order = comparator.compare(a, b, index: index)
             if order != .orderedSame { return order == .orderedAscending }
             let names = a.name.localizedStandardCompare(b.name)
             return names == .orderedSame ? a.id.uuidString < b.id.uuidString : names == .orderedAscending
@@ -220,6 +247,40 @@ struct DriveInlineRename: Equatable {
     let itemID: UUID
     let surface: DriveInlineRenameSurface
 }
+
+struct DriveActiveTransfer: Identifiable, Equatable {
+    let id: UUID
+    let jobID: UUID?
+    let title: String
+    let bytesCompleted: Int64
+    let totalBytes: Int64?
+
+    var fractionCompleted: Double? {
+        guard let totalBytes, totalBytes > 0 else { return nil }
+        return min(max(Double(bytesCompleted) / Double(totalBytes), 0), 1)
+    }
+}
+
+struct DriveClipboardPayload: Codable, Equatable, Sendable {
+    static let typeIdentifier = "blue.catbird.atprotodrive.clipboard"
+    static let pasteboardType = NSPasteboard.PasteboardType(typeIdentifier)
+
+    let windowID: UUID
+    let libraryKey: String?
+    let ids: Set<UUID>
+}
+
+enum PendingStageTransition: Equatable {
+    case close
+    case edit(DriveItem)
+    case quickLook(DriveItem)
+    case newTextDocument
+    case railSelect(DriveItem)
+    case railOpen(DriveItem)
+    case railSpace(DriveItem)
+    case sessionNavigation(BrowserSession.NavigationTransition)
+}
+
 @MainActor @Observable
 final class DriveBrowser {
     let windowID = UUID()
@@ -261,7 +322,10 @@ final class DriveBrowser {
     var onTeamLocalChange: (@MainActor (_ spaceURI: String) -> Void)?
     var onTeamVaultUnlocked: (@MainActor (_ spaceURI: String) -> Void)?
     var onTeamVaultLocked: (@MainActor (_ spaceURI: String) async -> Void)?
+    var onOpenFolder: (@MainActor (_ folder: DriveItem) -> Void)?
+    var onSessionNavigation: (@MainActor (_ transition: BrowserSession.NavigationTransition) -> Void)?
     private(set) var visible: [DriveItem] = []
+    private(set) var catalogIndex = DriveCatalogIndex.empty
     private(set) var catalog = DriveCatalog() {
         didSet {
             refreshVisible()
@@ -270,12 +334,38 @@ final class DriveBrowser {
             }
         }
     }
+    var searchText = "" {
+        didSet {
+            guard !suppressingSearchDebounce, oldValue != searchText else { return }
+            scheduleSearch(for: searchText)
+        }
+    }
+    @ObservationIgnored var searchDebounce: Duration = .milliseconds(120)
+    private(set) var isSearching = false
+    @ObservationIgnored private var suppressingSearchDebounce = false
+    @ObservationIgnored private var suppressingQueryRefresh = false
+    @ObservationIgnored private var catalogVersion: UInt64 = 0
+    @ObservationIgnored private var queryGeneration: UInt64 = 0
+    @ObservationIgnored private var queryTask: Task<Void, Never>?
     var query = DriveQuery() {
         didSet {
+            guard !suppressingQueryRefresh else { return }
             if oldValue != query {
+                let pendingSearch = searchText != query.search ? searchText : nil
+                cancelPendingQuery()
                 interaction &+= 1
                 inlineRename = nil
-                refreshVisible()
+                if oldValue.search != query.search
+                    || oldValue.section != query.section
+                    || oldValue.folder != query.folder {
+                    syncSearchText(to: query.search)
+                    refreshVisible()
+                } else {
+                    refreshVisible()
+                    if let pendingSearch {
+                        scheduleSearch(for: pendingSearch)
+                    }
+                }
             }
         }
     }
@@ -301,10 +391,13 @@ final class DriveBrowser {
         let kind: ResultKind
 
         func title(in catalog: DriveCatalog, root: String) -> String {
+            title(in: DriveCatalogIndex(catalog: catalog), root: root)
+        }
+
+        func title(in index: DriveCatalogIndex, root: String) -> String {
             switch kind {
             case .restored:
-                let parents = catalog.ancestors(of: target).map(\.name)
-                let folder = parents.isEmpty ? root : parents.joined(separator: " › ")
+                let folder = index.locationPath(for: target, root: root, compact: true)
                 return ids.count == 1 ? "Restored to \(folder)" : "\(ids.count) restored · First in \(folder)"
             case .renamed: return "Renamed · No longer matches this view"
             case .added: return ids.count == 1 ? "Added outside this view" : "\(ids.count) added outside this view"
@@ -319,7 +412,22 @@ final class DriveBrowser {
     var setupRequired = false
     var vaultLocked = false
     var isEncrypted = false
-    var busy: String?
+    /// Exclusive lifecycle/modal operation label (vault lock/unlock, setup, encryption upgrade, repair, share).
+    private(set) var modalBusy: String?
+    var hasModalOperation: Bool { modalBusy != nil }
+    /// Aggregate activity label for compatibility with lifecycle sheets and tests.
+    /// Setting `busy` controls `modalBusy` without blocking decoupled tracks during transfers.
+    var busy: String? {
+        get {
+            modalBusy
+                ?? activeMutationLabel
+                ?? activeReadLabel
+                ?? activeTransferEntries.first?.title
+        }
+        set {
+            modalBusy = newValue
+        }
+    }
     var problem: String?
     var notice: String?
     var dialog: DriveDialog?
@@ -342,13 +450,69 @@ final class DriveBrowser {
     private(set) var isMeasuringUsage = false
     @ObservationIgnored private var usageTask: Task<Void, Never>?
     var stage: DriveWorkspaceStage?
-    var popOutPreview: URL?
+    var pendingStageTransition: PendingStageTransition?
+    var popOutPreview: URL? {
+        didSet {
+            if popOutPreview == nil, let popOutPreviewDirectory {
+                try? FileManager.default.removeItem(at: popOutPreviewDirectory)
+                self.popOutPreviewDirectory = nil
+            }
+        }
+    }
+    private(set) var popOutPreviewDirectory: URL?
     var movePopoverPresented = false
     var preview: URL?
     private(set) var previewDirectory: URL?
-    @ObservationIgnored private var preparingPreview = false
+
+    // Track A: Non-blocking read tasks (previews, Document Studio reads, backup selection prep)
+    private(set) var isPreparingPreview = false
+    private(set) var isReadingDocument = false
+    private(set) var isPreparingBackup = false
+    private var activeReadLabel: String? {
+        if isReadingDocument { return "Reading document" }
+        if isPreparingBackup { return "Preparing selected files" }
+        if isPreparingPreview { return "Preparing preview" }
+        return nil
+    }
     @ObservationIgnored private var pendingPreview: (item: DriveItem, request: UUID)?
     @ObservationIgnored private var previewRead: Task<URL, Error>?
+    @ObservationIgnored private var previewTask: Task<Void, Never>?
+    @ObservationIgnored private var previewGeneration: UInt64 = 0
+    @ObservationIgnored private var documentReadTask: Task<Void, Never>?
+    @ObservationIgnored private var documentReadGeneration: UInt64 = 0
+    @ObservationIgnored private var backupPrepTask: Task<Void, Never>?
+    @ObservationIgnored private var backupPrepGeneration: UInt64 = 0
+
+    // Track B: Serialized catalog mutation queue
+    private struct PendingCatalogMutation {
+        let label: String
+        let affectedIDs: Set<UUID>
+        let catalogWide: Bool
+        let afterSuccess: (@MainActor () -> Void)?
+        let operation: @MainActor () async -> Bool
+    }
+    private(set) var activeMutationLabel: String?
+    private(set) var mutatingItemIDs: Set<UUID> = []
+    private(set) var hasCatalogWideMutation = false
+    private(set) var isSavingDocument = false
+    @ObservationIgnored private var activeMutation: PendingCatalogMutation?
+    @ObservationIgnored private var pendingMutations: [PendingCatalogMutation] = []
+    @ObservationIgnored private var mutationRunner: Task<Void, Never>?
+
+    // Track C: Concurrent TransferQueue jobs
+    private struct ActiveTransferEntry {
+        let id: UUID
+        let title: String
+        var jobID: UUID?
+        var task: Task<Void, Never>?
+    }
+    private var activeTransferEntries: [ActiveTransferEntry] = []
+    private(set) var isSyncing = false
+
+    // UndoManager integration with catalog revision tracking
+    @ObservationIgnored weak var undoManager: UndoManager?
+    @ObservationIgnored private var expectedUndoRevision: Int?
+
     var hasActiveEditorStage: Bool { stage?.draft != nil }
     var job: UUID?
     @ObservationIgnored private var task: Task<Void, Never>?
@@ -377,12 +541,109 @@ final class DriveBrowser {
         !readOnly && (account != nil || teamDrive != nil || cloud != nil)
     }
 
+    private static func buildIndex(for catalog: DriveCatalog) async -> DriveCatalogIndex {
+        if catalog.items.isEmpty { return .empty }
+        return await Task.detached(priority: .userInitiated) {
+            DriveCatalogIndex(catalog: catalog)
+        }.value
+    }
+
+    private func syncSearchText(to value: String) {
+        suppressingSearchDebounce = true
+        searchText = value
+        suppressingSearchDebounce = false
+    }
+
+    private func cancelPendingQuery() {
+        queryTask?.cancel()
+        queryTask = nil
+        queryGeneration &+= 1
+        isSearching = false
+    }
+
+    func clearSearch() {
+        cancelPendingQuery()
+        syncSearchText(to: "")
+        if !query.search.isEmpty {
+            query.search = ""
+        }
+    }
+
+    private func scheduleSearch(for text: String) {
+        cancelPendingQuery()
+        interaction &+= 1
+        inlineRename = nil
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if query.search != text {
+                query.search = text
+            }
+            return
+        }
+        let generation = queryGeneration
+        let snapshot = catalog
+        let index = catalogIndex
+        let snapshotVersion = catalogVersion
+        var nextQuery = query
+        nextQuery.search = text
+        let targetQuery = nextQuery
+        let debounce = searchDebounce
+        isSearching = true
+        queryTask = Task { [weak self] in
+            if debounce > .zero {
+                try? await Task.sleep(for: debounce)
+            }
+            guard !Task.isCancelled else { return }
+            let computed = await Task.detached(priority: .userInitiated) { [targetQuery, snapshot, index] in
+                targetQuery.results(in: snapshot, index: index)
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.commitAsyncQueryResult(
+                computed,
+                for: targetQuery,
+                generation: generation,
+                catalogVersion: snapshotVersion,
+                catalogRevision: snapshot.revision
+            )
+        }
+    }
+
+    private func commitAsyncQueryResult(
+        _ results: [DriveItem],
+        for targetQuery: DriveQuery,
+        generation: UInt64,
+        catalogVersion expectedVersion: UInt64,
+        catalogRevision: Int
+    ) {
+        guard queryGeneration == generation,
+              catalogVersion == expectedVersion,
+              catalog.revision == catalogRevision else { return }
+        isSearching = false
+        queryTask = nil
+        suppressingQueryRefresh = true
+        query = targetQuery
+        suppressingQueryRefresh = false
+        applyVisible(results)
+    }
+
+    private func setCatalog(_ latest: DriveCatalog, index: DriveCatalogIndex? = nil) {
+        cancelPendingQuery()
+        catalogIndex = index ?? (latest.items.isEmpty ? .empty : DriveCatalogIndex(catalog: latest))
+        catalogVersion &+= 1
+        catalog = latest
+    }
+
     // Only successful reads and writes describe valid destinations. A temporary
     // empty catalog during a vault lock or failed load must not reset navigation.
-    private func install(_ latest: DriveCatalog) {
-        catalog = latest
+    private func install(_ latest: DriveCatalog, index: DriveCatalogIndex? = nil) {
+        let pendingSearch = searchText != query.search ? searchText : nil
+        setCatalog(latest, index: index)
         if let folder = query.folder, (try? latest.folder(folder)) == nil {
             query.folder = nil
+        }
+        if let pendingSearch {
+            syncSearchText(to: pendingSearch)
+            scheduleSearch(for: pendingSearch)
         }
         if isShowingStorageLens {
             refreshUsage()
@@ -393,7 +654,11 @@ final class DriveBrowser {
     }
 
     private func refreshVisible() {
-        visible = query.results(in: catalog)
+        applyVisible(query.results(in: catalog, index: catalogIndex))
+    }
+
+    private func applyVisible(_ results: [DriveItem]) {
+        visible = results
         if !selection.isEmpty {
             let valid = isShowingStorageLens ? Set(catalog.items.keys) : Set(visible.map(\.id))
             selection.formIntersection(valid)
@@ -404,7 +669,7 @@ final class DriveBrowser {
     /// Recheck visibility and parentage on filter changes, reloads and offline sync.
     private func reportHidden(_ ids: Set<UUID>, kind: ResultKind) {
         let hidden = ids.subtracting(visible.lazy.map(\.id)).compactMap { catalog.items[$0] }
-            .filter { !catalog.isTrashed($0) }
+            .filter { !catalogIndex.isTrashed($0) }
         guard let target = hidden.min(by: { lhs, rhs in
             let order = lhs.name.localizedStandardCompare(rhs.name)
             return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
@@ -424,11 +689,51 @@ final class DriveBrowser {
 
     var accounts: Set<String> { account.map { [$0.id] } ?? [] }
     var selected: DriveItem? { selection.count == 1 ? selection.first.flatMap { catalog.items[$0] } : nil }
-    var canAdd: Bool { !readOnly && query.section == .files && query.term.isEmpty && loaded && busy == nil }
-    var canMutateActiveItems: Bool { !readOnly && query.section != .trash && loaded && busy == nil }
-    var progress: TransferJobRecord? { job.flatMap { queue.job(id: $0) } }
+    var canAdd: Bool { !readOnly && query.section == .files && query.term.isEmpty && loaded && !hasModalOperation }
+    var canMutateActiveItems: Bool { !readOnly && query.section != .trash && loaded && !hasModalOperation }
+    var progress: TransferJobRecord? { (job ?? activeTransferEntries.first?.jobID).flatMap { queue.job(id: $0) } }
     var waitingLabel: String? { library.waits(account?.id).map { "Waiting for your server until \(DriveError.time($0))" } }
     var busyLabel: String? { busy.map { waitingLabel ?? $0 } }
+
+    var activeTransfers: [DriveActiveTransfer] {
+        activeTransferEntries.map { entry in
+            let record = entry.jobID.flatMap { queue.job(id: $0) }
+            return DriveActiveTransfer(
+                id: entry.id,
+                jobID: entry.jobID,
+                title: record?.title ?? entry.title,
+                bytesCompleted: record?.bytesCompleted ?? 0,
+                totalBytes: record?.totalBytes
+            )
+        }
+    }
+
+    var hasActiveTransfers: Bool { !activeTransferEntries.isEmpty }
+
+    var aggregateTransferProgress: Double? {
+        var completed: Int64 = 0
+        var total: Int64 = 0
+        for transfer in activeTransfers {
+            if let itemTotal = transfer.totalBytes, itemTotal > 0 {
+                completed += min(transfer.bytesCompleted, itemTotal)
+                total += itemTotal
+            }
+        }
+        guard total > 0 else { return nil }
+        return min(max(Double(completed) / Double(total), 0), 1)
+    }
+
+    func isMutating(_ itemID: UUID) -> Bool {
+        hasModalOperation || hasCatalogWideMutation || mutatingItemIDs.contains(itemID)
+    }
+
+    func isMutatingAny(_ ids: Set<UUID>) -> Bool {
+        hasModalOperation || hasCatalogWideMutation || !mutatingItemIDs.isDisjoint(with: ids)
+    }
+
+    func isMutatingDocument(_ itemID: UUID?) -> Bool {
+        hasModalOperation || isSavingDocument || (itemID.map { isMutating($0) } ?? false)
+    }
 
     var newerItemsNote: String? {
         switch newerItems {
@@ -457,7 +762,7 @@ final class DriveBrowser {
     var selectedAreStarred: Bool { selection.allSatisfy { catalog.items[$0]?.starred == true } }
 
     func canInlineRename(_ item: DriveItem) -> Bool {
-        canMutateActiveItems && dialog == nil && catalog.items[item.id] != nil
+        canMutateActiveItems && !isMutating(item.id) && dialog == nil && catalog.items[item.id] != nil
     }
 
     func beginInlineRename(_ item: DriveItem, surface: DriveInlineRenameSurface) {
@@ -549,23 +854,25 @@ final class DriveBrowser {
     /// In a folder, go up from the folder itself. In a flat list, reveal
     /// the selected result in its own folder, even after a drive-wide search.
     var enclosingFolderChild: DriveItem? {
-        guard loaded, busy == nil, dialog == nil, comparison == nil, preview == nil, query.section != .trash else { return nil }
+        guard loaded, !hasModalOperation, dialog == nil, comparison == nil, preview == nil, query.section != .trash else { return nil }
         if query.showsLocation {
-            guard let selected, !catalog.isTrashed(selected) else { return nil }
+            guard let selected, !catalogIndex.isTrashed(selected) else { return nil }
             return selected
         }
         guard let id = query.folder, let folder = catalog.items[id], folder.isFolder,
-              !catalog.isTrashed(folder) else { return nil }
+              !catalogIndex.isTrashed(folder) else { return nil }
         return folder
     }
 
     func breadcrumbChild(of ancestor: UUID?) -> UUID? {
         guard query.section == .files, query.term.isEmpty, let id = query.folder,
               let folder = catalog.items[id] else { return nil }
-        return (catalog.ancestors(of: folder) + [folder]).first { $0.parent == ancestor }?.id
+        return (catalogIndex.ancestors(of: folder) + [folder]).first { $0.parent == ancestor }?.id
     }
 
     func navigate(to folder: UUID?, section: DriveSection, selecting id: UUID? = nil) {
+        cancelPendingQuery()
+        syncSearchText(to: "")
         dismissResult()
         inlineRename = nil
         selection.removeAll()
@@ -587,7 +894,10 @@ final class DriveBrowser {
     }
 
     func load(synchronize: Bool = true) async {
-        guard busy == nil, dialog == nil, comparison == nil, !hasActiveEditorStage else { pendingReload = true; return }
+        guard !hasModalOperation, activeMutationLabel == nil, dialog == nil, comparison == nil, !hasActiveEditorStage else {
+            pendingReload = true
+            return
+        }
         pendingReload = false
         let generation = library.token(libraryKey)
         let token = UUID()
@@ -612,6 +922,7 @@ final class DriveBrowser {
                 if let cloud, !readOnly { isEncrypted = (try? await cloud.isEncrypted()) ?? (teamDrive != nil) }
                 await countNewerItems()
             }
+            let builtIndex = await Self.buildIndex(for: latest)
             guard loadingID == token, !Task.isCancelled else { return }
             guard dialog == nil, comparison == nil, !hasActiveEditorStage else { pendingReload = true; return }
             lastToken = generation
@@ -619,7 +930,10 @@ final class DriveBrowser {
             dropped = snapshot?.dropped ?? []
             offlineConflicts = snapshot?.status.conflicts ?? []
             if offlineStatus?.pending != true && offlineConflicts.isEmpty { catalogLevelOfflineConflict = false }
-            install(latest)
+            if expectedUndoRevision != nil && latest.revision != expectedUndoRevision {
+                expectedUndoRevision = nil
+            }
+            install(latest, index: builtIndex)
             loaded = true
             vaultLocked = false
             if snapshot == nil { (rolledBack, repairPlan) = (false, nil) }
@@ -647,7 +961,7 @@ final class DriveBrowser {
                 problem = Self.describe(error)
             }
             if isCloud {
-                catalog = DriveCatalog()
+                setCatalog(DriveCatalog(), index: .empty)
                 selection = []
                 loaded = false
             }
@@ -741,10 +1055,11 @@ final class DriveBrowser {
         guard let teamStorage, let teamDrive, !readOnly else { return }
         run("Initializing Team Drive vault") {
             let initial = try await teamStorage.initializeVault(recoveryCode: recoveryCode)
+            let builtIndex = await Self.buildIndex(for: initial)
             self.setupRequired = false
             self.vaultLocked = false
             self.isEncrypted = true
-            self.install(initial)
+            self.install(initial, index: builtIndex)
             self.loaded = true
             self.library.changed(self.libraryKey)
             self.lastToken = self.library.token(self.libraryKey)
@@ -774,9 +1089,10 @@ final class DriveBrowser {
             let updated = try await self.queue.driveOperation("Encrypting My Drive", accounts: [owner], onStart: { self.job = $0 }) { report in
                 try await space.upgradeToEncrypted(recoveryCode: recoveryCode, progress: report)
             }
+            let builtIndex = await Self.buildIndex(for: updated)
             self.isEncrypted = true
             self.vaultLocked = false
-            self.install(updated)
+            self.install(updated, index: builtIndex)
             self.library.changed(owner)
             self.lastToken = self.library.token(owner)
             self.onVaultUnlocked?(owner)
@@ -799,17 +1115,23 @@ final class DriveBrowser {
 
     @discardableResult
     func lockVaultLocally(discardingPendingEdits: Bool = false) async -> Bool {
-        guard let cloud, !readOnly, busy == nil else { return false }
+        guard let cloud, !readOnly, !hasModalOperation else { return false }
         if !discardingPendingEdits, await hasPendingOfflineEdits() {
             problem = DriveError.pendingChanges.localizedDescription
             return false
         }
 
+        cancelAllTransfers()
+        cancelPreview()
+        documentReadTask?.cancel()
+        backupPrepTask?.cancel()
+        resetUndoState()
+
         loadingID = UUID()
-        busy = teamDrive != nil ? "Locking Team Drive" : "Locking My Drive"
+        modalBusy = teamDrive != nil ? "Locking Team Drive" : "Locking My Drive"
         problem = nil
         notice = nil
-        defer { busy = nil }
+        defer { modalBusy = nil }
 
         invalidateQuickLook()
 
@@ -880,9 +1202,24 @@ final class DriveBrowser {
         cancel()
         task = nil
         job = nil
-        preparingPreview = false
+        mutationRunner?.cancel()
+        mutationRunner = nil
+        pendingMutations.removeAll()
+        activeMutation = nil
+        activeMutationLabel = nil
+        mutatingItemIDs = []
+        hasCatalogWideMutation = false
+        isSavingDocument = false
+        isReadingDocument = false
+        isPreparingBackup = false
+        documentReadTask = nil
+        backupPrepTask = nil
+        activeTransferEntries.removeAll()
+        isPreparingPreview = false
         pendingPreview = nil
         previewRead = nil
+        expectedUndoRevision = nil
+        undoManager?.removeAllActions(withTarget: self)
 
         Task { await thumbnails.clear() }
         offlineStatus = nil
@@ -910,7 +1247,7 @@ final class DriveBrowser {
         loaded = false
         vaultLocked = true
         isEncrypted = true
-        catalog = DriveCatalog()
+        setCatalog(DriveCatalog(), index: .empty)
         selection = []
     }
 
@@ -918,16 +1255,24 @@ final class DriveBrowser {
         try await cloud?.storedRecoveryCode()
     }
 
-    func run(_ label: String, retainingResult: Bool = false, _ operation: @escaping @MainActor () async throws -> Void) {
-        guard busy == nil else { return }
+    /// Exclusive lifecycle/modal track (vault unlock/lock, setup, repair, encryption upgrade, share).
+    func run(
+        _ label: String,
+        retainingResult: Bool = false,
+        afterSuccess: (@MainActor () -> Void)? = nil,
+        _ operation: @escaping @MainActor () async throws -> Void
+    ) {
+        guard !hasModalOperation else { return }
         loadingID = UUID()
-        busy = label
+        modalBusy = label
         if !retainingResult { dismissResult() }
         problem = nil
         notice = nil
         task = Task {
+            var succeeded = false
             do {
                 try await operation()
+                succeeded = true
             } catch is CancellationError {
                 if !vaultLocked {
                     notice = "Cancelled"
@@ -943,13 +1288,207 @@ final class DriveBrowser {
             }
             job = nil
             task = nil
-            busy = nil
-            if !loaded && !setupRequired && !vaultLocked && !rolledBack && problem == nil { await load() }
-            else if syncAfterWrite {
-                syncAfterWrite = false
-                if !catalogLevelOfflineConflict && !Task.isCancelled && !vaultLocked { sync() }
-            } else if pendingReload && dialog == nil && comparison == nil && !hasActiveEditorStage && !vaultLocked { await load(synchronize: false) }
+            modalBusy = nil
+            if succeeded, !vaultLocked, let afterSuccess {
+                afterSuccess()
+            }
+            if !hasModalOperation {
+                if !loaded && !setupRequired && !vaultLocked && !rolledBack && problem == nil { await load() }
+                else if syncAfterWrite {
+                    syncAfterWrite = false
+                    if !catalogLevelOfflineConflict && !Task.isCancelled && !vaultLocked { sync() }
+                } else if pendingReload && dialog == nil && comparison == nil && !hasActiveEditorStage && !vaultLocked { await load(synchronize: false) }
+            }
         }
+    }
+
+    // MARK: Track B — Serialized Catalog Mutation Queue
+
+    private func enqueueMutation(
+        _ label: String,
+        affectedIDs: Set<UUID> = [],
+        catalogWide: Bool = false,
+        retainingResult: Bool = false,
+        afterSuccess: (@MainActor () -> Void)? = nil,
+        operation: @escaping @MainActor () async throws -> Void
+    ) {
+        guard !hasModalOperation else { return }
+        if !retainingResult { dismissResult() }
+        problem = nil
+        notice = nil
+        let work = PendingCatalogMutation(
+            label: label,
+            affectedIDs: affectedIDs,
+            catalogWide: catalogWide,
+            afterSuccess: afterSuccess
+        ) { [weak self] in
+            guard let self else { return false }
+            do {
+                try await operation()
+                return true
+            } catch is CancellationError {
+                if !self.vaultLocked {
+                    self.notice = "Cancelled"
+                    await self.showWhatWasSaved()
+                }
+                return false
+            } catch {
+                if error as? DriveError == .vaultLocked, self.isCloudVault {
+                    self.handleVaultLocked()
+                } else {
+                    if error as? DriveError == .rolledBack, self.canRepair {
+                        self.rolledBack = true
+                    } else {
+                        self.problem = Self.describe(error)
+                    }
+                    await self.showWhatWasSaved()
+                }
+                return false
+            }
+        }
+        pendingMutations.append(work)
+        if activeMutationLabel == nil {
+            activeMutationLabel = label
+        }
+        refreshMutationState()
+        guard mutationRunner == nil else { return }
+        mutationRunner = Task { [weak self] in
+            guard let self else { return }
+            while !self.pendingMutations.isEmpty, !self.vaultLocked, !Task.isCancelled {
+                let next = self.pendingMutations.removeFirst()
+                self.activeMutation = next
+                self.activeMutationLabel = next.label
+                self.refreshMutationState()
+                let succeeded = await next.operation()
+                self.activeMutation = nil
+                self.refreshMutationState()
+                if succeeded, !self.vaultLocked, let afterSuccess = next.afterSuccess {
+                    afterSuccess()
+                }
+                if self.syncAfterWrite && !self.isSyncing {
+                    self.syncAfterWrite = false
+                    if !self.catalogLevelOfflineConflict && !Task.isCancelled && !self.vaultLocked {
+                        self.sync()
+                    }
+                }
+            }
+            self.activeMutation = nil
+            self.activeMutationLabel = nil
+            self.refreshMutationState()
+            self.mutationRunner = nil
+            if self.pendingReload && self.dialog == nil && self.comparison == nil && !self.hasActiveEditorStage && !self.vaultLocked {
+                await self.load(synchronize: false)
+            }
+        }
+    }
+
+    private func refreshMutationState() {
+        var ids = activeMutation?.affectedIDs ?? []
+        var wide = activeMutation?.catalogWide ?? false
+        for queued in pendingMutations {
+            ids.formUnion(queued.affectedIDs)
+            if queued.catalogWide { wide = true }
+        }
+        mutatingItemIDs = ids
+        hasCatalogWideMutation = wide
+    }
+
+    // MARK: Track C — Concurrent Transfers
+
+    func runTransfer(
+        _ label: String,
+        retainingResult: Bool = false,
+        _ operation: @escaping @MainActor (_ trackJob: @escaping @MainActor (UUID) -> Void) async throws -> Void
+    ) {
+        guard !hasModalOperation else { return }
+        if !retainingResult { dismissResult() }
+        problem = nil
+        notice = nil
+        let transferID = UUID()
+        activeTransferEntries.append(ActiveTransferEntry(id: transferID, title: label, jobID: nil, task: nil))
+        let transferTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await operation { [weak self] jobID in
+                    guard let self else { return }
+                    if let index = self.activeTransferEntries.firstIndex(where: { $0.id == transferID }) {
+                        self.activeTransferEntries[index].jobID = jobID
+                    }
+                }
+            } catch is CancellationError {
+                if !self.vaultLocked {
+                    self.notice = "Cancelled"
+                    await self.showWhatWasSaved()
+                }
+            } catch {
+                if error as? DriveError == .vaultLocked, self.isCloudVault {
+                    self.handleVaultLocked()
+                } else {
+                    if error as? DriveError == .rolledBack, self.canRepair {
+                        self.rolledBack = true
+                    } else {
+                        self.problem = Self.describe(error)
+                    }
+                    await self.showWhatWasSaved()
+                }
+            }
+            self.activeTransferEntries.removeAll { $0.id == transferID }
+            if self.syncAfterWrite && !self.isSyncing {
+                self.syncAfterWrite = false
+                if !self.catalogLevelOfflineConflict && !Task.isCancelled && !self.vaultLocked {
+                    self.sync()
+                }
+            } else if self.pendingReload && self.activeMutationLabel == nil && self.dialog == nil && self.comparison == nil && !self.hasActiveEditorStage && !self.vaultLocked {
+                await self.load(synchronize: false)
+            }
+        }
+        if let index = activeTransferEntries.firstIndex(where: { $0.id == transferID }) {
+            activeTransferEntries[index].task = transferTask
+        }
+    }
+
+    @discardableResult
+    func trackExternalTransfer(id: UUID = UUID(), title: String, jobID: UUID? = nil, task: Task<Void, Never>? = nil) -> UUID {
+        activeTransferEntries.append(ActiveTransferEntry(id: id, title: title, jobID: jobID, task: task))
+        return id
+    }
+
+    func updateExternalTransfer(_ id: UUID, jobID: UUID) {
+        if let index = activeTransferEntries.firstIndex(where: { $0.id == id }) {
+            activeTransferEntries[index].jobID = jobID
+        }
+    }
+
+    func finishExternalTransfer(_ id: UUID) {
+        activeTransferEntries.removeAll { $0.id == id }
+    }
+
+    func cancelTransfer(id: UUID) {
+        guard let entry = activeTransferEntries.first(where: { $0.id == id || $0.jobID == id }) else { return }
+        entry.task?.cancel()
+        if let jobID = entry.jobID {
+            queue.cancel(jobID: jobID)
+        }
+    }
+
+    func cancelAllTransfers() {
+        let entries = activeTransferEntries
+        for entry in entries {
+            entry.task?.cancel()
+            if let jobID = entry.jobID {
+                queue.cancel(jobID: jobID)
+            }
+        }
+    }
+
+    func cancelPreview() {
+        previewGeneration &+= 1
+        pendingPreview = nil
+        previewRead?.cancel()
+        previewRead = nil
+        previewTask?.cancel()
+        previewTask = nil
+        isPreparingPreview = false
     }
 
     /// A storage v3 drive saves in steps, so work that failed or was cancelled may be partly done.
@@ -958,16 +1497,28 @@ final class DriveBrowser {
               let saved = await drive.lastSeen(), saved.revision != catalog.revision else { return }
         // An open draft keeps the revision it was started from.
         guard dialog == nil else { pendingReload = true; return }
-        catalog = saved
+        let builtIndex = await Self.buildIndex(for: saved)
+        guard dialog == nil else { pendingReload = true; return }
+        expectedUndoRevision = nil
+        setCatalog(saved, index: builtIndex)
         library.changed(account?.id)
         lastToken = library.token(account?.id)
         onLocalChange?(account?.id)
     }
 
     func cancel() {
-        previewRead?.cancel()
+        cancelPreview()
+        documentReadGeneration &+= 1
+        documentReadTask?.cancel()
+        documentReadTask = nil
+        isReadingDocument = false
+        backupPrepGeneration &+= 1
+        backupPrepTask?.cancel()
+        backupPrepTask = nil
+        isPreparingBackup = false
         task?.cancel()
         if let job { queue.cancel(jobID: job) }
+        cancelAllTransfers()
     }
 
     static func describe(_ error: any Error) -> String {
@@ -998,9 +1549,9 @@ final class DriveBrowser {
         return DriveError.unsupportedServer.localizedDescription
     }
 
-    func apply(_ change: DriveChange, reveal: (kind: ResultKind, start: UInt)? = nil) {
+    func apply(_ change: DriveChange, index: DriveCatalogIndex? = nil, reveal: (kind: ResultKind, start: UInt)? = nil) {
         let unchanged = reveal?.start == interaction
-        install(change.catalog)
+        install(change.catalog, index: index)
         let shown = change.selection.intersection(Set(visible.map(\.id)))
         // Installing the catalog already preserved the still-visible selection.
         // A delayed result must not undo a newer click or search.
@@ -1041,11 +1592,19 @@ final class DriveBrowser {
             usageTask?.cancel()
             usageTask = nil
             isMeasuringUsage = false
+            if isPreparingPreview {
+                cancelPreview()
+            }
+            clearPopOutPreview()
             refreshOfflineAvailability()
         case .vault:
             usageTask?.cancel()
             usageTask = nil
             isMeasuringUsage = false
+            if isPreparingPreview {
+                cancelPreview()
+            }
+            clearPopOutPreview()
         }
     }
 
@@ -1053,6 +1612,10 @@ final class DriveBrowser {
         usageTask?.cancel()
         usageTask = nil
         isMeasuringUsage = false
+        if isPreparingPreview {
+            cancelPreview()
+        }
+        clearPopOutPreview()
         offlineAvailabilityTask?.cancel()
         offlineAvailabilityTask = nil
         activeLens = nil
@@ -1069,6 +1632,10 @@ final class DriveBrowser {
             usageTask?.cancel()
             usageTask = nil
             isMeasuringUsage = false
+            if isPreparingPreview {
+                cancelPreview()
+            }
+            clearPopOutPreview()
         }
     }
 
@@ -1127,11 +1694,12 @@ final class DriveBrowser {
         guard loaded else { return }
         usageTask?.cancel()
         let snapshot = catalog
+        let index = catalogIndex
         isMeasuringUsage = true
         usageTask = Task {
             do {
                 let measured = try await Task.detached(priority: .userInitiated) {
-                    try await DriveUsage.measure(snapshot)
+                    try await DriveUsage.measure(snapshot, index: index)
                 }.value
                 guard !Task.isCancelled, self.isShowingStorageLens else { return }
                 self.usage = measured
@@ -1152,38 +1720,44 @@ final class DriveBrowser {
             return
         }
         guard !readOnly, loaded else { return }
-        let before = catalog, target = storage
-        run("Emptying Trash") {
+        let target = storage
+        enqueueMutation("Emptying Trash", catalogWide: true) {
+            let before = self.catalog
             var draft = before
             let removed = try draft.emptyTrash()
             guard removed > 0 else { return }
             let after = try await target.save(draft, replacing: before)
-            self.apply(DriveChange(after, []))
+            let builtIndex = await Self.buildIndex(for: after)
+            self.expectedUndoRevision = nil
+            self.apply(DriveChange(after, []), index: builtIndex)
             self.notice = removed == 1 ? "Emptied 1 item from Trash." : "Emptied \(removed.formatted()) items from Trash."
         }
     }
 
     func prunePreviousVersions() {
         guard !readOnly, loaded else { return }
-        let before = catalog, target = storage
-        run("Pruning previous versions") {
+        let target = storage
+        enqueueMutation("Pruning previous versions", catalogWide: true) {
+            let before = self.catalog
             var draft = before
             let pruned = try draft.prunePreviousVersions()
             guard pruned > 0 else { return }
             let after = try await target.save(draft, replacing: before)
-            self.apply(DriveChange(after, []))
+            let builtIndex = await Self.buildIndex(for: after)
+            self.expectedUndoRevision = nil
+            self.apply(DriveChange(after, []), index: builtIndex)
             self.notice = pruned == 1 ? "Pruned 1 previous version." : "Pruned \(pruned.formatted()) previous versions."
         }
     }
 
     func verifyOfflineFiles() {
-        guard let replica, offlineStatus != nil, busy == nil else { return }
+        guard let replica, offlineStatus != nil, !hasModalOperation else { return }
         let remote = source
         let owner = replica.ownerKey
         let involved = accounts
         dialog = nil
-        run("Checking offline files") {
-            let count = try await self.queue.driveOperation("Checking offline files", accounts: involved, onStart: { self.job = $0 }) { report in
+        runTransfer("Checking offline files") { trackJob in
+            let count = try await self.queue.driveOperation("Checking offline files", accounts: involved, onStart: trackJob) { report in
                 try await replica.verifyOfflineFiles(with: remote, owner: owner, progress: report)
             }
             self.notice = count == 0 ? "All offline files verified." : "Verified all offline files and replaced \(count) damaged or missing parts."
@@ -1216,7 +1790,7 @@ final class DriveBrowser {
     }
 
     func sync(enable: Bool = false, preserve: Bool = false) {
-        guard let replica, loaded, busy == nil else { return }
+        guard let replica, loaded, !hasModalOperation, !isSyncing else { return }
         guard enable || offlineStatus != nil else { return }
         let remote = source, local = library.disk
         let owner = replica.ownerKey
@@ -1224,17 +1798,25 @@ final class DriveBrowser {
         let driveLabel = teamDrive?.displayTitle ?? "My Drive"
         let title = enable ? "Downloading \(driveLabel)" : preserve ? "Preserving offline edits" : "Syncing \(driveLabel)"
         dialog = nil
-        run(title, retainingResult: !enable && !preserve) {
-            defer { if preserve { self.library.changed() } }
+        isSyncing = true
+        runTransfer(title, retainingResult: !enable && !preserve) { trackJob in
+            defer {
+                self.isSyncing = false
+                if preserve { self.library.changed() }
+            }
             do {
-                let result = try await self.queue.driveOperation(title, accounts: involved, onStart: { self.job = $0 }) { report in
+                let result = try await self.queue.driveOperation(title, accounts: involved, onStart: trackJob) { report in
                     if preserve {
                         return try await replica.preserveAndRefresh(with: remote, owner: owner, library: local, progress: report)
                     }
                     return try await replica.sync(with: remote, owner: owner, enable: enable, progress: report)
                 }
+                let builtIndex = await Self.buildIndex(for: result.catalog)
                 let changed = self.catalog.revision != result.catalog.revision || self.offlineStatus != result.status
-                self.install(result.catalog)
+                if self.catalog.revision != result.catalog.revision {
+                    self.expectedUndoRevision = nil
+                }
+                self.install(result.catalog, index: builtIndex)
                 self.offlineStatus = result.status
                 self.dropped = result.dropped
                 (self.rolledBack, self.repairPlan) = (false, nil)
@@ -1284,9 +1866,19 @@ final class DriveBrowser {
     /// A sync that stopped may already have merged what other Macs did.
     private func showOfflineCopy() async {
         guard offlineStatus != nil, let snapshot = try? await replica?.snapshot() else { return }
-        (catalog, offlineStatus, dropped) = (snapshot.catalog, snapshot.status, snapshot.dropped)
+        let builtIndex = await Self.buildIndex(for: snapshot.catalog)
+        if snapshot.catalog.revision != catalog.revision {
+            expectedUndoRevision = nil
+        }
+        (offlineStatus, dropped) = (snapshot.status, snapshot.dropped)
         offlineConflicts = snapshot.status.conflicts
+        let pendingSearch = searchText != query.search ? searchText : nil
+        setCatalog(snapshot.catalog, index: builtIndex)
         if let id = query.folder, (try? catalog.folder(id)) == nil { query.folder = nil }
+        if let pendingSearch {
+            syncSearchText(to: pendingSearch)
+            scheduleSearch(for: pendingSearch)
+        }
     }
 
     /// The offline copy stays usable until the server takes requests again.
@@ -1295,7 +1887,7 @@ final class DriveBrowser {
         resume = Task { [weak self] in
             try? await Task.sleep(for: .seconds(max(1, date.timeIntervalSinceNow)))
             guard !Task.isCancelled, let self else { return }
-            if self.busy == nil { self.sync() } else { self.syncAfterWrite = true }
+            if !self.hasModalOperation && !self.isSyncing { self.sync() } else { self.syncAfterWrite = true }
         }
     }
 
@@ -1337,15 +1929,17 @@ final class DriveBrowser {
     }
 
     private func resolveConflicts(_ resolutions: [UUID: DriveConflictResolution], title: String) {
-        guard let replica, loaded, busy == nil, !resolutions.isEmpty else { return }
+        guard let replica, loaded, !hasModalOperation, !resolutions.isEmpty else { return }
         let owner = replica.ownerKey
         let involved = accounts
         let remote = source
-        run(title, retainingResult: true) {
-            let result = try await self.queue.driveOperation(title, accounts: involved, onStart: { self.job = $0 }) { report in
+        runTransfer(title, retainingResult: true) { trackJob in
+            let result = try await self.queue.driveOperation(title, accounts: involved, onStart: trackJob) { report in
                 try await replica.resolveConflicts(resolutions, with: remote, owner: owner, progress: report)
             }
-            self.install(result.catalog)
+            let builtIndex = await Self.buildIndex(for: result.catalog)
+            self.expectedUndoRevision = nil
+            self.install(result.catalog, index: builtIndex)
             self.offlineStatus = result.status
             self.offlineConflicts = result.status.conflicts
             self.catalogLevelOfflineConflict = false
@@ -1400,7 +1994,7 @@ final class DriveBrowser {
         }
     }
     func stopKeepingOffline() {
-        guard let replica, offlineStatus?.pending == false, offlineConflicts.isEmpty, busy == nil else { return }
+        guard let replica, offlineStatus?.pending == false, offlineConflicts.isEmpty, !hasModalOperation else { return }
         let key = libraryKey
         let driveLabel = teamDrive?.displayTitle ?? "My Drive"
         dialog = nil
@@ -1411,28 +2005,147 @@ final class DriveBrowser {
             self.catalogLevelOfflineConflict = false
             self.pinnedOfflineItemIDs = []
             self.comparison = nil
+            self.expectedUndoRevision = nil
             self.library.changed(key)
             self.pendingReload = true
             self.notice = "The offline copy is in Finder Trash. \(driveLabel) remains on your server."
         }
     }
 
-    func update(_ label: String, reveal: ResultKind? = nil, change: @escaping @Sendable (inout DriveCatalog) throws -> Set<UUID>) {
+    func resetUndoState() {
+        expectedUndoRevision = nil
+        undoManager?.removeAllActions(withTarget: self)
+    }
+
+    private func canStartUndoReplay(delta: DriveCatalogDelta, reversing: Bool) -> Bool {
+        guard !readOnly, loaded, !hasModalOperation else {
+            expectedUndoRevision = nil
+            return false
+        }
+        if activeMutation == nil && pendingMutations.isEmpty {
+            guard expectedUndoRevision == catalog.revision,
+                  delta.canApply(reversing: reversing, onto: catalog) else {
+                expectedUndoRevision = nil
+                problem = DriveError.conflict.localizedDescription
+                return false
+            }
+        }
+        return true
+    }
+
+    private func registerUndo(
+        actionName: String,
+        delta: DriveCatalogDelta,
+        reversing: Bool = true,
+        restoreSelection: Set<UUID>,
+        redoSelection: Set<UUID>
+    ) {
+        guard let undoManager, !delta.isEmpty else { return }
+        undoManager.registerUndo(withTarget: self) { target in
+            guard target.canStartUndoReplay(delta: delta, reversing: reversing) else {
+                return
+            }
+            // Register the inverse synchronously while UndoManager.isUndoing / isRedoing is active
+            // so AppKit places it on the opposite stack before the async catalog save completes.
+            // If the queued replay is later refused or fails to save, `resetUndoState()` clears it.
+            target.registerUndo(
+                actionName: actionName,
+                delta: delta,
+                reversing: !reversing,
+                restoreSelection: restoreSelection,
+                redoSelection: redoSelection
+            )
+            target.enqueueUndoReplay(
+                actionName: actionName,
+                delta: delta,
+                reversing: reversing,
+                targetSelection: reversing ? restoreSelection : redoSelection
+            )
+        }
+        undoManager.setActionName(actionName)
+    }
+
+    private func enqueueUndoReplay(
+        actionName: String,
+        delta: DriveCatalogDelta,
+        reversing: Bool,
+        targetSelection: Set<UUID>
+    ) {
+        guard !readOnly, loaded, !hasModalOperation else {
+            resetUndoState()
+            return
+        }
+        let target = storage
+        let verb = reversing ? "Undoing \(actionName)" : "Redoing \(actionName)"
+        enqueueMutation(verb, affectedIDs: delta.affectedIDs) {
+            let current = self.catalog
+            guard self.expectedUndoRevision == current.revision,
+                  delta.canApply(reversing: reversing, onto: current) else {
+                self.resetUndoState()
+                self.problem = DriveError.conflict.localizedDescription
+                return
+            }
+            do {
+                var draft = current
+                try draft.apply(delta, reversing: reversing)
+                let saved = try await target.save(draft, replacing: current)
+                let builtIndex = await Self.buildIndex(for: saved)
+                self.expectedUndoRevision = saved.revision
+                self.apply(DriveChange(saved, targetSelection), index: builtIndex)
+                self.notice = reversing ? "Undid \(actionName)" : "Redid \(actionName)"
+            } catch {
+                self.resetUndoState()
+                throw error
+            }
+        }
+    }
+
+    func update(
+        _ label: String,
+        affectedIDs: Set<UUID> = [],
+        catalogWide: Bool = false,
+        undoActionName: String? = nil,
+        reveal: ResultKind? = nil,
+        change: @escaping @Sendable (inout DriveCatalog) throws -> Set<UUID>
+    ) {
         guard !readOnly, loaded else { return }
-        let before = catalog, target = storage, pending = reveal.map { ($0, interaction) }
-        run(label) {
+        let target = storage, pending = reveal.map { ($0, interaction) }
+        let previousSelection = selection
+        enqueueMutation(label, affectedIDs: affectedIDs, catalogWide: catalogWide) {
+            let before = self.catalog
             var draft = before
             let selected = try change(&draft)
             let after = try await target.save(draft, replacing: before)
+            let builtIndex = await Self.buildIndex(for: after)
             if case .group = self.dialog { self.query.clearFilters() }
-            self.apply(DriveChange(after, selected), reveal: pending)
+            if let undoActionName {
+                let delta = DriveCatalogDelta(from: before, to: after)
+                self.expectedUndoRevision = after.revision
+                self.registerUndo(
+                    actionName: undoActionName,
+                    delta: delta,
+                    reversing: true,
+                    restoreSelection: previousSelection,
+                    redoSelection: selected
+                )
+            } else {
+                self.expectedUndoRevision = nil
+            }
+            self.apply(DriveChange(after, selected), index: builtIndex, reveal: pending)
             self.dialog = nil
             if case .versionHistory = self.comparison { self.comparison = nil }
         }
     }
 
+    func createFolder(named name: String, in parent: UUID? = nil) {
+        let folder = parent ?? query.folder
+        update("Creating folder", undoActionName: "New Folder", reveal: .added) { catalog in
+            try [catalog.createFolder(named: name, parent: folder)]
+        }
+    }
+
     func rename(_ id: UUID, to name: String) {
-        update("Renaming", reveal: .renamed) { catalog in
+        update("Renaming", affectedIDs: [id], undoActionName: "Rename", reveal: .renamed) { catalog in
             try catalog.rename(id, to: name)
             return [id]
         }
@@ -1440,7 +2153,7 @@ final class DriveBrowser {
 
     func toggleStars() {
         let ids = selection, value = !selectedAreStarred
-        update("Updating stars") { catalog in
+        update("Updating stars", affectedIDs: ids, undoActionName: value ? "Star" : "Unstar") { catalog in
             try catalog.star(ids, value: value)
             return ids
         }
@@ -1451,7 +2164,7 @@ final class DriveBrowser {
         let targetID = item.id
         let newValue = !item.starred
         let preservedSelection = selection
-        update("Updating star") { catalog in
+        update("Updating star", affectedIDs: [targetID], undoActionName: newValue ? "Star" : "Unstar") { catalog in
             try catalog.star([targetID], value: newValue)
             return preservedSelection
         }
@@ -1460,7 +2173,11 @@ final class DriveBrowser {
     func setStarred(_ ids: Set<UUID>, value: Bool) {
         guard canMutateActiveItems, !ids.isEmpty else { return }
         let preservedSelection = selection
-        update(value ? "Adding to Starred" : "Removing from Starred") { catalog in
+        update(
+            value ? "Adding to Starred" : "Removing from Starred",
+            affectedIDs: ids,
+            undoActionName: value ? "Star" : "Unstar"
+        ) { catalog in
             try catalog.star(ids, value: value)
             return preservedSelection
         }
@@ -1469,7 +2186,7 @@ final class DriveBrowser {
     func moveItems(_ ids: Set<UUID>, into destination: UUID?) {
         guard canMutateActiveItems, !ids.isEmpty else { return }
         if let destination, ids.contains(destination) { return }
-        update("Moving files") { catalog in
+        update("Moving files", affectedIDs: ids, undoActionName: "Move") { catalog in
             try catalog.move(ids, into: destination)
             return []
         }
@@ -1477,7 +2194,7 @@ final class DriveBrowser {
 
     func trashItems(_ ids: Set<UUID>) {
         guard canMutateActiveItems, !ids.isEmpty else { return }
-        update("Moving to Trash") { catalog in
+        update("Moving to Trash", affectedIDs: ids, undoActionName: "Move to Trash") { catalog in
             try catalog.trash(ids)
             return []
         }
@@ -1485,7 +2202,12 @@ final class DriveBrowser {
 
     func trashOrRestore() {
         let ids = selection, restore = !isShowingStorageLens && query.section == .trash
-        update(restore ? "Restoring" : "Moving to Trash", reveal: restore ? .restored : nil) { catalog in
+        update(
+            restore ? "Restoring" : "Moving to Trash",
+            affectedIDs: ids,
+            undoActionName: restore ? "Restore" : "Move to Trash",
+            reveal: restore ? .restored : nil
+        ) { catalog in
             if restore {
                 // Restoration can change the parent or choose a noncolliding
                 // name. Resolve the receipt by ID in the saved catalog.
@@ -1498,13 +2220,37 @@ final class DriveBrowser {
     }
 
     func backUpSelection(_ ids: Set<UUID>) {
-        guard loaded, !ids.isEmpty, busy == nil, dialog == nil else { return }
+        guard loaded, !ids.isEmpty, !hasModalOperation, dialog == nil else { return }
         let snapshot = catalog
         selection = ids
-        run("Preparing selected files") {
-            let subset = try await DriveArchive.selectedItems(ids, in: snapshot)
-            try Task.checkCancellation()
-            self.dialog = .backupSelection(subset)
+        backupPrepTask?.cancel()
+        backupPrepGeneration &+= 1
+        let generation = backupPrepGeneration
+        isPreparingBackup = true
+        problem = nil
+        backupPrepTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.backupPrepGeneration == generation {
+                    self.isPreparingBackup = false
+                    self.backupPrepTask = nil
+                }
+            }
+            guard self.backupPrepGeneration == generation else { return }
+            do {
+                let subset = try await DriveArchive.selectedItems(ids, in: snapshot)
+                try Task.checkCancellation()
+                guard self.backupPrepGeneration == generation else { return }
+                guard !self.vaultLocked else { return }
+                self.dialog = .backupSelection(subset)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.backupPrepGeneration == generation else { return }
+                if !self.vaultLocked {
+                    self.problem = Self.describe(error)
+                }
+            }
         }
     }
 
@@ -1518,7 +2264,7 @@ final class DriveBrowser {
     /// original folder and all of its children intact.
     func group(_ ids: Set<UUID>, in parent: UUID?, named name: String) {
         guard canAdd, !ids.isEmpty, query.folder == parent else { return }
-        update("Organizing selection") { catalog in
+        update("Organizing selection", affectedIDs: ids, undoActionName: "New Folder with Selection") { catalog in
             for id in ids {
                 guard let item = catalog.items[id], item.parent == parent else { throw DriveError.invalidLocation }
             }
@@ -1530,9 +2276,69 @@ final class DriveBrowser {
 
     func duplicate() {
         let ids = selection
-        update("Duplicating", reveal: .added) { catalog in
+        guard !ids.isEmpty else { return }
+        update("Duplicating", affectedIDs: ids, undoActionName: "Duplicate", reveal: .added) { catalog in
             try catalog.duplicateBesideOriginals(ids)
         }
+    }
+
+    func pasteItems(_ ids: Set<UUID>, into destination: UUID?) {
+        guard canAdd, !ids.isEmpty else { return }
+        update("Pasting", affectedIDs: ids, undoActionName: "Paste", reveal: .added) { catalog in
+            try catalog.pasteCopies(of: ids, into: destination)
+        }
+    }
+
+    @discardableResult
+    func copySelectionToPasteboard(pasteboard: NSPasteboard = .general) -> Bool {
+        guard loaded, query.section != .trash, !selection.isEmpty else { return false }
+        let payload = DriveClipboardPayload(windowID: windowID, libraryKey: libraryKey, ids: selection)
+        guard let data = try? JSONEncoder().encode(payload) else { return false }
+        pasteboard.clearContents()
+        pasteboard.setData(data, forType: DriveClipboardPayload.pasteboardType)
+        let names = selection.compactMap { catalog.items[$0]?.name }.sorted()
+        if !names.isEmpty {
+            pasteboard.setString(names.joined(separator: "\n"), forType: .string)
+        }
+        return true
+    }
+
+    func canPasteFromPasteboard(pasteboard: NSPasteboard = .general) -> Bool {
+        guard canAdd else { return false }
+        if let data = pasteboard.data(forType: DriveClipboardPayload.pasteboardType),
+           let payload = try? JSONDecoder().decode(DriveClipboardPayload.self, from: data),
+           payload.libraryKey == libraryKey,
+           !payload.ids.isEmpty {
+            return true
+        }
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    func pasteFromPasteboard(pasteboard: NSPasteboard = .general) -> Bool {
+        guard canAdd else { return false }
+        if let data = pasteboard.data(forType: DriveClipboardPayload.pasteboardType),
+           let payload = try? JSONDecoder().decode(DriveClipboardPayload.self, from: data),
+           payload.libraryKey == libraryKey,
+           !payload.ids.isEmpty {
+            let validIDs = payload.ids.filter { id in
+                guard let item = catalog.items[id] else { return false }
+                return !catalog.isTrashed(item)
+            }
+            guard !validIDs.isEmpty else { return false }
+            pasteItems(validIDs, into: query.folder)
+            return true
+        }
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           !urls.isEmpty {
+            importFiles(urls)
+            return true
+        }
+        return false
     }
 
     func importFiles(_ urls: [URL], replacing id: UUID? = nil, into destination: UUID? = nil) {
@@ -1541,13 +2347,13 @@ final class DriveBrowser {
     }
 
     func importFiles(_ urls: [URL], replacing id: UUID? = nil, intoFolder folder: UUID?, starImported: Bool = false, allowFromAnySection: Bool = false) {
-        let canImportToExplicitDestination = !readOnly && loaded && busy == nil && (query.section != .trash)
-        guard canAdd || (id != nil && !readOnly && loaded) || (canImportToExplicitDestination && (starImported || allowFromAnySection || folder != query.folder)) else { return }
+        let canImportToExplicitDestination = !readOnly && loaded && !hasModalOperation && (query.section != .trash)
+        guard canAdd || (id != nil && !readOnly && loaded && !hasModalOperation) || (canImportToExplicitDestination && (starImported || allowFromAnySection || folder != query.folder)) else { return }
         let snapshot = catalog, target = storage
         let pending = id == nil ? (ResultKind.added, interaction) : nil
         let label = id != nil ? "Uploading new version" : (account == nil ? "Importing files" : "Uploading files")
-        run(label) {
-            var result = try await self.queue.driveOperation(label, accounts: self.accounts, onStart: { self.job = $0 }) { report in
+        runTransfer(label) { trackJob in
+            var result = try await self.queue.driveOperation(label, accounts: self.accounts, onStart: trackJob) { report in
                 try await DriveFiles.importItems(urls, into: folder, catalog: snapshot, storage: target, replacing: id, progress: report)
             }
             if starImported && !result.selection.isEmpty {
@@ -1556,7 +2362,9 @@ final class DriveBrowser {
                 let saved = try await target.save(starredCatalog, replacing: result.catalog)
                 result = DriveChange(saved, result.selection)
             }
-            self.apply(result, reveal: pending)
+            let builtIndex = await Self.buildIndex(for: result.catalog)
+            self.expectedUndoRevision = nil
+            self.apply(result, index: builtIndex, reveal: pending)
             guard self.hiddenResult == nil else { return }
             self.notice = id == nil ? "Added \(result.selection.count) \(result.selection.count == 1 ? "item" : "items")" : "Version saved"
         }
@@ -1565,9 +2373,9 @@ final class DriveBrowser {
     func compareFinderFiles(_ urls: [URL]) {
         guard canAdd, dialog == nil else { return }
         let folder = query.folder, snapshot = catalog, source = storage
-        run("Comparing Finder files") {
+        runTransfer("Comparing Finder files") { trackJob in
             let plan = try await self.queue.driveOperation("Comparing Finder files", accounts: self.accounts,
-                                                           onStart: { self.job = $0 }) { report in
+                                                           onStart: trackJob) { report in
                 try await DriveFinderUpdate.compare(urls, into: folder, catalog: snapshot, storage: source, progress: report)
             }
             guard self.query.folder == folder, self.query.section == .files, self.dialog == nil, self.comparison == nil else { throw CancellationError() }
@@ -1578,13 +2386,15 @@ final class DriveBrowser {
     func applyFinderUpdate(_ plan: DriveFinderUpdate, selected: Set<UUID>) {
         guard canAdd, !selected.isEmpty else { return }
         let target = storage
-        run("Applying Finder changes") {
+        runTransfer("Applying Finder changes") { trackJob in
             do {
                 let result = try await self.queue.driveOperation("Applying Finder changes", accounts: self.accounts,
-                                                                 onStart: { self.job = $0 }) { report in
+                                                                 onStart: trackJob) { report in
                     try await plan.apply(selected, to: target, progress: report)
                 }
-                self.apply(result)
+                let builtIndex = await Self.buildIndex(for: result.catalog)
+                self.expectedUndoRevision = nil
+                self.apply(result, index: builtIndex)
                 self.dialog = nil
                 self.comparison = nil
                 self.notice = "Applied \(selected.count) \(selected.count == 1 ? "change" : "changes") from Finder"
@@ -1597,6 +2407,11 @@ final class DriveBrowser {
 
     func newTextDocument() {
         guard canAdd, dialog == nil, !hasActiveEditorStage else { return }
+        openNewTextDocument()
+    }
+
+    private func openNewTextDocument() {
+        guard canAdd, dialog == nil else { return }
         problem = nil
         invalidateQuickLook()
         stage = .document(DriveTextDraft(item: nil, value: ""))
@@ -1606,11 +2421,15 @@ final class DriveBrowser {
         guard !readOnly else { return }
         let folder = query.folder, target = storage
         let pending = (ResultKind.added, interaction)
-        run("Saving a separate copy") {
+        isSavingDocument = true
+        enqueueMutation("Saving a separate copy") {
+            defer { self.isSavingDocument = false }
             let latest = try await target.load()
             let parent = (try? latest.folder(folder))?.id
             let change = try await DriveFiles.text(text, named: name, parent: parent, catalog: latest, storage: target)
-            self.apply(change, reveal: pending)
+            let builtIndex = await Self.buildIndex(for: change.catalog)
+            self.expectedUndoRevision = nil
+            self.apply(change, index: builtIndex, reveal: pending)
             if self.hiddenResult == nil { self.notice = "Saved as a separate document" }
             if case .document(let draft) = self.stage,
                let savedID = change.selection.first,
@@ -1621,13 +2440,18 @@ final class DriveBrowser {
         }
     }
 
-    func saveText(_ text: String, name: String, id: UUID?) {
-        guard !readOnly else { return }
-        let folder = query.folder, snapshot = catalog, target = storage
+    func saveText(_ text: String, name: String, id: UUID?, afterSuccess: (@MainActor () -> Void)? = nil) {
+        guard !readOnly, !hasModalOperation else { return }
+        let folder = query.folder, target = storage
         let pending = id == nil ? (ResultKind.added, interaction) : nil
-        run("Saving document") {
+        isSavingDocument = true
+        enqueueMutation("Saving document", affectedIDs: id.map { [$0] } ?? [], afterSuccess: afterSuccess) {
+            defer { self.isSavingDocument = false }
+            let snapshot = self.catalog
             let change = try await DriveFiles.text(text, named: name, parent: folder, catalog: snapshot, storage: target, replacing: id)
-            self.apply(change, reveal: pending)
+            let builtIndex = await Self.buildIndex(for: change.catalog)
+            self.expectedUndoRevision = nil
+            self.apply(change, index: builtIndex, reveal: pending)
             if case .document(let draft) = self.stage, draft.item?.id == id {
                 let savedID = id ?? change.selection.first
                 let savedItem = savedID.flatMap { change.catalog.items[$0] }
@@ -1639,25 +2463,58 @@ final class DriveBrowser {
     }
 
     func edit(_ item: DriveItem) {
-        guard let version = item.current else { return }
+        guard let version = item.current, !hasModalOperation else { return }
         invalidateQuickLook()
-        run("Reading document") {
-            let data = try await DriveFiles.read(version, from: self.storage, maximum: 4 * 1024 * 1024)
-            guard let content = String(data: data, encoding: .utf8) else {
-                Task { @MainActor in
-                    self.openInlinePreview(for: item)
+        documentReadTask?.cancel()
+        documentReadGeneration &+= 1
+        let generation = documentReadGeneration
+        isReadingDocument = true
+        problem = nil
+        let source = storage
+        documentReadTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.documentReadGeneration == generation {
+                    self.isReadingDocument = false
+                    self.documentReadTask = nil
                 }
-                return
             }
-            self.stage = .document(DriveTextDraft(item: item, value: content))
+            guard self.documentReadGeneration == generation else { return }
+            do {
+                let data = try await DriveFiles.read(version, from: source, maximum: 4 * 1024 * 1024)
+                try Task.checkCancellation()
+                guard self.documentReadGeneration == generation else { return }
+                guard !self.vaultLocked else { throw DriveError.vaultLocked }
+                guard let content = String(data: data, encoding: .utf8) else {
+                    self.openInlinePreview(for: item)
+                    return
+                }
+                self.stage = .document(DriveTextDraft(item: item, value: content))
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.documentReadGeneration == generation else { return }
+                if error as? DriveError == .vaultLocked, self.isCloudVault {
+                    self.handleVaultLocked()
+                } else if !self.vaultLocked {
+                    self.problem = Self.describe(error)
+                }
+            }
         }
     }
 
     func export(to directory: URL) {
         let ids = selection, snapshot = catalog, source = storage
-        run("Saving to Finder") {
-            let url = try await self.queue.driveOperation("Save to Finder", accounts: self.accounts,
-                                                          kind: .blobDownload, recordDestination: true, onStart: { self.job = $0 }) { report in
+        guard !ids.isEmpty else { return }
+        let title: String
+        if ids.count == 1, let single = ids.first.flatMap({ snapshot.items[$0] }) {
+            title = "Exporting \(single.name)"
+        } else {
+            title = "Saving \(ids.count) items to Finder"
+        }
+        runTransfer(title) { trackJob in
+            let url = try await self.queue.driveOperation(title, accounts: self.accounts,
+                                                          kind: .blobDownload, recordDestination: true, onStart: trackJob) { report in
                 try await DriveFiles.export(snapshot.projection(of: ids), from: source, to: directory, progress: report)
             }
             self.notice = "Saved \(url.lastPathComponent) to \(directory.lastPathComponent)"
@@ -1667,9 +2524,9 @@ final class DriveBrowser {
     func exportVersion(_ version: DriveVersion, of item: DriveItem, to directory: URL) {
         guard !readOnly, item.versions.contains(version), catalog.items[item.id] == item else { return }
         let source = storage
-        run("Saving version") {
+        runTransfer("Saving version") { trackJob in
             let url = try await self.queue.driveOperation("Save version to Finder", accounts: self.accounts,
-                                                          kind: .blobDownload, recordDestination: true, onStart: { self.job = $0 }) { report in
+                                                          kind: .blobDownload, recordDestination: true, onStart: trackJob) { report in
                 var snapshot = DriveCatalog()
                 try snapshot.insert(DriveItem(parent: nil, name: item.name, kind: .file, date: version.date, versions: [version]))
                 return try await DriveFiles.export(snapshot, from: source, to: directory, progress: report)
@@ -1681,10 +2538,11 @@ final class DriveBrowser {
 
     func copy(to destination: AccountStore.Account?) {
         let ids = selection, snapshot = catalog, source = storage, library = library, disk = library.disk
+        guard !ids.isEmpty else { return }
         let involved = accounts.union(destination.map { [$0.id] } ?? [])
         let title = destination == nil ? "Copying to this Mac" : "Copying to My Drive"
-        run(title) {
-            _ = try await self.queue.driveOperation(title, accounts: involved, onStart: { self.job = $0 }) { report in
+        runTransfer(title) { trackJob in
+            _ = try await self.queue.driveOperation(title, accounts: involved, onStart: trackJob) { report in
                 let target: any DriveStorage
                 if let destination { target = try await library.cloudDrive(for: destination) } else { target = disk }
                 let base = try await target.load()
@@ -1696,13 +2554,193 @@ final class DriveBrowser {
         }
     }
 
+    // MARK: - Guarded Stage Transitions
+
+    func requestCloseStage() {
+        if stage?.isDirty == true {
+            pendingStageTransition = .close
+        } else {
+            closeStage()
+        }
+    }
+
+    func requestEdit(_ item: DriveItem) {
+        guard !item.isFolder, !readOnly, query.section != .trash, dialog == nil, item.current != nil else { return }
+        if case .document(let draft) = stage, draft.item?.id == item.id {
+            selection = [item.id]
+            return
+        }
+        if stage?.isDirty == true {
+            pendingStageTransition = .edit(item)
+            return
+        }
+        selection = [item.id]
+        edit(item)
+    }
+
+    @discardableResult
+    func requestQuickLook(_ item: DriveItem) -> Bool {
+        if isShowingStorageLens {
+            return quickLookPopOut(item)
+        }
+        guard !item.isFolder, query.section != .trash, dialog == nil,
+              !hasModalOperation else { return false }
+        if stage?.isDirty == true {
+            pendingStageTransition = .quickLook(item)
+            return true
+        }
+        if selection != [item.id] {
+            selection = [item.id]
+        }
+        return quickLook(item)
+    }
+
+    func requestNewTextDocument() {
+        guard canAdd, dialog == nil else { return }
+        if stage?.isDirty == true {
+            pendingStageTransition = .newTextDocument
+            return
+        }
+        openNewTextDocument()
+    }
+
+    func requestRailSelect(_ item: DriveItem) {
+        if case .document = stage {
+            if item.isFolder || item.fileExtension == DriveArchive.fileExtension || stage?.itemID == item.id {
+                selection = [item.id]
+                return
+            }
+        }
+        if stage?.isDirty == true {
+            pendingStageTransition = .railSelect(item)
+            return
+        }
+        applyRailSelect(item)
+    }
+
+    func requestRailOpen(_ item: DriveItem) {
+        guard query.section != .trash, !hasModalOperation else { return }
+        if case .document(let draft) = stage, draft.item?.id == item.id {
+            selection = [item.id]
+            return
+        }
+        if stage?.isDirty == true {
+            pendingStageTransition = .railOpen(item)
+            return
+        }
+        applyRailOpen(item)
+    }
+
+    func requestRailSpace(_ item: DriveItem) {
+        guard !item.isFolder, query.section != .trash, dialog == nil,
+              !hasModalOperation else { return }
+        if stage?.isDirty == true {
+            pendingStageTransition = .railSpace(item)
+            return
+        }
+        selection = [item.id]
+        quickLook(item)
+    }
+
+    func requestSessionNavigation(_ transition: BrowserSession.NavigationTransition) -> Bool {
+        guard stage?.isDirty == true else { return true }
+        pendingStageTransition = .sessionNavigation(transition)
+        return false
+    }
+
+    func cancelPendingStageTransition() {
+        pendingStageTransition = nil
+    }
+
+    func discardAndContinuePendingStageTransition() {
+        guard let transition = pendingStageTransition else { return }
+        pendingStageTransition = nil
+        performStageTransition(transition)
+    }
+
+    func saveAndContinuePendingStageTransition() {
+        guard !readOnly,
+              case .document(let draft) = stage,
+              draft.canSave,
+              let transition = pendingStageTransition else { return }
+        pendingStageTransition = nil
+        saveText(draft.text, name: draft.filename, id: draft.item?.id) { [weak self] in
+            self?.performStageTransition(transition)
+        }
+    }
+
+    private func performStageTransition(_ transition: PendingStageTransition) {
+        switch transition {
+        case .close:
+            closeStage()
+        case .edit(let item):
+            selection = [item.id]
+            edit(item)
+        case .quickLook(let item):
+            selection = [item.id]
+            quickLook(item)
+        case .newTextDocument:
+            openNewTextDocument()
+        case .railSelect(let item):
+            applyRailSelect(item)
+        case .railOpen(let item):
+            applyRailOpen(item)
+        case .railSpace(let item):
+            selection = [item.id]
+            quickLook(item)
+        case .sessionNavigation(let transition):
+            closeStage()
+            onSessionNavigation?(transition)
+        }
+    }
+
+    private func applyRailSelect(_ item: DriveItem) {
+        selection = [item.id]
+        if case .quickPreview = stage {
+            openInlinePreview(for: item)
+        } else if case .document = stage {
+            guard !item.isFolder else { return }
+            if item.fileExtension == DriveArchive.fileExtension { return }
+            if item.canEditText {
+                if stage?.itemID != item.id {
+                    edit(item)
+                }
+            } else {
+                openInlinePreview(for: item)
+            }
+        }
+    }
+
+    private func applyRailOpen(_ item: DriveItem) {
+        guard query.section != .trash, !hasModalOperation else { return }
+        if item.isFolder {
+            closeStage()
+            if let onOpenFolder {
+                onOpenFolder(item)
+            } else {
+                navigate(to: item.id, section: .files)
+            }
+        } else {
+            selection = [item.id]
+            if item.fileExtension == DriveArchive.fileExtension {
+                dialog = .openBackup(item)
+            } else if item.canEditText {
+                edit(item)
+            } else {
+                openInlinePreview(for: item)
+            }
+        }
+    }
+
     /// A second Space toggles the same preview off, even before the first read starts.
     /// Selection changes cancel only the preview read, never an import or another job.
     @discardableResult
     func quickLook(_ item: DriveItem) -> Bool {
-        let allowed = isShowingStorageLens ? !catalog.isTrashed(item) : query.section != .trash
-        guard !item.isFolder, selected == item, allowed, dialog == nil,
-              busy == nil || preparingPreview else { return false }
+        if isShowingStorageLens {
+            return quickLookPopOut(item)
+        }
+        guard !item.isFolder, selected == item, query.section != .trash, dialog == nil,
+              !hasModalOperation else { return false }
         if preview != nil || pendingPreview != nil {
             invalidateQuickLook()
             if stage?.isQuickPreview == true { stage = nil }
@@ -1711,42 +2749,36 @@ final class DriveBrowser {
         return startInlinePreview(for: item)
     }
 
-    /// Opens or updates the inline Quick-Preview Stage for the given item without toggling it off.
-    func openInlinePreview(for item: DriveItem) {
-        let allowed = isShowingStorageLens ? !catalog.isTrashed(item) : query.section != .trash
-        guard allowed, dialog == nil else { return }
-        if item.isFolder {
-            invalidateQuickLook()
-            stage = .quickPreview(item)
-            return
-        }
-        guard busy == nil || preparingPreview else { return }
-        _ = startInlinePreview(for: item)
-    }
-
+    /// Exports a file to a private temporary preview file and opens it in system Quick Look
+    /// (`popOutPreview`) without mutating `stage` or the inline `preview`.
     @discardableResult
-    private func startInlinePreview(for item: DriveItem) -> Bool {
+    func quickLookPopOut(_ item: DriveItem) -> Bool {
+        guard !item.isFolder, !catalogIndex.isTrashed(item), dialog == nil, !hasModalOperation else { return false }
         if let version = item.current, version.size > DriveFormat.maximumQuickLookBytes {
             problem = DriveError.previewTooLarge.localizedDescription
             return false
         }
-        stage = .quickPreview(item)
-        if previewDirectory != nil { clearPreview() }
-        pendingPreview = (item, UUID())
-        guard !preparingPreview else { return true }
-        preparingPreview = true
-        run("Preparing preview") {
+        clearPopOutPreview()
+        cancelPreview()
+        previewGeneration &+= 1
+        let generation = previewGeneration
+        isPreparingPreview = true
+        problem = nil
+        previewTask = Task { [weak self] in
+            guard let self else { return }
             defer {
-                self.pendingPreview = nil
-                self.preparingPreview = false
+                if self.previewGeneration == generation {
+                    self.isPreparingPreview = false
+                    self.previewTask = nil
+                }
             }
-            while let next = self.pendingPreview {
-                try Task.checkCancellation()
-                let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-preview-\(UUID().uuidString)")
+            guard self.previewGeneration == generation else { return }
+            do {
+                let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-popout-preview-\(UUID().uuidString)")
                 let snapshot = self.catalog, source = self.storage
                 let read = Task {
                     try Task.checkCancellation()
-                    let subset = try snapshot.projection(of: [next.item.id])
+                    let subset = try snapshot.projection(of: [item.id])
                     if subset.byteCount > DriveFormat.maximumQuickLookBytes {
                         throw DriveError.previewTooLarge
                     }
@@ -1761,60 +2793,204 @@ final class DriveBrowser {
                 }
                 self.previewRead = read
                 let result = await read.result
-                self.previewRead = nil
-                // Until published, the temporary directory belongs only to this read.
+                if self.previewGeneration == generation {
+                    self.previewRead = nil
+                }
                 defer {
-                    if self.previewDirectory != directory { try? FileManager.default.removeItem(at: directory) }
+                    if self.popOutPreviewDirectory != directory { try? FileManager.default.removeItem(at: directory) }
                 }
                 try Task.checkCancellation()
-                // Even A → B → A must discard the first A, including its errors.
-                guard self.pendingPreview?.request == next.request else { continue }
-                guard self.selected == next.item, self.dialog == nil else { return }
-                let file = try result.get()
+                guard self.previewGeneration == generation else { return }
                 guard !self.vaultLocked else { throw DriveError.vaultLocked }
-                self.previewDirectory = directory
-                self.preview = file
+                guard self.isShowingStorageLens, self.dialog == nil else { return }
+                let file = try result.get()
+                self.popOutPreviewDirectory = directory
+                self.popOutPreview = file
+            } catch is CancellationError {
                 return
+            } catch {
+                guard self.previewGeneration == generation else { return }
+                if error as? DriveError == .vaultLocked, self.isCloudVault {
+                    self.handleVaultLocked()
+                } else if !self.vaultLocked {
+                    self.problem = Self.describe(error)
+                }
+            }
+        }
+        return true
+    }
+
+    /// Opens or updates the inline Quick-Preview Stage for the given item without toggling it off.
+    func openInlinePreview(for item: DriveItem) {
+        let allowed = isShowingStorageLens ? !catalogIndex.isTrashed(item) : query.section != .trash
+        guard allowed, dialog == nil else { return }
+        if item.isFolder {
+            invalidateQuickLook()
+            stage = .quickPreview(item)
+            return
+        }
+        guard !hasModalOperation else { return }
+        _ = startInlinePreview(for: item)
+    }
+
+    @discardableResult
+    private func startInlinePreview(for item: DriveItem) -> Bool {
+        if let version = item.current, version.size > DriveFormat.maximumQuickLookBytes {
+            problem = DriveError.previewTooLarge.localizedDescription
+            return false
+        }
+        stage = .quickPreview(item)
+        if previewDirectory != nil { clearPreview() }
+        let hasActiveInlinePreview = isPreparingPreview && pendingPreview != nil
+        if !hasActiveInlinePreview, isPreparingPreview {
+            cancelPreview()
+        }
+        pendingPreview = (item, UUID())
+        guard !hasActiveInlinePreview else { return true }
+        previewGeneration &+= 1
+        let generation = previewGeneration
+        isPreparingPreview = true
+        problem = nil
+        previewTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.previewGeneration == generation {
+                    self.pendingPreview = nil
+                    self.isPreparingPreview = false
+                    self.previewTask = nil
+                }
+            }
+            guard self.previewGeneration == generation else { return }
+            do {
+                while let next = self.pendingPreview {
+                    try Task.checkCancellation()
+                    guard self.previewGeneration == generation else { return }
+                    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-preview-\(UUID().uuidString)")
+                    let snapshot = self.catalog, source = self.storage
+                    let read = Task {
+                        try Task.checkCancellation()
+                        let subset = try snapshot.projection(of: [next.item.id])
+                        if subset.byteCount > DriveFormat.maximumQuickLookBytes {
+                            throw DriveError.previewTooLarge
+                        }
+                        _ = try subset.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
+                        try DiskDriveStorage.makePrivateDirectory(directory)
+                        return try await DriveFiles.export(
+                            subset,
+                            from: source,
+                            to: directory,
+                            maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
+                        )
+                    }
+                    self.previewRead = read
+                    let result = await read.result
+                    if self.previewGeneration == generation {
+                        self.previewRead = nil
+                    }
+                    // Until published, the temporary directory belongs only to this read.
+                    defer {
+                        if self.previewDirectory != directory { try? FileManager.default.removeItem(at: directory) }
+                    }
+                    try Task.checkCancellation()
+                    guard self.previewGeneration == generation else { return }
+                    // Even A → B → A must discard the first A, including its errors.
+                    guard self.pendingPreview?.request == next.request else { continue }
+                    guard self.selected == next.item, self.dialog == nil else { return }
+                    let file = try result.get()
+                    guard !self.vaultLocked else { throw DriveError.vaultLocked }
+                    self.previewDirectory = directory
+                    self.preview = file
+                    return
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.previewGeneration == generation else { return }
+                if error as? DriveError == .vaultLocked, self.isCloudVault {
+                    self.handleVaultLocked()
+                } else if !self.vaultLocked {
+                    self.problem = Self.describe(error)
+                }
             }
         }
         return true
     }
 
     func closeStage() {
+        pendingStageTransition = nil
         stage = nil
-        popOutPreview = nil
+        clearPopOutPreview()
         invalidateQuickLook()
     }
 
     private func invalidateQuickLook() {
-        pendingPreview = nil
-        previewRead?.cancel()
+        if isShowingStorageLens {
+            if isPreparingPreview {
+                cancelPreview()
+            }
+            clearPopOutPreview()
+            return
+        }
+        cancelPreview()
         if previewDirectory != nil || preview != nil { clearPreview() }
     }
 
     func quickLookVersion(_ version: DriveVersion, named name: String, from readable: any DriveReadable) {
-        guard busy == nil else { return }
+        guard !hasModalOperation else { return }
         if previewDirectory != nil { clearPreview() }
-        run("Preparing preview") {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-preview-\(UUID().uuidString)")
-            try DiskDriveStorage.makePrivateDirectory(directory)
+        cancelPreview()
+        previewGeneration &+= 1
+        let generation = previewGeneration
+        isPreparingPreview = true
+        problem = nil
+        previewTask = Task { [weak self] in
+            guard let self else { return }
             defer {
-                if self.previewDirectory != directory { try? FileManager.default.removeItem(at: directory) }
+                if self.previewGeneration == generation {
+                    self.isPreparingPreview = false
+                    self.previewTask = nil
+                }
             }
-            var snapshot = DriveCatalog()
-            try snapshot.insert(DriveItem(parent: nil, name: name, kind: .file, date: version.date, versions: [version]))
-            let file = try await DriveFiles.export(snapshot, from: readable, to: directory)
-            try Task.checkCancellation()
-            guard !self.vaultLocked else { throw DriveError.vaultLocked }
-            self.previewDirectory = directory
-            self.preview = file
-            self.popOutPreview = file
+            guard self.previewGeneration == generation else { return }
+            do {
+                let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-preview-\(UUID().uuidString)")
+                try DiskDriveStorage.makePrivateDirectory(directory)
+                defer {
+                    if self.previewDirectory != directory { try? FileManager.default.removeItem(at: directory) }
+                }
+                var snapshot = DriveCatalog()
+                try snapshot.insert(DriveItem(parent: nil, name: name, kind: .file, date: version.date, versions: [version]))
+                let file = try await DriveFiles.export(snapshot, from: readable, to: directory)
+                try Task.checkCancellation()
+                guard self.previewGeneration == generation else { return }
+                guard !self.vaultLocked else { throw DriveError.vaultLocked }
+                self.previewDirectory = directory
+                self.preview = file
+                self.popOutPreview = file
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.previewGeneration == generation else { return }
+                if error as? DriveError == .vaultLocked, self.isCloudVault {
+                    self.handleVaultLocked()
+                } else if !self.vaultLocked {
+                    self.problem = Self.describe(error)
+                }
+            }
         }
+    }
+
+    func clearPopOutPreview() {
+        popOutPreview = nil
+        if let popOutPreviewDirectory {
+            try? FileManager.default.removeItem(at: popOutPreviewDirectory)
+        }
+        popOutPreviewDirectory = nil
     }
 
     func clearPreview() {
         preview = nil
-        popOutPreview = nil
+        clearPopOutPreview()
         if let previewDirectory { try? FileManager.default.removeItem(at: previewDirectory) }
         previewDirectory = nil
     }
