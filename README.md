@@ -114,6 +114,26 @@ codesign -dvv .build/export/ATProtoDrive.app/Contents/Helpers/ATProtoDriveSyncAg
 
 The live public enumeration smoke test is opt-in: prefix the test command with `TEST_RUNNER_ATPROTODRIVE_LIVE_PUBLIC_SMOKE=1`. It only resolves `bsky.app` and lists up to five public blob identifiers. The full test suite isolates persisted accounts in temporary defaults. The live sign-in test requires a signed test host and an explicit `TEST_RUNNER_ATPROTODRIVE_RUN_LIVE_OAUTH=1` opt-in.
 
+### Linting, Formatting, and Pre-Commit Hooks
+
+ATProtoDrive uses [pre-commit](https://pre-commit.com/) (`.pre-commit-config.yaml`) and matching GitHub Actions checks (`.github/workflows/lint.yml`) to enforce lint and formatting rules across Swift, Rust, Shell, and Python:
+
+```bash
+# One-time hook installation (pre-commit + pre-push)
+pre-commit install --install-hooks
+
+# Run all configured lint and format checks locally
+pre-commit run --all-files
+
+# Run pre-push hooks (including cargo clippy when sibling ../labyrinth is present)
+pre-commit run --hook-stage pre-push --all-files
+```
+
+- **Python (`script/`):** `ruff check` and `ruff format --check` configured via `ruff.toml`.
+- **Shell (`script/*.sh`):** `shellcheck` configured via `.shellcheckrc`.
+- **Rust (`DriveLabyrinth/`):** `rustfmt --edition 2024 --check` (`DriveLabyrinth/rustfmt.toml`) on commit, and `cargo clippy --locked --all-targets -- -D warnings` (`[lints]` in `DriveLabyrinth/Cargo.toml`, honoring `CTL_AGENT`) on `pre-push` when `../labyrinth` is present.
+- **Swift (macOS):** `swiftlint` (`.swiftlint.yml`) and `swift-format` (`.swift-format`) run on staged Swift files on macOS and skip cleanly on Linux CI; Xcode builds enforce `SWIFT_TREAT_WARNINGS_AS_ERRORS = YES`.
+
 ---
 
 ## Authentication & CAB Dependency

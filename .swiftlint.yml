@@ -1,0 +1,40 @@
+included:
+  - ATProtoDrive
+  - ATProtoDriveFileProvider
+  - ATProtoDriveSyncAgent
+  - ATProtoDriveTests
+  - Integration
+
+excluded:
+  - .build
+  - DerivedData
+  - DriveLabyrinth
+  - build
+
+disabled_rules:
+  - cyclomatic_complexity
+  - file_length
+  - function_body_length
+  - function_parameter_count
+  - identifier_name
+  - large_tuple
+  - line_length
+  - nesting
+  - opening_brace
+  - todo
+  - trailing_comma
+  - type_body_length
+
+opt_in_rules:
+  - empty_count
+  - empty_string
+  - fatal_error_message
+  - first_where
+  - modifier_order
+  - redundant_nil_coalescing
+  - redundant_type_annotation
+  - sorted_first_last
+  - unavailable_function
+
+force_cast: warning
+force_try: warning

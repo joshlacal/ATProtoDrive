@@ -38,3 +38,10 @@ recovery-cli = ["dep:rpassword", "dep:rustix", "dep:serde", "dep:serde_json", "d
 name = "atd-recover"
 path = "src/bin/atd-recover.rs"
 required-features = ["recovery-cli"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
