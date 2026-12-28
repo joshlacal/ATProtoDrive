@@ -49,12 +49,15 @@ public extension BlobDescriptor {
 
 public struct BlobTableItem: Identifiable, Hashable, Sendable {
     public let blob: BlobDescriptor
+    public let suggestedFilename: String
     public var id: String { blob.id }
     public var reference: ResourceReference { .blob(blob.locator) }
 
-    public init(blob: BlobDescriptor) { self.blob = blob }
+    public init(blob: BlobDescriptor) {
+        self.blob = blob
+        self.suggestedFilename = blob.suggestedFilename
+    }
 
-    public var suggestedFilename: String { blob.suggestedFilename }
     public var cid: String { blob.locator.cid }
     public var mimeType: String { blob.displayMIMEType }
     public var sizeSortValue: Int { blob.declaredSize ?? .max }
@@ -208,7 +211,7 @@ public extension Array where Element == BlobTableItem {
             case "verification":
                 comparison = lhs.blob.verificationLabel.localizedStandardCompare(rhs.blob.verificationLabel)
             default:
-                comparison = lhs.blob.suggestedFilename.localizedStandardCompare(rhs.blob.suggestedFilename)
+                comparison = lhs.suggestedFilename.localizedStandardCompare(rhs.suggestedFilename)
             }
             if comparison == .orderedSame { return lhs.blob.locator.cid < rhs.blob.locator.cid }
             return sort.ascending ? comparison == .orderedAscending : comparison == .orderedDescending
