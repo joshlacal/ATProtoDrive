@@ -11,12 +11,14 @@ private actor MockEncryptedSpaceServer {
     var rawCreatedKeys: [(collection: String, key: String)] = []
     private var hidesVault = false
     private var refusedCollection: String?
+    private var refusedPutCollection: String?
     private var blockDelay: Duration?
     private var activeBlockOps = 0
     private var peakBlockOps = 0
 
     func hideVault() { hidesVault = true }
     func refuseCreates(in collection: String?) { refusedCollection = collection }
+    func refusePuts(in collection: String?) { refusedPutCollection = collection }
     func setBlockDelay(_ delay: Duration?) { blockDelay = delay }
     func peakBlockConcurrency() -> Int { peakBlockOps }
 
@@ -62,6 +64,11 @@ private actor MockEncryptedSpaceServer {
         rawCreatedKeys.append((collection, key))
     }
 
+    func put(_ collection: String, _ key: String, _ record: ATProtocolUnknown) async throws {
+        if collection == refusedPutCollection { throw URLError(.networkConnectionLost) }
+        records[storageKey(collection, key)] = record
+    }
+
     func inject(_ collection: String, _ key: String, _ record: ATProtocolUnknown) {
         records[storageKey(collection, key)] = record
     }
@@ -99,6 +106,7 @@ private actor MockEncryptedSpaceServer {
                 latest: { await self.latest() },
                 read: { collection, key in try await self.read(collection, key) },
                 create: { collection, key, record in try await self.create(collection, key, record) },
+                put: { collection, key, record in try await self.put(collection, key, record) },
                 latestRevisionNumber: {
                     let latest = await self.latest()
                     return latest.flatMap { Int($0.key) } ?? 0
@@ -1152,6 +1160,153 @@ struct DriveEncryptedSpaceTests {
         #expect(!browser.loaded)
         #expect(try vaultStore.recoveryCode(for: spaceURI) == nil)
         #expect(try await replica.snapshot() == nil)
+    }
+
+    @Test func rotateRecoveryCodeReencryptsBlocksUpdatesVaultAndInvalidatesOldCode() async throws {
+        let server = MockEncryptedSpaceServer()
+        let store = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(vaultStore: store)
+
+        let oldCode = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: oldCode)
+        let oldDescriptor = try #require(try await storage.encryptionDescriptor())
+
+        let initial = try await storage.load()
+        let created = try await DriveFiles.text("Version 1 secret", named: "Secret.txt", parent: nil, catalog: initial, storage: storage)
+        let itemID = try #require(created.selection.first)
+        let updated = try await DriveFiles.text("Version 2 secret", named: "Secret.txt", parent: nil, catalog: created.catalog, storage: storage, replacing: itemID)
+        let trashed = try await DriveFiles.text("Trashed note", named: "Trash.txt", parent: nil, catalog: updated.catalog, storage: storage)
+        let trashedID = try #require(trashed.selection.first)
+        var draft = trashed.catalog
+        try draft.trash([trashedID])
+        let beforeRotation = try await storage.save(draft)
+
+        let newCode = try DriveSpaceCipher.generateRecoveryCode()
+        final class ProgressTracker: @unchecked Sendable {
+            private let lock = NSLock()
+            var lastDone: Int64 = 0
+            var lastTotal: Int64 = 0
+            func record(_ done: Int64, _ total: Int64?) {
+                lock.withLock {
+                    lastDone = done
+                    lastTotal = total ?? 0
+                }
+            }
+        }
+        let tracker = ProgressTracker()
+
+        let rotated = try await storage.rotateRecoveryCode(to: newCode) { done, total in
+            tracker.record(done, total)
+        }
+
+        #expect(rotated.revision == beforeRotation.revision + 1)
+        #expect(rotated.items == beforeRotation.items)
+        #expect(tracker.lastDone > 0)
+        #expect(tracker.lastDone == tracker.lastTotal)
+        #expect(try store.vaultState(for: Self.spaceURI) == .encrypted)
+        #expect(try store.rotationStage(for: Self.spaceURI) == nil)
+        #expect(try store.recoveryCode(for: Self.spaceURI) == newCode)
+
+        let newDescriptor = try #require(try await storage.encryptionDescriptor())
+        #expect(newDescriptor.salt != oldDescriptor.salt)
+        #expect(newDescriptor.verifier != oldDescriptor.verifier)
+
+        // Old recovery code must fail verification and unlock on another Mac.
+        let otherMac = server.makeStorage(vaultStore: InMemoryDriveVaultKeyStore())
+        await #expect(throws: DriveError.invalidCode) {
+            try await otherMac.unlock(with: oldCode)
+        }
+
+        // New recovery code unlocks cleanly and reads every file version and trashed item.
+        try await otherMac.unlock(with: newCode)
+        let loadedOnOther = try await otherMac.load()
+        #expect(loadedOnOther == rotated)
+        let v1 = try #require(loadedOnOther.items[itemID]?.versions[0])
+        let v2 = try #require(loadedOnOther.items[itemID]?.versions[1])
+        let trashV = try #require(loadedOnOther.items[trashedID]?.current)
+        #expect(try await DriveFiles.read(v1, from: otherMac, maximum: 256) == Data("Version 1 secret".utf8))
+        #expect(try await DriveFiles.read(v2, from: otherMac, maximum: 256) == Data("Version 2 secret".utf8))
+        #expect(try await DriveFiles.read(trashV, from: otherMac, maximum: 256) == Data("Trashed note".utf8))
+    }
+
+    @Test func interruptedRotationAfterVaultPutPreservesOldCodeAndResumesOnNextLoad() async throws {
+        let server = MockEncryptedSpaceServer()
+        let store = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(vaultStore: store)
+
+        let oldCode = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: oldCode)
+        let before = try await DriveFiles.text("Keep during crash", named: "Resume.txt", parent: nil, catalog: storage.load(), storage: storage).catalog
+        let itemID = try #require(before.items.keys.first)
+
+        let newCode = try DriveSpaceCipher.generateRecoveryCode()
+
+        // Drop the connection after vault/self is replaced and before revision + 1 commits.
+        await server.refuseCreates(in: SpaceDriveStorage.revisionCollection)
+        await #expect(throws: (any Error).self) {
+            _ = try await storage.rotateRecoveryCode(to: newCode)
+        }
+        await server.refuseCreates(in: nil)
+
+        // Old code must still be preserved in Keychain while state is .rotating.
+        #expect(try store.vaultState(for: Self.spaceURI) == .rotating)
+        #expect(try store.recoveryCode(for: Self.spaceURI) == oldCode)
+        #expect(try store.rotationStage(for: Self.spaceURI)?.newRecoveryCode == newCode)
+
+        // Next load() on a fresh storage instance resumes and finishes the rotation automatically.
+        let resumedStorage = server.makeStorage(vaultStore: store)
+        let resumed = try await resumedStorage.load()
+        #expect(resumed.revision == before.revision + 1)
+        #expect(resumed.items == before.items)
+        #expect(try store.vaultState(for: Self.spaceURI) == .encrypted)
+        #expect(try store.rotationStage(for: Self.spaceURI) == nil)
+        #expect(try store.recoveryCode(for: Self.spaceURI) == newCode)
+
+        // Another Mac unlocks with the new code and rejects the old code.
+        let otherMac = server.makeStorage(vaultStore: InMemoryDriveVaultKeyStore())
+        await #expect(throws: DriveError.invalidCode) {
+            try await otherMac.unlock(with: oldCode)
+        }
+        try await otherMac.unlock(with: newCode)
+        let loaded = try await otherMac.load()
+        let version = try #require(loaded.items[itemID]?.current)
+        #expect(try await DriveFiles.read(version, from: otherMac, maximum: 256) == Data("Keep during crash".utf8))
+    }
+
+    @Test func interruptedRotationBeforeVaultPutResumesOnNextLoad() async throws {
+        let server = MockEncryptedSpaceServer()
+        let store = InMemoryDriveVaultKeyStore()
+        let storage = server.makeStorage(vaultStore: store)
+
+        let oldCode = try DriveSpaceCipher.generateRecoveryCode()
+        try await storage.initializeEncryption(recoveryCode: oldCode)
+        let before = try await DriveFiles.text("Before vault put", named: "PrePut.txt", parent: nil, catalog: storage.load(), storage: storage).catalog
+        let itemID = try #require(before.items.keys.first)
+
+        let newCode = try DriveSpaceCipher.generateRecoveryCode()
+
+        // Fail putRecord on vault/self after staging .rotating in Keychain.
+        await server.refusePuts(in: SpaceDriveStorage.vaultCollection)
+        await #expect(throws: (any Error).self) {
+            _ = try await storage.rotateRecoveryCode(to: newCode)
+        }
+        await server.refusePuts(in: nil)
+
+        #expect(try store.vaultState(for: Self.spaceURI) == .rotating)
+        #expect(try store.recoveryCode(for: Self.spaceURI) == oldCode)
+
+        // Next load() completes the staged rotation end-to-end.
+        let resumed = try await server.makeStorage(vaultStore: store).load()
+        #expect(resumed.revision == before.revision + 1)
+        #expect(try store.vaultState(for: Self.spaceURI) == .encrypted)
+        #expect(try store.rotationStage(for: Self.spaceURI) == nil)
+        #expect(try store.recoveryCode(for: Self.spaceURI) == newCode)
+
+        let otherMac = server.makeStorage(vaultStore: InMemoryDriveVaultKeyStore())
+        try await otherMac.unlock(with: newCode)
+        let loaded = try await otherMac.load()
+        let version = try #require(loaded.items[itemID]?.current)
+        #expect(try await DriveFiles.read(version, from: otherMac, maximum: 256) == Data("Before vault put".utf8))
     }
 }
 

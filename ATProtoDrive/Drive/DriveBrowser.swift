@@ -671,6 +671,22 @@ final class DriveBrowser {
         }
     }
 
+    func rotateRecoveryCode(to recoveryCode: String) {
+        guard let space = spaceStorage, let owner = account?.id, !readOnly, loaded, isEncrypted else { return }
+        run("Rotating Recovery Code") {
+            let updated = try await self.queue.driveOperation("Rotating recovery code", accounts: [owner], onStart: { self.job = $0 }) { report in
+                try await space.rotateRecoveryCode(to: recoveryCode, progress: report)
+            }
+            self.isEncrypted = true
+            self.vaultLocked = false
+            self.install(updated)
+            self.library.changed(owner)
+            self.lastToken = self.library.token(owner)
+            self.onVaultUnlocked?(owner)
+            self.notice = "Recovery code rotated. Your old recovery code is no longer valid — other Macs will need the new code to unlock."
+        }
+    }
+
     func hasPendingOfflineEdits() async -> Bool {
         if offlineStatus?.pending == true || !offlineConflicts.isEmpty { return true }
         guard let replica else { return false }

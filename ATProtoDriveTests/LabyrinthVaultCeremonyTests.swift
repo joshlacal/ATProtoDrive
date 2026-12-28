@@ -168,4 +168,95 @@ struct LabyrinthVaultCeremonyTests {
             )
         }
     }
+
+    private struct StubDeviceOwnerAuthenticator: DeviceOwnerAuthenticating {
+        let result: DeviceOwnerAuthenticationResult
+
+        func authenticate(reason: String) async -> DeviceOwnerAuthenticationResult {
+            result
+        }
+    }
+
+    @Test func deviceOwnerAuthGateKeepsSecretHiddenOnCancelAndFailure() async throws {
+        var fetchCount = 0
+
+        let cancelledOutcome = try await DriveRecoveryAuthGate.revealSecret(
+            using: StubDeviceOwnerAuthenticator(result: .cancelled),
+            fetchSecret: {
+                fetchCount += 1
+                return Self.sampleSpaceGroupedCode
+            }
+        )
+        #expect(fetchCount == 0)
+        if case .denied(let message) = cancelledOutcome {
+            #expect(message.contains("cancelled"))
+        } else {
+            Issue.record("Expected .denied on cancelled authentication, got \(cancelledOutcome)")
+        }
+
+        let failedOutcome = try await DriveRecoveryAuthGate.revealSecret(
+            using: StubDeviceOwnerAuthenticator(result: .failed("Biometry unavailable")),
+            fetchSecret: {
+                fetchCount += 1
+                return Self.sampleSpaceGroupedCode
+            }
+        )
+        #expect(fetchCount == 0)
+        if case .denied(let message) = failedOutcome {
+            #expect(message.contains("Biometry unavailable"))
+        } else {
+            Issue.record("Expected .denied on failed authentication, got \(failedOutcome)")
+        }
+
+        let actionCancelled = await DriveRecoveryAuthGate.authorizeAction(
+            using: StubDeviceOwnerAuthenticator(result: .cancelled),
+            reason: "rotate your Labyrinth recovery code"
+        )
+        if case .denied = actionCancelled {
+            // Expected
+        } else {
+            Issue.record("Expected .denied for cancelled action authorization")
+        }
+    }
+
+    @Test func deviceOwnerAuthGateRevealsSecretAndAuthorizesActionOnSuccess() async throws {
+        var fetchCount = 0
+
+        let revealed = try await DriveRecoveryAuthGate.revealSecret(
+            using: StubDeviceOwnerAuthenticator(result: .authenticated(.touchID)),
+            fetchSecret: {
+                fetchCount += 1
+                return Self.sampleSpaceGroupedCode
+            }
+        )
+        #expect(fetchCount == 1)
+        #expect(revealed == .revealed(code: Self.sampleSpaceGroupedCode, method: .touchID))
+
+        let authorized = await DriveRecoveryAuthGate.authorizeAction(
+            using: StubDeviceOwnerAuthenticator(result: .authenticated(.password)),
+            reason: "rotate your Labyrinth recovery code"
+        )
+        #expect(authorized == .authorized(.password))
+    }
+
+    @Test func archiveRecoveryCardIncludesFilenameAndRoundTripsToCanonicalV2Code() throws {
+        let generated = try LabyrinthFrames.generateCode()
+        let parsed = try #require(LabyrinthRecoveryCode.parse(generated))
+        let archiveFilename = "ATProtoDrive 2026-12-28 1A2B3C4D.atdlock"
+
+        let cardText = LabyrinthRecoveryCode.formatRecoveryCardText(
+            code: parsed,
+            archiveFilename: archiveFilename
+        )
+        #expect(cardText.contains("Encrypted Backup Recovery Card"))
+        #expect(cardText.contains(archiveFilename))
+        #expect(cardText.contains(parsed.groupedHyphenated))
+
+        let defaultCardFile = LabyrinthRecoveryCardExporter.defaultFilename(archiveFilename: archiveFilename)
+        #expect(defaultCardFile == "ATProtoDrive 2026-12-28 1A2B3C4D-Recovery-Card.txt")
+
+        let imported = try #require(LabyrinthRecoveryCode.extract(fromFileContents: cardText))
+        #expect(imported == parsed)
+        #expect(imported.canonicalV2Code == generated)
+    }
 }

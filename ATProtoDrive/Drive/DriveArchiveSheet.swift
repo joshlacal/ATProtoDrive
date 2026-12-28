@@ -335,12 +335,15 @@ struct DriveArchiveSheet: View {
     @State private var scratch: URL?
 
     @Environment(\.dismiss) private var dismiss
-    @State private var code = ""
+    @State private var generatedCode: LabyrinthRecoveryCode?
+    @State private var creationChallenge: LabyrinthRecoveryVerificationChallenge?
+    @State private var creationFirstAnswer = ""
+    @State private var creationSecondAnswer = ""
+    @State private var creationHasRecordedCard = false
+    @State private var recoveryInputCode = LabyrinthRecoveryCode()
+    @State private var recoveryValidationMessage: String?
     @State private var backupName = DriveArchive.Name()
     @State private var phase: DriveArchive.Phase?
-    @State private var savedCode = false
-    @State private var showCode = false
-    @State private var copyFeedback = DriveCodeCopyFeedback()
     @State private var input: URL?
     @State private var hovering = false
     @State private var summary: DriveArchive.Summary?
@@ -365,7 +368,16 @@ struct DriveArchiveSheet: View {
     private var isVerifiedDriveTree: Bool { summary?.catalog != nil && success == nil }
     private var isSelective: Bool { !selection.isEmpty }
     private var practiceCode: String? { DriveRecoveryResources.practiceCode(for: input) }
-    private var recoveryCode: String { practiceCode ?? code }
+    private var recoveryCode: String {
+        if let practiceCode { return practiceCode }
+        return recoveryInputCode.isValid ? recoveryInputCode.canonicalV2Code : ""
+    }
+    private var canExportBackup: Bool {
+        guard let challenge = creationChallenge, generatedCode != nil else { return false }
+        return creationHasRecordedCard
+            && challenge.isSatisfied(first: creationFirstAnswer, second: creationSecondAnswer)
+            && !busy
+    }
     private var reportPhase: DriveArchive.PhaseHandler {
         { @MainActor step in phase = step }
     }
@@ -470,10 +482,10 @@ struct DriveArchiveSheet: View {
                                 }
                             }
                         }
-                        .fixedSize().disabled(!savedCode || code.isEmpty || busy)
+                        .fixedSize().disabled(!canExportBackup)
                         Button("Save to Folder…") { export(source) }
                             .keyboardShortcut(.defaultAction)
-                            .disabled(!savedCode || code.isEmpty || busy)
+                            .disabled(!canExportBackup)
                     } else if let summary {
                         if let catalog = summary.catalog {
                             Button("Save to Finder…") { extract() }
@@ -494,8 +506,8 @@ struct DriveArchiveSheet: View {
         .frame(
             minWidth: isVerifiedDriveTree ? 660 : 520,
             idealWidth: isVerifiedDriveTree ? 700 : 520,
-            minHeight: isVerifiedDriveTree ? 600 : (creating ? 464 : 548),
-            idealHeight: isVerifiedDriveTree ? 660 : (creating ? 464 : 548)
+            minHeight: isVerifiedDriveTree ? 600 : (creating ? 560 : 580),
+            idealHeight: isVerifiedDriveTree ? 660 : (creating ? 580 : 600)
         )
         .interactiveDismissDisabled(busy)
         .quickLookPreview($previewURL)
@@ -506,16 +518,17 @@ struct DriveArchiveSheet: View {
         }
         .onAppear {
             if let initialURL, !creating, input == nil { input = initialURL }
-            if creating, code.isEmpty {
-                do { code = try LabyrinthFrames.generateCode() }
-                catch { problem = DriveBrowser.describe(error) }
+            if creating, generatedCode == nil {
+                generateArchiveRecoveryCode()
             }
         }
         .onDisappear {
             previewTask?.cancel()
             cleanUpPreview()
             task?.cancel()
-            code = ""
+            clearCreationBuffers()
+            recoveryInputCode.clear()
+            recoveryValidationMessage = nil
             if let scratch { try? FileManager.default.removeItem(at: scratch) }
         }
         .task {
@@ -553,42 +566,21 @@ struct DriveArchiveSheet: View {
         LabeledContent("Filename") {
             Text(backupName.filename).textSelection(.enabled).font(.callout.monospaced())
         }
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Recovery code").font(.headline)
-                Spacer()
-                Button(showCode ? "Hide" : "Reveal", systemImage: showCode ? "eye.slash" : "eye") { showCode.toggle() }
-                Button(copyFeedback.generation == nil ? "Copy" : "Copied", systemImage: "doc.on.doc") { copyCode() }
-                    .task(id: copyFeedback.generation) {
-                        guard let generation = copyFeedback.generation else { return }
-                        // Observe ownership only while the feedback is visible. Expiry
-                        // below remains independent of the sheet’s lifetime.
-                        while copyFeedback.generation == generation {
-                            do { try await Task.sleep(for: .seconds(1)) } catch { return }
-                            copyFeedback.refresh(observing: generation, current: NSPasteboard.general.changeCount)
-                        }
-                    }
-            }
-            Group {
-                if showCode {
-                    Text(code).textSelection(.enabled)
-                } else {
-                    Text(String(repeating: "•••• ", count: 10))
-                        .textSelection(.disabled)
-                        .accessibilityLabel("Recovery code hidden")
-                }
-            }
-            .font(.body.monospaced())
-            .lineSpacing(5).fixedSize(horizontal: false, vertical: true)
-            .privacySensitive()
-            Text("Drive clears the copied code from the clipboard after \(DriveCodeCopyFeedback.lifetime) seconds.")
-                .font(.caption).foregroundStyle(.secondary)
+        if let generatedCode, let creationChallenge {
+            LabyrinthRecoveryCardView(
+                code: generatedCode,
+                challenge: creationChallenge,
+                archiveFilename: backupName.filename,
+                firstAnswer: $creationFirstAnswer,
+                secondAnswer: $creationSecondAnswer,
+                hasRecordedCard: $creationHasRecordedCard,
+                disabled: busy
+            )
         }
-        .padding(14).background(.quaternary.opacity(0.6), in: .rect(cornerRadius: 10))
-        Text("Save the code under this filename in your password manager. Anyone with the file and the code can open it. Drive cannot replace a lost code.")
+        Text("Drive clears copied recovery codes from the clipboard after \(DriveCodeCopyFeedback.lifetime) seconds. Keep the recovery card separate from this file — Drive cannot replace a lost code.")
+            .font(.caption)
             .foregroundStyle(.secondary)
-        Toggle("I saved the recovery code separately", isOn: $savedCode)
-            .disabled(busy || !(showCode || copyFeedback.hasCopied || savedCode))
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private var recovery: some View {
@@ -617,12 +609,22 @@ struct DriveArchiveSheet: View {
                         return false
                     }
                     input = url
-                    code = ""
+                    recoveryInputCode.clear()
+                    recoveryValidationMessage = nil
                     problem = nil
                     clearVerification()
                     return true
                 } isTargeted: { hovering = $0 && attachment == nil }
-                if practiceCode == nil { Text("Recovery code").font(.headline) }
+                if practiceCode == nil {
+                    HStack {
+                        Text("Recovery code").font(.headline)
+                        Spacer()
+                        Button("Import Recovery File…", systemImage: "doc.text") {
+                            importRecoveryCardForArchive()
+                        }
+                        .controlSize(.small)
+                    }
+                }
             } else if let attachment {
                 HStack(spacing: 8) {
                     Image(systemName: "lock.doc.fill")
@@ -648,9 +650,21 @@ struct DriveArchiveSheet: View {
             }
 
             if practiceCode == nil && summary == nil {
-                SecureField("40-character recovery code", text: $code)
-                    .textFieldStyle(.roundedBorder).privacySensitive()
-                    .onChange(of: code) { clearVerification(); problem = nil }
+                LabyrinthRecoveryCodeField(
+                    code: $recoveryInputCode,
+                    validationMessage: $recoveryValidationMessage,
+                    disabled: busy,
+                    autoFocus: input != nil,
+                    onSubmitComplete: {
+                        if input != nil && !recoveryCode.isEmpty && !busy {
+                            verify()
+                        }
+                    }
+                )
+                .onChange(of: recoveryInputCode) { _, _ in
+                    clearVerification()
+                    problem = nil
+                }
             }
 
             if let summary {
@@ -992,9 +1006,50 @@ struct DriveArchiveSheet: View {
     private func chooseBackup() {
         if let chosen = DrivePanels.archive() {
             input = chosen
-            code = ""
+            recoveryInputCode.clear()
+            recoveryValidationMessage = nil
             problem = nil
             clearVerification()
+        }
+    }
+
+    private func generateArchiveRecoveryCode() {
+        do {
+            let raw = try LabyrinthFrames.generateCode()
+            guard let parsed = LabyrinthRecoveryCode.parse(raw),
+                  let challenge = LabyrinthRecoveryVerificationChallenge(code: parsed)
+            else {
+                problem = DriveBrowser.describe(DriveError.invalidCode)
+                return
+            }
+            generatedCode = parsed
+            creationChallenge = challenge
+            creationFirstAnswer = ""
+            creationSecondAnswer = ""
+            creationHasRecordedCard = false
+        } catch {
+            problem = DriveBrowser.describe(error)
+        }
+    }
+
+    private func clearCreationBuffers() {
+        generatedCode = nil
+        creationChallenge = nil
+        creationFirstAnswer = ""
+        creationSecondAnswer = ""
+        creationHasRecordedCard = false
+    }
+
+    private func importRecoveryCardForArchive() {
+        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCode() else { return }
+        switch result {
+        case .success(let parsed):
+            recoveryInputCode = parsed
+            recoveryValidationMessage = nil
+            problem = nil
+            clearVerification()
+        case .failure(let error):
+            recoveryValidationMessage = error.message
         }
     }
 
@@ -1024,15 +1079,9 @@ struct DriveArchiveSheet: View {
         )
     }
 
-    private func copyCode() {
-        let generation = Self.copyRecoveryCode(code)
-        copyFeedback.record(generation)
-    }
-
     private func run(_ action: @escaping @MainActor () async throws -> Void) {
         guard !busy else { return }
         problem = nil
-        showCode = false
         task = Task {
             defer { task = nil; job = nil; phase = nil }
             do { try await action() }
@@ -1042,9 +1091,10 @@ struct DriveArchiveSheet: View {
     }
 
     private func export(_ source: DriveArchive.Source, local: Bool = false) {
+        guard let generatedCode else { return }
         let chosen = local ? nil : DrivePanels.directory("Save Encrypted Backup")
         guard local || chosen != nil else { return }
-        let secret = code, shelf = library.backups, name = backupName, step = reportPhase
+        let secret = generatedCode.canonicalV2Code, shelf = library.backups, name = backupName, step = reportPhase
         run {
             let url = try await queue.driveOperation("Creating and verifying backup", accounts: accounts, kind: .backupExport,
                                                      recordDestination: true, onStart: { job = $0 }) { report in
@@ -1053,25 +1103,26 @@ struct DriveArchiveSheet: View {
                 else { directory = try await shelf.directory() }
                 return try await DriveArchive.export(source, code: secret, to: directory, name: name, phase: step, progress: report)
             }
-            code = ""
+            clearCreationBuffers()
             output = url
             library.backupsChanged()
             let reminder = local
                 ? "Copy it to another device to protect against loss of this Mac."
-                : "Keep the recovery code separate from this file."
+                : "Keep the recovery card separate from this file."
             success = "Saved and verified \(url.lastPathComponent). \(reminder)"
         }
     }
 
     private func exportToDrive(_ source: DriveArchive.Source, account: AccountStore.Account) {
-        let library = library, secret = code, planned = backupName, step = reportPhase
+        guard let generatedCode else { return }
+        let library = library, secret = generatedCode.canonicalV2Code, planned = backupName, step = reportPhase
         run {
             let name = try await queue.driveOperation("Saving encrypted backup to My Drive", accounts: [account.id],
                                                       kind: .backupExport, onStart: { job = $0 }) { report in
                 let target = try await library.cloudDrive(for: account)
                 return try await DriveArchive.exportToDrive(source, code: secret, target: target, name: planned, phase: step, progress: report)
             }
-            code = ""
+            clearCreationBuffers()
             library.changed(account.id)
             success = "Saved and verified \(name) in My Drive for \(account.handle). Open it with your recovery code to restore."
         }
@@ -1118,7 +1169,8 @@ struct DriveArchiveSheet: View {
             }
             output = url
             success = "Saved current files to \(directory.lastPathComponent). Your library is unchanged."
-            code = ""
+            recoveryInputCode.clear()
+            recoveryValidationMessage = nil
         }
     }
 
@@ -1141,7 +1193,8 @@ struct DriveArchiveSheet: View {
                 output = package.packageURL
                 success = "The verified repository is available in Backups on this Mac."
             }
-            code = ""
+            recoveryInputCode.clear()
+            recoveryValidationMessage = nil
         }
     }
 }

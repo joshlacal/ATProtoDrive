@@ -304,6 +304,7 @@ struct SpaceDriveStorage: DriveBlockStorage {
         let latest: @Sendable () async throws -> Record?
         let read: @Sendable (_ collection: String, _ key: String) async throws -> ATProtocolUnknown
         let create: @Sendable (_ collection: String, _ key: String, _ record: ATProtocolUnknown) async throws -> Void
+        let put: (@Sendable (_ collection: String, _ key: String, _ record: ATProtocolUnknown) async throws -> Void)?
         let latestRevisionNumber: (@Sendable () async throws -> Int)?
         let vault: (@Sendable () async throws -> ATProtocolUnknown?)?
         let latestCommitRev: (@Sendable () async throws -> String?)?
@@ -314,6 +315,7 @@ struct SpaceDriveStorage: DriveBlockStorage {
             latest: @escaping @Sendable () async throws -> Record?,
             read: @escaping @Sendable (_ collection: String, _ key: String) async throws -> ATProtocolUnknown,
             create: @escaping @Sendable (_ collection: String, _ key: String, _ record: ATProtocolUnknown) async throws -> Void,
+            put: (@Sendable (_ collection: String, _ key: String, _ record: ATProtocolUnknown) async throws -> Void)? = nil,
             latestRevisionNumber: (@Sendable () async throws -> Int)? = nil,
             vault: (@Sendable () async throws -> ATProtocolUnknown?)? = nil,
             latestCommitRev: (@Sendable () async throws -> String?)? = nil,
@@ -323,6 +325,7 @@ struct SpaceDriveStorage: DriveBlockStorage {
             self.latest = latest
             self.read = read
             self.create = create
+            self.put = put
             self.latestRevisionNumber = latestRevisionNumber
             self.vault = vault
             self.latestCommitRev = latestCommitRev
@@ -430,7 +433,7 @@ struct SpaceDriveStorage: DriveBlockStorage {
         guard wire.vault != nil else { return nil }
         let known = try vaultStore.vaultState(for: spaceURI)
         guard let descriptor = try await reportedDescriptor() else {
-            guard known != .encrypted else { throw DriveError.vaultMissing }
+            guard known != .encrypted && known != .rotating else { throw DriveError.vaultMissing }
             return nil
         }
         if known == nil { try vaultStore.setVaultState(.encrypted, for: spaceURI) }
@@ -445,7 +448,8 @@ struct SpaceDriveStorage: DriveBlockStorage {
     }
 
     func isEncrypted() async throws -> Bool {
-        if try vaultStore.vaultState(for: spaceURI) == .encrypted { return true }
+        let known = try vaultStore.vaultState(for: spaceURI)
+        if known == .encrypted || known == .rotating { return true }
         return try await encryptionDescriptor() != nil
     }
 
@@ -507,6 +511,253 @@ struct SpaceDriveStorage: DriveBlockStorage {
         try await encryptBlocks(of: current, descriptor: descriptor, recoveryCode: recoveryCode, progress: progress)
         try await publishVault(descriptor, recoveryCode: recoveryCode)
         return try await publishEncrypted(current)
+    }
+
+    /// Rotate a live Labyrinth format 2 personal Space to a new recovery code.
+    /// Re-encrypts every referenced block under a fresh salt and verifier, stages
+    /// both the old and new credentials in Keychain before replacing `vault/self`,
+    /// commits `revision + 1` encrypted under the new descriptor, and only then
+    /// overwrites the active Keychain recovery code and clears `.rotating`.
+    /// If interrupted mid-rotation, the next `load()` on this Mac resumes and
+    /// finishes the rotation automatically.
+    func rotateRecoveryCode(to newRecoveryCode: String, progress: DriveProgress = { _, _ in }) async throws -> DriveCatalog {
+        guard access == .personal, !spaceURI.isEmpty else { throw DriveError.wrongPolicy }
+        guard wire.put != nil else { throw DriveError.unsupportedServer }
+        try await checkPolicy(forceRefresh: true)
+
+        let normalizedNewCode = DriveSpaceCipher.normalizeCode(newRecoveryCode)
+        guard !normalizedNewCode.isEmpty else { throw DriveError.invalidCode }
+
+        let knownState = try vaultStore.vaultState(for: spaceURI)
+        if knownState == .upgrading || knownState == .rotating {
+            throw DriveError.conflict
+        }
+
+        // Fetch fresh descriptor from the host so rotation never runs against stale state.
+        guard let oldDescriptor = try await reportedDescriptor() else {
+            throw DriveError.invalidData
+        }
+        let oldCode = try await requireUnlocked(oldDescriptor)
+
+        let base = try await head(descriptor: oldDescriptor)
+        let current: DriveCatalog
+        if let base {
+            current = try await catalog(at: base, descriptor: oldDescriptor, recoveryCode: oldCode)
+        } else {
+            current = DriveCatalog()
+        }
+
+        let newDescriptor = try DriveSpaceCipher.makeDescriptor(spaceURI: spaceURI, recoveryCode: normalizedNewCode)
+
+        // Upload re-encrypted blocks under new HMAC-derived keys before mutating vault/self.
+        try await reencryptBlocks(
+            of: current,
+            fromDescriptor: oldDescriptor,
+            oldCode: oldCode,
+            toDescriptor: newDescriptor,
+            newCode: normalizedNewCode,
+            progress: progress
+        )
+
+        // Stage the rotation payload and `.rotating` state while preserving `oldCode` in Keychain.
+        let stage = DriveVaultRotationStage(
+            previousSalt: oldDescriptor.salt,
+            previousVerifier: oldDescriptor.verifier,
+            newRecoveryCode: normalizedNewCode,
+            newSalt: newDescriptor.salt,
+            newVerifier: newDescriptor.verifier,
+            sourceRevision: current.revision
+        )
+        try vaultStore.setRotationStage(stage, for: spaceURI)
+        try vaultStore.setVaultState(.rotating, for: spaceURI)
+
+        // Re-verify no conflicting remote head appeared while blocks were re-encrypting.
+        let headBeforePut = try await head(descriptor: oldDescriptor)?.revision ?? 0
+        guard headBeforePut == current.revision else {
+            try? vaultStore.setRotationStage(nil, for: spaceURI)
+            try? vaultStore.setVaultState(.encrypted, for: spaceURI)
+            throw DriveError.conflict
+        }
+
+        try await replaceVaultRecord(newDescriptor)
+        await vaultCache.setDescriptor(newDescriptor)
+        await vaultCache.setUnlocked(normalizedNewCode, for: newDescriptor)
+
+        let next = try current.nextRevision()
+        try await commit(
+            next,
+            replacing: current.revision,
+            allowPlaintextBase: false,
+            overrideDescriptor: newDescriptor,
+            overrideRecoveryCode: normalizedNewCode
+        )
+
+        try await finalizeRotation(newDescriptor: newDescriptor, newCode: normalizedNewCode)
+        return next
+    }
+
+    private func reencryptBlocks(
+        of catalog: DriveCatalog,
+        fromDescriptor oldDescriptor: DriveSpaceVaultDescriptor,
+        oldCode: String,
+        toDescriptor newDescriptor: DriveSpaceVaultDescriptor,
+        newCode: String,
+        progress: DriveProgress = { _, _ in }
+    ) async throws {
+        let blocks = try catalog.blocks()
+        let entries = blocks.sorted(by: { $0.key < $1.key }).map { DriveBlockEntry(key: $0.key, size: $0.value.size) }
+        let total = blocks.values.reduce(Int64(0)) { $0 + Int64($1.size) }
+        var done: Int64 = 0
+        try await DriveBlockRunner.run(
+            entries,
+            maxConcurrency: maxConcurrency,
+            operation: { entry in
+                let plain = try await self.getEncryptedBlock(
+                    plainDigest: entry.key,
+                    descriptor: oldDescriptor,
+                    recoveryCode: oldCode
+                )
+                guard plain.count == entry.size else { throw DriveError.invalidBlock }
+                try await self.putEncrypted(
+                    plain,
+                    key: entry.key,
+                    descriptor: newDescriptor,
+                    recoveryCode: newCode
+                )
+                return Int64(entry.size)
+            },
+            onComplete: { size in
+                done += size
+                progress(done, total)
+            }
+        )
+    }
+
+    private func replaceVaultRecord(_ descriptor: DriveSpaceVaultDescriptor) async throws {
+        guard let put = wire.put else { throw DriveError.unsupportedServer }
+        let record = descriptor.toRecord()
+        do {
+            try await put(Self.vaultCollection, DriveSpaceVaultDescriptor.recordKey, record)
+        } catch {
+            try Task.checkCancellation()
+            guard let stored = try? await wire.read(Self.vaultCollection, DriveSpaceVaultDescriptor.recordKey) else {
+                throw error
+            }
+            guard try stored.toData() == record.toData() else { throw error }
+        }
+    }
+
+    private func finalizeRotation(newDescriptor: DriveSpaceVaultDescriptor, newCode: String) async throws {
+        try vaultStore.setRecoveryCode(newCode, for: spaceURI)
+        try vaultStore.setRotationStage(nil, for: spaceURI)
+        try vaultStore.setVaultState(.encrypted, for: spaceURI)
+        await vaultCache.setDescriptor(newDescriptor)
+        await vaultCache.setUnlocked(newCode, for: newDescriptor)
+    }
+
+    /// Automatically resumes an interrupted format 2 recovery key rotation on `load()`.
+    private func resumeRotation() async throws -> DriveCatalog? {
+        guard access == .personal, try vaultStore.vaultState(for: spaceURI) == .rotating else { return nil }
+        guard let stage = try vaultStore.rotationStage(for: spaceURI),
+              let oldDescriptor = stage.previousDescriptor,
+              let newDescriptor = stage.newDescriptor
+        else {
+            // No staged payload; fall back to normal encrypted load.
+            try vaultStore.setVaultState(.encrypted, for: spaceURI)
+            vaultCache.invalidateAll()
+            return nil
+        }
+
+        let newCode = DriveSpaceCipher.normalizeCode(stage.newRecoveryCode)
+        guard let serverDescriptor = try await reportedDescriptor() else {
+            throw DriveError.vaultMissing
+        }
+
+        if serverDescriptor == newDescriptor {
+            // `vault/self` already holds the new descriptor. Check whether `revision + 1` committed.
+            if let latest = try await head(descriptor: newDescriptor) {
+                if let committed = try? await catalog(at: latest, descriptor: newDescriptor, recoveryCode: newCode) {
+                    try await finalizeRotation(newDescriptor: newDescriptor, newCode: newCode)
+                    return committed
+                }
+                // `revision + 1` has not committed yet: decrypt the head with the preserved old code/descriptor.
+                guard let oldCode = try vaultStore.recoveryCode(for: spaceURI) else {
+                    throw DriveError.vaultLocked
+                }
+                try DriveSpaceCipher.verify(descriptor: oldDescriptor, spaceURI: spaceURI, recoveryCode: oldCode)
+                let current = try await catalog(at: latest, descriptor: oldDescriptor, recoveryCode: oldCode)
+                try await reencryptBlocks(
+                    of: current,
+                    fromDescriptor: oldDescriptor,
+                    oldCode: oldCode,
+                    toDescriptor: newDescriptor,
+                    newCode: newCode
+                )
+                let next = try current.nextRevision()
+                try await commit(
+                    next,
+                    replacing: current.revision,
+                    allowPlaintextBase: false,
+                    overrideDescriptor: newDescriptor,
+                    overrideRecoveryCode: newCode
+                )
+                try await finalizeRotation(newDescriptor: newDescriptor, newCode: newCode)
+                return next
+            } else {
+                // Empty drive whose `vault/self` was already replaced.
+                let next = try DriveCatalog().nextRevision()
+                try await commit(
+                    next,
+                    replacing: 0,
+                    allowPlaintextBase: false,
+                    overrideDescriptor: newDescriptor,
+                    overrideRecoveryCode: newCode
+                )
+                try await finalizeRotation(newDescriptor: newDescriptor, newCode: newCode)
+                return next
+            }
+        }
+
+        if serverDescriptor == oldDescriptor {
+            // Interrupted before `putRecord(vault/self)` took effect; complete the staged rotation.
+            guard let oldCode = try vaultStore.recoveryCode(for: spaceURI) else {
+                throw DriveError.vaultLocked
+            }
+            try DriveSpaceCipher.verify(descriptor: oldDescriptor, spaceURI: spaceURI, recoveryCode: oldCode)
+            let base = try await head(descriptor: oldDescriptor)
+            let current: DriveCatalog
+            if let base {
+                current = try await catalog(at: base, descriptor: oldDescriptor, recoveryCode: oldCode)
+            } else {
+                current = DriveCatalog()
+            }
+            try await reencryptBlocks(
+                of: current,
+                fromDescriptor: oldDescriptor,
+                oldCode: oldCode,
+                toDescriptor: newDescriptor,
+                newCode: newCode
+            )
+            try await replaceVaultRecord(newDescriptor)
+            await vaultCache.setDescriptor(newDescriptor)
+            await vaultCache.setUnlocked(newCode, for: newDescriptor)
+            let next = try current.nextRevision()
+            try await commit(
+                next,
+                replacing: current.revision,
+                allowPlaintextBase: false,
+                overrideDescriptor: newDescriptor,
+                overrideRecoveryCode: newCode
+            )
+            try await finalizeRotation(newDescriptor: newDescriptor, newCode: newCode)
+            return next
+        }
+
+        // Another device rotated the vault to an unrelated descriptor while we were interrupted.
+        try vaultStore.setRotationStage(nil, for: spaceURI)
+        try vaultStore.setVaultState(.encrypted, for: spaceURI)
+        vaultCache.invalidateAll()
+        return nil
     }
 
     private struct IndexChunkSlice: Sendable {
@@ -746,6 +997,11 @@ struct SpaceDriveStorage: DriveBlockStorage {
 
     func load() async throws -> DriveCatalog {
         try await checkPolicy()
+        if access == .personal, try vaultStore.vaultState(for: spaceURI) == .rotating {
+            if let finished = try await resumeRotation() {
+                return finished
+            }
+        }
         let descriptor = try await encryptionDescriptor()
         let code: String?
         if let descriptor {
@@ -804,15 +1060,28 @@ struct SpaceDriveStorage: DriveBlockStorage {
         try await commit(catalog, replacing: revision, allowPlaintextBase: false)
     }
 
-    private func commit(_ catalog: DriveCatalog, replacing revision: Int, allowPlaintextBase: Bool) async throws {
+    private func commit(
+        _ catalog: DriveCatalog,
+        replacing revision: Int,
+        allowPlaintextBase: Bool,
+        overrideDescriptor: DriveSpaceVaultDescriptor? = nil,
+        overrideRecoveryCode: String? = nil
+    ) async throws {
         guard access != .reader else { throw DriveError.readOnly }
         try await checkPolicy(forceRefresh: true)
-        let descriptor = try await encryptionDescriptor()
+        let descriptor: DriveSpaceVaultDescriptor?
         let code: String?
-        if let descriptor {
-            code = try await requireUnlocked(descriptor)
+        if let overrideDescriptor, let overrideRecoveryCode {
+            descriptor = overrideDescriptor
+            code = overrideRecoveryCode
         } else {
-            code = nil
+            let resolvedDescriptor = try await encryptionDescriptor()
+            descriptor = resolvedDescriptor
+            if let resolvedDescriptor {
+                code = try await requireUnlocked(resolvedDescriptor)
+            } else {
+                code = nil
+            }
         }
         let baseDescriptor = allowPlaintextBase ? nil : descriptor
         guard catalog.revision == revision + 1, try await head(descriptor: baseDescriptor)?.revision ?? 0 == revision else {
@@ -1096,6 +1365,7 @@ extension SpaceDriveStorage {
         list: @escaping @Sendable (ComAtprotoSpaceListRecords.Parameters) async throws -> ComAtprotoSpaceListRecords.Output,
         get: @escaping @Sendable (ComAtprotoSpaceGetRecord.Parameters) async throws -> ComAtprotoSpaceGetRecord.Output,
         create: @escaping @Sendable (ComAtprotoSpaceCreateRecord.Input) async throws -> ComAtprotoSpaceCreateRecord.Output,
+        put: (@Sendable (ComAtprotoSpacePutRecord.Input) async throws -> ComAtprotoSpacePutRecord.Output)? = nil,
         getLatestCommit: (@Sendable (ComAtprotoSpaceGetLatestCommit.Parameters) async throws -> ComAtprotoSpaceGetLatestCommit.Output)? = nil,
         listRepoOps: (@Sendable (ComAtprotoSpaceListRepoOps.Parameters) async throws -> ComAtprotoSpaceListRepoOps.Output)? = nil
     ) throws -> Self {
@@ -1143,6 +1413,26 @@ extension SpaceDriveStorage {
             let stored = try await create(input)
             let expected = try ref.recordURI(authorDID: ref.spaceDID, collection: collection, recordKey: key)
             guard stored.uri == expected else { throw DriveError.invalidData }
+        }
+        let putRecord: (@Sendable (String, String, ATProtocolUnknown) async throws -> Void)?
+        if let put {
+            putRecord = { collection, key, record in
+                try Task.checkCancellation()
+                guard access != .reader else { throw DriveError.readOnly }
+                let input = try ComAtprotoSpacePutRecord.Input(
+                    space: ref,
+                    repo: did,
+                    collection: NSID(nsidString: collection),
+                    rkey: RecordKey(keyString: key),
+                    validate: false,
+                    record: record
+                )
+                let stored = try await put(input)
+                let expected = try ref.recordURI(authorDID: ref.spaceDID, collection: collection, recordKey: key)
+                guard stored.uri == expected else { throw DriveError.invalidData }
+            }
+        } else {
+            putRecord = nil
         }
         let latestRev: @Sendable () async throws -> Int = {
             let collection = Self.revisionCollection
@@ -1211,6 +1501,7 @@ extension SpaceDriveStorage {
                 latest: latest,
                 read: read,
                 create: write,
+                put: putRecord,
                 latestRevisionNumber: latestRev,
                 vault: vault,
                 latestCommitRev: latestCommitRev,
@@ -1271,6 +1562,12 @@ extension SpaceDriveStorage {
             create: { input in
                 try await checkAccount()
                 let (status, output) = try await client.com.atproto.space.createRecord(input: input)
+                guard (200...299).contains(status), let output else { throw DriveError.invalidData }
+                return output
+            },
+            put: { input in
+                try await checkAccount()
+                let (status, output) = try await client.com.atproto.space.putRecord(input: input)
                 guard (200...299).contains(status), let output else { throw DriveError.invalidData }
                 return output
             },

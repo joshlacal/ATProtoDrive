@@ -1,6 +1,143 @@
 import AppKit
+import LocalAuthentication
 import SwiftUI
 import UniformTypeIdentifiers
+
+/// Authentication factor used to verify the local macOS user before revealing
+/// or rotating a Labyrinth recovery code.
+enum DeviceOwnerAuthenticationMethod: Equatable, Sendable {
+    case touchID
+    case opticID
+    case watch
+    case password
+
+    var verifiedLabel: String {
+        switch self {
+        case .touchID: "Verified with Touch ID"
+        case .opticID: "Verified with Optic ID"
+        case .watch: "Verified with Apple Watch"
+        case .password: "Verified with Mac password"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .touchID: "touchid"
+        case .opticID: "opticid"
+        case .watch: "applewatch"
+        case .password: "key.fill"
+        }
+    }
+}
+
+/// Outcome of a macOS `LocalAuthentication` owner verification prompt.
+enum DeviceOwnerAuthenticationResult: Equatable, Sendable {
+    case authenticated(DeviceOwnerAuthenticationMethod)
+    case cancelled
+    case failed(String)
+}
+
+/// Injectable owner-authentication boundary for sensitive vault actions so unit
+/// tests can verify cancel, failure, and success paths deterministically.
+protocol DeviceOwnerAuthenticating: Sendable {
+    func authenticate(reason: String) async -> DeviceOwnerAuthenticationResult
+}
+
+/// Reusable macOS `LocalAuthentication` helper using `.deviceOwnerAuthentication`
+/// (Touch ID, Apple Watch, Optic ID, or macOS account password fallback).
+struct LocalAuthenticationDeviceOwnerAuthenticator: DeviceOwnerAuthenticating {
+    func authenticate(reason: String) async -> DeviceOwnerAuthenticationResult {
+        let context = LAContext()
+        var policyError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError) else {
+            if let laError = policyError as? LAError {
+                return Self.mapError(laError)
+            }
+            return .failed(policyError?.localizedDescription ?? "macOS authentication is unavailable on this Mac.")
+        }
+
+        let method = Self.method(for: context.biometryType)
+        do {
+            let success = try await context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)
+            return success ? .authenticated(method) : .failed("Authentication did not succeed.")
+        } catch let laError as LAError {
+            return Self.mapError(laError)
+        } catch {
+            return .failed(error.localizedDescription)
+        }
+    }
+
+    private static func method(for biometryType: LABiometryType) -> DeviceOwnerAuthenticationMethod {
+        switch biometryType {
+        case .touchID:
+            return .touchID
+        case .opticID:
+            return .opticID
+        default:
+            return .password
+        }
+    }
+
+    private static func mapError(_ error: LAError) -> DeviceOwnerAuthenticationResult {
+        switch error.code {
+        case .userCancel, .systemCancel, .appCancel:
+            return .cancelled
+        case .passcodeNotSet:
+            return .failed("Set a macOS account password or Touch ID to authenticate.")
+        case .biometryLockout:
+            return .failed("Touch ID is locked. Use your Mac password to authenticate.")
+        default:
+            return .failed(error.localizedDescription)
+        }
+    }
+}
+
+/// Coordinates `LocalAuthentication` before reading or rotating Keychain secrets
+/// so secrets stay hidden whenever authentication is cancelled or fails.
+enum DriveRecoveryAuthGate {
+    enum RevealOutcome: Equatable, Sendable {
+        case revealed(code: String, method: DeviceOwnerAuthenticationMethod)
+        case unavailable(String)
+        case denied(String)
+    }
+
+    enum ActionOutcome: Equatable, Sendable {
+        case authorized(DeviceOwnerAuthenticationMethod)
+        case denied(String)
+    }
+
+    static func revealSecret(
+        using authenticator: any DeviceOwnerAuthenticating,
+        reason: String = "reveal your Labyrinth recovery code",
+        fetchSecret: () async throws -> String?
+    ) async throws -> RevealOutcome {
+        switch await authenticator.authenticate(reason: reason) {
+        case .authenticated(let method):
+            guard let secret = try await fetchSecret(), !secret.isEmpty else {
+                return .unavailable("No recovery code is stored in this Mac’s Keychain.")
+            }
+            return .revealed(code: secret, method: method)
+        case .cancelled:
+            return .denied("Authentication was cancelled. Your recovery code remains hidden.")
+        case .failed(let message):
+            return .denied("Authentication failed: \(message) Your recovery code remains hidden.")
+        }
+    }
+
+    static func authorizeAction(
+        using authenticator: any DeviceOwnerAuthenticating,
+        reason: String
+    ) async -> ActionOutcome {
+        switch await authenticator.authenticate(reason: reason) {
+        case .authenticated(let method):
+            return .authorized(method)
+        case .cancelled:
+            return .denied("Authentication was cancelled.")
+        case .failed(let message):
+            return .denied("Authentication failed: \(message)")
+        }
+    }
+}
 
 /// Refined circular vault emblem matching DESIGN.md Prompt 3 and the approved desktop canvas.
 struct LabyrinthVaultEmblem: View {
@@ -229,27 +366,27 @@ enum LabyrinthRecoveryCardExporter {
     @discardableResult
     static func saveCard(
         code: LabyrinthRecoveryCode,
-        accountHandle: String?,
-        spaceURI: String?
+        accountHandle: String? = nil,
+        spaceURI: String? = nil,
+        archiveFilename: String? = nil
     ) -> Bool {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.plainText]
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
-        let sanitizedHandle = accountHandle?
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-        let baseName = sanitizedHandle.map { "ATProtoDrive-Recovery-\($0).txt" } ?? "ATProtoDrive-Recovery-Card.txt"
-        panel.nameFieldStringValue = baseName
+        panel.nameFieldStringValue = defaultFilename(accountHandle: accountHandle, archiveFilename: archiveFilename)
         panel.prompt = "Save Recovery Card"
-        panel.message = "Save your Labyrinth recovery card somewhere separate from this Mac."
+        panel.message = archiveFilename != nil
+            ? "Save this recovery card somewhere separate from your .atdlock backup file."
+            : "Save your Labyrinth recovery card somewhere separate from this Mac."
         guard panel.runModal() == .OK, let url = panel.url else {
             return false
         }
         let text = LabyrinthRecoveryCode.formatRecoveryCardText(
             code: code,
             accountHandle: accountHandle,
-            spaceURI: spaceURI
+            spaceURI: spaceURI,
+            archiveFilename: archiveFilename
         )
         do {
             try Data(text.utf8).write(to: url, options: .atomic)
@@ -259,16 +396,38 @@ enum LabyrinthRecoveryCardExporter {
         }
     }
 
+    nonisolated static func defaultFilename(
+        accountHandle: String? = nil,
+        archiveFilename: String? = nil
+    ) -> String {
+        if let archiveFilename = archiveFilename?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !archiveFilename.isEmpty {
+            let withoutExtension = archiveFilename.lowercased().hasSuffix(".\(DriveArchive.fileExtension)")
+                ? String(archiveFilename.dropLast(DriveArchive.fileExtension.count + 1))
+                : archiveFilename
+            let sanitized = withoutExtension
+                .replacingOccurrences(of: "/", with: "-")
+                .replacingOccurrences(of: ":", with: "-")
+            return "\(sanitized)-Recovery-Card.txt"
+        }
+        let sanitizedHandle = accountHandle?
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+        return sanitizedHandle.map { "ATProtoDrive-Recovery-\($0).txt" } ?? "ATProtoDrive-Recovery-Card.txt"
+    }
+
     @discardableResult
     static func printCard(
         code: LabyrinthRecoveryCode,
-        accountHandle: String?,
-        spaceURI: String?
+        accountHandle: String? = nil,
+        spaceURI: String? = nil,
+        archiveFilename: String? = nil
     ) -> Bool {
         let text = LabyrinthRecoveryCode.formatRecoveryCardText(
             code: code,
             accountHandle: accountHandle,
-            spaceURI: spaceURI
+            spaceURI: spaceURI,
+            archiveFilename: archiveFilename
         )
         let printInfo = (NSPrintInfo.shared.copy() as? NSPrintInfo) ?? NSPrintInfo.shared
         printInfo.topMargin = 54
@@ -296,14 +455,15 @@ enum LabyrinthRecoveryCardExporter {
     }
 }
 
-/// Tactile recessed recovery card used during My Drive Labyrinth setup and
-/// plaintext-to-Labyrinth upgrades, pairing Copy / Save / Print actions with
-/// a compact two-segment verification step.
+/// Tactile recessed recovery card used during My Drive Labyrinth setup,
+/// plaintext-to-Labyrinth upgrades, key rotation, and `.atdlock` backup creation,
+/// pairing Copy / Save / Print actions with a compact two-segment verification step.
 struct LabyrinthRecoveryCardView: View {
     let code: LabyrinthRecoveryCode
     let challenge: LabyrinthRecoveryVerificationChallenge
-    let accountHandle: String?
-    let spaceURI: String?
+    var accountHandle: String? = nil
+    var spaceURI: String? = nil
+    var archiveFilename: String? = nil
     @Binding var firstAnswer: String
     @Binding var secondAnswer: String
     @Binding var hasRecordedCard: Bool
@@ -390,7 +550,8 @@ struct LabyrinthRecoveryCardView: View {
                         if LabyrinthRecoveryCardExporter.saveCard(
                             code: code,
                             accountHandle: accountHandle,
-                            spaceURI: spaceURI
+                            spaceURI: spaceURI,
+                            archiveFilename: archiveFilename
                         ) {
                             hasRecordedCard = true
                             savedConfirmation = "Recovery card saved"
@@ -401,7 +562,8 @@ struct LabyrinthRecoveryCardView: View {
                         if LabyrinthRecoveryCardExporter.printCard(
                             code: code,
                             accountHandle: accountHandle,
-                            spaceURI: spaceURI
+                            spaceURI: spaceURI,
+                            archiveFilename: archiveFilename
                         ) {
                             hasRecordedCard = true
                             savedConfirmation = "Recovery card printed"
@@ -501,6 +663,7 @@ struct LabyrinthRecoveryCardView: View {
                         )
                 )
                 .accessibilityLabel("Confirm recovery code group \(groupNumber)")
+                .privacySensitive()
         }
         .frame(maxWidth: .infinity)
     }
