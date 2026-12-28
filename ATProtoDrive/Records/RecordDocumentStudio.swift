@@ -906,20 +906,21 @@ public struct RecordDocumentStudio: View {
 
             Divider()
 
-            ScrollView([.vertical, .horizontal]) {
-                LazyVStack(alignment: .leading, spacing: 0) {
-                    ForEach(diff.lines) { line in
-                        diffLineRow(line)
+            GeometryReader { proxy in
+                ScrollView([.vertical, .horizontal]) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(diff.lines) { line in
+                            diffLineRow(line, minWidth: proxy.size.width)
+                        }
                     }
+                    .padding(.vertical, 8)
                 }
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .background(Color(nsColor: .windowBackgroundColor))
         }
     }
 
-    private func diffLineRow(_ line: RecordDiffLine) -> some View {
+    private func diffLineRow(_ line: RecordDiffLine, minWidth: CGFloat) -> some View {
         let rowBackground: Color
         let textColor: Color
         let gutterSign: String
@@ -954,11 +955,13 @@ public struct RecordDocumentStudio: View {
             Text(line.text.isEmpty ? " " : line.text)
                 .font(.system(.callout, design: .monospaced))
                 .foregroundStyle(textColor)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
                 .textSelection(.enabled)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 2)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: minWidth, maxWidth: .infinity, alignment: .leading)
         .background(rowBackground)
     }
 
