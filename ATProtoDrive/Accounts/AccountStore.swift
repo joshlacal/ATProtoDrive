@@ -102,6 +102,7 @@ public final class AccountStore {
     private static let userDefaultsKey = "blue.catbird.atprotodrive.accounts"
     private let userDefaults: UserDefaults
     private let now: @Sendable () -> Date
+    private let vaultStore: (any DriveVaultKeyStore)?
 
     public private(set) var accounts: [Account] = []
     public private(set) var spaceModels: [String: SpaceListModel] = [:]
@@ -151,6 +152,17 @@ public final class AccountStore {
     ) {
         self.userDefaults = userDefaults
         self.now = now
+        self.vaultStore = nil
+    }
+
+    init(
+        userDefaults: UserDefaults = .standard,
+        vaultStore: any DriveVaultKeyStore,
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.userDefaults = userDefaults
+        self.now = now
+        self.vaultStore = vaultStore
     }
 
     nonisolated public static func namespace(for did: String) -> String {
@@ -479,6 +491,7 @@ public final class AccountStore {
 
     public func remove(_ id: String) async {
         pendingLogins = pendingLogins.filter { $0.value.did != id }
+        let removedSpaceURIs = spaceURIs(for: id)
         if let account = accounts.first(where: { $0.id == id }) {
             if let model = spaceModels[id] {
                 for space in model.spaces {
@@ -493,11 +506,55 @@ public final class AccountStore {
             activeAccountID = accounts.first?.id
         }
         userDefaults.removeObject(forKey: SpaceListModel.customSpacesKey(for: id))
-        if userDefaults === UserDefaults.standard && !DriveSharedContainer.isTestingOrFixtureEnvironment() {
-            DriveLocator.forgetCodes(for: id, in: KeychainDriveVaultKeyStore())
+        if let resolvedVaultStore = resolvedVaultStoreForRemoval() {
+            if accounts.isEmpty {
+                try? resolvedVaultStore.removeAllRecoveryCodes()
+            } else {
+                var remainingSpaceURIs = Set<String>()
+                for remaining in accounts {
+                    remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
+                }
+                let exclusiveSpaceURIs = removedSpaceURIs.subtracting(remainingSpaceURIs)
+                for uri in exclusiveSpaceURIs {
+                    try? resolvedVaultStore.removeRecoveryCode(for: uri)
+                }
+            }
         }
         savePersistedAccounts()
         await onAccountRemoved?(id)
+    }
+
+    private func resolvedVaultStoreForRemoval() -> (any DriveVaultKeyStore)? {
+        if let vaultStore {
+            return vaultStore
+        }
+        guard userDefaults === UserDefaults.standard && !DriveSharedContainer.isTestingOrFixtureEnvironment() else {
+            return nil
+        }
+        return KeychainDriveVaultKeyStore()
+    }
+
+    private func spaceURIs(for accountID: String) -> Set<String> {
+        var uris = Set<String>()
+        if let personalRef = try? DriveLocator.currentSpace(accountID) {
+            uris.insert(personalRef.uriString())
+        }
+        if let v3PersonalRef = try? DriveLocator.v3Space(accountID) {
+            uris.insert(v3PersonalRef.uriString())
+        }
+        if let model = spaceModels[accountID] {
+            for space in model.spaces {
+                uris.insert(space.ref.uriString())
+            }
+        }
+        for uri in SpaceListModel.loadCustomSpaceURIs(for: accountID, userDefaults: userDefaults) {
+            if let ref = try? SpaceRef(uriString: uri) {
+                uris.insert(ref.uriString())
+            } else if !uri.isEmpty {
+                uris.insert(uri)
+            }
+        }
+        return uris
     }
 
     private func savePersistedAccounts() {
@@ -556,6 +613,10 @@ public final class AccountStore {
 
     func setAccountsForTesting(_ list: [Account]) {
         accounts = list
+    }
+
+    func setSpaceModelForTesting(_ model: SpaceListModel, for accountID: String) {
+        spaceModels[accountID] = model
     }
 #endif
 }

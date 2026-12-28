@@ -42,11 +42,12 @@ public enum DriveOAuthError: LocalizedError, Equatable, Sendable {
 }
 
 /// Single source of truth for ATProtoDrive OAuth client metadata, redirect URI,
-/// narrowed Drive Space scopes, and URL validation across the main app,
+/// OAuth scopes, and URL validation across the main app,
 /// File Provider extension, and background sync agent.
 ///
-/// Note: Any change to `scope` must be coordinated with the hosted client metadata JSON
-/// documents at `oauth-client-metadata.json` and `public-client-metadata.json` before shipping.
+/// Note: `scope` MUST remain byte-for-byte synchronized with the hosted client metadata JSON
+/// documents at `oauth-client-metadata.json` and `public-client-metadata.json` (and must retain
+/// `blob:application/octet-stream` and `space:*` for Storage v3, Team Drives, and Spaces).
 public enum DriveOAuthConfiguration: Sendable {
     public static let cabClientId = "https://atprotodrive.catbird.blue/oauth-client-metadata.json"
     public static let publicClientId = "https://atprotodrive.catbird.blue/public-client-metadata.json"
@@ -59,37 +60,17 @@ public enum DriveOAuthConfiguration: Sendable {
     /// Maximum lifetime of an incomplete interactive login state token.
     public static let pendingLoginTTL: TimeInterval = 600
 
-    /// ATProtoDrive Space types used for personal libraries and shared copies.
-    public static let driveSpaceTypes: [String] = [
-        "blue.catbird.drive.library",
-        "blue.catbird.drive.share",
-    ]
-
-    /// Record collections stored inside ATProtoDrive Spaces.
-    public static let driveCollections: [String] = [
-        "blue.catbird.drive.vault",
-        "blue.catbird.drive.revision",
-        "blue.catbird.drive.block",
-    ]
-
-    /// Builds a least-privilege Space scope token restricted to a single Drive Space type
-    /// and ATProtoDrive's Drive record collections.
-    public static func driveSpaceScope(for spaceType: String) -> String {
-        let collectionParams = driveCollections
-            .map { "collection=\($0)" }
-            .joined(separator: "&")
-        return "space:\(spaceType)?authority=*&\(collectionParams)&manage=create&manage=update&manage=delete"
-    }
+    /// Space scope synchronized with hosted client metadata (covers Storage v1/v2/v3, Team Drives, and Spaces).
+    public static let spaceScope = "space:*?authority=*&collection=*&manage=create&manage=update&manage=delete"
 
     /// Blob upload scope required for uploading encrypted Drive files.
     public static let blobScope = "blob:application/octet-stream"
 
-    /// Ordered list of least-privilege OAuth scopes requested by ATProtoDrive.
-    public static let requestedScopes: [String] =
-        ["atproto"] + driveSpaceTypes.map { driveSpaceScope(for: $0) } + [blobScope]
+    /// Ordered list of OAuth scopes requested by ATProtoDrive.
+    public static let requestedScopes: [String] = ["atproto", spaceScope, blobScope]
 
     /// Space-delimited OAuth scope string shared across the app, File Provider, and sync agent.
-    public static let scope: String = requestedScopes.joined(separator: " ")
+    public static let scope = "atproto space:*?authority=*&collection=*&manage=create&manage=update&manage=delete blob:application/octet-stream"
 
     public static func namespace(for did: String) -> String {
         "atprotodrive.\(did)"
