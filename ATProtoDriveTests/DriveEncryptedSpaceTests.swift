@@ -87,10 +87,13 @@ private actor MockEncryptedSpaceServer {
         return result
     }
 
+    nonisolated let defaultSpaceURI = "at:space/did:plc:alice-\(UUID().uuidString.lowercased())/blue.catbird.drive.library/self"
+
     nonisolated func makeStorage(
-        spaceURI: String = "at:space/did:plc:alice/blue.catbird.drive.library/self",
+        spaceURI: String? = nil,
         vaultStore: any DriveVaultKeyStore,
-        access: SpaceDriveStorage.Access = .personal
+        access: SpaceDriveStorage.Access = .personal,
+        lockRegistry: SpaceVaultLockRegistry = .shared
     ) -> SpaceDriveStorage {
         SpaceDriveStorage(
             access: access,
@@ -105,8 +108,9 @@ private actor MockEncryptedSpaceServer {
                 },
                 vault: { await self.getVault() }
             ),
-            spaceURI: spaceURI,
-            vaultStore: vaultStore
+            spaceURI: spaceURI ?? defaultSpaceURI,
+            vaultStore: vaultStore,
+            lockRegistry: lockRegistry
         )
     }
 }
@@ -264,7 +268,7 @@ struct DriveEncryptedSpaceTests {
         let plain = Data("spoofed".utf8)
         let plainDigest = DriveFormat.digest(plain)
         let desc = try #require(try await storage.encryptionDescriptor())
-        let remoteKey = try DriveSpaceCipher.remoteBlockKey(plainDigest: plainDigest, descriptor: desc, spaceURI: Self.spaceURI, recoveryCode: code)
+        let remoteKey = try DriveSpaceCipher.remoteBlockKey(plainDigest: plainDigest, descriptor: desc, spaceURI: server.defaultSpaceURI, recoveryCode: code)
         await server.inject(SpaceDriveStorage.blockCollection, remoteKey, ATProtocolUnknown(data: .object([
             "$type": .string(SpaceDriveStorage.blockCollection),
             "data": .bytes(Bytes(data: plain)),
@@ -285,7 +289,7 @@ struct DriveEncryptedSpaceTests {
 
         let secret = Data("must never reach the host".utf8)
         for locked in [false, true] {
-            if locked { try store.removeRecoveryCode(for: Self.spaceURI) }
+            if locked { try store.removeRecoveryCode(for: server.defaultSpaceURI) }
             let relaunched = server.makeStorage(vaultStore: store)
             await #expect(throws: (any Error).self) { _ = try await relaunched.load() }
             await #expect(throws: (any Error).self) {
@@ -385,7 +389,7 @@ struct DriveEncryptedSpaceTests {
         defer { try? FileManager.default.removeItem(at: temp) }
 
         let configStore = DriveSharedConfigStore(root: temp.appendingPathComponent("SyncState"))
-        let accountDID = "did:plc:alice"
+        let accountDID = "did:plc:alice-\(UUID().uuidString.lowercased())"
         try await configStore.saveAccounts([DrivePersistedAccountRecord(id: accountDID, handle: "alice.test", authMode: "publicOAuth")])
         try await configStore.saveConfig(DriveFinderConfig(enabledAccountDIDs: [accountDID], accountHandles: [accountDID: "alice.test"], localDriveEnabled: false, backgroundSyncEnabled: true, showMenuBarExtra: false, syncPaused: false, pollIntervalSeconds: 60))
 
@@ -628,7 +632,7 @@ struct DriveEncryptedSpaceTests {
 
     @Test func finderEngineAndBackgroundRunnerFailClosedWhenLockedEvenWithStaleReplica() async throws {
         let server = MockEncryptedSpaceServer()
-        let accountDID = "did:plc:alice"
+        let accountDID = "did:plc:alice-\(UUID().uuidString.lowercased())"
         let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
         let sharedStore = InMemoryDriveVaultKeyStore()
         let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: sharedStore)
@@ -727,7 +731,7 @@ struct DriveEncryptedSpaceTests {
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temp) }
 
-        let accountDID = "did:plc:alice"
+        let accountDID = "did:plc:alice-\(UUID().uuidString.lowercased())"
         let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
         let server = MockEncryptedSpaceServer()
         let vaultStore = InMemoryDriveVaultKeyStore()
@@ -871,7 +875,7 @@ struct DriveEncryptedSpaceTests {
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temp) }
 
-        let accountDID = "did:plc:alice"
+        let accountDID = "did:plc:alice-\(UUID().uuidString.lowercased())"
         let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
         let server = MockEncryptedSpaceServer()
         let vaultStore = InMemoryDriveVaultKeyStore()
@@ -973,8 +977,8 @@ struct DriveEncryptedSpaceTests {
 
         // Fresh storage instance backed by a store that already holds the recovery code.
         let countingStore = CountingVaultKeyStore()
-        try countingStore.setVaultState(.encrypted, for: Self.spaceURI)
-        try countingStore.setRecoveryCode(code, for: Self.spaceURI)
+        try countingStore.setVaultState(.encrypted, for: server.defaultSpaceURI)
+        try countingStore.setRecoveryCode(code, for: server.defaultSpaceURI)
         let storage = server.makeStorage(vaultStore: countingStore)
 
         var blocks: [(key: String, data: Data)] = []
@@ -1063,7 +1067,7 @@ struct DriveEncryptedSpaceTests {
     @Test func invalidateUnlockedCacheEvictsCachedRecoveryCodeAfterExternalLock() async throws {
         let server = MockEncryptedSpaceServer()
         let store = InMemoryDriveVaultKeyStore()
-        let spaceURI = "at://did:plc:alice/blue.catbird.space.definition/personal"
+        let spaceURI = "at://did:plc:alice-\(UUID().uuidString.lowercased())/blue.catbird.space.definition/personal"
         let storage = server.makeStorage(spaceURI: spaceURI, vaultStore: store)
         let code = try DriveSpaceCipher.generateRecoveryCode()
         try await storage.initializeEncryption(recoveryCode: code)
@@ -1087,7 +1091,7 @@ struct DriveEncryptedSpaceTests {
         try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: temp) }
 
-        let accountDID = "did:plc:alice"
+        let accountDID = "did:plc:alice-\(UUID().uuidString.lowercased())"
         let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
         let server = MockEncryptedSpaceServer()
         let vaultStore = InMemoryDriveVaultKeyStore()
@@ -1153,6 +1157,272 @@ struct DriveEncryptedSpaceTests {
         #expect(!browser.loaded)
         #expect(try vaultStore.recoveryCode(for: spaceURI) == nil)
         #expect(try await replica.snapshot() == nil)
+    }
+
+    @Test func lockLocallyOnOneStorageImmediatelyRevokesSiblingInstanceForSameSpace() async throws {
+        let spaceURI = "at:space/did:plc:alice-\(UUID().uuidString)/blue.catbird.drive.library/self"
+        let server = MockEncryptedSpaceServer()
+        let sharedStore = InMemoryDriveVaultKeyStore()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+
+        let storageA = server.makeStorage(spaceURI: spaceURI, vaultStore: sharedStore)
+        let storageB = server.makeStorage(spaceURI: spaceURI, vaultStore: sharedStore)
+
+        try await storageA.initializeEncryption(recoveryCode: code)
+        let seeded = try await DriveFiles.text("Shared vault secret", named: "Secret.txt", parent: nil, catalog: storageA.load(), storage: storageA)
+        let blockKey = try #require(seeded.catalog.items.values.first?.current?.blocks?.first)
+
+        // Warm both instance caches.
+        let loadedA = try await storageA.load()
+        let loadedB = try await storageB.load()
+        #expect(loadedA == loadedB)
+        #expect(try await storageA.get(blockKey) == Data("Shared vault secret".utf8))
+        #expect(try await storageB.get(blockKey) == Data("Shared vault secret".utf8))
+
+        // Lock via instance A; instance B must fail closed on every operation immediately.
+        try storageA.lockLocally()
+
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storageB.load()
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storageB.get(blockKey)
+        }
+        let extra = Data("blocked-sibling-write".utf8)
+        await #expect(throws: DriveError.vaultLocked) {
+            try await storageB.put(extra, key: DriveFormat.digest(extra))
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            try await storageB.commit(loadedB.nextRevision(), replacing: loadedB.revision)
+        }
+    }
+
+    @Test func sharedAuthClientCachedStorageFailsClosedImmediatelyAfterExternalSpaceLock() async throws {
+        let accountDID = "did:plc:shared-\(UUID().uuidString.lowercased())"
+        let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
+        let server = MockEncryptedSpaceServer()
+        let sharedStore = InMemoryDriveVaultKeyStore()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+
+        let windowStorage = server.makeStorage(spaceURI: spaceURI, vaultStore: sharedStore)
+        try await windowStorage.initializeEncryption(recoveryCode: code)
+        let seeded = try await DriveFiles.text("Sync cached secret", named: "Synced.txt", parent: nil, catalog: windowStorage.load(), storage: windowStorage)
+        let blockKey = try #require(seeded.catalog.items.values.first?.current?.blocks?.first)
+
+        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let syncStorage = server.makeStorage(spaceURI: spaceURI, vaultStore: sharedStore)
+        let cachedStorage = try await DriveSharedAuthClient.makePersonalStorage(
+            for: accountDID,
+            acquireAuthLock: false,
+            builder: {
+                DriveSharedAuthClient.CachedPersonalStorage(
+                    client: client,
+                    storage: syncStorage,
+                    authMode: "publicOAuth"
+                )
+            }
+        )
+        defer {
+            Task { await DriveSharedAuthClient.invalidateCachedStorage(for: accountDID) }
+        }
+
+        // Warm the DriveSharedAuthClient-cached SpaceDriveStorage instance.
+        let cachedSpace = try #require(cachedStorage as? SpaceDriveStorage)
+        let loaded = try await cachedSpace.load()
+        #expect(try await cachedSpace.get(blockKey) == Data("Sync cached secret".utf8))
+
+        // Lock via the separate Drive window's SpaceDriveStorage instance.
+        try windowStorage.lockLocally()
+
+        // The cached sync storage must fail closed immediately without explicit eviction.
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await cachedSpace.load()
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await cachedSpace.get(blockKey)
+        }
+        let blocked = Data("blocked-sync-write".utf8)
+        await #expect(throws: DriveError.vaultLocked) {
+            try await cachedSpace.put(blocked, key: DriveFormat.digest(blocked))
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            try await cachedSpace.commit(loaded.nextRevision(), replacing: loaded.revision)
+        }
+    }
+
+    @Test func zeroizableSecretBufferAndSpaceVaultCacheZeroBytesOnInvalidationAndDeinit() async throws {
+        final class ClearRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var _calls = 0
+            private var _clearedCount = 0
+            private var _allZeroAfterClear = false
+
+            var calls: Int { lock.withLock { _calls } }
+            var clearedCount: Int { lock.withLock { _clearedCount } }
+            var allZeroAfterClear: Bool { lock.withLock { _allZeroAfterClear } }
+
+            func record(ptr: UnsafeMutablePointer<UInt8>?, count: Int) {
+                ZeroizableSecretBuffer.defaultClear(ptr, count)
+                let allZero: Bool
+                if let ptr, count > 0 {
+                    allZero = UnsafeBufferPointer(start: ptr, count: count).allSatisfy { $0 == 0 }
+                } else {
+                    allZero = true
+                }
+                lock.withLock {
+                    _calls += 1
+                    _clearedCount = count
+                    _allZeroAfterClear = allZero
+                }
+            }
+        }
+
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let spaceURI = "at:space/did:plc:zero-\(UUID().uuidString)/blue.catbird.drive.library/self"
+        let descriptor = try DriveSpaceCipher.makeDescriptor(spaceURI: spaceURI, recoveryCode: code)
+
+        // Direct clear() zeroes underlying bytes via atd_labyrinth_clear.
+        let direct = ZeroizableSecretBuffer(normalizing: code)
+        #expect(!direct.isCleared)
+        #expect(direct.byteCount == code.utf8.count)
+        direct.clear()
+        #expect(direct.isCleared)
+        #expect(direct.byteCount == 0)
+        #expect(direct.rawBytesForTesting.count == code.utf8.count)
+        #expect(direct.rawBytesForTesting.allSatisfy { $0 == 0 })
+        #expect(throws: DriveError.vaultLocked) {
+            _ = try direct.withBytes { $0.count }
+        }
+
+        // deinit zeroes underlying bytes via atd_labyrinth_clear.
+        let deinitRecorder = ClearRecorder()
+        do {
+            let scoped = ZeroizableSecretBuffer(normalizing: code) { ptr, count in
+                deinitRecorder.record(ptr: ptr, count: count)
+            }
+            #expect(scoped.byteCount == code.utf8.count)
+        }
+        #expect(deinitRecorder.calls == 1)
+        #expect(deinitRecorder.clearedCount == code.utf8.count)
+        #expect(deinitRecorder.allZeroAfterClear)
+
+        // SpaceVaultCache.invalidateUnlocked() and invalidateAll() synchronously wipe cached buffers
+        // and SpaceVaultLockRegistry prunes deallocated caches without retaining them.
+        let registry = SpaceVaultLockRegistry()
+        do {
+            let cache = SpaceVaultCache(spaceURI: spaceURI, lockRegistry: registry)
+            registry.register(cache, for: spaceURI)
+            #expect(registry.registeredCacheCount(for: spaceURI) == 1)
+
+            let secret1 = ZeroizableSecretBuffer(normalizing: code)
+            await cache.setUnlocked(secret1, for: descriptor, spaceURI: spaceURI)
+            cache.invalidateUnlocked()
+            #expect(secret1.isCleared)
+            #expect(secret1.rawBytesForTesting.allSatisfy { $0 == 0 })
+            #expect(throws: DriveError.vaultLocked) {
+                _ = try secret1.withBytes { $0.count }
+            }
+
+            let secret2 = ZeroizableSecretBuffer(normalizing: code)
+            await cache.setUnlocked(secret2, for: descriptor, spaceURI: spaceURI)
+            cache.invalidateAll()
+            #expect(secret2.isCleared)
+            #expect(secret2.rawBytesForTesting.allSatisfy { $0 == 0 })
+            #expect(throws: DriveError.vaultLocked) {
+                _ = try secret2.withBytes { $0.count }
+            }
+        }
+        for _ in 0..<50 where registry.registeredCacheCount(for: spaceURI) != 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(registry.registeredCacheCount(for: spaceURI) == 0)
+    }
+
+    @MainActor @Test func secondaryDriveBrowserTearsDownEditorStageAndDeletesPreviewDirectoryOnVaultLock() async throws {
+        let temp = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-BrowserLock-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: temp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temp) }
+
+        let accountDID = "did:plc:multiwin-\(UUID().uuidString.lowercased())"
+        let spaceURI = try SpaceDriveStorage.personalSpaceURI(forAccountDID: accountDID)
+        let server = MockEncryptedSpaceServer()
+        let sharedStore = InMemoryDriveVaultKeyStore()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+
+        let windowAStorage = server.makeStorage(spaceURI: spaceURI, vaultStore: sharedStore)
+        let windowBStorage = server.makeStorage(spaceURI: spaceURI, vaultStore: sharedStore)
+        try await windowAStorage.initializeEncryption(recoveryCode: code)
+        let seeded = try await DriveFiles.text("Confidential draft", named: "Plan.md", parent: nil, catalog: windowAStorage.load(), storage: windowAStorage)
+        let itemID = try #require(seeded.selection.first)
+
+        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(
+            id: accountDID,
+            handle: "alice.test",
+            client: client,
+            credentials: credentials,
+            authMode: .publicOAuth
+        )
+        let library = DriveLibrary(root: temp.appendingPathComponent("Library"), isSample: true)
+        let browserB = DriveBrowser(
+            storage: windowBStorage,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: temp.appendingPathComponent("Locks"),
+            syncStateRoot: temp.appendingPathComponent("SyncState")
+        )
+
+        await browserB.load(synchronize: false)
+        #expect(browserB.loaded)
+        let item = try #require(browserB.catalog.items[itemID])
+        browserB.selection = [itemID]
+
+        // Start an inline preview so an ATD-preview-<UUID> directory is materialized on disk.
+        browserB.openInlinePreview(for: item)
+        for _ in 0..<100 where browserB.previewDirectory == nil || browserB.isPreparingPreview {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let previewDir = try #require(browserB.previewDirectory)
+        #expect(previewDir.lastPathComponent.hasPrefix("ATD-preview-"))
+        #expect(FileManager.default.fileExists(atPath: previewDir.path))
+
+        // Open an active Document Studio editor stage in the secondary window.
+        browserB.stage = .document(DriveTextDraft(item: item, value: "Unsaved confidential edit"))
+        #expect(browserB.hasActiveEditorStage)
+
+        // Locking from Window A must immediately tear down Window B's editor stage, preview, and catalog.
+        try windowAStorage.lockLocally()
+
+        #expect(browserB.vaultLocked)
+        #expect(!browserB.loaded)
+        #expect(browserB.stage == nil)
+        #expect(!browserB.hasActiveEditorStage)
+        #expect(browserB.catalog.items.isEmpty)
+        #expect(browserB.selection.isEmpty)
+        #expect(browserB.preview == nil)
+        #expect(browserB.previewDirectory == nil)
+        #expect(!FileManager.default.fileExists(atPath: previewDir.path))
+
+        // Verify .vaultLocked thrown inside run(_:_:) also triggers unified teardown even with an open editor stage.
+        try await windowBStorage.unlock(with: code)
+        await browserB.load(synchronize: false)
+        #expect(browserB.loaded)
+        let reloadedItem = try #require(browserB.catalog.items[itemID])
+        browserB.selection = [itemID]
+        browserB.stage = .document(DriveTextDraft(item: reloadedItem, value: "Edit before error"))
+        browserB.run("Simulated locked action") {
+            throw DriveError.vaultLocked
+        }
+        for _ in 0..<100 where browserB.busy != nil {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(browserB.vaultLocked)
+        #expect(browserB.stage == nil)
+        #expect(browserB.catalog.items.isEmpty)
+        #expect(browserB.selection.isEmpty)
     }
 }
 
