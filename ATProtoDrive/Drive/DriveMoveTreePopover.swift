@@ -405,7 +405,7 @@ struct DriveMoveTreePopover: View {
                 } label: {
                     Image(systemName: row.isExpanded ? "chevron.down" : "chevron.right")
                         .font(.caption2.weight(.semibold))
-                        .foregroundStyle(isHighlighted ? Color.white.opacity(0.85) : Color.secondary)
+                        .foregroundStyle(isHighlighted ? DriveTheme.onAccentSecondaryForeground : Color.secondary)
                         .frame(width: 14, height: 18)
                 }
                 .buttonStyle(.plain)
@@ -417,8 +417,8 @@ struct DriveMoveTreePopover: View {
                 .font(.callout)
                 .foregroundStyle(
                     isHighlighted
-                        ? AnyShapeStyle(Color.white)
-                        : (isRoot ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(Color.cyan.gradient))
+                        ? AnyShapeStyle(DriveTheme.onAccentForeground)
+                        : (isRoot ? AnyShapeStyle(DriveTheme.systemAccent) : AnyShapeStyle(DriveTheme.folderCyanGradient))
                 )
                 .frame(width: 16)
 
@@ -427,7 +427,7 @@ struct DriveMoveTreePopover: View {
                 .fontWeight(isHighlighted ? .medium : .regular)
                 .foregroundStyle(
                     isHighlighted
-                        ? Color.white
+                        ? DriveTheme.onAccentForeground
                         : (row.node.isSelectable ? Color.primary : Color.secondary)
                 )
                 .lineLimit(1)
@@ -438,7 +438,7 @@ struct DriveMoveTreePopover: View {
             if !row.node.isSelectable {
                 Text("Current")
                     .font(.caption2)
-                    .foregroundStyle(isHighlighted ? Color.white.opacity(0.75) : Color.secondary)
+                    .foregroundStyle(isHighlighted ? DriveTheme.onAccentSecondaryForeground : Color.secondary)
             }
         }
         .padding(.leading, CGFloat(row.node.depth) * 14 + 4)
@@ -446,7 +446,7 @@ struct DriveMoveTreePopover: View {
         .frame(height: 26)
         .background(
             isHighlighted
-                ? AnyShapeStyle(Color.accentColor)
+                ? AnyShapeStyle(DriveTheme.systemAccent)
                 : AnyShapeStyle(Color.clear),
             in: RoundedRectangle(cornerRadius: 5)
         )
