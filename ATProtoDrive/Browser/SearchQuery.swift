@@ -97,7 +97,27 @@ public extension SearchQuery {
             record.collection, record.rkey, record.uri, record.cid, record.json
         ].contains { $0.lowercased().contains(needle) }
         guard textMatches else { return false }
-        return tokens.allSatisfy { token in
+        return matchesTokens(record: record, repository: repository)
+    }
+
+    func matches(item: PublicRecordItem, repository: ResolvedRepository? = nil) -> Bool {
+        let needle = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return matches(item: item, repository: repository, normalizedNeedle: needle)
+    }
+
+    internal func matches(
+        item: PublicRecordItem,
+        repository: ResolvedRepository? = nil,
+        normalizedNeedle: String
+    ) -> Bool {
+        guard normalizedNeedle.isEmpty || item.searchableText.contains(normalizedNeedle) else {
+            return false
+        }
+        return matchesTokens(record: item.record, repository: repository)
+    }
+
+    private func matchesTokens(record: RecordRow, repository: ResolvedRepository?) -> Bool {
+        tokens.allSatisfy { token in
             switch token {
             case .collection(let value):
                 return record.collection.caseInsensitiveCompare(value) == .orderedSame

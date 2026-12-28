@@ -151,13 +151,13 @@ struct ATProtoDriveApp: App {
     private let isFixtureMode: Bool
 
     init() {
-        let env = ProcessInfo.processInfo.environment
-        let isTesting = env["XCTestConfigurationFilePath"] != nil || env["XCTestSessionIdentifier"] != nil
+        let isTesting = DriveSharedContainer.isTestingEnvironment()
         if !isTesting {
             BlobPayloadService.sweepStalePreviewDirectories()
         }
 
         #if DEBUG
+        let env = ProcessInfo.processInfo.environment
         let driveSample = env["ATPROTODRIVE_FIXTURE_MODE"] == "drive"
         let fixtureMode = env["ATPROTODRIVE_FIXTURE_MODE"] == "public-browser" || driveSample
         self.isFixtureMode = fixtureMode
@@ -239,9 +239,7 @@ struct ATProtoDriveApp: App {
             .environment(driveLibrary)
             .environment(finderController)
             .task {
-                let env = ProcessInfo.processInfo.environment
-                let isTesting = env["XCTestConfigurationFilePath"] != nil || env["XCTestSessionIdentifier"] != nil
-                if !isFixtureMode && !isTesting {
+                if !isFixtureMode && !DriveSharedContainer.isTestingEnvironment() {
                     accountStore.onAccountRemoved = { [weak finderController] did in
                         await finderController?.handleAccountRemoved(did: did)
                     }
@@ -251,7 +249,7 @@ struct ATProtoDriveApp: App {
                     await accountStore.restore()
                     await finderController.syncAccountsManifest(accountStore.accounts)
                     await finderController.refresh()
-                    backupStore.reload()
+                    await backupStore.reload()
                 }
                 await recentRepositoryStore.restore()
             }
