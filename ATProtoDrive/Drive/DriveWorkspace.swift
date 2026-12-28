@@ -47,7 +47,7 @@ enum DriveBannerRecovery: Equatable {
         case .openEncryption: "Encryption…"
         case .refresh: "Refresh"
         case .saveToFinder: "Save to Finder…"
-        case .showStorageLens: "Storage"
+        case .showStorageLens: "Open Storage"
         }
     }
 
@@ -69,7 +69,7 @@ enum DriveBannerRecovery: Equatable {
         if failed && hasAccount && (lower.contains("encrypted") || lower.contains("recovery code") || lower.contains("unlock")) {
             return .openEncryption
         }
-        if failed && lower.contains("storage is full") {
+        if failed && (lower.contains("storage is full") || lower.contains("not enough free space") || lower.contains("quota")) {
             return .showStorageLens
         }
         if failed && lower.contains("quick look") && hasSelection {
@@ -331,6 +331,12 @@ struct DriveWorkspace: View {
                         reveal: { item in
                             model.closeStorageLens()
                             navigate(item.parent, selecting: item.id)
+                        },
+                        openDiagnostics: model.account != nil ? {
+                            openAccountDiagnostics()
+                        } : nil,
+                        exportSupportBundle: {
+                            exportSupportBundleFromStorageLens()
                         }
                     )
                     Divider()
@@ -700,7 +706,32 @@ struct DriveWorkspace: View {
             } else {
                 Text(message).textSelection(.enabled).lineLimit(3)
                 Spacer(minLength: 0)
-                if let recovery {
+                if failed {
+                    if recovery == .showStorageLens || model.hasObservedStorageFull {
+                        Button("Open Storage") {
+                            model.showUsage()
+                        }
+                        .fixedSize()
+                    }
+                    if let recovery, recovery != .showStorageLens {
+                        Button(recovery.title) {
+                            performBannerRecovery(recovery)
+                        }
+                        .fixedSize()
+                    }
+                    Button("Copy Details") {
+                        copyBannerDetails(message)
+                    }
+                    .fixedSize()
+                    .help("Copy error details to the Clipboard")
+                    if model.account != nil {
+                        Button("Open Diagnostics") {
+                            openAccountDiagnostics()
+                        }
+                        .fixedSize()
+                        .help("Open Server & Account diagnostics")
+                    }
+                } else if let recovery {
                     Button(recovery.title) {
                         performBannerRecovery(recovery)
                     }
@@ -743,6 +774,61 @@ struct DriveWorkspace: View {
             saveToFinder()
         case .showStorageLens:
             model.showUsage()
+        }
+    }
+
+    private func copyBannerDetails(_ message: String) {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(message, forType: .string)
+    }
+
+    private func openAccountDiagnostics() {
+        guard let did = model.account?.id else { return }
+        session.selectSource(.account(did: did, destination: .serverAndAccount))
+    }
+
+    private func exportSupportBundleFromStorageLens() {
+        let account = model.account
+        let libraryRoot = model.library.disk.root
+        let offlineRoot = model.library.offlineRoot
+        let backupsRoot = model.library.backups.root
+        let isMounted = finderController?.isMounted(for: account?.id) ?? false
+        let isUserEnabled = finderController?.isUserEnabled(for: account?.id) ?? false
+        let domainStatus = finderController?.status(for: account?.id)
+        let agentStatus = finderController?.agentStatus ?? .notRegistered
+        let backgroundSyncEnabled = finderController?.config.backgroundSyncEnabled ?? false
+        let syncPaused = finderController?.isPaused(accountDID: account?.id) ?? false
+        let jobs = model.queue.jobs
+
+        Task {
+            let footprint = await Task.detached(priority: .userInitiated) {
+                DriveLocalFootprint.measure(
+                    libraryRoot: libraryRoot,
+                    offlineRoot: offlineRoot,
+                    backupsRoot: backupsRoot
+                )
+            }.value
+            let bundle = RedactedSupportBundle.build(
+                accountDID: account?.id,
+                authMode: account?.authMode,
+                snapshot: nil,
+                finderMounted: isMounted,
+                finderUserEnabled: isUserEnabled,
+                domainStatus: domainStatus,
+                syncAgentStatus: agentStatus,
+                backgroundSyncEnabled: backgroundSyncEnabled,
+                syncPaused: syncPaused,
+                localFootprint: footprint,
+                transferJobs: jobs
+            )
+            do {
+                if let url = try RedactedSupportBundle.presentExportSavePanel(bundle: bundle) {
+                    model.notice = "Saved redacted support bundle to \(url.lastPathComponent)."
+                }
+            } catch {
+                model.problem = "Couldn’t export support bundle: \(error.localizedDescription)"
+            }
         }
     }
 

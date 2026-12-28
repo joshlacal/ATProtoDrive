@@ -1777,6 +1777,7 @@ actor DriveFileProviderEngine {
             case .duplicateName: return NSFileProviderError(.filenameCollision)
             case .invalidName: return CocoaError(.fileWriteInvalidFileName)
             case .offline, .paused: return NSFileProviderError(.serverUnreachable)
+            case .storageFull, .insufficientDiskSpace: return NSFileProviderError(.insufficientQuota)
             case .offlineConflict, .conflict: return NSFileProviderError(.cannotSynchronize)
             case .unsupportedFile: return NSFileProviderError(.excludedFromSync)
             case .disconnected, .accountChanged, .vaultLocked: return NSFileProviderError(.notAuthenticated)

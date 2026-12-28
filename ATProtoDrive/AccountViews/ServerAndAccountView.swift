@@ -4,7 +4,9 @@
 //
 
 import AppKit
+import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
 
 public struct ServerAndAccountView: View {
     public let accountDID: String
@@ -13,6 +15,9 @@ public struct ServerAndAccountView: View {
     public let onRemoveAccount: @MainActor (String) async throws -> Void
 
     @Environment(AccountStore.self) private var accountStore
+    @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
+    @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
+    @Environment(DriveLibrary.self) private var driveLibrary: DriveLibrary?
     @State private var statusModel: AccountStatusModel
     @State private var isReconnecting = false
     @State private var isRemoving = false
@@ -20,6 +25,7 @@ public struct ServerAndAccountView: View {
     @State private var actionFeedbackMessage: String?
     @State private var actionErrorMessage: String?
     @State private var copiedDID = false
+    @State private var isExportingBundle = false
 
     /// Strictly closed list of actions exposed by this surface (verified by tests).
     nonisolated public static var exposedControlActions: [AccountControlAction] {
@@ -64,6 +70,7 @@ public struct ServerAndAccountView: View {
                             isProbingAny: isProbingAny
                         )
                         oauthAndScopesSection(account: account, snapshot: snapshot)
+                        finderAndSyncSection(account: account)
                         accountControlsSection(account: account)
                     }
                     .padding(.horizontal, 20)
@@ -75,6 +82,7 @@ public struct ServerAndAccountView: View {
                 .navigationTitle("Server & Account")
                 .task(id: "\(account.id)-\(refreshToken)") {
                     await statusModel.load(account: account)
+                    await finderController?.refresh()
                 }
                 .confirmationDialog(
                     "Remove from ATProtoDrive",
@@ -135,6 +143,7 @@ public struct ServerAndAccountView: View {
                         actionErrorMessage = nil
                         actionFeedbackMessage = nil
                         await statusModel.load(account: account)
+                        await finderController?.refresh()
                     }
                 } label: {
                     if isLoading {
@@ -148,6 +157,21 @@ public struct ServerAndAccountView: View {
                 .controlSize(.small)
                 .foregroundStyle(Color.accentColor)
                 .disabled(isLoading || isReconnecting || isRemoving)
+
+                Button {
+                    exportSupportBundle(account: account, snapshot: snapshot)
+                } label: {
+                    if isExportingBundle {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label("Export Support Bundle…", systemImage: "square.and.arrow.up")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isExportingBundle || isReconnecting || isRemoving)
+                .help("Save a redacted diagnostics archive without tokens, recovery codes, or file names")
             }
             .padding(.bottom, 8)
 
@@ -415,6 +439,270 @@ public struct ServerAndAccountView: View {
             ForEach(scopeDiff.entries) { entry in
                 scopeDiffRow(entry: entry, account: account)
                 Divider()
+            }
+        }
+    }
+
+    // MARK: - Finder & Background Sync Health
+
+    private struct RecentTransferFailureRow: Identifiable {
+        let id: String
+        let sourceLabel: String
+        let kindLabel: String
+        let timestamp: Date
+        let byteSize: Int64
+        let sanitizedError: String
+    }
+
+    @ViewBuilder
+    private func finderAndSyncSection(account: AccountStore.Account) -> some View {
+        let isMounted = finderController?.isMounted(for: account.id) ?? false
+        let isUserEnabled = finderController?.isUserEnabled(for: account.id) ?? false
+        let domainStatus = finderController?.status(for: account.id)
+        let agentStatus = finderController?.agentStatus ?? .notRegistered
+        let recentFailures = recentFailedTransfers(accountDID: account.id, domainStatus: domainStatus)
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                Text("Finder & Background Sync")
+                    .font(.headline)
+
+                Spacer()
+
+                if let domainStatus {
+                    Text(domainStatus.state.displayLabel)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(syncStateColor(domainStatus.state))
+                }
+            }
+            .padding(.bottom, 8)
+
+            Divider()
+
+            keyValueRow(label: "Finder File Provider") {
+                HStack(spacing: 8) {
+                    if !isMounted {
+                        Text("Not mounted in Finder")
+                            .foregroundStyle(.secondary)
+                    } else if isUserEnabled {
+                        Text("Mounted · Enabled in Finder")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.green)
+                    } else {
+                        Text("Mounted · Disabled in Finder")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(.orange)
+                    }
+                    if let domainStatus, domainStatus.pendingChangesCount > 0 {
+                        Text("· \(domainStatus.pendingChangesCount) pending")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+            }
+
+            Divider()
+
+            keyValueRow(label: "ATProtoDriveSyncAgent") {
+                HStack(spacing: 10) {
+                    Text(RedactedSupportBundle.syncAgentStatusLabel(agentStatus))
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(agentStatusColor(agentStatus))
+                    if agentStatus == .requiresApproval {
+                        Button("Open Login Items") {
+                            SMAppService.openSystemSettingsLoginItems()
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                    }
+                }
+            }
+
+            if let domainStatus {
+                if let lastSyncedAt = domainStatus.lastSyncedAt {
+                    Divider()
+                    keyValueRow(label: "Last Synced") {
+                        Text(lastSyncedAt.formatted(date: .abbreviated, time: .shortened))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let lastError = SupportBundleRedactor.redact(domainStatus.lastError), !lastError.isEmpty {
+                    Divider()
+                    keyValueRow(label: "Last Sync Error") {
+                        Text(lastError)
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            Divider()
+
+            keyValueRow(label: "Recent Transfer Failures") {
+                if recentFailures.isEmpty {
+                    Text("None")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("\(recentFailures.count) recent \(recentFailures.count == 1 ? "failure" : "failures")")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .monospacedDigit()
+                }
+            }
+
+            if !recentFailures.isEmpty {
+                Divider()
+                ForEach(recentFailures) { failure in
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(failure.sourceLabel)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Text("·")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                                Text(failure.kindLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                if failure.byteSize > 0 {
+                                    Text("· \(DriveUsage.formatSize(failure.byteSize))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                }
+                            }
+                            Text(failure.sanitizedError)
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .lineLimit(2)
+                                .textSelection(.enabled)
+                        }
+                        Spacer(minLength: 8)
+                        Text(failure.timestamp.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    .frame(minHeight: 38)
+                    .padding(.vertical, 6)
+                    Divider()
+                }
+            } else {
+                Divider()
+            }
+        }
+    }
+
+    private func recentFailedTransfers(
+        accountDID: String,
+        domainStatus: DriveDomainSyncStatus?
+    ) -> [RecentTransferFailureRow] {
+        var rows: [RecentTransferFailureRow] = []
+        if let domainStatus {
+            for item in domainStatus.transferItems where item.state == .failed || item.state == .conflict {
+                let message = SupportBundleRedactor.redact(item.errorMessage) ?? item.state.rawValue
+                rows.append(RecentTransferFailureRow(
+                    id: "finder-\(item.id)",
+                    sourceLabel: "Finder Sync",
+                    kindLabel: item.direction == .upload ? "Upload" : "Download",
+                    timestamp: item.updatedAt,
+                    byteSize: item.byteSize,
+                    sanitizedError: message
+                ))
+            }
+        }
+        if let transferQueue {
+            for job in transferQueue.jobs where job.state == .failed {
+                if !job.requiredAccountDIDs.isEmpty && !job.requiredAccountDIDs.contains(accountDID) {
+                    continue
+                }
+                let message = SupportBundleRedactor.redact(job.errorMessage) ?? "Transfer failed"
+                rows.append(RecentTransferFailureRow(
+                    id: "queue-\(job.id.uuidString)",
+                    sourceLabel: "Transfer Queue",
+                    kindLabel: job.kind.displayLabel,
+                    timestamp: job.updatedAt,
+                    byteSize: job.totalBytes ?? job.bytesCompleted,
+                    sanitizedError: message
+                ))
+            }
+        }
+        rows.sort { $0.timestamp > $1.timestamp }
+        return Array(rows.prefix(8))
+    }
+
+    private func syncStateColor(_ state: DriveSyncHealthState) -> Color {
+        switch state {
+        case .upToDate: .green
+        case .syncing, .pendingUpload: .accentColor
+        case .offline, .paused: .secondary
+        case .conflict, .vaultLocked, .authRequired, .limited: .orange
+        case .error: .red
+        }
+    }
+
+    private func agentStatusColor(_ status: SMAppService.Status) -> Color {
+        switch status {
+        case .enabled: .green
+        case .requiresApproval: .orange
+        case .notRegistered, .notFound: .secondary
+        @unknown default: .secondary
+        }
+    }
+
+    private func exportSupportBundle(
+        account: AccountStore.Account,
+        snapshot: AccountDiagnosticsSnapshot?
+    ) {
+        isExportingBundle = true
+        actionErrorMessage = nil
+        actionFeedbackMessage = nil
+
+        let libraryRoot = driveLibrary?.disk.root ?? DiskDriveStorage.liveRoot()
+        let offlineRoot = driveLibrary?.offlineRoot
+        let backupsRoot = driveLibrary?.backups.root
+        let isMounted = finderController?.isMounted(for: account.id) ?? false
+        let isUserEnabled = finderController?.isUserEnabled(for: account.id) ?? false
+        let domainStatus = finderController?.status(for: account.id)
+        let agentStatus = finderController?.agentStatus ?? .notRegistered
+        let backgroundSyncEnabled = finderController?.config.backgroundSyncEnabled ?? false
+        let syncPaused = finderController?.isPaused(accountDID: account.id) ?? false
+        let jobs = transferQueue?.jobs ?? []
+
+        Task {
+            defer { isExportingBundle = false }
+            let footprint = await Task.detached(priority: .userInitiated) {
+                DriveLocalFootprint.measure(
+                    libraryRoot: libraryRoot,
+                    offlineRoot: offlineRoot,
+                    backupsRoot: backupsRoot
+                )
+            }.value
+            let bundle = RedactedSupportBundle.build(
+                accountDID: account.id,
+                authMode: account.authMode,
+                snapshot: snapshot,
+                finderMounted: isMounted,
+                finderUserEnabled: isUserEnabled,
+                domainStatus: domainStatus,
+                syncAgentStatus: agentStatus,
+                backgroundSyncEnabled: backgroundSyncEnabled,
+                syncPaused: syncPaused,
+                localFootprint: footprint,
+                transferJobs: jobs
+            )
+            do {
+                if let url = try RedactedSupportBundle.presentExportSavePanel(bundle: bundle) {
+                    actionFeedbackMessage = "Saved redacted support bundle to \(url.lastPathComponent)."
+                }
+            } catch {
+                actionErrorMessage = "Couldn’t export support bundle: \(error.localizedDescription)"
             }
         }
     }

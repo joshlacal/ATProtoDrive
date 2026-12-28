@@ -302,6 +302,8 @@ final class DriveBrowser {
     var isShowingStorageLens = false
     private(set) var usage: DriveUsage?
     private(set) var isMeasuringUsage = false
+    private(set) var hasObservedStorageFull = false
+    private(set) var pdsHostURL: URL?
     @ObservationIgnored private var usageTask: Task<Void, Never>?
     var stage: DriveWorkspaceStage?
     var popOutPreview: URL?
@@ -561,7 +563,7 @@ final class DriveBrowser {
             } else if error as? DriveError == .rolledBack, canRepair {
                 rolledBack = true
             } else {
-                problem = Self.describe(error)
+                recordProblem(error)
             }
             if isCloud {
                 catalog = DriveCatalog()
@@ -770,7 +772,7 @@ final class DriveBrowser {
             }
             return true
         } catch {
-            problem = Self.describe(error)
+            recordProblem(error)
             return false
         }
     }
@@ -793,7 +795,7 @@ final class DriveBrowser {
                 notice = "Cancelled"
                 await showWhatWasSaved()
             } catch {
-                if error as? DriveError == .rolledBack, canRepair { rolledBack = true } else { problem = Self.describe(error) }
+                if error as? DriveError == .rolledBack, canRepair { rolledBack = true } else { recordProblem(error) }
                 await showWhatWasSaved()
             }
             job = nil
@@ -825,18 +827,51 @@ final class DriveBrowser {
         if let job { queue.cancel(jobID: job) }
     }
 
+    static func isStorageFullError(_ error: any Error) -> Bool {
+        if let importError = error as? DriveImportError {
+            return isStorageFullError(importError.reason)
+        }
+        if let driveError = error as? DriveError, driveError == .storageFull {
+            return true
+        }
+        if let serverError = error as? any DriveV3ServerError, serverError.name == "AccountBlobQuotaExceeded" {
+            return true
+        }
+        return false
+    }
+
+    func clearStorageFullWarning() {
+        hasObservedStorageFull = false
+    }
+
+    private func recordProblem(_ error: any Error, prefix: String = "") {
+        if Self.isStorageFullError(error) {
+            hasObservedStorageFull = true
+        }
+        problem = prefix + Self.describe(error)
+    }
+
     static func describe(_ error: any Error) -> String {
         if let error = error as? DriveImportError { return "\(error.progress) \(describe(error.reason))" }
         if let error = error as? DriveError { return error.localizedDescription }
         if let error = error as? DriveKeychainError { return error.localizedDescription }
+        if let error = error as? BrowserFailure { return error.localizedDescription }
+        if let serverError = error as? any DriveV3ServerError {
+            return "Server error (\(BrowserFailure.formatServerErrorSummary(statusCode: serverError.statusCode, errorName: serverError.name, serverMessage: serverError.serverMessage)))."
+        }
         if let error = error as? CocoaError { return error.localizedDescription }
         if let error = error as? URLError { return error.localizedDescription }
         if let error = error as? BackupError { return error.localizedDescription }
         if let error = error as? SpaceAdminError { return error.localizedDescription }
+        let nsError = error as NSError
+        if !nsError.domain.isEmpty && nsError.domain != "Swift._SwiftError" {
+            return "Request failed (\(nsError.domain) \(nsError.code))."
+        }
         return DriveError.unsupportedServer.localizedDescription
     }
 
     func apply(_ change: DriveChange, reveal: (kind: ResultKind, start: UInt)? = nil) {
+        hasObservedStorageFull = false
         let unchanged = reveal?.start == interaction
         install(change.catalog)
         let shown = change.selection.intersection(Set(visible.map(\.id)))
@@ -877,21 +912,39 @@ final class DriveBrowser {
         guard loaded else { return }
         usageTask?.cancel()
         let snapshot = catalog
+        let libraryRoot = library.disk.root
+        let offlineRoot = library.offlineRoot
+        let backupsRoot = library.backups.root
+        let connectedAccount = account
         isMeasuringUsage = true
         usageTask = Task {
             do {
                 let measured = try await Task.detached(priority: .userInitiated) {
-                    try await DriveUsage.measure(snapshot)
+                    try await DriveUsage.measure(
+                        snapshot,
+                        libraryRoot: libraryRoot,
+                        offlineRoot: offlineRoot,
+                        backupsRoot: backupsRoot
+                    )
                 }.value
+                let resolvedPDS: URL?
+                if let connectedAccount {
+                    resolvedPDS = await connectedAccount.client.getActiveAccountInfo().pdsURL
+                } else {
+                    resolvedPDS = nil
+                }
                 guard !Task.isCancelled, self.isShowingStorageLens else { return }
                 self.usage = measured
+                if let resolvedPDS {
+                    self.pdsHostURL = resolvedPDS
+                }
                 self.isMeasuringUsage = false
             } catch is CancellationError {
                 return
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isMeasuringUsage = false
-                self.problem = Self.describe(error)
+                self.recordProblem(error)
             }
         }
     }
@@ -1023,7 +1076,7 @@ final class DriveBrowser {
                 await self.showOfflineCopy()
                 if case DriveError.paused(let until) = error, !preserve { self.syncAgain(at: until) }
                 if self.offlineStatus != nil {
-                    self.problem = "Sync paused. The offline copy is still available. " + Self.describe(error)
+                    self.recordProblem(error, prefix: "Sync paused. The offline copy is still available. ")
                 } else { throw error }
             }
         }

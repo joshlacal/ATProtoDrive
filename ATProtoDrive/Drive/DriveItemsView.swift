@@ -539,14 +539,21 @@ extension DriveWorkspace {
                         model.showUsage()
                     }
                 } label: {
-                    Label("Storage", systemImage: model.account == nil ? "internaldrive" : "icloud")
-                        .foregroundStyle(model.isShowingStorageLens ? Color.accentColor : Color.secondary)
+                    if model.hasObservedStorageFull {
+                        Label("Storage Full", systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                    } else {
+                        Label("Storage", systemImage: model.account == nil ? "internaldrive" : "icloud")
+                            .foregroundStyle(model.isShowingStorageLens ? Color.accentColor : Color.secondary)
+                    }
                 }
                 .buttonStyle(.link)
                 .accessibilityAddTraits(model.isShowingStorageLens ? [.isSelected] : [])
-                .help(model.isShowingStorageLens
-                      ? "Close Storage Lens and return to files"
-                      : "Inspect current files, previous versions, and Trash in the Storage Lens")
+                .help(model.hasObservedStorageFull
+                      ? "Your account server reported full storage. Open Storage Lens to inspect usage and free space."
+                      : (model.isShowingStorageLens
+                         ? "Close Storage Lens and return to files"
+                         : "Inspect current files, previous versions, and Trash in the Storage Lens"))
             }
         }
         .font(.callout).foregroundStyle(.secondary)

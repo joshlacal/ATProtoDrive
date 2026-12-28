@@ -642,4 +642,20 @@ struct DriveFileProviderEngineTests {
         #expect(page2.syncAnchor.generation == catalog.revision)
         #expect(await stateStore.hasSnapshot(forGeneration: catalog.revision, stateVersion: page2.syncAnchor.stateVersion))
     }
+
+    @Test func mapToFileProviderErrorMapsQuotaAndDiskSpaceToInsufficientQuota() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, _) = makeLocalEngine(dir)
+
+        let mappedFull = await engine.mapToFileProviderError(DriveError.storageFull)
+        let fpFull = try #require(mappedFull as? NSFileProviderError)
+        #expect(fpFull.code == .insufficientQuota)
+
+        let mappedDisk = await engine.mapToFileProviderError(
+            DriveError.insufficientDiskSpace(required: 1024 * 1024, available: 512)
+        )
+        let fpDisk = try #require(mappedDisk as? NSFileProviderError)
+        #expect(fpDisk.code == .insufficientQuota)
+    }
 }

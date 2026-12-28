@@ -8,7 +8,7 @@ final class DriveLibrary {
     let disk: DiskDriveStorage
     let backups: DriveBackupShelf
     private(set) var backupGeneration = 0
-    private let offlineRoot: URL
+    let offlineRoot: URL
     @ObservationIgnored private var replicas: [String: DriveReplica] = [:]
     @ObservationIgnored private var cloudDrives: [String: (client: ObjectIdentifier, drive: any DriveCloudStorage)] = [:]
     private(set) var changes: [String: Int] = [:]

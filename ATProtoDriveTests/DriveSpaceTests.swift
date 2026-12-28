@@ -640,4 +640,37 @@ struct DriveSpaceTests {
             }
         }
     }
+
+    @Test func createRecordMapsQuotaAndPayloadLimitErrors() {
+        let quota = ATProtoXRPCError(error: "AccountBlobQuotaExceeded", message: "Quota exceeded", statusCode: 400)
+        #expect(SpaceDriveStorage.mapCreateRecordError(quota) as? DriveError == .storageFull)
+
+        let tooLargeByStatus = ATProtoXRPCError(error: "PayloadTooLarge", message: "Too large", statusCode: 413)
+        #expect(SpaceDriveStorage.mapCreateRecordError(tooLargeByStatus) as? DriveError == .tooLarge)
+
+        let tooLargeByName = ATProtoXRPCError(error: "BlobTooLarge", message: "Blob too large", statusCode: 400)
+        #expect(SpaceDriveStorage.mapCreateRecordError(tooLargeByName) as? DriveError == .tooLarge)
+
+        let forbidden = ATProtoXRPCError(error: "Forbidden", message: "Missing scope", statusCode: 403)
+        #expect(SpaceDriveStorage.mapCreateRecordError(forbidden) as? DriveError == .uploadPermissionMissing)
+
+        #expect(throws: DriveError.tooLarge) {
+            _ = try SpaceDriveStorage.unwrapCreateRecordResponse(status: 413, output: nil)
+        }
+        #expect(throws: DriveError.uploadPermissionMissing) {
+            _ = try SpaceDriveStorage.unwrapCreateRecordResponse(status: 403, output: nil)
+        }
+        #expect(throws: DriveError.invalidData) {
+            _ = try SpaceDriveStorage.unwrapCreateRecordResponse(status: 200, output: nil)
+        }
+        do {
+            _ = try SpaceDriveStorage.unwrapCreateRecordResponse(status: 502, output: nil)
+            Issue.record("Expected HTTP 502 error")
+        } catch let xrpc as ATProtoXRPCError {
+            #expect(xrpc.statusCode == 502)
+            #expect(xrpc.error == "CreateRecordFailed")
+        } catch {
+            Issue.record("Expected ATProtoXRPCError, got \(error)")
+        }
+    }
 }

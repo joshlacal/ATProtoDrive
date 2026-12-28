@@ -1,4 +1,5 @@
 import Foundation
+import Petrel
 import Testing
 @testable import ATProtoDrive
 
@@ -73,6 +74,31 @@ struct BrowserDomainTests {
         }
         #expect(!summary.contains("token"))
         #expect(!summary.contains("record body"))
+    }
+
+    @MainActor
+    @Test("XRPC errors preserve HTTP status code and error identifier while redacting URLs and tokens")
+    func xrpcErrorsPreserveStatusAndIdentifier() {
+        let xrpc = ATProtoXRPCError(
+            error: "UpstreamTimeout",
+            message: "Backend timed out calling https://pds.example/xrpc?token=supersecret",
+            statusCode: 504
+        )
+        guard case .transport(let normalized) = BrowserFailure.normalize(xrpc) else {
+            Issue.record("Expected transport failure preserving XRPC metadata")
+            return
+        }
+        #expect(normalized.contains("504"))
+        #expect(normalized.contains("UpstreamTimeout"))
+        #expect(normalized.contains("Backend timed out"))
+        #expect(!normalized.contains("supersecret"))
+        #expect(!normalized.contains("ATProtoXRPCError"))
+
+        let described = DriveBrowser.describe(xrpc)
+        #expect(described.contains("504"))
+        #expect(described.contains("UpstreamTimeout"))
+        #expect(described != DriveError.unsupportedServer.localizedDescription)
+        #expect(!described.contains("supersecret"))
     }
 
     @MainActor

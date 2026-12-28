@@ -66,6 +66,75 @@ struct DriveUsageEntry: Identifiable, Hashable, Sendable {
     var id: UUID { item.id }
 }
 
+/// On-disk local footprint breakdown for ATProtoDrive's library directories on this Mac.
+struct DriveLocalFootprint: Equatable, Sendable {
+    let objectsCacheBytes: Int64
+    let offlineReplicaBytes: Int64
+    let encryptedBackupsBytes: Int64
+
+    var totalBytes: Int64 {
+        objectsCacheBytes + offlineReplicaBytes + encryptedBackupsBytes
+    }
+
+    init(
+        objectsCacheBytes: Int64 = 0,
+        offlineReplicaBytes: Int64 = 0,
+        encryptedBackupsBytes: Int64 = 0
+    ) {
+        self.objectsCacheBytes = max(0, objectsCacheBytes)
+        self.offlineReplicaBytes = max(0, offlineReplicaBytes)
+        self.encryptedBackupsBytes = max(0, encryptedBackupsBytes)
+    }
+
+    static func measure(
+        libraryRoot: URL,
+        offlineRoot: URL? = nil,
+        backupsRoot: URL? = nil
+    ) -> DriveLocalFootprint {
+        let objectsDir = libraryRoot.appendingPathComponent("Objects", isDirectory: true)
+        let offlineDir = offlineRoot ?? libraryRoot.appendingPathComponent("Offline", isDirectory: true)
+        let backupsDir = backupsRoot ?? libraryRoot.appendingPathComponent("Encrypted Backups", isDirectory: true)
+        return DriveLocalFootprint(
+            objectsCacheBytes: directoryBytes(at: objectsDir),
+            offlineReplicaBytes: directoryBytes(at: offlineDir),
+            encryptedBackupsBytes: directoryBytes(at: backupsDir)
+        )
+    }
+
+    private static func directoryBytes(at directory: URL) -> Int64 {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: directory.path, isDirectory: &isDir), isDir.boolValue else {
+            return 0
+        }
+        let keys: Set<URLResourceKey> = [
+            .isRegularFileKey,
+            .isSymbolicLinkKey,
+            .totalFileAllocatedSizeKey,
+            .fileSizeKey
+        ]
+        guard let enumerator = fm.enumerator(
+            at: directory,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsPackageDescendants]
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: keys) else { continue }
+            if values.isSymbolicLink == true { continue }
+            guard values.isRegularFile == true else { continue }
+            if let allocated = values.totalFileAllocatedSize {
+                total += Int64(max(0, allocated))
+            } else if let size = values.fileSize {
+                total += Int64(max(0, size))
+            }
+        }
+        return total
+    }
+}
+
 /// Logical file sizes in a single validated snapshot. Never infer a server
 /// quota or disk use from reachable blocks. A host may retain older records.
 struct DriveUsage: Equatable, Sendable {
@@ -77,6 +146,8 @@ struct DriveUsage: Equatable, Sendable {
     private(set) var trashCount = 0
     /// Nil when the drive keeps its block lists to itself.
     private(set) var distinctBytes: Int64?
+    /// Local on-disk footprint for Objects cache, Offline replica, and Encrypted Backups.
+    private(set) var localFootprint: DriveLocalFootprint?
     private(set) var currentItems: [DriveUsageEntry] = []
     private(set) var previousItems: [DriveUsageEntry] = []
     private(set) var trashItems: [DriveUsageEntry] = []
@@ -114,7 +185,12 @@ struct DriveUsage: Equatable, Sendable {
         return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
-    static func measure(_ catalog: DriveCatalog) async throws -> Self {
+    static func measure(
+        _ catalog: DriveCatalog,
+        libraryRoot: URL? = nil,
+        offlineRoot: URL? = nil,
+        backupsRoot: URL? = nil
+    ) async throws -> Self {
         var result = Self()
         var currentEntries: [DriveUsageEntry] = []
         var previousEntries: [DriveUsageEntry] = []
@@ -154,6 +230,14 @@ struct DriveUsage: Equatable, Sendable {
         result.previousItems = previousEntries.sorted(by: rank)
         result.trashItems = trashEntries.sorted(by: rank)
         if catalog.isListed { result.distinctBytes = try catalog.blocks().values.reduce(0) { $0 + Int64($1.size) } }
+        if let libraryRoot {
+            try Task.checkCancellation()
+            result.localFootprint = DriveLocalFootprint.measure(
+                libraryRoot: libraryRoot,
+                offlineRoot: offlineRoot,
+                backupsRoot: backupsRoot
+            )
+        }
         return result
     }
 }
@@ -163,6 +247,8 @@ struct DriveStorageLensView: View {
     let location: String
     let close: () -> Void
     let reveal: (DriveItem) -> Void
+    var openDiagnostics: (() -> Void)? = nil
+    var exportSupportBundle: (() -> Void)? = nil
 
     @State private var selectedCategory: DriveUsageCategory = .current
     @State private var hoveredCategory: DriveUsageCategory?
@@ -188,10 +274,19 @@ struct DriveStorageLensView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         proportionalBar
                         categoryRows
+                        if model.hasObservedStorageFull {
+                            quotaWarningCallout
+                        }
                         deduplicationNote
                     }
                     .padding(.horizontal, 22)
                     .padding(.vertical, 16)
+                    if let footprint = usage.localFootprint {
+                        Divider()
+                        onThisMacSection(footprint)
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 14)
+                    }
                     Divider()
                     breakdownList
                 }
@@ -416,6 +511,90 @@ struct DriveStorageLensView: View {
         .background(isSelected ? Color.primary.opacity(0.06) : Color.clear)
     }
 
+    private var quotaWarningCallout: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle")
+                .foregroundStyle(.orange)
+            Text("Account server reported full storage on the last upload.")
+                .font(.callout)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            Spacer(minLength: 8)
+            if let pdsURL = model.pdsHostURL {
+                Button("Open PDS Account") {
+                    NSWorkspace.shared.open(pdsURL)
+                }
+                .buttonStyle(.borderless)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.orange)
+                .help("Open \(pdsURL.host ?? pdsURL.absoluteString) in your browser")
+            }
+            if let openDiagnostics {
+                Button("Open Diagnostics") {
+                    openDiagnostics()
+                }
+                .buttonStyle(.borderless)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.orange.opacity(0.10))
+        .clipShape(.rect(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color.orange.opacity(0.32), lineWidth: 1)
+        )
+    }
+
+    private func onThisMacSection(_ footprint: DriveLocalFootprint) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                Text("On This Mac")
+                    .font(.headline)
+                Spacer(minLength: 8)
+                if let exportSupportBundle {
+                    Button("Export Support Bundle…") {
+                        exportSupportBundle()
+                    }
+                    .controlSize(.small)
+                    .help("Save a redacted diagnostics bundle without tokens or filenames")
+                }
+            }
+
+            VStack(spacing: 0) {
+                localFootprintRow(label: "Objects cache", bytes: footprint.objectsCacheBytes)
+                Divider()
+                localFootprintRow(label: "Offline replica", bytes: footprint.offlineReplicaBytes)
+                Divider()
+                localFootprintRow(label: "Encrypted Backups", bytes: footprint.encryptedBackupsBytes)
+            }
+            .clipShape(.rect(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+            )
+        }
+    }
+
+    private func localFootprintRow(label: String, bytes: Int64) -> some View {
+        HStack(spacing: 12) {
+            Text(label)
+                .font(.body)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Text(DriveUsage.formatSize(bytes))
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .foregroundStyle(.primary)
+                .frame(minWidth: 78, alignment: .trailing)
+                .help("\(bytes.formatted()) bytes")
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 34)
+    }
+
     private var deduplicationNote: some View {
         HStack(spacing: 6) {
             if let distinct = usage.distinctBytes {
@@ -430,6 +609,16 @@ struct DriveStorageLensView: View {
                     .monospacedDigit()
             }
             Spacer(minLength: 8)
+            if let pdsURL = model.pdsHostURL, !model.hasObservedStorageFull {
+                Button(pdsURL.host ?? "Open PDS Account") {
+                    NSWorkspace.shared.open(pdsURL)
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+                .help("Open \(pdsURL.absoluteString)")
+                Text("·")
+                    .foregroundStyle(.tertiary)
+            }
             Text("Actual disk use and server quotas can differ.")
                 .foregroundStyle(.secondary)
                 .lineLimit(1)

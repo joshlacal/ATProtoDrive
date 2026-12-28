@@ -3,9 +3,12 @@
 //  ATProtoDrive
 //
 
+import AppKit
 import Foundation
 import Observation
 import Petrel
+import ServiceManagement
+import UniformTypeIdentifiers
 
 // MARK: - Connection Status
 
@@ -1063,5 +1066,256 @@ public final class AccountStatusModel {
             }
         }
         return nil
+    }
+}
+
+// MARK: - Redacted Diagnostics Support Bundle
+
+enum SupportBundleRedactor {
+    /// Strict text redactor for support bundle diagnostic strings.
+    /// Removes URLs, query parameters, OAuth/Bearer tokens, JWTs, 40-character
+    /// Labyrinth recovery codes, and local filesystem paths.
+    static func redact(_ raw: String?, maxLength: Int = 200) -> String? {
+        guard let sanitized = BrowserFailure.sanitizeServerDetail(raw, maxLength: maxLength) else {
+            return nil
+        }
+        var text = sanitized
+        let extraPatterns: [(String, String)] = [
+            (#"file://[^\s]+"#, "[redacted-path]"),
+            (#"\"[^\"]*\.[A-Za-z0-9]{1,12}\""#, "\"[redacted-file]\""),
+            (#"“[^”]*\.[A-Za-z0-9]{1,12}”"#, "“[redacted-file]”")
+        ]
+        for (pattern, replacement) in extraPatterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: []) {
+                let range = NSRange(text.startIndex..<text.endIndex, in: text)
+                text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: replacement)
+            }
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Returns only scheme + host (+ optional port) for a URL, dropping path, query, and userinfo.
+    static func sanitizedOrigin(for url: URL?) -> String? {
+        guard let url, let scheme = url.scheme, let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        if let port = url.port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
+}
+
+/// Strictly allowlist-encoded diagnostics archive for user-initiated export.
+/// Never includes OAuth tokens, Keychain items, Labyrinth recovery codes,
+/// plaintext file contents, or user file and folder names.
+struct RedactedSupportBundle: Codable, Equatable, Sendable {
+    static let currentSchemaVersion = 1
+
+    struct AccountSummary: Codable, Equatable, Sendable {
+        let did: String
+        let authMode: String?
+        let connectionStatus: String
+        let pdsOrigin: String?
+        let hasValidPDSService: Bool
+        let hasSpaceKEMKey: Bool
+        let hasSpaceHostService: Bool
+        let spaceProtocolProfile: String?
+        let requestedScopeCount: Int
+        let grantedScopeCount: Int
+        let missingScopeCount: Int
+        let checkedAt: Date?
+        let sanitizedDiagnosticNote: String?
+    }
+
+    struct FinderSummary: Codable, Equatable, Sendable {
+        let isMounted: Bool
+        let isUserEnabled: Bool
+        let domainSyncState: String?
+        let pendingChangesCount: Int
+        let lastCheckedAt: Date?
+        let lastSyncedAt: Date?
+        let sanitizedLastError: String?
+        let syncAgentStatus: String
+        let backgroundSyncEnabled: Bool
+        let syncPaused: Bool
+    }
+
+    struct FootprintSummary: Codable, Equatable, Sendable {
+        let objectsCacheBytes: Int64
+        let offlineReplicaBytes: Int64
+        let encryptedBackupsBytes: Int64
+        let totalBytes: Int64
+    }
+
+    struct TransferErrorSummary: Codable, Equatable, Sendable {
+        let source: String
+        let kind: String
+        let state: String
+        let byteSize: Int64
+        let timestamp: Date
+        let sanitizedError: String
+    }
+
+    let schemaVersion: Int
+    let generatedAt: Date
+    let appVersion: String
+    let appBuild: String
+    let macOSVersion: String
+    let account: AccountSummary?
+    let finder: FinderSummary
+    let localFootprint: FootprintSummary
+    let recentTransferErrors: [TransferErrorSummary]
+
+    static func syncAgentStatusLabel(_ status: SMAppService.Status) -> String {
+        switch status {
+        case .enabled:
+            return "Enabled"
+        case .requiresApproval:
+            return "Requires Approval in System Settings"
+        case .notRegistered:
+            return "Not Registered"
+        case .notFound:
+            return "Not Found"
+        @unknown default:
+            return "Unknown"
+        }
+    }
+
+    static func build(
+        generatedAt: Date = Date(),
+        appVersion: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "Unknown",
+        appBuild: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "Unknown",
+        macOSVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        accountDID: String?,
+        authMode: AccountStore.AuthModeType?,
+        snapshot: AccountDiagnosticsSnapshot?,
+        finderMounted: Bool,
+        finderUserEnabled: Bool,
+        domainStatus: DriveDomainSyncStatus?,
+        syncAgentStatus: SMAppService.Status,
+        backgroundSyncEnabled: Bool,
+        syncPaused: Bool,
+        localFootprint: DriveLocalFootprint,
+        transferJobs: [TransferJobRecord]
+    ) -> RedactedSupportBundle {
+        let accountSummary: AccountSummary?
+        if let did = snapshot?.did ?? accountDID {
+            let requested = snapshot?.requestedScopes ?? AccountStatusModel.parseScopes(from: AccountStore.scope)
+            let granted = snapshot?.grantedScopes ?? []
+            let diff = AccountStatusModel.diffScopes(requested: requested, granted: granted)
+            accountSummary = AccountSummary(
+                did: did,
+                authMode: (snapshot?.authMode ?? authMode)?.rawValue,
+                connectionStatus: (snapshot?.status ?? .connected).rawValue,
+                pdsOrigin: SupportBundleRedactor.sanitizedOrigin(for: snapshot?.resolvedPDSURL),
+                hasValidPDSService: snapshot?.hasValidPDSService ?? false,
+                hasSpaceKEMKey: snapshot?.hasSpaceKEMKey ?? false,
+                hasSpaceHostService: snapshot?.hasSpaceHostService ?? false,
+                spaceProtocolProfile: snapshot?.spaceProtocolProfile,
+                requestedScopeCount: requested.count,
+                grantedScopeCount: granted.count,
+                missingScopeCount: diff.missingCount,
+                checkedAt: snapshot?.checkedAt,
+                sanitizedDiagnosticNote: SupportBundleRedactor.redact(snapshot?.diagnosticNote)
+            )
+        } else {
+            accountSummary = nil
+        }
+
+        let finderSummary = FinderSummary(
+            isMounted: finderMounted,
+            isUserEnabled: finderUserEnabled,
+            domainSyncState: domainStatus?.state.rawValue,
+            pendingChangesCount: domainStatus?.pendingChangesCount ?? 0,
+            lastCheckedAt: domainStatus?.lastCheckedAt,
+            lastSyncedAt: domainStatus?.lastSyncedAt,
+            sanitizedLastError: SupportBundleRedactor.redact(domainStatus?.lastError),
+            syncAgentStatus: syncAgentStatusLabel(syncAgentStatus),
+            backgroundSyncEnabled: backgroundSyncEnabled,
+            syncPaused: syncPaused
+        )
+
+        let footprintSummary = FootprintSummary(
+            objectsCacheBytes: localFootprint.objectsCacheBytes,
+            offlineReplicaBytes: localFootprint.offlineReplicaBytes,
+            encryptedBackupsBytes: localFootprint.encryptedBackupsBytes,
+            totalBytes: localFootprint.totalBytes
+        )
+
+        var errors: [TransferErrorSummary] = []
+
+        if let domainStatus {
+            for item in domainStatus.transferItems where item.state == .failed || item.state == .conflict {
+                let message = SupportBundleRedactor.redact(item.errorMessage) ?? item.state.rawValue
+                errors.append(TransferErrorSummary(
+                    source: "finder",
+                    kind: item.direction.rawValue,
+                    state: item.state.rawValue,
+                    byteSize: item.byteSize,
+                    timestamp: item.updatedAt,
+                    sanitizedError: message
+                ))
+            }
+        }
+
+        for job in transferJobs where job.state == .failed {
+            if let did = accountDID, !job.requiredAccountDIDs.isEmpty, !job.requiredAccountDIDs.contains(did) {
+                continue
+            }
+            let message = SupportBundleRedactor.redact(job.errorMessage) ?? job.state.rawValue
+            errors.append(TransferErrorSummary(
+                source: "transferQueue",
+                kind: job.kind.rawValue,
+                state: job.state.rawValue,
+                byteSize: job.totalBytes ?? job.bytesCompleted,
+                timestamp: job.updatedAt,
+                sanitizedError: message
+            ))
+        }
+
+        errors.sort { $0.timestamp > $1.timestamp }
+        let boundedErrors = Array(errors.prefix(25))
+
+        return RedactedSupportBundle(
+            schemaVersion: currentSchemaVersion,
+            generatedAt: generatedAt,
+            appVersion: appVersion,
+            appBuild: appBuild,
+            macOSVersion: macOSVersion,
+            account: accountSummary,
+            finder: finderSummary,
+            localFootprint: footprintSummary,
+            recentTransferErrors: boundedErrors
+        )
+    }
+
+    func encodedJSON() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(self)
+    }
+
+    @MainActor
+    static func presentExportSavePanel(bundle: RedactedSupportBundle) throws -> URL? {
+        let data = try bundle.encodedJSON()
+        let panel = NSSavePanel()
+        panel.title = "Export Support Bundle"
+        panel.message = "This diagnostics file is redacted and excludes OAuth tokens, Keychain items, recovery codes, and file or folder names."
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        let stamp = ISO8601DateFormatter().string(from: bundle.generatedAt)
+            .replacingOccurrences(of: ":", with: "-")
+        panel.nameFieldStringValue = "ATProtoDrive-Support-Bundle-\(stamp).json"
+
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return nil
+        }
+        try data.write(to: url, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return url
     }
 }
