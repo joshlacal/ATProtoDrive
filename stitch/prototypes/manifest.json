@@ -2,9 +2,13 @@
   "designSystem": "DESIGN.md",
   "stitchProjectId": "16058760288249874621",
   "stitchDesignSystemAsset": "assets/537712b98b654a3c826e02d5fd061213",
-  "viewport": {
+  "designDimensions": {
     "width": 1280,
     "height": 800
+  },
+  "renderedImageSize": {
+    "width": 2560,
+    "height": 2048
   },
   "coreViewCoverage": "12/12",
   "screens": [
@@ -17,7 +21,11 @@
       "wave": "flagship",
       "stitchUrl": "https://stitch.google.com/projects/16058760288249874621?node-id=9bfc767c4a2d4e58a059cbf347b924cf",
       "html": "stitch/prototypes/drive-workspace/screen.html",
-      "png": "stitch/prototypes/drive-workspace/screen.png"
+      "png": "stitch/prototypes/drive-workspace/screen.png",
+      "imageSize": {
+        "width": 2560,
+        "height": 2048
+      }
     },
     {
       "slug": "my-drive-vault",
@@ -28,18 +36,26 @@
       "wave": "flagship",
       "stitchUrl": "https://stitch.google.com/projects/16058760288249874621?node-id=cf0109cc534e4238a8368246fbe9649b",
       "html": "stitch/prototypes/my-drive-vault/screen.html",
-      "png": "stitch/prototypes/my-drive-vault/screen.png"
+      "png": "stitch/prototypes/my-drive-vault/screen.png",
+      "imageSize": {
+        "width": 2560,
+        "height": 2048
+      }
     },
     {
       "slug": "public-records",
       "title": "Public Records AT Protocol Browser",
-      "view": "RecordsBrowserView",
-      "sourceFile": "ATProtoDrive/Records/RecordTableView.swift",
+      "view": "PublicRecordTable",
+      "sourceFile": "ATProtoDrive/PublicRepo/PublicRecordTable.swift",
       "route": "account(did:, destination: .publicRecords) / openedPublicRepository",
       "wave": "flagship",
       "stitchUrl": "https://stitch.google.com/projects/16058760288249874621?node-id=329e124910644d7f9fa7adb6bbf5fc83",
       "html": "stitch/prototypes/public-records/screen.html",
-      "png": "stitch/prototypes/public-records/screen.png"
+      "png": "stitch/prototypes/public-records/screen.png",
+      "imageSize": {
+        "width": 2560,
+        "height": 2048
+      }
     },
     {
       "slug": "encrypted-backups",
@@ -50,18 +66,26 @@
       "wave": "flagship",
       "stitchUrl": "https://stitch.google.com/projects/16058760288249874621?node-id=b673ae5a05704a299982fa24e4b81773",
       "html": "stitch/prototypes/encrypted-backups/screen.html",
-      "png": "stitch/prototypes/encrypted-backups/screen.png"
+      "png": "stitch/prototypes/encrypted-backups/screen.png",
+      "imageSize": {
+        "width": 2560,
+        "height": 2048
+      }
     },
     {
       "slug": "storage-overview",
       "title": "Storage Overview",
-      "view": "DriveUsageSheet",
+      "view": "DriveStorageLensView",
       "sourceFile": "ATProtoDrive/Drive/DriveUsage.swift",
-      "route": "sheet(.storage)",
+      "route": "inline(DriveWorkspace, model.isShowingStorageLens)",
       "wave": "flagship",
       "stitchUrl": "https://stitch.google.com/projects/16058760288249874621?node-id=1cc4f64804ae4326aea2a908547687fe",
       "html": "stitch/prototypes/storage-overview/screen.html",
-      "png": "stitch/prototypes/storage-overview/screen.png"
+      "png": "stitch/prototypes/storage-overview/screen.png",
+      "imageSize": {
+        "width": 2560,
+        "height": 2048
+      }
     },
     {
       "slug": "team-drives",
@@ -72,7 +96,11 @@
       "wave": "core",
       "stitchUrl": "https://stitch.google.com/projects/16058760288249874621?node-id=e4d2f83145c84445a1c49bbb39861207",
       "html": "stitch/prototypes/team-drives/screen.html",
-      "png": "stitch/prototypes/team-drives/screen.png"
+      "png": "stitch/prototypes/team-drives/screen.png",
+      "imageSize": {
+        "width": 2560,
+        "height": 2048
+      }
     },
     {
       "slug": "account-overview",
@@ -83,7 +111,11 @@
       "wave": "core",
       "stitchUrl": "https://stitch.google.com/projects/16058760288249874621?node-id=8ec702bd40fd452e99ffe391f3ca4ec5",
       "html": "stitch/prototypes/account-overview/screen.html",
-      "png": "stitch/prototypes/account-overview/screen.png"
+      "png": "stitch/prototypes/account-overview/screen.png",
+      "imageSize": {
+        "width": 2560,
+        "height": 2048
+      }
     },
     {
       "slug": "spaces-browser",
@@ -94,18 +126,26 @@
       "wave": "core",
       "stitchUrl": "https://stitch.google.com/projects/16058760288249874621?node-id=560d6cb62d1a407797f4c9731d0bbd10",
       "html": "stitch/prototypes/spaces-browser/screen.html",
-      "png": "stitch/prototypes/spaces-browser/screen.png"
+      "png": "stitch/prototypes/spaces-browser/screen.png",
+      "imageSize": {
+        "width": 2560,
+        "height": 2048
+      }
     },
     {
       "slug": "public-files",
       "title": "Public Files Blob Inventory",
-      "view": "PublicBlobsView",
-      "sourceFile": "ATProtoDrive/Blobs/BlobTableView.swift",
+      "view": "BlobBrowserView",
+      "sourceFile": "ATProtoDrive/Blobs/BlobBrowserView.swift",
       "route": "account(did:, destination: .publicBlobs) / openedPublicRepository",
       "wave": "core",
       "stitchUrl": "https://stitch.google.com/projects/16058760288249874621?node-id=18b425653b6d4514a11a0cf3851a6de1",
       "html": "stitch/prototypes/public-files/screen.html",
-      "png": "stitch/prototypes/public-files/screen.png"
+      "png": "stitch/prototypes/public-files/screen.png",
+      "imageSize": {
+        "width": 2560,
+        "height": 2048
+      }
     },
     {
       "slug": "private-app-state",
@@ -116,7 +156,11 @@
       "wave": "core",
       "stitchUrl": "https://stitch.google.com/projects/16058760288249874621?node-id=a4c01595d57e49b8988dc447ecab1f49",
       "html": "stitch/prototypes/private-app-state/screen.html",
-      "png": "stitch/prototypes/private-app-state/screen.png"
+      "png": "stitch/prototypes/private-app-state/screen.png",
+      "imageSize": {
+        "width": 2560,
+        "height": 2048
+      }
     },
     {
       "slug": "backups-hub",
@@ -127,7 +171,11 @@
       "wave": "core",
       "stitchUrl": "https://stitch.google.com/projects/16058760288249874621?node-id=2113399ac79e4579835c75507b5c125c",
       "html": "stitch/prototypes/backups-hub/screen.html",
-      "png": "stitch/prototypes/backups-hub/screen.png"
+      "png": "stitch/prototypes/backups-hub/screen.png",
+      "imageSize": {
+        "width": 2560,
+        "height": 2048
+      }
     },
     {
       "slug": "activity-transfers",
@@ -138,7 +186,11 @@
       "wave": "core",
       "stitchUrl": "https://stitch.google.com/projects/16058760288249874621?node-id=6e70f7b24b944514a5a6fccf80096ffb",
       "html": "stitch/prototypes/activity-transfers/screen.html",
-      "png": "stitch/prototypes/activity-transfers/screen.png"
+      "png": "stitch/prototypes/activity-transfers/screen.png",
+      "imageSize": {
+        "width": 2560,
+        "height": 2048
+      }
     },
     {
       "slug": "server-and-account",
@@ -149,7 +201,11 @@
       "wave": "core",
       "stitchUrl": "https://stitch.google.com/projects/16058760288249874621?node-id=f9d0338738a54eec939def87bc09071e",
       "html": "stitch/prototypes/server-and-account/screen.html",
-      "png": "stitch/prototypes/server-and-account/screen.png"
+      "png": "stitch/prototypes/server-and-account/screen.png",
+      "imageSize": {
+        "width": 2560,
+        "height": 2048
+      }
     }
   ]
 }
