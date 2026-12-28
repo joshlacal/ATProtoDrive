@@ -513,7 +513,12 @@ public final class BrowserSession {
     }
 
     public func goBack() {
-        guard canGoBack else { return }
+        guard canGoBack, let index = historyIndex else { return }
+        let target = history[index - 1]
+        if shouldGuardNavigation(to: target),
+           let navigationGuard, !navigationGuard.shouldAllow(.goBack) {
+            return
+        }
         requestStudioNavigation { [weak self] in
             self?.performGoBack()
         }
@@ -522,10 +527,6 @@ public final class BrowserSession {
     private func performGoBack() {
         guard canGoBack, let index = historyIndex else { return }
         let target = history[index - 1]
-        if shouldGuardNavigation(to: target),
-           let navigationGuard, !navigationGuard.shouldAllow(.goBack) {
-            return
-        }
         rememberPublicFiles()
         let newIndex = index - 1
         historyIndex = newIndex
@@ -533,7 +534,12 @@ public final class BrowserSession {
     }
 
     public func goForward() {
-        guard canGoForward else { return }
+        guard canGoForward, let index = historyIndex else { return }
+        let target = history[index + 1]
+        if shouldGuardNavigation(to: target),
+           let navigationGuard, !navigationGuard.shouldAllow(.goForward) {
+            return
+        }
         requestStudioNavigation { [weak self] in
             self?.performGoForward()
         }
@@ -542,10 +548,6 @@ public final class BrowserSession {
     private func performGoForward() {
         guard canGoForward, let index = historyIndex else { return }
         let target = history[index + 1]
-        if shouldGuardNavigation(to: target),
-           let navigationGuard, !navigationGuard.shouldAllow(.goForward) {
-            return
-        }
         rememberPublicFiles()
         let newIndex = index + 1
         historyIndex = newIndex
