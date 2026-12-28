@@ -1110,7 +1110,7 @@ public struct DriveCatalog: Codable, Equatable, Sendable {
 
     /// Duplicate each selected subtree into an active destination folder,
     /// choosing non-colliding names in the destination while preserving descendants.
-    mutating func pasteCopies(of selection: Set<UUID>, into destination: UUID?) throws -> Set<UUID> {
+    public mutating func pasteCopies(of selection: Set<UUID>, into destination: UUID?) throws -> Set<UUID> {
         let parentFolder = try folder(destination)
         let sources = try roots(of: selection)
         guard !sources.contains(where: isTrashed) else { throw DriveError.missing }
@@ -1149,7 +1149,7 @@ public struct DriveCatalog: Codable, Equatable, Sendable {
 
     /// Replay a recorded undo or redo delta after verifying that every affected item
     /// still matches the expected state.
-    mutating func apply(_ delta: DriveCatalogDelta, reversing: Bool) throws {
+    public mutating func apply(_ delta: DriveCatalogDelta, reversing: Bool) throws {
         guard delta.canApply(reversing: reversing, onto: self) else {
             throw DriveError.conflict
         }
@@ -1168,14 +1168,14 @@ public struct DriveCatalog: Codable, Equatable, Sendable {
 }
 
 /// Minimal before/after item diff used by `UndoManager` to reverse or replay a catalog mutation.
-struct DriveCatalogDelta: Equatable, Sendable {
-    let before: [UUID: DriveItem?]
-    let after: [UUID: DriveItem?]
+public struct DriveCatalogDelta: Equatable, Sendable {
+    public let before: [UUID: DriveItem?]
+    public let after: [UUID: DriveItem?]
 
-    var isEmpty: Bool { before.isEmpty && after.isEmpty }
-    var affectedIDs: Set<UUID> { Set(before.keys).union(after.keys) }
+    public var isEmpty: Bool { before.isEmpty && after.isEmpty }
+    public var affectedIDs: Set<UUID> { Set(before.keys).union(after.keys) }
 
-    init(from previous: DriveCatalog, to next: DriveCatalog) {
+    public init(from previous: DriveCatalog, to next: DriveCatalog) {
         var beforeMap: [UUID: DriveItem?] = [:]
         var afterMap: [UUID: DriveItem?] = [:]
         let allIDs = Set(previous.items.keys).union(next.items.keys)
@@ -1191,7 +1191,7 @@ struct DriveCatalogDelta: Equatable, Sendable {
         self.after = afterMap
     }
 
-    func canApply(reversing: Bool, onto catalog: DriveCatalog) -> Bool {
+    public func canApply(reversing: Bool, onto catalog: DriveCatalog) -> Bool {
         let expectedCurrent = reversing ? after : before
         for (id, expectedItem) in expectedCurrent {
             if catalog.items[id] != expectedItem {

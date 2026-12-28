@@ -419,7 +419,7 @@ public enum DriveFiles {
 
     /// Streams a single root file or folder to the exact destination URL requested by an
     /// `NSFilePromiseProvider`, staging verified blocks in a private sibling directory first.
-    static func exportPromise(
+    public static func exportPromise(
         _ subset: DriveCatalog,
         from storage: any DriveReadable,
         to destinationURL: URL,
