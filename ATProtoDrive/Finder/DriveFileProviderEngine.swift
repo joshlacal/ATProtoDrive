@@ -501,8 +501,16 @@ actor DriveFileProviderEngine {
 
         let badgedConflictIDs = DriveFileProviderItem.conflictBadgedIDs(in: snapshot.catalog, conflictItemIDs: snapshot.conflictItemIDs)
         let anchor = await stateStore.currentAnchor(generation: snapshot.catalog.revision)
-        let shouldRecordSnapshot = pageOffset <= 0
-            || !(await stateStore.hasSnapshot(forGeneration: snapshot.catalog.revision, stateVersion: anchor.stateVersion))
+        let shouldRecordSnapshot: Bool
+        if pageOffset <= 0 {
+            shouldRecordSnapshot = true
+        } else {
+            let hasExistingSnapshot = await stateStore.hasSnapshot(
+                forGeneration: snapshot.catalog.revision,
+                stateVersion: anchor.stateVersion
+            )
+            shouldRecordSnapshot = !hasExistingSnapshot
+        }
         let stamps: [UUID: DriveItemStamp]?
         if shouldRecordSnapshot {
             let built = buildStamps(
