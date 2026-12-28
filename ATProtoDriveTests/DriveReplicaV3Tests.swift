@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 struct DriveReplicaV3Tests {
     private let owner = "did:plc:alice"

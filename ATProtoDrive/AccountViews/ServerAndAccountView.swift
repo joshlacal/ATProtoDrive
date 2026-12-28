@@ -5,6 +5,7 @@
 
 import AppKit
 import SwiftUI
+import DriveCore
 
 public struct ServerAndAccountView: View {
     public let accountDID: String

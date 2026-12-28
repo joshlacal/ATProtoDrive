@@ -1,4 +1,5 @@
 import Foundation
+import DriveCore
 #if canImport(FileProvider)
 import FileProvider
 #endif

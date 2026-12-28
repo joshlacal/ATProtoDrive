@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 struct DriveV3KeysTests {
     private let spaceA = "at:space/did:plc:alice/blue.catbird.drive.library/main"

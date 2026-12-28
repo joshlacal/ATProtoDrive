@@ -2,6 +2,8 @@ import FileProvider
 import Foundation
 import XCTest
 @testable import ATProtoDrive
+@testable import DriveCore
+import DriveCoreTestFixtures
 
 /// Opt-in file-system work. The input, sandbox, recovered files and archive
 /// are all temporary. The recovery sample contains only fixed, public test

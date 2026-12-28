@@ -1,4 +1,5 @@
 import SwiftUI
+import DriveCore
 
 struct DriveFinderUpdateSheet: View {
     let plan: DriveFinderUpdate

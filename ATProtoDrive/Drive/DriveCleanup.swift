@@ -1,4 +1,5 @@
 import SwiftUI
+import DriveCore
 
 /// Something that can't be undone, waiting for a yes.
 enum DriveDeletion: Equatable, Sendable {

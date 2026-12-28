@@ -6,6 +6,7 @@
 import SwiftUI
 import Petrel
 import SwanSpaces
+import DriveCore
 
 @MainActor
 private struct BrowserSceneRoot: View {

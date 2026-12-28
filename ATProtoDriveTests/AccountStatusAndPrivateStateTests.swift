@@ -8,6 +8,7 @@ import Petrel
 import SwiftUI
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 private let fixtureAliceDID = "did:plc:4hqjfn7m6n5hno3doamuhgef"
 private let fixtureBobDID = "did:plc:z72i7hdynmk6r22z27h6tvur"

@@ -2,6 +2,7 @@ import Foundation
 import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 struct DriveCleanupTests {
     private static let day: TimeInterval = 24 * 60 * 60

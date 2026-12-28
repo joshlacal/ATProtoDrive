@@ -7,6 +7,7 @@ import Foundation
 import Observation
 import OSLog
 import Petrel
+import DriveCore
 
 private let spaceDetailLogger = Logger(subsystem: "blue.catbird.atprotodrive", category: "Spaces")
 

@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+import DriveCore
 
 struct DriveDrag: Codable, Transferable {
     let windowID: UUID

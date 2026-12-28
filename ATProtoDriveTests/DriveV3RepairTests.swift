@@ -2,6 +2,7 @@ import Foundation
 import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 /// The server was restored from a backup, so it has an older copy than this Mac has seen.
 struct DriveV3RepairTests {

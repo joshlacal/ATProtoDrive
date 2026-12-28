@@ -1,5 +1,6 @@
 import Foundation
 import Petrel
+import DriveCore
 
 enum DriveSyncAuthError: LocalizedError, Equatable, Sendable {
     case accountNotFound

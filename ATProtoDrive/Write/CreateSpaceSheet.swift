@@ -5,6 +5,7 @@
 
 import SwiftUI
 import Petrel
+import DriveCore
 
 public struct CreateSpaceSheet: View {
     @Environment(\.dismiss) private var dismiss

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 struct LabyrinthVaultCeremonyTests {
     private static let sampleSpaceURI = "at:space/did:plc:alice/blue.catbird.drive.library/self"

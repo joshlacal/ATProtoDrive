@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import DriveCore
 
 enum DriveUsageCategory: String, CaseIterable, Identifiable, Hashable, Sendable {
     case current = "Current files"

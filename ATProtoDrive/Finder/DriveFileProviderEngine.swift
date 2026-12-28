@@ -4,6 +4,7 @@ import FileProvider
 import Foundation
 import ImageIO
 import UniformTypeIdentifiers
+import DriveCore
 
 private struct ProgressBox: @unchecked Sendable {
     let value: Progress

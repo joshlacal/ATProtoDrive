@@ -2,6 +2,7 @@ import AppKit
 import FileProvider
 import Foundation
 import Network
+import DriveCore
 
 /// Coordinates background synchronization for all enabled ATProtoDrive cloud domains.
 /// Used by `ATProtoDriveSyncAgent` when `ATProtoDrive.app` is closed, and directly

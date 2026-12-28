@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 struct DriveV3CatalogTests {
     private static let date = Date(timeIntervalSince1970: 1_798_000_000)

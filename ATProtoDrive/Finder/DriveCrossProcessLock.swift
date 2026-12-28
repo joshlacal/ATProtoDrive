@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import DriveCore
 
 /// Advisory cross-process file lock built on `flock(2)` with async backoff.
 /// Serializes per-account OAuth token refresh and session-critical auth operations

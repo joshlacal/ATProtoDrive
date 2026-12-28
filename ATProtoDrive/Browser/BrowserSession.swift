@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import SwiftUI
+import DriveCore
 
 public struct SpaceRecordInspection {
     public let record: RecordRow

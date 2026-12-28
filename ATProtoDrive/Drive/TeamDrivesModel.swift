@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import Petrel
 import PetrelGroups
+import DriveCore
 
 /// An editable role grant row used when creating a new Team Shared Drive Space.
 struct TeamDriveRoleGrantDraft: Identifiable, Hashable, Sendable {

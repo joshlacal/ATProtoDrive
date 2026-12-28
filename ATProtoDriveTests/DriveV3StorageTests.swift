@@ -2,6 +2,7 @@ import Foundation
 import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 /// One Mac with its own Keychain and files.
 struct DriveV3Desk {

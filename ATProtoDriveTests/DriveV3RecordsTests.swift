@@ -3,6 +3,7 @@ import Foundation
 import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 struct DriveV3RecordsTests {
     private let space = "at:space/did:plc:alice/blue.catbird.drive.library/main"
