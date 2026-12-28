@@ -1312,6 +1312,49 @@ extension SpaceDriveStorage {
     }
 }
 
+struct DriveShareSummary: Equatable, Sendable {
+    let title: String
+    let itemCount: Int
+    let createdAt: Date?
+
+    init(title: String, itemCount: Int, createdAt: Date?) {
+        self.title = title
+        self.itemCount = itemCount
+        self.createdAt = createdAt
+    }
+
+    init(catalog: DriveCatalog, fallbackKey: String, createdAt: Date? = nil) {
+        let activeItems = catalog.items.values.filter { $0.trashedAt == nil }
+        let roots = activeItems
+            .filter { $0.parent == nil }
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        let fallback = "Copy · \(fallbackKey.prefix(8))"
+        switch roots.count {
+        case 0:
+            self.title = fallback
+        case 1:
+            self.title = roots[0].name
+        case 2:
+            self.title = "\(roots[0].name), \(roots[1].name)"
+        default:
+            self.title = "\(roots[0].name) + \(roots.count - 1) more"
+        }
+        self.itemCount = activeItems.count
+        self.createdAt = createdAt ?? activeItems.map(\.created).max() ?? activeItems.map(\.modified).max()
+    }
+
+    var itemCountLabel: String {
+        itemCount == 1 ? "1 item" : "\(itemCount) items"
+    }
+
+    var metadataLine: String {
+        if let createdAt {
+            return "\(itemCountLabel) · \(createdAt.formatted(date: .abbreviated, time: .shortened))"
+        }
+        return itemCountLabel
+    }
+}
+
 /// Drive only manages membership of its own shared copies. Full Space policy
 /// administration stays in Spaces. A missing page cannot be treated as proof
 /// that someone no longer has access.
@@ -1319,15 +1362,18 @@ struct DriveShareAccess: Sendable {
     let ref: SpaceRef
     private let validate: @Sendable () async throws -> Void
     private let list: @Sendable (ComAtprotoMemberspaceListMembers.Parameters) async throws -> ComAtprotoMemberspaceListMembers.Output
+    private let put: (@Sendable (ComAtprotoMemberspacePutMembers.Input) async throws -> Void)?
     private let remove: @Sendable (ComAtprotoMemberspaceRemoveMembers.Input) async throws -> Void
 
     init(ref: SpaceRef, owner: String, validate: @escaping @Sendable () async throws -> Void,
          list: @escaping @Sendable (ComAtprotoMemberspaceListMembers.Parameters) async throws -> ComAtprotoMemberspaceListMembers.Output,
+         put: (@Sendable (ComAtprotoMemberspacePutMembers.Input) async throws -> Void)? = nil,
          remove: @escaping @Sendable (ComAtprotoMemberspaceRemoveMembers.Input) async throws -> Void) throws {
         guard ref.spaceDID == owner, ref.spaceType == SpaceDriveStorage.shareType else { throw DriveError.readOnly }
         self.ref = ref
         self.validate = validate
         self.list = list
+        self.put = put
         self.remove = remove
     }
 
@@ -1398,6 +1444,55 @@ struct DriveShareAccess: Sendable {
         }
     }
 
+    /// Grants read-only access to additional readers on an existing outgoing share,
+    /// verifying `publicRead == false` policy and confirming the full paginated
+    /// membership list on readback before reporting success.
+    func addReaders(
+        _ readers: DriveReaders,
+        put overridePut: (@Sendable (ComAtprotoMemberspacePutMembers.Input) async throws -> Void)? = nil
+    ) async throws -> [SpaceMemberEntry] {
+        guard readers.owner == ref.spaceDID else { throw DriveError.accountChanged }
+        guard let write = overridePut ?? put else { throw DriveError.unsupportedServer }
+        let before = try await members()
+        let existingIDs = Set(before.map(\.did))
+        let newPeople = readers.people.filter { !existingIDs.contains($0.did) }
+        guard !newPeople.isEmpty else { return before }
+        let grants = try newPeople.map { person in
+            try ComAtprotoMemberspaceDefs.Member(did: DID(didString: person.did), read: true, write: false)
+        }
+        try Task.checkCancellation()
+        do {
+            try await write(.init(space: ref, members: grants))
+        } catch {
+            try Task.checkCancellation()
+            // Resolve an ambiguous result via full paginated readback without retrying the grant.
+        }
+        do {
+            let current = try await members()
+            let currentByDID = Dictionary(uniqueKeysWithValues: current.map { ($0.did, $0) })
+            let addedDIDs = Set(newPeople.map(\.did))
+            guard addedDIDs.allSatisfy({ did in
+                guard let entry = currentByDID[did] else { return false }
+                return entry.read && !entry.write
+            }) else {
+                throw DriveError.unconfirmedShare
+            }
+            guard before.allSatisfy({ prior in
+                currentByDID[prior.did] == prior
+            }) else {
+                throw DriveError.unconfirmedShare
+            }
+            let expectedDIDs = existingIDs.union(addedDIDs)
+            guard Set(currentByDID.keys) == expectedDIDs else {
+                throw DriveError.unconfirmedShare
+            }
+            return current
+        } catch {
+            try Task.checkCancellation()
+            throw DriveError.unconfirmedShare
+        }
+    }
+
     func revoke(_ identifier: String) async throws -> [SpaceMemberEntry] {
         guard identifier != ref.spaceDID else { throw DriveError.readOnly }
         let did = try DID(didString: identifier)
@@ -1407,6 +1502,51 @@ struct DriveShareAccess: Sendable {
         let current = try await members()
         guard !current.contains(where: { $0.did == identifier }) else { throw DriveError.unsupportedServer }
         return current
+    }
+}
+
+struct DriveReaderEntryIssue: Identifiable, Equatable, Sendable {
+    enum Reason: Equatable, Sendable {
+        case ownAccount
+        case alreadyHasAccess
+        case duplicate(firstEntered: String)
+        case invalidIdentifier
+        case lookupFailed(String)
+
+        var message: String {
+            switch self {
+            case .ownAccount:
+                return "Your own account cannot be added as a reader."
+            case .alreadyHasAccess:
+                return "Already has access to this copy."
+            case .duplicate(let first):
+                return "Duplicate of \(first)."
+            case .invalidIdentifier:
+                return "Not a valid handle or DID."
+            case .lookupFailed(let detail):
+                return detail.isEmpty ? "Could not resolve handle." : "Could not resolve handle (\(detail))."
+            }
+        }
+    }
+
+    let id: Int
+    let entered: String
+    let reason: Reason
+}
+
+struct DriveReaderResolution: Equatable, Sendable {
+    let owner: String
+    let resolved: [DriveReaders.Person]
+    let issues: [DriveReaderEntryIssue]
+    let batchIssue: String?
+
+    var isValid: Bool {
+        batchIssue == nil && issues.isEmpty && !resolved.isEmpty
+    }
+
+    var readers: DriveReaders? {
+        guard isValid else { return nil }
+        return DriveReaders(validatedOwner: owner, people: resolved)
     }
 }
 
@@ -1422,7 +1562,7 @@ struct DriveReaders: Equatable, Sendable {
     let owner: String
     let people: [Person]
 
-    private init(owner: String, people: [Person]) {
+    fileprivate init(validatedOwner owner: String, people: [Person]) {
         self.owner = owner
         self.people = people
     }
@@ -1442,6 +1582,88 @@ struct DriveReaders: Equatable, Sendable {
             guard DID.isValidDID(did), seen.insert(did).inserted else { throw DriveError.invalidReaders }
             people.append(Person(entered: entered, did: did))
         }
-        return Self(owner: owner, people: people)
+        return Self(validatedOwner: owner, people: people)
+    }
+
+    /// Evaluates every recipient entry and reports specific per-entry issues
+    /// (invalid handle/DID, lookup failure, duplicate, own account, or already-granted reader)
+    /// instead of failing the entire batch with a single generic error.
+    static func resolveDetailed(
+        _ input: String,
+        owner: String,
+        existingDIDs: Set<String> = [],
+        using lookup: @Sendable (String) async throws -> String
+    ) async throws -> DriveReaderResolution {
+        let names = input.split { $0 == "," || $0.isWhitespace }
+        if names.isEmpty {
+            return DriveReaderResolution(
+                owner: owner,
+                resolved: [],
+                issues: [],
+                batchIssue: "Enter at least one handle or DID."
+            )
+        }
+        if names.count > 100 {
+            return DriveReaderResolution(
+                owner: owner,
+                resolved: [],
+                issues: [],
+                batchIssue: "Choose up to 100 recipients at a time (entered \(names.count))."
+            )
+        }
+
+        var people: [Person] = []
+        var issues: [DriveReaderEntryIssue] = []
+        var seen: [String: String] = [:]
+
+        for (index, rawName) in names.enumerated() {
+            try Task.checkCancellation()
+            let entered = String(rawName)
+            let identifier = entered.hasPrefix("@") ? String(entered.dropFirst()) : entered
+            guard !identifier.isEmpty else {
+                issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .invalidIdentifier))
+                continue
+            }
+
+            let did: String
+            if identifier.hasPrefix("did:") {
+                did = identifier
+            } else {
+                do {
+                    did = try await lookup(identifier)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    issues.append(DriveReaderEntryIssue(
+                        id: index,
+                        entered: entered,
+                        reason: .lookupFailed(error.localizedDescription)
+                    ))
+                    continue
+                }
+            }
+
+            guard DID.isValidDID(did) else {
+                issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .invalidIdentifier))
+                continue
+            }
+            if did == owner {
+                issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .ownAccount))
+                continue
+            }
+            if existingDIDs.contains(did) {
+                issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .alreadyHasAccess))
+                continue
+            }
+            if let firstEntered = seen[did] {
+                issues.append(DriveReaderEntryIssue(id: index, entered: entered, reason: .duplicate(firstEntered: firstEntered)))
+                continue
+            }
+
+            seen[did] = entered
+            people.append(Person(entered: entered, did: did))
+        }
+
+        return DriveReaderResolution(owner: owner, resolved: people, issues: issues, batchIssue: nil)
     }
 }

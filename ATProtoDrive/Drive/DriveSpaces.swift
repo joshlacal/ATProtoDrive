@@ -42,6 +42,20 @@ struct DriveSpaces: Sendable {
         }
     }
 
+    func resolveReadersDetailed(_ input: String, existingDIDs: Set<String> = []) async throws -> DriveReaderResolution {
+        try await checkAccount()
+        return try await DriveReaders.resolveDetailed(input, owner: account.id, existingDIDs: existingDIDs) { handle in
+            try await checkAccount()
+            return try await account.client.resolveHandleToDID(handle: handle)
+        }
+    }
+
+    func shareSummary(for ref: SpaceRef) async throws -> DriveShareSummary {
+        let storage = try openShare(ref.uriString())
+        let catalog = try await storage.load()
+        return DriveShareSummary(catalog: catalog, fallbackKey: ref.skey)
+    }
+
     /// Publish the selected current versions to an empty restricted Space,
     /// confirm the catalog, and only then grant the reviewed recipients access.
     func share(selection: Set<UUID>, catalog: DriveCatalog, from source: any DriveStorage,
@@ -66,6 +80,10 @@ struct DriveSpaces: Sendable {
             let (status, output) = try await account.client.com.atproto.memberspace.listMembers(input: input)
             guard (200...299).contains(status), let output else { throw DriveError.unsupportedServer }
             return output
+        }, put: { input in
+            try await checkAccount()
+            let status = try await account.client.com.atproto.memberspace.putMembers(input: input)
+            guard (200...299).contains(status) else { throw DriveError.unsupportedServer }
         }, remove: { input in
             try await checkAccount()
             let status = try await account.client.com.atproto.memberspace.removeMembers(input: input)

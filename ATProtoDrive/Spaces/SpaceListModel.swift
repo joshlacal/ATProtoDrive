@@ -191,12 +191,97 @@ public final class SpaceListModel {
     }
 
     public func load(account: AccountStore.Account) async {
+        await syncShareBookmarksFromRemote(
+            accountDID: account.id,
+            bookmarkStore: DriveShareBookmarkStore.live(account: account)
+        )
         await load(accountDID: account.id) { cursor in
             let (responseCode, output) = try await account.client.com.atproto.space.listSpaces(
                 input: ComAtprotoSpaceListSpaces.Parameters(cursor: cursor)
             )
             return (responseCode, output)
         }
+    }
+
+    /// Best-effort sync of saved incoming share bookmarks from the account's personal Space
+    /// into the local `UserDefaults` cache. Never throws or clears local cache when offline.
+    public func syncShareBookmarksFromRemote(
+        accountDID: String,
+        bookmarkStore: DriveShareBookmarkStore,
+        userDefaults: UserDefaults = .standard
+    ) async {
+        let localURIs = Self.loadCustomSpaceURIs(for: accountDID, userDefaults: userDefaults)
+        do {
+            let remoteShareURIs = try await bookmarkStore.fetchShareURIs()
+            if let remoteShareURIs {
+                let merged = DriveShareBookmarkStore.merge(
+                    localCustomURIs: localURIs,
+                    remoteShareURIs: remoteShareURIs
+                )
+                if merged != localURIs {
+                    Self.saveCustomSpaceURIs(merged, for: accountDID, userDefaults: userDefaults)
+                }
+            } else {
+                // First sync for an account with existing local share bookmarks: seed personal Space.
+                let localShares = DriveShareBookmarkStore.canonicalShareURIs(localURIs)
+                if !localShares.isEmpty {
+                    try? await bookmarkStore.saveShareURIs(localShares)
+                }
+            }
+        } catch {
+            // Keep local cache intact when the personal Space is temporarily unreachable.
+            spacesListLogger.debug("Share bookmark sync fell back to local cache: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Pushes the account's current local share bookmarks to its personal Space (best-effort).
+    public func pushShareBookmarksToRemote(
+        accountDID: String,
+        bookmarkStore: DriveShareBookmarkStore,
+        userDefaults: UserDefaults = .standard
+    ) async {
+        let localURIs = Self.loadCustomSpaceURIs(for: accountDID, userDefaults: userDefaults)
+        let shareURIs = DriveShareBookmarkStore.canonicalShareURIs(localURIs)
+        do {
+            try await bookmarkStore.saveShareURIs(shareURIs)
+        } catch {
+            spacesListLogger.debug("Share bookmark push deferred (local cache preserved): \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Saves an incoming share address locally and syncs the updated bookmark list to the user's personal Space.
+    @discardableResult
+    public func saveShareBookmark(
+        uriString: String,
+        account: AccountStore.Account,
+        credentialTransport: (@Sendable (SpaceRef) async throws -> Void)? = nil,
+        bookmarkStore: DriveShareBookmarkStore? = nil,
+        userDefaults: UserDefaults = .standard
+    ) async throws -> SpaceItem {
+        let item = try await openSpace(
+            uriString: uriString,
+            accountDID: account.id,
+            credentialTransport: credentialTransport ?? { ref in
+                _ = try await account.credentials.credential(for: ref)
+            },
+            listSpacesTransport: nil,
+            userDefaults: userDefaults
+        )
+        let store = bookmarkStore ?? DriveShareBookmarkStore.live(account: account)
+        await pushShareBookmarksToRemote(accountDID: account.id, bookmarkStore: store, userDefaults: userDefaults)
+        return item
+    }
+
+    /// Removes a saved incoming share address locally and syncs the updated bookmark list to the user's personal Space.
+    public func forgetShareBookmark(
+        _ space: SpaceItem,
+        account: AccountStore.Account,
+        bookmarkStore: DriveShareBookmarkStore? = nil,
+        userDefaults: UserDefaults = .standard
+    ) async {
+        removeCustomSpace(space, accountDID: account.id, userDefaults: userDefaults)
+        let store = bookmarkStore ?? DriveShareBookmarkStore.live(account: account)
+        await pushShareBookmarksToRemote(accountDID: account.id, bookmarkStore: store, userDefaults: userDefaults)
     }
 
     public func load(
@@ -343,7 +428,7 @@ public final class SpaceListModel {
         credentialTransport: (@Sendable (SpaceRef) async throws -> Void)? = nil,
         listSpacesTransport: (@Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoSpaceListSpaces.Output?))? = nil
     ) async throws -> SpaceItem {
-        try await openSpace(
+        let item = try await openSpace(
             uriString: uriString,
             accountDID: account.id,
             credentialTransport: credentialTransport ?? { ref in
@@ -356,6 +441,13 @@ public final class SpaceListModel {
                 return (responseCode: responseCode, output: data)
             }
         )
+        if item.spaceType == SpaceDriveStorage.shareType {
+            await pushShareBookmarksToRemote(
+                accountDID: account.id,
+                bookmarkStore: DriveShareBookmarkStore.live(account: account)
+            )
+        }
+        return item
     }
 
     @discardableResult
@@ -363,7 +455,8 @@ public final class SpaceListModel {
         uriString: String,
         accountDID: String,
         credentialTransport: (@Sendable (SpaceRef) async throws -> Void)? = nil,
-        listSpacesTransport: (@Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoSpaceListSpaces.Output?))? = nil
+        listSpacesTransport: (@Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoSpaceListSpaces.Output?))? = nil,
+        userDefaults: UserDefaults = .standard
     ) async throws -> SpaceItem {
         let trimmed = uriString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -389,10 +482,10 @@ public final class SpaceListModel {
         }
 
         // Step 3: Persist URI across launches for this account
-        var customURIs = Self.loadCustomSpaceURIs(for: accountDID)
+        var customURIs = Self.loadCustomSpaceURIs(for: accountDID, userDefaults: userDefaults)
         if !customURIs.contains(spaceRef.uriString()) {
             customURIs.append(spaceRef.uriString())
-            Self.saveCustomSpaceURIs(customURIs, for: accountDID)
+            Self.saveCustomSpaceURIs(customURIs, for: accountDID, userDefaults: userDefaults)
         }
 
         // Step 4: Reload space list or update state

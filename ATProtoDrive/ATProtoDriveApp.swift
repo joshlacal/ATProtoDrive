@@ -14,6 +14,8 @@ private struct BrowserSceneRoot: View {
     @Environment(BackupStore.self) private var backupStore
     @Environment(TransferQueue.self) private var transferQueue
     @State private var pendingArchive: DriveArchive.OpenFile?
+    @State private var pendingShareLink: SpaceRef?
+    @State private var shareLinkNotice: String?
     @State private var session: BrowserSession
     @State private var publicRepositoryStore: PublicRepositoryStore
     private let recentRepositoryStore: RecentRepositoryStore
@@ -88,6 +90,43 @@ private struct BrowserSceneRoot: View {
         .onOpenURL { url in
             if let backup = DriveArchive.OpenFile(url) {
                 pendingArchive = backup
+            } else if let shareRef = DriveShareLink.parse(url) {
+                routeShareLink(shareRef)
+            } else if (try? DriveOAuthConfiguration.validateCallbackURL(url)) != nil {
+                Task {
+                    try? await accountStore.handleCallback(url)
+                }
+            }
+        }
+        .onChange(of: accountStore.accounts.count) { _, _ in
+            if let pending = pendingShareLink, let account = preferredAccount(for: pending) {
+                pendingShareLink = nil
+                openShareLink(pending, in: account)
+            }
+        }
+        .onChange(of: accountStore.activeAccount?.id) { _, _ in
+            if let pending = pendingShareLink, let account = preferredAccount(for: pending) {
+                pendingShareLink = nil
+                openShareLink(pending, in: account)
+            }
+        }
+        .alert(
+            "Sign In to Open Shared Copy",
+            isPresented: Binding(
+                get: { shareLinkNotice != nil },
+                set: { if !$0 { shareLinkNotice = nil } }
+            )
+        ) {
+            Button("Sign In…") {
+                shareLinkNotice = nil
+                session.selectSource(.global(.addAccount))
+            }
+            Button("OK", role: .cancel) {
+                shareLinkNotice = nil
+            }
+        } message: {
+            if let shareLinkNotice {
+                Text(shareLinkNotice)
             }
         }
         .sheet(item: $pendingArchive) { file in
@@ -135,6 +174,30 @@ private struct BrowserSceneRoot: View {
             }
         }
         #endif
+    }
+
+    private func preferredAccount(for shareRef: SpaceRef) -> AccountStore.Account? {
+        if let active = accountStore.activeAccount {
+            return active
+        }
+        return accountStore.accounts.first
+    }
+
+    private func routeShareLink(_ shareRef: SpaceRef) {
+        if let account = preferredAccount(for: shareRef) {
+            openShareLink(shareRef, in: account)
+        } else {
+            pendingShareLink = shareRef
+            shareLinkNotice = "Connect an ATProto account to open this shared copy. Once signed in, ATProtoDrive will open it automatically."
+        }
+    }
+
+    private func openShareLink(_ shareRef: SpaceRef, in account: AccountStore.Account) {
+        let source: BrowserSource = .account(did: account.id, destination: .sharedDrive)
+        session.selectSource(source)
+        var path = BrowserPath(source: source)
+        path.driveShareURI = shareRef.uriString()
+        session.navigate(to: path)
     }
 }
 
