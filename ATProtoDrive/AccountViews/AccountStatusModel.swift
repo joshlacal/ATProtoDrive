@@ -11,6 +11,7 @@ import Petrel
 
 public enum AccountConnectionStatus: String, Hashable, Sendable {
     case connected
+    case connectedNoSpaces
     case reconnecting
     case needsAttention
     case disconnected
@@ -19,6 +20,8 @@ public enum AccountConnectionStatus: String, Hashable, Sendable {
         switch self {
         case .connected:
             return "Connected"
+        case .connectedNoSpaces:
+            return "Connected (No Spaces)"
         case .reconnecting:
             return "Reconnecting…"
         case .needsAttention:
@@ -32,6 +35,8 @@ public enum AccountConnectionStatus: String, Hashable, Sendable {
         switch self {
         case .connected:
             return "checkmark.circle.fill"
+        case .connectedNoSpaces:
+            return "info.circle.fill"
         case .reconnecting:
             return "arrow.triangle.2.circlepath.circle.fill"
         case .needsAttention:
@@ -330,6 +335,21 @@ public struct AccountDiagnosticsSnapshot: Hashable, Sendable {
 
     public var hasValidPDSService: Bool {
         resolvedPDSURL != nil
+    }
+
+    public var supportsSpaces: Bool {
+        hasValidPDSService && hasSpaceKEMKey && hasSpaceHostService
+    }
+
+    public var missingSpacesCapabilities: [String] {
+        var missing: [String] = []
+        if !hasSpaceKEMKey {
+            missing.append("#atproto_kem")
+        }
+        if !hasSpaceHostService {
+            missing.append("#atproto_space_host")
+        }
+        return missing
     }
 
     public var authModeDisplayTitle: String {
@@ -1029,11 +1049,18 @@ public final class AccountStatusModel {
             }
         } else if spaceHostMatches.count > 1 {
             notes.append("Multiple #atproto_space_host entries found; strict policy ignores ambiguous service entries.")
+        } else {
+            notes.append("No #atproto_space_host service published in DID document; My Drive and Spaces require a Spaces-capable host.")
         }
 
-        let status: AccountConnectionStatus = (pdsFailure || sessionMismatchNote != nil)
-            ? .needsAttention
-            : .connected
+        let status: AccountConnectionStatus
+        if pdsFailure || sessionMismatchNote != nil {
+            status = .needsAttention
+        } else if !hasSpaceKEMKey || !hasSpaceHostService {
+            status = .connectedNoSpaces
+        } else {
+            status = .connected
+        }
 
         let diagnosticNote = notes.isEmpty ? nil : notes.joined(separator: " ")
 
