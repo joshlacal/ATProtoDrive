@@ -157,7 +157,7 @@ public struct ContentBrowserView: View {
 
     private var currentRefreshAction: BrowserRefreshAction? {
         if session.selectedSource?.isDrive == true { return session.driveRefreshAction }
-        if session.selectedSource == .global(.recovery) { return BrowserRefreshAction { activeBackupStore.reload() } }
+        if session.selectedSource == .global(.recovery) { return BrowserRefreshAction { await activeBackupStore.reload() } }
         if case .account(let did, let destination) = session.selectedSource {
             switch destination {
             case .drive, .sharedDrive, .teamDrives:
@@ -219,6 +219,8 @@ public struct ContentBrowserView: View {
                                              refreshToken: session.driveRefreshToken, library: driveLibrary, queue: activeTransferQueue)
                                 .id(ObjectIdentifier(account.client))
                                 .id(selectedSource)
+                        } else if let reconnectAccount = accountStore.reconnectRequiredAccount(for: did) {
+                            reconnectRequiredContentView(for: reconnectAccount)
                         } else {
                             ContentUnavailableView("Account Disconnected", systemImage: "person.crop.circle.badge.exclamationmark")
                         }
@@ -228,6 +230,8 @@ public struct ContentBrowserView: View {
                                                   refreshToken: session.driveRefreshToken, library: driveLibrary, queue: activeTransferQueue)
                                 .id(ObjectIdentifier(account.client))
                                 .id(selectedSource)
+                        } else if let reconnectAccount = accountStore.reconnectRequiredAccount(for: did) {
+                            reconnectRequiredContentView(for: reconnectAccount)
                         } else {
                             ContentUnavailableView("Account Disconnected", systemImage: "person.crop.circle.badge.exclamationmark")
                         }
@@ -484,6 +488,46 @@ public struct ContentBrowserView: View {
                     store: publicRepositoryStore,
                     owningAccount: owningAccount
                 )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func reconnectRequiredContentView(for account: AccountStore.ReconnectRequiredAccount) -> some View {
+        let isBusy = accountStore.isAwaitingOAuth(for: account.id)
+        let label = account.handle.isEmpty ? account.id : account.handle
+        ContentUnavailableView {
+            Label("Reconnect Required", systemImage: "exclamationmark.triangle.fill")
+        } description: {
+            Text("\(label): \(account.reason)")
+        } actions: {
+            HStack(spacing: 12) {
+                Button {
+                    Task {
+                        do {
+                            try await accountStore.reconnect(did: account.id)
+                        } catch {
+                            // Failure state is recorded in accountStore.oauthAttemptState.
+                        }
+                    }
+                } label: {
+                    if isBusy {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("Reconnecting…")
+                        }
+                    } else {
+                        Label("Reconnect Account", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isBusy)
+
+                Button("Server & Account") {
+                    session.selectSource(.account(did: account.id, destination: .serverAndAccount))
+                }
+                .buttonStyle(.bordered)
             }
         }
     }

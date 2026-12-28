@@ -3,10 +3,12 @@ import SwiftUI
 public struct SidebarAccountSummary: Hashable, Sendable {
     public let did: String
     public let handle: String
+    public let needsReconnect: Bool
 
-    public init(did: String, handle: String) {
+    public init(did: String, handle: String, needsReconnect: Bool = false) {
         self.did = did
         self.handle = handle
+        self.needsReconnect = needsReconnect
     }
 }
 
@@ -188,10 +190,14 @@ public enum DriveSidebarProjection {
             ("Server & Account", "server.rack")
         }
 
+        let subtitle: String? = (account.needsReconnect && destination == .serverAndAccount)
+            ? "Reconnect Required"
+            : nil
+
         return DriveSidebarRow(
             source: .account(did: account.did, destination: destination),
             title: title,
-            subtitle: nil,
+            subtitle: subtitle,
             symbolName: symbolName,
             section: section,
             accountHandle: account.handle.isEmpty ? nil : account.handle
@@ -211,9 +217,16 @@ public struct DriveSidebarView: View {
     }
 
     private var accountSummaries: [SidebarAccountSummary] {
-        accountStore.accounts.map {
-            SidebarAccountSummary(did: $0.id, handle: $0.handle)
+        let connected = accountStore.accounts.map {
+            SidebarAccountSummary(did: $0.id, handle: $0.handle, needsReconnect: false)
         }
+        let connectedIDs = Set(connected.map(\.did))
+        let reconnectRequired = accountStore.reconnectRequiredAccounts
+            .filter { !connectedIDs.contains($0.id) }
+            .map {
+                SidebarAccountSummary(did: $0.id, handle: $0.handle, needsReconnect: true)
+            }
+        return connected + reconnectRequired
     }
 
     private var rows: [DriveSidebarRow] {
@@ -283,6 +296,7 @@ public struct DriveSidebarView: View {
                     } header: {
                         accountsHeader(
                             title: account.handle.isEmpty ? account.did : account.handle,
+                            needsReconnect: account.needsReconnect,
                             showAddButton: index == 0
                         )
                     }
@@ -338,12 +352,18 @@ public struct DriveSidebarView: View {
     }
 
     @ViewBuilder
-    private func accountsHeader(title: String, showAddButton: Bool) -> some View {
+    private func accountsHeader(title: String, needsReconnect: Bool = false, showAddButton: Bool) -> some View {
         HStack(spacing: 6) {
             Text(title)
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 4)
+            if needsReconnect {
+                Label("Reconnect Required", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .labelStyle(.titleAndIcon)
+            }
             if showAddButton {
                 Button {
                     session.isAddAccountSheetPresented = true
