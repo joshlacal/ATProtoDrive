@@ -161,13 +161,6 @@ struct DriveWorkspace: View {
     @State private var unlockValidationMessage: String?
     @State private var stageRailWidth: CGFloat = 256
     @State private var stageExpanded = false
-    @State private var pendingStageAction: PendingStageAction?
-
-    private enum PendingStageAction {
-        case close
-        case select(DriveItem)
-        case open(DriveItem)
-    }
 
     @discardableResult
     nonisolated static func copyRecoveryCode(
@@ -215,8 +208,8 @@ struct DriveWorkspace: View {
 
     private var discardStageAlertPresented: Binding<Bool> {
         Binding(
-            get: { pendingStageAction != nil },
-            set: { if !$0 { pendingStageAction = nil } }
+            get: { model.pendingStageTransition != nil },
+            set: { if !$0 { model.cancelPendingStageTransition() } }
         )
     }
 
@@ -263,6 +256,7 @@ struct DriveWorkspace: View {
             .onAppear {
                 model.undoManager = undoManager
                 syncSidebarDropTarget()
+                registerStageHooks()
                 applyRequestedDriveLens()
             }
             .onChange(of: undoManager) { _, manager in
@@ -271,6 +265,9 @@ struct DriveWorkspace: View {
             .onDisappear {
                 if session.activeDriveDropTarget?.windowID == model.windowID {
                     session.activeDriveDropTarget = nil
+                }
+                if session.navigationGuard?.ownerID == model.windowID {
+                    session.navigationGuard = nil
                 }
                 if session.activeDriveLens != nil {
                     session.activeDriveLens = nil
@@ -312,7 +309,8 @@ struct DriveWorkspace: View {
             }
             .quickLookPreview($model.popOutPreview)
             .onChange(of: model.selection) { _, _ in
-                guard case .quickPreview(let current) = model.stage,
+                guard model.activeLens == nil,
+                      case .quickPreview(let current) = model.stage,
                       let selected = model.selected,
                       selected.id != current.id else { return }
                 model.openInlinePreview(for: selected)
@@ -321,17 +319,26 @@ struct DriveWorkspace: View {
                 if !active { Task { await model.refreshIfNeeded() } }
             }
             .alert("Discard unsaved changes?", isPresented: discardStageAlertPresented) {
-                Button("Keep Editing", role: .cancel) { pendingStageAction = nil }
+                if let draft = model.stage?.draft, draft.canSave, !model.readOnly {
+                    Button("Save & Continue") {
+                        model.saveAndContinuePendingStageTransition()
+                    }
                     .keyboardShortcut(.defaultAction)
+                }
+                Button("Keep Editing", role: .cancel) {
+                    model.cancelPendingStageTransition()
+                }
                 Button("Discard Changes", role: .destructive) {
-                    let action = pendingStageAction
-                    pendingStageAction = nil
-                    performStageAction(action)
+                    model.discardAndContinuePendingStageTransition()
                 }
             } message: {
-                Text(model.stage?.draft?.item == nil
-                     ? "This new document hasn’t been saved."
-                     : "The last saved version will stay unchanged.")
+                if let draft = model.stage?.draft {
+                    Text(draft.item == nil
+                         ? "This new document hasn’t been saved."
+                         : "You have unsaved edits in \(draft.filename).")
+                } else {
+                    Text("The last saved version will stay unchanged.")
+                }
             }
     }
 
@@ -959,7 +966,7 @@ struct DriveWorkspace: View {
                             }
                             .keyboardShortcut("n", modifiers: [.command, .control])
                         }
-                        Button("Text Document…", systemImage: "doc.badge.plus") { model.newTextDocument() }
+                        Button("Text Document…", systemImage: "doc.badge.plus") { model.requestNewTextDocument() }
                     } label: {
                         toolbarLabel("New", symbol: "plus")
                     }
@@ -1218,9 +1225,9 @@ struct DriveWorkspace: View {
                         DriveCompactFileRail(
                             model: model,
                             items: model.visible,
-                            onSelect: handleRailSelect,
-                            onOpen: handleRailOpen,
-                            onSpace: handleRailSpace,
+                            onSelect: model.requestRailSelect,
+                            onOpen: model.requestRailOpen,
+                            onSpace: model.requestRailSpace,
                             contextActions: actions
                         )
                         .frame(width: clampedRail)
@@ -1251,7 +1258,7 @@ struct DriveWorkspace: View {
                 model: model,
                 draft: draft,
                 isExpanded: $stageExpanded,
-                onClose: requestCloseStage
+                onClose: model.requestCloseStage
             )
             .id(ObjectIdentifier(draft))
         case .quickPreview(let item):
@@ -1270,72 +1277,18 @@ struct DriveWorkspace: View {
         }
     }
 
-    private func requestCloseStage() {
-        if model.stage?.isDirty == true {
-            pendingStageAction = .close
-        } else {
-            model.closeStage()
+    private func registerStageHooks() {
+        let session = self.session
+        let model = self.model
+        model.onOpenFolder = { folder in
+            navigate(folder.id)
         }
-    }
-
-    private func handleRailSelect(_ item: DriveItem) {
-        if model.stage?.isDirty == true && model.stage?.itemID != item.id {
-            pendingStageAction = .select(item)
-            return
+        model.onSessionNavigation = { [weak session] transition in
+            session?.performNavigation(transition)
         }
-        applyRailSelect(item)
-    }
-
-    private func handleRailOpen(_ item: DriveItem) {
-        if model.stage?.isDirty == true && model.stage?.itemID != item.id {
-            pendingStageAction = .open(item)
-            return
-        }
-        applyRailOpen(item)
-    }
-
-    private func handleRailSpace(_ item: DriveItem) {
-        if model.stage?.isDirty == true && model.stage?.itemID != item.id {
-            pendingStageAction = .select(item)
-            return
-        }
-        model.selection = [item.id]
-        model.quickLook(item)
-    }
-
-    private func performStageAction(_ action: PendingStageAction?) {
-        guard let action else { return }
-        switch action {
-        case .close:
-            model.closeStage()
-        case .select(let item):
-            applyRailSelect(item)
-        case .open(let item):
-            applyRailOpen(item)
-        }
-    }
-
-    private func applyRailSelect(_ item: DriveItem) {
-        model.selection = [item.id]
-        if case .quickPreview = model.stage {
-            model.openInlinePreview(for: item)
-        } else if case .document = model.stage {
-            guard !item.isFolder else { return }
-            if item.fileExtension == DriveArchive.fileExtension { return }
-            if item.canEditText {
-                model.edit(item)
-            } else {
-                model.openInlinePreview(for: item)
-            }
-        }
-    }
-
-    private func applyRailOpen(_ item: DriveItem) {
-        if item.isFolder {
-            model.closeStage()
-            navigate(item.id)
-        } else {
-            open(item)
+        session.navigationGuard = BrowserSession.NavigationGuard(ownerID: model.windowID) { [weak model] transition in
+            guard let model else { return true }
+            return model.requestSessionNavigation(transition)
         }
     }
 

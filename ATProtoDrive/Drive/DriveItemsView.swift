@@ -686,7 +686,7 @@ extension DriveWorkspace {
             guard !searching, model.inlineRename == nil, model.dialog == nil,
                   !(NSApp.keyWindow?.firstResponder is NSTextView),
                   let item = model.selected, !item.isFolder, model.query.section != .trash else { return .ignored }
-            return model.quickLook(item) ? .handled : .ignored
+            return model.requestQuickLook(item) ? .handled : .ignored
         }
         .onKeyPress(.return) {
             guard !searching, model.inlineRename == nil, model.dialog == nil,
