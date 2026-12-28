@@ -220,6 +220,38 @@ public enum PrivateFileStorage {
     }
 }
 
+/// POSIX file metadata fingerprint used to validate in-memory caches across processes.
+/// Device and inode detect atomic file replacement, while size and nanosecond timestamps
+/// detect in-place edits and metadata updates.
+struct FileStatFingerprint: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let modifiedSeconds: Int
+    let modifiedNanos: Int
+    let changedSeconds: Int
+    let changedNanos: Int
+
+    init(_ info: stat) {
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        modifiedSeconds = info.st_mtimespec.tv_sec
+        modifiedNanos = info.st_mtimespec.tv_nsec
+        changedSeconds = info.st_ctimespec.tv_sec
+        changedNanos = info.st_ctimespec.tv_nsec
+    }
+
+    static func capture(at url: URL) -> Self? {
+        guard url.isFileURL else { return nil }
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        return Self(info)
+    }
+}
+
 actor DiskDriveStorage: DriveBlockStorage {
     let root: URL
 
@@ -254,6 +286,22 @@ actor DiskDriveStorage: DriveBlockStorage {
         let data = try handle.read(upToCount: maximum + 1) ?? Data()
         guard data.count <= maximum else { throw DriveError.tooLarge }
         return data
+    }
+
+    static func readBoundedWithFingerprint(_ url: URL, maximum: Int) throws -> (data: Data, fingerprint: FileStatFingerprint) {
+        guard url.isFileURL else { throw DriveError.unsupportedFile }
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { throw CocoaError(.fileReadUnknown) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            close(descriptor)
+            throw DriveError.unsupportedFile
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: maximum + 1) ?? Data()
+        guard data.count <= maximum else { throw DriveError.tooLarge }
+        return (data, FileStatFingerprint(info))
     }
 
     func load() throws -> DriveCatalog {
