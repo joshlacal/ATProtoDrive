@@ -62,6 +62,7 @@ public final class BrowserSession {
     public var selectedItemIDs: Set<String>
     public private(set) var selectedReferences: [String: ResourceReference]
     public var inspectedSpaceRecord: SpaceRecordInspection?
+    public var pendingStudioRecord: RecordLocator?
     public var history: [BrowserPath]
     public private(set) var historyIndex: Int?
     public var openedPublicRepositories: [OpenedRepositorySummary]

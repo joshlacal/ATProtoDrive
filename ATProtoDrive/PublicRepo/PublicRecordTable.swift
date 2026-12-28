@@ -287,7 +287,7 @@ public struct PublicRecordTable: View {
     @State private var sortOrder: [KeyPathComparator<PublicRecordItem>] = [
         KeyPathComparator(\.record.rkey, order: .forward)
     ]
-    @State private var editorMode: PublicRecordEditorSheet.Mode?
+    @State private var studioSession: RecordStudioSession?
     @State private var recordPendingDelete: RecordRow?
     @State private var isDeletingRecord: Bool = false
     @State private var deleteConflictMessage: String?
@@ -340,24 +340,47 @@ public struct PublicRecordTable: View {
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
-            PublicRepositoryToolbar(
-                session: session,
-                repository: store.repository,
-                destination: .records,
-                currentCollection: store.collection,
-                searchText: $searchInput,
-                searchPrompt: "Search records by key, URI, CID, or text",
-                isSearchFocused: $isSearchFocused,
-                onClearSearch: {
-                    searchInput = ""
-                    session.searchQuery = SearchQuery()
-                },
-                onSubmitSearch: handleSearchSubmit
-            ) {
-                recordToolbarActions
+        Group {
+            if let studioSession, let account = writableAccount {
+                RecordDocumentStudio(
+                    session: studioSession,
+                    backend: .publicRepository(
+                        repository: store.repository,
+                        account: account,
+                        mutationService: mutationService,
+                        onRefreshRequested: {
+                            await store.refresh()
+                        }
+                    ),
+                    backTitle: KnownCollectionNames.title(for: store.collection) ?? store.collection,
+                    onSaved: { _ in
+                        await store.refresh()
+                    },
+                    onClose: {
+                        self.studioSession = nil
+                    }
+                )
+            } else {
+                VStack(spacing: 0) {
+                    PublicRepositoryToolbar(
+                        session: session,
+                        repository: store.repository,
+                        destination: .records,
+                        currentCollection: store.collection,
+                        searchText: $searchInput,
+                        searchPrompt: "Search records by key, URI, CID, or text",
+                        isSearchFocused: $isSearchFocused,
+                        onClearSearch: {
+                            searchInput = ""
+                            session.searchQuery = SearchQuery()
+                        },
+                        onSubmitSearch: handleSearchSubmit
+                    ) {
+                        recordToolbarActions
+                    }
+                    contentView
+                }
             }
-            contentView
         }
         .searchable(
             text: $searchInput,
@@ -376,7 +399,10 @@ public struct PublicRecordTable: View {
         .searchFocused($isSearchFocused)
         .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
         .onChange(of: session.driveFindToken) { isSearchFocused = true }
-        .onAppear { searchInput = session.searchQuery.text }
+        .onAppear {
+            searchInput = session.searchQuery.text
+            openPendingStudioRecordIfMatching()
+        }
         .onChange(of: searchInput) { _, newValue in
             handleSearchInputChange(newValue)
         }
@@ -388,22 +414,17 @@ public struct PublicRecordTable: View {
         }
         .onChange(of: store.rows) { _, newRows in
             handleRowsRefresh(newRows)
+            openPendingStudioRecordIfMatching()
         }
-        .sheet(item: $editorMode) { mode in
-            if let account = writableAccount {
-                PublicRecordEditorSheet(
-                    repository: store.repository,
-                    account: account,
-                    mode: mode,
-                    mutationService: mutationService,
-                    onRefreshRequested: {
-                        await store.refresh()
-                    },
-                    onSaved: {
-                        Task { await store.refresh() }
-                    }
-                )
+        .onChange(of: session.pendingStudioRecord) { _, _ in
+            openPendingStudioRecordIfMatching()
+        }
+        .onKeyPress(.return) {
+            guard studioSession == nil, writableAccount != nil, let selected = singleSelectedRecord else {
+                return .ignored
             }
+            studioSession = .forEditing(record: selected)
+            return .handled
         }
         .confirmationDialog(
             "Delete Public Record",
@@ -471,7 +492,7 @@ public struct PublicRecordTable: View {
             if writableAccount != nil {
                 if let selected = singleSelectedRecord {
                     Button {
-                        editorMode = .edit(record: selected)
+                        studioSession = .forEditing(record: selected)
                     } label: {
                         Label("Edit", systemImage: "pencil")
                     }
@@ -490,7 +511,7 @@ public struct PublicRecordTable: View {
                 }
 
                 Button {
-                    editorMode = .create(defaultCollection: store.collection)
+                    studioSession = .forCreating(defaultCollection: store.collection)
                 } label: {
                     Label("New Record", systemImage: "plus")
                 }
@@ -564,6 +585,18 @@ public struct PublicRecordTable: View {
         }
     }
 
+    private func openPendingStudioRecordIfMatching() {
+        guard writableAccount != nil,
+              let pending = session.pendingStudioRecord,
+              pending.scope == store.repository.scope,
+              pending.collection == store.collection,
+              let row = store.rows.first(where: { $0.uri == pending.uri }) else {
+            return
+        }
+        session.pendingStudioRecord = nil
+        studioSession = .forEditing(record: row)
+    }
+
     private func handleRowsRefresh(_ newRows: [RecordRow]) {
         let pruned = PublicRecordPresentation.prunedSelection(
             currentSelectedReferences: session.selectedReferences,
@@ -593,7 +626,7 @@ public struct PublicRecordTable: View {
             } actions: {
                 if writableAccount != nil {
                     Button {
-                        editorMode = .create(defaultCollection: store.collection)
+                        studioSession = .forCreating(defaultCollection: store.collection)
                     } label: {
                         Label("New Record", systemImage: "plus")
                     }
@@ -720,9 +753,9 @@ public struct PublicRecordTable: View {
                     if writableAccount != nil {
                         Divider()
                         Button {
-                            editorMode = .edit(record: item.record)
+                            studioSession = .forEditing(record: item.record)
                         } label: {
-                            Label("Edit Record…", systemImage: "pencil")
+                            Label("Edit Record", systemImage: "pencil")
                         }
                         Button(role: .destructive) {
                             recordPendingDelete = item.record
@@ -738,7 +771,7 @@ public struct PublicRecordTable: View {
                       let item = sorted.first(where: { $0.id == selectedID }) else {
                     return
                 }
-                editorMode = .edit(record: item.record)
+                studioSession = .forEditing(record: item.record)
             }
             if isFiltering || (page != .end && page != .stale) {
                 Divider()
