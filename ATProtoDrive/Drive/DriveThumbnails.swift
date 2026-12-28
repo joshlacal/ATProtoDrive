@@ -1,22 +1,76 @@
+import AVFoundation
+import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
+import QuickLookThumbnailing
 import SwiftUI
 
-/// Bounded, memory-only thumbnails belong to a single Drive window. Scrolling
-/// through a remote directory never fetches the file payloads automatically.
+/// Bounded, memory-only lazy thumbnails belonging to a single Drive window.
+/// Cloud thumbnails are bounded in size and concurrency and never persist raw
+/// decrypted payloads on disk. Local and offline-synced files also render
+/// thumbnails for PDFs, videos, and rich documents.
 actor DriveThumbnails {
-    private static let maximumBytes = 16 * 1024 * 1024
-    private static let maximumSide = 320
-    private static let formats: Set<String> = ["avif", "gif", "heic", "heif", "jpeg", "jpg", "png", "tif", "tiff", "webp"]
-    private let cache = NSCache<NSString, CGImage>()
+    static let defaultMaximumBytes = 16 * 1024 * 1024
+    static let defaultLocalDocumentMaximumBytes = 64 * 1024 * 1024
+    static let defaultLocalMediaMaximumBytes = Int(DriveFormat.maximumQuickLookBytes)
+    static let defaultMaximumSide = 320
+    static let defaultMaxConcurrentFetches = 4
 
-    init() {
-        cache.totalCostLimit = 24 * 1024 * 1024
-        cache.countLimit = 160
+    private static let rasterFormats: Set<String> = [
+        "avif", "gif", "heic", "heif", "jpeg", "jpg", "png", "tif", "tiff", "webp"
+    ]
+    private static let pdfFormats: Set<String> = ["pdf"]
+    private static let videoFormats: Set<String> = [
+        "avi", "m2ts", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "mts", "webm"
+    ]
+    private static let richDocumentFormats: Set<String> = [
+        "doc", "docx", "epub", "key", "numbers", "odp", "ods", "odt",
+        "pages", "ppt", "pptx", "rtf", "xls", "xlsx"
+    ]
+
+    private enum FormatKind: Sendable {
+        case raster
+        case pdf
+        case video
+        case richDocument
+    }
+
+    private struct InFlightEntry {
+        let task: Task<CGImage?, Error>
+        var consumers: Set<UUID>
+    }
+
+    private let cache = NSCache<NSString, CGImage>()
+    private let maximumSide: Int
+    private let maxConcurrentFetches: Int
+
+    private var activeFetches = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Void, Error>)] = []
+    private var inFlight: [UUID: InFlightEntry] = [:]
+
+    init(
+        maximumSide: Int = DriveThumbnails.defaultMaximumSide,
+        maxConcurrentFetches: Int = DriveThumbnails.defaultMaxConcurrentFetches,
+        totalCostLimit: Int = 24 * 1024 * 1024,
+        countLimit: Int = 160
+    ) {
+        self.maximumSide = max(32, maximumSide)
+        self.maxConcurrentFetches = max(1, maxConcurrentFetches)
+        cache.totalCostLimit = totalCostLimit
+        cache.countLimit = countLimit
     }
 
     func clear() {
+        for entry in inFlight.values {
+            entry.task.cancel()
+        }
+        inFlight.removeAll()
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.continuation.resume(throwing: CancellationError())
+        }
         cache.removeAllObjects()
     }
 
@@ -25,39 +79,322 @@ actor DriveThumbnails {
         return cache.object(forKey: version.id.uuidString as NSString) != nil
     }
 
-    static func supports(_ item: DriveItem) -> Bool {
-        guard let version = item.current else { return false }
-        return supports(version: version, fileExtension: item.fileExtension)
+    func cachedImage(for versionID: UUID) -> CGImage? {
+        cache.object(forKey: versionID.uuidString as NSString)
     }
 
-    static func supports(version: DriveVersion, fileExtension: String) -> Bool {
-        (1...Int64(maximumBytes)).contains(version.size) && formats.contains(fileExtension.lowercased())
+    private static func formatKind(for fileExtension: String) -> FormatKind? {
+        let ext = fileExtension.lowercased()
+        if rasterFormats.contains(ext) { return .raster }
+        if pdfFormats.contains(ext) { return .pdf }
+        if videoFormats.contains(ext) { return .video }
+        if richDocumentFormats.contains(ext) { return .richDocument }
+        return nil
     }
 
-    func image(_ item: DriveItem, from storage: any DriveStorage) async throws -> CGImage? {
-        guard let version = item.current else { return nil }
-        return try await image(version: version, fileExtension: item.fileExtension, from: storage)
+    private static func maximumBytes(for kind: FormatKind, local: Bool) -> Int? {
+        switch kind {
+        case .raster:
+            return defaultMaximumBytes
+        case .pdf:
+            return local ? defaultLocalDocumentMaximumBytes : defaultMaximumBytes
+        case .video:
+            return local ? defaultLocalMediaMaximumBytes : nil
+        case .richDocument:
+            return local ? defaultLocalDocumentMaximumBytes : nil
+        }
     }
 
-    func image(version: DriveVersion, fileExtension: String, from storage: any DriveReadable) async throws -> CGImage? {
-        guard Self.supports(version: version, fileExtension: fileExtension) else { return nil }
+    static func supports(_ item: DriveItem, local: Bool = false) -> Bool {
+        guard !item.isFolder, item.trashedAt == nil, let version = item.current else { return false }
+        return supports(version: version, fileExtension: item.fileExtension, local: local)
+    }
+
+    static func supports(version: DriveVersion, fileExtension: String, local: Bool = false) -> Bool {
+        guard let kind = formatKind(for: fileExtension),
+              let limit = maximumBytes(for: kind, local: local) else { return false }
+        return (1...Int64(limit)).contains(version.size)
+    }
+
+    func image(_ item: DriveItem, from storage: any DriveStorage, local: Bool? = nil) async throws -> CGImage? {
+        guard !item.isFolder, let version = item.current else { return nil }
+        return try await image(version: version, fileExtension: item.fileExtension, from: storage, local: local)
+    }
+
+    func image(
+        version: DriveVersion,
+        fileExtension: String,
+        from storage: any DriveReadable,
+        local: Bool? = nil
+    ) async throws -> CGImage? {
+        let isLocal = local ?? (storage is DiskDriveStorage || storage is DriveReplica)
+        guard let kind = Self.formatKind(for: fileExtension),
+              let maxBytes = Self.maximumBytes(for: kind, local: isLocal),
+              (1...Int64(maxBytes)).contains(version.size) else { return nil }
         try Task.checkCancellation()
+
         let key = version.id.uuidString as NSString
         if let hit = cache.object(forKey: key) { return hit }
-        let data = try await DriveFiles.read(version, from: storage, maximum: Self.maximumBytes)
+
+        let consumerID = UUID()
+        let task: Task<CGImage?, Error>
+        if var existing = inFlight[version.id] {
+            existing.consumers.insert(consumerID)
+            inFlight[version.id] = existing
+            task = existing.task
+        } else {
+            let maxSide = maximumSide
+            let ext = fileExtension.lowercased()
+            let created = Task<CGImage?, Error> {
+                try await self.acquireFetchSlot()
+                defer { self.releaseFetchSlot() }
+
+                try Task.checkCancellation()
+                let preview = try await Self.renderThumbnail(
+                    version: version,
+                    fileExtension: ext,
+                    kind: kind,
+                    maxBytes: maxBytes,
+                    maxPixelSize: maxSide,
+                    from: storage
+                )
+                try Task.checkCancellation()
+                if let preview {
+                    self.storeThumbnail(preview, forKey: version.id)
+                }
+                return preview
+            }
+            inFlight[version.id] = InFlightEntry(task: created, consumers: [consumerID])
+            task = created
+        }
+
+        return try await withTaskCancellationHandler {
+            defer { releaseConsumer(versionID: version.id, consumerID: consumerID) }
+            return try await task.value
+        } onCancel: {
+            Task { await self.releaseConsumer(versionID: version.id, consumerID: consumerID) }
+        }
+    }
+
+    private func storeThumbnail(_ image: CGImage, forKey versionID: UUID) {
+        cache.setObject(image, forKey: versionID.uuidString as NSString, cost: image.bytesPerRow * image.height)
+    }
+
+    private func releaseConsumer(versionID: UUID, consumerID: UUID) {
+        guard var entry = inFlight[versionID] else { return }
+        entry.consumers.remove(consumerID)
+        if entry.consumers.isEmpty {
+            inFlight.removeValue(forKey: versionID)
+            entry.task.cancel()
+        } else {
+            inFlight[versionID] = entry
+        }
+    }
+
+    private func acquireFetchSlot() async throws {
         try Task.checkCancellation()
+        if activeFetches < maxConcurrentFetches {
+            activeFetches += 1
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                } else if activeFetches < maxConcurrentFetches {
+                    activeFetches += 1
+                    continuation.resume()
+                } else {
+                    waiters.append((id: waiterID, continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = waiters.remove(at: index)
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    private func releaseFetchSlot() {
+        while !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume()
+            return
+        }
+        activeFetches = max(0, activeFetches - 1)
+    }
+
+    private nonisolated static func renderThumbnail(
+        version: DriveVersion,
+        fileExtension: String,
+        kind: FormatKind,
+        maxBytes: Int,
+        maxPixelSize: Int,
+        from storage: any DriveReadable
+    ) async throws -> CGImage? {
+        switch kind {
+        case .raster:
+            let data = try await DriveFiles.read(version, from: storage, maximum: maxBytes)
+            try Task.checkCancellation()
+            return try await Task.detached(priority: .utility) {
+                try Task.checkCancellation()
+                return decodeRasterThumbnail(from: data, maxPixelSize: maxPixelSize)
+            }.value
+        case .pdf:
+            let data = try await DriveFiles.read(version, from: storage, maximum: maxBytes)
+            try Task.checkCancellation()
+            return try await Task.detached(priority: .utility) {
+                try Task.checkCancellation()
+                return renderPDFThumbnail(from: data, maxPixelSize: maxPixelSize)
+            }.value
+        case .video:
+            return try await withPrivateScratchFile(
+                version: version,
+                fileExtension: fileExtension,
+                maxBytes: maxBytes,
+                from: storage
+            ) { fileURL in
+                if let frame = try await renderVideoFrameThumbnail(from: fileURL, maxPixelSize: maxPixelSize) {
+                    return frame
+                }
+                return try await renderQuickLookThumbnail(from: fileURL, maxPixelSize: maxPixelSize)
+            }
+        case .richDocument:
+            return try await withPrivateScratchFile(
+                version: version,
+                fileExtension: fileExtension,
+                maxBytes: maxBytes,
+                from: storage
+            ) { fileURL in
+                try await renderQuickLookThumbnail(from: fileURL, maxPixelSize: maxPixelSize)
+            }
+        }
+    }
+
+    nonisolated static func decodeRasterThumbnail(from data: Data, maxPixelSize: Int = defaultMaximumSide) -> CGImage? {
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, options) else { return nil }
         let parameters = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: Self.maximumSide,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
             kCGImageSourceCreateThumbnailWithTransform: true
         ] as [CFString: Any] as CFDictionary
         guard let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, parameters),
-              max(preview.width, preview.height) <= Self.maximumSide else { return nil }
-        try Task.checkCancellation()
-        cache.setObject(preview, forKey: key, cost: preview.bytesPerRow * preview.height)
+              max(preview.width, preview.height) <= maxPixelSize else { return nil }
         return preview
+    }
+
+    nonisolated static func renderPDFThumbnail(from data: Data, maxPixelSize: Int = defaultMaximumSide) -> CGImage? {
+        guard let provider = CGDataProvider(data: data as CFData),
+              let document = CGPDFDocument(provider),
+              document.numberOfPages >= 1,
+              let page = document.page(at: 1) else { return nil }
+        var box = page.getBoxRect(.cropBox)
+        if box.isEmpty || box.isNull {
+            box = page.getBoxRect(.mediaBox)
+        }
+        guard box.width > 0, box.height > 0 else { return nil }
+
+        let rotation = ((page.rotationAngle % 360) + 360) % 360
+        let rotated = rotation == 90 || rotation == 270
+        let sourceWidth = rotated ? box.height : box.width
+        let sourceHeight = rotated ? box.width : box.height
+        let scale = min(CGFloat(maxPixelSize) / sourceWidth, CGFloat(maxPixelSize) / sourceHeight)
+        let targetWidth = max(1, min(maxPixelSize, Int((sourceWidth * scale).rounded())))
+        let targetHeight = max(1, min(maxPixelSize, Int((sourceHeight * scale).rounded())))
+
+        guard let context = CGContext(
+            data: nil,
+            width: targetWidth,
+            height: targetHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        let targetRect = CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(targetRect)
+        context.interpolationQuality = .high
+        let transform = page.getDrawingTransform(.cropBox, rect: targetRect, rotate: 0, preserveAspectRatio: true)
+        context.concatenate(transform)
+        context.drawPDFPage(page)
+        return context.makeImage()
+    }
+
+    private nonisolated static func renderVideoFrameThumbnail(from fileURL: URL, maxPixelSize: Int) async throws -> CGImage? {
+        let asset = AVURLAsset(url: fileURL)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxPixelSize, height: maxPixelSize)
+        let candidateTimes = [CMTime(seconds: 0.5, preferredTimescale: 600), .zero]
+        for time in candidateTimes {
+            try Task.checkCancellation()
+            if let (image, _) = try? await generator.image(at: time) {
+                return image
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func renderQuickLookThumbnail(from fileURL: URL, maxPixelSize: Int) async throws -> CGImage? {
+        try Task.checkCancellation()
+        let request = QLThumbnailGenerator.Request(
+            fileAt: fileURL,
+            size: CGSize(width: maxPixelSize, height: maxPixelSize),
+            scale: 1,
+            representationTypes: .thumbnail
+        )
+        let representation = try await QLThumbnailGenerator.shared.generateBestRepresentation(for: request)
+        return representation.cgImage
+    }
+
+    /// Writes a local/offline version into an isolated `0o700` temporary directory for
+    /// AppKit/AVFoundation/QuickLookThumbnailing renderers and deletes it immediately after use.
+    private nonisolated static func withPrivateScratchFile<T>(
+        version: DriveVersion,
+        fileExtension: String,
+        maxBytes: Int,
+        from storage: any DriveReadable,
+        operation: (URL) async throws -> T
+    ) async throws -> T {
+        try version.validate()
+        guard version.size <= Int64(maxBytes) else { throw DriveError.tooLarge }
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ATD-thumb-\(UUID().uuidString)", isDirectory: true)
+        try DiskDriveStorage.makePrivateDirectory(directory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let safeExtension = fileExtension.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
+        let fileName = safeExtension.isEmpty ? "item" : "item.\(safeExtension)"
+        let fileURL = directory.appendingPathComponent(fileName, isDirectory: false)
+        let fd = open(fileURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw DriveError.cannotWrite }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let parts = try await storage.parts(of: version)
+        do {
+            try await DriveBlockRunner.forEachOrdered(
+                parts,
+                operation: { _, block in
+                    try await storage.verified(block)
+                },
+                consume: { _, data in
+                    try handle.write(contentsOf: data)
+                }
+            )
+            try handle.close()
+        } catch {
+            try? handle.close()
+            throw error
+        }
+        try Task.checkCancellation()
+        return try await operation(fileURL)
     }
 }
 
@@ -67,9 +404,14 @@ struct DriveThumbnail: View {
     let size: CGFloat
     @State private var rendered: CGImage?
 
+    private struct RequestID: Hashable {
+        let version: DriveVersion?
+        let local: Bool
+    }
+
     var body: some View {
-        let available = model.account == nil || model.offlineStatus != nil
-        let version = available && DriveThumbnails.supports(item) ? item.current : nil
+        let isLocal = model.hasLocalContent
+        let version = DriveThumbnails.supports(item, local: isLocal) ? item.current : nil
         Group {
             if let rendered, version != nil {
                 Image(decorative: rendered, scale: 2)
@@ -78,10 +420,17 @@ struct DriveThumbnail: View {
                     .accessibilityLabel(item.typeLabel)
             } else { DriveIcon(item: item, size: size) }
         }
-        .task(id: version) {
+        .task(id: RequestID(version: version, local: isLocal)) {
+            guard let version else {
+                rendered = nil
+                return
+            }
+            if let cached = await model.thumbnails.cachedImage(for: version.id) {
+                rendered = cached
+                return
+            }
             rendered = nil
-            guard version != nil else { return }
-            let thumbnail = try? await model.thumbnails.image(item, from: model.storage)
+            let thumbnail = try? await model.thumbnails.image(item, from: model.storage, local: isLocal)
             guard !Task.isCancelled else { return }
             rendered = thumbnail
         }

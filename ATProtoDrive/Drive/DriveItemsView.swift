@@ -294,7 +294,12 @@ extension DriveWorkspace {
             model.trashOrRestore()
         }
         .onKeyPress(.space) {
-            guard !searching, model.inlineRename == nil, let item = model.selected, !item.isFolder, model.query.section != .trash else { return .ignored }
+            guard !searching, model.inlineRename == nil, let item = model.selected, model.query.section != .trash else { return .ignored }
+            if !item.isFolder && item.fileExtension == DriveArchive.fileExtension {
+                model.dialog = .openBackup(item)
+                return .handled
+            }
+            guard model.canQuickLook(item) else { return .ignored }
             return model.quickLook(item) ? .handled : .ignored
         }
         .onKeyPress(.return) {
@@ -488,6 +493,17 @@ extension DriveWorkspace {
                 }
                 if !model.selection.isEmpty {
                     Text("\(compactControls ? "" : "·  ")\(model.selection.count) selected").monospacedDigit()
+                }
+                if case .loading(_, let completed, let total) = model.previewState {
+                    Divider().frame(height: 14)
+                    if let total, total > 0 {
+                        ProgressView(value: Double(min(completed, total)), total: Double(total))
+                            .frame(width: 72)
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                    Text("Preparing preview…")
+                    Button("Cancel") { model.cancelPreview() }.buttonStyle(.link)
                 }
                 Spacer()
                 if model.account != nil && !model.readOnly {

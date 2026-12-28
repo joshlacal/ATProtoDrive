@@ -799,8 +799,9 @@ struct DriveEncryptedSpaceTests {
         let item = try #require(browser.catalog.items[itemID])
         browser.selection = [itemID]
         #expect(browser.quickLook(item))
+        #expect(browser.busy == nil)
         let previewDeadline = ContinuousClock.now + .seconds(5)
-        while browser.busy != nil && ContinuousClock.now < previewDeadline {
+        while browser.isPreparingPreview && ContinuousClock.now < previewDeadline {
             try await Task.sleep(for: .milliseconds(5))
         }
         let previewDir = try #require(browser.previewDirectory)

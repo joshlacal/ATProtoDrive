@@ -1111,13 +1111,12 @@ private struct SideBySideDiffPane: View {
                 }
                 .frame(maxWidth: 260)
 
-                if let readable {
+                if let readable, target.fileExtension != DriveArchive.fileExtension {
                     Button("Quick Look", systemImage: "eye") {
                         model.quickLookVersion(version, named: target.fileName, from: readable)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(model.busy != nil)
                 }
             } else {
                 Text("No copy on this side")
@@ -1214,13 +1213,14 @@ private struct SideBySideDiffPane: View {
 
         var leftImage: CGImage?
         var rightImage: CGImage?
+        let isLocal = model.hasLocalContent
         if let version = target.leftVersion, let readable = target.leftReadable,
-           DriveThumbnails.supports(version: version, fileExtension: target.fileExtension) {
-            leftImage = try? await model.thumbnails.image(version: version, fileExtension: target.fileExtension, from: readable)
+           DriveThumbnails.supports(version: version, fileExtension: target.fileExtension, local: isLocal) {
+            leftImage = try? await model.thumbnails.image(version: version, fileExtension: target.fileExtension, from: readable, local: isLocal)
         }
         if let version = target.rightVersion, let readable = target.rightReadable,
-           DriveThumbnails.supports(version: version, fileExtension: target.fileExtension) {
-            rightImage = try? await model.thumbnails.image(version: version, fileExtension: target.fileExtension, from: readable)
+           DriveThumbnails.supports(version: version, fileExtension: target.fileExtension, local: isLocal) {
+            rightImage = try? await model.thumbnails.image(version: version, fileExtension: target.fileExtension, from: readable, local: isLocal)
         }
         guard !Task.isCancelled else { return }
         state = .binary(leftImage: leftImage, rightImage: rightImage)

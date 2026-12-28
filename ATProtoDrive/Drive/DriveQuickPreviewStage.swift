@@ -79,11 +79,9 @@ struct DriveQuickPreviewStage: View {
                 }
             }
 
-            if !item.isFolder {
+            if !item.isFolder && item.fileExtension != DriveArchive.fileExtension {
                 Button("Pop Out", systemImage: "arrow.up.forward.square") {
-                    if let url = model.preview {
-                        model.popOutPreview = url
-                    }
+                    Task { await model.preparePopOutPreview() }
                 }
                 .controlSize(.small)
                 .disabled(model.preview == nil)
@@ -127,21 +125,73 @@ struct DriveQuickPreviewStage: View {
                 Button("Open Folder") { onOpenFolder(item) }
                     .buttonStyle(.borderedProminent)
             }
-        } else if let url = model.preview {
-            DriveQLPreviewRepresentable(url: url)
-                .id(url)
-                .padding(8)
-        } else if model.busy == "Preparing preview" {
-            ProgressView("Preparing preview…")
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
+        } else if item.fileExtension == DriveArchive.fileExtension {
             ContentUnavailableView {
-                Label("Preview unavailable", systemImage: "eye.slash")
+                Label(item.name, systemImage: "lock.doc.fill")
+                    .foregroundStyle(.indigo.gradient)
             } description: {
-                Text(model.problem ?? "This file could not be rendered inline.")
+                Text("Encrypted ATProtoDrive backups cannot be previewed in Quick Look. Verify or restore this archive to inspect its contents.")
             } actions: {
-                Button("Try Again") {
-                    model.openInlinePreview(for: item)
+                Button("Verify or Restore Backup…") {
+                    model.dialog = .openBackup(item)
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        } else {
+            switch model.previewState {
+            case .ready(let url):
+                DriveQLPreviewRepresentable(url: url)
+                    .id(url)
+                    .padding(8)
+            case .loading(_, let bytesCompleted, let totalBytes):
+                VStack(spacing: 12) {
+                    if let total = totalBytes, total > 0 {
+                        ProgressView(value: Double(min(bytesCompleted, total)), total: Double(total))
+                            .frame(maxWidth: 260)
+                        Text(
+                            "\(ByteCountFormatter.string(fromByteCount: bytesCompleted, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))"
+                        )
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    } else {
+                        ProgressView()
+                    }
+                    Text("Preparing preview…")
+                        .font(.headline)
+                    Button("Cancel") {
+                        model.cancelPreview()
+                    }
+                    .controlSize(.small)
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            case .failed(let message):
+                ContentUnavailableView {
+                    Label("Preview unavailable", systemImage: "eye.slash")
+                } description: {
+                    Text(message)
+                } actions: {
+                    Button("Try Again") {
+                        model.openInlinePreview(for: item)
+                    }
+                }
+            case .idle:
+                if let url = model.preview {
+                    DriveQLPreviewRepresentable(url: url)
+                        .id(url)
+                        .padding(8)
+                } else {
+                    ContentUnavailableView {
+                        Label("Preview cancelled", systemImage: "eye.slash")
+                    } description: {
+                        Text("Load this file to preview it inline.")
+                    } actions: {
+                        Button("Load Preview") {
+                            model.openInlinePreview(for: item)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                 }
             }
         }

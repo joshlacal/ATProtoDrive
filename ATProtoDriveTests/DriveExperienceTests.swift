@@ -346,6 +346,13 @@ struct DriveExperienceTests {
         try #require(browser.problem == nil)
     }
 
+    @MainActor private func finishPreview(_ browser: DriveBrowser) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.isPreparingPreview, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(!browser.isPreparingPreview)
+        try #require(browser.busy == nil)
+    }
+
     @MainActor @Test func quickLookLatestSpaceWinsAndRepeatedSpaceCloses() async throws {
         let folder = try DriveTestDirectory()
         defer { folder.cleanUp() }
@@ -359,19 +366,19 @@ struct DriveExperienceTests {
         browser.selection = [first.id]
         browser.quickLook(first)
         browser.quickLook(first)
-        try await finishChange(browser)
+        try await finishPreview(browser)
         #expect(browser.preview == nil && browser.previewDirectory == nil)
 
         browser.quickLook(first)
         browser.selection = [second.id]
         browser.selection = [first.id]
-        try await finishChange(browser)
+        try await finishPreview(browser)
         #expect(browser.preview == nil && browser.previewDirectory == nil)
 
         browser.quickLook(first)
         browser.selection = [second.id]
         browser.quickLook(second)
-        try await finishChange(browser)
+        try await finishPreview(browser)
         let file = try #require(browser.preview)
         let directory = try #require(browser.previewDirectory)
         #expect(file.lastPathComponent == second.name)
@@ -428,7 +435,7 @@ struct DriveExperienceTests {
         browser.selection = [second.id]
         browser.selection = [first.id]
         await source.resume()
-        try await finishChange(browser)
+        try await finishPreview(browser)
         #expect(browser.preview == nil && browser.previewDirectory == nil)
         #expect(browser.selection == [first.id])
     }
@@ -458,6 +465,131 @@ struct DriveExperienceTests {
         #expect(!browser.quickLook(loaded))
         #expect(browser.preview == nil && browser.previewDirectory == nil)
         #expect(browser.problem == DriveError.previewTooLarge.localizedDescription)
+    }
+
+    @MainActor @Test func canQuickLookExcludesFoldersTrashedItemsAndEncryptedArchives() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        var catalog = DriveCatalog()
+        let dirID = try catalog.createFolder(named: "Docs", parent: nil)
+        let file = DriveItem(name: "Notes.txt", kind: .file, versions: [DriveVersion(size: 5, blocks: [DriveFormat.digest(Data("hello".utf8))])])
+        let archive = DriveItem(name: "Vault.\(DriveArchive.fileExtension)", kind: .file, versions: [DriveVersion(size: 10, blocks: [DriveFormat.digest(Data(repeating: 1, count: 10))])])
+        let trashed = DriveItem(name: "Deleted.txt", kind: .file, versions: [DriveVersion(size: 5, blocks: [DriveFormat.digest(Data("hello".utf8))])])
+        try catalog.insert(file)
+        try catalog.insert(archive)
+        try catalog.insert(trashed)
+        try catalog.trash([trashed.id])
+        try await library.disk.commit(catalog.nextRevision(), replacing: 0)
+
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+
+        let loadedDir = try #require(browser.catalog.items[dirID])
+        let loadedFile = try #require(browser.catalog.items[file.id])
+        let loadedArchive = try #require(browser.catalog.items[archive.id])
+        let loadedTrashed = try #require(browser.catalog.items[trashed.id])
+
+        #expect(browser.canQuickLook(loadedFile))
+        #expect(!browser.canQuickLook(loadedDir))
+        #expect(!browser.canQuickLook(loadedArchive))
+        #expect(!browser.canQuickLook(loadedTrashed))
+
+        browser.selection = [loadedArchive.id]
+        #expect(!browser.quickLook(loadedArchive))
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+
+        browser.openInlinePreview(for: loadedArchive)
+        #expect(browser.stage == .quickPreview(loadedArchive))
+        #expect(!browser.isPreparingPreview)
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+    }
+
+    @MainActor @Test func nonBlockingPreviewReportsProgressKeepsDriveInteractiveAndCancelsCleanly() async throws {
+        actor GatedCloudStorage: DriveStorage {
+            let disk: DiskDriveStorage
+            private var gate: CheckedContinuation<Void, Never>?
+            var waiting: Bool { gate != nil }
+            init(_ disk: DiskDriveStorage) { self.disk = disk }
+            func load() async throws -> DriveCatalog { try await disk.load() }
+            func get(_ block: DriveBlock) async throws -> Data {
+                await withCheckedContinuation { gate = $0 }
+                try Task.checkCancellation()
+                return try await disk.get(block)
+            }
+            func resume() { gate?.resume(); gate = nil }
+            func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                        progress: @escaping DriveProgress) async throws -> DriveCatalog { throw DriveError.cannotWrite }
+        }
+
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let source = GatedCloudStorage(library.disk)
+        let browser = DriveBrowser(storage: source, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        browser.selection = [brief.id]
+        #expect(browser.quickLook(brief))
+
+        // Preview loading must not acquire the single-slot busy lock or disable canAdd.
+        #expect(browser.busy == nil)
+        #expect(browser.canAdd)
+        #expect(browser.isPreparingPreview)
+        if case .loading(let loadingID, let completed, let total) = browser.previewState {
+            #expect(loadingID == brief.id)
+            #expect(completed == 0)
+            #expect(total == brief.current?.size)
+        } else {
+            Issue.record("Expected loading previewState")
+        }
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !(await source.waiting), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await source.waiting)
+
+        // Cancel preview cleanly without leaving stale errors or directories.
+        browser.cancelPreview()
+        await source.resume()
+        try await finishPreview(browser)
+        #expect(browser.previewState == .idle)
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+        #expect(browser.problem == nil)
+    }
+
+    @MainActor @Test func popOutPreviewItemsOrdersReadyFolderItemsAndExcludesArchives() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let archiveBytes = Data(repeating: 0xAA, count: 64)
+        let archiveURL = try folder.file("Backup.\(DriveArchive.fileExtension)", bytes: archiveBytes)
+        let current = try await library.disk.load()
+        _ = try await DriveFiles.importItems([archiveURL], into: nil, catalog: current, storage: library.disk)
+
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        browser.selection = [brief.id]
+        #expect(browser.quickLook(brief))
+        try await finishPreview(browser)
+
+        await browser.preparePopOutPreview()
+        let active = try #require(browser.popOutPreview)
+        #expect(browser.popOutPreviewItems.contains(active))
+        #expect(browser.popOutPreviewItems.count > 1)
+        #expect(!browser.popOutPreviewItems.contains { $0.pathExtension.lowercased() == DriveArchive.fileExtension })
+        let expectedNames = browser.visible.filter { browser.canQuickLook($0) }.map(\.name)
+        let actualNames = browser.popOutPreviewItems.map(\.lastPathComponent)
+        #expect(actualNames == expectedNames)
     }
 
     @MainActor @Test func trashReceiptRevealsTheSavedNameAndFolderAfterACollision() async throws {

@@ -189,6 +189,105 @@ struct DriveLibraryTests {
         #expect(!DriveThumbnails.supports(inert))
     }
 
+    @Test func thumbnailsSupportCloudImagesAndPDFsWhileGatingVideosAndRichDocsToLocal() {
+        let smallVersion = DriveVersion(size: 1024, blocks: [])
+        let largePDFVersion = DriveVersion(size: 20 * 1024 * 1024, blocks: [])
+        let largeVideoVersion = DriveVersion(size: 40 * 1024 * 1024, blocks: [])
+
+        let photo = DriveItem(name: "photo.png", kind: .file, versions: [smallVersion])
+        let pdf = DriveItem(name: "report.pdf", kind: .file, versions: [smallVersion])
+        let largePDF = DriveItem(name: "big.pdf", kind: .file, versions: [largePDFVersion])
+        let video = DriveItem(name: "clip.mp4", kind: .file, versions: [largeVideoVersion])
+        let docx = DriveItem(name: "memo.docx", kind: .file, versions: [smallVersion])
+        let archive = DriveItem(name: "backup.\(DriveArchive.fileExtension)", kind: .file, versions: [smallVersion])
+        let svg = DriveItem(name: "vector.svg", kind: .file, versions: [smallVersion])
+
+        // Cloud drives (local: false) support raster images and PDFs up to 16 MiB only.
+        #expect(DriveThumbnails.supports(photo, local: false))
+        #expect(DriveThumbnails.supports(pdf, local: false))
+        #expect(!DriveThumbnails.supports(largePDF, local: false))
+        #expect(!DriveThumbnails.supports(video, local: false))
+        #expect(!DriveThumbnails.supports(docx, local: false))
+        #expect(!DriveThumbnails.supports(archive, local: false))
+        #expect(!DriveThumbnails.supports(svg, local: false))
+
+        // Local and offline-synced drives (local: true) also support PDFs, videos, and rich documents.
+        #expect(DriveThumbnails.supports(photo, local: true))
+        #expect(DriveThumbnails.supports(pdf, local: true))
+        #expect(DriveThumbnails.supports(largePDF, local: true))
+        #expect(DriveThumbnails.supports(video, local: true))
+        #expect(DriveThumbnails.supports(docx, local: true))
+        #expect(!DriveThumbnails.supports(archive, local: true))
+        #expect(!DriveThumbnails.supports(svg, local: true))
+    }
+
+    @Test func thumbnailsRenderPDFInMemoryAndEnforceBoundedConcurrencyAndDeduplication() async throws {
+        // Generate a tiny valid 1-page PDF in memory.
+        let pdfData = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 400, height: 200)
+        let consumer = try #require(CGDataConsumer(data: pdfData as CFMutableData))
+        let pdfContext = try #require(CGContext(consumer: consumer, mediaBox: &mediaBox, nil))
+        pdfContext.beginPDFPage(nil)
+        pdfContext.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1))
+        pdfContext.fill(CGRect(x: 20, y: 20, width: 360, height: 160))
+        pdfContext.endPDFPage()
+        pdfContext.closePDF()
+        let bytes = pdfData as Data
+
+        let renderedPDF = DriveThumbnails.renderPDFThumbnail(from: bytes, maxPixelSize: 320)
+        #expect(renderedPDF?.width == 320)
+        #expect(renderedPDF?.height == 160)
+
+        actor CountingReadable: DriveReadable {
+            let blocksByKey: [String: Data]
+            private(set) var activeReads = 0
+            private(set) var maxActiveReads = 0
+            private(set) var totalReads = 0
+
+            init(_ bytes: Data) {
+                let key = DriveFormat.digest(bytes)
+                self.blocksByKey = [key: bytes]
+            }
+
+            func get(_ block: DriveBlock) async throws -> Data {
+                activeReads += 1
+                totalReads += 1
+                maxActiveReads = max(maxActiveReads, activeReads)
+                defer { activeReads -= 1 }
+                try await Task.sleep(for: .milliseconds(30))
+                try Task.checkCancellation()
+                guard let data = blocksByKey[block.key] else { throw DriveError.invalidBlock }
+                return data
+            }
+        }
+
+        let key = DriveFormat.digest(bytes)
+        let readable = CountingReadable(bytes)
+        let loader = DriveThumbnails(maxConcurrentFetches: 2)
+
+        // Concurrent requests for the same version deduplicate to a single read.
+        let sharedVersion = DriveVersion(size: Int64(bytes.count), blocks: [key])
+        async let first = loader.image(version: sharedVersion, fileExtension: "pdf", from: readable, local: false)
+        async let second = loader.image(version: sharedVersion, fileExtension: "pdf", from: readable, local: false)
+        let (img1, img2) = try await (first, second)
+        #expect(img1 != nil && img2 != nil)
+        #expect(await readable.totalReads == 1)
+
+        // Distinct versions never exceed maxConcurrentFetches.
+        let versions = (0..<6).map { _ in DriveVersion(size: Int64(bytes.count), blocks: [key]) }
+        try await withThrowingTaskGroup(of: CGImage?.self) { group in
+            for version in versions {
+                group.addTask {
+                    try await loader.image(version: version, fileExtension: "pdf", from: readable, local: false)
+                }
+            }
+            for try await image in group {
+                #expect(image != nil)
+            }
+        }
+        #expect(await readable.maxActiveReads <= 2)
+    }
+
     @MainActor @Test func duplicateInRecentAndStarredSavesOneRevisionPerSelection() async throws {
         let directory = try DriveTestDirectory()
         defer { directory.cleanUp() }

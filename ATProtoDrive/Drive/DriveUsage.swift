@@ -497,7 +497,7 @@ struct DriveStorageLensView: View {
             Spacer(minLength: 12)
 
             HStack(spacing: 6) {
-                if !item.isFolder && !isTrashed {
+                if model.canQuickLook(item) {
                     Button {
                         model.selection = [item.id]
                         model.quickLook(item)

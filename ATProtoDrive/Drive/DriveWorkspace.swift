@@ -206,7 +206,7 @@ struct DriveWorkspace: View {
                 }
                 clearTransientVaultBuffers()
                 model.clearPreview()
-                if model.busy == "Preparing preview" { model.cancel() }
+                model.cancelPreview()
             }
             .confirmsDeletion(model, active: model.dialog == nil && !model.isShowingStorageLens)
             .sheet(item: $model.dialog) { dialog in
@@ -239,12 +239,14 @@ struct DriveWorkspace: View {
                 guard canGoUp, let child = model.enclosingFolderChild else { return }
                 navigate(child.parent, selecting: child.id)
             }
-            .quickLookPreview($model.popOutPreview)
+            .quickLookPreview($model.popOutPreview, in: model.popOutPreviewItems)
             .onChange(of: model.selection) { _, _ in
                 guard case .quickPreview(let current) = model.stage,
                       let selected = model.selected,
                       selected.id != current.id else { return }
-                model.openInlinePreview(for: selected)
+                if selected.isFolder || selected.fileExtension == DriveArchive.fileExtension || model.canQuickLook(selected) {
+                    model.openInlinePreview(for: selected)
+                }
             }
             .onChange(of: model.hasActiveEditorStage) { _, active in
                 if !active { Task { await model.refreshIfNeeded() } }
@@ -1150,6 +1152,11 @@ struct DriveWorkspace: View {
             return
         }
         model.selection = [item.id]
+        if !item.isFolder && item.fileExtension == DriveArchive.fileExtension {
+            model.dialog = .openBackup(item)
+            return
+        }
+        guard model.canQuickLook(item) else { return }
         model.quickLook(item)
     }
 
@@ -1168,13 +1175,18 @@ struct DriveWorkspace: View {
     private func applyRailSelect(_ item: DriveItem) {
         model.selection = [item.id]
         if case .quickPreview = model.stage {
-            model.openInlinePreview(for: item)
+            if item.isFolder || item.fileExtension == DriveArchive.fileExtension || model.canQuickLook(item) {
+                model.openInlinePreview(for: item)
+            }
         } else if case .document = model.stage {
             guard !item.isFolder else { return }
-            if item.fileExtension == DriveArchive.fileExtension { return }
+            if item.fileExtension == DriveArchive.fileExtension {
+                model.dialog = .openBackup(item)
+                return
+            }
             if item.canEditText {
                 model.edit(item)
-            } else {
+            } else if model.canQuickLook(item) {
                 model.openInlinePreview(for: item)
             }
         }

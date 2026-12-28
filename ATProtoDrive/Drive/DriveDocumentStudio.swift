@@ -512,7 +512,7 @@ struct DriveDocumentStudio: View {
             studioFooter
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .disabled(model.busy != nil && model.busy != "Preparing preview")
+        .disabled(model.busy != nil)
         .focusedSceneValue(\.driveTextDraft, draft)
         .onAppear {
             if !model.readOnly {

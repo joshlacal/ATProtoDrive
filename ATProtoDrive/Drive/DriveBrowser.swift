@@ -195,6 +195,24 @@ struct DriveInlineRename: Equatable {
     let itemID: UUID
     let surface: DriveInlineRenameSurface
 }
+
+enum DrivePreviewState: Equatable, Sendable {
+    case idle
+    case loading(itemID: UUID?, bytesCompleted: Int64, totalBytes: Int64?)
+    case ready(URL)
+    case failed(String)
+
+    var isLoading: Bool {
+        if case .loading = self { return true }
+        return false
+    }
+
+    var readyURL: URL? {
+        if case .ready(let url) = self { return url }
+        return nil
+    }
+}
+
 @MainActor @Observable
 final class DriveBrowser {
     let windowID = UUID()
@@ -212,6 +230,9 @@ final class DriveBrowser {
     var storage: any DriveStorage {
         if let replica, offlineStatus != nil { return replica }
         return source
+    }
+    var hasLocalContent: Bool {
+        storage is DiskDriveStorage || offlineStatus != nil
     }
     let library: DriveLibrary
     let account: AccountStore.Account?
@@ -305,12 +326,26 @@ final class DriveBrowser {
     @ObservationIgnored private var usageTask: Task<Void, Never>?
     var stage: DriveWorkspaceStage?
     var popOutPreview: URL?
+    var popOutPreviewItems: [URL] = []
     var movePopoverPresented = false
+    var previewState: DrivePreviewState = .idle
+    var isPreparingPreview: Bool { previewState.isLoading }
     var preview: URL?
     private(set) var previewDirectory: URL?
-    @ObservationIgnored private var preparingPreview = false
+    private struct CachedPreview {
+        let versionID: UUID
+        let file: URL
+        let directory: URL
+    }
+    private static let maxCachedPreviews = 24
+    private static let maxLocalPopOutPrewarmItems = 20
+    private static let maxLocalPopOutItemBytes: Int64 = 16 * 1024 * 1024
     @ObservationIgnored private var pendingPreview: (item: DriveItem, request: UUID)?
+    @ObservationIgnored private var previewRequestID: UUID?
+    @ObservationIgnored private var previewTask: Task<Void, Never>?
     @ObservationIgnored private var previewRead: Task<URL, Error>?
+    @ObservationIgnored private var cachedPreviews: [UUID: CachedPreview] = [:]
+    @ObservationIgnored private var cachedPreviewOrder: [UUID] = []
     var hasActiveEditorStage: Bool { stage?.draft != nil }
     var job: UUID?
     @ObservationIgnored private var task: Task<Void, Never>?
@@ -697,7 +732,7 @@ final class DriveBrowser {
         notice = nil
         defer { busy = nil }
 
-        invalidateQuickLook()
+        clearPreview()
 
         let owner = account?.id
         let teamSpaceURI = teamDrive?.spaceURI
@@ -820,9 +855,20 @@ final class DriveBrowser {
     }
 
     func cancel() {
-        previewRead?.cancel()
         task?.cancel()
         if let job { queue.cancel(jobID: job) }
+    }
+
+    func cancelPreview() {
+        pendingPreview = nil
+        previewRequestID = nil
+        previewRead?.cancel()
+        previewRead = nil
+        previewTask?.cancel()
+        previewTask = nil
+        if previewState.isLoading {
+            previewState = .idle
+        }
     }
 
     static func describe(_ error: any Error) -> String {
@@ -1439,16 +1485,25 @@ final class DriveBrowser {
         }
     }
 
+    /// Centralized Quick Look eligibility guard excluding folders, trashed items,
+    /// and encrypted `.atdlock` backup archives.
+    func canQuickLook(_ item: DriveItem) -> Bool {
+        let allowed = isShowingStorageLens ? !catalog.isTrashed(item) : query.section != .trash
+        return allowed
+            && !item.isFolder
+            && item.trashedAt == nil
+            && !catalog.isTrashed(item)
+            && item.fileExtension != DriveArchive.fileExtension
+    }
+
     /// A second Space toggles the same preview off, even before the first read starts.
     /// Selection changes cancel only the preview read, never an import or another job.
     @discardableResult
     func quickLook(_ item: DriveItem) -> Bool {
-        let allowed = isShowingStorageLens ? !catalog.isTrashed(item) : query.section != .trash
-        guard !item.isFolder, selected == item, allowed, dialog == nil,
-              busy == nil || preparingPreview else { return false }
-        if preview != nil || pendingPreview != nil {
-            invalidateQuickLook()
+        guard canQuickLook(item), selected == item, dialog == nil, busy == nil else { return false }
+        if preview != nil || pendingPreview != nil || previewState.isLoading {
             if stage?.isQuickPreview == true { stage = nil }
+            clearPreview()
             return true
         }
         return startInlinePreview(for: item)
@@ -1458,101 +1513,381 @@ final class DriveBrowser {
     func openInlinePreview(for item: DriveItem) {
         let allowed = isShowingStorageLens ? !catalog.isTrashed(item) : query.section != .trash
         guard allowed, dialog == nil else { return }
-        if item.isFolder {
+        if item.isFolder || item.fileExtension == DriveArchive.fileExtension {
             invalidateQuickLook()
             stage = .quickPreview(item)
             return
         }
-        guard busy == nil || preparingPreview else { return }
+        guard canQuickLook(item) else { return }
         _ = startInlinePreview(for: item)
     }
 
     @discardableResult
     private func startInlinePreview(for item: DriveItem) -> Bool {
+        guard canQuickLook(item) else { return false }
         if let version = item.current, version.size > DriveFormat.maximumQuickLookBytes {
+            cancelPreview()
+            preview = nil
+            previewDirectory = nil
+            previewState = .failed(DriveError.previewTooLarge.localizedDescription)
             problem = DriveError.previewTooLarge.localizedDescription
             return false
         }
+
         stage = .quickPreview(item)
-        if previewDirectory != nil { clearPreview() }
-        pendingPreview = (item, UUID())
-        guard !preparingPreview else { return true }
-        preparingPreview = true
-        run("Preparing preview") {
-            defer {
-                self.pendingPreview = nil
-                self.preparingPreview = false
-            }
-            while let next = self.pendingPreview {
+        previewRead?.cancel()
+        previewRead = nil
+        previewTask?.cancel()
+        previewTask = nil
+
+        if let expectedVersionID = item.current?.id,
+           let cached = cachedPreviews[item.id],
+           cached.versionID == expectedVersionID,
+           FileManager.default.fileExists(atPath: cached.file.path) {
+            touchCachedPreview(item.id)
+            pendingPreview = nil
+            previewRequestID = nil
+            previewDirectory = cached.directory
+            preview = cached.file
+            previewState = .ready(cached.file)
+            popOutPreviewItems = orderedPopOutPreviewItems(including: cached.file)
+            return true
+        }
+
+        preview = nil
+        previewDirectory = nil
+        popOutPreview = nil
+
+        let request = UUID()
+        pendingPreview = (item, request)
+        previewRequestID = request
+        previewState = .loading(itemID: item.id, bytesCompleted: 0, totalBytes: item.current?.size)
+
+        let snapshot = catalog
+        let source = storage
+        let expectedVersionID = item.current?.id
+
+        previewTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ATD-preview-\(UUID().uuidString)")
+            let read = Task<URL, Error> {
                 try Task.checkCancellation()
-                let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-preview-\(UUID().uuidString)")
-                let snapshot = self.catalog, source = self.storage
-                let read = Task {
-                    try Task.checkCancellation()
-                    let subset = try snapshot.projection(of: [next.item.id])
-                    if subset.byteCount > DriveFormat.maximumQuickLookBytes {
-                        throw DriveError.previewTooLarge
+                let subset = try snapshot.projection(of: [item.id])
+                if subset.byteCount > DriveFormat.maximumQuickLookBytes {
+                    throw DriveError.previewTooLarge
+                }
+                _ = try subset.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
+                try DiskDriveStorage.makePrivateDirectory(directory)
+                return try await DriveFiles.export(
+                    subset,
+                    from: source,
+                    to: directory,
+                    maximumExpandedBytes: DriveFormat.maximumQuickLookBytes,
+                    progress: { completed, total in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.previewRequestID == request else { return }
+                            self.previewState = .loading(
+                                itemID: item.id,
+                                bytesCompleted: completed,
+                                totalBytes: total
+                            )
+                        }
                     }
-                    _ = try subset.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
-                    try DiskDriveStorage.makePrivateDirectory(directory)
-                    return try await DriveFiles.export(
-                        subset,
-                        from: source,
-                        to: directory,
-                        maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
+                )
+            }
+            self.previewRead = read
+            let result = await read.result
+            if self.previewRequestID == request {
+                self.previewRead = nil
+            }
+            // Until published, the temporary directory belongs only to this read.
+            defer {
+                if self.previewDirectory != directory && !self.isCachedPreviewDirectory(directory) {
+                    try? FileManager.default.removeItem(at: directory)
+                }
+            }
+            // Even A -> B -> A must discard the first A, including its errors.
+            guard self.previewRequestID == request, !Task.isCancelled else { return }
+            self.pendingPreview = nil
+            self.previewRequestID = nil
+            self.previewTask = nil
+            guard self.selected == item, self.dialog == nil else {
+                self.previewState = .idle
+                return
+            }
+            switch result {
+            case .success(let file):
+                if let expectedVersionID {
+                    self.storeCachedPreview(
+                        itemID: item.id,
+                        versionID: expectedVersionID,
+                        file: file,
+                        directory: directory
                     )
                 }
-                self.previewRead = read
-                let result = await read.result
-                self.previewRead = nil
-                // Until published, the temporary directory belongs only to this read.
-                defer {
-                    if self.previewDirectory != directory { try? FileManager.default.removeItem(at: directory) }
-                }
-                try Task.checkCancellation()
-                // Even A → B → A must discard the first A, including its errors.
-                guard self.pendingPreview?.request == next.request else { continue }
-                guard self.selected == next.item, self.dialog == nil else { return }
-                let file = try result.get()
                 self.previewDirectory = directory
                 self.preview = file
-                return
+                self.previewState = .ready(file)
+                self.popOutPreviewItems = self.orderedPopOutPreviewItems(including: file)
+            case .failure(let error):
+                if error is CancellationError {
+                    self.previewState = .idle
+                } else {
+                    self.previewState = .failed(Self.describe(error))
+                }
             }
         }
         return true
     }
 
+    func orderedPopOutPreviewItems(including currentURL: URL? = nil) -> [URL] {
+        var urls: [URL] = []
+        var seen = Set<URL>()
+        for item in visible where canQuickLook(item) {
+            guard let versionID = item.current?.id,
+                  let cached = cachedPreviews[item.id],
+                  cached.versionID == versionID,
+                  FileManager.default.fileExists(atPath: cached.file.path) else { continue }
+            if seen.insert(cached.file).inserted {
+                urls.append(cached.file)
+            }
+        }
+        if let currentURL, seen.insert(currentURL).inserted {
+            urls.append(currentURL)
+        }
+        return urls
+    }
+
+    /// Populates `popOutPreviewItems` with ordered ready local and cached preview URLs
+    /// from `visible` and presents system Quick Look on the active preview.
+    func preparePopOutPreview() async {
+        guard let currentURL = preview else { return }
+        if hasLocalContent {
+            let snapshot = catalog
+            let source = storage
+            let candidates = visible.filter { item in
+                guard canQuickLook(item),
+                      let version = item.current,
+                      version.size <= Self.maxLocalPopOutItemBytes else { return false }
+                if let cached = cachedPreviews[item.id],
+                   cached.versionID == version.id,
+                   FileManager.default.fileExists(atPath: cached.file.path) {
+                    return false
+                }
+                return true
+            }.prefix(Self.maxLocalPopOutPrewarmItems)
+
+            for item in candidates {
+                guard !Task.isCancelled, self.preview == currentURL, let versionID = item.current?.id else { break }
+                let directory = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("ATD-preview-\(UUID().uuidString)")
+                do {
+                    let subset = try snapshot.projection(of: [item.id])
+                    guard subset.byteCount <= DriveFormat.maximumQuickLookBytes else { continue }
+                    _ = try subset.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
+                    try DiskDriveStorage.makePrivateDirectory(directory)
+                    let file = try await DriveFiles.export(
+                        subset,
+                        from: source,
+                        to: directory,
+                        maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
+                    )
+                    guard !Task.isCancelled, self.preview == currentURL else {
+                        try? FileManager.default.removeItem(at: directory)
+                        break
+                    }
+                    storeCachedPreview(itemID: item.id, versionID: versionID, file: file, directory: directory)
+                } catch {
+                    try? FileManager.default.removeItem(at: directory)
+                }
+            }
+        }
+        guard !Task.isCancelled, self.preview == currentURL else { return }
+        popOutPreviewItems = orderedPopOutPreviewItems(including: currentURL)
+        popOutPreview = currentURL
+    }
+
     func closeStage() {
         stage = nil
-        popOutPreview = nil
-        invalidateQuickLook()
+        clearPreview()
     }
 
     private func invalidateQuickLook() {
         pendingPreview = nil
+        previewRequestID = nil
         previewRead?.cancel()
-        if previewDirectory != nil || preview != nil { clearPreview() }
+        previewRead = nil
+        previewTask?.cancel()
+        previewTask = nil
+        popOutPreview = nil
+        let previousDirectory = previewDirectory
+        preview = nil
+        previewDirectory = nil
+        previewState = .idle
+        if stage?.isQuickPreview == true {
+            pruneStaleCachedPreviews()
+            if let previousDirectory, !isCachedPreviewDirectory(previousDirectory) {
+                try? FileManager.default.removeItem(at: previousDirectory)
+            }
+        } else {
+            removeAllCachedPreviews()
+            if let previousDirectory {
+                try? FileManager.default.removeItem(at: previousDirectory)
+            }
+            popOutPreviewItems = []
+        }
     }
 
     func quickLookVersion(_ version: DriveVersion, named name: String, from readable: any DriveReadable) {
-        guard busy == nil else { return }
-        if previewDirectory != nil { clearPreview() }
-        run("Preparing preview") {
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-preview-\(UUID().uuidString)")
-            try DiskDriveStorage.makePrivateDirectory(directory)
-            var snapshot = DriveCatalog()
-            try snapshot.insert(DriveItem(parent: nil, name: name, kind: .file, date: version.date, versions: [version]))
-            let file = try await DriveFiles.export(snapshot, from: readable, to: directory)
-            self.previewDirectory = directory
-            self.preview = file
-            self.popOutPreview = file
+        guard (name as NSString).pathExtension.lowercased() != DriveArchive.fileExtension else { return }
+        if version.size > DriveFormat.maximumQuickLookBytes {
+            previewState = .failed(DriveError.previewTooLarge.localizedDescription)
+            problem = DriveError.previewTooLarge.localizedDescription
+            return
+        }
+        cancelPreview()
+        if let previousDirectory = previewDirectory, !isCachedPreviewDirectory(previousDirectory) {
+            try? FileManager.default.removeItem(at: previousDirectory)
+        }
+        preview = nil
+        previewDirectory = nil
+        popOutPreview = nil
+        problem = nil
+
+        let request = UUID()
+        previewRequestID = request
+        previewState = .loading(itemID: nil, bytesCompleted: 0, totalBytes: version.size)
+
+        previewTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let directory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("ATD-preview-\(UUID().uuidString)")
+            let read = Task<URL, Error> {
+                try Task.checkCancellation()
+                var snapshot = DriveCatalog()
+                try snapshot.insert(DriveItem(parent: nil, name: name, kind: .file, date: version.date, versions: [version]))
+                if snapshot.byteCount > DriveFormat.maximumQuickLookBytes {
+                    throw DriveError.previewTooLarge
+                }
+                _ = try snapshot.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
+                try DiskDriveStorage.makePrivateDirectory(directory)
+                return try await DriveFiles.export(
+                    snapshot,
+                    from: readable,
+                    to: directory,
+                    maximumExpandedBytes: DriveFormat.maximumQuickLookBytes,
+                    progress: { completed, total in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.previewRequestID == request else { return }
+                            self.previewState = .loading(
+                                itemID: nil,
+                                bytesCompleted: completed,
+                                totalBytes: total
+                            )
+                        }
+                    }
+                )
+            }
+            self.previewRead = read
+            let result = await read.result
+            if self.previewRequestID == request {
+                self.previewRead = nil
+            }
+            defer {
+                if self.previewDirectory != directory && !self.isCachedPreviewDirectory(directory) {
+                    try? FileManager.default.removeItem(at: directory)
+                }
+            }
+            guard self.previewRequestID == request, !Task.isCancelled else { return }
+            self.previewRequestID = nil
+            self.previewTask = nil
+            switch result {
+            case .success(let file):
+                self.previewDirectory = directory
+                self.preview = file
+                self.previewState = .ready(file)
+                self.popOutPreviewItems = [file]
+                self.popOutPreview = file
+            case .failure(let error):
+                if error is CancellationError {
+                    self.previewState = .idle
+                } else {
+                    let message = Self.describe(error)
+                    self.previewState = .failed(message)
+                    self.problem = message
+                }
+            }
         }
     }
 
     func clearPreview() {
+        pendingPreview = nil
+        previewRequestID = nil
+        previewRead?.cancel()
+        previewRead = nil
+        previewTask?.cancel()
+        previewTask = nil
         preview = nil
         popOutPreview = nil
-        if let previewDirectory { try? FileManager.default.removeItem(at: previewDirectory) }
+        popOutPreviewItems = []
+        previewState = .idle
+        let activeDir = previewDirectory
         previewDirectory = nil
+        removeAllCachedPreviews()
+        if let activeDir { try? FileManager.default.removeItem(at: activeDir) }
+    }
+
+    private func isCachedPreviewDirectory(_ directory: URL) -> Bool {
+        cachedPreviews.values.contains { $0.directory == directory }
+    }
+
+    private func touchCachedPreview(_ itemID: UUID) {
+        cachedPreviewOrder.removeAll { $0 == itemID }
+        cachedPreviewOrder.append(itemID)
+    }
+
+    private func storeCachedPreview(itemID: UUID, versionID: UUID, file: URL, directory: URL) {
+        if let existing = cachedPreviews[itemID], existing.directory != directory {
+            try? FileManager.default.removeItem(at: existing.directory)
+        }
+        cachedPreviews[itemID] = CachedPreview(versionID: versionID, file: file, directory: directory)
+        touchCachedPreview(itemID)
+        while cachedPreviewOrder.count > Self.maxCachedPreviews {
+            let evictedID = cachedPreviewOrder.removeFirst()
+            guard let evicted = cachedPreviews[evictedID] else { continue }
+            if evicted.directory == previewDirectory {
+                cachedPreviewOrder.append(evictedID)
+                break
+            }
+            cachedPreviews.removeValue(forKey: evictedID)
+            try? FileManager.default.removeItem(at: evicted.directory)
+        }
+    }
+
+    private func pruneStaleCachedPreviews() {
+        var staleIDs: [UUID] = []
+        for (id, entry) in cachedPreviews {
+            guard let item = catalog.items[id],
+                  canQuickLook(item),
+                  item.current?.id == entry.versionID else {
+                staleIDs.append(id)
+                continue
+            }
+        }
+        for id in staleIDs {
+            if let removed = cachedPreviews.removeValue(forKey: id) {
+                try? FileManager.default.removeItem(at: removed.directory)
+            }
+            cachedPreviewOrder.removeAll { $0 == id }
+        }
+    }
+
+    private func removeAllCachedPreviews() {
+        for entry in cachedPreviews.values {
+            try? FileManager.default.removeItem(at: entry.directory)
+        }
+        cachedPreviews.removeAll()
+        cachedPreviewOrder.removeAll()
     }
 }

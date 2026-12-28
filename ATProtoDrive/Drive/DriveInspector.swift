@@ -425,7 +425,7 @@ struct DriveItemDetails: View {
 
     @ViewBuilder
     private var previewStage: some View {
-        let supportsThumbnail = DriveThumbnails.supports(item) && (model.storage is DiskDriveStorage || model.offlineStatus != nil)
+        let supportsThumbnail = DriveThumbnails.supports(item, local: model.hasLocalContent)
         Button {
             if item.isFolder {
                 openFolder(item)
@@ -452,7 +452,7 @@ struct DriveItemDetails: View {
             )
         }
         .buttonStyle(.plain)
-        .help(item.isFolder ? "Open folder" : "Open inline preview")
+        .help(item.isFolder ? "Open folder" : item.fileExtension == DriveArchive.fileExtension ? "Verify or restore backup" : "Open inline preview")
     }
 
     @ViewBuilder
