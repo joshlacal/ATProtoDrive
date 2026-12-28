@@ -2266,7 +2266,10 @@ public struct BackupService: Sendable {
         var missingComponents: [String] = []
         var current = standardized
         while !fm.fileExists(atPath: current.path) {
-            let parent = current.deletingLastPathComponent()
+            if current.path == "/" || current.path.isEmpty {
+                return standardized
+            }
+            let parent = current.deletingLastPathComponent().standardizedFileURL
             if parent.path == current.path {
                 return standardized
             }
@@ -2331,8 +2334,8 @@ public struct BackupService: Sendable {
         let sourceID = FileIdentity(dev: sourceStat.st_dev, ino: sourceStat.st_ino)
         var sourceAndAncestors: Set<FileIdentity> = [sourceID]
         var cursor = canonicalSource
-        while true {
-            let parent = cursor.deletingLastPathComponent()
+        while cursor.path != "/" && !cursor.path.isEmpty {
+            let parent = cursor.deletingLastPathComponent().standardizedFileURL
             if parent.path == cursor.path { break }
             var parentStat = stat()
             if stat(parent.path, &parentStat) == 0 {
@@ -2352,8 +2355,8 @@ public struct BackupService: Sendable {
         }
 
         var destCursor = standardizedDest
-        while true {
-            let parent = destCursor.deletingLastPathComponent()
+        while destCursor.path != "/" && !destCursor.path.isEmpty {
+            let parent = destCursor.deletingLastPathComponent().standardizedFileURL
             if parent.path == destCursor.path { break }
             var parentStat = stat()
             if stat(parent.path, &parentStat) == 0 {
