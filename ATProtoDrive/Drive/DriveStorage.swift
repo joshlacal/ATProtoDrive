@@ -333,34 +333,54 @@ actor DiskDriveStorage: DriveBlockStorage {
         (try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)) != nil
     }
 
+    private static let removingPrefix = ".removing-"
+
+    private func modified(_ url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    }
+
+    private func removeBlockIfOlder(named name: String, storedBefore date: Date) throws -> Int64 {
+        let url = objects.appendingPathComponent(name)
+        guard let age = modified(url), age < date else { return 0 }
+        // Another process may store the same block right now. Once it is set aside, that process either has made
+        // it new, which shows here, or finds nothing and writes it again.
+        let aside = objects.appendingPathComponent(Self.removingPrefix + name)
+        guard rename(url.path, aside.path) == 0 else { return 0 }
+        if let age = modified(aside), age >= date {
+            if renamex_np(aside.path, url.path, UInt32(RENAME_EXCL)) != 0 { try? FileManager.default.removeItem(at: aside) }
+            return 0
+        }
+        let size = (try? FileManager.default.attributesOfItem(atPath: aside.path))?[.size] as? Int64 ?? 0
+        try FileManager.default.removeItem(at: aside)
+        return size
+    }
+
     /// Removes blocks last stored before `date`. Returns how many bytes that freed.
     func removeBlocks(except needed: Set<String>, storedBefore date: Date) throws -> Int64 {
         guard FileManager.default.fileExists(atPath: objects.path) else { return 0 }
-        func modified(_ url: URL) -> Date? {
-            (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-        }
-        let prefix = ".removing-"
         var freed: Int64 = 0
         for name in try FileManager.default.contentsOfDirectory(atPath: objects.path) {
             try Task.checkCancellation()
             let url = objects.appendingPathComponent(name)
-            if name.hasPrefix(prefix) {
+            if name.hasPrefix(Self.removingPrefix) {
                 // Left by an interruption.
                 if let age = modified(url), age < date { try? FileManager.default.removeItem(at: url) }
                 continue
             }
-            guard DriveFormat.isDigest(name), !needed.contains(name), let age = modified(url), age < date else { continue }
-            // Another process may store the same block right now. Once it is set aside, that process either has made
-            // it new, which shows here, or finds nothing and writes it again.
-            let aside = objects.appendingPathComponent(prefix + name)
-            guard rename(url.path, aside.path) == 0 else { continue }
-            if let age = modified(aside), age >= date {
-                if renamex_np(aside.path, url.path, UInt32(RENAME_EXCL)) != 0 { try? FileManager.default.removeItem(at: aside) }
-                continue
-            }
-            let size = (try? FileManager.default.attributesOfItem(atPath: aside.path))?[.size] as? Int64 ?? 0
-            try FileManager.default.removeItem(at: aside)
-            freed += size
+            guard DriveFormat.isDigest(name), !needed.contains(name) else { continue }
+            freed += try removeBlockIfOlder(named: name, storedBefore: date)
+        }
+        return freed
+    }
+
+    /// Removes only blocks in `candidates` (excluding `needed`) last stored before `date`.
+    /// Leaves unrelated or recently staged blocks untouched. Returns how many bytes that freed.
+    func removeBlocks(_ candidates: Set<String>, except needed: Set<String>, storedBefore date: Date) throws -> Int64 {
+        guard !candidates.isEmpty, FileManager.default.fileExists(atPath: objects.path) else { return 0 }
+        var freed: Int64 = 0
+        for name in candidates where DriveFormat.isDigest(name) && !needed.contains(name) {
+            try Task.checkCancellation()
+            freed += try removeBlockIfOlder(named: name, storedBefore: date)
         }
         return freed
     }

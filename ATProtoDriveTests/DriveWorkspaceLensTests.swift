@@ -214,4 +214,169 @@ struct DriveWorkspaceLensTests {
         #expect(afterPinMixed.contains(zeroInMixedID))
         #expect(!afterPinMixed.contains(uncachedRootID))
     }
+
+    @Test func evictItemPreservesUnrelatedRecentlyStagedBytesAndHonorsStagingGracePeriod() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let host = DriveV3FakeHost()
+        let owner = "did:plc:evict-staged"
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let desk = try DriveV3Desk(host, in: folder.root, code: code)
+        let storage = try desk.storage()
+        _ = try await storage.create(recoveryCode: code)
+
+        let payload = Data("evictable synced payload".utf8)
+        let added = try await DriveFiles.text("evictable synced payload", named: "EvictMe.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let itemID = try #require(added.selection.first)
+
+        let replicaRoot = folder.root.appending(path: "Offline")
+        let replica = DriveReplica(root: replicaRoot, account: owner)
+        _ = try await replica.sync(with: storage, owner: owner, enable: true)
+
+        let catalog = try await replica.load()
+        let item = try #require(catalog.items[itemID])
+        let version = try #require(item.current)
+        let evictedKey = try #require(try await replica.blocks(of: version).first)
+
+        // Backdate the synced file's block past the 24h staging grace period so it is eligible for immediate removal.
+        let replicaDir = replicaRoot.appending(path: DriveFormat.digest(Data(owner.utf8)), directoryHint: .isDirectory)
+        let objectsDir = replicaDir.appending(path: "Objects", directoryHint: .isDirectory)
+        let day: TimeInterval = 24 * 60 * 60
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date() - 2 * day],
+            ofItemAtPath: objectsDir.appending(path: evictedKey).path
+        )
+
+        // Finder stages an unrelated block right before committing a new file (not yet referenced by any list).
+        let stagedBytes = Data("finder staged uncommitted bytes".utf8)
+        let stagedKey = try await replica.store(stagedBytes)
+        // Also stage an older unrelated block to verify eviction stays scoped to the selected version's blocks.
+        let olderUnrelatedBytes = Data("older unrelated block".utf8)
+        let olderUnrelatedKey = try await replica.store(olderUnrelatedBytes)
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date() - 3 * day],
+            ofItemAtPath: objectsDir.appending(path: olderUnrelatedKey).path
+        )
+
+        let freed = try await replica.evictItem(item, in: catalog, now: Date())
+        #expect(freed == Int64(payload.count))
+        #expect(await !replica.contains(version))
+        #expect(await !replica.holds(evictedKey))
+        #expect(await replica.holds(stagedKey))
+        #expect(await replica.holds(olderUnrelatedKey))
+
+        // Re-pin the file and verify a freshly stored block is NOT deleted within the staging grace period.
+        try await replica.pinItem(item, in: catalog, from: storage)
+        #expect(await replica.holds(evictedKey))
+        let freedWithinGrace = try await replica.evictItem(item, in: catalog, now: Date())
+        #expect(freedWithinGrace == 0)
+        #expect(await !replica.contains(version))
+        #expect(await replica.holds(evictedKey))
+        #expect(await replica.holds(stagedKey))
+    }
+
+    @Test func evictItemStopsBeforeDeletionWhenRemainingListIsDamaged() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let host = DriveV3FakeHost()
+        let owner = "did:plc:evict-damaged"
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let desk = try DriveV3Desk(host, in: folder.root, code: code)
+        let storage = try desk.storage()
+        _ = try await storage.create(recoveryCode: code)
+
+        let first = try await DriveFiles.text("first file payload", named: "First.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let firstID = try #require(first.selection.first)
+        let second = try await DriveFiles.text("second file payload", named: "Second.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let secondID = try #require(second.selection.first)
+
+        let replicaRoot = folder.root.appending(path: "Offline")
+        let replica = DriveReplica(root: replicaRoot, account: owner)
+        _ = try await replica.sync(with: storage, owner: owner, enable: true)
+
+        let catalog = try await replica.load()
+        let firstItem = try #require(catalog.items[firstID])
+        let firstVersion = try #require(firstItem.current)
+        let secondVersion = try #require(catalog.items[secondID]?.current)
+        let firstKey = try #require(try await replica.blocks(of: firstVersion).first)
+        let secondKey = try #require(try await replica.blocks(of: secondVersion).first)
+
+        // Corrupt the remaining list for Second.txt.
+        let replicaDir = replicaRoot.appending(path: DriveFormat.digest(Data(owner.utf8)), directoryHint: .isDirectory)
+        let listsDir = replicaDir.appending(path: "Lists", directoryHint: .isDirectory)
+        try Data("[".utf8).write(to: listsDir.appending(path: "\(secondVersion.id.uuidString).json"))
+
+        // Even well past the staging grace period, eviction must stop before deleting any list or block.
+        let day: TimeInterval = 24 * 60 * 60
+        let freed = try await replica.evictItem(firstItem, in: catalog, now: Date() + 2 * day)
+        #expect(freed == 0)
+        #expect(await replica.contains(firstVersion))
+        #expect(await replica.holds(firstKey))
+        #expect(await replica.holds(secondKey))
+        #expect(try await replica.verifyOfflineFiles(with: storage, owner: owner) == 1)
+    }
+
+    @Test func evictItemPreservesSourceListForPendingDuplicateRelyingOnOriginal() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let host = DriveV3FakeHost()
+        let owner = "did:plc:evict-duplicate"
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let desk = try DriveV3Desk(host, in: folder.root, code: code)
+        let storage = try desk.storage()
+        _ = try await storage.create(recoveryCode: code)
+
+        let copySourceAdded = try await DriveFiles.text("copyOf source payload", named: "OriginalCopyRef.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let copySourceID = try #require(copySourceAdded.selection.first)
+        let sharedSourceAdded = try await DriveFiles.text("shared version payload", named: "OriginalShared.txt", parent: nil, catalog: storage.load(), storage: storage)
+        let sharedSourceID = try #require(sharedSourceAdded.selection.first)
+
+        let replicaRoot = folder.root.appending(path: "Offline")
+        let replica = DriveReplica(root: replicaRoot, account: owner)
+        let syncedCatalog = try await replica.sync(with: storage, owner: owner, enable: true).catalog
+        let copySourceVersion = try #require(syncedCatalog.items[copySourceID]?.current)
+        let sharedSourceVersion = try #require(syncedCatalog.items[sharedSourceID]?.current)
+        let copySourceKey = try #require(try await replica.blocks(of: copySourceVersion).first)
+        let sharedSourceKey = try #require(try await replica.blocks(of: sharedSourceVersion).first)
+
+        // Create two independent pending duplicates offline:
+        // 1) `CopyRef.txt` relies strictly on `OriginalCopyRef.txt`'s list via `copyOf` (no own list file).
+        // 2) A `duplicateBesideOriginals` copy shares `OriginalShared.txt`'s `version.id`.
+        var draft = syncedCatalog
+        let copyVersion = DriveVersion(size: copySourceVersion.size, blocks: nil, copyOf: copySourceVersion.id)
+        let copyItem = DriveItem(parent: nil, name: "CopyRef.txt", kind: .file, versions: [copyVersion])
+        try draft.insert(copyItem)
+        let sharedDuplicateIDs = try draft.duplicateBesideOriginals([sharedSourceID])
+        let sharedDuplicateID = try #require(sharedDuplicateIDs.first)
+
+        try await replica.commit(draft.atRevision(syncedCatalog.revision).nextRevision(), replacing: syncedCatalog.revision, waitForLock: nil)
+        let pendingCatalog = try await replica.load()
+
+        let replicaDir = replicaRoot.appending(path: DriveFormat.digest(Data(owner.utf8)), directoryHint: .isDirectory)
+        let listsDir = replicaDir.appending(path: "Lists", directoryHint: .isDirectory)
+        let savedCopyRef = try #require(pendingCatalog.items[copyItem.id]?.current)
+        let savedSharedDuplicate = try #require(pendingCatalog.items[sharedDuplicateID]?.current)
+        #expect(!FileManager.default.fileExists(atPath: listsDir.appending(path: "\(savedCopyRef.id.uuidString).json").path))
+        #expect(FileManager.default.fileExists(atPath: listsDir.appending(path: "\(copySourceVersion.id.uuidString).json").path))
+
+        let copySourceItem = try #require(pendingCatalog.items[copySourceID])
+        let sharedSourceItem = try #require(pendingCatalog.items[sharedSourceID])
+        let day: TimeInterval = 24 * 60 * 60
+
+        // Evicting either original must preserve its source list and block while the pending duplicate relies on it.
+        #expect(try await replica.evictItem(copySourceItem, in: pendingCatalog, now: Date() + 2 * day) == 0)
+        #expect(try await replica.evictItem(sharedSourceItem, in: pendingCatalog, now: Date() + 2 * day) == 0)
+        #expect(await replica.holds(copySourceKey))
+        #expect(await replica.holds(sharedSourceKey))
+        #expect(await replica.contains(savedCopyRef))
+        #expect(await replica.contains(savedSharedDuplicate))
+        #expect(try await DriveFiles.read(savedCopyRef, from: replica, maximum: 128) == Data("copyOf source payload".utf8))
+        #expect(try await DriveFiles.read(savedSharedDuplicate, from: replica, maximum: 128) == Data("shared version payload".utf8))
+
+        // Syncing still uploads both pending duplicates cleanly with no dropped files.
+        let afterSync = try await replica.sync(with: storage, owner: owner)
+        #expect(afterSync.dropped.isEmpty)
+        #expect(afterSync.catalog.items[copyItem.id] != nil)
+        #expect(afterSync.catalog.items[sharedDuplicateID] != nil)
+    }
 }
