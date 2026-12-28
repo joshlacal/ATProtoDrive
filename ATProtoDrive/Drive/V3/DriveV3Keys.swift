@@ -24,7 +24,7 @@ struct DriveV3Keys: Sendable {
         DriveV3Keys(SymmetricKey(size: .bits256), space: space)
     }
 
-    private init(_ drive: SymmetricKey, space: String) {
+    fileprivate init(_ drive: SymmetricKey, space: String) {
         func derive(_ purpose: String) -> SymmetricKey {
             HKDF<SHA256>.deriveKey(
                 inputKeyMaterial: drive, info: Data("blue.catbird.drive.v3|key|\(purpose)".utf8), outputByteCount: 32
@@ -100,8 +100,10 @@ struct DriveV3Keys: Sendable {
     func vault(recoveryCode: String) throws -> DriveV3Vault {
         let salt = try DriveSpaceCipher.generateSalt()
         let wrapping = try DriveV3Cipher.wrappingKey(recoveryCode: recoveryCode, salt: salt, space: space)
-        let sealed = try drive.withUnsafeBytes {
-            try DriveV3Cipher.run(open: false, Data($0), key: wrapping, aad: DriveV3Vault.aad(space))
+        var plain = drive.withUnsafeBytes { Array($0) }
+        defer { DriveV3Cipher.clear(&plain) }
+        let sealed = try plain.withUnsafeBytes { plainBytes in
+            try DriveV3Cipher.run(open: false, plainBytes, key: wrapping, aad: DriveV3Vault.aad(space))
         }
         return DriveV3Vault(salt: salt, sealed: sealed)
     }
@@ -130,10 +132,12 @@ struct DriveV3Vault: Equatable, Sendable {
 
     func open(space: String, recoveryCode: String) throws -> DriveV3Keys {
         let wrapping = try DriveV3Cipher.wrappingKey(recoveryCode: recoveryCode, salt: salt, space: space)
-        guard let drive = try? DriveV3Cipher.run(open: true, sealed, key: wrapping, aad: Self.aad(space)) else {
+        guard var drive = try? DriveV3Cipher.runBytes(open: true, sealed, key: wrapping, aad: Self.aad(space)) else {
             throw DriveError.invalidCode
         }
-        return try DriveV3Keys(drive: drive, space: space)
+        defer { DriveV3Cipher.clear(&drive) }
+        guard drive.count == 32 else { throw DriveError.invalidData }
+        return DriveV3Keys(SymmetricKey(data: drive), space: space)
     }
 
     func toRecord() -> ATProtocolUnknown {
@@ -159,11 +163,20 @@ struct DriveV3Vault: Equatable, Sendable {
 /// A run of blocks stored as one blob. Its encryption names no Space or account, so it can move between them.
 enum DriveV3Part {
     static func seal(_ plain: Data, key: Data) throws -> Data {
-        try DriveV3Cipher.run(open: false, plain, key: SymmetricKey(data: key), aad: DriveV3Cipher.partAAD)
+        try run(open: false, plain, key: key)
     }
 
     static func open(_ sealed: Data, key: Data) throws -> Data {
-        try DriveV3Cipher.run(open: true, sealed, key: SymmetricKey(data: key), aad: DriveV3Cipher.partAAD)
+        try run(open: true, sealed, key: key)
+    }
+
+    private static func run(open: Bool, _ input: Data, key: Data) throws -> Data {
+        guard key.count == 32 else { throw DriveError.invalidData }
+        var rawKey = Array(key)
+        defer { DriveV3Cipher.clear(&rawKey) }
+        return try rawKey.withUnsafeBytes { keyBytes in
+            try DriveV3Cipher.run(open: open, input, key: keyBytes, aad: DriveV3Cipher.partAAD)
+        }
     }
 }
 
@@ -184,6 +197,10 @@ private enum DriveV3Cipher {
     static let maximumPlain = 4 << 20
     static let partAAD = Data("blue.catbird.drive.v3|part".utf8)
 
+    static func clear(_ bytes: inout [UInt8]) {
+        bytes.withUnsafeMutableBufferPointer { atd_labyrinth_clear($0.baseAddress, $0.count) }
+    }
+
     static func aad(_ kind: DriveV3Kind, space: String, key: String) -> Data {
         Data("blue.catbird.drive.v3|\(kind.rawValue)|\(space)|\(key)".utf8)
     }
@@ -196,9 +213,10 @@ private enum DriveV3Cipher {
         var code = Array(DriveSpaceCipher.normalizeCode(recoveryCode).utf8)
         var output = [UInt8](repeating: 0, count: 32)
         defer {
-            code.withUnsafeMutableBufferPointer { atd_labyrinth_clear($0.baseAddress, $0.count) }
-            output.withUnsafeMutableBufferPointer { atd_labyrinth_clear($0.baseAddress, $0.count) }
+            clear(&code)
+            clear(&output)
         }
+        guard (1...256).contains(code.count) else { throw DriveError.invalidCode }
         let uri = Array(space.utf8), salt = Array(salt), codeLength = code.count
         let written = atd_labyrinth_v3_wrapping_key(
             &code, codeLength, salt, salt.count, uri, uri.count, &output, output.count
@@ -208,10 +226,51 @@ private enum DriveV3Cipher {
     }
 
     static func run(open: Bool, _ input: Data, key: SymmetricKey, aad: Data) throws -> Data {
+        try input.withUnsafeBytes { inputBytes in
+            try key.withUnsafeBytes { keyBytes in
+                try run(open: open, inputBytes, key: keyBytes, aad: aad)
+            }
+        }
+    }
+
+    static func run(open: Bool, _ input: UnsafeRawBufferPointer, key: SymmetricKey, aad: Data) throws -> Data {
+        try key.withUnsafeBytes { keyBytes in
+            try run(open: open, input, key: keyBytes, aad: aad)
+        }
+    }
+
+    static func run(open: Bool, _ input: Data, key: UnsafeRawBufferPointer, aad: Data) throws -> Data {
+        try input.withUnsafeBytes { inputBytes in
+            try run(open: open, inputBytes, key: key, aad: aad)
+        }
+    }
+
+    static func run(open: Bool, _ input: UnsafeRawBufferPointer, key: UnsafeRawBufferPointer, aad: Data) throws -> Data {
         let expected = input.count + (open ? -DriveSpaceCipher.overhead : DriveSpaceCipher.overhead)
-        guard expected > 0, (open ? expected : input.count) <= maximumPlain else { throw DriveError.invalidData }
+        guard key.count == 32, expected > 0, (open ? expected : input.count) <= maximumPlain else {
+            throw DriveError.invalidData
+        }
         var output = Data(count: expected)
         let written = output.withUnsafeMutableBytes { out in
+            aad.withUnsafeBytes { aad in
+                atd_labyrinth_v3_aead(
+                    open,
+                    key.bindMemory(to: UInt8.self).baseAddress, key.count,
+                    aad.bindMemory(to: UInt8.self).baseAddress, aad.count,
+                    input.bindMemory(to: UInt8.self).baseAddress, input.count,
+                    out.bindMemory(to: UInt8.self).baseAddress, out.count
+                )
+            }
+        }
+        guard written == expected else { throw DriveError.invalidData }
+        return output
+    }
+
+    static func runBytes(open: Bool, _ input: Data, key: SymmetricKey, aad: Data) throws -> [UInt8] {
+        let expected = input.count + (open ? -DriveSpaceCipher.overhead : DriveSpaceCipher.overhead)
+        guard expected > 0, (open ? expected : input.count) <= maximumPlain else { throw DriveError.invalidData }
+        var output = [UInt8](repeating: 0, count: expected)
+        let written = output.withUnsafeMutableBufferPointer { out in
             key.withUnsafeBytes { key in
                 aad.withUnsafeBytes { aad in
                     input.withUnsafeBytes { input in
@@ -220,13 +279,16 @@ private enum DriveV3Cipher {
                             key.bindMemory(to: UInt8.self).baseAddress, key.count,
                             aad.bindMemory(to: UInt8.self).baseAddress, aad.count,
                             input.bindMemory(to: UInt8.self).baseAddress, input.count,
-                            out.bindMemory(to: UInt8.self).baseAddress, out.count
+                            out.baseAddress, out.count
                         )
                     }
                 }
             }
         }
-        guard written == expected else { throw DriveError.invalidData }
+        guard written == expected else {
+            clear(&output)
+            throw DriveError.invalidData
+        }
         return output
     }
 }
