@@ -251,9 +251,17 @@ final class DriveTextDraft {
     var name: String
     var text: String {
         didSet {
-            if !query.isEmpty, !oldValue.utf8.elementsEqual(text.utf8) { resetFind() }
+            guard !Self.utf8Equal(oldValue, text) else { return }
+            textRevision &+= 1
+            lineCount = Self.countLines(in: text)
+            hasTextChanges = !Self.utf8Equal(text, original)
+            if !query.isEmpty { resetFind() }
         }
     }
+    private(set) var textRevision = 0
+    private(set) var savedRevision = 0
+    private(set) var lineCount: Int
+    private(set) var hasTextChanges: Bool
     // The field writes the current value again on Return. Only a new
     // search term should reset the cursor to the first match.
     var query = "" {
@@ -286,12 +294,14 @@ final class DriveTextDraft {
         original = value
         text = value
         name = item?.name ?? "Untitled.txt"
+        lineCount = Self.countLines(in: value)
+        hasTextChanges = false
     }
 
     // Swift String equality treats different UTF-8 representations of the
     // same character as equal. Saving a text file preserves the actual bytes.
     var changed: Bool {
-        (item == nil && name != "Untitled.txt") || !text.utf8.elementsEqual(original.utf8)
+        (item == nil && name != "Untitled.txt") || hasTextChanges
     }
 
     var filename: String {
@@ -316,11 +326,26 @@ final class DriveTextDraft {
         self.item = item
         self.original = value
         if let item { self.name = item.name }
+        savedRevision &+= 1
+        hasTextChanges = !Self.utf8Equal(text, original)
     }
 
     func revert() {
         text = original
         if let item { name = item.name }
+    }
+
+    private nonisolated static func countLines(in value: String) -> Int {
+        guard !value.isEmpty else { return 1 }
+        var count = 1
+        for byte in value.utf8 where byte == 0x0A {
+            count += 1
+        }
+        return count
+    }
+
+    private nonisolated static func utf8Equal(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.utf8.count == rhs.utf8.count && lhs.utf8.elementsEqual(rhs.utf8)
     }
 
     func requestFind(_ action: FindAction = .show) {
