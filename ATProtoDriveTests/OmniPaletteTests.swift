@@ -195,4 +195,192 @@ struct OmniPaletteTests {
         #expect(session.isLocationPickerPresented == false)
         #expect(session.omniPaletteIntent == .general)
     }
+
+    // MARK: - Action Lifecycle & Stale Completion Guards
+
+    @MainActor
+    @Test("stale cancelled action A finishing while B is pending does not clear B's busy state, task, or commit navigation")
+    func cancelledActionFinishingDoesNotClobberNewerPendingAction() async {
+        let model = OmniPaletteModel(rows: [], debounceDuration: .zero)
+        let gateA = ActionGate()
+        let gateB = ActionGate()
+
+        // 1. Start Action A
+        let actionA = model.runAction(.openPublicRepository) {
+            await gateA.suspendIgnoringCancellation()
+            return {
+                gateA.markCommitted()
+            }
+        }
+        let taskA = model.currentActionTask
+        #expect(actionA != nil)
+        #expect(taskA != nil)
+        #expect(model.isBusy == true)
+        #expect(model.isOpeningRepository == true)
+        #expect(model.activeActionID == actionA)
+        await gateA.waitUntilStarted()
+
+        // 2. Cancel Action A (e.g. Escape)
+        model.cancelActiveAction()
+        #expect(model.isBusy == false)
+        #expect(model.isOpeningRepository == false)
+        #expect(model.activeActionID == nil)
+        #expect(model.currentActionTask == nil)
+
+        // 3. Start Action B while A is still in flight
+        let actionB = model.runAction(.signIn(handle: "bob.example.com")) {
+            await gateB.suspendHandlingCancellation()
+            try Task.checkCancellation()
+            return {
+                gateB.markCommitted()
+            }
+        }
+        let taskB = model.currentActionTask
+        #expect(actionB != nil)
+        #expect(actionB != actionA)
+        #expect(taskB != nil)
+        #expect(model.isBusy == true)
+        #expect(model.isSigningIn == true)
+        #expect(model.signingInHandle == "bob.example.com")
+        #expect(model.activeActionID == actionB)
+        await gateB.waitUntilStarted()
+
+        // 4. Let Action A finish completely while Action B is still pending
+        gateA.release()
+        await taskA?.value
+
+        // A's stale completion and defer must not commit, set errors, or disturb B
+        #expect(gateA.didCommit == false)
+        #expect(model.footerError == nil)
+        #expect(model.isBusy == true)
+        #expect(model.isSigningIn == true)
+        #expect(model.signingInHandle == "bob.example.com")
+        #expect(model.activeActionID == actionB)
+        #expect(model.currentActionTask != nil)
+
+        // 5. B must remain cancellable
+        model.cancelActiveAction()
+        await taskB?.value
+
+        #expect(gateB.didReceiveCancellation == true)
+        #expect(gateB.didCommit == false)
+        #expect(model.isBusy == false)
+        #expect(model.isSigningIn == false)
+        #expect(model.signingInHandle == nil)
+        #expect(model.activeActionID == nil)
+        #expect(model.currentActionTask == nil)
+        #expect(model.footerError == nil)
+    }
+
+    @MainActor
+    @Test("stale cancelled action A failing does not populate footerError or block B from committing")
+    func cancelledActionFailureDoesNotPopulateErrorOrBlockNewerAction() async {
+        let model = OmniPaletteModel(rows: [], debounceDuration: .zero)
+        let gateA = ActionGate()
+        let gateB = ActionGate()
+
+        // 1. Start Action A
+        let actionA = model.runAction(.openPublicRepository) {
+            await gateA.suspendIgnoringCancellation()
+            throw BrowserFailure.transport("Stale repository failure")
+        }
+        let taskA = model.currentActionTask
+        #expect(actionA != nil)
+        await gateA.waitUntilStarted()
+
+        // 2. Cancel A and start B
+        model.cancelActiveAction()
+        let actionB = model.runAction(.openSpace) {
+            await gateB.suspendHandlingCancellation()
+            return {
+                gateB.markCommitted()
+            }
+        }
+        let taskB = model.currentActionTask
+        #expect(actionB != nil)
+        #expect(model.isBusy == true)
+        #expect(model.isOpeningSpace == true)
+        await gateB.waitUntilStarted()
+
+        // 3. Let stale A fail while B is pending
+        gateA.release()
+        await taskA?.value
+
+        #expect(model.footerError == nil)
+        #expect(model.isBusy == true)
+        #expect(model.isOpeningSpace == true)
+        #expect(model.activeActionID == actionB)
+
+        // 4. Let B complete normally
+        gateB.release()
+        await taskB?.value
+
+        #expect(gateB.didCommit == true)
+        #expect(model.isBusy == false)
+        #expect(model.isOpeningSpace == false)
+        #expect(model.activeActionID == nil)
+        #expect(model.footerError == nil)
+    }
+}
+
+@MainActor
+private final class ActionGate {
+    private var started = false
+    private var startWaiter: CheckedContinuation<Void, Never>?
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+    private var released = false
+    private(set) var didReceiveCancellation = false
+    private(set) var didCommit = false
+
+    func markCommitted() {
+        didCommit = true
+    }
+
+    func suspendIgnoringCancellation() async {
+        started = true
+        startWaiter?.resume()
+        startWaiter = nil
+        if released { return }
+        await withCheckedContinuation { continuation in
+            releaseWaiter = continuation
+        }
+    }
+
+    func suspendHandlingCancellation() async {
+        await withTaskCancellationHandler {
+            started = true
+            startWaiter?.resume()
+            startWaiter = nil
+            if released || Task.isCancelled { return }
+            await withCheckedContinuation { continuation in
+                if released || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    releaseWaiter = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.markCancelledAndRelease()
+            }
+        }
+    }
+
+    func waitUntilStarted() async {
+        if started { return }
+        await withCheckedContinuation { continuation in
+            startWaiter = continuation
+        }
+    }
+
+    func release() {
+        released = true
+        releaseWaiter?.resume()
+        releaseWaiter = nil
+    }
+
+    private func markCancelledAndRelease() {
+        didReceiveCancellation = true
+        release()
+    }
 }

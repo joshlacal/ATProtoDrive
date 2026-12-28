@@ -62,23 +62,29 @@ struct OmniLocationPaletteOverlay: View {
         return accountStore.activeAccount?.id ?? accountStore.accounts.first?.id ?? ""
     }
 
-    private func openPublicRepository(_ identifier: String) async throws {
+    private func openPublicRepository(_ identifier: String) async throws -> OmniPaletteActionCompletion? {
         let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return nil }
 
+        let target = RepositoryTarget.publicIdentifier(trimmed)
         let previousTarget = publicRepositoryStore.target
         await PublicRepositoryOpenCoordinator.open(
-            .publicIdentifier(trimmed),
+            target,
             store: publicRepositoryStore,
             session: session,
             recents: recentRepositoryStore
         )
 
+        try Task.checkCancellation()
+        guard publicRepositoryStore.target == target else { return nil }
+
         switch publicRepositoryStore.state {
         case .loaded:
-            session.dismissOmniPalette()
+            return {
+                session.dismissOmniPalette()
+            }
         case .failed(_, let failure):
-            if let previousTarget, previousTarget != .publicIdentifier(trimmed) {
+            if let previousTarget, previousTarget != target {
                 await PublicRepositoryOpenCoordinator.restorePreviousTarget(
                     previousTarget,
                     store: publicRepositoryStore,
@@ -87,13 +93,13 @@ struct OmniLocationPaletteOverlay: View {
             }
             throw failure
         case .idle, .loading:
-            break
+            return nil
         }
     }
 
-    private func signInAccount(_ handle: String) async throws {
+    private func signInAccount(_ handle: String) async throws -> OmniPaletteActionCompletion? {
         let trimmed = handle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return nil }
 
         let previousIDs = Set(accountStore.accounts.map(\.id))
         try await accountStore.signIn(handle: trimmed)
@@ -103,18 +109,22 @@ struct OmniLocationPaletteOverlay: View {
             ?? accountStore.accounts.first(where: { $0.handle.lowercased() == normalizedHandle })
             ?? accountStore.activeAccount
 
-        session.dismissOmniPalette()
-        if let authenticated {
-            session.goToLocation(.account(did: authenticated.id, destination: .drive))
+        return {
+            session.dismissOmniPalette()
+            if let authenticated {
+                session.goToLocation(.account(did: authenticated.id, destination: .drive))
+            }
         }
     }
 
-    private func openSpace(uriString: String, account: AccountStore.Account) async throws {
+    private func openSpace(uriString: String, account: AccountStore.Account) async throws -> OmniPaletteActionCompletion? {
         let model = accountStore.spaceModel(for: account.id)
         let opened = try await model.openSpace(uriString: uriString, account: account)
-        session.pendingOpenSpaceURI = opened.ref.uriString()
-        session.dismissOmniPalette()
-        session.selectSource(.account(did: account.id, destination: .spaces))
+        return {
+            session.pendingOpenSpaceURI = opened.ref.uriString()
+            session.dismissOmniPalette()
+            session.selectSource(.account(did: account.id, destination: .spaces))
+        }
     }
 }
 
@@ -123,13 +133,12 @@ public struct OmniLocationPaletteView: View {
     let current: BrowserSource?
     let accounts: [AccountStore.Account]
     let onSelectLocation: (BrowserSource) -> Void
-    let onOpenPublicRepository: (String) async throws -> Void
-    let onSignInAccount: (String) async throws -> Void
-    let onOpenSpace: (String, AccountStore.Account) async throws -> Void
+    let onOpenPublicRepository: @MainActor (String) async throws -> OmniPaletteActionCompletion?
+    let onSignInAccount: @MainActor (String) async throws -> OmniPaletteActionCompletion?
+    let onOpenSpace: @MainActor (String, AccountStore.Account) async throws -> OmniPaletteActionCompletion?
     let onDismiss: () -> Void
 
     @State private var model: OmniPaletteModel
-    @State private var activeActionTask: Task<Void, Never>?
     @FocusState private var isInputFocused: Bool
 
     public init(
@@ -140,9 +149,9 @@ public struct OmniLocationPaletteView: View {
         accounts: [AccountStore.Account] = [],
         defaultAccountDID: String = "",
         onSelectLocation: @escaping (BrowserSource) -> Void,
-        onOpenPublicRepository: @escaping (String) async throws -> Void = { _ in },
-        onSignInAccount: @escaping (String) async throws -> Void = { _ in },
-        onOpenSpace: @escaping (String, AccountStore.Account) async throws -> Void = { _, _ in },
+        onOpenPublicRepository: @escaping @MainActor (String) async throws -> OmniPaletteActionCompletion? = { _ in nil },
+        onSignInAccount: @escaping @MainActor (String) async throws -> OmniPaletteActionCompletion? = { _ in nil },
+        onOpenSpace: @escaping @MainActor (String, AccountStore.Account) async throws -> OmniPaletteActionCompletion? = { _, _ in nil },
         onDismiss: @escaping () -> Void = {}
     ) {
         self.rows = rows
@@ -219,8 +228,7 @@ public struct OmniLocationPaletteView: View {
         }
         .onDisappear {
             model.cancelPendingResolution()
-            activeActionTask?.cancel()
-            activeActionTask = nil
+            model.cancelActiveAction()
         }
     }
 
@@ -720,45 +728,28 @@ public struct OmniLocationPaletteView: View {
     }
 
     private func startOpenPublicRepository(identifier: String) {
-        guard !model.isBusy else { return }
-        model.isOpeningRepository = true
-        model.footerError = nil
-        activeActionTask = Task {
-            defer {
-                model.isOpeningRepository = false
-                activeActionTask = nil
-            }
-            do {
-                try await onOpenPublicRepository(identifier)
-            } catch is CancellationError {
-                return
-            } catch {
-                model.footerError = error.localizedDescription
-            }
+        let perform = onOpenPublicRepository
+        model.runAction(.openPublicRepository) {
+            try await perform(identifier)
         }
     }
 
     private func startSignIn(handle: String) {
-        guard !model.isBusy else { return }
-        model.isSigningIn = true
-        model.signingInHandle = handle
-        model.footerError = nil
-        activeActionTask = Task {
-            defer {
-                model.isSigningIn = false
-                model.signingInHandle = nil
-                activeActionTask = nil
+        let perform = onSignInAccount
+        model.runAction(
+            .signIn(handle: handle),
+            operation: {
+                try await perform(handle)
+            },
+            errorMessage: { error in
+                switch error {
+                case DriveOAuthError.userCancelled, is CancellationError:
+                    return DriveOAuthError.userCancelled.errorDescription
+                default:
+                    return "Sign-in failed: \(error.localizedDescription)"
+                }
             }
-            do {
-                try await onSignInAccount(handle)
-            } catch DriveOAuthError.userCancelled {
-                model.footerError = DriveOAuthError.userCancelled.errorDescription
-            } catch is CancellationError {
-                model.footerError = DriveOAuthError.userCancelled.errorDescription
-            } catch {
-                model.footerError = "Sign-in failed: \(error.localizedDescription)"
-            }
-        }
+        )
     }
 
     private func startOpenSpace(reference: SpaceURIReference) {
@@ -767,34 +758,29 @@ public struct OmniLocationPaletteView: View {
             model.footerError = "Sign in to an ATProto account first to open Spaces."
             return
         }
-        model.isOpeningSpace = true
-        model.footerError = nil
-        activeActionTask = Task {
-            defer {
-                model.isOpeningSpace = false
-                activeActionTask = nil
+        let perform = onOpenSpace
+        model.runAction(
+            .openSpace,
+            operation: {
+                try await perform(reference.canonicalURI, account)
+            },
+            errorMessage: { error in
+                switch error {
+                case is CancellationError:
+                    return nil
+                case let openError as OpenSpaceError:
+                    return openError.errorDescription
+                case let xrpc as ATProtoXRPCError:
+                    return xrpc.errorDescription ?? xrpc.error
+                default:
+                    return error.localizedDescription
+                }
             }
-            do {
-                try await onOpenSpace(reference.canonicalURI, account)
-            } catch is CancellationError {
-                return
-            } catch let openError as OpenSpaceError {
-                model.footerError = openError.errorDescription
-            } catch let xrpc as ATProtoXRPCError {
-                model.footerError = xrpc.errorDescription ?? xrpc.error
-            } catch {
-                model.footerError = error.localizedDescription
-            }
-        }
+        )
     }
 
     private func cancelActiveAction() {
-        activeActionTask?.cancel()
-        activeActionTask = nil
-        model.isSigningIn = false
-        model.signingInHandle = nil
-        model.isOpeningRepository = false
-        model.isOpeningSpace = false
+        model.cancelActiveAction()
         isInputFocused = true
     }
 

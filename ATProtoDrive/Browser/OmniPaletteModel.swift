@@ -72,6 +72,14 @@ public enum OmniResolutionState: Hashable, Sendable {
     }
 }
 
+public enum OmniPaletteActionKind: Equatable, Sendable {
+    case openPublicRepository
+    case signIn(handle: String)
+    case openSpace
+}
+
+public typealias OmniPaletteActionCompletion = @MainActor () -> Void
+
 @MainActor
 @Observable
 public final class OmniPaletteModel {
@@ -82,20 +90,41 @@ public final class OmniPaletteModel {
     public private(set) var resolutionState: OmniResolutionState = .idle
 
     public var selectedSpaceAccountDID: String = ""
-    public var isSigningIn: Bool = false
-    public var signingInHandle: String?
-    public var isOpeningRepository: Bool = false
-    public var isOpeningSpace: Bool = false
+    public private(set) var activeActionID: UUID?
+    public private(set) var activeActionKind: OmniPaletteActionKind?
     public var footerError: String?
 
+    public var isSigningIn: Bool {
+        if case .signIn = activeActionKind { return true }
+        return false
+    }
+
+    public var signingInHandle: String? {
+        if case .signIn(let handle) = activeActionKind { return handle }
+        return nil
+    }
+
+    public var isOpeningRepository: Bool {
+        activeActionKind == .openPublicRepository
+    }
+
+    public var isOpeningSpace: Bool {
+        activeActionKind == .openSpace
+    }
+
     public var isBusy: Bool {
-        isSigningIn || isOpeningRepository || isOpeningSpace
+        activeActionID != nil
     }
 
     private var navigableRows: [DriveSidebarRow]
     private let resolver: any ATProtoIdentifierResolving
     private let debounceDuration: Duration
     @ObservationIgnored private var resolutionTask: Task<Void, Never>?
+    @ObservationIgnored private var activeActionTask: Task<Void, Never>?
+
+    var currentActionTask: Task<Void, Never>? {
+        activeActionTask
+    }
 
     public init(
         rows: [DriveSidebarRow],
@@ -240,5 +269,59 @@ public final class OmniPaletteModel {
     public func cancelPendingResolution() {
         resolutionTask?.cancel()
         resolutionTask = nil
+    }
+
+    public func isCurrentAction(_ id: UUID) -> Bool {
+        activeActionID == id
+    }
+
+    @discardableResult
+    public func runAction(
+        _ kind: OmniPaletteActionKind,
+        operation: @escaping @MainActor () async throws -> OmniPaletteActionCompletion?,
+        errorMessage: @escaping @MainActor (Error) -> String? = { error in
+            if error is CancellationError { return nil }
+            return error.localizedDescription
+        }
+    ) -> UUID? {
+        guard !isBusy else { return nil }
+
+        let actionID = UUID()
+        activeActionID = actionID
+        activeActionKind = kind
+        footerError = nil
+
+        activeActionTask = Task { @MainActor [weak self] in
+            defer {
+                self?.finishActionIfCurrent(actionID)
+            }
+            do {
+                let commit = try await operation()
+                guard let self, self.isCurrentAction(actionID), !Task.isCancelled else { return }
+                commit?()
+            } catch {
+                guard let self, self.isCurrentAction(actionID), !Task.isCancelled else { return }
+                if let message = errorMessage(error) {
+                    self.footerError = message
+                }
+            }
+        }
+
+        return actionID
+    }
+
+    public func cancelActiveAction() {
+        activeActionID = nil
+        activeActionKind = nil
+        let task = activeActionTask
+        activeActionTask = nil
+        task?.cancel()
+    }
+
+    private func finishActionIfCurrent(_ actionID: UUID) {
+        guard activeActionID == actionID else { return }
+        activeActionID = nil
+        activeActionKind = nil
+        activeActionTask = nil
     }
 }
