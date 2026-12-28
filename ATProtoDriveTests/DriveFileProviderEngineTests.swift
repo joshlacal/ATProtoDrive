@@ -492,6 +492,79 @@ struct DriveFileProviderEngineTests {
         #expect(try manyAnchor.encoded().count < 500)
     }
 
+    @Test func domainStateStoreCachesAcrossReadsInvalidatesAcrossInstancesAndDeduplicatesSnapshots() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let domainID = "cache-test-domain"
+
+        let writer = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        let reader = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+
+        let itemID = UUID()
+        let stamp = DriveItemStamp(
+            parentRawID: NSFileProviderItemIdentifier.rootContainer.rawValue,
+            name: "Doc.txt",
+            contentVersion: Data("v1".utf8),
+            metadataVersion: Data("m1".utf8),
+            isTrashed: false,
+            isFolder: false,
+            isHidden: false
+        )
+
+        // First write persists snapshot; repeating identical snapshot skips disk serialization.
+        try await writer.recordSnapshot(generation: 1, stateVersion: 1, items: [itemID: stamp])
+        #expect(await writer.diskWriteCount == 1)
+        try await writer.recordSnapshot(generation: 1, stateVersion: 1, items: [itemID: stamp])
+        #expect(await writer.diskWriteCount == 1)
+
+        // Reader decodes once across multiple reads while file on disk is unchanged.
+        #expect(await reader.diskDecodeCount == 0)
+        _ = await reader.currentAnchor(generation: 1)
+        _ = await reader.conflictItemIDs()
+        _ = await reader.hiddenTrashIDs()
+        _ = await reader.snapshot(forGeneration: 1, stateVersion: 1)
+        #expect(await reader.diskDecodeCount == 1)
+
+        // Cross-process write from writer invalidates reader cache on next read.
+        let conflictChanged = try await writer.setConflictItemIDs([itemID])
+        #expect(conflictChanged == true)
+        #expect(await reader.conflictItemIDs() == [itemID])
+        #expect(await reader.diskDecodeCount == 2)
+
+        // Deleting the file clears cache instead of returning stale conflict IDs.
+        try await writer.clear()
+        #expect(await reader.conflictItemIDs().isEmpty)
+    }
+
+    @Test func multiPageEnumerationWritesDomainSnapshotAtMostOncePerGeneration() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, stateStore) = makeLocalEngine(dir)
+
+        var catalog = DriveCatalog()
+        let empty = DriveVersion(size: 0, blocks: [])
+        for i in 1...1050 {
+            try catalog.insert(DriveItem(parent: nil, name: "Item-\(i).txt", kind: .file, versions: [empty]))
+        }
+        _ = try await dir.disk.save(catalog)
+
+        var collected = 0
+        var offset = 0
+        var pageCount = 0
+        while true {
+            let page = try await engine.enumerateItems(container: .rootContainer, pageOffset: offset, pageSize: 500)
+            collected += page.items.count
+            pageCount += 1
+            guard let next = page.nextOffset else { break }
+            offset = next
+        }
+
+        #expect(collected == 1050)
+        #expect(pageCount == 3)
+        #expect(await stateStore.diskWriteCount == 1)
+    }
+
     @Test func makeStampMatchesDriveFileProviderItemStamp() async throws {
         var catalog = DriveCatalog()
         let projectsID = try catalog.createFolder(named: "Projects", parent: nil)

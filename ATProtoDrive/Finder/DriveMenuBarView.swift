@@ -393,9 +393,11 @@ struct DriveMenuBarView: View {
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                TextField("40-character recovery code", text: codeBinding)
+                SecureField("40-character recovery code", text: codeBinding)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(.caption, design: .monospaced))
+                    .autocorrectionDisabled(true)
+                    .privacySensitive()
                     .disabled(isBusy || account == nil)
                     .onSubmit {
                         performInlineUnlock(did: did, account: account)

@@ -509,6 +509,43 @@ struct DriveBackgroundSyncTests {
         #expect(migratedCatalog.items.values.first?.name == "legacy.txt")
     }
 
+    @Test func sharedContainerTestingAndFixtureEnvironmentDetection() {
+        #expect(DriveSharedContainer.isTestingEnvironment(environment: [:]) == false)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: [:]) == false)
+
+        let xcTestConfigEnv = ["XCTestConfigurationFilePath": "/tmp/fake.xctestconfiguration"]
+        let xcTestSessionEnv = ["XCTestSessionIdentifier": "session-123"]
+        let publicBrowserFixtureEnv = ["ATPROTODRIVE_FIXTURE_MODE": "public-browser"]
+        let driveFixtureEnv = ["ATPROTODRIVE_FIXTURE_MODE": "drive"]
+        let unknownFixtureEnv = ["ATPROTODRIVE_FIXTURE_MODE": "unknown"]
+
+        #if DEBUG
+        #expect(DriveSharedContainer.isTestingEnvironment(environment: xcTestConfigEnv) == true)
+        #expect(DriveSharedContainer.isTestingEnvironment(environment: xcTestSessionEnv) == true)
+        #expect(DriveSharedContainer.isTestingEnvironment(environment: publicBrowserFixtureEnv) == false)
+        #expect(DriveSharedContainer.isTestingEnvironment(environment: driveFixtureEnv) == false)
+
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: xcTestConfigEnv) == true)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: xcTestSessionEnv) == true)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: publicBrowserFixtureEnv) == true)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: driveFixtureEnv) == true)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: unknownFixtureEnv) == false)
+
+        #expect(DriveSharedContainer.isTestingEnvironment() == true)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment() == true)
+        #else
+        #expect(DriveSharedContainer.isTestingEnvironment(environment: xcTestConfigEnv) == false)
+        #expect(DriveSharedContainer.isTestingEnvironment(environment: xcTestSessionEnv) == false)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: xcTestConfigEnv) == false)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: xcTestSessionEnv) == false)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: publicBrowserFixtureEnv) == false)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: driveFixtureEnv) == false)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: unknownFixtureEnv) == false)
+        #expect(DriveSharedContainer.isTestingEnvironment() == false)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment() == false)
+        #endif
+    }
+
     @Test func cheapLatestRevisionSkipsCatalogBlockDownloadsWhenUnchanged() async throws {
         let dir = try DriveTestDirectory()
         defer { dir.cleanUp() }
@@ -1580,5 +1617,69 @@ struct DriveBackgroundSyncTests {
             DriveFinderController.agentStatusSubtitle(for: .notFound, backgroundSyncEnabled: false)
                 == "Background sync off"
         )
+    }
+
+    @Test func pausedSyncWithRemoteUsesCombinedReplicaReadWithoutRedundantDecodes() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let server = DriveTestSpace().drive()
+        let uploaded = try await DriveFiles.text("hello", named: "Doc.txt", parent: nil, catalog: DriveCatalog(), storage: server)
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+
+        let writer = DriveReplica(root: offlineRoot, account: owner)
+        _ = try await writer.sync(with: server, owner: owner, enable: true)
+
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        try await configStore.saveAccounts([DrivePersistedAccountRecord(id: owner, handle: "owner.test", authMode: "publicOAuth")])
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [owner],
+            accountHandles: [owner: "owner.test"],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: true,
+            pollIntervalSeconds: 60
+        ))
+
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let replica = DriveReplica(root: offlineRoot, account: owner)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - owner.test",
+            backend: .cloud(
+                accountDID: owner,
+                replica: replica,
+                remoteProvider: { server },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: owner, locksRoot: locksRoot)
+            ),
+            stateStore: stateStore,
+            configStore: configStore
+        )
+
+        #expect(try await engine.syncWithRemote(force: false) == false)
+        #expect(try await engine.syncWithRemote(force: false) == false)
+        #expect(await replica.stateDecodeCount == 1)
+
+        let status = try #require(configStore.loadStatus(for: domainID))
+        #expect(status.state == .paused)
+        #expect(status.remoteRevision == uploaded.catalog.revision)
+        #expect(status.pendingChangesCount == 0)
+
+        let runner = DriveBackgroundSyncRunner(
+            configStore: configStore,
+            offlineRoot: offlineRoot,
+            locksRoot: locksRoot,
+            storageFactory: { _ in server },
+            signalDomain: { _ in }
+        )
+        let statuses = await runner.syncAll(force: false)
+        let pausedStatus = try #require(statuses.first { $0.accountDID == owner })
+        #expect(pausedStatus.state == .paused)
+        #expect(pausedStatus.remoteRevision == uploaded.catalog.revision)
+        #expect(pausedStatus.pendingChangesCount == 0)
     }
 }

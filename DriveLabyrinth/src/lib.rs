@@ -21,6 +21,11 @@ const MAX_V3_INPUT: usize = 4 << 20;
 const MAX_SPACE_URI: usize = 1024;
 const MAX_LABEL: usize = 1024;
 const MAX_AAD: usize = 2048;
+const MAX_CLEAR_LEN: usize = 64 * 1024;
+
+fn ffi_guard<F: FnOnce() -> usize>(f: F) -> usize {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(0)
+}
 
 fn derive_space_key(
     recovery: &[u8],
@@ -140,16 +145,19 @@ fn transform(
     Some(Zeroizing::new(output))
 }
 
-/// Erase a temporary caller-owned code buffer after use.
+/// Erase a temporary caller-owned secret buffer after use, up to 64 KiB (`MAX_CLEAR_LEN`).
 ///
 /// # Safety
-/// `bytes` must be exclusively writable for `len` bytes.
+/// `bytes` must be exclusively writable for at least `len.min(65_536)` bytes when non-null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn atd_labyrinth_clear(bytes: *mut u8, len: usize) {
-    if !bytes.is_null() && len <= 256 {
-        // SAFETY: The code buffer is lent exclusively by the Swift caller.
-        unsafe { std::slice::from_raw_parts_mut(bytes, len) }.zeroize();
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !bytes.is_null() && len > 0 {
+            let clear_len = len.min(MAX_CLEAR_LEN);
+            // SAFETY: The secret buffer is lent exclusively by the caller for at least `clear_len` bytes.
+            unsafe { std::slice::from_raw_parts_mut(bytes, clear_len) }.zeroize();
+        }
+    }));
 }
 
 /// Generate a grouped offline code into a caller-owned buffer. No NUL appended.
@@ -158,18 +166,20 @@ pub unsafe extern "C" fn atd_labyrinth_clear(bytes: *mut u8, len: usize) {
 /// `output` must be writable for `capacity` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn atd_labyrinth_generate(output: *mut u8, capacity: usize) -> usize {
-    if output.is_null() || capacity < 49 {
-        return 0;
-    }
-    let Some(grouped) = code() else {
-        return 0;
-    };
-    if grouped.len() != 49 {
-        return 0;
-    }
-    // SAFETY: The caller provides capacity bytes, checked against the exact length.
-    unsafe { std::ptr::copy_nonoverlapping(grouped.as_ptr(), output, grouped.len()) };
-    grouped.len()
+    ffi_guard(|| {
+        if output.is_null() || capacity < 49 {
+            return 0;
+        }
+        let Some(grouped) = code() else {
+            return 0;
+        };
+        if grouped.len() != 49 {
+            return 0;
+        }
+        // SAFETY: The caller provides capacity bytes, checked against the exact length.
+        unsafe { std::ptr::copy_nonoverlapping(grouped.as_ptr(), output, grouped.len()) };
+        grouped.len()
+    })
 }
 
 /// Return the number of output bytes, or zero on any error. Empty frames are invalid.
@@ -191,37 +201,39 @@ pub unsafe extern "C" fn atd_labyrinth_frame(
     output: *mut u8,
     capacity: usize,
 ) -> usize {
-    if recovery.is_null()
-        || header.is_null()
-        || input.is_null()
-        || output.is_null()
-        || !(1..=256).contains(&recovery_len)
-        || header_len != HEADER_LEN
-        || input_len == 0
-        || input_len > MAX_FRAME + OVERHEAD
-    {
-        return 0;
-    }
-    // SAFETY: Swift lends non-null buffers only for the duration of this call.
-    let result = unsafe {
-        transform(
-            open,
-            std::slice::from_raw_parts(recovery, recovery_len),
-            std::slice::from_raw_parts(header, header_len),
-            index,
-            kind,
-            std::slice::from_raw_parts(input, input_len),
-        )
-    };
-    let Some(bytes) = result else {
-        return 0;
-    };
-    if bytes.len() > capacity {
-        return 0;
-    }
-    // SAFETY: bytes is freshly allocated by Labyrinth and cannot alias output.
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
-    bytes.len()
+    ffi_guard(|| {
+        if recovery.is_null()
+            || header.is_null()
+            || input.is_null()
+            || output.is_null()
+            || !(1..=256).contains(&recovery_len)
+            || header_len != HEADER_LEN
+            || input_len == 0
+            || input_len > MAX_FRAME + OVERHEAD
+        {
+            return 0;
+        }
+        // SAFETY: Swift lends non-null buffers only for the duration of this call.
+        let result = unsafe {
+            transform(
+                open,
+                std::slice::from_raw_parts(recovery, recovery_len),
+                std::slice::from_raw_parts(header, header_len),
+                index,
+                kind,
+                std::slice::from_raw_parts(input, input_len),
+            )
+        };
+        let Some(bytes) = result else {
+            return 0;
+        };
+        if bytes.len() > capacity {
+            return 0;
+        }
+        // SAFETY: bytes is freshly allocated by Labyrinth and cannot alias output.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+        bytes.len()
+    })
 }
 
 /// Derive a 64-byte lowercase hex HMAC-SHA256 record key for a live encrypted Space.
@@ -243,37 +255,39 @@ pub unsafe extern "C" fn atd_labyrinth_space_rkey(
     output: *mut u8,
     capacity: usize,
 ) -> usize {
-    if recovery.is_null()
-        || salt.is_null()
-        || space_uri.is_null()
-        || label.is_null()
-        || output.is_null()
-        || !(1..=256).contains(&recovery_len)
-        || salt_len != SPACE_SALT_LEN
-        || !(1..=MAX_SPACE_URI).contains(&space_uri_len)
-        || !(1..=MAX_LABEL).contains(&label_len)
-        || capacity < 64
-    {
-        return 0;
-    }
-    // SAFETY: Swift lends non-null buffers only for the duration of this call.
-    let result = unsafe {
-        space_rkey(
-            std::slice::from_raw_parts(recovery, recovery_len),
-            std::slice::from_raw_parts(salt, salt_len),
-            std::slice::from_raw_parts(space_uri, space_uri_len),
-            std::slice::from_raw_parts(label, label_len),
-        )
-    };
-    let Some(hex) = result else {
-        return 0;
-    };
-    if hex.len() != 64 || capacity < 64 {
-        return 0;
-    }
-    // SAFETY: hex is freshly allocated by Labyrinth and cannot alias output.
-    unsafe { std::ptr::copy_nonoverlapping(hex.as_ptr(), output, 64) };
-    64
+    ffi_guard(|| {
+        if recovery.is_null()
+            || salt.is_null()
+            || space_uri.is_null()
+            || label.is_null()
+            || output.is_null()
+            || !(1..=256).contains(&recovery_len)
+            || salt_len != SPACE_SALT_LEN
+            || !(1..=MAX_SPACE_URI).contains(&space_uri_len)
+            || !(1..=MAX_LABEL).contains(&label_len)
+            || capacity < 64
+        {
+            return 0;
+        }
+        // SAFETY: Swift lends non-null buffers only for the duration of this call.
+        let result = unsafe {
+            space_rkey(
+                std::slice::from_raw_parts(recovery, recovery_len),
+                std::slice::from_raw_parts(salt, salt_len),
+                std::slice::from_raw_parts(space_uri, space_uri_len),
+                std::slice::from_raw_parts(label, label_len),
+            )
+        };
+        let Some(hex) = result else {
+            return 0;
+        };
+        if hex.len() != 64 || capacity < 64 {
+            return 0;
+        }
+        // SAFETY: hex is freshly allocated by Labyrinth and cannot alias output.
+        unsafe { std::ptr::copy_nonoverlapping(hex.as_ptr(), output, 64) };
+        64
+    })
 }
 
 /// Seal or open a live encrypted Space payload using Labyrinth v1.1 DNDK-GCM.
@@ -299,41 +313,43 @@ pub unsafe extern "C" fn atd_labyrinth_space_aead(
     output: *mut u8,
     capacity: usize,
 ) -> usize {
-    if recovery.is_null()
-        || salt.is_null()
-        || space_uri.is_null()
-        || aad.is_null()
-        || input.is_null()
-        || output.is_null()
-        || !(1..=256).contains(&recovery_len)
-        || salt_len != SPACE_SALT_LEN
-        || !(1..=MAX_SPACE_URI).contains(&space_uri_len)
-        || !(1..=MAX_AAD).contains(&aad_len)
-        || input_len == 0
-        || input_len > MAX_FRAME + OVERHEAD
-    {
-        return 0;
-    }
-    // SAFETY: Swift lends non-null buffers only for the duration of this call.
-    let result = unsafe {
-        space_aead(
-            open,
-            std::slice::from_raw_parts(recovery, recovery_len),
-            std::slice::from_raw_parts(salt, salt_len),
-            std::slice::from_raw_parts(space_uri, space_uri_len),
-            std::slice::from_raw_parts(aad, aad_len),
-            std::slice::from_raw_parts(input, input_len),
-        )
-    };
-    let Some(bytes) = result else {
-        return 0;
-    };
-    if bytes.len() > capacity {
-        return 0;
-    }
-    // SAFETY: bytes is freshly allocated by Labyrinth and cannot alias output.
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
-    bytes.len()
+    ffi_guard(|| {
+        if recovery.is_null()
+            || salt.is_null()
+            || space_uri.is_null()
+            || aad.is_null()
+            || input.is_null()
+            || output.is_null()
+            || !(1..=256).contains(&recovery_len)
+            || salt_len != SPACE_SALT_LEN
+            || !(1..=MAX_SPACE_URI).contains(&space_uri_len)
+            || !(1..=MAX_AAD).contains(&aad_len)
+            || input_len == 0
+            || input_len > MAX_FRAME + OVERHEAD
+        {
+            return 0;
+        }
+        // SAFETY: Swift lends non-null buffers only for the duration of this call.
+        let result = unsafe {
+            space_aead(
+                open,
+                std::slice::from_raw_parts(recovery, recovery_len),
+                std::slice::from_raw_parts(salt, salt_len),
+                std::slice::from_raw_parts(space_uri, space_uri_len),
+                std::slice::from_raw_parts(aad, aad_len),
+                std::slice::from_raw_parts(input, input_len),
+            )
+        };
+        let Some(bytes) = result else {
+            return 0;
+        };
+        if bytes.len() > capacity {
+            return 0;
+        }
+        // SAFETY: bytes is freshly allocated by Labyrinth and cannot alias output.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+        bytes.len()
+    })
 }
 
 /// Derive the 32-byte key that wraps a storage v3 drive key.
@@ -354,32 +370,34 @@ pub unsafe extern "C" fn atd_labyrinth_v3_wrapping_key(
     output: *mut u8,
     capacity: usize,
 ) -> usize {
-    if recovery.is_null()
-        || salt.is_null()
-        || space_uri.is_null()
-        || output.is_null()
-        || !(1..=256).contains(&recovery_len)
-        || salt_len != SPACE_SALT_LEN
-        || !(1..=MAX_SPACE_URI).contains(&space_uri_len)
-        || capacity < 32
-    {
-        return 0;
-    }
-    // SAFETY: Swift lends non-null buffers only for the duration of this call.
-    let result = unsafe {
-        derive_space_key(
-            std::slice::from_raw_parts(recovery, recovery_len),
-            std::slice::from_raw_parts(salt, salt_len),
-            std::slice::from_raw_parts(space_uri, space_uri_len),
-            SPACE_V3_WRAP_PREFIX,
-        )
-    };
-    let Some(key) = result else {
-        return 0;
-    };
-    // SAFETY: key is a fresh local array and output holds at least 32 bytes.
-    unsafe { std::ptr::copy_nonoverlapping(key.as_ptr(), output, key.len()) };
-    key.len()
+    ffi_guard(|| {
+        if recovery.is_null()
+            || salt.is_null()
+            || space_uri.is_null()
+            || output.is_null()
+            || !(1..=256).contains(&recovery_len)
+            || salt_len != SPACE_SALT_LEN
+            || !(1..=MAX_SPACE_URI).contains(&space_uri_len)
+            || capacity < 32
+        {
+            return 0;
+        }
+        // SAFETY: Swift lends non-null buffers only for the duration of this call.
+        let result = unsafe {
+            derive_space_key(
+                std::slice::from_raw_parts(recovery, recovery_len),
+                std::slice::from_raw_parts(salt, salt_len),
+                std::slice::from_raw_parts(space_uri, space_uri_len),
+                SPACE_V3_WRAP_PREFIX,
+            )
+        };
+        let Some(key) = result else {
+            return 0;
+        };
+        // SAFETY: key is a fresh local array and output holds at least 32 bytes.
+        unsafe { std::ptr::copy_nonoverlapping(key.as_ptr(), output, key.len()) };
+        key.len()
+    })
 }
 
 /// Seal or open a storage v3 record or part under a 32-byte key.
@@ -401,37 +419,39 @@ pub unsafe extern "C" fn atd_labyrinth_v3_aead(
     output: *mut u8,
     capacity: usize,
 ) -> usize {
-    if key.is_null()
-        || aad.is_null()
-        || input.is_null()
-        || output.is_null()
-        || key_len != 32
-        || !(1..=MAX_AAD).contains(&aad_len)
-        || input_len == 0
-        || input_len > MAX_V3_INPUT + OVERHEAD
-    {
-        return 0;
-    }
-    let mut secret = Zeroizing::new([0u8; 32]);
-    // SAFETY: Swift lends non-null buffers only for the duration of this call.
-    let result = unsafe {
-        secret.copy_from_slice(std::slice::from_raw_parts(key, key_len));
-        v3_aead(
-            open,
-            &secret,
-            std::slice::from_raw_parts(aad, aad_len),
-            std::slice::from_raw_parts(input, input_len),
-        )
-    };
-    let Some(bytes) = result else {
-        return 0;
-    };
-    if bytes.len() > capacity {
-        return 0;
-    }
-    // SAFETY: bytes is freshly allocated by Labyrinth and cannot alias output.
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
-    bytes.len()
+    ffi_guard(|| {
+        if key.is_null()
+            || aad.is_null()
+            || input.is_null()
+            || output.is_null()
+            || key_len != 32
+            || !(1..=MAX_AAD).contains(&aad_len)
+            || input_len == 0
+            || input_len > MAX_V3_INPUT + OVERHEAD
+        {
+            return 0;
+        }
+        let mut secret = Zeroizing::new([0u8; 32]);
+        // SAFETY: Swift lends non-null buffers only for the duration of this call.
+        let result = unsafe {
+            secret.copy_from_slice(std::slice::from_raw_parts(key, key_len));
+            v3_aead(
+                open,
+                &secret,
+                std::slice::from_raw_parts(aad, aad_len),
+                std::slice::from_raw_parts(input, input_len),
+            )
+        };
+        let Some(bytes) = result else {
+            return 0;
+        };
+        if bytes.len() > capacity {
+            return 0;
+        }
+        // SAFETY: bytes is freshly allocated by Labyrinth and cannot alias output.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
+        bytes.len()
+    })
 }
 
 #[cfg(test)]
@@ -781,5 +801,54 @@ mod tests {
         assert!(v3_aead(false, &key, aad, &[], room).is_empty());
         let large = vec![0u8; MAX_V3_INPUT + 1];
         assert!(v3_aead(false, &key, aad, &large, large.len() + OVERHEAD).is_empty());
+    }
+
+    #[test]
+    fn ffi_guard_catches_panics_and_returns_zero() {
+        assert_eq!(ffi_guard(|| 42), 42);
+        assert_eq!(
+            ffi_guard(|| -> usize {
+                panic!("simulated panic inside FFI boundary");
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn clear_zeroizes_large_buffers_and_handles_null_and_zero_len() {
+        // SAFETY: Null pointers and zero-length buffers are safe no-ops.
+        unsafe {
+            atd_labyrinth_clear(std::ptr::null_mut(), 0);
+            atd_labyrinth_clear(std::ptr::null_mut(), 512);
+        }
+
+        let mut untouched = [0xAAu8; 16];
+        // SAFETY: Local buffer with zero length must not be modified.
+        unsafe {
+            atd_labyrinth_clear(untouched.as_mut_ptr(), 0);
+        }
+        assert!(untouched.iter().all(|&b| b == 0xAA));
+
+        let mut medium = vec![0x5Au8; 512];
+        // SAFETY: Local 512-byte buffer is exclusively writable.
+        unsafe {
+            atd_labyrinth_clear(medium.as_mut_ptr(), medium.len());
+        }
+        assert!(medium.iter().all(|&b| b == 0));
+
+        let mut max_buf = vec![0xA5u8; MAX_CLEAR_LEN];
+        // SAFETY: Local 64 KiB buffer is exclusively writable.
+        unsafe {
+            atd_labyrinth_clear(max_buf.as_mut_ptr(), max_buf.len());
+        }
+        assert!(max_buf.iter().all(|&b| b == 0));
+
+        let mut oversized = vec![0xCCu8; MAX_CLEAR_LEN + 64];
+        // SAFETY: Local buffer exceeds MAX_CLEAR_LEN; only the first MAX_CLEAR_LEN bytes are scrubbed.
+        unsafe {
+            atd_labyrinth_clear(oversized.as_mut_ptr(), oversized.len());
+        }
+        assert!(oversized[..MAX_CLEAR_LEN].iter().all(|&b| b == 0));
+        assert!(oversized[MAX_CLEAR_LEN..].iter().all(|&b| b == 0xCC));
     }
 }
