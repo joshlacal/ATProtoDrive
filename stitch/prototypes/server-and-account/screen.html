@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Finder — Server &amp; Account</title>
+<link href="https://fonts.googleapis.com" rel="preconnect"/>
+<link crossorigin="" href="https://fonts.gstatic.com" rel="preconnect"/>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "secondary-fixed": "#c4e7ff",
+            "primary-fixed-dim": "#aac7ff",
+            "surface-container-highest": "#333538",
+            "on-primary": "#003064",
+            "on-primary-container": "#002957",
+            "secondary-container": "#00a6e0",
+            "surface-container-low": "#1a1c1f",
+            "tertiary": "#47e266",
+            "tertiary-fixed": "#6cff82",
+            "on-error": "#690005",
+            "inverse-primary": "#005db8",
+            "tertiary-fixed-dim": "#47e266",
+            "on-secondary-fixed": "#001e2c",
+            "surface": "#111317",
+            "surface-bright": "#37393d",
+            "on-tertiary-fixed": "#002106",
+            "tertiary-container": "#00a73e",
+            "surface-variant": "#333538",
+            "on-tertiary": "#003910",
+            "on-error-container": "#ffdad6",
+            "outline": "#8b91a0",
+            "surface-container": "#1e2023",
+            "on-primary-fixed-variant": "#00468d",
+            "on-secondary-container": "#00374d",
+            "secondary-fixed-dim": "#7bd0ff",
+            "surface-container-lowest": "#0c0e11",
+            "primary": "#aac7ff",
+            "secondary": "#7bd0ff",
+            "on-tertiary-container": "#00320d",
+            "on-primary-fixed": "#001b3e",
+            "on-tertiary-fixed-variant": "#00531a",
+            "on-surface": "#e2e2e6",
+            "background": "#111317",
+            "inverse-surface": "#e2e2e6",
+            "on-surface-variant": "#c0c6d6",
+            "primary-container": "#3e90ff",
+            "on-secondary-fixed-variant": "#004c69",
+            "error-container": "#93000a",
+            "surface-tint": "#aac7ff",
+            "outline-variant": "#414754",
+            "on-background": "#e2e2e6",
+            "surface-container-high": "#282a2d",
+            "on-secondary": "#00354a",
+            "error": "#ffb4ab",
+            "primary-fixed": "#d6e3ff",
+            "surface-dim": "#111317",
+            "inverse-on-surface": "#2f3034"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-lg": "1rem",
+            "space-sm": "0.5rem",
+            "margin": "1rem",
+            "space-xs": "0.25rem",
+            "space-xl": "1.5rem",
+            "gutter": "0px",
+            "space-md": "0.75rem"
+          },
+          "fontFamily": {
+            "label-md": ["Inter"],
+            "headline-lg": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "label-sm": ["Inter"],
+            "body-md": ["Inter"],
+            "label-lg": ["Inter"],
+            "body-sm": ["Inter"],
+            "mono-sm": ["JetBrains Mono"],
+            "headline-md": ["Inter"],
+            "headline-sm": ["Inter"],
+            "body-lg": ["Inter"]
+          },
+          "fontSize": {
+            "label-md": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "headline-lg": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "label-sm": ["10px", { "lineHeight": "12px", "letterSpacing": "0.04em", "fontWeight": "600" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "label-lg": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
+            "headline-md": ["16px", { "lineHeight": "22px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "headline-sm": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 16px;
+      line-height: 1;
+      user-select: none;
+    }
+    /* Custom subtle scrollbar for macOS dark mode */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #333538;
+      border-radius: 3px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #414754;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased selection:bg-primary/20 selection:text-primary overflow-hidden h-screen w-screen flex flex-col">
+<!-- TopNavBar (macOS Window Bar + Finder Workspace Toolbar) -->
+<header class="bg-surface-container dark:bg-surface-container border-b border-outline-variant dark:border-outline-variant flex justify-between items-center w-full px-space-lg h-12 shrink-0 select-none">
+<!-- Left: macOS Traffic Lights + Navigation + Breadcrumb -->
+<div class="flex items-center gap-space-lg">
+<!-- Traffic Lights -->
+<div aria-label="Window controls" class="flex items-center gap-space-sm pr-space-sm">
+<span class="w-3 h-3 rounded-full bg-error inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-secondary-fixed-dim inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-tertiary inline-block"></span>
+</div>
+<!-- Back / Forward / New Folder -->
+<div class="flex items-center gap-space-xs">
+<button class="p-1.5 rounded-lg text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" title="Back" type="button">
+<span class="material-symbols-outlined">chevron_left</span>
+</button>
+<button class="p-1.5 rounded-lg text-on-surface-variant/40 cursor-not-allowed" title="Forward" type="button">
+<span class="material-symbols-outlined">chevron_right</span>
+</button>
+</div>
+<!-- Breadcrumb -->
+<nav aria-label="Breadcrumb" class="flex items-center gap-space-xs font-body-md text-body-md">
+<span class="text-headline-sm font-headline-sm font-semibold text-on-surface dark:text-on-surface">Finder</span>
+<span class="text-outline">/</span>
+<span class="text-on-surface-variant">@alice.bsky.social</span>
+<span class="text-outline">&gt;</span>
+<span class="text-on-surface font-medium">Server &amp; Account</span>
+</nav>
+</div>
+<!-- Right: Toolbar Actions & Search -->
+<div class="flex items-center gap-space-sm">
+<button class="flex items-center gap-space-xs px-space-sm py-1 rounded-lg border border-outline-variant text-label-md font-label-md text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined">create_new_folder</span>
+<span>New Folder</span>
+</button>
+<button class="flex items-center gap-space-xs px-space-sm py-1 rounded-lg border border-outline-variant text-label-md font-label-md text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-95 transition-all duration-150" type="button">
+<span class="material-symbols-outlined">tune</span>
+<span>Sort &amp; Filter</span>
+</button>
+<div class="h-4 w-px bg-outline-variant mx-space-xs"></div>
+<div class="flex items-center gap-space-xs">
+<button class="p-1.5 rounded-lg text-primary dark:text-primary bg-surface-container-high" title="List View" type="button">
+<span class="material-symbols-outlined">view_list</span>
+</button>
+<button class="p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-95 transition-all duration-150" title="Grid View" type="button">
+<span class="material-symbols-outlined">grid_view</span>
+</button>
+<button class="p-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-95 transition-all duration-150" title="Inspector Info" type="button">
+<span class="material-symbols-outlined">info</span>
+</button>
+</div>
+<!-- Search Bar on Right -->
+<div class="relative ml-space-xs">
+<span class="material-symbols-outlined absolute left-2 top-1/2 -translate-y-1/2 text-outline pointer-events-none">search</span>
+<input class="w-44 bg-surface-container-lowest border border-outline-variant rounded-lg pl-7 pr-2.5 py-1 text-body-sm font-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container transition-colors" placeholder="Search" type="text"/>
+</div>
+</div>
+</header>
+<!-- Main 2-Pane Desktop Container -->
+<div class="flex flex-1 min-h-0 w-full">
+<!-- SideNavBar (240px / w-60 translucent charcoal left sidebar) -->
+<aside class="bg-surface-container-low dark:bg-surface-container-low border-r border-outline-variant dark:border-outline-variant flex flex-col justify-between h-full p-space-md w-60 shrink-0 select-none overflow-y-auto">
+<div class="space-y-space-lg">
+<!-- Section: ON MY MAC -->
+<div>
+<div class="px-space-sm pb-space-xs text-label-sm font-label-sm uppercase tracking-wider text-on-surface-variant dark:text-on-surface-variant">
+            On My Mac
+          </div>
+<nav class="space-y-0.5">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined text-secondary">folder</span>
+<span>Files</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">schedule</span>
+<span>Recent</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">star</span>
+<span>Starred</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">delete</span>
+<span>Trash</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">backup</span>
+<span>Backups</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">history</span>
+<span>Activity</span>
+</a>
+</nav>
+</div>
+<!-- Section: CONNECTED ACCOUNT -->
+<div>
+<div class="px-space-sm pb-space-xs text-label-sm font-label-sm uppercase tracking-wider text-on-surface-variant dark:text-on-surface-variant">
+            Connected Account
+          </div>
+<nav class="space-y-0.5">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">cloud</span>
+<span>My Drive</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">group</span>
+<span>Shared with Me</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">dashboard</span>
+<span>Overview</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">public</span>
+<span>Public Records</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">description</span>
+<span>Public Files</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">workspaces</span>
+<span>Spaces</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">lock</span>
+<span>Private App State</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">cloud_sync</span>
+<span>Backups</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">bolt</span>
+<span>Activity</span>
+</a>
+<!-- Active Item: Server & Account -->
+<a aria-current="page" class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm bg-primary-container/20 text-primary dark:text-primary font-medium active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined" style="font-variation-settings: 'FILL' 1;">dns</span>
+<span>Server &amp; Account</span>
+</a>
+</nav>
+</div>
+<!-- Section: UTILITIES -->
+<div>
+<div class="px-space-sm pb-space-xs text-label-sm font-label-sm uppercase tracking-wider text-on-surface-variant dark:text-on-surface-variant">
+            Utilities
+          </div>
+<nav class="space-y-0.5">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">build</span>
+<span>Utilities</span>
+</a>
+</nav>
+</div>
+</div>
+<!-- Sidebar Footer -->
+<div class="pt-space-md border-t border-outline-variant space-y-0.5">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">settings</span>
+<span>Settings</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-body-sm font-body-sm text-on-surface-variant dark:text-on-surface-variant hover:bg-surface-container-high dark:hover:bg-surface-container-high hover:text-on-surface dark:hover:text-on-surface active:scale-95 transition-all duration-150" href="#">
+<span class="material-symbols-outlined">delete</span>
+<span>Trash</span>
+</a>
+</div>
+</aside>
+<!-- Main Workspace (Deep Obsidian #111317, zero floating cards, 1px hairline dividers) -->
+<main class="flex-1 bg-surface overflow-y-auto">
+<div class="max-w-4xl mx-auto px-space-xl py-space-xl">
+<!-- Page Header -->
+<div class="pb-space-lg border-b border-outline-variant flex items-end justify-between">
+<div>
+<h1 class="font-headline-lg text-headline-lg text-on-surface">Server &amp; Account</h1>
+<p class="font-body-md text-body-md text-on-surface-variant mt-space-xs">@alice.bsky.social</p>
+</div>
+<div class="flex items-center gap-space-xs text-label-md font-label-md text-on-surface-variant">
+<span class="w-2 h-2 rounded-full bg-tertiary"></span>
+<span>Session Active</span>
+</div>
+</div>
+<!-- 1. EXACT-DID VERIFICATION -->
+<section class="py-space-lg border-b border-outline-variant">
+<div class="flex items-center justify-between mb-space-md">
+<h2 class="font-label-sm text-label-sm uppercase tracking-wider text-on-surface-variant">EXACT-DID VERIFICATION</h2>
+<span class="inline-flex items-center gap-space-xs px-space-sm py-0.5 rounded-full bg-tertiary/15 text-tertiary font-label-md text-label-md">
+<span class="material-symbols-outlined" style="font-size: 13px; font-variation-settings: 'FILL' 1;">verified</span>
+<span>Verified</span>
+</span>
+</div>
+<div class="divide-y divide-outline-variant">
+<!-- Key-Value Row: DID -->
+<div class="py-space-md flex items-center justify-between">
+<span class="font-body-md text-body-md text-on-surface-variant">Decentralized Identifier (DID)</span>
+<div class="flex items-center gap-space-sm">
+<code class="font-mono-md text-mono-md text-on-surface" id="did-value">did:plc:z72i7hdynmk6r22z27h6tvur</code>
+<button class="p-1 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" onclick="copyText('did-value', this)" title="Copy DID" type="button">
+<span class="material-symbols-outlined" style="font-size: 14px;">content_copy</span>
+</button>
+</div>
+</div>
+<!-- Key-Value Row: PDS Endpoint -->
+<div class="py-space-md flex items-center justify-between">
+<span class="font-body-md text-body-md text-on-surface-variant">PDS Endpoint</span>
+<div class="flex items-center gap-space-sm">
+<code class="font-mono-md text-mono-md text-on-surface">https://bsky.social</code>
+<span class="material-symbols-outlined text-tertiary" style="font-size: 14px;">lock</span>
+</div>
+</div>
+</div>
+</section>
+<!-- 2. OAUTH & SCOPES -->
+<section class="py-space-lg border-b border-outline-variant">
+<h2 class="font-label-sm text-label-sm uppercase tracking-wider text-on-surface-variant mb-space-md">OAUTH &amp; SCOPES</h2>
+<div class="divide-y divide-outline-variant">
+<!-- Auth Mode -->
+<div class="py-space-md flex items-center justify-between">
+<span class="font-body-md text-body-md text-on-surface-variant">Auth Mode</span>
+<code class="font-mono-md text-mono-md text-primary bg-primary/10 px-space-sm py-0.5 rounded-lg">CAB DPoP</code>
+</div>
+<!-- Granted Scopes -->
+<div class="py-space-md flex items-start justify-between gap-space-lg">
+<span class="font-body-md text-body-md text-on-surface-variant pt-0.5 shrink-0">Granted Scopes</span>
+<div class="flex flex-wrap justify-end gap-space-xs">
+<code class="font-mono-sm text-mono-sm text-on-surface bg-surface-container border border-outline-variant px-space-sm py-1 rounded-lg">atproto:space.read</code>
+<code class="font-mono-sm text-mono-sm text-on-surface bg-surface-container border border-outline-variant px-space-sm py-1 rounded-lg">atproto:space.write</code>
+<code class="font-mono-sm text-mono-sm text-on-surface bg-surface-container border border-outline-variant px-space-sm py-1 rounded-lg">atproto:blob.upload</code>
+<code class="font-mono-sm text-mono-sm text-on-surface bg-surface-container border border-outline-variant px-space-sm py-1 rounded-lg">atproto:blob.read</code>
+<code class="font-mono-sm text-mono-sm text-tertiary bg-tertiary/10 border border-tertiary/30 px-space-sm py-1 rounded-lg">labyrinth:vault.access</code>
+</div>
+</div>
+</div>
+</section>
+<!-- 3. SERVICE HEALTH CHECKS -->
+<section class="py-space-lg border-b border-outline-variant">
+<h2 class="font-label-sm text-label-sm uppercase tracking-wider text-on-surface-variant mb-space-md">SERVICE HEALTH CHECKS</h2>
+<div class="divide-y divide-outline-variant">
+<div class="py-space-md flex items-center justify-between">
+<div class="flex items-center gap-space-sm">
+<span class="w-2 h-2 rounded-full bg-tertiary"></span>
+<span class="font-body-md text-body-md text-on-surface">PDS Reachable</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-tertiary">200 OK (18ms)</span>
+</div>
+<div class="py-space-md flex items-center justify-between">
+<div class="flex items-center gap-space-sm">
+<span class="w-2 h-2 rounded-full bg-tertiary"></span>
+<span class="font-body-md text-body-md text-on-surface">Space Host Ready</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-tertiary">Connected</span>
+</div>
+<div class="py-space-md flex items-center justify-between">
+<div class="flex items-center gap-space-sm">
+<span class="w-2 h-2 rounded-full bg-tertiary"></span>
+<span class="font-body-md text-body-md text-on-surface">Labyrinth Keychain Unlocked</span>
+</div>
+<span class="font-mono-sm text-mono-sm text-tertiary">Active</span>
+</div>
+</div>
+</section>
+<!-- 4. ACCOUNT CONTROLS -->
+<section class="pt-space-lg">
+<h2 class="font-label-sm text-label-sm uppercase tracking-wider text-on-surface-variant mb-space-md">ACCOUNT CONTROLS</h2>
+<div class="flex items-center justify-between">
+<p class="font-body-sm text-body-sm text-on-surface-variant">
+              Manage your ATProtoDrive session or revoke local credentials.
+            </p>
+<div class="flex items-center gap-space-sm">
+<button class="px-space-md py-1.5 rounded-lg border border-outline-variant bg-transparent text-label-lg font-label-lg text-on-surface hover:bg-surface-container-high active:scale-95 transition-all duration-150" onclick="showToast('Reconnecting @alice.bsky.social...')" type="button">
+                Reconnect Account
+              </button>
+<button class="px-space-md py-1.5 rounded-lg bg-error-container text-on-error-container text-label-lg font-label-lg hover:opacity-90 active:scale-95 transition-all duration-150" onclick="showToast('Confirmation required to remove account.')" type="button">
+                Remove from ATProtoDrive
+              </button>
+</div>
+</div>
+</section>
+</div>
+</main>
+</div>
+<!-- Minimal Toast Notification -->
+<div class="fixed bottom-4 right-4 bg-surface-container border border-outline-variant text-on-surface px-space-md py-space-sm rounded-lg text-body-sm font-body-sm hidden items-center gap-space-sm" id="toast">
+<span class="material-symbols-outlined text-primary" style="font-size: 16px;">info</span>
+<span id="toast-message"></span>
+</div>
+<script>
+    function copyText(elementId, btn) {
+      const text = document.getElementById(elementId).innerText;
+      navigator.clipboard.writeText(text).then(() => {
+        const icon = btn.querySelector('.material-symbols-outlined');
+        icon.innerText = 'check';
+        icon.classList.add('text-tertiary');
+        setTimeout(() => {
+          icon.innerText = 'content_copy';
+          icon.classList.remove('text-tertiary');
+        }, 1500);
+      });
+    }
+
+    function showToast(message) {
+      const toast = document.getElementById('toast');
+      const toastMsg = document.getElementById('toast-message');
+      toastMsg.innerText = message;
+      toast.classList.remove('hidden');
+      toast.classList.add('flex');
+      setTimeout(() => {
+        toast.classList.add('hidden');
+        toast.classList.remove('flex');
+      }, 2500);
+    }
+  </script>
+</body></html>

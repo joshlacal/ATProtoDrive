@@ -238,7 +238,10 @@ extension DriveV3Store {
                  .syncInProgress, .pendingChanges, .offlineConflict, .cannotWrite,
                  .noSelection, .invalidReaders, .unconfirmedShare, .invalidCode,
                  .invalidArchive, .unsupportedArchive, .vaultMissing,
-                 .insufficientDiskSpace, .uploadPermissionMissing, .paused:
+                 .insufficientDiskSpace, .uploadPermissionMissing, .paused,
+                 .sharingIdentityRequired, .recipientSharingNotEnabled,
+                 .sharingKeyChanged, .tooManyEditors, .folderKeyOmitted,
+                 .memberRemovalIncomplete:
                 return false
             }
         }

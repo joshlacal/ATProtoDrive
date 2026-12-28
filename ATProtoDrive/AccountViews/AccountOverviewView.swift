@@ -182,9 +182,12 @@ public struct AccountOverviewView: View {
                     Text(displayHandle(for: account, snapshot: snapshot))
                         .font(.body.weight(.medium))
                         .lineLimit(1)
-                    Text(status.displayTitle)
+                    Label(status.displayTitle, systemImage: status.symbolName)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(statusColor(status))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(statusColor(status).opacity(0.14), in: Capsule())
                 }
             }
 
@@ -246,7 +249,27 @@ public struct AccountOverviewView: View {
                 }
             }
 
-            if let note = snapshot?.diagnosticNote, !note.isEmpty {
+            if status == .connectedNoSpaces, let snapshot {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text(spacesLimitationSummary(for: snapshot))
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("Public Records, Public Files, Backups, and local storage in On My Mac are available with this account.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 20)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 8)
+            } else if let note = snapshot?.diagnosticNote, !note.isEmpty {
                 Divider()
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: status == .needsAttention ? "exclamationmark.triangle" : "info.circle")
@@ -583,9 +606,18 @@ public struct AccountOverviewView: View {
         }
     }
 
+    private func spacesLimitationSummary(for snapshot: AccountDiagnosticsSnapshot) -> String {
+        let missing = snapshot.missingSpacesCapabilities
+        if missing.isEmpty {
+            return "My Drive requires an AT Protocol Spaces host."
+        }
+        return "My Drive is unavailable because this account’s DID document does not publish \(missing.joined(separator: " or "))."
+    }
+
     private func statusColor(_ status: AccountConnectionStatus) -> Color {
         switch status {
         case .connected: .green
+        case .connectedNoSpaces: .orange
         case .reconnecting: .accentColor
         case .needsAttention: .orange
         case .disconnected: .secondary

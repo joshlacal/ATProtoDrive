@@ -4,7 +4,7 @@ import Foundation
 import Petrel
 
 enum DriveV3Kind: String, Sendable {
-    case vault, head, item, content
+    case vault, head, item, content, pin, folderKey
 
     var collection: String { "blue.catbird.drive.\(rawValue)" }
 }
@@ -13,7 +13,7 @@ enum DriveV3Kind: String, Sendable {
 struct DriveV3Keys: Sendable {
     let space: String
     private let drive: SymmetricKey
-    private let head, item, content, name, journal: SymmetricKey
+    private let head, item, content, pin, folderKey, name, journal: SymmetricKey
 
     init(drive: Data, space: String) throws {
         guard drive.count == 32 else { throw DriveError.invalidData }
@@ -35,8 +35,26 @@ struct DriveV3Keys: Sendable {
         head = derive("head")
         item = derive("item")
         content = derive("content")
+        pin = derive("pin")
+        folderKey = derive("folderKey")
         name = derive("name")
         journal = derive("journal")
+    }
+
+    /// Derives a deterministic seed from the drive key for a named sharing purpose.
+    func deriveSharingSeed(_ purpose: String, byteCount: Int) -> Data {
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: drive,
+            info: Data("blue.catbird.drive.v3|sharing|\(purpose)".utf8),
+            outputByteCount: byteCount
+        )
+        return derived.withUnsafeBytes { Data($0) }
+    }
+
+    /// Derives this account's Labyrinth sharing identity (X25519 + ML-KEM-768 + Ed25519)
+    /// deterministically from the drive key so all of the user's Macs share it.
+    func sharingIdentity() throws -> DriveSharingIdentity {
+        try DriveSharingIdentity.derive(from: self)
     }
 
     /// `index` numbers the content records of one version. Every other record uses 0.
@@ -46,6 +64,21 @@ struct DriveV3Keys: Sendable {
         let label = "\(kind.rawValue)|\(id.uuidString.lowercased())\(suffix)"
         return HMAC<SHA256>.authenticationCode(for: Data(label.utf8), using: name)
             .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Keyed record identifier for a contact pin (`blue.catbird.drive.pin`).
+    func pinRecordKey(for did: String) throws -> String {
+        let normalized = did.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { throw DriveError.invalidData }
+        let label = "pin|\(normalized)"
+        return HMAC<SHA256>.authenticationCode(for: Data(label.utf8), using: name)
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Record key for a numbered folder key (`blue.catbird.drive.folderKey/<n>`).
+    static func folderKeyRecordKey(version: Int) throws -> String {
+        guard version >= 1 else { throw DriveError.invalidData }
+        return String(version)
     }
 
     func seal(_ plain: Data, _ kind: DriveV3Kind, key: String) throws -> Data {
@@ -80,6 +113,8 @@ struct DriveV3Keys: Sendable {
         case .head: head
         case .item: item
         case .content: content
+        case .pin: pin
+        case .folderKey: folderKey
         case .vault: throw DriveError.invalidData
         }
     }
@@ -141,6 +176,26 @@ enum DriveV3Part {
         defer { DriveV3Cipher.clear(&rawKey) }
         return try rawKey.withUnsafeBytes { keyBytes in
             try DriveV3Cipher.run(open: open, input, key: keyBytes, aad: DriveV3Cipher.partAAD)
+        }
+    }
+}
+
+/// Direct Labyrinth v3 AEAD (AES-256-DNDK-GCM) with a caller-supplied 32-byte key and AAD.
+enum DriveV3AEAD {
+    static func seal(_ plain: Data, key: Data, aad: Data) throws -> Data {
+        try run(open: false, plain, key: key, aad: aad)
+    }
+
+    static func open(_ sealed: Data, key: Data, aad: Data) throws -> Data {
+        try run(open: true, sealed, key: key, aad: aad)
+    }
+
+    private static func run(open: Bool, _ input: Data, key: Data, aad: Data) throws -> Data {
+        guard key.count == 32 else { throw DriveError.invalidData }
+        var rawKey = Array(key)
+        defer { DriveV3Cipher.clear(&rawKey) }
+        return try rawKey.withUnsafeBytes { keyBytes in
+            try DriveV3Cipher.run(open: open, input, key: keyBytes, aad: aad)
         }
     }
 }
