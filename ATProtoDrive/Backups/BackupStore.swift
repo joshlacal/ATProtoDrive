@@ -24,6 +24,25 @@ public final class BackupStore {
     public private(set) var verificationReports: [UUID: BackupVerificationReport] = [:]
     public private(set) var verifyingPackageIDs: Set<UUID> = []
 
+    @ObservationIgnored private var reloadGeneration: UInt64 = 0
+    @ObservationIgnored private let listPackagesOperation: @Sendable (BackupService, URL) async throws -> [BackupPackageSummary]
+
+    nonisolated private static func runOffMainActor<T: Sendable>(
+        priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let task = Task.detached(priority: priority) {
+            try Task.checkCancellation()
+            return try operation()
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
     public static func defaultRootDirectory() -> URL {
         let base = (try? FileManager.default.url(
             for: .applicationSupportDirectory,
@@ -42,23 +61,51 @@ public final class BackupStore {
     ) {
         self.rootDirectory = rootDirectory
         self.service = service
+        self.listPackagesOperation = { service, rootDirectory in
+            try await BackupStore.runOffMainActor {
+                try service.listPackages(in: rootDirectory)
+            }
+        }
+    }
+
+    init(
+        rootDirectory: URL = BackupStore.defaultRootDirectory(),
+        service: BackupService = BackupService(),
+        listPackagesOperation: @escaping @Sendable (BackupService, URL) async throws -> [BackupPackageSummary]
+    ) {
+        self.rootDirectory = rootDirectory
+        self.service = service
+        self.listPackagesOperation = listPackagesOperation
     }
 
     // MARK: - Reload & Filtering
 
-    public func reload() {
+    public func reload() async {
+        reloadGeneration &+= 1
+        let generation = reloadGeneration
         isLoading = true
-        defer { isLoading = false }
+
+        let service = self.service
+        let rootDirectory = self.rootDirectory
+        let listPackagesOperation = self.listPackagesOperation
 
         do {
-            let loaded = try service.listPackages(in: rootDirectory)
+            let loaded = try await listPackagesOperation(service, rootDirectory)
+            guard generation == reloadGeneration else { return }
             packages = loaded
             error = nil
 
             let validIDs = Set(loaded.map(\.id))
             verificationReports = verificationReports.filter { validIDs.contains($0.key) }
+            isLoading = false
+        } catch is CancellationError {
+            if generation == reloadGeneration {
+                isLoading = false
+            }
         } catch {
+            guard generation == reloadGeneration else { return }
             self.error = error.localizedDescription
+            isLoading = false
             backupStoreLogger.error("Failed to reload backups: \(error.localizedDescription, privacy: .public)")
         }
     }
@@ -109,7 +156,7 @@ public final class BackupStore {
                 rootDirectory: rootDirectory,
                 progressHandler: progressHandler
             )
-            reload()
+            await reload()
             verificationReports[summary.id] = BackupVerificationReport(
                 isValid: true,
                 tier: summary.manifest.verificationTier ?? .cryptographicallyVerified,
@@ -150,7 +197,7 @@ public final class BackupStore {
                 rootDirectory: rootDirectory,
                 progressHandler: progressHandler
             )
-            reload()
+            await reload()
             verificationReports[summary.id] = BackupVerificationReport(
                 isValid: true,
                 tier: .cryptographicallyVerified,
@@ -199,7 +246,7 @@ public final class BackupStore {
                 credentialGet: credentialGet,
                 progressHandler: progressHandler
             )
-            reload()
+            await reload()
             verificationReports[summary.id] = BackupVerificationReport(
                 isValid: true,
                 tier: .cryptographicallyVerified,
@@ -236,16 +283,28 @@ public final class BackupStore {
         }
     }
 
-    public func loadRecords(for package: BackupPackageSummary) throws -> [BackupRecordEntry] {
-        try service.loadRecords(at: package.packageURL)
+    public func loadRecords(for package: BackupPackageSummary) async throws -> [BackupRecordEntry] {
+        let service = self.service
+        let packageURL = package.packageURL
+        return try await Self.runOffMainActor {
+            try service.loadRecords(at: packageURL)
+        }
     }
 
-    public func trash(package: BackupPackageSummary) throws {
+    public func trash(package: BackupPackageSummary) async throws {
+        let service = self.service
+        let packageURL = package.packageURL
         do {
-            try service.moveToTrash(packageURL: package.packageURL)
+            try await Self.runOffMainActor {
+                try service.moveToTrash(packageURL: packageURL)
+            }
+            reloadGeneration &+= 1
+            isLoading = false
             packages.removeAll { $0.id == package.id }
             verificationReports.removeValue(forKey: package.id)
             error = nil
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             self.error = error.localizedDescription
             throw error
@@ -257,12 +316,16 @@ public final class BackupStore {
     }
 
     @discardableResult
-    public func export(package: BackupPackageSummary, to destinationURL: URL) throws -> URL {
-        try service.copyPackage(from: package.packageURL, to: destinationURL)
+    public func export(package: BackupPackageSummary, to destinationURL: URL) async throws -> URL {
+        let service = self.service
+        let packageURL = package.packageURL
+        return try await Self.runOffMainActor {
+            try service.copyPackage(from: packageURL, to: destinationURL)
+        }
     }
 
     @discardableResult
-    public func exportToFolder(package: BackupPackageSummary) throws -> URL? {
+    public func exportToFolder(package: BackupPackageSummary) async throws -> URL? {
         let savePanel = NSSavePanel()
         savePanel.title = "Export Backup Package"
         savePanel.message = "Choose a destination to copy this verified .atprotodrivebackup package."
@@ -273,7 +336,7 @@ public final class BackupStore {
         guard savePanel.runModal() == .OK, let targetURL = savePanel.url else {
             return nil
         }
-        return try export(package: package, to: targetURL)
+        return try await export(package: package, to: targetURL)
     }
 
     public func clearError() {

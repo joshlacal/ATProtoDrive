@@ -491,4 +491,155 @@ struct DriveFileProviderEngineTests {
         let manyAnchor = await stateStore.currentAnchor(generation: catalog.revision)
         #expect(try manyAnchor.encoded().count < 500)
     }
+
+    @Test func makeStampMatchesDriveFileProviderItemStamp() async throws {
+        var catalog = DriveCatalog()
+        let projectsID = try catalog.createFolder(named: "Projects", parent: nil)
+        let subID = try catalog.createFolder(named: "Sub", parent: projectsID)
+        let trashedFolderID = try catalog.createFolder(named: "OldFolder", parent: nil)
+
+        let emptyVersion = DriveVersion(size: 0, blocks: [])
+        let nonEmptyVersion = DriveVersion(size: 1_024, blocks: nil)
+
+        let activeFileID = UUID()
+        let emptyNoVersionFileID = UUID()
+        let nestedTrashedChildID = UUID()
+        let trashedFileID = UUID()
+
+        try catalog.insert(DriveItem(id: activeFileID, parent: subID, name: "report.txt", kind: .file, versions: [nonEmptyVersion]))
+        try catalog.star([activeFileID], value: true)
+        try catalog.insert(DriveItem(id: emptyNoVersionFileID, parent: nil, name: "placeholder.bin", kind: .file, versions: []))
+        try catalog.insert(DriveItem(id: nestedTrashedChildID, parent: trashedFolderID, name: "inside-trashed.txt", kind: .file, versions: [emptyVersion]))
+        try catalog.insert(DriveItem(id: trashedFileID, parent: nil, name: "trashed.txt", kind: .file, versions: [emptyVersion]))
+        try catalog.trash([trashedFolderID, trashedFileID])
+
+        let pendingIDs: Set<UUID> = [activeFileID, projectsID]
+        let conflictItemIDs: Set<UUID> = [activeFileID]
+        let badgedConflictIDs = DriveFileProviderItem.conflictBadgedIDs(in: catalog, conflictItemIDs: conflictItemIDs)
+
+        for item in catalog.items.values {
+            let isPending = pendingIDs.contains(item.id)
+            let fpItem = DriveFileProviderItem(
+                item: item,
+                catalog: catalog,
+                isPendingUpload: isPending,
+                conflictItemIDs: conflictItemIDs
+            )
+            let directStamp = DriveFileProviderItem.makeStamp(
+                item: item,
+                catalog: catalog,
+                isPendingUpload: isPending,
+                conflictItemIDs: conflictItemIDs
+            )
+            let precomputedConflictStamp = DriveFileProviderItem.makeStamp(
+                item: item,
+                catalog: catalog,
+                isPendingUpload: isPending,
+                badgedConflictIDs: badgedConflictIDs
+            )
+            #expect(directStamp == fpItem.stamp)
+            #expect(precomputedConflictStamp == fpItem.stamp)
+        }
+    }
+
+    @Test func folderChildItemCountExcludesTrashedAndHiddenChildrenAndPreservesTrashedFolderCounts() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, stateStore) = makeLocalEngine(dir)
+
+        let baseAnchor = try await engine.currentSyncAnchor()
+
+        var catalog = DriveCatalog()
+        let activeFolderID = try catalog.createFolder(named: "ActiveFolder", parent: nil)
+        let subFolderID = try catalog.createFolder(named: "SubFolder", parent: activeFolderID)
+        let emptyFolderID = try catalog.createFolder(named: "EmptyFolder", parent: nil)
+        let trashedFolderID = try catalog.createFolder(named: "TrashedFolder", parent: nil)
+
+        let empty = DriveVersion(size: 0, blocks: [])
+        let activeFileID = UUID()
+        let grandchildFileID = UUID()
+        let trashedChildInActiveID = UUID()
+        let hiddenChildInActiveID = UUID()
+        let visibleChildInTrashedID = UUID()
+        let hiddenChildInTrashedID = UUID()
+
+        try catalog.insert(DriveItem(id: activeFileID, parent: activeFolderID, name: "active.txt", kind: .file, versions: [empty]))
+        try catalog.insert(DriveItem(id: grandchildFileID, parent: subFolderID, name: "grandchild.txt", kind: .file, versions: [empty]))
+        try catalog.insert(DriveItem(id: trashedChildInActiveID, parent: activeFolderID, name: "trashed-child.txt", kind: .file, versions: [empty]))
+        try catalog.insert(DriveItem(id: hiddenChildInActiveID, parent: activeFolderID, name: "hidden-child.txt", kind: .file, versions: [empty]))
+        try catalog.insert(DriveItem(id: visibleChildInTrashedID, parent: trashedFolderID, name: "visible-in-trash.txt", kind: .file, versions: [empty]))
+        try catalog.insert(DriveItem(id: hiddenChildInTrashedID, parent: trashedFolderID, name: "hidden-in-trash.txt", kind: .file, versions: [empty]))
+
+        try catalog.trash([trashedChildInActiveID, hiddenChildInActiveID, hiddenChildInTrashedID])
+        try catalog.trash([trashedFolderID])
+        catalog = try await dir.disk.save(catalog)
+
+        let hiddenInActiveTrashedAt = try #require(catalog.items[hiddenChildInActiveID]?.trashedAt)
+        let hiddenInTrashedTrashedAt = try #require(catalog.items[hiddenChildInTrashedID]?.trashedAt)
+        try await stateStore.hideInFinderTrash(id: hiddenChildInActiveID, trashedAt: hiddenInActiveTrashedAt)
+        try await stateStore.hideInFinderTrash(id: hiddenChildInTrashedID, trashedAt: hiddenInTrashedTrashedAt)
+
+        func childCount(in items: [NSFileProviderItem], for id: UUID) -> Int? {
+            let raw = id.uuidString.lowercased()
+            return (items.first { $0.itemIdentifier.rawValue == raw } as? DriveFileProviderItem)?.childItemCount?.intValue
+        }
+
+        // Verify via workingSet enumeration
+        let ws = try await engine.enumerateItems(container: .workingSet)
+        #expect(childCount(in: ws.items, for: activeFolderID) == 2) // active.txt + SubFolder
+        #expect(childCount(in: ws.items, for: subFolderID) == 1)    // grandchild.txt
+        #expect(childCount(in: ws.items, for: emptyFolderID) == 0)
+        #expect(childCount(in: ws.items, for: trashedFolderID) == 1) // visible-in-trash.txt only
+        #expect(childCount(in: ws.items, for: activeFileID) == nil)
+
+        // Verify via enumerateChanges
+        let diff = try await engine.enumerateChanges(container: .workingSet, from: baseAnchor)
+        #expect(childCount(in: diff.updated, for: activeFolderID) == 2)
+        #expect(childCount(in: diff.updated, for: subFolderID) == 1)
+        #expect(childCount(in: diff.updated, for: emptyFolderID) == 0)
+        #expect(childCount(in: diff.updated, for: trashedFolderID) == 1)
+        #expect(childCount(in: diff.updated, for: activeFileID) == nil)
+
+        // Verify parity with single-item lookup
+        let activeSingle = try await engine.item(for: NSFileProviderItemIdentifier(activeFolderID.uuidString.lowercased())).value as? DriveFileProviderItem
+        let trashedSingle = try await engine.item(for: NSFileProviderItemIdentifier(trashedFolderID.uuidString.lowercased())).value as? DriveFileProviderItem
+        #expect(activeSingle?.childItemCount?.intValue == 2)
+        #expect(trashedSingle?.childItemCount?.intValue == 1)
+    }
+
+    @Test func multiPageEnumerationSkipsRedundantSnapshotAndRecordsOnRevisionChange() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, stateStore) = makeLocalEngine(dir)
+
+        var catalog = DriveCatalog()
+        let empty = DriveVersion(size: 0, blocks: [])
+        for i in 1...6 {
+            try catalog.insert(DriveItem(parent: nil, name: "Item-\(i).txt", kind: .file, versions: [empty]))
+        }
+        catalog = try await dir.disk.save(catalog)
+
+        // Page 0 records the snapshot for the initial revision
+        let page0 = try await engine.enumerateItems(container: .rootContainer, pageOffset: 0, pageSize: 2)
+        #expect(page0.items.count == 2)
+        #expect(page0.nextOffset == 2)
+        #expect(await stateStore.hasSnapshot(forGeneration: catalog.revision, stateVersion: page0.syncAnchor.stateVersion))
+
+        // Page 1 at the same revision reuses the existing snapshot without error and returns the next slice
+        let page1 = try await engine.enumerateItems(container: .rootContainer, pageOffset: 2, pageSize: 2)
+        #expect(page1.items.count == 2)
+        #expect(page1.nextOffset == 4)
+        #expect(page1.syncAnchor == page0.syncAnchor)
+
+        // Mutate the catalog so revision advances before fetching page 2
+        try catalog.insert(DriveItem(parent: nil, name: "Item-7.txt", kind: .file, versions: [empty]))
+        catalog = try await dir.disk.save(catalog)
+        #expect(!(await stateStore.hasSnapshot(forGeneration: catalog.revision, stateVersion: page1.syncAnchor.stateVersion)))
+
+        // Page 2 with a new revision must still record a snapshot for the updated revision
+        let page2 = try await engine.enumerateItems(container: .rootContainer, pageOffset: 4, pageSize: 2)
+        #expect(page2.items.count == 2)
+        #expect(page2.syncAnchor.generation == catalog.revision)
+        #expect(await stateStore.hasSnapshot(forGeneration: catalog.revision, stateVersion: page2.syncAnchor.stateVersion))
+    }
 }

@@ -80,7 +80,7 @@ public struct BackupsView: View {
         }
         .navigationTitle("Backups")
         .task(id: "\(accountDID)-\(refreshToken)") {
-            backupStore.reload()
+            await backupStore.reload()
         }
         .onChange(of: accountDID) { _, _ in
             browsingPackage = nil
@@ -108,13 +108,17 @@ public struct BackupsView: View {
             presenting: packageToTrash
         ) { package in
             Button("Move to Trash", role: .destructive) {
-                do {
-                    try backupStore.trash(package: package)
-                    if browsingPackage?.id == package.id {
-                        browsingPackage = nil
+                Task {
+                    do {
+                        try await backupStore.trash(package: package)
+                        if browsingPackage?.id == package.id {
+                            browsingPackage = nil
+                        }
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        actionError = error.localizedDescription
                     }
-                } catch {
-                    actionError = error.localizedDescription
                 }
             }
             Button("Cancel", role: .cancel) {}
@@ -285,7 +289,7 @@ public struct BackupsView: View {
             .disabled(backupStore.isCreatingBackup || account == nil)
 
             Button {
-                backupStore.reload()
+                Task { await backupStore.reload() }
             } label: {
                 Image(systemName: "arrow.clockwise")
             }
@@ -424,10 +428,14 @@ public struct BackupsView: View {
                         }
 
                         Button {
-                            do {
-                                _ = try backupStore.exportToFolder(package: package)
-                            } catch {
-                                actionError = error.localizedDescription
+                            Task {
+                                do {
+                                    _ = try await backupStore.exportToFolder(package: package)
+                                } catch is CancellationError {
+                                    return
+                                } catch {
+                                    actionError = error.localizedDescription
+                                }
                             }
                         } label: {
                             Label("Export Copy…", systemImage: "square.and.arrow.up")
@@ -503,10 +511,14 @@ public struct BackupsView: View {
             Button("Encrypt Copy…", systemImage: "lock") { encryptedExport = package }
 
             Button {
-                do {
-                    _ = try backupStore.exportToFolder(package: package)
-                } catch {
-                    actionError = error.localizedDescription
+                Task {
+                    do {
+                        _ = try await backupStore.exportToFolder(package: package)
+                    } catch is CancellationError {
+                        return
+                    } catch {
+                        actionError = error.localizedDescription
+                    }
                 }
             } label: {
                 Label("Export Copy…", systemImage: "square.and.arrow.up")

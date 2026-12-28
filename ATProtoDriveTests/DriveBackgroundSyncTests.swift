@@ -509,6 +509,43 @@ struct DriveBackgroundSyncTests {
         #expect(migratedCatalog.items.values.first?.name == "legacy.txt")
     }
 
+    @Test func sharedContainerTestingAndFixtureEnvironmentDetection() {
+        #expect(DriveSharedContainer.isTestingEnvironment(environment: [:]) == false)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: [:]) == false)
+
+        let xcTestConfigEnv = ["XCTestConfigurationFilePath": "/tmp/fake.xctestconfiguration"]
+        let xcTestSessionEnv = ["XCTestSessionIdentifier": "session-123"]
+        let publicBrowserFixtureEnv = ["ATPROTODRIVE_FIXTURE_MODE": "public-browser"]
+        let driveFixtureEnv = ["ATPROTODRIVE_FIXTURE_MODE": "drive"]
+        let unknownFixtureEnv = ["ATPROTODRIVE_FIXTURE_MODE": "unknown"]
+
+        #if DEBUG
+        #expect(DriveSharedContainer.isTestingEnvironment(environment: xcTestConfigEnv) == true)
+        #expect(DriveSharedContainer.isTestingEnvironment(environment: xcTestSessionEnv) == true)
+        #expect(DriveSharedContainer.isTestingEnvironment(environment: publicBrowserFixtureEnv) == false)
+        #expect(DriveSharedContainer.isTestingEnvironment(environment: driveFixtureEnv) == false)
+
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: xcTestConfigEnv) == true)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: xcTestSessionEnv) == true)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: publicBrowserFixtureEnv) == true)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: driveFixtureEnv) == true)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: unknownFixtureEnv) == false)
+
+        #expect(DriveSharedContainer.isTestingEnvironment() == true)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment() == true)
+        #else
+        #expect(DriveSharedContainer.isTestingEnvironment(environment: xcTestConfigEnv) == false)
+        #expect(DriveSharedContainer.isTestingEnvironment(environment: xcTestSessionEnv) == false)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: xcTestConfigEnv) == false)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: xcTestSessionEnv) == false)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: publicBrowserFixtureEnv) == false)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: driveFixtureEnv) == false)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment(environment: unknownFixtureEnv) == false)
+        #expect(DriveSharedContainer.isTestingEnvironment() == false)
+        #expect(DriveSharedContainer.isTestingOrFixtureEnvironment() == false)
+        #endif
+    }
+
     @Test func cheapLatestRevisionSkipsCatalogBlockDownloadsWhenUnchanged() async throws {
         let dir = try DriveTestDirectory()
         defer { dir.cleanUp() }
