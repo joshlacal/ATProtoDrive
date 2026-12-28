@@ -154,6 +154,7 @@ public actor BlobPayloadService {
     public static let quarantineAttributeName = "com.apple.quarantine"
 
     typealias QuarantineApplier = @Sendable (URL) throws -> Void
+    typealias QuarantineChecker = @Sendable (URL) -> Bool
     typealias SiblingStageWriter = @Sendable (Data, URL) throws -> Void
     typealias ReplacementDirectoryProvider = @Sendable (URL) throws -> URL
 
@@ -162,6 +163,7 @@ public actor BlobPayloadService {
     private let allowLocalhostDevelopment: Bool
     private let maxBlobBytes: Int
     private let applyQuarantine: QuarantineApplier
+    private let hasQuarantine: QuarantineChecker
 
     public init(
         previewRootDirectory: URL = BlobPayloadService.defaultPreviewRootDirectory,
@@ -174,6 +176,7 @@ public actor BlobPayloadService {
         self.maxBlobBytes = maxBlobBytes
         self.customTransport = transport
         self.applyQuarantine = BlobPayloadService.applyQuarantineAttribute(to:)
+        self.hasQuarantine = BlobPayloadService.hasQuarantineAttribute(at:)
     }
 
     init(
@@ -181,6 +184,7 @@ public actor BlobPayloadService {
         allowLocalhostDevelopment: Bool = false,
         maxBlobBytes: Int = BlobPayloadService.defaultMaxBlobBytes,
         applyQuarantine: @escaping QuarantineApplier,
+        hasQuarantine: @escaping QuarantineChecker = BlobPayloadService.hasQuarantineAttribute(at:),
         transport: BlobPayloadTransport? = nil
     ) {
         self.previewRootDirectory = previewRootDirectory
@@ -188,6 +192,7 @@ public actor BlobPayloadService {
         self.maxBlobBytes = maxBlobBytes
         self.customTransport = transport
         self.applyQuarantine = applyQuarantine
+        self.hasQuarantine = hasQuarantine
     }
 
     /// Creates a policy-validated, DNS-guarded, redirect-constrained, size-bounded streaming
@@ -413,6 +418,17 @@ public actor BlobPayloadService {
             throw BlobPayloadError.activeFormatDownloadOnly(mimeType: requestedMIME)
         }
 
+        let effectiveMaxBytes = maxBytes ?? maxBlobBytes
+        if let cached = try reusablePreviewFromDisk(
+            for: locator,
+            requestedMIME: requestedMIME,
+            allowActiveFormats: allowActiveFormats,
+            effectiveMaxBytes: effectiveMaxBytes,
+            onProgress: onProgress
+        ) {
+            return cached
+        }
+
         let verified = try await fetchVerifiedBlob(locator, maxBytes: maxBytes, onProgress: onProgress)
         let verifiedMIME = verified.contentType
 
@@ -436,6 +452,120 @@ public actor BlobPayloadService {
             contentType: effectiveMIME,
             verification: verified.verification
         )
+    }
+
+    private func reusablePreviewFromDisk(
+        for locator: BlobLocator,
+        requestedMIME: String?,
+        allowActiveFormats: Bool,
+        effectiveMaxBytes: Int,
+        onProgress: (@Sendable (TransferState, Int64, Int64?) -> Void)?
+    ) throws -> BlobPreviewResult? {
+        guard let candidate = try existingPreviewCandidate(
+            for: locator,
+            requestedMIME: requestedMIME,
+            allowActiveFormats: allowActiveFormats
+        ) else {
+            return nil
+        }
+
+        let candidateURL = candidate.fileURL
+        let resourceValues = try? candidateURL.resourceValues(
+            forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+        )
+        guard resourceValues?.isRegularFile == true,
+              resourceValues?.isSymbolicLink != true
+        else {
+            try? FileManager.default.removeItem(at: candidateURL)
+            return nil
+        }
+
+        if let fileSize = resourceValues?.fileSize, fileSize > effectiveMaxBytes {
+            try? FileManager.default.removeItem(at: candidateURL)
+            return nil
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: candidateURL)
+        } catch {
+            try? FileManager.default.removeItem(at: candidateURL)
+            return nil
+        }
+
+        guard data.count <= effectiveMaxBytes else {
+            try? FileManager.default.removeItem(at: candidateURL)
+            return nil
+        }
+
+        let verification: BlobVerificationResult
+        do {
+            verification = try Self.verify(data: data, expectedCID: locator.cid)
+        } catch {
+            try? FileManager.default.removeItem(at: candidateURL)
+            return nil
+        }
+
+        if !hasQuarantine(candidateURL) {
+            do {
+                try applyQuarantine(candidateURL)
+            } catch {
+                try? FileManager.default.removeItem(at: candidateURL)
+                throw error
+            }
+        }
+
+        try Task.checkCancellation()
+        onProgress?(.verifying, verification.byteCount, verification.byteCount)
+        return BlobPreviewResult(
+            locator: locator,
+            fileURL: candidateURL,
+            contentType: candidate.contentType,
+            verification: verification
+        )
+    }
+
+    private func existingPreviewCandidate(
+        for locator: BlobLocator,
+        requestedMIME: String?,
+        allowActiveFormats: Bool
+    ) throws -> (fileURL: URL, contentType: String?)? {
+        guard case .publicRepository(let did, _) = locator.scope else {
+            throw BlobPayloadError.unsupportedScope
+        }
+
+        if let requestedMIME {
+            let expectedURL = try previewFileURL(for: locator, mimeType: requestedMIME)
+            guard FileManager.default.fileExists(atPath: expectedURL.path) else {
+                return nil
+            }
+            return (expectedURL, Self.canonicalPreviewMIMEType(requestedMIME))
+        }
+
+        let didDirectory = previewRootDirectory.appendingPathComponent(
+            Self.sanitizedPathComponent(did),
+            isDirectory: true
+        )
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: didDirectory,
+            includingPropertiesForKeys: nil
+        ) else {
+            return nil
+        }
+
+        let sanitizedCID = Self.sanitizedPathComponent(locator.cid)
+        for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            let ext = entry.pathExtension.lowercased()
+            if !ext.isEmpty,
+               entry.deletingPathExtension().lastPathComponent == sanitizedCID,
+               let inferredMIME = Self.safePreviewMIMETypeByExtension[ext] {
+                return (entry, inferredMIME)
+            }
+            if allowActiveFormats, entry.lastPathComponent == sanitizedCID {
+                return (entry, nil)
+            }
+        }
+        return nil
     }
 
     /// Validates, CID-verifies, quarantines, and atomically materializes an already-fetched blob payload
@@ -552,6 +682,15 @@ public actor BlobPayloadService {
         for entry in entries {
             try? fm.removeItem(at: entry)
         }
+    }
+
+    /// Returns `true` when `com.apple.quarantine` is present and non-empty on `fileURL`.
+    public static func hasQuarantineAttribute(at fileURL: URL) -> Bool {
+        let xattrSize = fileURL.withUnsafeFileSystemRepresentation { path -> Int in
+            guard let path else { return -1 }
+            return getxattr(path, quarantineAttributeName, nil, 0, 0, 0)
+        }
+        return xattrSize > 0
     }
 
     /// Applies the standard macOS `com.apple.quarantine` extended attribute to a materialized file
@@ -982,6 +1121,26 @@ public actor BlobPayloadService {
         "video/mp4": "mp4",
         "video/quicktime": "mov",
         "video/webm": "webm"
+    ]
+
+    private static let safePreviewMIMETypeByExtension: [String: String] = [
+        "png": "image/png",
+        "jpg": "image/jpeg",
+        "gif": "image/gif",
+        "webp": "image/webp",
+        "tiff": "image/tiff",
+        "bmp": "image/bmp",
+        "heic": "image/heic",
+        "avif": "image/avif",
+        "pdf": "application/pdf",
+        "txt": "text/plain",
+        "mp3": "audio/mpeg",
+        "wav": "audio/wav",
+        "ogg": "audio/ogg",
+        "m4a": "audio/mp4",
+        "mp4": "video/mp4",
+        "mov": "video/quicktime",
+        "webm": "video/webm"
     ]
 
     public static func isSafePreviewFormat(mimeType: String?) -> Bool {
