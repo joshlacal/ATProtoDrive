@@ -471,8 +471,9 @@ final class DriveBrowser {
         let snapshot = catalog
         let index = catalogIndex
         let snapshotVersion = catalogVersion
-        var targetQuery = query
-        targetQuery.search = text
+        var nextQuery = query
+        nextQuery.search = text
+        let targetQuery = nextQuery
         let debounce = searchDebounce
         isSearching = true
         queryTask = Task { [weak self] in
@@ -480,7 +481,7 @@ final class DriveBrowser {
                 try? await Task.sleep(for: debounce)
             }
             guard !Task.isCancelled else { return }
-            let computed = await Task.detached(priority: .userInitiated) {
+            let computed = await Task.detached(priority: .userInitiated) { [targetQuery, snapshot, index] in
                 targetQuery.results(in: snapshot, index: index)
             }.value
             guard !Task.isCancelled, let self else { return }
