@@ -169,4 +169,37 @@ struct LabyrinthVaultCeremonyTests {
             )
         }
     }
+
+    @Test func writeCardEnforcesPrivateFilePermissionsAndPreservesParentDirectory() throws {
+        let original = try #require(LabyrinthRecoveryCode.parse(Self.sampleSpaceGroupedCode))
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory
+            .appendingPathComponent("ATProtoDriveRecoveryCardExport-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.path)
+        let initialParentMode = try fm.attributesOfItem(atPath: dir.path)[.posixPermissions] as? Int
+        #expect(initialParentMode == 0o755)
+
+        let cardURL = dir.appendingPathComponent("ATProtoDrive-Recovery-Card.txt", isDirectory: false)
+        try LabyrinthRecoveryCardExporter.writeCard(
+            code: original,
+            accountHandle: "alice.bsky.social",
+            spaceURI: Self.sampleSpaceURI,
+            to: cardURL
+        )
+
+        let contents = try String(contentsOf: cardURL, encoding: .utf8)
+        let extracted = try #require(LabyrinthRecoveryCode.extract(fromFileContents: contents))
+        #expect(extracted == original)
+
+        let fileMode = try fm.attributesOfItem(atPath: cardURL.path)[.posixPermissions] as? Int
+        let fileExcluded = try cardURL.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        let finalParentMode = try fm.attributesOfItem(atPath: dir.path)[.posixPermissions] as? Int
+
+        #expect(fileMode == 0o600)
+        #expect(fileExcluded == true)
+        #expect(finalParentMode == initialParentMode)
+    }
 }
