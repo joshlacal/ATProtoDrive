@@ -1412,7 +1412,7 @@ struct BackupServiceTests {
         let postOnly = try #require(loadedRecords.first(where: { $0.collection == "app.bsky.feed.post" }))
 
         let selectiveDest = exportDir.appendingPathComponent("posts-only-export", isDirectory: true)
-        let exportSummary = try store.exportSelectedRecords([postOnly], from: snapB, to: selectiveDest)
+        let exportSummary = try await store.exportSelectedRecords([postOnly], from: snapB, to: selectiveDest)
         #expect(exportSummary.exportedRecordCount == 1)
         #expect(exportSummary.totalBytesWritten > 0)
 
@@ -1750,6 +1750,81 @@ struct BackupServiceTests {
         // Loading records from a missing package throws BackupError
         await #expect(throws: BackupError.self) {
             _ = try await store.loadRecords(for: created)
+        }
+    }
+
+    @Test("BackupStore async exportSelectedRecords offloads work, propagates errors, and honors task cancellation")
+    @MainActor
+    func testBackupStoreAsyncSelectiveExportAndCancellation() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveAsyncSelectiveRoot")
+        let exportDir = try makeIsolatedTempDirectory(prefix: "ATProtoDriveAsyncSelectiveOut")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+
+        let store = BackupStore(rootDirectory: rootDir, service: service)
+        let created = try await store.createPublicBackup(did: Self.aliceDID, pdsURL: pdsURL)
+
+        let recordWithBlob = BackupRecordEntry(
+            collection: "app.bsky.feed.post",
+            rkey: "3kblobpost",
+            cid: "bafyreiblobpost1",
+            prettyJSON: """
+            {
+              "text": "Post with image attachment",
+              "embed": {
+                "image": {
+                  "$type": "blob",
+                  "ref": { "$link": "bafkreiasyncblobcid1" },
+                  "mimeType": "image/png",
+                  "size": 4096
+                }
+              }
+            }
+            """
+        )
+
+        // 1. Async store entry point writes record, blobs-manifest.json, and export-manifest.json off MainActor
+        let destURL = exportDir.appendingPathComponent("async-selective-export", isDirectory: true)
+        let summary = try await store.exportSelectedRecords([recordWithBlob], from: created, to: destURL)
+        #expect(summary.exportedRecordCount == 1)
+        #expect(summary.exportedBlobReferenceCount == 1)
+        #expect(summary.destinationURL == destURL)
+        #expect(FileManager.default.fileExists(atPath: destURL.appendingPathComponent("app.bsky.feed.post/3kblobpost.json").path))
+        #expect(FileManager.default.fileExists(atPath: destURL.appendingPathComponent("blobs-manifest.json").path))
+        #expect(FileManager.default.fileExists(atPath: destURL.appendingPathComponent("export-manifest.json").path))
+
+        // 2. Empty selection and overlapping destination propagate BackupError through the async store entry point
+        let emptyDest = exportDir.appendingPathComponent("empty-selective-export", isDirectory: true)
+        await #expect(throws: BackupError.self) {
+            _ = try await store.exportSelectedRecords([], from: created, to: emptyDest)
+        }
+        #expect(!FileManager.default.fileExists(atPath: emptyDest.path))
+
+        await #expect(throws: BackupError.self) {
+            _ = try await store.exportSelectedRecords([recordWithBlob], from: created, to: created.packageURL)
+        }
+        #expect(try await service.verifyPackage(at: created.packageURL, policy: .offlineStructuralOnly).isValid)
+
+        // 3. Cancelled task throws CancellationError without writing to destination
+        let cancelledDest = exportDir.appendingPathComponent("cancelled-selective-export", isDirectory: true)
+        let cancelledTask = Task {
+            try await store.exportSelectedRecords([recordWithBlob], from: created, to: cancelledDest)
+        }
+        cancelledTask.cancel()
+        do {
+            _ = try await cancelledTask.value
+            Issue.record("Expected CancellationError for cancelled async selective export")
+        } catch is CancellationError {
+            #expect(!FileManager.default.fileExists(atPath: cancelledDest.path))
         }
     }
 

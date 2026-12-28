@@ -2366,27 +2366,36 @@ public struct LocalBackupBrowserView: View {
 
     private func exportRecords(_ recordsToExport: [BackupRecordEntry]) {
         guard !recordsToExport.isEmpty else { return }
-        do {
-            let summary: BackupSelectiveExportSummary?
-            if let backupStore {
-                summary = try backupStore.exportSelectedRecordsToFolder(recordsToExport, from: activePackage)
-            } else {
-                let savePanel = NSSavePanel()
-                savePanel.title = "Export Selected Records"
-                savePanel.nameFieldStringValue = "selected-records-\(recordsToExport.count)"
-                savePanel.canCreateDirectories = true
-                guard savePanel.runModal() == .OK, let targetURL = savePanel.url else { return }
-                summary = try service.exportSelectedRecords(
-                    recordsToExport,
-                    from: activePackage.packageURL,
-                    to: targetURL
-                )
+        let targetPkg = activePackage
+        let store = backupStore
+        let localService = service
+        Task {
+            do {
+                let summary: BackupSelectiveExportSummary?
+                if let store {
+                    summary = try await store.exportSelectedRecordsToFolder(recordsToExport, from: targetPkg)
+                } else {
+                    let savePanel = NSSavePanel()
+                    savePanel.title = "Export Selected Records"
+                    savePanel.nameFieldStringValue = "selected-records-\(recordsToExport.count)"
+                    savePanel.canCreateDirectories = true
+                    guard savePanel.runModal() == .OK, let targetURL = savePanel.url else { return }
+                    summary = try await Self.runOffMainActor {
+                        try localService.exportSelectedRecords(
+                            recordsToExport,
+                            from: targetPkg.packageURL,
+                            to: targetURL
+                        )
+                    }
+                }
+                if let summary {
+                    showTransientStatus("Exported \(summary.exportedRecordCount) \(summary.exportedRecordCount == 1 ? "record" : "records")")
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                exportError = error.localizedDescription
             }
-            if let summary {
-                showTransientStatus("Exported \(summary.exportedRecordCount) \(summary.exportedRecordCount == 1 ? "record" : "records")")
-            }
-        } catch {
-            exportError = error.localizedDescription
         }
     }
 
