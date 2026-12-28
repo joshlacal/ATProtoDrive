@@ -14,9 +14,15 @@ public struct DriveRepair: Sendable {
     public let server: DriveV3State
     /// The offline copy this was made from.
     public let localRevision: Int?
+    /// Snapshot of the offline catalog used to inspect local versions during selective repair.
+    public let localCatalog: DriveCatalog?
 
     /// Without an offline copy, nobody can say what the server lost.
     public var comparesFiles: Bool { localRevision != nil }
+
+    public var selectableIDs: Set<UUID> {
+        Set(missing.map(\.id)).union(outdated.map(\.id))
+    }
 
     public var summary: String {
         func items(_ count: Int) -> String { "\(count.formatted()) \(count == 1 ? "item" : "items")" }
@@ -41,6 +47,7 @@ public struct DriveRepair: Sendable {
         let theirs = try server.catalog()
         self.server = server
         localRevision = local?.revision
+        localCatalog = local
         guard let local else {
             (missing, lost, outdated, catalog) = ([], [], [], theirs)
             return
@@ -93,9 +100,71 @@ public struct DriveRepair: Sendable {
         self.outdated = outdated.sorted(by: byName)
     }
 
-    public init(missing: [DriveItem], lost: [DriveItem], outdated: [DriveItem] = [], catalog: DriveCatalog, server: DriveV3State, localRevision: Int?) {
+    public init(missing: [DriveItem], lost: [DriveItem], outdated: [DriveItem] = [], catalog: DriveCatalog, server: DriveV3State, localRevision: Int?, localCatalog: DriveCatalog? = nil) {
         (self.missing, self.lost, self.outdated) = (missing, lost, outdated)
-        (self.catalog, self.server, self.localRevision) = (catalog, server, localRevision)
+        (self.catalog, self.server, self.localRevision, self.localCatalog) = (catalog, server, localRevision, localCatalog)
+    }
+
+    /// Returns a selective repair plan restoring only `selectedIDs` (plus any missing ancestor folders required
+    /// for catalog validity) from this Mac, while preserving the server's copy for unchecked items.
+    public func selecting(_ selectedIDs: Set<UUID>) throws -> DriveRepair {
+        guard comparesFiles else { return self }
+        let allSelectable = selectableIDs
+        let chosen = selectedIDs.intersection(allSelectable)
+        if chosen == allSelectable { return self }
+
+        let theirs = try server.catalog()
+        // Include any ancestor folders that exist in `catalog` (repaired) but are missing from `theirs`.
+        var effectiveIDs = chosen
+        for id in chosen {
+            var cursor = catalog.items[id]?.parent
+            while let parentID = cursor {
+                if theirs.items[parentID] == nil, catalog.items[parentID] != nil {
+                    effectiveIDs.insert(parentID)
+                }
+                cursor = catalog.items[parentID]?.parent
+            }
+        }
+
+        var kept: [UUID: DriveItem] = [:]
+        // Start with the server's catalog so nothing the server already has is ever deleted.
+        for (id, item) in theirs.items {
+            kept[id] = item
+        }
+        // Apply selected items from the repaired catalog.
+        for id in effectiveIDs {
+            if let repairedItem = catalog.items[id] {
+                kept[id] = repairedItem
+            }
+        }
+        // Ensure unique non-trashed names per parent folder after selective merge.
+        var names: [UUID?: Set<String>] = [:]
+        for id in effectiveIDs {
+            if let item = kept[id], item.trashedAt == nil {
+                names[item.parent, default: []].insert(DriveFormat.nameKey(item.name))
+            }
+        }
+        for (id, var item) in kept.sorted(by: { $0.key.uuidString < $1.key.uuidString }) where !effectiveIDs.contains(id) {
+            if item.trashedAt == nil {
+                item.name = try DriveCatalog.uniqueName(item.name, excluding: names[item.parent] ?? [])
+                names[item.parent, default: []].insert(DriveFormat.nameKey(item.name))
+                kept[id] = item
+            }
+        }
+
+        let selectiveCatalog = try DriveCatalog(revision: theirs.revision, items: DriveV3State.settled(kept)).storedForm()
+        try selectiveCatalog.validate()
+        let selectedMissing = missing.filter { effectiveIDs.contains($0.id) }
+        let selectedOutdated = outdated.filter { effectiveIDs.contains($0.id) }
+        return DriveRepair(
+            missing: selectedMissing,
+            lost: lost,
+            outdated: selectedOutdated,
+            catalog: selectiveCatalog,
+            server: server,
+            localRevision: localRevision,
+            localCatalog: localCatalog
+        )
     }
 }
 

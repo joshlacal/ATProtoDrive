@@ -469,6 +469,118 @@ struct DriveSpaceTests {
         #expect(await gated.startedCount() <= DriveBlockRunner.defaultMaxConcurrency)
     }
 
+    @Test func textSaveUsesBoundedConcurrencyPreservesBlockOrderAndPropagatesCancellation() async throws {
+        actor TrackedTextStorage: DriveBlockStorage {
+            private let inner: SpaceDriveStorage
+            private var delayByKey: [String: Duration] = [:]
+            private var defaultDelay: Duration = .milliseconds(20)
+            private var activePuts = 0
+            private var peakPuts = 0
+            private var startedPuts = 0
+            private var waitTarget = 0
+            private var waitContinuation: CheckedContinuation<Void, Never>?
+
+            init(inner: SpaceDriveStorage) { self.inner = inner }
+
+            func setDelays(_ delays: [String: Duration], default defaultDelay: Duration = .milliseconds(20)) {
+                delayByKey = delays
+                self.defaultDelay = defaultDelay
+            }
+            func resetStats() { activePuts = 0; peakPuts = 0; startedPuts = 0 }
+            func stats() -> (peakPuts: Int, startedPuts: Int) { (peakPuts, startedPuts) }
+
+            func waitForStarted(_ target: Int) async {
+                if startedPuts >= target { return }
+                waitTarget = target
+                await withCheckedContinuation { continuation in
+                    if startedPuts >= target {
+                        continuation.resume()
+                    } else {
+                        waitContinuation = continuation
+                    }
+                }
+            }
+
+            func load() async throws -> DriveCatalog { try await inner.load() }
+            func holds(_ key: String) async -> Bool { await inner.holds(key) }
+            func get(_ key: String) async throws -> Data { try await inner.get(key) }
+            func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                        progress: @escaping DriveProgress) async throws -> DriveCatalog {
+                try await storeContents(of: catalog, replacing: before, from: source, progress: progress)
+                try await inner.commit(catalog, replacing: before.revision)
+                return catalog
+            }
+
+            func put(_ data: Data, key: String) async throws {
+                startedPuts += 1
+                activePuts += 1
+                peakPuts = max(peakPuts, activePuts)
+                if waitTarget > 0, startedPuts >= waitTarget, let continuation = waitContinuation {
+                    waitContinuation = nil
+                    waitTarget = 0
+                    continuation.resume()
+                }
+                defer { activePuts -= 1 }
+                try await Task.sleep(for: delayByKey[key] ?? defaultDelay)
+                try await inner.put(data, key: key)
+            }
+        }
+
+        let server = DriveTestSpace()
+        let tracked = TrackedTextStorage(inner: server.drive())
+        var chunks: [String] = []
+        var delays: [String: Duration] = [:]
+        for index in 0..<6 {
+            let letter = Character(UnicodeScalar(65 + index)!)
+            let chunk = String(repeating: letter, count: DriveFormat.blockSize)
+            chunks.append(chunk)
+            // Earlier blocks take longer so concurrent puts finish out of order.
+            delays[DriveFormat.digest(Data(chunk.utf8))] = .milliseconds(10 + (5 - index) * 10)
+        }
+        let tail = "final-tail-block"
+        chunks.append(tail)
+        let fullText = chunks.joined()
+        await tracked.setDelays(delays)
+
+        let saved = try await DriveFiles.text(
+            fullText,
+            named: "LargeNote.txt",
+            parent: nil,
+            catalog: DriveCatalog(),
+            storage: tracked
+        )
+        let stats = await tracked.stats()
+        #expect(stats.peakPuts > 1)
+        #expect(stats.peakPuts <= DriveBlockRunner.defaultMaxConcurrency)
+        let id = try #require(saved.selection.first)
+        let version = try #require(saved.catalog.items[id]?.current)
+        #expect(version.blocks == chunks.map { DriveFormat.digest(Data($0.utf8)) })
+        #expect(try await DriveFiles.read(version, from: server.drive(), maximum: fullText.utf8.count) == Data(fullText.utf8))
+
+        // 4 MiB limit remains enforced.
+        let oversized = String(repeating: "x", count: 4 * 1024 * 1024 + 1)
+        await #expect(throws: DriveError.tooLarge) {
+            try await DriveFiles.text(oversized, named: "TooBig.txt", parent: nil, catalog: saved.catalog, storage: tracked)
+        }
+
+        // Cancellation propagates promptly and bounds started puts.
+        let cancelServer = DriveTestSpace()
+        let gated = TrackedTextStorage(inner: cancelServer.drive())
+        await gated.setDelays([:], default: .seconds(5))
+        let task = Task {
+            try await DriveFiles.text(fullText, named: "Cancelled.txt", parent: nil, catalog: DriveCatalog(), storage: gated)
+        }
+        await gated.waitForStarted(2)
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected cancellation propagation.
+        }
+        #expect(await gated.stats().startedPuts <= DriveBlockRunner.defaultMaxConcurrency)
+    }
+
     @Test func commitRevUnchangedShortCircuitsLatestRevisionWithoutListScans() async throws {
         actor CallCounter {
             var listCalls = 0

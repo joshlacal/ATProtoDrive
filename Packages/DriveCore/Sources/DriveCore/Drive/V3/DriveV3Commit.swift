@@ -249,19 +249,47 @@ extension DriveV3Store {
         return next
     }
 
+    private enum ReconcileProbe: Sendable {
+        case content(String)
+        case drop(String)
+
+        var key: String {
+            switch self {
+            case .content(let key), .drop(let key): key
+            }
+        }
+    }
+
+    private struct ReconcileResult: Sendable {
+        let probe: ReconcileProbe
+        let exists: Bool
+    }
+
     /// Compares the batch with what the server has. Returns whether anything differed from what was assumed.
     private func reconcile(_ batch: inout DriveV3Batch, _ stored: inout Set<String>) async throws -> Bool {
+        let host = host
+        let probes = batch.contents.map { ReconcileProbe.content($0.key) }
+            + batch.dropContents.map { ReconcileProbe.drop($0) }
         var changed = false
-        for content in batch.contents {
-            let exists = try await host.read(.content, key: content.key) != nil
-            guard exists != stored.contains(content.key) else { continue }
-            if exists { stored.insert(content.key) } else { stored.remove(content.key) }
-            changed = true
-        }
-        for key in batch.dropContents where try await host.read(.content, key: key) == nil {
-            batch.dropContents.remove(key)
-            changed = true
-        }
+        try await DriveBlockRunner.run(
+            probes,
+            operation: { probe in
+                let exists = try await host.read(.content, key: probe.key) != nil
+                return ReconcileResult(probe: probe, exists: exists)
+            },
+            onComplete: { result in
+                switch result.probe {
+                case .content(let key):
+                    guard result.exists != stored.contains(key) else { return }
+                    if result.exists { stored.insert(key) } else { stored.remove(key) }
+                    changed = true
+                case .drop(let key):
+                    guard !result.exists else { return }
+                    batch.dropContents.remove(key)
+                    changed = true
+                }
+            }
+        )
         return changed
     }
 
