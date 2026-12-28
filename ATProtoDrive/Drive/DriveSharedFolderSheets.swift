@@ -304,7 +304,9 @@ struct DriveSharingIdentitySetupView: View {
             publishedIdentity = identity
             onEnabled?(identity)
         } catch is CancellationError {}
-        catch {
+        catch DriveError.vaultLocked {
+            model.handleVaultLocked()
+        } catch {
             self.error = DriveBrowser.describe(error)
         }
     }
@@ -536,6 +538,8 @@ struct DriveShareFolderSheet: View {
                 let keys = try await v3.store.keys()
                 localIdentity = try keys.sharingIdentity()
             }
+        } catch DriveError.vaultLocked {
+            model.handleVaultLocked()
         } catch {
             self.error = DriveBrowser.describe(error)
         }
@@ -581,7 +585,9 @@ struct DriveShareFolderSheet: View {
             ))
             recipientInput = ""
         } catch is CancellationError {}
-        catch {
+        catch DriveError.vaultLocked {
+            model.handleVaultLocked()
+        } catch {
             self.error = DriveBrowser.describe(error)
         }
     }
@@ -607,7 +613,9 @@ struct DriveShareFolderSheet: View {
             )
             createdAddress = result.space.uriString()
         } catch is CancellationError {}
-        catch {
+        catch DriveError.vaultLocked {
+            model.handleVaultLocked()
+        } catch {
             self.error = DriveBrowser.describe(error)
         }
     }

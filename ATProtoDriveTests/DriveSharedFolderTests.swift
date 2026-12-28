@@ -578,4 +578,21 @@ final class DriveSharedFolderTests: XCTestCase {
             hasAccount: true
         ))
     }
+
+    func testDriveV3AEADRejectsNon32ByteKeys() throws {
+        let plain = Data("shared-folder-payload".utf8)
+        let aad = Data("blue.catbird.drive.folder|test".utf8)
+        let validKey = Data(repeating: 0x42, count: 32)
+        let sealed = try DriveV3AEAD.seal(plain, key: validKey, aad: aad)
+        XCTAssertEqual(try DriveV3AEAD.open(sealed, key: validKey, aad: aad), plain)
+
+        for invalidKey in [Data(), Data(repeating: 0x42, count: 31), Data(repeating: 0x42, count: 33)] {
+            XCTAssertThrowsError(try DriveV3AEAD.seal(plain, key: invalidKey, aad: aad)) { error in
+                XCTAssertEqual(error as? DriveError, .invalidData)
+            }
+            XCTAssertThrowsError(try DriveV3AEAD.open(sealed, key: invalidKey, aad: aad)) { error in
+                XCTAssertEqual(error as? DriveError, .invalidData)
+            }
+        }
+    }
 }

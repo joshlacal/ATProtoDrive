@@ -183,13 +183,20 @@ enum DriveV3Part {
 /// Direct Labyrinth v3 AEAD (AES-256-DNDK-GCM) with a caller-supplied 32-byte key and AAD.
 enum DriveV3AEAD {
     static func seal(_ plain: Data, key: Data, aad: Data) throws -> Data {
-        guard key.count == 32 else { throw DriveError.invalidData }
-        return try DriveV3Cipher.run(open: false, plain, key: SymmetricKey(data: key), aad: aad)
+        try run(open: false, plain, key: key, aad: aad)
     }
 
     static func open(_ sealed: Data, key: Data, aad: Data) throws -> Data {
+        try run(open: true, sealed, key: key, aad: aad)
+    }
+
+    private static func run(open: Bool, _ input: Data, key: Data, aad: Data) throws -> Data {
         guard key.count == 32 else { throw DriveError.invalidData }
-        return try DriveV3Cipher.run(open: true, sealed, key: SymmetricKey(data: key), aad: aad)
+        var rawKey = Array(key)
+        defer { DriveV3Cipher.clear(&rawKey) }
+        return try rawKey.withUnsafeBytes { keyBytes in
+            try DriveV3Cipher.run(open: open, input, key: keyBytes, aad: aad)
+        }
     }
 }
 
