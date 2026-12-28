@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 /// Records which contents a commit asks for.
 actor DriveRecordingSource: DriveReadable {

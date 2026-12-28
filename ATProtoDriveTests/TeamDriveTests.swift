@@ -3,6 +3,8 @@ import Foundation
 import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
+@testable import DriveBackgroundSync
 
 @Suite("Team Shared Drives")
 struct TeamDriveTests {

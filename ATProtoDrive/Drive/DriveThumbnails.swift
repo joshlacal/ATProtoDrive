@@ -2,6 +2,7 @@ import Darwin
 import Foundation
 import ImageIO
 import SwiftUI
+import DriveCore
 
 /// Bounded, memory-only thumbnails belong to a single Drive window. Scrolling
 /// through a remote directory never fetches the file payloads automatically.

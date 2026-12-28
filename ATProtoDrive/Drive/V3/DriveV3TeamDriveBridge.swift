@@ -1,6 +1,7 @@
 import Foundation
 import Petrel
 import PetrelGroups
+import DriveCore
 
 /// Bridge connecting Atmosphere Groups (`PetrelGroups` / `org.atgrp.policy`) with
 /// ATProtoDrive's Storage v3 Labyrinth-encrypted shared folder engine.

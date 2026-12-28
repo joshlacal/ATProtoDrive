@@ -8,6 +8,7 @@ import Petrel
 import SwiftUI
 #if os(macOS)
 import AppKit
+import DriveCore
 #endif
 
 public struct SpacePolicyEditorSheet: View {

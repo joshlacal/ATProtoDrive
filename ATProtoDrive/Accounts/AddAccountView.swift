@@ -4,6 +4,7 @@
 //
 
 import SwiftUI
+import DriveCore
 
 struct AddAccountView: View {
     @Environment(AccountStore.self) private var accountStore

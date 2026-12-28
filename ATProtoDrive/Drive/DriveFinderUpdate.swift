@@ -1,4 +1,5 @@
 import Foundation
+import DriveCore
 
 /// A read-only comparison followed by an explicit, additive update. Matching uses
 /// the same normalized sibling names as the catalog. Existing IDs, stars, Trash

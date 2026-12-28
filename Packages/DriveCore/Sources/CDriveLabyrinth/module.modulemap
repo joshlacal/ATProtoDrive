@@ -1,0 +1,4 @@
+module CDriveLabyrinth {
+    header "CDriveLabyrinth.h"
+    export *
+}

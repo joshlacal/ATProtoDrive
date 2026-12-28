@@ -8,6 +8,7 @@ import Petrel
 import SwiftUI
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 private actor MutationSpy<Input: Sendable> {
     private(set) var inputs: [Input] = []

@@ -4,6 +4,7 @@ import Foundation
 import Testing
 import UniformTypeIdentifiers
 @testable import ATProtoDrive
+@testable import DriveCore
 
 private final class TestItemTemplate: NSObject, NSFileProviderItem, @unchecked Sendable {
     let itemIdentifier: NSFileProviderItemIdentifier

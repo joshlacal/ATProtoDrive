@@ -1,6 +1,7 @@
 import FileProvider
 import Foundation
 import Network
+import DriveCore
 
 private struct UncheckedBox<Value>: @unchecked Sendable {
     let value: Value

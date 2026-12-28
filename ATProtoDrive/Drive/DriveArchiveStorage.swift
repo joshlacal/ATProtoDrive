@@ -1,4 +1,5 @@
 import Foundation
+import DriveCore
 
 extension DriveArchive {
     struct Attachment: Sendable {

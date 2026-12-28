@@ -7,6 +7,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import Petrel
+import DriveCore
 
 public struct BackupService: Sendable {
     public static let defaultMaximumPublicCARBytes: Int = 512 * 1_048_576

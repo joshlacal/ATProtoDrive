@@ -1,6 +1,7 @@
 import AppKit
 import ServiceManagement
 import SwiftUI
+import DriveCore
 
 struct DriveFinderStatusPopover: View {
     @Bindable var model: DriveBrowser

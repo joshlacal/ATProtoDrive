@@ -1,4 +1,5 @@
 import SwiftUI
+import DriveCore
 
 /// Shown when the server has an older copy than this Mac has seen.
 struct DriveRepairView: View {

@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 struct DriveMergeTests {
     /// Papers/ holds Draft.txt. Old/ holds Kept.txt. Note.txt is at the top.

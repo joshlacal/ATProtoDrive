@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 struct DriveTestDirectory {
     let root: URL

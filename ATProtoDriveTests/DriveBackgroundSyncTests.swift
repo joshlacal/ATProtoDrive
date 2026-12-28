@@ -6,6 +6,8 @@ import Petrel
 import Testing
 import UniformTypeIdentifiers
 @testable import ATProtoDrive
+@testable import DriveCore
+@testable import DriveBackgroundSync
 
 private final class SyncTestTemplate: NSObject, NSFileProviderItem, @unchecked Sendable {
     let itemIdentifier: NSFileProviderItemIdentifier

@@ -3,6 +3,7 @@ import Foundation
 import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 struct DriveV3CommitTests {
     private let host = DriveV3FakeHost()

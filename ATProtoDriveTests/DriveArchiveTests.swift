@@ -2,6 +2,7 @@ import CoreGraphics
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 extension DriveArchiveFixture {
     /// Widely known fixture code. Only for public, synthetic test data.

@@ -1,6 +1,7 @@
 import Foundation
 import Petrel
 @testable import ATProtoDrive
+@testable import DriveCore
 
 /// A server with the real rules, and switches that make it misbehave.
 /// Like Swan, it never says why it refused a batch.

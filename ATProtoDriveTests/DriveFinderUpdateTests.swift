@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 @Suite("Reviewed Finder changes")
 struct DriveFinderUpdateTests {

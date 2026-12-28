@@ -4,6 +4,7 @@ import Foundation
 import Observation
 import Petrel
 import ServiceManagement
+import DriveCore
 
 /// Main-app coordinator for Finder File Provider domains and the background sync agent.
 /// All `NSFileProviderManager` and `SMAppService` calls are automatically skipped during

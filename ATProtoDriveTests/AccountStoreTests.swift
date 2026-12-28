@@ -7,6 +7,7 @@ import Foundation
 import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 @Suite("AccountStore Tests")
 struct AccountStoreTests {

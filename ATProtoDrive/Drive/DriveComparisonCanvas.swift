@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+import DriveCore
 
 /// Unified inline desktop comparison surface operating in three modes:
 /// Version History, Finder Update Review, and Offline Conflict Resolution.

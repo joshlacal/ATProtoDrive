@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import DriveCore
 
 /// A storage v3 drive saves a large import in steps. What arrived before a failure stays.
 struct DriveImportError: LocalizedError {

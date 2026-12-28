@@ -2,6 +2,7 @@ import AppKit
 import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
+import DriveCore
 
 /// Measure the detail pane, since the sidebar can be resized or hidden independently.
 struct DriveInspectorLayout {

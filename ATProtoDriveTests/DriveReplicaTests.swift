@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 @Suite("Offline My Drive")
 struct DriveReplicaTests {

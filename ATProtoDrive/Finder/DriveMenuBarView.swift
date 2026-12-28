@@ -1,6 +1,7 @@
 import AppKit
 import ServiceManagement
 import SwiftUI
+import DriveCore
 
 struct DriveMenuBarView: View {
     @Environment(DriveFinderController.self) private var finderController

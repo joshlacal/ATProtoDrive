@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Observation
 import UniformTypeIdentifiers
+import DriveCore
 
 enum DriveSection: String, CaseIterable, Identifiable {
     case files = "Files", recent = "Recent", starred = "Starred", trash = "Trash"

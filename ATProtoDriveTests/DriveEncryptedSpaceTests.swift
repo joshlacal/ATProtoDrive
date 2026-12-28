@@ -4,6 +4,8 @@ import Petrel
 import Security
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
+@testable import DriveBackgroundSync
 
 private actor MockEncryptedSpaceServer {
     var policy: SpacePolicySummary = .personal

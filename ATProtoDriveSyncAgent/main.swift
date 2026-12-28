@@ -1,4 +1,6 @@
 import Foundation
+import DriveCore
+import DriveBackgroundSync
 
 let args = Set(CommandLine.arguments.dropFirst())
 let runner = DriveBackgroundSyncRunner()

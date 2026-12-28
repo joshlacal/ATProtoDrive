@@ -3,6 +3,7 @@ import Foundation
 import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 @Suite("Drive navigation, search and transfers")
 struct DriveExperienceTests {

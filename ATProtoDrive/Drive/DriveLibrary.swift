@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import DriveCore
 
 /// The library owns storage and publishes invalidations. Navigation and selection
 /// stay in their own window. Sign-in is never required to recover to this Mac.

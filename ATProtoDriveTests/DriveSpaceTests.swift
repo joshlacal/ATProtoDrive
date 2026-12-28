@@ -2,6 +2,7 @@ import Foundation
 import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 /// Cross the actual Petrel JSON boundary, including $bytes and $type, for every simulated Space call.
 actor DriveTestSpace {

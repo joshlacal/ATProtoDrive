@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 struct DriveStudioTests {
     @Test func markdownParserHandlesHeadingsListsCodeBlocksAndBlockquotes() {

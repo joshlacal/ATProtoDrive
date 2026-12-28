@@ -1,5 +1,6 @@
 import Foundation
 import Petrel
+import DriveCore
 
 /// An encrypted file contains either a self-contained Drive snapshot or a verified
 /// repository archive. Only the format identifier, salt and frame lengths are clear.

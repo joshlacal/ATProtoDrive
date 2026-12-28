@@ -2,6 +2,7 @@ import Foundation
 import Petrel
 import Testing
 @testable import ATProtoDrive
+@testable import DriveCore
 
 struct DriveV3ContentsTests {
     private static let block = DriveFormat.blockSize

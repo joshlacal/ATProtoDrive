@@ -1,6 +1,7 @@
 import AppKit
 import QuickLookUI
 import SwiftUI
+import DriveCore
 
 /// AppKit QLPreviewView wrapper hosted inside the inline Quick-Preview Stage.
 struct DriveQLPreviewRepresentable: NSViewRepresentable {

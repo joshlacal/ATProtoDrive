@@ -8,6 +8,7 @@ import Foundation
 import os
 #if os(macOS)
 import AppKit
+import DriveCore
 #endif
 
 /// Abstraction over interactive OAuth session presentation so flows can be tested deterministically.

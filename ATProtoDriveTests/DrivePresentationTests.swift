@@ -2,6 +2,7 @@
     import AppKit
     import Petrel
     import PetrelCore
+@testable import DriveCore
     @preconcurrency import ScreenCaptureKit
     import SwiftUI
     import XCTest

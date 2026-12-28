@@ -1,5 +1,6 @@
 #if DEBUG
     import Foundation
+import DriveCore
 
     /// A temporary, fully editable disk library for exercising the normal file and backup paths.
     enum DriveSample {
