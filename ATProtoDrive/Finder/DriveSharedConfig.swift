@@ -1,3 +1,5 @@
+import CoreFoundation
+import Darwin
 import Foundation
 import DriveCore
 #if canImport(FileProvider)
@@ -484,33 +486,514 @@ struct DriveSharedConfigStore: Sendable {
     }
 }
 
-/// Cross-process notifications carrying only sanitized domain identifiers (no tokens, paths, or filenames).
-enum DriveDistributedSignals {
-    static let driveDidChange = Notification.Name("blue.catbird.atprotodrive.driveDidChange")
-    static let syncRequested = Notification.Name("blue.catbird.atprotodrive.syncRequested")
-    static let configDidChange = Notification.Name("blue.catbird.atprotodrive.configDidChange")
-    static let authResolved = Notification.Name("blue.catbird.atprotodrive.authResolved")
+/// Signal kinds exchanged between `ATProtoDrive.app`, `ATProtoDriveFileProvider.appex`,
+/// and `ATProtoDriveSyncAgent` via the private App Group generation ledger.
+enum DriveSignalKind: String, Codable, CaseIterable, Hashable, CodingKeyRepresentable, Sendable {
+    case driveDidChange
+    case syncRequested
+    case configDidChange
+    case authResolved
+}
 
-    static func post(_ name: Notification.Name, domainID: String? = nil) {
-        DistributedNotificationCenter.default().postNotificationName(
-            name,
-            object: domainID,
-            userInfo: nil,
-            deliverImmediately: true
-        )
+/// Explicit target scope for a recorded App Group signal.
+/// Eliminates wildcard `nil` matching on untrusted session-wide notifications.
+enum DriveSignalScope: Codable, Equatable, Hashable, Sendable {
+    case domain(String)
+    case global
+
+    private enum CodingKeys: String, CodingKey {
+        case type
+        case domainID
     }
 
-    static func observe(_ name: Notification.Name, handler: @escaping @Sendable (_ domainID: String?) -> Void) -> NSObjectProtocol {
-        DistributedNotificationCenter.default().addObserver(
-            forName: name,
-            object: nil,
-            queue: nil
-        ) { notification in
-            handler(notification.object as? String)
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let type = try container.decode(String.self, forKey: .type)
+        switch type {
+        case "domain":
+            let id = try container.decode(String.self, forKey: .domainID)
+            guard !id.isEmpty else {
+                throw DecodingError.dataCorruptedError(
+                    forKey: .domainID,
+                    in: container,
+                    debugDescription: "Domain signal scope requires a non-empty domainID."
+                )
+            }
+            self = .domain(id)
+        case "global":
+            self = .global
+        default:
+            throw DecodingError.dataCorruptedError(
+                forKey: .type,
+                in: container,
+                debugDescription: "Unknown signal scope type: \(type)"
+            )
         }
     }
 
-    static func removeObserver(_ token: NSObjectProtocol) {
-        DistributedNotificationCenter.default().removeObserver(token)
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .domain(let id):
+            try container.encode("domain", forKey: .type)
+            try container.encode(id, forKey: .domainID)
+        case .global:
+            try container.encode("global", forKey: .type)
+        }
+    }
+
+    func matches(domainID: String) -> Bool {
+        switch self {
+        case .global:
+            return true
+        case .domain(let target):
+            return target == domainID
+        }
+    }
+}
+
+/// A verified signal entry persisted in the App Group signal ledger.
+struct DriveSignalEntry: Codable, Equatable, Hashable, Sendable {
+    let generation: UInt64
+    let kind: DriveSignalKind
+    let scope: DriveSignalScope
+    let timestamp: Date
+}
+
+/// Persisted App Group signal ledger payload.
+struct DriveSignalLedgerState: Codable, Equatable, Sendable {
+    var epoch: String
+    var generations: [DriveSignalKind: UInt64]
+    var recentEvents: [DriveSignalKind: [DriveSignalEntry]]
+
+    init(
+        epoch: String = UUID().uuidString,
+        generations: [DriveSignalKind: UInt64] = [:],
+        recentEvents: [DriveSignalKind: [DriveSignalEntry]] = [:]
+    ) {
+        self.epoch = epoch
+        self.generations = generations
+        self.recentEvents = recentEvents
+    }
+
+    func generation(for kind: DriveSignalKind) -> UInt64 {
+        generations[kind] ?? 0
+    }
+}
+
+private func driveSignalDarwinWakeupCallback(
+    _ center: CFNotificationCenter?,
+    _ observer: UnsafeMutableRawPointer?,
+    _ name: CFNotificationName?,
+    _ object: UnsafeRawPointer?,
+    _ userInfo: CFDictionary?
+) {
+    DriveSignalDarwinWakeupRegistry.shared.dispatchAll()
+}
+
+/// Process-wide bridge for the single opaque, payload-free Darwin wakeup notification.
+/// Uses a singleton observer pointer and lock-protected handler table so token teardown
+/// can never race with C callbacks.
+private final class DriveSignalDarwinWakeupRegistry: @unchecked Sendable {
+    static let shared = DriveSignalDarwinWakeupRegistry()
+    private let lock = NSLock()
+    private var handlers: [UInt: @Sendable () -> Void] = [:]
+    private var nextID: UInt = 1
+    private var isRegistered = false
+
+    func register(_ handler: @escaping @Sendable () -> Void) -> UInt {
+        lock.lock()
+        let id = nextID
+        nextID &+= 1
+        handlers[id] = handler
+        if !isRegistered {
+            isRegistered = true
+            CFNotificationCenterAddObserver(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                Unmanaged.passUnretained(self).toOpaque(),
+                driveSignalDarwinWakeupCallback,
+                DriveSignalLedger.darwinWakeupNotificationName as CFString,
+                nil,
+                .deliverImmediately
+            )
+        }
+        lock.unlock()
+        return id
+    }
+
+    func unregister(_ id: UInt) {
+        lock.lock()
+        handlers.removeValue(forKey: id)
+        if handlers.isEmpty && isRegistered {
+            isRegistered = false
+            CFNotificationCenterRemoveObserver(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                Unmanaged.passUnretained(self).toOpaque(),
+                CFNotificationName(DriveSignalLedger.darwinWakeupNotificationName as CFString),
+                nil
+            )
+        }
+        lock.unlock()
+    }
+
+    func dispatchAll() {
+        lock.lock()
+        let current = Array(handlers.values)
+        lock.unlock()
+        for handler in current {
+            handler()
+        }
+    }
+}
+
+/// Active observation handle returned by `DriveSignalLedger.observe(...)`.
+/// Tracks last-processed per-kind generations so duplicate, stale, or spoofed
+/// wakeups are ignored unless the verified App Group ledger advanced.
+final class DriveSignalObserverToken: @unchecked Sendable {
+    private let ledger: DriveSignalLedger
+    private let kinds: Set<DriveSignalKind>
+    private let domainFilter: String?
+    private let queue: DispatchQueue
+    private let lock = NSLock()
+
+    private var handler: (@Sendable (DriveSignalEntry) -> Void)?
+    private var lastEpoch: String?
+    private var lastSeenGenerations: [DriveSignalKind: UInt64]
+    private var directorySource: (any DispatchSourceFileSystemObject)?
+    private var darwinRegistrationID: UInt?
+    private var isInvalidated = false
+
+    fileprivate init(
+        ledger: DriveSignalLedger,
+        kinds: Set<DriveSignalKind>,
+        domainFilter: String?,
+        useDarwinWakeup: Bool,
+        handler: @escaping @Sendable (DriveSignalEntry) -> Void
+    ) {
+        self.ledger = ledger
+        self.kinds = kinds
+        self.domainFilter = domainFilter
+        self.queue = DispatchQueue(label: "blue.catbird.atprotodrive.signal-observer", qos: .utility)
+        self.handler = handler
+
+        if let initial = ledger.loadState() {
+            self.lastEpoch = initial.epoch
+            self.lastSeenGenerations = initial.generations
+        } else {
+            self.lastEpoch = nil
+            self.lastSeenGenerations = [:]
+        }
+
+        startWatchingDirectory()
+        if useDarwinWakeup {
+            self.darwinRegistrationID = DriveSignalDarwinWakeupRegistry.shared.register { [weak self] in
+                self?.scheduleCheck()
+            }
+        }
+    }
+
+    deinit {
+        invalidate()
+    }
+
+    func invalidate() {
+        lock.lock()
+        guard !isInvalidated else {
+            lock.unlock()
+            return
+        }
+        isInvalidated = true
+        let source = directorySource
+        directorySource = nil
+        let darwinID = darwinRegistrationID
+        darwinRegistrationID = nil
+        handler = nil
+        lock.unlock()
+
+        source?.cancel()
+        if let darwinID {
+            DriveSignalDarwinWakeupRegistry.shared.unregister(darwinID)
+        }
+    }
+
+    /// Synchronously inspects the App Group ledger and dispatches any newly observed entries.
+    /// Useful for deterministic verification in unit tests and immediate wakeup processing.
+    func pollNow() {
+        let pending = collectVerifiedNewEntries()
+        guard !pending.isEmpty else { return }
+        lock.lock()
+        let activeHandler = isInvalidated ? nil : handler
+        lock.unlock()
+        guard let activeHandler else { return }
+        for entry in pending {
+            activeHandler(entry)
+        }
+    }
+
+    private func scheduleCheck() {
+        queue.async { [weak self] in
+            self?.pollNow()
+        }
+    }
+
+    private func startWatchingDirectory() {
+        try? DiskDriveStorage.makePrivateDirectory(ledger.root)
+        let fd = open(ledger.root.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .attrib],
+            queue: queue
+        )
+        source.setEventHandler { [weak self] in
+            self?.pollNow()
+        }
+        source.setCancelHandler {
+            close(fd)
+        }
+
+        lock.lock()
+        if isInvalidated {
+            lock.unlock()
+            source.cancel()
+            return
+        }
+        directorySource = source
+        lock.unlock()
+        source.resume()
+    }
+
+    private func collectVerifiedNewEntries() -> [DriveSignalEntry] {
+        guard let state = ledger.loadState() else {
+            return []
+        }
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isInvalidated else { return [] }
+
+        if let priorEpoch = lastEpoch, priorEpoch != state.epoch {
+            // The ledger was recreated after deletion or corruption recovery.
+            lastSeenGenerations.removeAll()
+        }
+        lastEpoch = state.epoch
+
+        var newlyObserved: [DriveSignalEntry] = []
+        for kind in DriveSignalKind.allCases where kinds.contains(kind) {
+            let latestGeneration = state.generation(for: kind)
+            let lastSeen = lastSeenGenerations[kind] ?? 0
+            guard latestGeneration > lastSeen else { continue }
+
+            let retained = (state.recentEvents[kind] ?? [])
+                .filter { $0.generation > lastSeen && $0.generation <= latestGeneration }
+                .sorted { $0.generation < $1.generation }
+
+            let eventsToProcess: [DriveSignalEntry]
+            if let first = retained.first, first.generation == lastSeen + 1 {
+                eventsToProcess = retained
+            } else {
+                // Bounded ring buffer overflowed since lastSeen: emit a single global catch-up
+                // at latestGeneration so no domain misses an update.
+                let latestTimestamp = retained.last?.timestamp ?? Date()
+                eventsToProcess = [
+                    DriveSignalEntry(
+                        generation: latestGeneration,
+                        kind: kind,
+                        scope: .global,
+                        timestamp: latestTimestamp
+                    )
+                ]
+            }
+
+            lastSeenGenerations[kind] = latestGeneration
+
+            for entry in eventsToProcess {
+                if let domainFilter {
+                    guard entry.scope.matches(domainID: domainFilter) else { continue }
+                }
+                newlyObserved.append(entry)
+            }
+        }
+        return newlyObserved
+    }
+}
+
+/// App Group-scoped monotonic generation ledger for verified cross-process signaling.
+/// Replaces unauthenticated session-wide notification broadcasts with atomic
+/// `0600` ledger persistence in the private `0700` App Group `SyncState` directory,
+/// paired with directory `DispatchSource` monitoring and an optional opaque, payload-free
+/// Darwin wakeup hint.
+struct DriveSignalLedger: Sendable {
+    static let ledgerFilename = "signal-ledger.json"
+    static let lockFilename = "signal-ledger.lock"
+    static let maxFileBytes = 256 * 1024
+    static let maxRecentEventsPerKind = 64
+    /// Single opaque, payload-free Darwin notification used strictly as an untrusted hint
+    /// to inspect the App Group ledger. Carries no signal kind, domain ID, or userInfo.
+    static let darwinWakeupNotificationName = "blue.catbird.atprotodrive.wakeup"
+
+    let root: URL
+    let useDarwinWakeup: Bool
+
+    init(
+        root: URL = DriveSharedContainer.syncStateRootURL(),
+        useDarwinWakeup: Bool? = nil
+    ) {
+        self.root = root
+        if let useDarwinWakeup {
+            self.useDarwinWakeup = useDarwinWakeup
+        } else {
+            let isDefaultRoot = root.standardizedFileURL == DriveSharedContainer.syncStateRootURL().standardizedFileURL
+            self.useDarwinWakeup = isDefaultRoot && !DriveSharedContainer.isTestingOrFixtureEnvironment()
+        }
+    }
+
+    var ledgerURL: URL { root.appendingPathComponent(Self.ledgerFilename) }
+    var lockURL: URL { root.appendingPathComponent(Self.lockFilename) }
+
+    /// Loads the current signal ledger state, returning `nil` if missing, empty, oversized,
+    /// or corrupted so callers recover cleanly without crashing.
+    func loadState() -> DriveSignalLedgerState? {
+        guard let data = try? DiskDriveStorage.readBounded(ledgerURL, maximum: Self.maxFileBytes),
+              !data.isEmpty,
+              let state = try? JSONDecoder().decode(DriveSignalLedgerState.self, from: data),
+              !state.epoch.isEmpty
+        else {
+            return nil
+        }
+        return state
+    }
+
+    /// Atomically appends a monotonic signal generation to the App Group ledger under
+    /// `DriveCrossProcessLock` and nudges peer observers.
+    @discardableResult
+    func record(
+        _ kind: DriveSignalKind,
+        scope: DriveSignalScope,
+        now: Date = Date()
+    ) -> DriveSignalEntry? {
+        let recorded: DriveSignalEntry? = try? DriveCrossProcessLock.withSyncLock(at: lockURL) {
+            try DiskDriveStorage.makePrivateDirectory(root)
+            var state = loadState() ?? DriveSignalLedgerState()
+            let nextGeneration = state.generation(for: kind) &+ 1
+            let generation = nextGeneration == 0 ? 1 : nextGeneration
+            let entry = DriveSignalEntry(
+                generation: generation,
+                kind: kind,
+                scope: scope,
+                timestamp: now
+            )
+            state.generations[kind] = generation
+            var recent = state.recentEvents[kind] ?? []
+            recent.append(entry)
+            if recent.count > Self.maxRecentEventsPerKind {
+                recent.removeFirst(recent.count - Self.maxRecentEventsPerKind)
+            }
+            state.recentEvents[kind] = recent
+
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            var data = try encoder.encode(state)
+            if data.count > Self.maxFileBytes {
+                // Keep only the latest entry per kind if abnormally large domain IDs exceed the byte cap.
+                for eachKind in DriveSignalKind.allCases {
+                    if let last = state.recentEvents[eachKind]?.last {
+                        state.recentEvents[eachKind] = [last]
+                    }
+                }
+                data = try encoder.encode(state)
+                guard data.count <= Self.maxFileBytes else {
+                    throw DriveError.tooLarge
+                }
+            }
+            try data.write(to: ledgerURL, options: .atomic)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: ledgerURL.path)
+            return entry
+        }
+
+        if recorded != nil, useDarwinWakeup {
+            postOpaqueDarwinWakeup()
+        }
+        return recorded
+    }
+
+    /// Starts observing verified signal increments for `kinds`, optionally filtered to an
+    /// explicit `domainID` (matching `.domain(domainID)` or explicit `.global` entries only).
+    func observe(
+        kinds: Set<DriveSignalKind>,
+        domainID: String? = nil,
+        handler: @escaping @Sendable (DriveSignalEntry) -> Void
+    ) -> DriveSignalObserverToken {
+        DriveSignalObserverToken(
+            ledger: self,
+            kinds: kinds,
+            domainFilter: domainID,
+            useDarwinWakeup: useDarwinWakeup,
+            handler: handler
+        )
+    }
+
+    private func postOpaqueDarwinWakeup() {
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(Self.darwinWakeupNotificationName as CFString),
+            nil,
+            nil,
+            true
+        )
+    }
+}
+
+/// Coalesces rapid bursts of verified signals into debounced batches without overlapping executions.
+actor DriveSignalCoalescer<Item: Hashable & Sendable> {
+    private let delay: Duration
+    private let handler: @Sendable (Set<Item>) async -> Void
+    private var pending: Set<Item> = []
+    private var scheduledTask: Task<Void, Never>?
+    private var isFlushing = false
+
+    init(
+        delay: Duration = .milliseconds(150),
+        handler: @escaping @Sendable (Set<Item>) async -> Void
+    ) {
+        self.delay = delay
+        self.handler = handler
+    }
+
+    func submit(_ item: Item) {
+        pending.insert(item)
+        guard scheduledTask == nil, !isFlushing else { return }
+        scheduleFlush()
+    }
+
+    func cancel() {
+        scheduledTask?.cancel()
+        scheduledTask = nil
+        pending.removeAll()
+    }
+
+    private func scheduleFlush() {
+        let delay = self.delay
+        scheduledTask = Task { [weak self] in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            guard !Task.isCancelled else { return }
+            await self?.flush()
+        }
+    }
+
+    private func flush() async {
+        scheduledTask = nil
+        guard !pending.isEmpty, !isFlushing else { return }
+        isFlushing = true
+        let batch = pending
+        pending.removeAll()
+        await handler(batch)
+        isFlushing = false
+        if !pending.isEmpty && scheduledTask == nil {
+            scheduleFlush()
+        }
     }
 }

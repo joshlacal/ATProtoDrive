@@ -35,6 +35,32 @@ enum DriveCrossProcessLock {
         return try await body()
     }
 
+    /// Synchronous advisory cross-process lock built on `flock(2)` with bounded backoff.
+    /// Used for fast, bounded App Group metadata writes such as the cross-process signal ledger.
+    static func withSyncLock<T>(
+        at url: URL,
+        timeout: Duration = .seconds(5),
+        body: () throws -> T
+    ) throws -> T {
+        try DiskDriveStorage.makePrivateDirectory(url.deletingLastPathComponent())
+        let fd = open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw DriveError.cannotWrite }
+        defer { close(fd) }
+
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        var delayMicros: useconds_t = 5_000
+        while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+            guard ContinuousClock.now < deadline else {
+                throw DriveError.syncInProgress
+            }
+            usleep(delayMicros)
+            delayMicros = min(delayMicros * 2, 50_000)
+        }
+        defer { flock(fd, LOCK_UN) }
+
+        return try body()
+    }
+
     /// Acquires the per-account cross-process lock specifically for OAuth token
     /// refresh and session-critical auth operations.
     static func withAuthLock<T: Sendable>(
