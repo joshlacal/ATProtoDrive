@@ -1,22 +1,17 @@
+import Foundation
 import SwiftUI
 
 public struct PublicRecordItem: Identifiable, Hashable, Sendable {
     public let record: RecordRow
     public let reference: ResourceReference
     public let timestampFields: [RecordTimestampField]
+    public let timestampFieldsByName: [String: RecordTimestampField]
+    public let searchableText: String
     public var id: String { reference.stableID }
 
     public init(record: RecordRow, repository: ResolvedRepository) {
-        let locator = RecordLocator(
-            scope: repository.scope,
-            uri: record.uri,
-            collection: record.collection,
-            rkey: record.rkey,
-            cid: record.cid
-        )
-        self.record = record
-        self.reference = .record(locator)
-        self.timestampFields = RecordTimestampProjection.fields(in: record)
+        let timestampFields = RecordTimestampProjection.fields(in: record)
+        self.init(record: record, repository: repository, timestampFields: timestampFields)
     }
 
     public init(record: RecordRow, repository: ResolvedRepository, timestampFields: [RecordTimestampField]) {
@@ -30,6 +25,19 @@ public struct PublicRecordItem: Identifiable, Hashable, Sendable {
         self.record = record
         self.reference = .record(locator)
         self.timestampFields = timestampFields
+        self.timestampFieldsByName = Dictionary(
+            timestampFields.map { ($0.field, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        self.searchableText = Self.searchableText(for: record)
+    }
+
+    public func timestampField(named name: String) -> RecordTimestampField? {
+        timestampFieldsByName[name]
+    }
+
+    public static func searchableText(for record: RecordRow) -> String {
+        "\(record.collection)\u{1F}\(record.rkey)\u{1F}\(record.uri)\u{1F}\(record.cid)\u{1F}\(record.json)".lowercased()
     }
 }
 
@@ -52,17 +60,36 @@ public struct RecordTimestampField: Hashable, Sendable {
     }
 }
 
-public enum RecordTimestampProjection {
-    public static func parseDate(from string: String) -> Date? {
-        let fractionalFormatter = ISO8601DateFormatter()
-        fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+private final class SharedISO8601Parser: @unchecked Sendable {
+    private let lock = NSLock()
+    private let fractionalFormatter: ISO8601DateFormatter
+    private let standardFormatter: ISO8601DateFormatter
+
+    init() {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        self.fractionalFormatter = fractional
+
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        self.standardFormatter = standard
+    }
+
+    func parse(_ string: String) -> Date? {
+        lock.lock()
+        defer { lock.unlock() }
         if let date = fractionalFormatter.date(from: string) {
             return date
         }
-
-        let standardFormatter = ISO8601DateFormatter()
-        standardFormatter.formatOptions = [.withInternetDateTime]
         return standardFormatter.date(from: string)
+    }
+}
+
+public enum RecordTimestampProjection {
+    private static let sharedParser = SharedISO8601Parser()
+
+    public static func parseDate(from string: String) -> Date? {
+        sharedParser.parse(string)
     }
 
     public static func fields(in record: RecordRow) -> [RecordTimestampField] {
@@ -124,6 +151,28 @@ public enum PublicRecordPresentation {
         return .rows(matched.map { PublicRecordItem(record: $0, repository: repository) })
     }
 
+    public static func surface(
+        items: [PublicRecordItem],
+        repository: ResolvedRepository,
+        query: SearchQuery
+    ) -> PublicRecordSurfaceState {
+        let unsupported = query.unsupportedTokens(for: .publicRecord)
+        if !unsupported.isEmpty {
+            return .unsupportedTokens(unsupported)
+        }
+        if items.isEmpty {
+            return .emptyCollection
+        }
+        let normalizedNeedle = query.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let matched = items.filter {
+            query.matches(item: $0, repository: repository, normalizedNeedle: normalizedNeedle)
+        }
+        if matched.isEmpty {
+            return .noMatches
+        }
+        return .rows(matched)
+    }
+
     /// Extracts completed tokens from the terminated prefix of input text (up to the last whitespace).
     /// The trailing in-progress word is preserved and never tokenized on keystroke.
     public static func extractTerminatedTokens(from input: String) -> (newTokens: [SearchToken], remainingText: String)? {
@@ -163,14 +212,54 @@ public enum PublicRecordPresentation {
         repository: ResolvedRepository,
         collection: String
     ) -> Set<ResourceReference> {
-        let freshReferences = Set(refreshedRows.map {
-            PublicRecordItem(record: $0, repository: repository).reference
+        let scope = repository.scope
+        let freshReferences = Set(refreshedRows.map { row in
+            ResourceReference.record(
+                RecordLocator(
+                    scope: scope,
+                    uri: row.uri,
+                    collection: row.collection,
+                    rkey: row.rkey,
+                    cid: row.cid
+                )
+            )
         })
+        return prunedSelection(
+            currentSelectedReferences: currentSelectedReferences,
+            freshReferences: freshReferences,
+            repositoryScope: scope,
+            collection: collection
+        )
+    }
+
+    /// Prunes selected record references in the current collection using prebuilt item references.
+    /// Does NOT prune references outside the current collection or repository scope.
+    public static func prunedSelection(
+        currentSelectedReferences: [String: ResourceReference],
+        refreshedItems: [PublicRecordItem],
+        repository: ResolvedRepository,
+        collection: String
+    ) -> Set<ResourceReference> {
+        let freshReferences = Set(refreshedItems.map(\.reference))
+        return prunedSelection(
+            currentSelectedReferences: currentSelectedReferences,
+            freshReferences: freshReferences,
+            repositoryScope: repository.scope,
+            collection: collection
+        )
+    }
+
+    private static func prunedSelection(
+        currentSelectedReferences: [String: ResourceReference],
+        freshReferences: Set<ResourceReference>,
+        repositoryScope: RepositoryScope,
+        collection: String
+    ) -> Set<ResourceReference> {
         var result: Set<ResourceReference> = []
         for ref in currentSelectedReferences.values {
             switch ref {
             case .record(let locator):
-                if locator.scope == repository.scope && locator.collection == collection {
+                if locator.scope == repositoryScope && locator.collection == collection {
                     if freshReferences.contains(ref) {
                         result.insert(ref)
                     }
@@ -196,9 +285,10 @@ public enum PublicRecordPresentation {
 public extension Array where Element == PublicRecordItem {
     func sorted(by sort: BrowserSort) -> [PublicRecordItem] {
         let field = sort.field
+        let normalizedField = field.lowercased()
         let ascending = sort.ascending
         return sorted { a, b in
-            switch field.lowercased() {
+            switch normalizedField {
             case "type", "collection":
                 let cmp = a.record.collection.localizedStandardCompare(b.record.collection)
                 if cmp != .orderedSame {
@@ -224,8 +314,8 @@ public extension Array where Element == PublicRecordItem {
                 }
                 return a.record.uri < b.record.uri
             default:
-                let aField = a.timestampFields.first { $0.field == field }
-                let bField = b.timestampFields.first { $0.field == field }
+                let aField = a.timestampFieldsByName[field]
+                let bField = b.timestampFieldsByName[field]
                 switch (aField, bField) {
                 case (.some(let aF), .some(let bF)):
                     if aF.date != bF.date {
@@ -245,6 +335,103 @@ public extension Array where Element == PublicRecordItem {
                 }
             }
         }
+    }
+}
+
+struct PublicRecordTableSnapshot: Equatable, Sendable {
+    let surfaceState: PublicRecordSurfaceState
+    let sortedItems: [PublicRecordItem]
+    let timestampColumns: [String]
+    let itemsByID: [PublicRecordItem.ID: PublicRecordItem]
+
+    var visibleItems: [PublicRecordItem] {
+        sortedItems
+    }
+}
+
+@MainActor
+final class PublicRecordTableCache {
+    private struct FilterKey: Equatable {
+        let storeID: ObjectIdentifier
+        let itemsRevision: UInt64
+        let repository: ResolvedRepository
+        let query: SearchQuery
+    }
+
+    private var lastFilterKey: FilterKey?
+    private var lastSort: BrowserSort?
+    private var lastSnapshot: PublicRecordTableSnapshot?
+
+    private(set) var filterEvaluationCount: Int = 0
+    private(set) var sortEvaluationCount: Int = 0
+
+    func snapshot(
+        store: PublicRecordStore,
+        query: SearchQuery,
+        sort: BrowserSort
+    ) -> PublicRecordTableSnapshot {
+        let filterKey = FilterKey(
+            storeID: ObjectIdentifier(store),
+            itemsRevision: store.itemsRevision,
+            repository: store.repository,
+            query: query
+        )
+
+        if let lastSnapshot, lastFilterKey == filterKey {
+            if lastSort == sort {
+                return lastSnapshot
+            }
+            sortEvaluationCount += 1
+            let sortedItems: [PublicRecordItem]
+            if case .rows(let items) = lastSnapshot.surfaceState {
+                sortedItems = items.sorted(by: sort)
+            } else {
+                sortedItems = []
+            }
+            let updated = PublicRecordTableSnapshot(
+                surfaceState: lastSnapshot.surfaceState,
+                sortedItems: sortedItems,
+                timestampColumns: lastSnapshot.timestampColumns,
+                itemsByID: lastSnapshot.itemsByID
+            )
+            self.lastSort = sort
+            self.lastSnapshot = updated
+            return updated
+        }
+
+        filterEvaluationCount += 1
+        let surfaceState = PublicRecordPresentation.surface(
+            items: store.items,
+            repository: store.repository,
+            query: query
+        )
+        let sortedItems: [PublicRecordItem]
+        let timestampColumns: [String]
+        let itemsByID: [PublicRecordItem.ID: PublicRecordItem]
+        if case .rows(let items) = surfaceState {
+            sortEvaluationCount += 1
+            sortedItems = items.sorted(by: sort)
+            timestampColumns = RecordTimestampProjection.columnNames(in: items)
+            itemsByID = Dictionary(
+                sortedItems.map { ($0.id, $0) },
+                uniquingKeysWith: { first, _ in first }
+            )
+        } else {
+            sortedItems = []
+            timestampColumns = []
+            itemsByID = [:]
+        }
+
+        let snapshot = PublicRecordTableSnapshot(
+            surfaceState: surfaceState,
+            sortedItems: sortedItems,
+            timestampColumns: timestampColumns,
+            itemsByID: itemsByID
+        )
+        self.lastFilterKey = filterKey
+        self.lastSort = sort
+        self.lastSnapshot = snapshot
+        return snapshot
     }
 }
 
@@ -287,6 +474,12 @@ public struct PublicRecordTable: View {
     @State private var sortOrder: [KeyPathComparator<PublicRecordItem>] = [
         KeyPathComparator(\.record.rkey, order: .forward)
     ]
+    private struct StoreItemsToken: Equatable {
+        let storeID: ObjectIdentifier
+        let revision: UInt64
+    }
+
+    @State private var presentationCache = PublicRecordTableCache()
     @State private var editorMode: PublicRecordEditorSheet.Mode?
     @State private var recordPendingDelete: RecordRow?
     @State private var isDeletingRecord: Bool = false
@@ -316,30 +509,25 @@ public struct PublicRecordTable: View {
         return owningAccount
     }
 
-    private var surfaceState: PublicRecordSurfaceState {
-        PublicRecordPresentation.surface(
-            rows: store.rows,
-            repository: store.repository,
-            query: session.searchQuery
-        )
-    }
-
-    private var visibleItems: [PublicRecordItem] {
-        guard case .rows(let items) = surfaceState else { return [] }
-        return items
-    }
-
-    private var singleSelectedRecord: RecordRow? {
-        let items = visibleItems
-        let visibleIDs = Set(items.map(\.id))
-        let selectedVisible = session.selectedItemIDs.intersection(visibleIDs)
-        guard selectedVisible.count == 1, let onlyID = selectedVisible.first else {
-            return nil
+    private func singleSelectedRecord(in snapshot: PublicRecordTableSnapshot) -> RecordRow? {
+        var matched: PublicRecordItem?
+        for id in session.selectedItemIDs {
+            guard let item = snapshot.itemsByID[id] else { continue }
+            if matched != nil {
+                return nil
+            }
+            matched = item
         }
-        return items.first(where: { $0.id == onlyID })?.record
+        return matched?.record
     }
 
     public var body: some View {
+        let snapshot = presentationCache.snapshot(
+            store: store,
+            query: session.searchQuery,
+            sort: session.sort
+        )
+
         VStack(spacing: 0) {
             PublicRepositoryToolbar(
                 session: session,
@@ -355,9 +543,9 @@ public struct PublicRecordTable: View {
                 },
                 onSubmitSearch: handleSearchSubmit
             ) {
-                recordToolbarActions
+                recordToolbarActions(snapshot: snapshot)
             }
-            contentView
+            contentView(snapshot: snapshot)
         }
         .searchable(
             text: $searchInput,
@@ -386,8 +574,8 @@ public struct PublicRecordTable: View {
         .onChange(of: sortOrder) { _, newOrder in
             handleSortOrderChange(newOrder)
         }
-        .onChange(of: store.rows) { _, newRows in
-            handleRowsRefresh(newRows)
+        .onChange(of: StoreItemsToken(storeID: ObjectIdentifier(store), revision: store.itemsRevision)) { _, _ in
+            handleItemsRefresh(store.items)
         }
         .sheet(item: $editorMode) { mode in
             if let account = writableAccount {
@@ -461,7 +649,7 @@ public struct PublicRecordTable: View {
     }
 
     @ViewBuilder
-    private var recordToolbarActions: some View {
+    private func recordToolbarActions(snapshot: PublicRecordTableSnapshot) -> some View {
         HStack(spacing: 8) {
             if isDeletingRecord {
                 ProgressView()
@@ -469,7 +657,7 @@ public struct PublicRecordTable: View {
             }
 
             if writableAccount != nil {
-                if let selected = singleSelectedRecord {
+                if let selected = singleSelectedRecord(in: snapshot) {
                     Button {
                         editorMode = .edit(record: selected)
                     } label: {
@@ -564,10 +752,10 @@ public struct PublicRecordTable: View {
         }
     }
 
-    private func handleRowsRefresh(_ newRows: [RecordRow]) {
+    private func handleItemsRefresh(_ newItems: [PublicRecordItem]) {
         let pruned = PublicRecordPresentation.prunedSelection(
             currentSelectedReferences: session.selectedReferences,
-            refreshedRows: newRows,
+            refreshedItems: newItems,
             repository: store.repository,
             collection: store.collection
         )
@@ -582,9 +770,9 @@ public struct PublicRecordTable: View {
     }
 
     @ViewBuilder
-    private var contentView: some View {
+    private func contentView(snapshot: PublicRecordTableSnapshot) -> some View {
         let page = RecordPageStatus(store)
-        switch surfaceState {
+        switch snapshot.surfaceState {
         case .emptyCollection where page == .end:
             ContentUnavailableView {
                 Label("No records in this collection", systemImage: "doc.text")
@@ -648,11 +836,11 @@ public struct PublicRecordTable: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-        case .rows(let items):
-            let sorted = items.sorted(by: session.sort)
-            let timestampColumns = RecordTimestampProjection.columnNames(in: items)
+        case .rows:
+            let sorted = snapshot.sortedItems
+            let timestampColumns = snapshot.timestampColumns
 
-            Table(sorted, selection: selectionBinding(items: items), sortOrder: $sortOrder) {
+            Table(sorted, selection: selectionBinding(snapshot: snapshot), sortOrder: $sortOrder) {
                 TableColumn("Type", value: \.record.collection) { item in
                     Text(item.record.collection)
                         .onAppear {
@@ -686,7 +874,7 @@ public struct PublicRecordTable: View {
                 }
                 TableColumnForEach(timestampColumns, id: \.self) { fieldName in
                     TableColumn(fieldName) { item in
-                        if let field = item.timestampFields.first(where: { $0.field == fieldName }) {
+                        if let field = item.timestampFieldsByName[fieldName] {
                             Text(field.date, format: .dateTime.month(.abbreviated).day().year().hour().minute())
                                 .font(.caption)
                                 .monospacedDigit()
@@ -701,7 +889,7 @@ public struct PublicRecordTable: View {
             .contextMenu(forSelectionType: PublicRecordItem.ID.self) { selection in
                 if selection.count == 1,
                    let selectedID = selection.first,
-                   let item = sorted.first(where: { $0.id == selectedID }) {
+                   let item = snapshot.itemsByID[selectedID] {
                     Button {
                         RecordCopyAction.copyRecordURI(item.record)
                     } label: {
@@ -735,7 +923,7 @@ public struct PublicRecordTable: View {
                 guard writableAccount != nil,
                       selection.count == 1,
                       let selectedID = selection.first,
-                      let item = sorted.first(where: { $0.id == selectedID }) else {
+                      let item = snapshot.itemsByID[selectedID] else {
                     return
                 }
                 editorMode = .edit(record: item.record)
@@ -744,7 +932,7 @@ public struct PublicRecordTable: View {
                 Divider()
                 HStack(spacing: 10) {
                     if isFiltering {
-                        Text("\(items.count) of \(store.rows.count) shown")
+                        Text("\(sorted.count) of \(store.rows.count) shown")
                             .monospacedDigit()
                     }
                     if page == .retry {
@@ -776,16 +964,15 @@ public struct PublicRecordTable: View {
         }
     }
 
-    private func selectionBinding(items: [PublicRecordItem]) -> Binding<Set<PublicRecordItem.ID>> {
+    private func selectionBinding(snapshot: PublicRecordTableSnapshot) -> Binding<Set<PublicRecordItem.ID>> {
         Binding(
             get: {
-                let visibleIDs = Set(items.map(\.id))
-                return session.selectedItemIDs.intersection(visibleIDs)
+                session.selectedItemIDs.filter { snapshot.itemsByID[$0] != nil }
             },
             set: { newSelectedIDs in
                 let updated = PublicRecordPresentation.updatedSelection(
                     currentSelectedReferences: session.selectedReferences,
-                    visibleItems: items,
+                    visibleItems: snapshot.sortedItems,
                     newSelectedIDs: newSelectedIDs
                 )
                 session.replaceSelection(with: updated)

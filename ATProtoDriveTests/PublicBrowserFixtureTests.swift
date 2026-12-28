@@ -68,6 +68,10 @@ final class BrowserFixtureScene {
 
 @Suite("Public browser fixture")
 struct PublicBrowserFixtureTests {
+    // Positive fixture tests share @MainActor with hundreds of concurrent tests in the full suite,
+    // so give them a realistic bounded test-only deadline while leaving the app's 2s default intact.
+    private static let positiveBootstrapTimeout: Duration = .seconds(15)
+
     @MainActor
     @Test("Offline sample bytes, media types and hashes agree with the public records")
     func localPublicFiles() async throws {
@@ -77,7 +81,8 @@ struct PublicBrowserFixtureTests {
         try await PublicBrowserFixture.bootstrap(
             session: BrowserSession(), repositoryStore: store,
             recentRepositoryStore: RecentRepositoryStore(persistence: MemoryRecentRepositoryPersistence()),
-            showPublicFiles: true
+            showPublicFiles: true,
+            timeout: Self.positiveBootstrapTimeout
         )
         let inventory = try #require(store.blobStore())
         let service = PublicBrowserFixture.payloadService
@@ -116,7 +121,8 @@ struct PublicBrowserFixtureTests {
         try await PublicBrowserFixture.bootstrap(
             session: session, repositoryStore: store,
             recentRepositoryStore: RecentRepositoryStore(persistence: MemoryRecentRepositoryPersistence()),
-            showPublicFiles: true
+            showPublicFiles: true,
+            timeout: Self.positiveBootstrapTimeout
         )
         let files = try #require(store.blobStore())
         let photo = try #require(files.snapshot.blobs.first { $0.mimeType == "image/jpeg" })
@@ -142,7 +148,7 @@ struct PublicBrowserFixtureTests {
         let recents = RecentRepositoryStore(persistence: MemoryRecentRepositoryPersistence())
         let first = BrowserFixtureScene(service: service, recents: recents)
         let second = BrowserFixtureScene(service: service, recents: recents)
-        try await first.bootstrap(timeout: .seconds(1))
+        try await first.bootstrap(timeout: Self.positiveBootstrapTimeout)
         #expect(PublicBrowserFixture.accounts.isEmpty)
         #expect(first.readiness == .ready)
         #expect(second.readiness == .idle)
