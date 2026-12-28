@@ -6,7 +6,7 @@ extension DriveV3State {
 
     private var readable: [DriveV3Item] {
         entries.values.compactMap { entry in
-            guard case .item(let item) = entry, (item.kind == .folder) == item.versions.isEmpty,
+            guard case .item(let item) = entry, (item.kind == .folder || item.kind == .shared) == item.versions.isEmpty,
                   Set(item.versions.map(\.id)).count == item.versions.count,
                   item.versions.allSatisfy({ (try? DriveVersion($0).validate()) != nil }) else { return nil }
             return item
@@ -112,7 +112,7 @@ extension DriveVersion {
 extension DriveItem {
     init(_ item: DriveV3Item) {
         self.init(id: item.id, parent: item.parent, name: item.name, kind: item.kind, date: item.created,
-                  versions: item.versions.map(DriveVersion.init))
+                  versions: item.versions.map(DriveVersion.init), sharedMount: item.sharedMount)
         modified = item.modified
         starred = item.starred
         trashedAt = item.trashedAt
@@ -122,7 +122,7 @@ extension DriveItem {
         var copy = DriveItem(id: id, parent: parent, name: name, kind: kind, date: created.wholeMilliseconds,
                              versions: versions.suffix(DriveCatalog.maximumVersions).map {
             DriveVersion(id: $0.id, date: $0.date.wholeMilliseconds, size: $0.size, blocks: nil, copyOf: $0.copyOf)
-        })
+        }, sharedMount: sharedMount)
         copy.modified = modified.wholeMilliseconds
         copy.starred = starred
         copy.trashedAt = trashedAt?.wholeMilliseconds
