@@ -1106,8 +1106,9 @@ extension AnonymousHTTPTransport {
 
     /// Performs a policy-validated, DNS-guarded, redirect-constrained, size-bounded anonymous
     /// HTTP download that streams incoming chunks directly to `destinationURL` on disk while
-    /// computing the SHA-256 digest incrementally. Automatically removes `destinationURL` on
-    /// cancellation, size-limit errors, or transport/write failures.
+    /// computing the SHA-256 digest incrementally. Automatically removes any partial file it
+    /// created at `destinationURL` on cancellation, size-limit errors, or transport/write failures
+    /// without removing a pre-existing file.
     public static func downloadToFile(
         request: URLRequest,
         destinationURL: URL,

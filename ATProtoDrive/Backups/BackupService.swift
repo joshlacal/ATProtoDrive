@@ -361,19 +361,14 @@ public struct BackupService: Sendable {
                 onProgress: progress
             )
         } catch is CancellationError {
-            try? FileManager.default.removeItem(at: destinationURL)
             throw CancellationError()
         } catch AnonymousHTTPTransportError.responseTooLarge(let limit) {
-            try? FileManager.default.removeItem(at: destinationURL)
             throw BackupError.archiveTooLarge(maxBytes: limit)
         } catch AnonymousHTTPTransportError.nonHTTPResponse {
-            try? FileManager.default.removeItem(at: destinationURL)
             throw BackupError.emptyResponse(endpoint: "com.atproto.sync.getRepo")
         } catch let transportError as AnonymousHTTPTransportError {
-            try? FileManager.default.removeItem(at: destinationURL)
             throw BackupError.invalidURL(transportError.localizedDescription)
         } catch {
-            try? FileManager.default.removeItem(at: destinationURL)
             throw error
         }
 
@@ -824,10 +819,10 @@ public struct BackupService: Sendable {
             ".download-\(UUID().uuidString).car.tmp",
             isDirectory: false
         )
-        var shouldRemoveStagedDownload = true
+        var stagedFileToCleanup: URL?
         defer {
-            if shouldRemoveStagedDownload {
-                try? fm.removeItem(at: stagedDownloadURL)
+            if let stagedFileToCleanup {
+                try? fm.removeItem(at: stagedFileToCleanup)
             }
         }
 
@@ -838,6 +833,7 @@ public struct BackupService: Sendable {
             stagedDownloadURL,
             progressHandler
         )
+        stagedFileToCleanup = downloaded.fileURL
         try Task.checkCancellation()
 
         let resolvedSigningKey: RepoVerifier.ResolvedAtprotoSigningKey
@@ -883,7 +879,7 @@ public struct BackupService: Sendable {
             sanitizedBaseName: Self.sanitizeFilenameComponent(cleanHandle ?? trimmedDID),
             rootDirectory: rootDirectory
         )
-        shouldRemoveStagedDownload = false
+        stagedFileToCleanup = nil
         progressHandler?(downloaded.byteCount, downloaded.byteCount)
         return summary
     }
