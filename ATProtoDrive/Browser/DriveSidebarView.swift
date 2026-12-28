@@ -5,17 +5,20 @@ public struct SidebarAccountSummary: Hashable, Sendable {
     public let handle: String
     public let isDisconnected: Bool
     public let disconnectSummary: String?
+    public let needsReconnect: Bool
 
     public init(
         did: String,
         handle: String,
         isDisconnected: Bool = false,
-        disconnectSummary: String? = nil
+        disconnectSummary: String? = nil,
+        needsReconnect: Bool = false
     ) {
         self.did = did
         self.handle = handle
         self.isDisconnected = isDisconnected
         self.disconnectSummary = disconnectSummary
+        self.needsReconnect = needsReconnect
     }
 }
 
@@ -197,10 +200,14 @@ public enum DriveSidebarProjection {
             ("Server & Account", "server.rack")
         }
 
+        let subtitle: String? = (account.needsReconnect && destination == .serverAndAccount)
+            ? "Reconnect Required"
+            : nil
+
         return DriveSidebarRow(
             source: .account(did: account.did, destination: destination),
             title: title,
-            subtitle: nil,
+            subtitle: subtitle,
             symbolName: symbolName,
             section: section,
             accountHandle: account.handle.isEmpty ? nil : account.handle
@@ -222,14 +229,18 @@ public struct DriveSidebarView: View {
         let connected = accountStore.accounts.map {
             SidebarAccountSummary(did: $0.id, handle: $0.handle)
         }
-        let disconnected = accountStore.disconnectedAccounts.map {
-            SidebarAccountSummary(
-                did: $0.id,
-                handle: $0.handle,
-                isDisconnected: true,
-                disconnectSummary: $0.reason.summaryTitle
-            )
-        }
+        let connectedIDs = Set(connected.map(\.did))
+        let disconnected = accountStore.disconnectedAccounts
+            .filter { !connectedIDs.contains($0.id) }
+            .map {
+                SidebarAccountSummary(
+                    did: $0.id,
+                    handle: $0.handle,
+                    isDisconnected: true,
+                    disconnectSummary: $0.reason.summaryTitle,
+                    needsReconnect: true
+                )
+            }
         return connected + disconnected
     }
 
@@ -265,20 +276,24 @@ public struct DriveSidebarView: View {
                 Section {
                     ForEach(accountRows) { row in
                         rowView(for: row)
+                        if row.accountDestination == .sharedDrive {
+                            syncAndVaultRow(for: account)
+                        }
                     }
                 } header: {
-                    if account.isDisconnected {
+                    if account.isDisconnected || account.needsReconnect {
                         HStack(spacing: 4) {
                             Text(account.handle.isEmpty ? account.did : account.handle)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Spacer(minLength: 4)
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                            Text("Disconnected")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
+                            Label(
+                                account.isDisconnected ? "Disconnected" : "Reconnect Required",
+                                systemImage: "exclamationmark.triangle.fill"
+                            )
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.orange)
+                            .labelStyle(.titleAndIcon)
                         }
                     } else {
                         Text(account.handle.isEmpty ? account.did : account.handle)
@@ -332,6 +347,35 @@ public struct DriveSidebarView: View {
     private func rowView(for row: DriveSidebarRow) -> some View {
         DriveSidebarRowView(row: row, dropTarget: session.activeDriveDropTarget)
             .tag(row.source)
+    }
+
+    private func syncAndVaultRow(for account: SidebarAccountSummary) -> some View {
+        let isActive = session.selectedSource == .account(did: account.did, destination: .drive)
+            && (session.activeDriveLens == .offlineSync || session.activeDriveLens == .vault)
+        return Button {
+            session.requestDriveLens(.offlineSync, for: account.did)
+        } label: {
+            Label {
+                Text("Sync & Vault")
+                    .fontWeight(isActive ? .semibold : .regular)
+                    .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+                    .lineLimit(1)
+            } icon: {
+                Image(systemName: "lock.shield.fill")
+                    .foregroundStyle(isActive ? Color.indigo : Color.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 3)
+            .padding(.horizontal, 6)
+            .background(
+                isActive ? Color.accentColor.opacity(0.16) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Manage offline sync and Labyrinth encryption vault for \(account.handle.isEmpty ? account.did : account.handle)")
+        .accessibilityAddTraits(isActive ? [.isSelected] : [])
     }
 }
 

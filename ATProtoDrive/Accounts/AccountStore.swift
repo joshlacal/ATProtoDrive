@@ -112,6 +112,11 @@ public final class AccountStore {
         public let authMode: AuthModeType
         public let reason: RestoreFailureReason
         public let failedAt: Date
+        let customReconnectReason: String?
+
+        var reconnectReasonText: String {
+            customReconnectReason ?? reason.userDescription
+        }
 
         public init(
             id: String,
@@ -125,9 +130,25 @@ public final class AccountStore {
             self.authMode = authMode
             self.reason = reason
             self.failedAt = failedAt
+            self.customReconnectReason = nil
+        }
+
+        init(
+            id: String,
+            handle: String,
+            authMode: AuthModeType,
+            reason: RestoreFailureReason,
+            failedAt: Date = Date(),
+            customReconnectReason: String?
+        ) {
+            self.id = id
+            self.handle = handle
+            self.authMode = authMode
+            self.reason = reason
+            self.failedAt = failedAt
+            self.customReconnectReason = customReconnectReason
         }
     }
-
     struct PersistedAccount: Codable, Equatable, Sendable {
         let id: String
         let handle: String
@@ -143,6 +164,32 @@ public final class AccountStore {
     typealias SessionLoader = @Sendable (PersistedAccount, String?) async throws -> RestoredSession
     typealias OAuthFlowStarter = @Sendable (String, String, String) async throws -> (client: ATProtoClient, authURL: URL, state: String, authMode: AuthModeType)
     typealias OAuthCallbackCompleter = @Sendable (ATProtoClient, URL) async throws -> (did: String?, handle: String?)
+
+    public struct ReconnectRequiredAccount: Identifiable, Hashable, Sendable {
+        public let id: String
+        public let handle: String
+        public let authMode: AuthModeType
+        public let reason: String
+
+        public init(
+            id: String,
+            handle: String,
+            authMode: AuthModeType,
+            reason: String
+        ) {
+            self.id = id
+            self.handle = handle
+            self.authMode = authMode
+            self.reason = reason
+        }
+    }
+
+    public enum OAuthAttemptState: Equatable, Sendable {
+        case idle
+        case awaitingCallback(targetDID: String?, startedAt: Date, authorizationURL: URL, state: String)
+        case succeeded(accountDID: String)
+        case failed(targetDID: String?, message: String)
+    }
 
     public struct OAuthLoginChallenge: Equatable, Sendable {
         public let authorizationURL: URL
@@ -178,9 +225,25 @@ public final class AccountStore {
     private let sessionLoader: SessionLoader?
     private let oauthFlowStarter: OAuthFlowStarter?
     private let oauthCallbackCompleter: OAuthCallbackCompleter?
+    @ObservationIgnored private var mutationSequence: UInt64 = 0
+    @ObservationIgnored private var accountMutationVersion: [String: UInt64] = [:]
+    @ObservationIgnored private var activeRestoreGeneration: UInt64 = 0
+    @ObservationIgnored private var pendingRestoreAccounts: [PersistedAccount] = []
 
     public private(set) var accounts: [Account] = []
     public private(set) var disconnectedAccounts: [DisconnectedAccount] = []
+    public private(set) var oauthAttemptState: OAuthAttemptState = .idle
+
+    public var reconnectRequiredAccounts: [ReconnectRequiredAccount] {
+        disconnectedAccounts.map { disconnected in
+            ReconnectRequiredAccount(
+                id: disconnected.id,
+                handle: disconnected.handle,
+                authMode: disconnected.authMode,
+                reason: disconnected.reconnectReasonText
+            )
+        }
+    }
     public private(set) var spaceModels: [String: SpaceListModel] = [:]
 
     public func spaceModel(for accountID: String) -> SpaceListModel {
@@ -202,6 +265,66 @@ public final class AccountStore {
 
     public func disconnectedAccount(for did: String) -> DisconnectedAccount? {
         disconnectedAccounts.first(where: { $0.id == did })
+    }
+
+    public func reconnectRequiredAccount(for did: String) -> ReconnectRequiredAccount? {
+        reconnectRequiredAccounts.first(where: { $0.id == did })
+    }
+
+    public func isAwaitingOAuth(for did: String) -> Bool {
+        if case .awaitingCallback(let targetDID, _, _, _) = oauthAttemptState {
+            return targetDID == did
+        }
+        return false
+    }
+
+    public func resetOAuthAttemptState() {
+        switch oauthAttemptState {
+        case .idle, .succeeded, .failed:
+            oauthAttemptState = .idle
+        case .awaitingCallback:
+            break
+        }
+    }
+
+    public func cancelActiveOAuthAttempt() {
+        if case .awaitingCallback(_, _, _, let state) = oauthAttemptState {
+            pendingLogins.removeValue(forKey: state)
+        }
+        oauthAttemptState = .idle
+    }
+
+    nonisolated public static func normalizeHandle(_ rawHandle: String) -> String {
+        let trimmed = rawHandle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let withoutLeadingAt = trimmed.drop(while: { $0 == "@" })
+        return String(withoutLeadingAt).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    nonisolated public static func userFacingErrorMessage(for error: any Error) -> String {
+        if let oauthError = error as? DriveOAuthError {
+            return oauthError.errorDescription ?? oauthError.localizedDescription
+        }
+        if error is CancellationError {
+            return DriveOAuthError.userCancelled.errorDescription ?? "Sign-in was canceled."
+        }
+        if let authError = error as? AuthError {
+            switch authError {
+            case .authorizationFailed:
+                return "Authorization failed or the signed-in account DID did not match the requested account. Please try again."
+            case .noActiveAccount:
+                return "No active account was returned by the authentication session. Please try again."
+            default:
+                return authError.localizedDescription
+            }
+        }
+        return error.localizedDescription
+    }
+
+    private var activeOAuthTargetDID: String? {
+        if case .awaitingCallback(let targetDID, _, _, _) = oauthAttemptState {
+            return targetDID
+        }
+        return nil
     }
 
     /// False for an account that signed in before Drive asked to upload. Reconnecting adds the permission.
@@ -319,16 +442,16 @@ public final class AccountStore {
 
     /// Begin OAuth for a handle; returns both the validated HTTPS authorization URL and state token.
     public func beginLoginChallenge(handle: String) async throws -> OAuthLoginChallenge {
-        let trimmedHandle = handle.trimmingCharacters(in: .whitespacesAndNewlines)
-        let did = try await Self.resolveDID(for: trimmedHandle)
+        let normalizedHandle = Self.normalizeHandle(handle)
+        let did = try await Self.resolveDID(for: normalizedHandle)
         return try await beginLogin(
-            identifier: trimmedHandle,
+            identifier: normalizedHandle,
             expectedDID: did,
-            requestedHandle: trimmedHandle
+            requestedHandle: normalizedHandle
         )
     }
 
-    /// Begin OAuth re-authentication for an existing connected account's exact DID
+    /// Begin OAuth re-authentication for an existing connected or reconnect-required account's exact DID
     /// without disturbing any other connected accounts.
     public func reconnectAccount(did: String) async throws -> URL {
         try await reconnectAccountChallenge(did: did).authorizationURL
@@ -360,7 +483,13 @@ public final class AccountStore {
         handle: String,
         using presenter: any OAuthSessionPresenting = ASWebAuthenticationSessionCoordinator.shared
     ) async throws {
-        let challenge = try await beginLoginChallenge(handle: handle)
+        let challenge: OAuthLoginChallenge
+        do {
+            challenge = try await beginLoginChallenge(handle: handle)
+        } catch {
+            oauthAttemptState = .failed(targetDID: nil, message: Self.userFacingErrorMessage(for: error))
+            throw error
+        }
         try await completeInteractiveLogin(challenge: challenge, using: presenter)
     }
 
@@ -369,7 +498,13 @@ public final class AccountStore {
         did: String,
         using presenter: any OAuthSessionPresenting = ASWebAuthenticationSessionCoordinator.shared
     ) async throws {
-        let challenge = try await reconnectAccountChallenge(did: did)
+        let challenge: OAuthLoginChallenge
+        do {
+            challenge = try await reconnectAccountChallenge(did: did)
+        } catch {
+            oauthAttemptState = .failed(targetDID: did, message: Self.userFacingErrorMessage(for: error))
+            throw error
+        }
         try await completeInteractiveLogin(challenge: challenge, using: presenter)
     }
 
@@ -380,11 +515,13 @@ public final class AccountStore {
         challenge: OAuthLoginChallenge,
         using presenter: any OAuthSessionPresenting = ASWebAuthenticationSessionCoordinator.shared
     ) async throws {
+        let targetDID = pendingLogins[challenge.state]?.did ?? activeOAuthTargetDID
         let validURL: URL
         do {
             validURL = try DriveOAuthConfiguration.validateAuthorizationURL(challenge.authorizationURL)
         } catch {
             cancelPendingLogin(state: challenge.state)
+            oauthAttemptState = .failed(targetDID: targetDID, message: Self.userFacingErrorMessage(for: error))
             throw error
         }
 
@@ -395,7 +532,13 @@ public final class AccountStore {
                 callbackScheme: DriveOAuthConfiguration.callbackScheme
             )
         } catch {
+            // If the callback already completed via .onOpenURL (e.g. after Reopen Browser), treat it as succeeded.
+            if case .succeeded(let succeededDID) = oauthAttemptState,
+               targetDID == nil || succeededDID == targetDID {
+                return
+            }
             cancelPendingLogin(state: challenge.state)
+            oauthAttemptState = .failed(targetDID: targetDID, message: Self.userFacingErrorMessage(for: error))
             throw error
         }
 
@@ -403,6 +546,11 @@ public final class AccountStore {
             try await handleCallback(callbackURL)
         } catch {
             cancelPendingLogin(state: challenge.state)
+            if case .failed = oauthAttemptState {
+                // handleCallback already recorded the failure message.
+            } else {
+                oauthAttemptState = .failed(targetDID: targetDID, message: Self.userFacingErrorMessage(for: error))
+            }
             throw error
         }
     }
@@ -410,6 +558,9 @@ public final class AccountStore {
     /// Removes a pending login entry immediately (for example, when the user cancels sign-in).
     public func cancelPendingLogin(state: String) {
         pendingLogins.removeValue(forKey: state)
+        if case .awaitingCallback(_, _, _, let activeState) = oauthAttemptState, activeState == state {
+            oauthAttemptState = .idle
+        }
     }
 
     /// Removes all pending login entries whose age meets or exceeds `pendingLoginTTL`.
@@ -446,13 +597,20 @@ public final class AccountStore {
         if let oauthFlowStarter {
             let started = try await oauthFlowStarter(identifier, did, requestedHandle)
             let validatedURL = try DriveOAuthConfiguration.validateAuthorizationURL(started.authURL)
+            let createdAt = now()
             pendingLogins[started.state] = PendingLogin(
                 client: started.client,
                 did: did,
                 requestedHandle: requestedHandle,
                 authMode: started.authMode,
                 stateToken: started.state,
-                createdAt: now()
+                createdAt: createdAt
+            )
+            oauthAttemptState = .awaitingCallback(
+                targetDID: did,
+                startedAt: createdAt,
+                authorizationURL: validatedURL,
+                state: started.state
             )
             return OAuthLoginChallenge(authorizationURL: validatedURL, state: started.state)
         }
@@ -475,13 +633,20 @@ public final class AccountStore {
 
             let (authURL, state) = try await cabClient.startOAuthFlowWithState(identifier: identifier)
             let validatedURL = try DriveOAuthConfiguration.validateAuthorizationURL(authURL)
+            let createdAt = now()
             pendingLogins[state] = PendingLogin(
                 client: cabClient,
                 did: did,
                 requestedHandle: requestedHandle,
                 authMode: .cab,
                 stateToken: state,
-                createdAt: now()
+                createdAt: createdAt
+            )
+            oauthAttemptState = .awaitingCallback(
+                targetDID: did,
+                startedAt: createdAt,
+                authorizationURL: validatedURL,
+                state: state
             )
             return OAuthLoginChallenge(authorizationURL: validatedURL, state: state)
         } catch AuthError.nativeClientNoneAuthRequired {
@@ -499,36 +664,65 @@ public final class AccountStore {
 
             let (authURL, state) = try await publicClient.startOAuthFlowWithState(identifier: identifier)
             let validatedURL = try DriveOAuthConfiguration.validateAuthorizationURL(authURL)
+            let createdAt = now()
             pendingLogins[state] = PendingLogin(
                 client: publicClient,
                 did: did,
                 requestedHandle: requestedHandle,
                 authMode: .publicOAuth,
                 stateToken: state,
-                createdAt: now()
+                createdAt: createdAt
+            )
+            oauthAttemptState = .awaitingCallback(
+                targetDID: did,
+                startedAt: createdAt,
+                authorizationURL: validatedURL,
+                state: state
             )
             return OAuthLoginChallenge(authorizationURL: validatedURL, state: state)
         }
     }
 
 
-    /// Complete OAuth from an `ASWebAuthenticationSession` callback URL.
+    /// Complete OAuth from an `ASWebAuthenticationSession` or custom-scheme callback URL.
     public func handleCallback(_ url: URL) async throws {
         let referenceDate = now()
-        let state = try DriveOAuthConfiguration.validateCallbackURL(url)
+        let fallbackTargetDID = activeOAuthTargetDID
+
+        let state: String
+        do {
+            state = try DriveOAuthConfiguration.validateCallbackURL(url)
+        } catch {
+            oauthAttemptState = .failed(targetDID: fallbackTargetDID, message: Self.userFacingErrorMessage(for: error))
+            throw error
+        }
 
         if let existing = pendingLogins[state], isExpired(existing, referenceDate: referenceDate) {
             pruneExpiredPendingLogins(referenceDate: referenceDate)
-            throw DriveOAuthError.expiredPendingLogin
+            let error = DriveOAuthError.expiredPendingLogin
+            oauthAttemptState = .failed(targetDID: existing.did, message: Self.userFacingErrorMessage(for: error))
+            throw error
         }
 
         pruneExpiredPendingLogins(referenceDate: referenceDate)
 
         guard let pending = pendingLogins.removeValue(forKey: state) else {
-            throw DriveOAuthError.unknownPendingLogin
+            let error = DriveOAuthError.unknownPendingLogin
+            oauthAttemptState = .failed(targetDID: fallbackTargetDID, message: Self.userFacingErrorMessage(for: error))
+            throw error
         }
 
-        try await completeLogin(pending: pending, url: url)
+        if let callbackError = DriveOAuthConfiguration.callbackError(from: url) {
+            oauthAttemptState = .failed(targetDID: pending.did, message: Self.userFacingErrorMessage(for: callbackError))
+            throw callbackError
+        }
+
+        do {
+            try await completeLogin(pending: pending, url: url)
+        } catch {
+            oauthAttemptState = .failed(targetDID: pending.did, message: Self.userFacingErrorMessage(for: error))
+            throw error
+        }
     }
 
     private func completeLogin(pending: PendingLogin, url: URL) async throws {
@@ -564,15 +758,34 @@ public final class AccountStore {
             authMode: pending.authMode
         )
 
-        disconnectedAccounts.removeAll { $0.id == did }
-        accounts.removeAll { $0.id == did }
+        applyAuthenticatedAccount(account, persistSynchronously: false)
+        await savePersistedAccounts()
+        oauthAttemptState = .succeeded(accountDID: did)
+        await onAccountAuthenticated?(did)
+    }
+
+    private func recordAccountMutation(for did: String) {
+        mutationSequence &+= 1
+        accountMutationVersion[did] = mutationSequence
+    }
+
+    private func applyAuthenticatedAccount(_ account: Account, persistSynchronously: Bool = true) {
+        recordAccountMutation(for: account.id)
+        pendingRestoreAccounts.removeAll { $0.id == account.id }
+        disconnectedAccounts.removeAll { $0.id == account.id }
+        accounts.removeAll { $0.id == account.id }
         accounts.append(account)
         if activeAccountID == nil {
-            activeAccountID = did
+            activeAccountID = account.id
         }
+        if persistSynchronously {
+            savePersistedAccountsSync()
+        }
+    }
 
-        await savePersistedAccounts()
-        await onAccountAuthenticated?(did)
+    enum RestoreAccountOutcome: Sendable {
+        case restored(Account)
+        case reconnectRequired(reason: String)
     }
 
     private enum RestoreAttemptResult {
@@ -662,26 +875,64 @@ public final class AccountStore {
             }
             #endif
         }
+        await restorePersistedAccounts { item in
+            await self.attemptRestore(item)
+        }
+    }
+
+    private func restorePersistedAccounts(
+        using restorer: (PersistedAccount) async -> RestoreAttemptResult
+    ) async {
         guard let data = userDefaults.data(forKey: Self.userDefaultsKey),
               let persistedList = try? JSONDecoder().decode([PersistedAccount].self, from: data) else {
             return
         }
 
-        var restored: [Account] = []
-        var disconnected: [DisconnectedAccount] = []
-        var seen = Set<String>()
+        var seenIDs = Set<String>()
+        let uniquePersistedList = persistedList.filter { seenIDs.insert($0.id).inserted }
 
-        for item in persistedList where seen.insert(item.id).inserted {
-            switch await attemptRestore(item) {
+        activeRestoreGeneration &+= 1
+        let restoreGeneration = activeRestoreGeneration
+        let snapshotStartVersion = mutationSequence
+        pendingRestoreAccounts = uniquePersistedList
+
+        for item in uniquePersistedList {
+            let outcome = await restorer(item)
+
+            guard activeRestoreGeneration == restoreGeneration else {
+                return
+            }
+
+            pendingRestoreAccounts.removeAll { $0.id == item.id }
+
+            if (accountMutationVersion[item.id] ?? 0) > snapshotStartVersion {
+                continue
+            }
+
+            switch outcome {
             case .connected(let account):
-                restored.append(account)
+                if (accountMutationVersion[account.id] ?? 0) > snapshotStartVersion {
+                    continue
+                }
+                disconnectedAccounts.removeAll { $0.id == item.id || $0.id == account.id }
+                accounts.removeAll { $0.id == item.id || $0.id == account.id }
+                accounts.append(account)
             case .disconnected(let failed):
-                disconnected.append(failed)
+                accounts.removeAll { $0.id == item.id }
+                disconnectedAccounts.removeAll { $0.id == item.id }
+                disconnectedAccounts.append(failed)
+            }
+
+            if activeAccountID == nil || !accounts.contains(where: { $0.id == activeAccountID }) {
+                activeAccountID = accounts.first?.id
             }
         }
 
-        accounts = restored
-        disconnectedAccounts = disconnected
+        guard activeRestoreGeneration == restoreGeneration else {
+            return
+        }
+
+        pendingRestoreAccounts.removeAll()
         if activeAccountID == nil || !accounts.contains(where: { $0.id == activeAccountID }) {
             activeAccountID = accounts.first?.id
         }
@@ -705,16 +956,12 @@ public final class AccountStore {
         )
         switch await attemptRestore(item) {
         case .connected(let restoredAccount):
-            disconnectedAccounts.removeAll { $0.id == did }
-            accounts.removeAll { $0.id == did }
-            accounts.append(restoredAccount)
-            if activeAccountID == nil {
-                activeAccountID = did
-            }
+            applyAuthenticatedAccount(restoredAccount, persistSynchronously: false)
             await savePersistedAccounts()
             await onAccountAuthenticated?(did)
             return true
         case .disconnected(let updatedFailure):
+            recordAccountMutation(for: did)
             if let index = disconnectedAccounts.firstIndex(where: { $0.id == did }) {
                 disconnectedAccounts[index] = updatedFailure
             } else {
@@ -735,6 +982,8 @@ public final class AccountStore {
     }
 
     public func remove(_ id: String) async {
+        recordAccountMutation(for: id)
+        pendingRestoreAccounts.removeAll { $0.id == id }
         pendingLogins = pendingLogins.filter { $0.value.did != id }
         let removedSpaceURIs = spaceURIs(for: id)
         if let account = accounts.first(where: { $0.id == id }) {
@@ -745,15 +994,20 @@ public final class AccountStore {
             }
             try? await account.client.logout()
         }
+        recordAccountMutation(for: id)
+        pendingRestoreAccounts.removeAll { $0.id == id }
         accounts.removeAll { $0.id == id }
         disconnectedAccounts.removeAll { $0.id == id }
         spaceModels.removeValue(forKey: id)
+        if case .awaitingCallback(let targetDID, _, _, _) = oauthAttemptState, targetDID == id {
+            oauthAttemptState = .idle
+        }
         if activeAccountID == id {
             activeAccountID = accounts.first?.id
         }
         userDefaults.removeObject(forKey: SpaceListModel.customSpacesKey(for: id))
         if let resolvedVaultStore = resolvedVaultStoreForRemoval() {
-            if accounts.isEmpty && disconnectedAccounts.isEmpty {
+            if accounts.isEmpty && disconnectedAccounts.isEmpty && pendingRestoreAccounts.isEmpty {
                 try? resolvedVaultStore.removeAllRecoveryCodes()
             } else {
                 var remainingSpaceURIs = Set<String>()
@@ -761,6 +1015,9 @@ public final class AccountStore {
                     remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
                 }
                 for remaining in disconnectedAccounts {
+                    remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
+                }
+                for remaining in pendingRestoreAccounts {
                     remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
                 }
                 let exclusiveSpaceURIs = removedSpaceURIs.subtracting(remainingSpaceURIs)
@@ -809,14 +1066,27 @@ public final class AccountStore {
     private func allPersistedAccounts() -> [PersistedAccount] {
         var seen = Set<String>()
         var result: [PersistedAccount] = []
-        result.reserveCapacity(accounts.count + disconnectedAccounts.count)
+        result.reserveCapacity(accounts.count + disconnectedAccounts.count + pendingRestoreAccounts.count)
         for account in accounts where seen.insert(account.id).inserted {
             result.append(PersistedAccount(id: account.id, handle: account.handle, authMode: account.authMode))
         }
         for disconnected in disconnectedAccounts where seen.insert(disconnected.id).inserted {
             result.append(PersistedAccount(id: disconnected.id, handle: disconnected.handle, authMode: disconnected.authMode))
         }
+        for pendingAccount in pendingRestoreAccounts where seen.insert(pendingAccount.id).inserted {
+            result.append(pendingAccount)
+        }
         return result
+    }
+
+    private func resolvedSharedConfigStore() -> DriveSharedConfigStore? {
+        if let sharedConfigStore {
+            return sharedConfigStore
+        }
+        if userDefaults === UserDefaults.standard && !DriveSharedContainer.isTestingOrFixtureEnvironment() {
+            return DriveSharedConfigStore()
+        }
+        return nil
     }
 
     private func savePersistedAccounts() async {
@@ -824,15 +1094,7 @@ public final class AccountStore {
         if let data = try? JSONEncoder().encode(list) {
             userDefaults.set(data, forKey: Self.userDefaultsKey)
         }
-        let targetConfigStore: DriveSharedConfigStore?
-        if let sharedConfigStore {
-            targetConfigStore = sharedConfigStore
-        } else if userDefaults === UserDefaults.standard && !DriveSharedContainer.isTestingOrFixtureEnvironment() {
-            targetConfigStore = DriveSharedConfigStore()
-        } else {
-            targetConfigStore = nil
-        }
-        if let targetConfigStore {
+        if let targetConfigStore = resolvedSharedConfigStore() {
             let mirrored = list.map {
                 DrivePersistedAccountRecord(
                     id: $0.id,
@@ -841,6 +1103,25 @@ public final class AccountStore {
                 )
             }
             try? await targetConfigStore.saveAccounts(mirrored)
+        }
+    }
+
+    private func savePersistedAccountsSync() {
+        let list = allPersistedAccounts()
+        if let data = try? JSONEncoder().encode(list) {
+            userDefaults.set(data, forKey: Self.userDefaultsKey)
+        }
+        if let targetConfigStore = resolvedSharedConfigStore() {
+            let mirrored = list.map {
+                DrivePersistedAccountRecord(
+                    id: $0.id,
+                    handle: $0.handle,
+                    authMode: $0.authMode == .cab ? "cab" : "publicOAuth"
+                )
+            }
+            Task {
+                try? await targetConfigStore.saveAccounts(mirrored)
+            }
         }
     }
 
@@ -876,15 +1157,76 @@ public final class AccountStore {
     }
 
     func addAccountForTesting(_ account: Account) {
+        recordAccountMutation(for: account.id)
+        pendingRestoreAccounts.removeAll { $0.id == account.id }
+        disconnectedAccounts.removeAll { $0.id == account.id }
+        accounts.removeAll { $0.id == account.id }
         accounts.append(account)
     }
 
+    func applyAuthenticatedAccountForTesting(_ account: Account) {
+        applyAuthenticatedAccount(account)
+        oauthAttemptState = .succeeded(accountDID: account.id)
+    }
+
     func setAccountsForTesting(_ list: [Account]) {
+        for existing in accounts {
+            recordAccountMutation(for: existing.id)
+        }
+        for account in list {
+            recordAccountMutation(for: account.id)
+            pendingRestoreAccounts.removeAll { $0.id == account.id }
+        }
         accounts = list
     }
 
     func setDisconnectedAccountsForTesting(_ list: [DisconnectedAccount]) {
+        for existing in disconnectedAccounts {
+            recordAccountMutation(for: existing.id)
+        }
+        for account in list {
+            recordAccountMutation(for: account.id)
+            pendingRestoreAccounts.removeAll { $0.id == account.id }
+        }
         disconnectedAccounts = list
+    }
+
+    func setReconnectRequiredAccountsForTesting(_ list: [ReconnectRequiredAccount]) {
+        let converted = list.map { account in
+            DisconnectedAccount(
+                id: account.id,
+                handle: account.handle,
+                authMode: account.authMode,
+                reason: .initializationFailed(account.reason),
+                failedAt: now(),
+                customReconnectReason: account.reason
+            )
+        }
+        setDisconnectedAccountsForTesting(converted)
+    }
+
+    func setOAuthAttemptStateForTesting(_ state: OAuthAttemptState) {
+        oauthAttemptState = state
+    }
+
+    func restoreForTesting(
+        using restorer: (PersistedAccount) async -> RestoreAccountOutcome
+    ) async {
+        await restorePersistedAccounts { item in
+            switch await restorer(item) {
+            case .restored(let account):
+                return .connected(account)
+            case .reconnectRequired(let reason):
+                return .disconnected(DisconnectedAccount(
+                    id: item.id,
+                    handle: item.handle,
+                    authMode: item.authMode,
+                    reason: .initializationFailed(reason),
+                    failedAt: now(),
+                    customReconnectReason: reason
+                ))
+            }
+        }
     }
 
     func setSpaceModelForTesting(_ model: SpaceListModel, for accountID: String) {

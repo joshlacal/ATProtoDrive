@@ -27,6 +27,18 @@ struct DriveSidebarTests {
         #expect(teamRow?.symbolName == "person.3")
     }
 
+    @Test("reconnect-required accounts remain visible in sidebar with Reconnect Required annotation")
+    func reconnectRequiredAccountRow() {
+        let did = ResolvedRepository.fixture.did
+        let rows = DriveSidebarProjection.rows(
+            accounts: [.init(did: did, handle: "alice.test", needsReconnect: true)],
+            openedRepositories: []
+        )
+        let serverRow = rows.first { $0.source == .account(did: did, destination: .serverAndAccount) }
+        #expect(serverRow?.title == "Server & Account")
+        #expect(serverRow?.subtitle == "Reconnect Required")
+    }
+
     @Test("opened repositories have a visible recent row")
     func openedRepositoryRow() {
         let recent = OpenedRepositorySummary(

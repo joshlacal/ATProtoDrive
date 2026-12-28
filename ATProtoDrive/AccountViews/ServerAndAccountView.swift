@@ -50,6 +50,18 @@ public struct ServerAndAccountView: View {
         self.onRemoveAccount = onRemoveAccount
     }
 
+    private var activeOAuthAttemptForAccount: (startedAt: Date, authorizationURL: URL)? {
+        if case .awaitingCallback(let targetDID, let startedAt, let authorizationURL, _) = accountStore.oauthAttemptState,
+           targetDID == accountDID {
+            return (startedAt, authorizationURL)
+        }
+        return nil
+    }
+
+    private var isAwaitingOAuth: Bool {
+        isReconnecting || accountStore.isAwaitingOAuth(for: accountDID)
+    }
+
     public var body: some View {
         Group {
             if let account = accountStore.account(for: accountDID) {
@@ -84,7 +96,7 @@ public struct ServerAndAccountView: View {
                     isPresented: $showingRemoveConfirmation
                 ) {
                     Button("Remove from ATProtoDrive", role: .destructive) {
-                        performRemove(account: account)
+                        performRemove(did: account.id, handle: account.handle, authMode: account.authMode)
                     }
                     Button("Cancel", role: .cancel) {}
                 } message: {
@@ -114,6 +126,34 @@ public struct ServerAndAccountView: View {
                 .navigationTitle("Server & Account")
             }
         }
+        .onChange(of: accountStore.oauthAttemptState) { _, newState in
+            switch newState {
+            case .awaitingCallback(let targetDID, _, _, _) where targetDID == accountDID:
+                actionErrorMessage = nil
+                actionFeedbackMessage = nil
+            case .succeeded(let succeededDID) where succeededDID == accountDID:
+                isReconnecting = false
+                actionErrorMessage = nil
+                if let updatedAccount = accountStore.account(for: accountDID) {
+                    let displayName = formattedHandle(updatedAccount.handle.isEmpty ? updatedAccount.id : updatedAccount.handle)
+                    actionFeedbackMessage = "Reconnected \(displayName)."
+                    Task {
+                        await statusModel.load(account: updatedAccount)
+                    }
+                }
+            case .failed(let targetDID, let message) where targetDID == accountDID:
+                isReconnecting = false
+                actionFeedbackMessage = nil
+                actionErrorMessage = message
+                if let currentAccount = accountStore.account(for: accountDID) {
+                    Task {
+                        await statusModel.load(account: currentAccount)
+                    }
+                }
+            default:
+                break
+            }
+        }
     }
 
     // MARK: - Identity & Connection Verification
@@ -124,7 +164,7 @@ public struct ServerAndAccountView: View {
         snapshot: AccountDiagnosticsSnapshot?,
         isLoading: Bool
     ) -> some View {
-        let status: AccountConnectionStatus = isReconnecting
+        let status: AccountConnectionStatus = isAwaitingOAuth
             ? .reconnecting
             : (snapshot?.status ?? .connected)
 
@@ -163,7 +203,7 @@ public struct ServerAndAccountView: View {
                 .buttonStyle(.borderless)
                 .controlSize(.small)
                 .foregroundStyle(Color.accentColor)
-                .disabled(isLoading || isReconnecting || isRemoving)
+                .disabled(isLoading || isAwaitingOAuth || isRemoving)
             }
             .padding(.bottom, 8)
 
@@ -361,7 +401,7 @@ public struct ServerAndAccountView: View {
                     Button {
                         performReconnect(account: account)
                     } label: {
-                        if isReconnecting {
+                        if isAwaitingOAuth {
                             ProgressView()
                                 .controlSize(.small)
                         } else {
@@ -371,7 +411,7 @@ public struct ServerAndAccountView: View {
                     }
                     .buttonStyle(.borderless)
                     .foregroundStyle(Color.accentColor)
-                    .disabled(isReconnecting || isRemoving)
+                    .disabled(isAwaitingOAuth || isRemoving)
                     .help("Re-authorize missing OAuth scopes for this account")
                 }
             }
@@ -439,6 +479,13 @@ public struct ServerAndAccountView: View {
 
     @ViewBuilder
     private func accountControlsSection(account: AccountStore.Account) -> some View {
+        accountControlsSection(onReconnectTapped: {
+            performReconnect(account: account)
+        })
+    }
+
+    @ViewBuilder
+    private func accountControlsSection(onReconnectTapped: @escaping () -> Void) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("Account Controls")
                 .font(.headline)
@@ -461,9 +508,9 @@ public struct ServerAndAccountView: View {
                     switch descriptor.action {
                     case .reconnect:
                         Button {
-                            performReconnect(account: account)
+                            onReconnectTapped()
                         } label: {
-                            if isReconnecting {
+                            if isAwaitingOAuth {
                                 HStack(spacing: 6) {
                                     ProgressView()
                                         .controlSize(.small)
@@ -475,7 +522,7 @@ public struct ServerAndAccountView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isReconnecting || isRemoving)
+                        .disabled(isAwaitingOAuth || isRemoving)
 
                     case .removeFromApp:
                         Button(role: .destructive) {
@@ -493,13 +540,36 @@ public struct ServerAndAccountView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                        .disabled(isReconnecting || isRemoving)
+                        .disabled(isAwaitingOAuth || isRemoving)
                     }
                 }
                 .frame(minHeight: 38)
                 .padding(.vertical, 8)
 
                 Divider()
+            }
+
+            if let awaiting = activeOAuthAttemptForAccount {
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Waiting for OAuth callback…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Reopen Browser") {
+                        NSWorkspace.shared.open(awaiting.authorizationURL)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button("Cancel") {
+                        isReconnecting = false
+                        accountStore.cancelActiveOAuthAttempt()
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                }
+                .padding(.top, 8)
             }
 
             if let actionFeedbackMessage {
@@ -526,31 +596,40 @@ public struct ServerAndAccountView: View {
     // MARK: - Actions
 
     private func performReconnect(account: AccountStore.Account) {
+        statusModel.markReconnecting(for: account)
+        performReconnect(did: account.id, handle: account.handle)
+    }
+
+    private func performReconnect(did: String, handle: String) {
         isReconnecting = true
         actionErrorMessage = nil
         actionFeedbackMessage = nil
-        statusModel.markReconnecting(for: account)
 
         Task {
             defer { isReconnecting = false }
             do {
-                try await onReconnect(account.id)
-                let updatedAccount = accountStore.account(for: account.id) ?? account
-                actionFeedbackMessage = "Reconnected \(formattedHandle(updatedAccount.handle.isEmpty ? updatedAccount.id : updatedAccount.handle))."
-                await statusModel.load(account: updatedAccount)
+                try await onReconnect(did)
+                if let updatedAccount = accountStore.account(for: did) {
+                    actionFeedbackMessage = "Reconnected \(formattedHandle(updatedAccount.handle.isEmpty ? updatedAccount.id : updatedAccount.handle))."
+                    await statusModel.load(account: updatedAccount)
+                } else {
+                    actionFeedbackMessage = "Reconnected \(formattedHandle(handle.isEmpty ? did : handle))."
+                }
             } catch DriveOAuthError.userCancelled {
                 actionErrorMessage = "Reconnect was canceled."
-                let currentAccount = accountStore.account(for: account.id) ?? account
-                await statusModel.load(account: currentAccount)
+                if let currentAccount = accountStore.account(for: did) {
+                    await statusModel.load(account: currentAccount)
+                }
             } catch {
-                actionErrorMessage = "Reconnect failed: \(error.localizedDescription)"
-                let currentAccount = accountStore.account(for: account.id) ?? account
-                await statusModel.load(account: currentAccount)
+                actionErrorMessage = "Reconnect failed: \(AccountStore.userFacingErrorMessage(for: error))"
+                if let currentAccount = accountStore.account(for: did) {
+                    await statusModel.load(account: currentAccount)
+                }
             }
         }
     }
 
-    private func performRemove(account: AccountStore.Account) {
+    private func performRemove(did: String, handle: String, authMode: AccountStore.AuthModeType) {
         isRemoving = true
         actionErrorMessage = nil
         actionFeedbackMessage = nil
@@ -558,11 +637,11 @@ public struct ServerAndAccountView: View {
         Task {
             defer { isRemoving = false }
             do {
-                try await onRemoveAccount(account.id)
+                try await onRemoveAccount(did)
                 statusModel.markDisconnected(
-                    did: account.id,
-                    handle: account.handle,
-                    authMode: account.authMode
+                    did: did,
+                    handle: handle,
+                    authMode: authMode
                 )
             } catch {
                 actionErrorMessage = "Couldn’t remove account locally: \(error.localizedDescription)"
@@ -741,7 +820,7 @@ public struct ServerAndAccountView: View {
                     .buttonStyle(.borderless)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(Color.accentColor)
-                    .disabled(isReconnecting || isRemoving)
+                    .disabled(isAwaitingOAuth || isRemoving)
                 case .extra:
                     Text("Extra")
                         .font(.caption.weight(.medium))
