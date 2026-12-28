@@ -80,6 +80,19 @@ public final class BrowserSession {
         confirmSourceChangeOwner = nil
         confirmSourceChange = nil
     }
+
+    var activeDriveLens: DriveWorkspaceLens?
+    var requestedDriveLens: DriveWorkspaceLens?
+    private(set) var requestedDriveLensToken = 0
+
+    func requestDriveLens(_ lens: DriveWorkspaceLens, for accountDID: String) {
+        let driveSource = BrowserSource.account(did: accountDID, destination: .drive)
+        if selectedSource != driveSource {
+            goToLocation(driveSource)
+        }
+        requestedDriveLens = lens
+        requestedDriveLensToken &+= 1
+    }
     public var isInspectorPresented: Bool {
         didSet {
             if !isInspectorPresented {
