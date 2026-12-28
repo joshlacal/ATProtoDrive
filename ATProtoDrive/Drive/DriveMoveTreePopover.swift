@@ -190,7 +190,7 @@ struct DriveMoveTreePopover: View {
     var body: some View {
         let rows = visibleRows
         let activeRow = highlightedID.flatMap { id in rows.first(where: { $0.id == id }) }
-        let canConfirm = activeRow?.node.isSelectable == true && model.busy == nil
+        let canConfirm = activeRow?.node.isSelectable == true && !model.hasModalOperation
 
         VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -489,9 +489,6 @@ struct DriveMoveTreePopover: View {
         let ids = selection
         let destination = node.folder
         onDismiss()
-        model.update("Moving") { catalog in
-            try catalog.move(ids, into: destination)
-            return ids
-        }
+        model.moveItems(ids, into: destination)
     }
 }
