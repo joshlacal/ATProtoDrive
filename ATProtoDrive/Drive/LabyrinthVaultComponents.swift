@@ -488,8 +488,8 @@ struct LabyrinthRevealedCodeCard: View {
     let spaceURI: String?
     var title: String = "Recovery code (store somewhere separate and safe):"
     var compact: Bool = false
-    var onCopied: (() -> Void)? = nil
-    var onHide: (() -> Void)? = nil
+    var onCopied: (() -> Void)?
+    var onHide: (() -> Void)?
 
     @State private var copyFeedback = DriveCodeCopyFeedback()
     @State private var statusMessage: String?
@@ -521,7 +521,6 @@ struct LabyrinthRevealedCodeCard: View {
                             Text(parsedCode.segment(at: index))
                                 .font(.system(compact ? .caption : .callout, design: .monospaced).weight(.semibold))
                                 .monospacedDigit()
-                                .textSelection(.enabled)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 6)
@@ -544,7 +543,6 @@ struct LabyrinthRevealedCodeCard: View {
                         RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
                             .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
                     )
-                    .textSelection(.enabled)
                     .privacySensitive()
             }
 
@@ -681,7 +679,6 @@ struct LabyrinthRecoveryCardView: View {
                             Text(code.segment(at: index))
                                 .font(.system(.callout, design: .monospaced).weight(.semibold))
                                 .monospacedDigit()
-                                .textSelection(.enabled)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 7)

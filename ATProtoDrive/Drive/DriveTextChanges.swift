@@ -221,6 +221,7 @@ struct DriveSideBySideDiff: Sendable {
     }
 
     let rows: [Row]
+    let changedRows: [Row]
     let insertions: Int
     let removals: Int
     let changedRowIDs: [Int]
@@ -262,6 +263,7 @@ struct DriveSideBySideDiff: Sendable {
         }
 
         var rows = [Row]()
+        var changedRows = [Row]()
         var changedRowIDs = [Int]()
         var l = 0
         var r = 0
@@ -285,7 +287,7 @@ struct DriveSideBySideDiff: Sendable {
                     let rightEntry = idx < addedBlock.count ? addedBlock[idx] : nil
                     let rowID = rows.count
                     if idx == 0 { changedRowIDs.append(rowID) }
-                    rows.append(Row(
+                    let row = Row(
                         id: rowID,
                         leftLine: leftEntry?.0,
                         leftText: leftEntry?.1,
@@ -293,7 +295,9 @@ struct DriveSideBySideDiff: Sendable {
                         rightLine: rightEntry?.0,
                         rightText: rightEntry?.1,
                         rightAdded: rightEntry != nil
-                    ))
+                    )
+                    rows.append(row)
+                    changedRows.append(row)
                 }
             } else if l < oldLines.count && r < newLines.count {
                 rows.append(Row(
@@ -313,6 +317,7 @@ struct DriveSideBySideDiff: Sendable {
         }
 
         self.rows = rows
+        self.changedRows = changedRows
         self.insertions = added.count
         self.removals = removed.count
         self.changedRowIDs = changedRowIDs

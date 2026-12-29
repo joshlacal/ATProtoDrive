@@ -170,7 +170,7 @@ struct DriveDialogView: View {
                     case .move: DriveMovePicker(model: model)
                     default: EmptyView()
                     }
-                    if let error = model.problem {
+                    if let error = model.sheetProblem {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(DriveTheme.destructiveRed)
@@ -230,7 +230,7 @@ struct DriveDialogView: View {
                 .task(id: input) {
                     await names.update(input, catalog: model.catalog, folder: folder, item: item)
                 }
-                .onChange(of: name) { model.problem = nil }
+                .onChange(of: name) { model.clearError(for: .sheet) }
 
             switch names.result(for: name) {
             case .invalid(let message):
@@ -411,6 +411,7 @@ struct DriveDialogView: View {
 @MainActor @Observable
 final class DriveTextDraft {
     private(set) var item: DriveItem?
+    let targetFolder: UUID?
     private(set) var original: String
     var name: String
     var text: String {
@@ -455,8 +456,9 @@ final class DriveTextDraft {
         return count == 1 ? "1 match" : "\(count.formatted()) matches"
     }
 
-    init(item: DriveItem?, value: String) {
+    init(item: DriveItem?, value: String, targetFolder: UUID? = nil) {
         self.item = item
+        self.targetFolder = targetFolder ?? item?.parent
         original = value
         text = value
         name = item?.name ?? "Untitled.txt"
@@ -706,7 +708,7 @@ struct DriveDocumentEditor: View {
                         .textFieldStyle(.roundedBorder).focused($focus, equals: .name)
                         .accessibilityLabel("Document name")
                         .task(id: input) {
-                            await names.update(input, catalog: model.catalog, folder: model.query.folder)
+                            await names.update(input, catalog: model.catalog, folder: draft.targetFolder)
                         }
                         .onSubmit { focus = .body }
                 }
@@ -724,7 +726,7 @@ struct DriveDocumentEditor: View {
                     }
                 }
                 .keyboardShortcut(finding ? nil : .cancelAction)
-                if model.problem != nil, draft.item != nil {
+                if model.studioSaveFailed, draft.item != nil {
                     Button("Save as Copy") { model.saveTextCopy(draft.text, name: draft.name) }
                         .disabled(draft.validation != nil)
                 }
@@ -817,7 +819,7 @@ struct DriveDocumentEditor: View {
                 Text("\(draft.text.utf8.count.formatted()) bytes · UTF-8").monospacedDigit()
             }
             .font(.caption).foregroundStyle(.secondary)
-            if let problem = draft.validation ?? model.problem {
+            if let problem = draft.validation ?? model.studioProblem {
                 HStack(spacing: 6) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(DriveTheme.destructiveRed)
@@ -1033,7 +1035,7 @@ struct DriveShareSheet: View {
                         }
                         TextField("Reader handles or DIDs, separated by commas", text: $identifier)
                             .textFieldStyle(.roundedBorder)
-                            .onChange(of: identifier) { resolved = nil; model.problem = nil }
+                            .onChange(of: identifier) { resolved = nil; model.clearError(for: .sheet) }
                             .disabled(model.busy != nil)
                         if let resolved {
                             DriveReaderList(readers: resolved)
@@ -1044,7 +1046,7 @@ struct DriveShareSheet: View {
                     }.padding(.horizontal, 4).padding(.vertical, 3)
                 }
                 .scrollBounceBehavior(.basedOnSize)
-                if let error = model.problem {
+                if let error = model.sheetProblem {
                     Text(error)
                         .font(.callout)
                         .foregroundStyle(DriveTheme.destructiveRed)
@@ -1081,7 +1083,7 @@ struct DriveShareSheet: View {
         let service = DriveSpaces(account: account)
         if let resolved {
             let selected = model.selection, catalog = model.catalog, storage = model.storage
-            model.run("Sharing") {
+            model.run("Sharing", scope: .sheet) {
                 let ref = try await model.queue.driveOperation("Share a copy", accounts: [account.id], onStart: { model.job = $0 }) { report in
                     try await service.share(selection: selected, catalog: catalog, from: storage, with: resolved, progress: report)
                 }
@@ -1089,7 +1091,7 @@ struct DriveShareSheet: View {
             }
         } else {
             let original = identifier
-            model.run("Looking up accounts") {
+            model.run("Looking up accounts", scope: .sheet) {
                 let readers = try await service.resolveReaders(original)
                 try Task.checkCancellation()
                 guard original == identifier, readers.owner == self.account?.id else { throw DriveError.accountChanged }

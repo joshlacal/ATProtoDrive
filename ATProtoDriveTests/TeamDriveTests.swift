@@ -43,7 +43,8 @@ struct TeamDriveTests {
             groupDID: Self.groupDID,
             calls: calls,
             vaultStore: InMemoryDriveVaultKeyStore(),
-            marks: InMemoryDriveV3MarkStore()
+            marks: InMemoryDriveV3MarkStore(),
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
         )
         let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
         var catalog = try await aliceStorage.initializeVault(recoveryCode: recoveryCode)
@@ -78,7 +79,8 @@ struct TeamDriveTests {
             groupDID: Self.groupDID,
             calls: calls,
             vaultStore: InMemoryDriveVaultKeyStore(),
-            marks: InMemoryDriveV3MarkStore()
+            marks: InMemoryDriveV3MarkStore(),
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
         )
         try await bobStorage.unlock(with: recoveryCode)
         let loaded = try await bobStorage.load()
@@ -102,7 +104,8 @@ struct TeamDriveTests {
             groupDID: Self.groupDID,
             calls: publicCalls,
             vaultStore: InMemoryDriveVaultKeyStore(),
-            marks: InMemoryDriveV3MarkStore()
+            marks: InMemoryDriveV3MarkStore(),
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
         )
         await #expect(throws: DriveError.wrongPolicy) {
             try await publicStorage.checkPolicy()
@@ -114,7 +117,8 @@ struct TeamDriveTests {
             groupDID: Self.groupDID,
             calls: emptyGrantCalls,
             vaultStore: InMemoryDriveVaultKeyStore(),
-            marks: InMemoryDriveV3MarkStore()
+            marks: InMemoryDriveV3MarkStore(),
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
         )
         await #expect(throws: DriveError.wrongPolicy) {
             _ = try await emptyGrantStorage.load()
@@ -273,7 +277,8 @@ struct TeamDriveTests {
             groupDID: Self.groupDID,
             calls: calls,
             vaultStore: InMemoryDriveVaultKeyStore(),
-            marks: InMemoryDriveV3MarkStore()
+            marks: InMemoryDriveV3MarkStore(),
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
         )
         let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
         var catalog = try await storage.initializeVault(recoveryCode: recoveryCode)
@@ -370,16 +375,542 @@ struct TeamDriveTests {
         pending.pendingChangesCount = 3
         #expect(TeamDriveFinderReadiness.evaluate(isControllerDisabled: false, isMounted: true, isBusy: false, syncStatus: pending) == .pendingUpload(3))
     }
+
+    // MARK: - Lock Registry Integration (#140)
+
+    @Test("SpaceVaultLockRegistry.shared.lockSpace invalidates cached keys and opened parts on live TeamDriveStorage")
+    func backgroundSyncLockSpaceInvalidatesLiveTeamDriveStorage() async throws {
+        let uniqueURI = "at:space/\(Self.groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/sync-lock-\(UUID().uuidString.lowercased())"
+        let space = try SpaceRef(uriString: uniqueURI)
+        let calls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false))
+        let vaultStore = InMemoryDriveVaultKeyStore()
+
+        let storage = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: vaultStore,
+            marks: InMemoryDriveV3MarkStore()
+        )
+        let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
+        var catalog = try await storage.initializeVault(recoveryCode: recoveryCode)
+
+        // Upload a file larger than one inline block so reading it populates DriveV3Store.openedParts.
+        let before = catalog
+        let payload = Data(repeating: 0x5A, count: DriveFormat.blockSize + 1_024)
+        let source = DriveMemoryBlocks(payload)
+        let version = DriveVersion(size: Int64(payload.count), blocks: source.keys)
+        try catalog.insert(DriveItem(parent: nil, name: "SharedSpec.bin", kind: .file, versions: [version]))
+        catalog = try await storage.save(catalog, replacing: before, from: source)
+
+        let savedVersion = try #require(catalog.items.values.first { $0.name == "SharedSpec.bin" }?.current)
+        let parts = try await storage.parts(of: savedVersion)
+        let firstPart = try #require(parts.first)
+        _ = try await storage.get(firstPart)
+
+        #expect(await storage.store.hasCachedKeysForTesting)
+        #expect(await storage.store.openedPartCountForTesting > 0)
+        #expect(await storage.v3Storage.hasCachedStateForTesting)
+
+        // Simulate DriveBackgroundSyncRunner locking the Team Drive Space via SpaceVaultLockRegistry.shared.
+        try vaultStore.removeRecoveryCode(for: uniqueURI)
+        SpaceVaultLockRegistry.shared.lockSpace(uniqueURI)
+
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.store.keys()
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.load()
+        }
+        for _ in 0..<100 {
+            let keysCleared = !(await storage.store.hasCachedKeysForTesting)
+            let partsCleared = await storage.store.openedPartCountForTesting == 0
+            let stateCleared = !(await storage.v3Storage.hasCachedStateForTesting)
+            if keysCleared && partsCleared && stateCleared {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!(await storage.store.hasCachedKeysForTesting))
+        #expect(await storage.store.openedPartCountForTesting == 0)
+        #expect(!(await storage.v3Storage.hasCachedStateForTesting))
+    }
+
+    @Test("TeamDriveStorage unregisters from SpaceVaultLockRegistry on deallocation")
+    func teamDriveStorageUnregistersOnDeallocation() async throws {
+        let registry = SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        let uniqueURI = "at:space/\(Self.groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/dealloc-\(UUID().uuidString.lowercased())"
+        let space = try SpaceRef(uriString: uniqueURI)
+        let calls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false))
+
+        do {
+            let storage = try TeamDriveStorage(
+                space: space,
+                groupDID: Self.groupDID,
+                calls: calls,
+                vaultStore: InMemoryDriveVaultKeyStore(),
+                marks: InMemoryDriveV3MarkStore(),
+                lockRegistry: registry
+            )
+            #expect(storage.spaceURI == uniqueURI)
+            #expect(registry.registeredCacheCount(for: uniqueURI) == 2)
+        }
+
+        for _ in 0..<100 where registry.registeredCacheCount(for: uniqueURI) != 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(registry.registeredCacheCount(for: uniqueURI) == 0)
+    }
+
+    // MARK: - Authority-Session Validation & Error Mapping (#118)
+
+    @MainActor
+    @Test("TeamDrivesModel resolves signing authority account and rejects missing group session with groupAuthorityRequired")
+    func authoritySessionValidationAndErrorMapping() async throws {
+        let memberClient = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let memberResolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: memberClient))
+        let memberAccount = AccountStore.Account(
+            id: Self.accountDID,
+            handle: "member.example",
+            client: memberClient,
+            credentials: SpaceCredentialManager(client: memberClient, resolver: memberResolver),
+            authMode: .publicOAuth
+        )
+
+        let groupClient = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let groupResolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: groupClient))
+        let groupAccount = AccountStore.Account(
+            id: Self.groupDID,
+            handle: "eng.groups.example",
+            client: groupClient,
+            credentials: SpaceCredentialManager(client: groupClient, resolver: groupResolver),
+            authMode: .publicOAuth
+        )
+
+        // When only the personal member account is connected, resolving the group DID returns nil
+        #expect(
+            TeamDrivesModel.resolveSigningAccount(
+                for: Self.groupDID,
+                currentAccount: memberAccount,
+                availableAccounts: [memberAccount]
+            ) == nil
+        )
+        // Resolving the current account DID returns the current account
+        #expect(
+            TeamDrivesModel.resolveSigningAccount(
+                for: Self.accountDID,
+                currentAccount: memberAccount,
+                availableAccounts: [memberAccount]
+            )?.id == Self.accountDID
+        )
+        // When the group authority account is also signed in, resolution selects it explicitly
+        #expect(
+            TeamDrivesModel.resolveSigningAccount(
+                for: Self.groupDID,
+                currentAccount: memberAccount,
+                availableAccounts: [memberAccount, groupAccount]
+            )?.id == Self.groupDID
+        )
+
+        // Attempting to create a Team Drive without a connected group authority session throws
+        // DriveError.groupAuthorityRequired (never DriveError.accountChanged)
+        let suiteName = "TeamDriveTests.authority.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = TeamDrivesModel(userDefaults: defaults)
+        let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
+        await #expect(throws: DriveError.groupAuthorityRequired) {
+            _ = try await model.createTeamDrive(
+                groupDID: Self.groupDID,
+                groupHandle: "eng.groups.example",
+                groupDisplayName: "Engineering",
+                driveName: "Engineering Docs",
+                skey: "design-docs",
+                drafts: TeamDriveRoleGrantDraft.defaultDrafts,
+                unlisted: true,
+                recoveryCode: recoveryCode,
+                account: memberAccount,
+                availableAccounts: [memberAccount]
+            )
+        }
+
+        // DriveV3TeamDriveBridge.createTeamDriveSpace also throws groupAuthorityRequired when activeDID != groupDID
+        let bridge = DriveV3TeamDriveBridge(client: memberClient)
+        await #expect(throws: DriveError.groupAuthorityRequired) {
+            _ = try await bridge.createTeamDriveSpace(
+                groupDID: Self.groupDID,
+                skey: "design-docs",
+                roles: DriveV3TeamDriveBridge.defaultTeamRoles,
+                unlisted: true
+            )
+        }
+        #expect(DriveError.groupAuthorityRequired.localizedDescription != DriveError.accountChanged.localizedDescription)
+    }
+
+    // MARK: - Per-Account Local Persistence (#118)
+
+    @MainActor
+    @Test("TeamDriveLocalStore persists display names and custom Team Drive URIs per account across reloads")
+    func localPersistenceOfDisplayNamesAndCustomURIs() async throws {
+        let suiteName = "TeamDriveTests.persistence.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let space = try Self.makeSpaceRef()
+        let legacyURI = "at://\(Self.groupDID)/space/\(DriveV3GroupHost.teamDriveSpaceType)/design-docs"
+        let otherAccountDID = "did:plc:otherteamdrivemember0000000"
+
+        // Persist custom URI using legacy alpha format and verify normalization + SpaceListModel sync
+        TeamDriveLocalStore.addCustomSpaceURI(
+            legacyURI,
+            for: Self.accountDID,
+            syncSpaceList: true,
+            userDefaults: defaults
+        )
+        #expect(TeamDriveLocalStore.loadCustomSpaceURIs(for: Self.accountDID, userDefaults: defaults) == [Self.spaceURI])
+        #expect(SpaceListModel.loadCustomSpaceURIs(for: Self.accountDID, userDefaults: defaults) == [Self.spaceURI])
+        #expect(TeamDriveLocalStore.loadCustomSpaceURIs(for: otherAccountDID, userDefaults: defaults).isEmpty)
+
+        // Persist custom display name and verify per-account isolation and fallback
+        TeamDriveLocalStore.saveDisplayName(
+            "  Engineering Docs  ",
+            for: legacyURI,
+            accountDID: Self.accountDID,
+            userDefaults: defaults
+        )
+        #expect(
+            TeamDriveLocalStore.resolvedDisplayName(for: space, accountDID: Self.accountDID, userDefaults: defaults)
+                == "Engineering Docs"
+        )
+        #expect(
+            TeamDriveLocalStore.resolvedDisplayName(for: space, accountDID: otherAccountDID, userDefaults: defaults)
+                == TeamDriveDiscoveryParser.defaultDriveName(forSkey: space.skey)
+        )
+
+        // Simulate reload / app restart with a fresh TeamDrivesModel sharing the same UserDefaults
+        let reloadedModel = TeamDrivesModel(userDefaults: defaults)
+        let calls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false))
+        let group = DiscoveredAtmosphereGroup(
+            did: Self.groupDID,
+            handle: "eng.groups.example",
+            displayName: "Engineering",
+            description: nil,
+            roles: ["member"],
+            spaceURIs: [Self.spaceURI]
+        )
+        let inspected = await reloadedModel.inspectTeamDriveSpace(
+            ref: space,
+            group: group,
+            calls: calls,
+            accountDID: Self.accountDID
+        )
+        #expect(inspected.driveName == "Engineering Docs")
+        #expect(inspected.metadata.displayTitle == "Engineering Docs")
+        #expect(inspected.inspectionStatus == .valid)
+    }
+
+    // MARK: - Role-Based Read-Only Gating & E2EE Vault Unlock (#118)
+
+    @Test("Role-based canWrite derivation, legacy metadata decoding, and viewer Labyrinth vault unlock")
+    func roleBasedReadOnlyAndVaultUnlock() async throws {
+        let grants = [
+            SpaceGroupRoleGrant(role: "admin", read: true, write: true),
+            SpaceGroupRoleGrant(role: "viewer", read: true, write: false),
+        ]
+        #expect(TeamDrivesModel.effectiveCanWrite(memberRoles: ["admin"], roleGrants: grants) == true)
+        #expect(TeamDrivesModel.effectiveCanWrite(memberRoles: ["viewer", "admin"], roleGrants: grants) == true)
+        #expect(TeamDrivesModel.effectiveCanWrite(memberRoles: ["viewer"], roleGrants: grants) == false)
+        #expect(TeamDrivesModel.effectiveCanWrite(memberRoles: [], roleGrants: grants) == false)
+        #expect(TeamDrivesModel.effectiveCanWrite(memberRoles: ["admin"], roleGrants: []) == false)
+
+        // Legacy TeamDriveMetadata JSON without canWrite defaults safely to false (read-only)
+        let legacyMetadataJSON = Data("""
+        {
+          "spaceURI": "\(Self.spaceURI)",
+          "groupDID": "\(Self.groupDID)",
+          "groupHandle": "eng.groups.example",
+          "groupDisplayName": "Engineering",
+          "driveName": "Engineering Docs",
+          "roleGrants": [
+            { "role": "viewer", "read": true, "write": false, "permissions": [] }
+          ],
+          "publicRead": false,
+          "unlisted": true
+        }
+        """.utf8)
+        let decodedLegacy = try JSONDecoder().decode(TeamDriveMetadata.self, from: legacyMetadataJSON)
+        #expect(decodedLegacy.canWrite == false)
+        #expect(decodedLegacy.driveName == "Engineering Docs")
+
+        // Initialize an encrypted Team Drive as an admin, then unlock and read it as a viewer
+        let space = try Self.makeSpaceRef()
+        let calls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(
+            publicRead: false,
+            grants: [
+                ["role": .string("admin"), "read": .bool(true), "write": .bool(true)],
+                ["role": .string("viewer"), "read": .bool(true), "write": .bool(false)],
+            ]
+        ))
+        let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
+        let writerStorage = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: InMemoryDriveVaultKeyStore(),
+            marks: InMemoryDriveV3MarkStore(),
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        )
+        var catalog = try await writerStorage.initializeVault(recoveryCode: recoveryCode)
+        let before = catalog
+        _ = try catalog.createFolder(named: "Quarterly Reports", parent: nil)
+        _ = try await writerStorage.save(catalog, replacing: before)
+
+        let viewerVaultStore = InMemoryDriveVaultKeyStore()
+        let viewerStorage = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: viewerVaultStore,
+            marks: InMemoryDriveV3MarkStore(),
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        )
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await viewerStorage.load()
+        }
+        try await viewerStorage.unlock(with: recoveryCode)
+        let loadedCatalog = try await viewerStorage.load()
+        #expect(loadedCatalog.items.values.contains { $0.name == "Quarterly Reports" })
+    }
+
+    // MARK: - Typed Space Inspection States & Inline Retry (#118)
+
+    @MainActor
+    @Test("inspectTeamDriveSpace classifies policy violations vs fetch failures and retryInspection recovers")
+    func typedInspectionStatesAndRetry() async throws {
+        let suiteName = "TeamDriveTests.inspection.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let space = try Self.makeSpaceRef()
+        TeamDriveLocalStore.saveDisplayName("Design Docs", for: Self.spaceURI, accountDID: Self.accountDID, userDefaults: defaults)
+        let model = TeamDrivesModel(userDefaults: defaults)
+        let viewerGroup = DiscoveredAtmosphereGroup(
+            did: Self.groupDID,
+            handle: "eng.groups.example",
+            displayName: "Engineering",
+            description: nil,
+            roles: ["viewer"],
+            spaceURIs: [Self.spaceURI]
+        )
+
+        // 1. Public-read group policy -> .policyInvalid
+        let publicCalls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: true))
+        let publicInspected = await model.inspectTeamDriveSpace(
+            ref: space,
+            group: viewerGroup,
+            calls: publicCalls,
+            accountDID: Self.accountDID
+        )
+        if case .policyInvalid = publicInspected.inspectionStatus {
+            #expect(publicInspected.canWrite == false)
+        } else {
+            Issue.record("Expected .policyInvalid for publicRead == true, got \(publicInspected.inspectionStatus)")
+        }
+
+        // 2. Empty grants -> .policyInvalid
+        let emptyGrantsCalls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false, grants: []))
+        let emptyInspected = await model.inspectTeamDriveSpace(
+            ref: space,
+            group: viewerGroup,
+            calls: emptyGrantsCalls,
+            accountDID: Self.accountDID
+        )
+        if case .policyInvalid = emptyInspected.inspectionStatus {
+            #expect(emptyInspected.canWrite == false)
+        } else {
+            Issue.record("Expected .policyInvalid for empty grants, got \(emptyInspected.inspectionStatus)")
+        }
+
+        // 3. Non-group policy -> .policyInvalid
+        let nonGroupPolicy: ComAtprotoSpaceGetSpace.OutputPolicyUnion = .unexpected(
+            ATProtocolUnknown(data: .object(["$type": .string("com.example.custom.policy")]))
+        )
+        let nonGroupCalls = TeamDriveTestCalls(policy: nonGroupPolicy)
+        let nonGroupInspected = await model.inspectTeamDriveSpace(
+            ref: space,
+            group: viewerGroup,
+            calls: nonGroupCalls,
+            accountDID: Self.accountDID
+        )
+        if case .policyInvalid = nonGroupInspected.inspectionStatus {
+            #expect(nonGroupInspected.canWrite == false)
+        } else {
+            Issue.record("Expected .policyInvalid for non-group policy, got \(nonGroupInspected.inspectionStatus)")
+        }
+
+        // 4. DriveError.wrongPolicy thrown by transport -> .policyInvalid
+        let wrongPolicyCalls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(), getSpaceError: DriveError.wrongPolicy)
+        let wrongPolicyInspected = await model.inspectTeamDriveSpace(
+            ref: space,
+            group: viewerGroup,
+            calls: wrongPolicyCalls,
+            accountDID: Self.accountDID
+        )
+        if case .policyInvalid = wrongPolicyInspected.inspectionStatus {
+            #expect(wrongPolicyInspected.canWrite == false)
+        } else {
+            Issue.record("Expected .policyInvalid for DriveError.wrongPolicy, got \(wrongPolicyInspected.inspectionStatus)")
+        }
+
+        // 5. Transient network / offline failure -> .fetchFailed with diagnostic text, then retry recovers
+        let transientError = URLError(.notConnectedToInternet)
+        let flakyCalls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(
+            publicRead: false,
+            grants: [
+                ["role": .string("admin"), "read": .bool(true), "write": .bool(true)],
+                ["role": .string("viewer"), "read": .bool(true), "write": .bool(false)],
+            ]
+        ), getSpaceError: transientError)
+
+        await model.retryInspection(for: Self.spaceURI, accountDID: Self.accountDID, calls: flakyCalls)
+        let failedRow = try #require(model.drive(for: Self.spaceURI))
+        if case let .fetchFailed(message) = failedRow.inspectionStatus {
+            #expect(message == DriveBrowser.describe(transientError))
+            #expect(failedRow.driveName == "Design Docs")
+            #expect(failedRow.canWrite == false)
+        } else {
+            Issue.record("Expected .fetchFailed for URLError.notConnectedToInternet, got \(failedRow.inspectionStatus)")
+        }
+
+        // Clear transient error and retry the same row -> transitions cleanly to .valid
+        await flakyCalls.setGetSpaceError(nil)
+        await model.retryInspection(for: Self.spaceURI, accountDID: Self.accountDID, calls: flakyCalls)
+        let recoveredRow = try #require(model.drive(for: Self.spaceURI))
+        #expect(recoveredRow.inspectionStatus == .valid)
+        #expect(recoveredRow.driveName == "Design Docs")
+        #expect(!model.retryingSpaceURIs.contains(Self.spaceURI))
+    }
+
+    @Test("Space authority retains write access without group role list while non-authority fails closed")
+    @MainActor
+    func spaceAuthorityRetainsWriteAccessWithoutGroupRolesWhileNonAuthorityFailsClosed() async throws {
+        let grants = [
+            SpaceGroupRoleGrant(role: "admin", read: true, write: true),
+            SpaceGroupRoleGrant(role: "viewer", read: true, write: false),
+        ]
+
+        // Direct helper checks: authority gets write access even with empty roles; non-authority fails closed.
+        #expect(TeamDrivesModel.effectiveCanWrite(
+            accountDID: Self.groupDID,
+            spaceDID: Self.groupDID,
+            memberRoles: [],
+            roleGrants: grants
+        ) == true)
+        #expect(TeamDrivesModel.effectiveCanWrite(
+            accountDID: Self.accountDID,
+            spaceDID: Self.groupDID,
+            memberRoles: [],
+            roleGrants: grants
+        ) == false)
+        #expect(TeamDrivesModel.effectiveCanWrite(
+            accountDID: Self.accountDID,
+            spaceDID: Self.groupDID,
+            memberRoles: ["viewer"],
+            roleGrants: grants
+        ) == false)
+        #expect(TeamDrivesModel.effectiveCanWrite(
+            accountDID: Self.accountDID,
+            spaceDID: Self.groupDID,
+            memberRoles: ["admin"],
+            roleGrants: grants
+        ) == true)
+
+        let suiteName = "TeamDriveTests.authorityWrite.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let model = TeamDrivesModel(userDefaults: defaults)
+        let space = try SpaceRef(uriString: Self.spaceURI)
+        let validCalls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(
+            publicRead: false,
+            grants: [
+                ["role": .string("admin"), "read": .bool(true), "write": .bool(true)],
+                ["role": .string("viewer"), "read": .bool(true), "write": .bool(false)],
+            ]
+        ))
+
+        // 1. Authority with nil group (un-discovered / custom group DID) and valid policy -> canWrite == true
+        let authorityWithoutGroup = await model.inspectTeamDriveSpace(
+            ref: space,
+            group: nil,
+            calls: validCalls,
+            accountDID: Self.groupDID
+        )
+        #expect(authorityWithoutGroup.inspectionStatus == .valid)
+        #expect(authorityWithoutGroup.canWrite == true)
+
+        // 2. Authority with local-store fallback group (roles: []) and valid policy -> canWrite == true
+        let fallbackGroup = DiscoveredAtmosphereGroup(
+            did: Self.groupDID,
+            handle: "group.test",
+            displayName: "Group",
+            description: nil,
+            roles: [],
+            spaceURIs: [Self.spaceURI]
+        )
+        let authorityWithFallback = await model.inspectTeamDriveSpace(
+            ref: space,
+            group: fallbackGroup,
+            calls: validCalls,
+            accountDID: Self.groupDID
+        )
+        #expect(authorityWithFallback.inspectionStatus == .valid)
+        #expect(authorityWithFallback.canWrite == true)
+
+        // 3. Authority with invalid policy (publicRead == true) still fails closed -> canWrite == false
+        let invalidCalls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: true))
+        let authorityInvalidPolicy = await model.inspectTeamDriveSpace(
+            ref: space,
+            group: fallbackGroup,
+            calls: invalidCalls,
+            accountDID: Self.groupDID
+        )
+        if case .policyInvalid = authorityInvalidPolicy.inspectionStatus {
+            #expect(authorityInvalidPolicy.canWrite == false)
+        } else {
+            Issue.record("Expected .policyInvalid for publicRead Team Drive, got \(authorityInvalidPolicy.inspectionStatus)")
+        }
+
+        // 4. Non-authority member with empty fallback roles and valid policy stays fail-closed -> canWrite == false
+        let nonAuthorityFallback = await model.inspectTeamDriveSpace(
+            ref: space,
+            group: fallbackGroup,
+            calls: validCalls,
+            accountDID: Self.accountDID
+        )
+        #expect(nonAuthorityFallback.inspectionStatus == .valid)
+        #expect(nonAuthorityFallback.canWrite == false)
+    }
 }
 
 private actor TeamDriveTestCalls: DriveV3Calls {
     private let policy: ComAtprotoSpaceGetSpace.OutputPolicyUnion
+    private var getSpaceError: (any Error)?
     private var records: [String: (collection: NSID, rkey: RecordKey, value: ATProtocolUnknown)] = [:]
     private var blobs: [String: Data] = [:]
     private var revCounter = 0
 
-    init(policy: ComAtprotoSpaceGetSpace.OutputPolicyUnion) {
+    init(
+        policy: ComAtprotoSpaceGetSpace.OutputPolicyUnion,
+        getSpaceError: (any Error)? = nil
+    ) {
         self.policy = policy
+        self.getSpaceError = getSpaceError
+    }
+
+    func setGetSpaceError(_ error: (any Error)?) {
+        self.getSpaceError = error
     }
 
     func serializedPayloadString() throws -> String {
@@ -392,7 +923,10 @@ private actor TeamDriveTestCalls: DriveV3Calls {
     }
 
     func getSpace(_ input: ComAtprotoSpaceGetSpace.Parameters) async throws -> ComAtprotoSpaceGetSpace.Output {
-        ComAtprotoSpaceGetSpace.Output(space: input.space, policy: policy)
+        if let getSpaceError {
+            throw getSpaceError
+        }
+        return ComAtprotoSpaceGetSpace.Output(space: input.space, policy: policy)
     }
 
     func listRecords(_ input: ComAtprotoSpaceListRecords.Parameters) async throws -> ComAtprotoSpaceListRecords.Output {

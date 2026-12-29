@@ -160,6 +160,21 @@ public final class SpaceDetailModel {
                 return msg
             }
         }
+
+        public var logCategory: String {
+            switch self {
+            case .reconsentNeeded:
+                return "reconsentNeeded"
+            case .tombstone:
+                return "tombstone"
+            case .authorizationRefused:
+                return "authorizationRefused"
+            case .tokenRejected:
+                return "tokenRejected"
+            case .general:
+                return "general"
+            }
+        }
     }
 
     public private(set) var repos: [RepoEntry] = []
@@ -535,7 +550,7 @@ public final class SpaceDetailModel {
             if (200...299).contains(code), let output {
                 return Self.summarizePolicy(output.policy)
             }
-            spaceDetailLogger.info("getSpace returned status=\(code, privacy: .public) hasOutput=\(output != nil, privacy: .public) for \(space.spaceType, privacy: .public)/\(space.skey, privacy: .public)")
+            spaceDetailLogger.info("getSpace returned status=\(code, privacy: .public) hasOutput=\(output != nil, privacy: .public) for \(space.spaceType, privacy: .private)/\(space.skey, privacy: .private(mask: .hash))")
             return nil
         } catch is CancellationError {
             return nil
@@ -543,7 +558,8 @@ public final class SpaceDetailModel {
             if (error as? URLError)?.code == .cancelled {
                 return nil
             }
-            spaceDetailLogger.info("getSpace failed for \(space.spaceType, privacy: .public)/\(space.skey, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            let errorSummary = error.redactedLogSummary
+            spaceDetailLogger.info("getSpace failed for \(space.spaceType, privacy: .private)/\(space.skey, privacy: .private(mask: .hash)): \(errorSummary, privacy: .public)")
             return nil
         }
     }
@@ -680,7 +696,7 @@ public final class SpaceDetailModel {
             self.errorState = nil
             let policyLabel = self.policySummary?.title ?? "unavailable"
             let memberCount = fetchedMemberEntries?.count ?? -1
-            spaceDetailLogger.info("Loaded space \(space.spaceType, privacy: .public)/\(space.skey, privacy: .public): policy=\(policyLabel, privacy: .public) writers=\(fetchedRepos.count, privacy: .public) members=\(memberCount, privacy: .public)")
+            spaceDetailLogger.info("Loaded space \(space.spaceType, privacy: .private)/\(space.skey, privacy: .private(mask: .hash)): policy=\(policyLabel, privacy: .private) writers=\(fetchedRepos.count, privacy: .public) members=\(memberCount, privacy: .public)")
         } catch is CancellationError {
             if !didAwaitPolicyAndMembers {
                 _ = await policyAndMembersTask
@@ -704,7 +720,8 @@ public final class SpaceDetailModel {
             self.members = nil
             self.memberEntries = nil
             let policyLabel = self.policySummary?.title ?? "unavailable"
-            spaceDetailLogger.error("Failed to load space \(space.spaceType, privacy: .public)/\(space.skey, privacy: .public): policy=\(policyLabel, privacy: .public) error=\(classified.message, privacy: .public)")
+            let errorSummary = error.redactedLogSummary
+            spaceDetailLogger.error("Failed to load space \(space.spaceType, privacy: .private)/\(space.skey, privacy: .private(mask: .hash)): policy=\(policyLabel, privacy: .private) category=\(classified.logCategory, privacy: .public) \(errorSummary, privacy: .public)")
 
             if case .tombstone = classified {
                 await account.credentials.invalidate(space.ref)

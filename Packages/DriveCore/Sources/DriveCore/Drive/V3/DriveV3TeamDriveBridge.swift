@@ -81,7 +81,7 @@ public struct DriveV3TeamDriveBridge: Sendable {
         unlisted: Bool = true
     ) async throws -> SpaceRef {
         let (activeDID, _, _) = await client.getActiveAccountInfo()
-        guard activeDID == groupDID else { throw DriveError.accountChanged }
+        guard activeDID == groupDID else { throw DriveError.groupAuthorityRequired }
 
         let input = try Self.makeCreateSpaceInput(skey: skey, roles: roles, unlisted: unlisted)
         let (status, output) = try await client.com.atproto.space.createSpace(input: input)

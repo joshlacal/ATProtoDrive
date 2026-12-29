@@ -65,7 +65,7 @@ struct DriveSyncDiagnosticReport: Codable, Equatable, Sendable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(self)
-        return String(decoding: data, as: UTF8.self)
+        return String(bytes: data, encoding: .utf8) ?? ""
     }
 
     func formattedText() -> String {
@@ -251,7 +251,7 @@ actor DriveBackgroundSyncRunner {
     ) -> DriveSyncDiagnosticReport {
         let config = configStore.loadConfig()
         let accounts = configStore.loadAccounts()
-        let accountMap = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
+        let accountMap = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let statuses = configStore.loadAllStatuses()
 
         var domains: [DriveSyncDiagnosticDomain] = []
@@ -398,7 +398,7 @@ actor DriveBackgroundSyncRunner {
     func syncAll(force: Bool = false) async -> [DriveDomainSyncStatus] {
         let config = configStore.loadConfig()
         let accounts = configStore.loadAccounts()
-        let accountMap = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
+        let accountMap = Dictionary(accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let orderedAccounts: [(did: String, record: DrivePersistedAccountRecord?)] = config.enabledAccountDIDs
             .sorted()
             .map { did in (did, accountMap[did]) }
@@ -687,7 +687,7 @@ actor DriveBackgroundSyncRunner {
             if priorStatus?.state != resolvedStatus.state {
                 await signalDomain(domain)
             }
-            let isTransient = isTransientFailureState(resolvedStatus.state)
+            let isTransient = !DriveSharedAuthClient.isAuthError(error) && isTransientFailureState(resolvedStatus.state)
             return AccountSyncOutcome(index: index, status: resolvedStatus, sawTransientFailure: isTransient)
         }
     }
@@ -847,7 +847,7 @@ actor DriveBackgroundSyncRunner {
             if priorStatus?.state != resolvedStatus.state {
                 await signalDomain(domain)
             }
-            let isTransient = isTransientFailureState(resolvedStatus.state)
+            let isTransient = !DriveSharedAuthClient.isAuthError(error) && isTransientFailureState(resolvedStatus.state)
             return AccountSyncOutcome(index: index, status: resolvedStatus, sawTransientFailure: isTransient)
         }
     }

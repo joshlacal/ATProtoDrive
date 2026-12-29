@@ -224,7 +224,8 @@ struct DriveUsageTests {
 
         model.selection = [report.id]
         #expect(model.requestQuickLook(report))
-        while model.busy != nil && ContinuousClock.now < deadline {
+        let previewDeadline = ContinuousClock.now + .seconds(10)
+        while (model.isPreparingPreview || model.popOutPreview == nil) && ContinuousClock.now < previewDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
 
@@ -281,5 +282,36 @@ struct DriveUsageTests {
         let singleFileValues = try realFile.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey])
         let expected = Int64(singleFileValues.totalFileAllocatedSize ?? singleFileValues.fileAllocatedSize ?? singleFileValues.fileSize ?? payload.count)
         #expect(footprint == expected)
+    }
+
+    @Test func localFootprintMeasuresObjectsOfflineAndBackupsAndSkipsSymlinks() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+
+        let objectsDir = folder.root.appendingPathComponent("Objects", isDirectory: true)
+        let offlineDir = folder.root.appendingPathComponent("Offline/did-test", isDirectory: true)
+        let backupsDir = folder.root.appendingPathComponent("Encrypted Backups", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: objectsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: offlineDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: backupsDir, withIntermediateDirectories: true)
+
+        let objFile = objectsDir.appendingPathComponent("a.bin")
+        let offlineFile = offlineDir.appendingPathComponent("state.json")
+        let backupFile = backupsDir.appendingPathComponent("backup.atdlock")
+        try Data(repeating: 0xAA, count: 4096).write(to: objFile)
+        try Data(repeating: 0xBB, count: 2048).write(to: offlineFile)
+        try Data(repeating: 0xCC, count: 1024).write(to: backupFile)
+
+        // Symlinks must be ignored so external files cannot inflate footprint
+        let symlink = objectsDir.appendingPathComponent("link.bin")
+        try fm.createSymbolicLink(at: symlink, withDestinationURL: backupFile)
+
+        let usage = try await DriveUsage.measure(DriveCatalog(), libraryRoot: folder.root)
+        let footprint = try #require(usage.localFootprint)
+        #expect(footprint.objectsCacheBytes >= 4096)
+        #expect(footprint.offlineReplicaBytes >= 2048)
+        #expect(footprint.encryptedBackupsBytes >= 1024)
+        #expect(footprint.totalBytes == footprint.objectsCacheBytes + footprint.offlineReplicaBytes + footprint.encryptedBackupsBytes)
     }
 }

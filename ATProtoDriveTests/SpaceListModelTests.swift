@@ -3,6 +3,7 @@
 //  ATProtoDriveTests
 //
 
+import DriveCore
 import Foundation
 import Petrel
 import Testing
@@ -26,6 +27,98 @@ struct SpaceListModelTests {
         #expect(item.spaceType == "com.example.drive")
         #expect(item.skey == "main")
         #expect(item.isOwnAuthority == true)
+        #expect(item.isDriveBackingSpace == false)
+    }
+
+    @Test("SpaceItem.isDriveBackingSpace flags Drive library, share, team, and folder Space types")
+    func testIsDriveBackingSpaceClassification() throws {
+        let ownDID = "did:plc:alice123"
+        let librarySpace = try SpaceItem(
+            uriString: "at:space/\(ownDID)/\(SpaceDriveStorage.personalType)/self",
+            accountDID: ownDID
+        )
+        let shareSpace = try SpaceItem(
+            uriString: "at:space/\(ownDID)/\(SpaceDriveStorage.shareType)/share-1",
+            accountDID: ownDID
+        )
+        let teamSpace = try SpaceItem(
+            uriString: "at:space/\(ownDID)/\(DriveV3GroupHost.teamDriveSpaceType)/team-1",
+            accountDID: ownDID
+        )
+        let folderSpace = try SpaceItem(
+            uriString: "at:space/\(ownDID)/\(DriveSharedFolder.spaceType)/folder-1",
+            accountDID: ownDID
+        )
+        let customSpace = try SpaceItem(
+            uriString: "at:space/\(ownDID)/com.example.notes/journal",
+            accountDID: ownDID
+        )
+
+        #expect(librarySpace.isDriveBackingSpace == true)
+        #expect(shareSpace.isDriveBackingSpace == true)
+        #expect(teamSpace.isDriveBackingSpace == true)
+        #expect(folderSpace.isDriveBackingSpace == true)
+        #expect(customSpace.isDriveBackingSpace == false)
+    }
+
+    @MainActor
+    @Test("deleteSpace refuses all protected Drive backing spaces before any network transport is called")
+    func testDeleteSpaceRefusesProtectedDriveBackingSpacesPreNetwork() async throws {
+        let ownDID = "did:plc:alice123"
+        let client = await ATProtoClient(baseURL: URL(string: "https://pds.example.com")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(
+            id: ownDID,
+            handle: "alice.example.com",
+            client: client,
+            credentials: credentials,
+            authMode: .cab
+        )
+
+        let protectedSpaces = [
+            try SpaceItem(
+                uriString: "at:space/\(ownDID)/\(SpaceDriveStorage.personalType)/self",
+                accountDID: ownDID
+            ),
+            try SpaceItem(
+                uriString: "at:space/\(ownDID)/\(SpaceDriveStorage.shareType)/share-1",
+                accountDID: ownDID
+            ),
+            try SpaceItem(
+                uriString: "at:space/\(ownDID)/\(DriveV3GroupHost.teamDriveSpaceType)/team-1",
+                accountDID: ownDID
+            ),
+            try SpaceItem(
+                uriString: "at:space/\(ownDID)/\(DriveSharedFolder.spaceType)/folder-1",
+                accountDID: ownDID
+            )
+        ]
+
+        let model = SpaceListModel(spaces: protectedSpaces)
+        let deleteTracker = OpenSpaceTestTracker()
+        let listTracker = OpenSpaceTestTracker()
+
+        for space in protectedSpaces {
+            await #expect(throws: SpaceDeletionError.protectedDriveSpace(space.spaceType)) {
+                try await model.deleteSpace(
+                    space: space,
+                    account: account,
+                    transport: { _ in
+                        await deleteTracker.increment()
+                        return 200
+                    },
+                    listSpacesTransport: { _ in
+                        await listTracker.increment()
+                        return (200, nil)
+                    }
+                )
+            }
+        }
+
+        #expect(await deleteTracker.callCount == 0)
+        #expect(await listTracker.callCount == 0)
+        #expect(model.spaces == protectedSpaces)
     }
 
     @Test("SpaceItem mapping flags foreign authority when account DID does not match")
