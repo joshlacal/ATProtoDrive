@@ -9,8 +9,8 @@ Canonical instructions for coding agents working in `ATProtoDrive` (`CLAUDE.md` 
 ## Dependencies & Local Overrides
 
 Clean checkouts resolve all Swift and Rust dependencies from commit-pinned GitHub revisions without sibling directories:
-- `Petrel` (`https://github.com/joshlacal/Petrel.git`, Swift ATProto SDK + `rust/` crates used by the Rust bridge)
-- `Swan` (`https://github.com/joshlacal/Swan.git`, Swift Spaces host/types)
+- `Petrel` (`https://github.com/joshlacal/Petrel.git`, Swift ATProto SDK + `PetrelGroups` for the app, plus `rust/` crates used by the Rust bridge)
+- `Swan` (`https://github.com/joshlacal/Swan.git`, used in the separate `Integration/Swan` server integration graph)
 - `labyrinth` (`https://github.com/joshlacal/labyrinth.git`, Rust Partridge/Labyrinth encryption engine, built via `script/build_labyrinth.sh` with `--locked`)
 - `catbird-atproto` (`https://github.com/joshlacal/catbird-atproto.git`, `atproto-spaces`)
 

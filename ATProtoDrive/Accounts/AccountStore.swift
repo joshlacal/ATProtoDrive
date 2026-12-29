@@ -6,7 +6,6 @@
 import Foundation
 import Observation
 import Petrel
-import SwanSpaces
 
 // MARK: - ClientDIDResolver
 

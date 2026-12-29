@@ -3,10 +3,12 @@
 
 Checks:
 1. ATProtoDrive.xcodeproj/project.pbxproj has zero XCLocalSwiftPackageReference or
-   relative parent sibling paths, and every XCRemoteSwiftPackageReference pins an
-   immutable 40-char lowercase hex commit revision (or exact version).
+   relative parent sibling paths, every XCRemoteSwiftPackageReference pins an
+   immutable 40-char lowercase hex commit revision (or exact version), and the app
+   graph does not mix Swan into Xcode alongside a conflicting Petrel revision.
 2. ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
-   is valid JSON and records matching 40-char revisions for petrel and swan.
+   is valid JSON and records matching 40-char revisions for every remote package
+   referenced by ATProtoDrive.xcodeproj/project.pbxproj.
 3. Integration/Swan/Package.swift and Integration/Swan/Client/Package.swift have
    zero .package(path: ...) entries and zero floating version ranges (from:,
    .upToNextMajor, .upToNextMinor, branch:, ..<, ...).
@@ -112,6 +114,12 @@ def check_pbxproj(root: Path) -> tuple[dict[str, str], list[str]]:
             errors.append(
                 f"ATProtoDrive.xcodeproj/project.pbxproj: {url} uses disallowed requirement kind {kind!r} (expected 'revision' or 'exactVersion')"
             )
+
+    has_swan = any(url.rstrip("/").endswith("/Swan.git") for url in remote_revs)
+    if has_swan:
+        errors.append(
+            "ATProtoDrive.xcodeproj/project.pbxproj: must not depend on Swan in the app graph (Swan pins a conflicting Petrel revision; keep Swan in the separate Integration/Swan graph)"
+        )
 
     return remote_revs, errors
 

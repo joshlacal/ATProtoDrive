@@ -7,8 +7,6 @@ import CryptoKit
 import Foundation
 import Petrel
 import PetrelCrypto
-import SwanCore
-import SwanSpaces
 
 public struct VerificationReport: Sendable, Equatable, CustomStringConvertible {
     public enum Outcome: Sendable, Equatable, CustomStringConvertible {
@@ -109,13 +107,6 @@ public enum AuthorSigningKey: Sendable, Equatable {
         }
     }
 
-    public func verify(signature: Data, context: SpaceCommitContext) -> Bool {
-        guard let signingInput = try? SpaceCommitCodec.contextSigningBytes(context) else {
-            return false
-        }
-        return verify(signature: signature, for: signingInput)
-    }
-
     /// Validates that a 64-byte compact secp256k1 (r || s) signature has canonical low-S:
     /// `0 < r < n` and `0 < s <= floor(n / 2)`.
     static func isCanonicalLowSSecp256k1Signature(_ signature: Data) -> Bool {
@@ -208,106 +199,6 @@ public enum RepoVerifier {
         }
 
         throw RepoVerifierError.invalidAuthorSigningKey
-    }
-
-    /// Verifies a historical permissioned CAR archive. Live Spaces responses use verifySTAR.
-    ///
-    /// Delegates strictly to `SpaceCARCodec.verifyStreamingRecovery`:
-    /// 1. Bounded memory recovery streaming via `SpaceCARRecoveryByteSource`.
-    /// 2. Bounded in-memory index staging via `SpaceCARRecoveryIndex` (O(1) lookups).
-    /// 3. Validates commit context signature with ES256 (P-256) or ES256K (secp256k1).
-    /// 4. Validates DPoP/IKM content binding, DRISL canonical index ordering, and record DAG-CBOR CIDs.
-    /// 5. Validates LtHash homomorphic set commitment match.
-    public static func verify(
-        carData: Data,
-        authorDID: String,
-        space: SpaceRef,
-        authorSigningKey: Data
-    ) async throws -> VerificationReport {
-        let signingKey = try parseSigningKey(from: authorSigningKey)
-        let spaceURI: SpaceURI
-        do {
-            spaceURI = try SpaceURI(authority: space.spaceDID, spaceType: space.spaceType, skey: space.skey)
-        } catch {
-            throw RepoVerifierError.invalidSpaceRef
-        }
-
-        let byteSource = MemoryCARByteSource(data: carData)
-        let recoveryIndex = InMemorySpaceRecoveryIndex()
-        let sink = MemoryRecordSink()
-
-        do {
-            let result = try await SpaceCARCodec.verifyStreamingRecovery(
-                from: byteSource,
-                space: spaceURI,
-                author: authorDID,
-                contextSignatureVerifier: { envelope in
-                    signingKey.verify(signature: envelope.contextSignature, context: envelope.context)
-                },
-                index: recoveryIndex,
-                recordSink: sink
-            )
-            return VerificationReport(
-                outcome: .verified(recordCount: result.recordCount),
-                rev: result.wireRevision.toString()
-            )
-        } catch let streamingError as SpaceCARStreamingError {
-            let commitBody = await sink.commitBody
-            let envelope = commitBody.flatMap { try? SpaceCARCodec.structurallyValidateRecoveryCommit($0, space: spaceURI, author: authorDID) }
-            let rev = envelope?.context.rev ?? (extractRevision(from: carData, space: spaceURI, author: authorDID) ?? "")
-
-            switch streamingError {
-            case .commitDidNotVerify:
-                return VerificationReport(outcome: .signatureInvalid, rev: rev)
-            case .commitmentMismatch:
-                let expectedCommitment = envelope.map { Hex.encode($0.commitment) }
-                    ?? (extractCommitInfo(from: carData, space: spaceURI, author: authorDID).commitment ?? "expected")
-                let computedCommitment = await Hex.encode(recoveryIndex.ltHash.commitment)
-                return VerificationReport(
-                    outcome: .hashMismatch(
-                        expected: expectedCommitment,
-                        computed: computedCommitment
-                    ),
-                    rev: rev
-                )
-            default:
-                return VerificationReport(
-                    outcome: .malformedArchive(String(describing: streamingError)),
-                    rev: rev
-                )
-            }
-        } catch let swanError as SwanError {
-            let rev = extractRevision(from: carData, space: spaceURI, author: authorDID) ?? ""
-            switch swanError {
-            case .unauthorized:
-                return VerificationReport(outcome: .signatureInvalid, rev: rev)
-            case .malformed(let reason):
-                return VerificationReport(outcome: .malformedArchive(reason), rev: rev)
-            default:
-                return VerificationReport(outcome: .malformedArchive(swanError.localizedDescription), rev: rev)
-            }
-        } catch {
-            let rev = extractRevision(from: carData, space: spaceURI, author: authorDID) ?? ""
-            return VerificationReport(outcome: .malformedArchive(error.localizedDescription), rev: rev)
-        }
-    }
-
-    /// Helper to extract commit revision and commitment from the first CAR frame for reporting on early stream failures.
-    private static func extractCommitInfo(from carData: Data, space: SpaceURI, author: String) -> (rev: String?, commitment: String?) {
-        guard let reader = try? CARReader(data: carData), reader.roots.count >= 1 else {
-            return (nil, nil)
-        }
-        guard let commitBlock = try? reader.rawBlockData(for: CARReader.cidHex(from: reader.roots[0])) else {
-            return (nil, nil)
-        }
-        guard let envelope = try? SpaceCARCodec.structurallyValidateRecoveryCommit(commitBlock, space: space, author: author) else {
-            return (nil, nil)
-        }
-        return (envelope.context.rev, Hex.encode(envelope.commitment))
-    }
-
-    private static func extractRevision(from carData: Data, space: SpaceURI, author: String) -> String? {
-        extractCommitInfo(from: carData, space: space, author: author).rev
     }
 }
 
@@ -563,96 +454,6 @@ private enum CanonicalCommitCBOR {
         return sorted.reduce(header(major: 5, argument: UInt64(sorted.count))) {
             $0 + text($1.0) + $1.1
         }
-    }
-}
-
-// MARK: - Streaming Recovery Byte Source, Sink & Keyed Index
-
-/// Bounded in-memory pull source conforming to SwanSpaces' `SpaceCARRecoveryByteSource`.
-actor MemoryCARByteSource: SpaceCARRecoveryByteSource {
-    private let data: Data
-    private var offset: Int = 0
-
-    init(data: Data) {
-        self.data = data
-    }
-
-    func read(maximumBytes: Int) async throws -> Data? {
-        guard offset < data.count else { return nil }
-        let count = min(maximumBytes, data.count - offset)
-        let chunk = data.subdata(in: offset ..< (offset + count))
-        offset += count
-        return chunk
-    }
-}
-
-/// Sink to capture commit block from stream for error classification.
-actor MemoryRecordSink: SpaceCARRecoveryRecordSink {
-    var commitCID: CID?
-    var commitBody: Data?
-
-    func receiveRoots(commit: CID, index: CID) async throws {}
-
-    func receiveCommit(cid: CID, body: Data) async throws {
-        self.commitCID = cid
-        self.commitBody = body
-    }
-
-    func beginRecord(cid: CID, byteCount: Int) async throws {}
-    func appendRecordChunk(cid: CID, chunkIndex: Int, bytes: Data) async throws {}
-    func completeRecord(cid: CID, byteCount: Int, chunkCount: Int) async throws {}
-}
-
-/// Linear-time in-memory DRISL index conforming to SwanSpaces' `SpaceCARRecoveryIndex`.
-///
-/// Uses O(1) keyed lookups for insertions and consumed-CID checks, plus a forward cursor
-/// over a lazily sorted path list to ensure high performance even for 100,000+ records.
-actor InMemorySpaceRecoveryIndex: SpaceCARRecoveryIndex {
-    private var seenPaths = Set<String>()
-    private var entriesByPath: [String: SpaceCARRecoveryIndexEntry] = [:]
-    private var consumedPaths = Set<String>()
-    private var consumedCIDs = Set<CID>()
-    private var sortedPaths: [String]? = nil
-    private var cursor: Int = 0
-    private(set) var ltHash = LtHash()
-
-    func insert(_ entry: SpaceCARRecoveryIndexEntry) throws {
-        guard seenPaths.insert(entry.path).inserted else {
-            throw SpaceCARStreamingError.duplicateIndexEntry
-        }
-        entriesByPath[entry.path] = entry
-        ltHash.add(element: "\(entry.path)/\(entry.cid.string)")
-        sortedPaths = nil
-    }
-
-    func nextUnconsumedCanonicalEntry() -> SpaceCARRecoveryIndexEntry? {
-        if sortedPaths == nil {
-            sortedPaths = entriesByPath.keys.sorted(by: SpaceCARCodec.canonicalRecordPathPrecedes)
-            cursor = 0
-        }
-        guard let sorted = sortedPaths else { return nil }
-        while cursor < sorted.count {
-            let path = sorted[cursor]
-            if !consumedPaths.contains(path) {
-                return entriesByPath[path]
-            }
-            cursor += 1
-        }
-        return nil
-    }
-
-    func hasConsumedCID(_ cid: CID) -> Bool {
-        consumedCIDs.contains(cid)
-    }
-
-    func consumeEntry(_ entry: SpaceCARRecoveryIndexEntry) throws {
-        guard nextUnconsumedCanonicalEntry() == entry,
-              consumedPaths.insert(entry.path).inserted
-        else {
-            throw SpaceCARStreamingError.invalidRecordOrder
-        }
-        consumedCIDs.insert(entry.cid)
-        cursor += 1
     }
 }
 

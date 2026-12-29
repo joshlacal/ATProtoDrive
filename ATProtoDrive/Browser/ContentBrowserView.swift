@@ -1,7 +1,6 @@
 import AppKit
 import SwiftUI
 import Petrel
-import SwanSpaces
 
 public enum LegacySpaceCompatibilityCapability: Hashable, Sendable {
     case readOnly

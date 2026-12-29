@@ -35,8 +35,8 @@ If you cannot access GitHub Security Advisories, contact the repository maintain
 
 ATProtoDrive builds by default against commit-pinned remote GitHub revisions of its core AT Protocol, Spaces, OAuth, and Labyrinth encryption repositories alongside locked transitive manifests (`Package.resolved` and `DriveLabyrinth/Cargo.lock`), so clean standalone checkouts resolve deterministically without sibling directories on disk:
 
-- **SwiftPM (`ATProtoDrive.xcodeproj/project.pbxproj`, `Package.resolved`, `Integration/Swan/**/Package.swift`):** `joshlacal/Petrel` and `joshlacal/Swan` pinned by 40-character Git commit revision, with exact version pins for transitive integration dependencies such as `apple/swift-log`.
-- **Cargo (`DriveLabyrinth/Cargo.toml`, `DriveLabyrinth/Cargo.lock`, `DriveLabyrinth/deny.toml`, `.cargo/audit.toml`):** `joshlacal/labyrinth`, `joshlacal/catbird-atproto`, and `joshlacal/Petrel` pinned by 40-character Git commit revision, with `wildcards = "deny"` and explicit `allow-git` source allowlisting in `DriveLabyrinth/deny.toml`.
+- **SwiftPM (`ATProtoDrive.xcodeproj/project.pbxproj`, `Package.resolved`, `Integration/Swan/**/Package.swift`):** `ATProtoDrive.xcodeproj` pins `joshlacal/Petrel` by 40-character Git commit revision (standalone without `Swan`), while `Integration/Swan/Package.swift` preserves the separate `joshlacal/Swan` integration graph with exact version pins for transitive dependencies such as `apple/swift-log`.
+- **Cargo (`DriveLabyrinth/Cargo.toml`, `DriveLabyrinth/Cargo.lock`, `DriveLabyrinth/deny.toml`):** `joshlacal/labyrinth`, `joshlacal/catbird-atproto`, and `joshlacal/Petrel` pinned by 40-character Git commit revision, with `wildcards = "deny"` and explicit `allow-git` source allowlisting in `DriveLabyrinth/deny.toml`.
 
 ### Opt-In Local Multi-Repository Overrides
 
@@ -49,8 +49,8 @@ For simultaneous local development across sibling checkouts (`../Petrel`, `../Sw
 
 GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request targeting `main`, on every push to `main`, and on a daily schedule (for newly published RustSec advisories) with least-privilege `contents: read` permissions and commit-SHA-pinned actions:
 
-- **Dependency provenance & manifest pin check (`script/verify_dependency_pins.py`):** rejects relative sibling path dependencies, floating SwiftPM version ranges, wildcard Cargo dependencies, unpinned Git references, missing `source` entries in `DriveLabyrinth/Cargo.lock`, weakened `deny.toml` policies, and tracked local override files.
-- **Rust vulnerability & policy checks:** runs `cargo audit --file DriveLabyrinth/Cargo.lock` and `cargo deny --manifest-path DriveLabyrinth/Cargo.toml check advisories bans sources` (with `wildcards = "deny"`).
+- **Dependency provenance & manifest pin check (`script/verify_dependency_pins.py`):** rejects relative sibling path dependencies, floating SwiftPM version ranges, wildcard Cargo dependencies, unpinned Git references, missing `source` entries in `DriveLabyrinth/Cargo.lock`, weakened `deny.toml` policies, conflicting `Swan` references in the app's Xcode graph, and tracked local override files.
+- **Rust policy & advisory checks:** enforces `cargo deny --manifest-path DriveLabyrinth/Cargo.toml check bans sources` (with `wildcards = "deny"`) and reports RustSec advisories via `cargo audit --file DriveLabyrinth/Cargo.lock` and `cargo deny check advisories` without committed advisory suppressions.
 - **Locked Rust verification:** runs `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo test --locked --all-features`, and verifies `atd-recover` against `Practice.atdlock`.
 - **Release `XCTest` safety gate (`script/verify_release_no_xctest.sh`):** verifies production Swift sources on every PR and verifies compiled Release binaries (`ATProtoDrive`, `ATProtoDriveFileProvider`, `ATProtoDriveSyncAgent`) on macOS CI builds.
 

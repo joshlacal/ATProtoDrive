@@ -30,8 +30,8 @@ See the [v1 plan index](docs/superpowers/plans/2026-08-23-atprotodrive-v1.md) an
 ## Prerequisites
 
 - **macOS 15.0+** (Sequoia)
-- Xcode with a Swift toolchain that supports the `swift-tools-version` of the commit-pinned `Petrel` and `Swan` Swift packages.
-- Clean clones build without sibling repositories: Xcode and SwiftPM fetch the commit-pinned `Petrel` and `Swan` revisions recorded in `ATProtoDrive.xcodeproj/project.pbxproj` and `Package.resolved`, and Cargo fetches the commit-pinned `labyrinth`, `catbird-atproto`, and `Petrel` Rust crates recorded in `DriveLabyrinth/Cargo.toml` and `DriveLabyrinth/Cargo.lock`.
+- Xcode with a Swift toolchain that supports the `swift-tools-version` of the commit-pinned `Petrel` Swift package.
+- Clean clones build without sibling repositories: Xcode and SwiftPM fetch the commit-pinned `Petrel` revision recorded in `ATProtoDrive.xcodeproj/project.pbxproj` and `Package.resolved` (while `Integration/Swan/Package.swift` preserves the separate commit-pinned `Swan` integration graph), and Cargo fetches the commit-pinned `labyrinth`, `catbird-atproto`, and `Petrel` Rust crates recorded in `DriveLabyrinth/Cargo.toml` and `DriveLabyrinth/Cargo.lock`.
 - Rust and Cargo supporting edition 2024 and Rust 1.89 or newer. Install the macOS targets needed by Xcode. For a universal build use `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Xcode runs [the bridge build](script/build_labyrinth.sh) with `--locked` against the checked-in Cargo lockfile.
 
 ### Local Multi-Repository Development Overrides
@@ -39,7 +39,7 @@ See the [v1 plan index](docs/superpowers/plans/2026-08-23-atprotodrive-v1.md) an
 When iterating on uncommitted changes in local sibling checkouts (`../Petrel`, `../Swan`, `../labyrinth`, `../catbird-atproto`), use opt-in, gitignored local overrides instead of editing tracked manifests with relative parent paths:
 
 - **Rust / Cargo (`DriveLabyrinth`):** Copy `DriveLabyrinth/.cargo/config.toml.local.example` to `DriveLabyrinth/.cargo/config.toml` (gitignored) and uncomment the `[patch]` entries pointing to your local checkouts. Omit `--locked` while iterating locally. Before opening a pull request, remove `DriveLabyrinth/.cargo/config.toml`, push your upstream commits, update the 40-character `rev` SHAs in `DriveLabyrinth/Cargo.toml`, and regenerate `DriveLabyrinth/Cargo.lock`.
-- **Swift / Xcode (`Petrel` and `Swan`):** Drag your local `Petrel` or `Swan` checkout into the Xcode project navigator (or create a local untracked `*.local.xcworkspace` containing `ATProtoDrive.xcodeproj` alongside your local package checkouts) to temporarily override the pinned remote package during local development. Revert any local override before committing so `ATProtoDrive.xcodeproj/project.pbxproj` and `Package.resolved` remain pinned to remote commit revisions.
+- **Swift / Xcode (`Petrel`):** Drag your local `Petrel` checkout into the Xcode project navigator (or create a local untracked `*.local.xcworkspace` containing `ATProtoDrive.xcodeproj` alongside your local package checkout) to temporarily override the pinned remote package during local development. Revert any local override before committing so `ATProtoDrive.xcodeproj/project.pbxproj` and `Package.resolved` remain pinned to remote commit revisions.
 
 ---
 
@@ -126,10 +126,10 @@ The live public enumeration smoke test is opt-in: prefix the test command with `
 GitHub Actions enforces automated supply-chain, security, and regression gates on standalone checkouts of `ATProtoDrive`:
 
 - **`.github/workflows/ci.yml`** runs on every pull request targeting `main`, on every push to `main`, and daily on a schedule (for newly published RustSec advisories):
-  - **`Linux Security, Rust & Script Checks` (`ubuntu-latest`)**: runs `script/verify_dependency_pins.py`, shell/Python lints, `script/verify_release_no_xctest.sh`, `cargo audit --file DriveLabyrinth/Cargo.lock`, `cargo deny --manifest-path DriveLabyrinth/Cargo.toml check advisories bans sources`, `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo test --locked --all-features`, and a Linux `atd-recover` smoke test against `Practice.atdlock`.
-  - **`macOS Build, Tests & Release Verification` (`macos-15`)**: runs `xcodebuild test` with `-skipMacroValidation` and `CODE_SIGNING_ALLOWED=NO`, builds a `Release` app bundle and verifies compiled binaries with `script/verify_release_no_xctest.sh --products-dir ...`, and verifies release `atd-recover` against exported recovery fixtures.
+  - **`Linux Security, Rust & Script Checks` (`ubuntu-latest`)**: runs `script/verify_dependency_pins.py`, shell/Python lints, `script/verify_release_no_xctest.sh`, `cargo deny --manifest-path DriveLabyrinth/Cargo.toml check bans sources`, RustSec advisory reporting (`cargo audit` / `cargo deny check advisories` without committed suppressions), `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo test --locked --all-features`, and a Linux `atd-recover` smoke test against `Practice.atdlock`.
+  - **`macOS Build, Tests & Release Verification` (`macos-15`)**: resolves the standalone Xcode SwiftPM graph (`xcodebuild -resolvePackageDependencies`), runs `xcodebuild test` with `-skipMacroValidation` and `CODE_SIGNING_ALLOWED=NO`, builds a `Release` app bundle and verifies compiled binaries with `script/verify_release_no_xctest.sh --products-dir ...`, and verifies release `atd-recover` against exported recovery fixtures.
 - **`.github/workflows/swan-integration.yml`** (`macOS Swan Integration` on `macos-15`) runs `./script/test_swan.sh` on pull requests touching `ATProtoDrive/Drive/`, `ATProtoDrive/Spaces/`, `Integration/Swan/`, `DriveLabyrinth/Cargo.*`, or `script/test_swan.sh`, as well as on pushes to `main` and nightly schedules.
-- See [SECURITY.md](SECURITY.md) and [Continuous integration](docs/drive-and-recovery.md#continuous-integration) for dependency update steps and branch protection ruleset details.
+- See [SECURITY.md](SECURITY.md) and [Continuous integration](docs/drive-and-recovery.md#continuous-integration) for dependency update and CI details.
 
 ---
 

@@ -117,6 +117,29 @@ class DependencyPinsVerifierTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("has no 'source' URL", proc.stderr)
 
+    def test_rejects_swan_in_app_pbxproj_graph(self) -> None:
+        fixture = copy_manifests_fixture(self.tmp_path / "swan-in-app-graph")
+        pbx = fixture / "ATProtoDrive.xcodeproj" / "project.pbxproj"
+        text = pbx.read_text(encoding="utf-8")
+        swan_block = (
+            '\t\tA10000000000000000000051 /* XCRemoteSwiftPackageReference "Swan" */ = {\n'
+            "\t\t\tisa = XCRemoteSwiftPackageReference;\n"
+            '\t\t\trepositoryURL = "https://github.com/joshlacal/Swan.git";\n'
+            "\t\t\trequirement = {\n"
+            "\t\t\t\tkind = revision;\n"
+            "\t\t\t\trevision = cdc75e67ea908047e91817493a84c2d2fd1a75ba;\n"
+            "\t\t\t};\n"
+            "\t\t};\n"
+            "/* End XCRemoteSwiftPackageReference section */"
+        )
+        pbx.write_text(
+            text.replace("/* End XCRemoteSwiftPackageReference section */", swan_block, 1),
+            encoding="utf-8",
+        )
+        proc = self.run_verifier(fixture)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("must not depend on Swan in the app graph", proc.stderr)
+
     def test_verify_release_no_xctest_rejects_unguarded_reference(self) -> None:
         fake_root = self.tmp_path / "xctest-leak"
         script_dst = fake_root / "script" / "verify_release_no_xctest.sh"
