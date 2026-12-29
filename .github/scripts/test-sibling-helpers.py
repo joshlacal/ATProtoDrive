@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for .github/scripts/checkout-siblings.sh."""
+"""Tests for .github/scripts/checkout-siblings.sh and check-sibling-pins.py."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CHECKOUT_HELPER = REPO_ROOT / ".github" / "scripts" / "checkout-siblings.sh"
+PIN_CHECKER = REPO_ROOT / ".github" / "scripts" / "check-sibling-pins.py"
 
 
 def run_git(cwd: Path, *args: str) -> str:
@@ -60,9 +61,10 @@ def setup_fake_repo(workspace: Path, pins: dict[str, str]) -> Path:
         json.dumps(pins, indent=2, sort_keys=True) + "\n",
         encoding="utf-8",
     )
-    dst = scripts_dir / CHECKOUT_HELPER.name
-    shutil.copy2(CHECKOUT_HELPER, dst)
-    dst.chmod(0o755)
+    for helper in (CHECKOUT_HELPER, PIN_CHECKER):
+        dst = scripts_dir / helper.name
+        shutil.copy2(helper, dst)
+        dst.chmod(0o755)
     return fake_repo
 
 
@@ -74,7 +76,7 @@ class SiblingHelpersSafetyTests(unittest.TestCase):
         self.bare_root.mkdir()
         self.pins = {
             name: create_bare_sibling(self.bare_root, name)
-            for name in ("Petrel", "Swan")
+            for name in ("Petrel", "Swan", "catbird-atproto", "labyrinth")
         }
         self.base_env = os.environ.copy()
         self.base_env["SIBLING_GIT_BASE_URL"] = f"file://{self.bare_root}"
@@ -94,7 +96,7 @@ class SiblingHelpersSafetyTests(unittest.TestCase):
         marker.write_text("keep-intact\n", encoding="utf-8")
 
         proc = subprocess.run(
-            ["./.github/scripts/checkout-siblings.sh", "Petrel", "Swan"],
+            ["./.github/scripts/checkout-siblings.sh", "Petrel", "labyrinth"],
             cwd=fake_repo,
             env=self.base_env,
             capture_output=True,
@@ -104,7 +106,7 @@ class SiblingHelpersSafetyTests(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("already exists", proc.stderr)
         self.assertEqual(marker.read_text(encoding="utf-8"), "keep-intact\n")
-        self.assertFalse((ws / "Swan").exists())
+        self.assertFalse((ws / "labyrinth").exists())
 
     def test_checkout_siblings_refuses_dangling_symlink(self) -> None:
         ws = self.tmp_path / "symlink-checkout"
@@ -141,7 +143,9 @@ class SiblingHelpersSafetyTests(unittest.TestCase):
                 "./.github/scripts/checkout-siblings.sh",
                 "--dest",
                 str(named_dest),
+                "labyrinth",
                 "Petrel",
+                "catbird-atproto",
             ],
             cwd=fake_repo,
             env=self.base_env,
@@ -149,9 +153,10 @@ class SiblingHelpersSafetyTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(
-            run_git(named_dest / "Petrel", "rev-parse", "HEAD"), self.pins["Petrel"]
-        )
+        for name in ("labyrinth", "Petrel", "catbird-atproto"):
+            self.assertEqual(
+                run_git(named_dest / name, "rev-parse", "HEAD"), self.pins[name]
+            )
         self.assertFalse((named_dest / "Swan").exists())
 
         all_dest = self.tmp_path / "all-dest"
