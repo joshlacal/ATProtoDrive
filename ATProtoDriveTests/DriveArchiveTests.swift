@@ -584,6 +584,349 @@ struct DriveArchiveTests {
         #expect(selection.contains(newID))
     }
 
+    @Test func indexedQuickLookPreviewReadsOnlyTargetBlocksAndRejectsTampering() async throws {
+        let source = try DriveTestDirectory()
+        defer { source.cleanUp() }
+
+        let blockA = Data(repeating: 0x41, count: DriveFormat.blockSize)
+        let blockB = Data(repeating: 0x42, count: DriveFormat.blockSize)
+        let targetPayload = blockA + blockB + blockA + Data([9, 8, 7])
+        let otherPayload = Data(repeating: 0x77, count: DriveFormat.blockSize)
+
+        let targetInput = try source.file("Target.bin", bytes: targetPayload)
+        let otherInput = try source.file("Other.bin", bytes: otherPayload)
+        let imported = try await DriveFiles.importItems([targetInput, otherInput], into: nil, catalog: DriveCatalog(), storage: source.disk)
+        let targetItem = try #require(imported.catalog.items.values.first { $0.name == "Target.bin" })
+        let otherItem = try #require(imported.catalog.items.values.first { $0.name == "Other.bin" })
+
+        let code = try LabyrinthFrames.generateCode()
+        let archive = try await DriveArchive.export(.drive(imported.catalog, source.disk), code: code, to: source.root)
+
+        let inspected = try await DriveArchive.inspectWithSession(archive, code: code)
+        let activeSession = try #require(inspected.previewSession)
+        #expect(activeSession.summary == inspected.summary)
+        #expect(activeSession.blockLocations.count == 4)
+
+        final class TotalBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: Int64?
+            func set(_ newValue: Int64?) {
+                lock.lock()
+                value = newValue
+                lock.unlock()
+            }
+            var current: Int64? {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+        let reportedTotal = TotalBox()
+
+        let preview = try await DriveArchive.extractPreviewFile(
+            archive,
+            code: code,
+            verified: inspected.summary,
+            itemID: targetItem.id,
+            previewSession: activeSession,
+            progress: { _, total in
+                reportedTotal.set(total)
+            }
+        )
+        defer { try? FileManager.default.removeItem(at: preview.directory) }
+
+        // Only Target.bin's 3 unique blocks (blockA, blockB, 3-byte tail) should be read, not Other.bin's block.
+        #expect(reportedTotal.current == Int64(2 * DriveFormat.blockSize + 3))
+        #expect(preview.file.lastPathComponent == "Target.bin")
+        #expect(try Data(contentsOf: preview.file) == targetPayload)
+        let dirAttrs = try FileManager.default.attributesOfItem(atPath: preview.directory.path)
+        #expect((dirAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o700)
+        let fileAttrs = try FileManager.default.attributesOfItem(atPath: preview.file.path)
+        #expect((fileAttrs[.posixPermissions] as? NSNumber)?.intValue == 0o600)
+
+        // Corrupt an unrelated file's .content frame on disk:
+        // - Indexed preview of Target.bin must still succeed (proving Other.bin's block was not read/decrypted).
+        // - Fallback sequential preview (previewSession: nil) must fail with DriveError.invalidArchive.
+        let otherKey = try #require(otherItem.current?.blocks?.first)
+        let otherLoc = try #require(activeSession.blockLocations[otherKey])
+        var otherDamaged = try Data(contentsOf: archive)
+        otherDamaged[Int(otherLoc.offset) + 4 + 10] ^= 0xff
+        let otherDamagedURL = try source.file("OtherDamaged.atdlock", bytes: otherDamaged)
+
+        let indexedAfterUnrelatedCorruption = try await DriveArchive.extractPreviewFile(
+            otherDamagedURL,
+            code: code,
+            verified: inspected.summary,
+            itemID: targetItem.id,
+            previewSession: activeSession
+        )
+        defer { try? FileManager.default.removeItem(at: indexedAfterUnrelatedCorruption.directory) }
+        #expect(try Data(contentsOf: indexedAfterUnrelatedCorruption.file) == targetPayload)
+
+        await #expect(throws: DriveError.invalidArchive) {
+            try await DriveArchive.extractPreviewFile(
+                otherDamagedURL,
+                code: code,
+                verified: inspected.summary,
+                itemID: targetItem.id
+            )
+        }
+
+        // Corrupt a target block's .content frame: indexed preview must reject it via AEAD.
+        let targetKey = try #require(targetItem.current?.blocks?.first)
+        let targetLoc = try #require(activeSession.blockLocations[targetKey])
+        var targetDamaged = try Data(contentsOf: archive)
+        targetDamaged[Int(targetLoc.offset) + 4 + 10] ^= 0xff
+        let targetDamagedURL = try source.file("TargetDamaged.atdlock", bytes: targetDamaged)
+
+        await #expect(throws: DriveError.invalidArchive) {
+            try await DriveArchive.extractPreviewFile(
+                targetDamagedURL,
+                code: code,
+                verified: inspected.summary,
+                itemID: targetItem.id,
+                previewSession: activeSession
+            )
+        }
+
+        // Replacing the archive on disk with another valid archive must fail with DriveError.fileChanged.
+        let replacement = try await DriveArchive.export(.drive(imported.catalog, source.disk), code: code, to: source.root)
+        await #expect(throws: DriveError.fileChanged) {
+            try await DriveArchive.extractPreviewFile(
+                replacement,
+                code: code,
+                verified: inspected.summary,
+                itemID: targetItem.id,
+                previewSession: activeSession
+            )
+        }
+    }
+
+    @Test func previewSessionDeallocatesImmediatelyWhenReleased() async throws {
+        let source = try DriveTestDirectory()
+        defer { source.cleanUp() }
+        let saved = try await DriveFiles.text("ephemeral", named: "Key.txt", parent: nil, catalog: DriveCatalog(), storage: source.disk)
+        let code = try LabyrinthFrames.generateCode()
+        let archive = try await DriveArchive.export(.drive(saved.catalog, source.disk), code: code, to: source.root)
+
+        weak var weakSession: DriveArchive.PreviewSession?
+        do {
+            let inspected = try await DriveArchive.inspectWithSession(archive, code: code)
+            let session = try #require(inspected.previewSession)
+            weakSession = session
+            #expect(weakSession != nil)
+        }
+        #expect(weakSession == nil)
+    }
+
+    @Test func deeplyNestedArchiveTreeMatchesPathsCollisionsFilteringAndSelection() async throws {
+        let archiveDir = try DriveTestDirectory()
+        let localDir = try DriveTestDirectory()
+        defer { archiveDir.cleanUp(); localDir.cleanUp() }
+
+        var archiveCat = DriveCatalog()
+        let rootFolder = try archiveCat.createFolder(named: "Root", parent: nil)
+        let level1 = try archiveCat.createFolder(named: "Level1", parent: rootFolder)
+        let level2 = try archiveCat.createFolder(named: "Level2", parent: level1)
+        let level3 = try archiveCat.createFolder(named: "Level3", parent: level2)
+        let oldSub = try archiveCat.createFolder(named: "OldSub", parent: level1)
+
+        let s1 = try await DriveFiles.text("deep match", named: "DeepMatch.txt", parent: level3, catalog: archiveCat, storage: archiveDir.disk)
+        let deepMatchID = try #require(s1.selection.first)
+        let s2 = try await DriveFiles.text("same bytes", named: "DeepIdentical.txt", parent: level3, catalog: s1.catalog, storage: archiveDir.disk)
+        let deepIdenticalID = try #require(s2.selection.first)
+        let s3 = try await DriveFiles.text("older archive", named: "DeepConflict.txt", parent: level3, catalog: s2.catalog, storage: archiveDir.disk)
+        let deepConflictID = try #require(s3.selection.first)
+        let s4 = try await DriveFiles.text("inside trashed folder", named: "ArchivedOld.txt", parent: oldSub, catalog: s3.catalog, storage: archiveDir.disk)
+        let archivedOldID = try #require(s4.selection.first)
+        let s5 = try await DriveFiles.text("root trash", named: "RootTrash.txt", parent: nil, catalog: s4.catalog, storage: archiveDir.disk)
+        let rootTrashID = try #require(s5.selection.first)
+
+        var finalArchive = s5.catalog
+        try finalArchive.trash([oldSub, rootTrashID])
+
+        var localCat = DriveCatalog()
+        let lRoot = try localCat.createFolder(named: "Root", parent: nil)
+        let l1 = try localCat.createFolder(named: "Level1", parent: lRoot)
+        let l2 = try localCat.createFolder(named: "Level2", parent: l1)
+        let l3 = try localCat.createFolder(named: "Level3", parent: l2)
+        let lStep1 = try await DriveFiles.text("same bytes", named: "DeepIdentical.txt", parent: l3, catalog: localCat, storage: localDir.disk)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        let lStep2 = try await DriveFiles.text("newer local", named: "DeepConflict.txt", parent: l3, catalog: lStep1.catalog, storage: localDir.disk)
+
+        let tree = DriveArchiveTree.build(archive: finalArchive, local: lStep2.catalog)
+
+        #expect(tree.filesRoots.map(\.id) == [rootFolder])
+        #expect(tree.trashRoots.map(\.id) == [oldSub, rootTrashID])
+        #expect(tree.conflictCount == 1)
+        #expect(tree.descendantCount(of: rootFolder) == 6)
+        #expect(tree.descendantCount(of: level1) == 5)
+        #expect(tree.descendantCount(of: level3) == 3)
+        #expect(tree.descendantCount(of: oldSub) == 1)
+
+        let rootNode = try #require(tree.filesRoots.first)
+        let level1Node = try #require(rootNode.children.first)
+        let level2Node = try #require(level1Node.children.first)
+        let level3Node = try #require(level2Node.children.first)
+        #expect(rootNode.hasDescendantConflict)
+        #expect(level1Node.hasDescendantConflict)
+        #expect(level2Node.hasDescendantConflict)
+        #expect(level3Node.hasDescendantConflict)
+
+        let matchNode = try #require(level3Node.children.first { $0.id == deepMatchID })
+        #expect(matchNode.relativePath == "Root/Level1/Level2/Level3/DeepMatch.txt")
+        #expect(matchNode.collision == .new)
+
+        let identicalNode = try #require(level3Node.children.first { $0.id == deepIdenticalID })
+        #expect(identicalNode.collision == .identical)
+
+        let conflictNode = try #require(level3Node.children.first { $0.id == deepConflictID })
+        if case .newerOnMac = conflictNode.collision {
+            // Expected
+        } else {
+            Issue.record("Expected .newerOnMac for DeepConflict.txt, got \(conflictNode.collision)")
+        }
+
+        let trashFolderNode = try #require(tree.trashRoots.first)
+        #expect(trashFolderNode.relativePath == "Root/Level1/OldSub")
+        #expect(trashFolderNode.children.first?.relativePath == "Root/Level1/OldSub/ArchivedOld.txt")
+
+        // Filtered rows auto-expand every ancestor in pre-order.
+        let filteredFiles = tree.flattenedRows(section: .files, expanded: [], filter: "DeepMatch")
+        #expect(filteredFiles.map(\.id) == [rootFolder, level1, level2, level3, deepMatchID])
+        #expect(filteredFiles.dropLast().allSatisfy(\.isExpanded))
+        #expect(filteredFiles.last?.isExpanded == false)
+
+        let filteredTrash = tree.flattenedRows(section: .trash, expanded: [], filter: "ArchivedOld")
+        #expect(filteredTrash.map(\.id) == [oldSub, archivedOldID])
+        #expect(filteredTrash.first?.isExpanded == true)
+
+        // Cascading select + deep child deselect.
+        var selection: Set<UUID> = []
+        tree.toggleSelection(of: rootFolder, in: &selection)
+        #expect(tree.selectionState(for: rootFolder, in: selection) == .all)
+        tree.toggleSelection(of: deepMatchID, in: &selection)
+        #expect(tree.selectionState(for: deepMatchID, in: selection) == .none)
+        #expect(tree.selectionState(for: level3, in: selection) == .partial)
+        #expect(tree.selectionState(for: level2, in: selection) == .partial)
+        #expect(tree.selectionState(for: level1, in: selection) == .partial)
+        #expect(tree.selectionState(for: rootFolder, in: selection) == .partial)
+        #expect(selection.contains(deepIdenticalID))
+        #expect(selection.contains(deepConflictID))
+    }
+
+    @MainActor
+    @Test func explorerStateCachesFlattenedRowsAndTracksSelectionInConstantTime() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        var catalog = DriveCatalog()
+        let rootFolder = try catalog.createFolder(named: "Workspace", parent: nil)
+        let subA = try catalog.createFolder(named: "Alpha", parent: rootFolder)
+        let subB = try catalog.createFolder(named: "Beta", parent: rootFolder)
+        let f1 = try await DriveFiles.text("one", named: "One.txt", parent: subA, catalog: catalog, storage: dir.disk)
+        let oneID = try #require(f1.selection.first)
+        let f2 = try await DriveFiles.text("two", named: "Two.txt", parent: subA, catalog: f1.catalog, storage: dir.disk)
+        let twoID = try #require(f2.selection.first)
+        let f3 = try await DriveFiles.text("three", named: "Three.txt", parent: subB, catalog: f2.catalog, storage: dir.disk)
+        let threeID = try #require(f3.selection.first)
+        let f4 = try await DriveFiles.text("old", named: "Trashed.txt", parent: nil, catalog: f3.catalog, storage: dir.disk)
+        let trashedID = try #require(f4.selection.first)
+        var finalCatalog = f4.catalog
+        try finalCatalog.trash([trashedID])
+
+        let tree = DriveArchiveTree.build(archive: finalCatalog, local: nil)
+        let state = DriveArchiveExplorerState()
+        state.load(tree: tree)
+        #expect(state.flattenCount == 1)
+        #expect(state.expandedFolders == [rootFolder])
+
+        func assertSelectionParity() {
+            for id in tree.preOrderIDs {
+                #expect(state.selectionState(for: id) == tree.selectionState(for: id, in: state.selection))
+            }
+        }
+
+        let baselineFlattens = state.flattenCount
+
+        // Focus, preview loading, and selection changes must NEVER re-flatten rows.
+        state.focusedItemID = oneID
+        state.loadingPreviewID = oneID
+        state.loadingPreviewID = nil
+        #expect(state.flattenCount == baselineFlattens)
+
+        state.selectAll()
+        #expect(state.flattenCount == baselineFlattens)
+        assertSelectionParity()
+        #expect(state.selectionState(for: rootFolder) == .all)
+        #expect(state.selectionState(for: trashedID) == .all)
+
+        // Uncheck one leaf inside a fully selected nested folder.
+        state.toggleSelection(of: oneID)
+        #expect(state.flattenCount == baselineFlattens)
+        assertSelectionParity()
+        #expect(state.selectionState(for: oneID) == .none)
+        #expect(state.selectionState(for: subA) == .partial)
+        #expect(state.selectionState(for: subB) == .all)
+        #expect(state.selectionState(for: rootFolder) == .partial)
+
+        // Re-check that leaf; ancestors promote back to .all.
+        state.toggleSelection(of: oneID)
+        #expect(state.flattenCount == baselineFlattens)
+        assertSelectionParity()
+        #expect(state.selectionState(for: subA) == .all)
+        #expect(state.selectionState(for: rootFolder) == .all)
+
+        // Uncheck an entire subfolder while root is selected.
+        state.toggleSelection(of: subA)
+        #expect(state.flattenCount == baselineFlattens)
+        assertSelectionParity()
+        #expect(state.selectionState(for: subA) == .none)
+        #expect(state.selectionState(for: oneID) == .none)
+        #expect(state.selectionState(for: twoID) == .none)
+        #expect(state.selectionState(for: subB) == .all)
+        #expect(state.selectionState(for: rootFolder) == .partial)
+
+        // Clear selection -> everything .none.
+        state.clearSelection()
+        #expect(state.flattenCount == baselineFlattens)
+        assertSelectionParity()
+        #expect(state.selectionState(for: rootFolder) == .none)
+
+        // Toggle partial folder ON -> selects remaining descendants and promotes if applicable.
+        state.toggleSelection(of: oneID)
+        #expect(state.selectionState(for: subA) == .partial)
+        state.toggleSelection(of: subA)
+        #expect(state.flattenCount == baselineFlattens)
+        assertSelectionParity()
+        #expect(state.selectionState(for: subA) == .all)
+        #expect(state.selectionState(for: twoID) == .all)
+        #expect(state.selectionState(for: rootFolder) == .partial)
+
+        // Search and expansion changes DO re-flatten rows.
+        state.search = "Three"
+        #expect(state.flattenCount == baselineFlattens + 1)
+        #expect(state.filesRows.map(\.id) == [rootFolder, subB, threeID])
+        #expect(state.trashRows.isEmpty)
+
+        // Identical search assignment is a no-op.
+        state.search = "Three"
+        #expect(state.flattenCount == baselineFlattens + 1)
+
+        state.search = ""
+        #expect(state.flattenCount == baselineFlattens + 2)
+
+        state.toggleExpanded(rootFolder)
+        #expect(state.flattenCount == baselineFlattens + 3)
+        #expect(state.filesRows.map(\.id) == [rootFolder])
+
+        state.reset()
+        #expect(state.archiveTree == nil)
+        #expect(state.filesRows.isEmpty)
+        #expect(state.trashRows.isEmpty)
+        #expect(state.selection.isEmpty)
+    }
+
     private struct UnverifiedUpload: DriveStorage {
         let disk: DiskDriveStorage
         func load() async throws -> DriveCatalog { try await disk.load() }
