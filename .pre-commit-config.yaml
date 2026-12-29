@@ -1,0 +1,107 @@
+default_install_hook_types:
+  - pre-commit
+  - pre-push
+
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-merge-conflict
+      - id: check-case-conflict
+      - id: check-added-large-files
+        args: ["--maxkb=1024"]
+      - id: check-yaml
+      - id: check-toml
+      - id: check-json
+      - id: end-of-file-fixer
+        exclude: ^(ATProtoDrive\.xcodeproj/project\.pbxproj|stitch/prototypes/.*\.html)$
+      - id: trailing-whitespace
+        exclude: ^ATProtoDrive\.xcodeproj/project\.pbxproj$
+      - id: mixed-line-ending
+        args: ["--fix=lf"]
+        exclude: ^ATProtoDrive\.xcodeproj/project\.pbxproj$
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.17.8
+    hooks:
+      - id: ruff-check
+        files: ^script/
+      - id: ruff-format
+        args: ["--check", "--diff"]
+        files: ^script/
+
+  - repo: https://github.com/shellcheck-py/shellcheck-py
+    rev: v0.12.0.1
+    hooks:
+      - id: shellcheck
+        files: ^script/.*\.sh$
+
+  - repo: local
+    hooks:
+      - id: rustfmt
+        name: rustfmt (DriveLabyrinth)
+        language: system
+        entry: rustfmt --edition 2024 --config-path DriveLabyrinth/rustfmt.toml --check
+        files: ^DriveLabyrinth/.*\.rs$
+        types: [rust]
+
+      - id: swiftlint
+        name: swiftlint (macOS)
+        language: system
+        entry: |-
+          bash -c '
+          set -euo pipefail
+          if [[ "$(uname -s)" != "Darwin" ]]; then
+            echo "swiftlint: skipping on non-macOS host ($(uname -s))"
+            exit 0
+          fi
+          if ! command -v swiftlint >/dev/null 2>&1; then
+            echo "swiftlint: not installed; skipping (install with: brew install swiftlint)" >&2
+            exit 0
+          fi
+          exec swiftlint lint --strict --config .swiftlint.yml --baseline .swiftlint-baseline.json -- "$@"
+          ' --
+        files: ^(ATProtoDrive|ATProtoDriveFileProvider|ATProtoDriveSyncAgent|ATProtoDriveTests|Integration)/.*\.swift$
+        types: [swift]
+
+      - id: swift-format
+        name: swift-format (macOS)
+        language: system
+        entry: |-
+          bash -c '
+          set -euo pipefail
+          if [[ "$(uname -s)" != "Darwin" ]]; then
+            echo "swift-format: skipping on non-macOS host ($(uname -s))"
+            exit 0
+          fi
+          if command -v swift-format >/dev/null 2>&1; then
+            exec swift-format lint --configuration .swift-format -- "$@"
+          elif xcrun --find swift-format >/dev/null 2>&1; then
+            exec xcrun swift-format lint --configuration .swift-format -- "$@"
+          else
+            echo "swift-format: not installed; skipping (install Xcode 16+ or brew install swift-format)" >&2
+            exit 0
+          fi
+          ' --
+        files: ^(ATProtoDrive|ATProtoDriveFileProvider|ATProtoDriveSyncAgent|ATProtoDriveTests|Integration)/.*\.swift$
+        types: [swift]
+
+      - id: cargo-clippy
+        name: cargo clippy (DriveLabyrinth)
+        language: system
+        stages: [pre-push]
+        pass_filenames: false
+        files: ^DriveLabyrinth/
+        entry: |-
+          bash -c '
+          set -euo pipefail
+          if [[ ! -d "../labyrinth" ]]; then
+            echo "cargo-clippy: skipping because sibling ../labyrinth checkout is absent"
+            exit 0
+          fi
+          runner=(cargo)
+          if [[ -n "${CTL_AGENT:-}" && -x "$HOME/.cargo/bin/ctl" ]]; then
+            runner=("$HOME/.cargo/bin/ctl" run --slot cargo -- cargo)
+          fi
+          exec "${runner[@]}" clippy --manifest-path DriveLabyrinth/Cargo.toml --locked --all-targets -- -D warnings
+          '

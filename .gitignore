@@ -10,3 +10,6 @@ default.profraw
 DriveLabyrinth/target/
 DriveLabyrinth/.cargo/config.toml
 *.local.xcworkspace/
+.ruff_cache/
+__pycache__/
+*.py[cod]

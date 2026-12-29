@@ -129,6 +129,26 @@ GitHub Actions enforces automated supply-chain, security, and regression gates o
 - **`.github/workflows/swan-integration.yml`** (`macOS Swan Integration` on `macos-15`) runs `./script/test_swan.sh` on pull requests touching `ATProtoDrive/Drive/`, `ATProtoDrive/Spaces/`, `Integration/Swan/`, `DriveLabyrinth/Cargo.*`, `script/test_swan.sh`, or `.github/sibling-pins.json`, as well as on pushes to `main` and nightly schedules.
 - See [SECURITY.md](SECURITY.md) and [Continuous integration](docs/drive-and-recovery.md#continuous-integration) for dependency update and CI details.
 
+### Linting, Formatting, and Pre-Commit Hooks
+
+ATProtoDrive uses [pre-commit](https://pre-commit.com/) (`.pre-commit-config.yaml`) and matching GitHub Actions checks (`.github/workflows/lint.yml`) to enforce lint and formatting rules across Swift, Rust, Shell, and Python:
+
+```bash
+# One-time hook installation (pre-commit + pre-push)
+pre-commit install --install-hooks
+
+# Run all configured lint and format checks locally
+pre-commit run --all-files
+
+# Run pre-push hooks (including cargo clippy when sibling ../labyrinth is present)
+pre-commit run --hook-stage pre-push --all-files
+```
+
+- **Python (`script/`):** `ruff check` and `ruff format --check` configured via `ruff.toml`.
+- **Shell (`script/*.sh`):** `shellcheck` configured via `.shellcheckrc`.
+- **Rust (`DriveLabyrinth/`):** `rustfmt --edition 2024 --check` (`DriveLabyrinth/rustfmt.toml`) on commit, and `cargo clippy --locked --all-targets -- -D warnings` (`[lints]` in `DriveLabyrinth/Cargo.toml`, honoring `CTL_AGENT`) on `pre-push` when `../labyrinth` is present.
+- **Swift (macOS):** `swiftlint` (`.swiftlint.yml` with checked-in baseline `.swiftlint-baseline.json`, regenerated via `./script/update_swiftlint_baseline.sh`) and `swift-format` (`.swift-format`) run on staged Swift files on macOS and skip cleanly on Linux CI.
+
 ---
 
 ## Authentication & CAB Dependency

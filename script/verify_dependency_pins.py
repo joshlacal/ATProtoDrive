@@ -273,7 +273,9 @@ def check_workflows(root: Path, sibling_pins: dict[str, str]) -> list[str]:
     return errors
 
 
-def check_package_resolved(root: Path, expected_remote_revs: dict[str, str]) -> list[str]:
+def check_package_resolved(
+    root: Path, expected_remote_revs: dict[str, str]
+) -> list[str]:
     errors: list[str] = []
     resolved = (
         root
@@ -321,9 +323,7 @@ def check_package_resolved(root: Path, expected_remote_revs: dict[str, str]) -> 
     return errors
 
 
-def check_swift_manifests(
-    root: Path, sibling_pins: dict[str, str]
-) -> list[str]:
+def check_swift_manifests(root: Path, sibling_pins: dict[str, str]) -> list[str]:
     errors: list[str] = []
     pkg_call_re = re.compile(r"\.package\s*\(([^)]*)\)", re.DOTALL)
 

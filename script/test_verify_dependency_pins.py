@@ -22,7 +22,9 @@ def copy_manifests_fixture(dest: Path) -> Path:
         Path(".github/workflows/ci.yml"),
         Path(".github/workflows/swan-integration.yml"),
         Path("ATProtoDrive.xcodeproj/project.pbxproj"),
-        Path("ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"),
+        Path(
+            "ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+        ),
         Path("Integration/Swan/Package.swift"),
         Path("Integration/Swan/Client/Package.swift"),
         Path("DriveLabyrinth/Cargo.toml"),
@@ -82,7 +84,8 @@ class DependencyPinsVerifierTests(unittest.TestCase):
         ci_yml = fixture / ".github" / "workflows" / "ci.yml"
         text = ci_yml.read_text(encoding="utf-8")
         ci_yml.write_text(
-            text + "\n      - uses: actions/checkout@v4\n        with:\n          repository: joshlacal/Petrel\n",
+            text
+            + "\n      - uses: actions/checkout@v4\n        with:\n          repository: joshlacal/Petrel\n",
             encoding="utf-8",
         )
         proc = self.run_verifier(fixture)
