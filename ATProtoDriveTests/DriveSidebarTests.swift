@@ -18,11 +18,14 @@ struct DriveSidebarTests {
         let primary = AccountDestination.allCases.filter { DriveSidebarProjection.accountGroup(for: $0) == .primary }
         let diagnostics = AccountDestination.allCases.filter { DriveSidebarProjection.accountGroup(for: $0) == .protocolAndDiagnostics }
 
-        #expect(Set(primary) == [.drive, .sharedDrive, .teamDrives, .backups, .activity])
+        #expect(Set(primary) == [.drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .teamDrives, .backups, .activity])
         #expect(Set(diagnostics) == [.overview, .publicRecords, .publicBlobs, .spaces, .privateAppState, .serverAndAccount])
         #expect(diagnostics.count == 6)
         #expect(DriveSidebarProjection.isDiagnosticDestination(.serverAndAccount) == true)
         #expect(DriveSidebarProjection.isDiagnosticDestination(.drive) == false)
+        #expect(DriveSidebarProjection.isDiagnosticDestination(.driveRecent) == false)
+        #expect(DriveSidebarProjection.isDiagnosticDestination(.driveStarred) == false)
+        #expect(DriveSidebarProjection.isDiagnosticDestination(.driveTrash) == false)
     }
 
     @MainActor
@@ -35,7 +38,7 @@ struct DriveSidebarTests {
         #expect(session.selectedSource == .global(.localDrive))
     }
 
-    @Test("each account has all eleven stable product destinations")
+    @Test("each account has all fourteen stable product destinations including My Drive sections")
     func accountDestinations() {
         let did = ResolvedRepository.fixture.did
         let rows = DriveSidebarProjection.rows(
@@ -44,7 +47,11 @@ struct DriveSidebarTests {
         )
         let accountRows = rows.filter { $0.accountDID == did }
         #expect(Set(accountRows.compactMap(\.accountDestination)) == Set(AccountDestination.allCases))
-        #expect(accountRows.count == 11)
+        #expect(accountRows.count == 14)
+        #expect(accountRows.first { $0.accountDestination == .drive }?.title == "Files")
+        #expect(accountRows.first { $0.accountDestination == .driveRecent }?.title == "Recent")
+        #expect(accountRows.first { $0.accountDestination == .driveStarred }?.title == "Starred")
+        #expect(accountRows.first { $0.accountDestination == .driveTrash }?.title == "Trash")
         let teamRow = accountRows.first { $0.accountDestination == .teamDrives }
         #expect(teamRow?.title == "Team Drives")
         #expect(teamRow?.symbolName == "person.3")
@@ -181,8 +188,13 @@ extension DriveSidebarTests {
             DriveSidebarProjection.matching(rows, query: query).map(\.source)
         }
         #expect(sources("  ") == rows.map(\.source))
-        #expect(sources("files") == [.global(.localDrive), .account(did: alice.did, destination: .publicBlobs),
-                                      .account(did: bob.did, destination: .publicBlobs)])
+        #expect(sources("files") == [
+            .global(.localDrive),
+            .account(did: alice.did, destination: .drive),
+            .account(did: alice.did, destination: .publicBlobs),
+            .account(did: bob.did, destination: .drive),
+            .account(did: bob.did, destination: .publicBlobs),
+        ])
         #expect(sources("  BOB   backups ") == [.account(did: bob.did, destination: .backups)])
         #expect(sources("Mac backups") == [.global(.recovery)])
         #expect(sources("records did:plc:one") == [.account(did: alice.did, destination: .publicRecords)])
@@ -211,5 +223,69 @@ extension DriveSidebarTests {
         #expect(session.isInspectorPresented)
         session.goToLocation(.openedPublicRepository(did: "did:plc:two"))
         #expect(session.supportsInspector)
+    }
+
+    @MainActor
+    @Test("Account My Drive sidebar section jumps preserve history within the same account and isolate across accounts")
+    func accountDriveSectionJumpsPreserveHistory() {
+        let didA = "did:plc:alice"
+        let didB = "did:plc:bob"
+        let session = BrowserSession(selectedSource: .account(did: didA, destination: .drive))
+        var folder = BrowserPath(source: .account(did: didA, destination: .drive))
+        folder.driveFolder = UUID()
+        session.navigate(to: folder)
+
+        session.goToLocation(.account(did: didA, destination: .driveStarred))
+        #expect(session.effectiveDriveSection == .starred)
+        #expect(session.canGoBack)
+        session.goBack()
+        #expect(session.path == folder)
+        #expect(session.effectiveDriveSection == .files)
+
+        session.goToLocation(.account(did: didA, destination: .driveTrash))
+        #expect(session.effectiveDriveSection == .trash)
+
+        session.goToLocation(.account(did: didB, destination: .drive))
+        #expect(!session.canGoBack)
+        #expect(session.selectedSource == .account(did: didB, destination: .drive))
+    }
+
+    @Test("Account My Drive sidebar rows support internal and file drops")
+    func accountDriveSidebarDropTargets() {
+        let did = "did:plc:alice"
+        let target = DriveSidebarDropTarget(
+            windowID: UUID(),
+            source: .account(did: did, destination: .drive),
+            readOnly: false,
+            inTrash: false,
+            accountDID: did,
+            handleInternalDrop: { _, _ in true },
+            handleFileDrop: { _, _ in true }
+        )
+        #expect(target.acceptsInternalDrop(on: .account(did: did, destination: .driveStarred)))
+        #expect(target.acceptsInternalDrop(on: .account(did: did, destination: .driveTrash)))
+        #expect(!target.acceptsInternalDrop(on: .account(did: did, destination: .driveRecent)))
+        #expect(target.acceptsFileDrop(on: .account(did: did, destination: .drive)))
+        #expect(target.acceptsFileDrop(on: .account(did: did, destination: .driveStarred)))
+        #expect(!target.acceptsFileDrop(on: .account(did: did, destination: .driveTrash)))
+        #expect(!target.acceptsFileDrop(on: .account(did: "did:plc:bob", destination: .drive)))
+    }
+
+    @Test("Upload panel copy and Finder update banner gate server-readable warning on encryption state")
+    func uploadAndFinderNoticesRespectEncryption() {
+        let unencryptedUpload = DriveWorkspace.uploadPanelMessage(isEncrypted: false)
+        #expect(unencryptedUpload.contains("server can read"))
+
+        let encryptedUpload = DriveWorkspace.uploadPanelMessage(isEncrypted: true)
+        #expect(encryptedUpload.contains("encrypted on this Mac before upload"))
+        #expect(!encryptedUpload.contains("server can read"))
+
+        #expect(DriveFinderUpdateNotice.resolve(hasAccount: false, isEncrypted: false) == nil)
+        #expect(DriveFinderUpdateNotice.resolve(hasAccount: false, isEncrypted: true) == nil)
+        #expect(DriveFinderUpdateNotice.resolve(hasAccount: true, isEncrypted: false) == .unencrypted)
+        #expect(DriveFinderUpdateNotice.resolve(hasAccount: true, isEncrypted: true) == .encrypted)
+        #expect(DriveFinderUpdateNotice.unencrypted.message.contains("server can read"))
+        #expect(DriveFinderUpdateNotice.encrypted.message.contains("encrypted on this Mac before upload"))
+        #expect(!DriveFinderUpdateNotice.encrypted.message.contains("server can read"))
     }
 }

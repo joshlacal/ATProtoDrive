@@ -829,10 +829,10 @@ extension DriveWorkspace {
         let hint: String = switch section {
         case .files where model.readOnly: "Shared copies include only the files selected by the sender."
         case .files where model.teamDrive != nil:
-            "Drop files and folders here to upload them to this Labyrinth-encrypted Team Shared Drive."
+            "Drop files and folders here to upload them to this encrypted Team Drive."
         case .files: model.account == nil
             ? "Drop files and folders here, or choose them in Finder. They stay on this Mac."
-            : "Drop files and folders here to upload them to your personal Space."
+            : "Drop files and folders here to upload them to My Drive."
         case .starred: "Choose Add to Starred from a file or folder’s shortcut menu."
         case .recent: "Files you add or change will appear here."
         case .trash: "Items you move here can be restored to their original folders."

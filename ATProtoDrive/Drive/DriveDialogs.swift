@@ -684,6 +684,8 @@ struct DriveShareSheet: View {
     @State private var resolved: DriveReaders?
     @State private var address: String?
     @State private var confirmedPlaintextDowngrade = false
+    @State private var showTechnicalDetails = false
+    @State private var copiedLink = false
 
     private var account: AccountStore.Account? {
         model.account ?? accounts.account(for: sender)
@@ -713,12 +715,23 @@ struct DriveShareSheet: View {
             Label("Share a Copy", systemImage: "person.badge.plus").font(.title2.bold())
             if let address, let resolved {
                 let count = resolved.people.count
-                Text("Confirmed read-only access for \(count) \(count == 1 ? "account" : "accounts"). Send this address to the readers so they can open it in Shared with Me.")
-                Text(address).font(.body.monospaced()).textSelection(.enabled)
-                Text("To remove access, open Shared with Me and choose Shared by Me. Readers can keep their own saved copies.")
+                Text("Confirmed read-only access for \(count) \(count == 1 ? "account" : "accounts"). Send the share link to the recipients so they can open it in Shared with Me.")
+                DisclosureGroup("Technical details", isExpanded: $showTechnicalDetails) {
+                    Text(address)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, 4)
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                Text("To remove access, open Shared with Me and choose Shared by Me. Recipients can keep their own saved copies.")
                     .foregroundStyle(.secondary)
                 HStack {
-                    Button("Copy Address") { _ = PasteboardHelper.copyString(address) }
+                    Button(copiedLink ? "Share Link Copied" : "Copy Share Link", systemImage: copiedLink ? "checkmark" : "doc.on.doc") {
+                        _ = PasteboardHelper.copyString(address)
+                        copiedLink = true
+                    }
                     Spacer()
                     Button("Done") { model.dialog = nil }.keyboardShortcut(.defaultAction)
                 }
@@ -736,7 +749,7 @@ struct DriveShareSheet: View {
                                         Text("Unencrypted Copy Warning")
                                             .font(.headline)
                                             .foregroundStyle(.orange)
-                                        Text("Your My Drive is end-to-end encrypted with Labyrinth, but Share a Copy uploads an unencrypted snapshot to a separate Space. File names and contents in this copy can be read by its hosting server.")
+                                        Text("Your My Drive is end-to-end encrypted, but Share a Copy uploads an unencrypted snapshot. File names and contents in this copy can be read by the hosting server.")
                                             .font(.callout)
                                             .fixedSize(horizontal: false, vertical: true)
                                         Text("To keep file names and contents end-to-end encrypted, use Share Folder… instead.")

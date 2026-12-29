@@ -41,6 +41,8 @@ struct DriveSidebarDropTarget {
         guard !readOnly, !inTrash else { return false }
         if let accountDID {
             return target == .account(did: accountDID, destination: .drive)
+                || target == .account(did: accountDID, destination: .driveStarred)
+                || target == .account(did: accountDID, destination: .driveTrash)
         }
         return target == .global(.localDrive) || target == .global(.localStarred) || target == .global(.localTrash)
     }
@@ -49,6 +51,7 @@ struct DriveSidebarDropTarget {
         guard !readOnly, !inTrash else { return false }
         if let accountDID {
             return target == .account(did: accountDID, destination: .drive)
+                || target == .account(did: accountDID, destination: .driveStarred)
         }
         return target == .global(.localDrive) || target == .global(.localStarred)
     }
@@ -94,11 +97,10 @@ public final class BrowserSession {
     private(set) var requestedDriveLensToken = 0
 
     func requestDriveLens(_ lens: DriveWorkspaceLens, for accountDID: String) {
-        let driveSource = BrowserSource.account(did: accountDID, destination: .drive)
-        if selectedSource != driveSource {
-            goToLocation(driveSource)
+        if selectedSource?.accountDriveDID != accountDID {
+            goToLocation(.account(did: accountDID, destination: .drive))
         }
-        guard selectedSource == driveSource else { return }
+        guard selectedSource?.accountDriveDID == accountDID else { return }
         requestedDriveLens = lens
         requestedDriveLensToken &+= 1
     }
@@ -278,7 +280,9 @@ public final class BrowserSession {
             return
         }
         if let current = selectedSource, current.isDrive, source.isDrive,
-           (current == source || (current.isLocalDrive && source.isLocalDrive)) {
+           (current == source
+            || (current.isLocalDrive && source.isLocalDrive)
+            || (current.accountDriveDID != nil && current.accountDriveDID == source.accountDriveDID)) {
             let target = BrowserPath(source: source)
             guard path != target else { return }
             if shouldGuardNavigation(to: target),
@@ -332,10 +336,10 @@ public final class BrowserSession {
             return section
         }
         switch browserPath.source {
-        case .global(.localDrive): return DriveSection.files.rawValue
-        case .global(.localRecent): return DriveSection.recent.rawValue
-        case .global(.localStarred): return DriveSection.starred.rawValue
-        case .global(.localTrash): return DriveSection.trash.rawValue
+        case .global(.localDrive), .account(_, .drive): return DriveSection.files.rawValue
+        case .global(.localRecent), .account(_, .driveRecent): return DriveSection.recent.rawValue
+        case .global(.localStarred), .account(_, .driveStarred): return DriveSection.starred.rawValue
+        case .global(.localTrash), .account(_, .driveTrash): return DriveSection.trash.rawValue
         default: return browserPath.source.isDrive ? DriveSection.files.rawValue : nil
         }
     }

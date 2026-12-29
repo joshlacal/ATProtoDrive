@@ -25,17 +25,17 @@ struct DriveAccountView: View {
             .sheet(item: $managing) { space in
                 DriveShareMembersView(space: space, account: account)
             }
-            .alert("Forget this address on this Mac?", isPresented: Binding(
+            .alert("Forget this share link on this Mac?", isPresented: Binding(
                 get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }
             ), presenting: forgetting) { space in
-                Button("Forget Address") {
+                Button("Forget Link") {
                     let list = accounts.spaceModel(for: account.id)
                     list.removeCustomSpace(space, accountDID: account.id)
                     Task { await list.load(account: account) }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { space in
-                Text("This removes the saved address from Shared with Me and Spaces for this account. Server access and downloaded files stay unchanged. Your server may still list the copy.")
+                Text("This removes the saved share link from Shared with Me for this account. Server access and downloaded files stay unchanged.")
             }
     }
 
@@ -48,7 +48,10 @@ struct DriveAccountView: View {
                             owned = opened.spaceDID == account.id
                             session.navigate(to: BrowserPath(source: source))
                         }
-                        Text(opened.spaceDID).foregroundStyle(.secondary).lineLimit(1).textSelection(.enabled)
+                        Text(opened.spaceDID == account.id ? "Shared by you" : "Shared copy")
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .help(opened.uriString())
                         Spacer()
                         if opened.spaceDID == account.id {
                             Button("Manage Access…", systemImage: "person.2") {
@@ -89,10 +92,10 @@ struct DriveAccountView: View {
                     .foregroundStyle(.secondary)
             } else {
                 Text("Open a shared copy").font(.title2.bold())
-                Text("Paste the Space address from the sender. Only accounts with permission can open the files.")
+                Text("Paste the share link from the sender. Only accounts with permission can open the files.")
                     .foregroundStyle(.secondary)
                 HStack {
-                    TextField("at:space/…", text: $address)
+                    TextField("Paste share link…", text: $address)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { open(address) }
                     Button("Open") { open(address) }.buttonStyle(.borderedProminent).disabled(address.isEmpty)
@@ -104,7 +107,7 @@ struct DriveAccountView: View {
             if let problem = list.error { Text(problem).foregroundStyle(.secondary).textSelection(.enabled) }
             if sharedSpaces.isEmpty {
                 ContentUnavailableView("No shared copies", systemImage: "person.2",
-                                       description: Text(owned ? "Select files in your drive and choose Share a Copy." : "Some hosts require the sender’s address before a copy appears here."))
+                                       description: Text(owned ? "Select files in your drive and choose Share a Copy." : "Ask the sender for a share link to open a shared copy here."))
             } else {
                 List(sharedSpaces) { space in
                     HStack(spacing: 12) {
@@ -112,9 +115,10 @@ struct DriveAccountView: View {
                             HStack(spacing: 10) {
                                 Image(systemName: "folder.badge.person.crop").font(.title2).foregroundStyle(.tint)
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(owned ? "Copy · \(space.skey.prefix(8))" : space.authorityDID)
+                                    Text("Shared copy · \(space.skey.prefix(6))")
                                         .fontWeight(.medium).lineLimit(1)
-                                    Text(space.ref.uriString()).font(.caption).foregroundStyle(.secondary)
+                                    Text(owned ? "Shared by you" : "From \(space.authorityDID)")
+                                        .font(.caption).foregroundStyle(.secondary)
                                         .lineLimit(1).truncationMode(.middle)
                                 }
                                 Spacer()
@@ -122,14 +126,15 @@ struct DriveAccountView: View {
                             .contentShape(.rect)
                         }
                         .buttonStyle(.plain)
-                        Button("Copy Address", systemImage: "doc.on.doc") {
+                        .help(space.ref.uriString())
+                        Button("Copy Share Link", systemImage: "doc.on.doc") {
                             _ = PasteboardHelper.copyString(space.ref.uriString())
-                        }.labelStyle(.iconOnly).help("Copy Space address")
+                        }.labelStyle(.iconOnly).help("Copy share link")
                         if owned {
                             Button("Manage Access…") { managing = space }
                         } else if saved.contains(space.ref.uriString()) {
-                            Button("Forget Address…", systemImage: "bookmark.slash") { forgetting = space }
-                                .labelStyle(.iconOnly).help("Forget this saved address on this Mac")
+                            Button("Forget Link…", systemImage: "bookmark.slash") { forgetting = space }
+                                .labelStyle(.iconOnly).help("Forget this saved share link on this Mac")
                         }
                     }
                     .buttonStyle(.bordered).padding(.vertical, 5)
@@ -152,7 +157,7 @@ struct DriveAccountView: View {
             path.driveShareURI = ref.uriString()
             session.navigate(to: path)
         } catch {
-            self.error = "Enter the full address of a shared ATProtoDrive copy."
+            self.error = "Enter a valid share link for a shared ATProtoDrive copy."
         }
     }
 }
@@ -215,9 +220,9 @@ private struct DriveRememberAddress: View {
         let list = accounts.spaceModel(for: space.accountDID)
         return Group {
             if saved || list.isCustomSpace(space, accountDID: space.accountDID) {
-                Label("Address Saved", systemImage: "bookmark.fill")
+                Label("Link Saved", systemImage: "bookmark.fill")
             } else {
-                Button(saving ? "Checking Access…" : "Save Address", systemImage: "bookmark") {
+                Button(saving ? "Checking Access…" : "Save Link", systemImage: "bookmark") {
                     saving = true
                     Task {
                         defer { saving = false }
@@ -233,13 +238,13 @@ private struct DriveRememberAddress: View {
                     }
                 }
                 .disabled(saving)
-                .help("Save only this address in Shared with Me and Spaces for this account on this Mac")
+                .help("Save this share link in Shared with Me for this account on this Mac")
             }
         }
-        .alert("Could not save the address", isPresented: $failed) {
+        .alert("Could not save the share link", isPresented: $failed) {
             Button("OK") {}
         } message: {
-            Text("Drive could not confirm read access. Check the address and connection, then try again.")
+            Text("Drive could not confirm read access. Check the share link and connection, then try again.")
         }
     }
 }
@@ -252,12 +257,12 @@ private struct DriveShareMembersView: View {
     @State private var selected: SpaceMemberEntry?
     @State private var busy = false
     @State private var problem: String?
+    @State private var showTechnicalDetails = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("Manage Access", systemImage: "person.2").font(.title2.bold())
-            Text(space.ref.uriString()).font(.body.monospaced()).textSelection(.enabled)
-            Text("Removing a reader affects this copy only. They can keep files they saved, and access already granted may last until their credential expires.")
+            Text("Removing someone affects this shared copy only. They can keep files they already saved, and existing access may last until their session expires.")
                 .foregroundStyle(.secondary)
             if let problem { Text(problem).foregroundStyle(.red).textSelection(.enabled) }
             if let members {
@@ -267,9 +272,16 @@ private struct DriveShareMembersView: View {
                     List(members) { member in
                         HStack {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(member.did).textSelection(.enabled)
-                                Text(member.write ? "Write access" : member.read ? "Read only" : "No file access")
+                                Text(member.did == account.id && !account.handle.isEmpty ? account.handle : "Shared recipient")
+                                    .fontWeight(.medium)
+                                Text(member.write ? "Can edit" : member.read ? "Can view" : "No file access")
                                     .font(.callout).foregroundStyle(.secondary)
+                                Text(member.did)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.tertiary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
                             }
                             Spacer()
                             Button("Remove…", role: .destructive) { selected = member }
@@ -278,8 +290,20 @@ private struct DriveShareMembersView: View {
                     }.frame(height: 178)
                 }
             }
+            DisclosureGroup("Technical details", isExpanded: $showTechnicalDetails) {
+                LabeledContent("Share link") {
+                    Text(space.ref.uriString())
+                        .font(.caption.monospaced())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+                .padding(.top, 4)
+            }
+            .font(.callout)
+            .foregroundStyle(.secondary)
             HStack {
-                Button("Copy Address") { _ = PasteboardHelper.copyString(space.ref.uriString()) }
+                Button("Copy Share Link") { _ = PasteboardHelper.copyString(space.ref.uriString()) }
                 Button("Refresh") { Task { await refresh() } }.disabled(busy)
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()

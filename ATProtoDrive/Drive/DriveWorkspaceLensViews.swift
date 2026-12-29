@@ -621,6 +621,7 @@ private struct LabyrinthVaultInlineContent: View {
     @State private var pendingHasRecordedCard = false
     @State private var confirmingLock = false
     @State private var hasPendingEdits = false
+    @State private var showTechnicalDetails = false
 
     private var canCommitUpgrade: Bool {
         guard let challenge = pendingChallenge, pendingCode != nil else { return false }
@@ -665,13 +666,13 @@ private struct LabyrinthVaultInlineContent: View {
                 Image(systemName: model.isEncrypted ? "lock.shield.fill" : "lock.shield")
                     .font(compactInspector ? .headline : .title2)
                     .foregroundStyle(model.isEncrypted ? Color.indigo : Color.secondary)
-                Text(compactInspector ? "Labyrinth Vault" : (model.isEncrypted ? "Labyrinth Encryption Active" : "Encrypt \(location) with Labyrinth"))
+                Text(compactInspector ? "Encryption" : (model.isEncrypted ? "End-to-End Encryption Active" : "Turn On End-to-End Encryption"))
                     .font(compactInspector ? .headline : .title2.bold())
             }
             if !compactInspector {
                 Text(model.teamDrive != nil
-                     ? "Every file, folder name, version history entry, and catalog revision stored in this Team Shared Drive is encrypted on this Mac before upload using Labyrinth Storage v3. Access policy is governed by the Atmosphere Group (`org.atgrp.policy`) while ciphertext keys stay local."
-                     : "Every file, folder name, version history entry, and catalog revision stored in your personal Space is encrypted on this Mac before upload using Labyrinth v1.1 (AES-256-DNDK-GCM) with keyed record identifiers.")
+                     ? "Files, folder names, and version history in this Team Drive are encrypted on this Mac before upload. Only people with group access and the recovery code can read them."
+                     : "Files, folder names, and version history in My Drive are encrypted on this Mac before upload. Your server cannot read your file names or contents.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -683,52 +684,59 @@ private struct LabyrinthVaultInlineContent: View {
     @ViewBuilder
     private var activeVaultSection: some View {
         if let space = model.cloud {
-            VStack(spacing: 0) {
-                vaultMetadataRow("Suite") {
-                    Text(model.teamDrive != nil ? "Labyrinth Storage v3" : DriveSpaceVaultDescriptor.suiteName)
-                        .font(.callout)
-                        .foregroundStyle(.primary)
-                }
-                if let team = model.teamDrive {
-                    Divider()
-                    vaultMetadataRow("Group Authority") {
-                        Text(team.groupDID)
-                            .font(.system(.caption, design: .monospaced))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .textSelection(.enabled)
-                    }
-                }
-                Divider()
-                vaultMetadataRow("Space") {
-                    Text(space.spaceURI)
-                        .font(.system(.caption, design: .monospaced))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                        .help(space.spaceURI)
-                }
-                if let descriptor {
-                    Divider()
-                    vaultMetadataRow("Salt fingerprint") {
-                        Text(String(descriptor.saltHex.prefix(16)) + "…")
-                            .font(.system(.caption, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(.cyan)
-                            .textSelection(.enabled)
-                    }
-                }
-                Divider()
-                vaultMetadataRow("Keychain") {
-                    Text(hasStoredKeychainCode ? "Unlocked on this Mac" : "Locked on this Mac")
+            VStack(alignment: .leading, spacing: 8) {
+                vaultMetadataRow("This Mac") {
+                    Text(hasStoredKeychainCode ? "Unlocked" : "Locked")
                         .font(.callout)
                         .foregroundStyle(hasStoredKeychainCode ? Color.green : Color.secondary)
                 }
+                Divider()
+                DisclosureGroup("Technical details", isExpanded: $showTechnicalDetails) {
+                    VStack(spacing: 0) {
+                        vaultMetadataRow("Suite") {
+                            Text(model.teamDrive != nil ? "Labyrinth Storage v3" : DriveSpaceVaultDescriptor.suiteName)
+                                .font(.callout)
+                                .foregroundStyle(.primary)
+                        }
+                        if let team = model.teamDrive {
+                            Divider()
+                            vaultMetadataRow("Group Authority") {
+                                Text(team.groupDID)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        Divider()
+                        vaultMetadataRow("Space") {
+                            Text(space.spaceURI)
+                                .font(.system(.caption, design: .monospaced))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                                .help(space.spaceURI)
+                        }
+                        if let descriptor {
+                            Divider()
+                            vaultMetadataRow("Salt fingerprint") {
+                                Text(String(descriptor.saltHex.prefix(16)) + "…")
+                                    .font(.system(.caption, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(.cyan)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
             }
         }
 
         if !compactInspector && model.teamDrive == nil {
-            Text("Shared copies created with Share a Copy are separate restricted Spaces and remain readable by their hosting server.")
+            Text("Shared copies created with Share a Copy are stored separately without end-to-end encryption and can be read by the server.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }

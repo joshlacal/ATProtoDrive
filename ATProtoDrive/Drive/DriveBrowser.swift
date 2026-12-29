@@ -23,6 +23,19 @@ enum DriveSection: String, CaseIterable, Identifiable, Sendable {
         case .trash: .global(.localTrash)
         }
     }
+
+    var accountDestination: AccountDestination {
+        switch self {
+        case .files: .drive
+        case .recent: .driveRecent
+        case .starred: .driveStarred
+        case .trash: .driveTrash
+        }
+    }
+
+    func accountSource(for did: String) -> BrowserSource {
+        .account(did: did, destination: accountDestination)
+    }
 }
 
 enum DriveSort: String, CaseIterable, Identifiable, Sendable {

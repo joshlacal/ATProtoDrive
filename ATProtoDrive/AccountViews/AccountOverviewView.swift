@@ -16,6 +16,7 @@ public struct AccountOverviewView: View {
     @State private var copiedDID = false
     @State private var isReconnecting = false
     @State private var reconnectErrorMessage: String?
+    @State private var showAdvancedProtocolChecks = false
 
     public init(
         accountDID: String,
@@ -225,7 +226,7 @@ public struct AccountOverviewView: View {
 
             Divider()
 
-            summaryRow(label: "OAuth Mode") {
+            summaryRow(label: "Sign-In") {
                 Text(authModeTitle(for: account.authMode))
                     .font(.body)
                     .foregroundStyle(.primary)
@@ -233,7 +234,7 @@ public struct AccountOverviewView: View {
 
             Divider()
 
-            summaryRow(label: "Spaces") {
+            summaryRow(label: "Cloud Storage") {
                 HStack(spacing: 10) {
                     Text(spacesSummaryText(spaceModel: spaceModel))
                         .font(.body)
@@ -297,9 +298,31 @@ public struct AccountOverviewView: View {
         isRefreshing: Bool,
         isProbingAny: Bool
     ) -> some View {
+        let driveStatusText: String = {
+            if isRefreshing && snapshot == nil { return "Checking…" }
+            switch snapshot?.status {
+            case .connected:
+                return "Available"
+            case .connectedNoSpaces:
+                return "Not enabled on server"
+            case .reconnecting:
+                return "Reconnecting…"
+            case .needsAttention:
+                return "Needs attention"
+            case .disconnected:
+                return "Disconnected"
+            case nil:
+                return "Checking…"
+            }
+        }()
+        let driveStatusColor: Color = {
+            if isRefreshing && snapshot == nil { return .secondary }
+            return statusColor(snapshot?.status ?? .connected)
+        }()
+
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
-                Text("DID Service & Key Probes")
+                Text("Connection & Drive Health")
                     .font(.headline)
 
                 Spacer()
@@ -310,30 +333,77 @@ public struct AccountOverviewView: View {
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 }
-
-                Button("Probe All") {
-                    Task {
-                        await statusModel.probeAll(for: account)
-                    }
-                }
-                .buttonStyle(.borderless)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(Color.accentColor)
-                .disabled(isProbingAny || isRefreshing)
             }
             .padding(.bottom, 8)
 
             Divider()
 
-            ForEach(AccountDiagnosticProbeTarget.allCases) { target in
-                diagnosticProbeRow(
-                    account: account,
-                    target: target,
-                    snapshot: snapshot,
-                    isRefreshing: isRefreshing
-                )
-                Divider()
+            summaryRow(label: "Server") {
+                if let pdsURL = snapshot?.resolvedPDSURL {
+                    Text(pdsURL.host() ?? pdsURL.absoluteString)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                } else if isRefreshing {
+                    Text("Checking…")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("Unavailable")
+                        .font(.body)
+                        .foregroundStyle(.orange)
+                }
             }
+
+            Divider()
+
+            summaryRow(label: "Cloud Drive") {
+                Text(driveStatusText)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(driveStatusColor)
+            }
+
+            Divider()
+
+            DisclosureGroup("Advanced protocol checks", isExpanded: $showAdvancedProtocolChecks) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .center, spacing: 12) {
+                        Text("DID Service & Key Probes")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
+
+                        Spacer()
+
+                        Button("Probe All") {
+                            Task {
+                                await statusModel.probeAll(for: account)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                        .disabled(isProbingAny || isRefreshing)
+                    }
+                    .padding(.vertical, 8)
+
+                    Divider()
+
+                    ForEach(AccountDiagnosticProbeTarget.allCases) { target in
+                        diagnosticProbeRow(
+                            account: account,
+                            target: target,
+                            snapshot: snapshot,
+                            isRefreshing: isRefreshing
+                        )
+                        Divider()
+                    }
+                }
+                .padding(.top, 4)
+            }
+            .font(.subheadline.weight(.medium))
+            .padding(.vertical, 10)
+
+            Divider()
         }
     }
 
@@ -423,12 +493,12 @@ public struct AccountOverviewView: View {
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
-                Text("OAuth Scope Health")
+                Text("Account Permissions")
                     .font(.headline)
 
                 Spacer()
 
-                Button("Inspect Scopes & Controls") {
+                Button("Manage Permissions & Account") {
                     onNavigate(.serverAndAccount)
                 }
                 .buttonStyle(.borderless)
@@ -443,16 +513,16 @@ public struct AccountOverviewView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(
                         diff.grantedScopesReported
-                            ? "\(diff.matchedCount) of \(requested.count) requested scopes granted"
-                            : "Granted scopes not reported by this OAuth mode"
+                            ? "\(diff.matchedCount) of \(requested.count) requested permissions active"
+                            : "Permissions are managed automatically by your sign-in session"
                     )
                     .font(.body)
                     .monospacedDigit()
 
                     Text(
                         diff.hasMissingGrants
-                            ? "\(diff.missingCount) missing \(diff.missingCount == 1 ? "grant" : "grants") — open Server & Account to re-consent."
-                            : "All requested scopes are active for this session."
+                            ? "\(diff.missingCount) missing \(diff.missingCount == 1 ? "permission" : "permissions") — open Server & Account to update access."
+                            : "All requested permissions are active for this session."
                     )
                     .font(.caption)
                     .foregroundStyle(diff.hasMissingGrants ? Color.orange : Color.secondary)
@@ -461,7 +531,7 @@ public struct AccountOverviewView: View {
 
                 Spacer()
 
-                Text(diff.hasMissingGrants ? "Attention" : "Verified")
+                Text(diff.hasMissingGrants ? "Attention" : "Active")
                     .font(.caption.weight(.medium))
                     .foregroundStyle(diff.hasMissingGrants ? Color.orange : Color.green)
             }
@@ -600,18 +670,18 @@ public struct AccountOverviewView: View {
     private func authModeTitle(for authMode: AccountStore.AuthModeType) -> String {
         switch authMode {
         case .cab:
-            return "CAB Confidential"
+            return "Confidential Sign-In"
         case .publicOAuth:
-            return "Public OAuth"
+            return "Standard Sign-In"
         }
     }
 
     private func spacesLimitationSummary(for snapshot: AccountDiagnosticsSnapshot) -> String {
         let missing = snapshot.missingSpacesCapabilities
         if missing.isEmpty {
-            return "My Drive requires an AT Protocol Spaces host."
+            return "Cloud Drive requires a server with ATProtoDrive storage enabled."
         }
-        return "My Drive is unavailable because this account’s DID document does not publish \(missing.joined(separator: " or "))."
+        return "Cloud Drive isn’t enabled on this account’s server yet."
     }
 
     private func statusColor(_ status: AccountConnectionStatus) -> Color {

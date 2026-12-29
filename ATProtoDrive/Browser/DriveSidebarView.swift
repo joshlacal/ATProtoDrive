@@ -72,7 +72,7 @@ public struct DriveSidebarRow: Identifiable, Hashable, Sendable {
 public enum DriveSidebarProjection {
     public static func accountGroup(for destination: AccountDestination) -> AccountSidebarGroup {
         switch destination {
-        case .drive, .sharedDrive, .teamDrives, .backups, .activity:
+        case .drive, .driveRecent, .driveStarred, .driveTrash, .sharedDrive, .teamDrives, .backups, .activity:
             return .primary
         case .overview, .publicRecords, .publicBlobs, .spaces, .privateAppState, .serverAndAccount:
             return .protocolAndDiagnostics
@@ -167,7 +167,13 @@ public enum DriveSidebarProjection {
     ) -> DriveSidebarRow {
         let (title, symbolName): (String, String) = switch destination {
         case .drive:
-            ("My Drive", "icloud")
+            (DriveSection.files.rawValue, DriveSection.files.icon)
+        case .driveRecent:
+            (DriveSection.recent.rawValue, DriveSection.recent.icon)
+        case .driveStarred:
+            (DriveSection.starred.rawValue, DriveSection.starred.icon)
+        case .driveTrash:
+            (DriveSection.trash.rawValue, DriveSection.trash.icon)
         case .sharedDrive:
             ("Shared with Me", "person.2")
         case .teamDrives:
@@ -249,7 +255,7 @@ public struct DriveSidebarView: View {
                     case .global(.openSpace):
                         session.presentOmniPalette(intent: .openSpace)
                     case .global(.addAccount):
-                        session.presentOmniPalette(intent: .addAccount)
+                        session.isAddAccountSheetPresented = true
                     default:
                         session.goToLocation(newSource)
                     }
@@ -409,7 +415,7 @@ public struct DriveSidebarView: View {
     }
 
     private func syncAndVaultRow(for account: SidebarAccountSummary) -> some View {
-        let isActive = session.selectedSource == .account(did: account.did, destination: .drive)
+        let isActive = session.selectedSource?.accountDriveDID == account.did
             && (session.activeDriveLens == .offlineSync || session.activeDriveLens == .vault)
         return Button {
             session.requestDriveLens(.offlineSync, for: account.did)

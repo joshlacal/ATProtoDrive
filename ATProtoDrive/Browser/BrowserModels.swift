@@ -1,7 +1,8 @@
 import Foundation
 
 public enum AccountDestination: String, CaseIterable, Hashable, Sendable, Codable {
-    case drive, sharedDrive, teamDrives, overview, publicRecords, publicBlobs, spaces
+    case drive, driveRecent, driveStarred, driveTrash
+    case sharedDrive, teamDrives, overview, publicRecords, publicBlobs, spaces
     case privateAppState, backups, activity, serverAndAccount
 }
 
@@ -20,9 +21,20 @@ public enum BrowserSource: Hashable, Sendable, Codable {
         return false
     }
 
+    var accountDriveDID: String? {
+        switch self {
+        case .account(let did, .drive), .account(let did, .driveRecent),
+             .account(let did, .driveStarred), .account(let did, .driveTrash):
+            return did
+        default:
+            return nil
+        }
+    }
+
     var isDrive: Bool {
         switch self {
-        case .account(_, .drive), .account(_, .sharedDrive), .account(_, .teamDrives), .global(.localDrive), .global(.localRecent),
+        case .account(_, .drive), .account(_, .driveRecent), .account(_, .driveStarred), .account(_, .driveTrash),
+             .account(_, .sharedDrive), .account(_, .teamDrives), .global(.localDrive), .global(.localRecent),
              .global(.localStarred), .global(.localTrash): true
         default: false
         }

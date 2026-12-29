@@ -198,7 +198,14 @@ struct DriveWorkspace: View {
     }
 
     private var rootSection: DriveSection {
-        DriveSection.allCases.first { $0.localSource == session.selectedSource } ?? .files
+        if let section = DriveSection.allCases.first(where: { $0.localSource == session.selectedSource }) {
+            return section
+        }
+        if case .account(_, let destination) = session.selectedSource,
+           let section = DriveSection.allCases.first(where: { $0.accountDestination == destination }) {
+            return section
+        }
+        return .files
     }
 
     private var currentSection: DriveSection {
@@ -654,8 +661,8 @@ struct DriveWorkspace: View {
                             Text(isTeam ? "Unlock \(location)" : "Unlock My Drive")
                                 .font(.title2.bold())
                             Text(isTeam
-                                 ? "This Team Shared Drive is end-to-end encrypted on this Mac with Labyrinth."
-                                 : "This personal Space is end-to-end encrypted on this Mac with Labyrinth.")
+                                 ? "Files in this Team Drive are encrypted on this Mac before upload. Enter your recovery code to unlock them."
+                                 : "Files in My Drive are encrypted on this Mac before upload. Enter your recovery code to unlock them.")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
@@ -726,12 +733,12 @@ struct DriveWorkspace: View {
                             accent: .indigo
                         )
                         VStack(spacing: 6) {
-                            Text(team != nil ? "Initialize Labyrinth Vault" : "Set up My Drive")
+                            Text(team != nil ? "Set up Team Drive Encryption" : "Set up My Drive")
                                 .font(.title2.bold())
                             Text(
                                 team.map {
-                                    "“\($0.displayTitle)” is governed by Atmosphere Group \($0.groupDisplayName) (\($0.groupDID)). Initialize its Labyrinth encryption vault to start storing files."
-                                } ?? "Create a personal Space for \(model.account?.handle ?? "your account"). Only this account can open it through Drive."
+                                    "“\($0.displayTitle)” is managed by \($0.groupDisplayName). Set up encryption to start storing files privately."
+                                } ?? "Create your private cloud drive for \(model.account?.handle ?? "your account"). Only this account can open it."
                             )
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
@@ -742,8 +749,8 @@ struct DriveWorkspace: View {
 
                     Text(
                         team != nil
-                            ? "Every file, folder name, version, and index revision is encrypted on this Mac before upload. Share the 40-character recovery code with authorized team members via a separate secure channel."
-                            : "Files, folder names and versions are encrypted on this Mac before they are uploaded. You need a recovery code to open your drive on another device. If you lose the code and this Mac, nobody can recover your files."
+                            ? "Files, folder names, and version history are encrypted on this Mac before upload. Share the recovery code with authorized team members through a separate secure channel."
+                            : "Files, folder names, and version history are encrypted on this Mac before upload. You need your recovery code to open My Drive on another device. If you lose both the code and this Mac, nobody can recover your files."
                     )
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -783,7 +790,7 @@ struct DriveWorkspace: View {
                             ProgressView(label).controlSize(.small)
                         } else {
                             if setupRecoveryCode != nil {
-                                Button(team != nil ? "Initialize Encrypted Vault" : "Create My Drive") {
+                                Button(team != nil ? "Set Up Encrypted Drive" : "Create My Drive") {
                                     submitEncryptedSetup()
                                 }
                                 .buttonStyle(.borderedProminent)
@@ -925,6 +932,14 @@ struct DriveWorkspace: View {
                     guard model.account?.id == did else { return false }
                     model.moveItems(ids, into: nil)
                     return true
+                case .account(let did, .driveStarred):
+                    guard model.account?.id == did else { return false }
+                    model.setStarred(ids, value: true)
+                    return true
+                case .account(let did, .driveTrash):
+                    guard model.account?.id == did else { return false }
+                    model.trashItems(ids)
+                    return true
                 default:
                     return false
                 }
@@ -943,6 +958,10 @@ struct DriveWorkspace: View {
                 case .account(let did, .drive):
                     guard model.account?.id == did else { return false }
                     model.importFiles(urls, intoFolder: nil, allowFromAnySection: true)
+                    return true
+                case .account(let did, .driveStarred):
+                    guard model.account?.id == did else { return false }
+                    model.importFiles(urls, intoFolder: nil, starImported: true, allowFromAnySection: true)
                     return true
                 default:
                     return false
@@ -1010,7 +1029,7 @@ struct DriveWorkspace: View {
                     .help("Open inline Offline Sync and Labyrinth Vault workspace")
                 }
                 Spacer(minLength: 0)
-                if model.account != nil, !model.readOnly {
+                if model.teamDrive != nil, !model.readOnly {
                     Picker("Show", selection: Binding(get: { model.query.section }, set: { navigate(nil, section: $0) })) {
                         ForEach(DriveSection.allCases) { section in
                             Label(section.rawValue, systemImage: section.icon).tag(section)
@@ -1297,7 +1316,11 @@ struct DriveWorkspace: View {
         // Both Enclosing Folder and Show in Folder replace the search table.
         // Release focus so the new row can receive subsequent arrow keys.
         if id != nil && section == .files && !grid && model.query.showsLocation { filesFocused = false }
-        if model.account == nil { source = section.localSource }
+        if model.account == nil {
+            source = section.localSource
+        } else if !model.readOnly, model.teamDrive == nil, let did = model.account?.id {
+            source = section.accountSource(for: did)
+        }
         var path = BrowserPath(source: source)
         if model.readOnly { path.driveShareURI = session.path?.driveShareURI }
         if let team = model.teamDrive { path.driveTeamSpaceURI = team.spaceURI }

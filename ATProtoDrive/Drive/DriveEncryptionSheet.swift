@@ -22,6 +22,7 @@ struct DriveEncryptionSheet: View {
     @State private var pendingHasRecordedCard = false
     @State private var confirmingLock = false
     @State private var hasPendingEdits = false
+    @State private var showTechnicalDetails = false
 
     private var canCommitUpgrade: Bool {
         guard let challenge = pendingChallenge, pendingCode != nil else { return false }
@@ -48,7 +49,7 @@ struct DriveEncryptionSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label(
-                model.isEncrypted ? "Labyrinth Encryption Active" : "Encrypt My Drive with Labyrinth",
+                model.isEncrypted ? "End-to-End Encryption Active" : "Turn On End-to-End Encryption",
                 systemImage: model.isEncrypted ? "lock.shield.fill" : "lock.shield"
             )
             .font(.title2.bold())
@@ -122,10 +123,10 @@ struct DriveEncryptionSheet: View {
         } message: {
             if hasPendingEdits {
                 Text(model.teamDrive != nil
-                     ? "You have local edits that haven’t synced to this Team Shared Drive yet. Locking permanently removes the local offline copy, cached previews, Finder cache, and recovery code from this Mac, discarding unsynced edits. Sync first to keep your changes, or discard them to lock now. Your encrypted files on the server stay intact."
-                     : "You have local edits that haven’t synced to your personal Space yet. Locking permanently removes the local offline copy, cached previews, Finder cache, and recovery code from this Mac, discarding unsynced edits. Sync first to keep your changes, or discard them to lock now. Your encrypted files on the server stay intact.")
+                     ? "You have local edits that haven’t synced to this Team Drive yet. Locking permanently removes the local offline copy, cached previews, Finder cache, and recovery code from this Mac, discarding unsynced edits. Sync first to keep your changes, or discard them to lock now. Your encrypted files on the server stay intact."
+                     : "You have local edits that haven’t synced to My Drive yet. Locking permanently removes the local offline copy, cached previews, Finder cache, and recovery code from this Mac, discarding unsynced edits. Sync first to keep your changes, or discard them to lock now. Your encrypted files on the server stay intact.")
             } else {
-                Text("This removes the recovery code from this Mac’s Keychain and permanently deletes the local offline copy, cached previews, and Finder cache from this Mac. Background Finder sync pauses until you enter your 40-character Labyrinth recovery code again. Your encrypted files stay on the server.")
+                Text("This removes the recovery code from this Mac’s Keychain and permanently deletes the local offline copy, cached previews, and Finder cache from this Mac. Background Finder sync pauses until you enter your 40-character recovery code again. Your encrypted files stay on the server.")
             }
         }
     }
@@ -190,40 +191,47 @@ struct DriveEncryptionSheet: View {
     @ViewBuilder
     private var activeView: some View {
         Text(model.teamDrive != nil
-             ? "Every file, folder name, version history entry, and catalog revision stored in this Team Shared Drive is encrypted on this Mac before upload using Labyrinth Storage v3. Access policy is governed by the Atmosphere Group (`org.atgrp.policy`) while ciphertext keys stay local."
-             : "Every file, folder name, version history entry, and catalog revision stored in your personal Space is encrypted on this Mac before upload using Labyrinth v1.1 (AES-256-DNDK-GCM) with keyed record identifiers.")
+             ? "Files, folder names, and version history in this Team Drive are encrypted on this Mac before upload. Only people with group access and the recovery code can read them."
+             : "Files, folder names, and version history in My Drive are encrypted on this Mac before upload. Your server cannot read your file names or contents.")
             .foregroundStyle(.secondary)
 
         if let space = model.cloud {
-            VStack(alignment: .leading, spacing: 6) {
-                LabeledContent("Suite", value: model.teamDrive != nil ? "Labyrinth Storage v3" : DriveSpaceVaultDescriptor.suiteName)
-                if let team = model.teamDrive {
-                    LabeledContent("Group Authority") {
-                        Text(team.groupDID)
-                            .font(.caption.monospaced())
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .textSelection(.enabled)
-                    }
-                }
-                LabeledContent("Space") {
-                    Text(space.spaceURI)
-                        .font(.caption.monospaced())
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                }
-                if let descriptor {
-                    LabeledContent("Salt fingerprint") {
-                        Text(String(descriptor.saltHex.prefix(16)) + "…")
-                            .font(.caption.monospaced())
-                            .textSelection(.enabled)
-                    }
-                }
-                LabeledContent("Keychain") {
-                    Text(hasStoredKeychainCode ? "Unlocked on this Mac" : "Locked on this Mac")
+            VStack(alignment: .leading, spacing: 8) {
+                LabeledContent("This Mac") {
+                    Text(hasStoredKeychainCode ? "Unlocked" : "Locked")
                         .foregroundStyle(hasStoredKeychainCode ? Color.green : Color.secondary)
                 }
+
+                DisclosureGroup("Technical details", isExpanded: $showTechnicalDetails) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        LabeledContent("Suite", value: model.teamDrive != nil ? "Labyrinth Storage v3" : DriveSpaceVaultDescriptor.suiteName)
+                        if let team = model.teamDrive {
+                            LabeledContent("Group Authority") {
+                                Text(team.groupDID)
+                                    .font(.caption.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        LabeledContent("Space") {
+                            Text(space.spaceURI)
+                                .font(.caption.monospaced())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+                        if let descriptor {
+                            LabeledContent("Salt fingerprint") {
+                                Text(String(descriptor.saltHex.prefix(16)) + "…")
+                                    .font(.caption.monospaced())
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                .foregroundStyle(.secondary)
             }
             .font(.callout)
             .padding(.vertical, 4)
@@ -231,7 +239,7 @@ struct DriveEncryptionSheet: View {
         }
 
         if model.teamDrive == nil {
-            Text("Shared copies created with Share a Copy are separate restricted Spaces and remain readable by their hosting server.")
+            Text("Shared copies created with Share a Copy are stored separately without end-to-end encryption and can be read by the server.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
@@ -353,9 +361,9 @@ struct DriveEncryptionSheet: View {
 
     @ViewBuilder
     private var upgradeView: some View {
-        Text("Encrypt your personal Space end-to-end using Labyrinth so your hosting server can only see ciphertext sizes and opaque record keys — never filenames, folder names, or file contents.")
+        Text("Encrypt My Drive on this Mac before files are uploaded so your server cannot read your file names, folder names, or file contents.")
 
-        Text("Important: Upgrading encrypts the new revision and all future edits. Earlier plaintext records that were already written to your Space may still remain on the server.")
+        Text("Important: Turning on encryption protects new and updated files going forward. Earlier unencrypted files already uploaded may still remain on the server.")
             .font(.callout)
             .foregroundStyle(.orange)
 

@@ -486,6 +486,12 @@ struct DriveComparisonCanvas: View {
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         }
+                        if let notice = DriveFinderUpdateNotice.resolve(hasAccount: model.account != nil, isEncrypted: model.isEncrypted) {
+                            Label(notice.message, systemImage: notice.systemImage)
+                                .font(.caption)
+                                .foregroundStyle(notice == .encrypted ? Color.green : Color.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         TextField("Filter by path", text: $finderFilter)
                             .textFieldStyle(.roundedBorder)
                             .controlSize(.small)

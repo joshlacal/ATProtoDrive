@@ -20,6 +20,8 @@ public struct ServerAndAccountView: View {
     @State private var actionFeedbackMessage: String?
     @State private var actionErrorMessage: String?
     @State private var copiedDID = false
+    @State private var showAdvancedProtocolChecks = false
+    @State private var showAdvancedPermissions = false
 
     /// Strictly closed list of actions exposed by this surface (verified by tests).
     nonisolated public static var exposedControlActions: [AccountControlAction] {
@@ -173,7 +175,7 @@ public struct ServerAndAccountView: View {
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
-                Text("Identity & Exact-DID Verification")
+                Text("Account & Identity")
                     .font(.headline)
 
                 Spacer()
@@ -184,7 +186,7 @@ public struct ServerAndAccountView: View {
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                 } else if isLoading {
-                    Text("Checking DID document…")
+                    Text("Checking account…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -227,7 +229,7 @@ public struct ServerAndAccountView: View {
 
             Divider()
 
-            keyValueRow(label: "Exact Account DID") {
+            keyValueRow(label: "Account DID") {
                 HStack(spacing: 6) {
                     Text(account.id)
                         .font(.system(.body, design: .monospaced))
@@ -270,13 +272,13 @@ public struct ServerAndAccountView: View {
 
                 Divider()
 
-                keyValueRow(label: "Identity Verification") {
+                keyValueRow(label: "Verification") {
                     if snapshot.status == .connected && snapshot.did == account.id {
-                        Text("Exact DID verified")
+                        Text("Verified")
                             .font(.body.weight(.medium))
                             .foregroundStyle(.green)
                     } else if snapshot.status == .connectedNoSpaces && snapshot.did == account.id {
-                        Text("Exact DID verified (No Spaces)")
+                        Text("Verified (Cloud Drive unavailable)")
                             .font(.body.weight(.medium))
                             .foregroundStyle(.orange)
                     } else if snapshot.status == .reconnecting {
@@ -319,28 +321,40 @@ public struct ServerAndAccountView: View {
         isLoading: Bool,
         isProbingAny: Bool
     ) -> some View {
+        let driveSupportText: String = {
+            if isLoading && snapshot == nil { return "Checking…" }
+            switch snapshot?.status {
+            case .connected:
+                return "Available"
+            case .connectedNoSpaces:
+                return "Not enabled on server"
+            case .reconnecting:
+                return "Reconnecting…"
+            case .needsAttention:
+                return "Needs attention"
+            case .disconnected:
+                return "Disconnected"
+            case nil:
+                return "Checking…"
+            }
+        }()
+        let driveSupportColor: Color = {
+            if isLoading && snapshot == nil { return .secondary }
+            return statusColor(snapshot?.status ?? .connected)
+        }()
+
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
-                Text("PDS & DID Document Probes")
+                Text("Server & Storage Status")
                     .font(.headline)
 
                 Spacer()
-
-                Button("Probe All") {
-                    Task {
-                        await statusModel.probeAll(for: account)
-                    }
-                }
-                .buttonStyle(.borderless)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(Color.accentColor)
-                .disabled(isProbingAny || isLoading)
             }
             .padding(.bottom, 8)
 
             Divider()
 
-            keyValueRow(label: "PDS Endpoint") {
+            keyValueRow(label: "Server") {
                 if let pdsURL = snapshot?.resolvedPDSURL {
                     Text(pdsURL.absoluteString)
                         .font(.system(.body, design: .monospaced))
@@ -356,31 +370,69 @@ public struct ServerAndAccountView: View {
 
             Divider()
 
-            keyValueRow(label: "Space Protocol Profile") {
-                HStack(spacing: 8) {
-                    Text(AccountDiagnosticsSnapshot.currentSpaceProtocolDisplayName)
-                    Text(snapshot?.spaceProtocolProfile ?? AccountDiagnosticsSnapshot.currentSpaceProtocolProfile)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                }
+            keyValueRow(label: "Cloud Drive Support") {
+                Text(driveSupportText)
+                    .font(.body.weight(.medium))
+                    .foregroundStyle(driveSupportColor)
             }
 
             Divider()
 
-            ForEach(AccountDiagnosticProbeTarget.allCases) { target in
-                diagnosticProbeRow(
-                    account: account,
-                    target: target,
-                    snapshot: snapshot,
-                    isLoading: isLoading
-                )
-                Divider()
-            }
+            DisclosureGroup("Advanced protocol checks", isExpanded: $showAdvancedProtocolChecks) {
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(alignment: .center, spacing: 12) {
+                        Text("DID Service & Key Probes")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.secondary)
 
-            Text("Permissioned Spaces are access-controlled repositories evaluated against your DID document and OAuth session.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .padding(.top, 8)
+                        Spacer()
+
+                        Button("Probe All") {
+                            Task {
+                                await statusModel.probeAll(for: account)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                        .disabled(isProbingAny || isLoading)
+                    }
+                    .padding(.vertical, 8)
+
+                    Divider()
+
+                    keyValueRow(label: "Space Protocol Profile") {
+                        HStack(spacing: 8) {
+                            Text(AccountDiagnosticsSnapshot.currentSpaceProtocolDisplayName)
+                            Text(snapshot?.spaceProtocolProfile ?? AccountDiagnosticsSnapshot.currentSpaceProtocolProfile)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Divider()
+
+                    ForEach(AccountDiagnosticProbeTarget.allCases) { target in
+                        diagnosticProbeRow(
+                            account: account,
+                            target: target,
+                            snapshot: snapshot,
+                            isLoading: isLoading
+                        )
+                        Divider()
+                    }
+
+                    Text("Permissioned Spaces are access-controlled repositories evaluated against your DID document and OAuth session.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 8)
+                }
+                .padding(.top, 4)
+            }
+            .font(.subheadline.weight(.medium))
+            .padding(.vertical, 10)
+
+            Divider()
         }
     }
 
@@ -397,15 +449,19 @@ public struct ServerAndAccountView: View {
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
-                Text("OAuth Session & Scope Diff")
+                Text("Session & Permissions")
                     .font(.headline)
 
                 Spacer()
 
-                Text("\(scopeDiff.matchedCount) matched · \(scopeDiff.missingCount) missing\(scopeDiff.extraCount > 0 ? " · \(scopeDiff.extraCount) extra" : "")")
-                    .font(.caption)
-                    .foregroundStyle(scopeDiff.hasMissingGrants ? Color.orange : Color.secondary)
-                    .monospacedDigit()
+                Text(
+                    scopeDiff.hasMissingGrants
+                        ? "\(scopeDiff.missingCount) missing"
+                        : "All active"
+                )
+                .font(.caption.weight(.medium))
+                .foregroundStyle(scopeDiff.hasMissingGrants ? Color.orange : Color.green)
+                .monospacedDigit()
 
                 if scopeDiff.hasMissingGrants {
                     Button {
@@ -422,21 +478,21 @@ public struct ServerAndAccountView: View {
                     .buttonStyle(.borderless)
                     .foregroundStyle(Color.accentColor)
                     .disabled(isAwaitingOAuth || isRemoving)
-                    .help("Re-authorize missing OAuth scopes for this account")
+                    .help("Re-authorize missing permissions for this account")
                 }
             }
             .padding(.bottom, 8)
 
             Divider()
 
-            keyValueRow(label: "OAuth Mode") {
+            keyValueRow(label: "Sign-In") {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(account.authMode == .cab ? "CAB Confidential" : "Public OAuth")
+                    Text(account.authMode == .cab ? "Confidential Sign-In" : "Standard Sign-In")
                         .font(.body.weight(.medium))
                     Text(
                         account.authMode == .cab
-                            ? "Client Assertion Backend (confidential OAuth client)"
-                            : "Native public OAuth client (PAR + PKCE + DPoP)"
+                            ? "Signed in through a confidential client session"
+                            : "Signed in directly from this Mac"
                     )
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -445,43 +501,52 @@ public struct ServerAndAccountView: View {
 
             Divider()
 
-            if !scopeDiff.grantedScopesReported {
-                HStack(spacing: 8) {
-                    Image(systemName: "info.circle")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text("Granted scopes were not reported by this OAuth mode. Requested scopes below are marked missing until verified via Re-Consent.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+            DisclosureGroup("Advanced permission details", isExpanded: $showAdvancedPermissions) {
+                VStack(alignment: .leading, spacing: 0) {
+                    if !scopeDiff.grantedScopesReported {
+                        HStack(spacing: 8) {
+                            Image(systemName: "info.circle")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text("Granted scopes were not reported by this sign-in session. Requested scopes below are marked missing until verified via Re-Consent.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
+                        .padding(.vertical, 6)
+
+                        Divider()
+                    }
+
+                    // Column headers for unified scope diff table
+                    HStack(spacing: 12) {
+                        Text("Scope")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("Requested")
+                            .frame(width: 72, alignment: .center)
+                        Text("Granted")
+                            .frame(width: 72, alignment: .center)
+                        Text("Status")
+                            .frame(width: 110, alignment: .trailing)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+
+                    Divider()
+
+                    ForEach(scopeDiff.entries) { entry in
+                        scopeDiffRow(entry: entry, account: account)
+                        Divider()
+                    }
                 }
-                .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
-                .padding(.vertical, 6)
-
-                Divider()
+                .padding(.top, 4)
             }
-
-            // Column headers for unified scope diff table
-            HStack(spacing: 12) {
-                Text("Scope")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Text("Requested")
-                    .frame(width: 72, alignment: .center)
-                Text("Granted")
-                    .frame(width: 72, alignment: .center)
-                Text("Status")
-                    .frame(width: 110, alignment: .trailing)
-            }
-            .font(.caption.weight(.medium))
-            .foregroundStyle(.secondary)
-            .padding(.vertical, 8)
+            .font(.subheadline.weight(.medium))
+            .padding(.vertical, 10)
 
             Divider()
-
-            ForEach(scopeDiff.entries) { entry in
-                scopeDiffRow(entry: entry, account: account)
-                Divider()
-            }
         }
     }
 
@@ -516,7 +581,7 @@ public struct ServerAndAccountView: View {
 
                     Divider()
 
-                    keyValueRow(label: "Exact Account DID") {
+                    keyValueRow(label: "Account DID") {
                         HStack(spacing: 6) {
                             Text(account.id)
                                 .font(.system(.body, design: .monospaced))
@@ -543,8 +608,8 @@ public struct ServerAndAccountView: View {
 
                     Divider()
 
-                    keyValueRow(label: "OAuth Mode") {
-                        Text(account.authMode == .cab ? "CAB Confidential" : "Public OAuth")
+                    keyValueRow(label: "Sign-In") {
+                        Text(account.authMode == .cab ? "Confidential Sign-In" : "Standard Sign-In")
                             .font(.body.weight(.medium))
                     }
 
