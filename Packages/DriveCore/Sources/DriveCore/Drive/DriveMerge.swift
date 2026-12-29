@@ -10,7 +10,7 @@ public struct DriveMerge: Sendable {
     /// `stored` holds items of `remote` as their storage has them. While a save is under way two may share a name,
     /// and showing one of them as "Notes (2)" is nobody's edit.
     public init(base: DriveCatalog, local: DriveCatalog, remote: DriveCatalog, stored: [UUID: DriveItem] = [:],
-         hasContents: (DriveVersion) -> Bool) throws {
+                hasContents: (DriveVersion) -> Bool) throws {
         guard remote.revision >= base.revision,
               remote.revision != base.revision || remote.items == base.items else { throw DriveError.offlineConflict }
         let deletedHere = Set(base.items.keys).subtracting(local.items.keys)
@@ -66,7 +66,7 @@ extension DriveCatalog {
     /// Edits to different items combine. Anything ambiguous throws `.offlineConflict`. Items whose folder is in
     /// `gone` move to the top of the drive, still in Trash if that is where they were.
     public static func combine(base: Self, local: Self, remote: Self, stored: [UUID: DriveItem] = [:], gone: Set<UUID> = [],
-                        returning: [DriveItem] = []) throws -> Self {
+                               returning: [DriveItem] = []) throws -> Self {
         var items = remote.items.filter { !gone.contains($0.key) }
         var edits = Set<UUID>()
         for (id, item) in local.items where !gone.contains(id) && base.items[id] != item {

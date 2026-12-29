@@ -38,8 +38,8 @@ public struct DriveVersionVector: Codable, Equatable, Hashable, Sendable {
 
     /// True when every entry in `self` is `<=` the corresponding entry in `other`.
     public func isIncludedIn(_ other: DriveVersionVector) -> Bool {
-        for (did, value) in counts {
-            if value > other[did] { return false }
+        for (did, value) in counts where value > other[did] {
+            return false
         }
         return true
     }
@@ -283,10 +283,8 @@ public enum DriveSharedMerger {
         var liveContentKeys = Set<String>()
         for item in result.items.values {
             for version in item.versions {
-                for ref in version.content {
-                    if (ref.repo ?? authorDID) == authorDID {
-                        liveContentKeys.insert(ref.key)
-                    }
+                for ref in version.content where (ref.repo ?? authorDID) == authorDID {
+                    liveContentKeys.insert(ref.key)
                 }
             }
         }

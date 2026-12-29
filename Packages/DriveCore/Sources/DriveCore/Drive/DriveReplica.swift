@@ -148,8 +148,8 @@ public actor DriveReplica: DriveBlockStorage {
         }
     }
 
-    public nonisolated let ownerKey: String
-    public nonisolated let account: String
+    nonisolated public let ownerKey: String
+    nonisolated public let account: String
     private let root: URL
     private let lockURL: URL
     private let syncLockURL: URL
@@ -157,8 +157,8 @@ public actor DriveReplica: DriveBlockStorage {
     private var metadata: URL { root.appendingPathComponent("state.json") }
     private var lists: URL { root.appending(path: "Lists", directoryHint: .isDirectory) }
     /// For `DriveV3StateFile` and `DriveV3Journal`. The sync lock covers both.
-    public nonisolated var stateFile: URL { root.appending(path: "server.json") }
-    public nonisolated var journalFile: URL { root.appending(path: "uploads.json") }
+    nonisolated public var stateFile: URL { root.appending(path: "server.json") }
+    nonisolated public var journalFile: URL { root.appending(path: "uploads.json") }
     private var unusedFile: URL { root.appending(path: "unused.json") }
     private var freedFile: URL { root.appending(path: "freed") }
     private static let day: TimeInterval = 24 * 60 * 60
@@ -586,7 +586,7 @@ public actor DriveReplica: DriveBlockStorage {
     public func holds(_ key: String) async -> Bool { await disk.holds(key) }
 
     public func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
-                progress: @escaping DriveProgress) async throws -> DriveCatalog {
+                       progress: @escaping DriveProgress) async throws -> DriveCatalog {
         guard try load().revision == before.revision else { throw DriveError.conflict }
         if try state()?.space == nil {
             try await storeContents(of: catalog, replacing: before, from: source, progress: progress)
@@ -669,8 +669,8 @@ public actor DriveReplica: DriveBlockStorage {
     /// unresolved per-item conflicts are persisted in replica state without discarding
     /// their local block data.
     public func sync(with remote: any DriveStorage, owner: String, enable: Bool = false,
-              downloadAllBlocks: Bool = true, waitForLock: Duration? = nil,
-              progress: @escaping DriveProgress = { _, _ in }) async throws -> Snapshot {
+                     downloadAllBlocks: Bool = true, waitForLock: Duration? = nil,
+                     progress: @escaping DriveProgress = { _, _ in }) async throws -> Snapshot {
         guard owner == account else { throw DriveError.accountChanged }
         let syncFD = try await lock(at: syncLockURL, wait: waitForLock)
         defer { close(syncFD) }
@@ -912,9 +912,9 @@ public actor DriveReplica: DriveBlockStorage {
 
     /// Resolve a single conflicting item without copying unaffected files into On My Mac.
     public func resolveConflict(_ id: UUID, resolution: DriveConflictResolution,
-                         with remote: any DriveStorage, owner: String,
-                         waitForLock: Duration? = nil,
-                         progress: @escaping DriveProgress = { _, _ in }) async throws -> Snapshot {
+                                with remote: any DriveStorage, owner: String,
+                                waitForLock: Duration? = nil,
+                                progress: @escaping DriveProgress = { _, _ in }) async throws -> Snapshot {
         try await resolveConflicts([id: resolution], with: remote, owner: owner,
                                    waitForLock: waitForLock, progress: progress)
     }
@@ -922,9 +922,9 @@ public actor DriveReplica: DriveBlockStorage {
     /// Resolve one or more conflicting items atomically, uploading any required local
     /// blocks for items kept locally or kept as sibling conflicted copies.
     public func resolveConflicts(_ resolutions: [UUID: DriveConflictResolution],
-                          with remote: any DriveStorage, owner: String,
-                          waitForLock: Duration? = nil,
-                          progress: @escaping DriveProgress = { _, _ in }) async throws -> Snapshot {
+                                 with remote: any DriveStorage, owner: String,
+                                 waitForLock: Duration? = nil,
+                                 progress: @escaping DriveProgress = { _, _ in }) async throws -> Snapshot {
         guard owner == account else { throw DriveError.accountChanged }
         let syncFD = try await lock(at: syncLockURL, wait: waitForLock)
         defer { close(syncFD) }
@@ -1154,8 +1154,8 @@ public actor DriveReplica: DriveBlockStorage {
     /// content the server also references. Never replace a pending local edit
     /// with a server version or change the sync baseline during this check.
     public func verifyOfflineFiles(with remote: any DriveStorage, owner: String,
-                            waitForLock: Duration? = nil,
-                            progress: DriveProgress = { _, _ in }) async throws -> Int {
+                                   waitForLock: Duration? = nil,
+                                   progress: DriveProgress = { _, _ in }) async throws -> Int {
         guard account == owner else { throw DriveError.accountChanged }
         let syncFD = try await lock(at: syncLockURL, wait: waitForLock)
         defer { close(syncFD) }
@@ -1318,8 +1318,8 @@ public actor DriveReplica: DriveBlockStorage {
     /// copy every remote file block intact into On My Mac. Files that were deleted for good before they were
     /// downloaded here can't be copied. They are named instead.
     public func preserveAndRefresh(with remote: any DriveStorage, owner: String, library: DiskDriveStorage,
-                            waitForLock: Duration? = nil,
-                            progress: @escaping DriveProgress = { _, _ in }) async throws -> Snapshot {
+                                   waitForLock: Duration? = nil,
+                                   progress: @escaping DriveProgress = { _, _ in }) async throws -> Snapshot {
         guard account == owner else { throw DriveError.accountChanged }
         let syncFD = try await lock(at: syncLockURL, wait: waitForLock)
         defer { close(syncFD) }

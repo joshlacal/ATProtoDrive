@@ -249,10 +249,8 @@ public enum AllowedAppsTokenValidator {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
 
-        for candidate in pieces {
-            if !URI.isValidURI(candidate) {
-                return .invalidURI(candidate)
-            }
+        for candidate in pieces where !URI.isValidURI(candidate) {
+            return .invalidURI(candidate)
         }
 
         var seen = Set<String>()

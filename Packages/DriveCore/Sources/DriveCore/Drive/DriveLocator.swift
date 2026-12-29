@@ -152,7 +152,7 @@ extension DriveLocator {
 extension DriveV3Storage {
     /// An account's v3 drive, whether or not it has been created yet.
     public static func personal(client: ATProtoClient, did: String, replica: DriveReplica,
-                         policy: DriveV3PacedHost.Policy) throws -> DriveV3Storage {
+                                policy: DriveV3PacedHost.Policy) throws -> DriveV3Storage {
         let space = try DriveLocator.v3Space(did), vaults = KeychainDriveVaultKeyStore()
         let host = try DriveV3PetrelHost(calls: DriveV3ClientCalls(client: client, did: did), owner: did, space: space)
         let store = DriveV3Store(space: space.uriString(), host: DriveV3PacedHost(host, policy: policy),

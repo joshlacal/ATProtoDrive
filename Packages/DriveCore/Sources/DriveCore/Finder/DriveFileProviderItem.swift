@@ -27,7 +27,7 @@ public final class DriveRootFileProviderItem: NSObject, NSFileProviderItem, @unc
         NSFileProviderItemVersion(contentVersion: Data("root".utf8), metadataVersion: Data("root".utf8))
     }
 
-    public override init() {
+    override public init() {
         super.init()
     }
 }
@@ -44,7 +44,7 @@ public final class DriveTrashFileProviderItem: NSObject, NSFileProviderItem, @un
         NSFileProviderItemVersion(contentVersion: Data("trash".utf8), metadataVersion: Data("trash".utf8))
     }
 
-    public override init() {
+    override public init() {
         super.init()
     }
 }

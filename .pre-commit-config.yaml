@@ -61,7 +61,8 @@ repos:
           fi
           exec swiftlint lint --strict --config .swiftlint.yml --baseline .swiftlint-baseline.json -- "$@"
           ' --
-        files: ^(ATProtoDrive|ATProtoDriveFileProvider|ATProtoDriveSyncAgent|ATProtoDriveTests|Integration)/.*\.swift$
+        files: ^(ATProtoDrive|ATProtoDriveFileProvider|ATProtoDriveSyncAgent|ATProtoDriveTests|Integration|Packages)/.*\.swift$
+        exclude: (^|/)\.build/
         types: [swift]
 
       - id: swift-format
@@ -83,7 +84,8 @@ repos:
             exit 0
           fi
           ' --
-        files: ^(ATProtoDrive|ATProtoDriveFileProvider|ATProtoDriveSyncAgent|ATProtoDriveTests|Integration)/.*\.swift$
+        files: ^(ATProtoDrive|ATProtoDriveFileProvider|ATProtoDriveSyncAgent|ATProtoDriveTests|Integration|Packages)/.*\.swift$
+        exclude: (^|/)\.build/
         types: [swift]
 
       - id: cargo-clippy

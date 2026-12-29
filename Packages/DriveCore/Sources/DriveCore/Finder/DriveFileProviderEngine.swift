@@ -47,9 +47,9 @@ public actor DriveFileProviderEngine {
             self.parentItemIdentifier = item.parentItemIdentifier
             self.filename = item.filename
             self.contentType = item.contentType
-            self.creationDate = (item.creationDate ?? nil)
-            self.contentModificationDate = (item.contentModificationDate ?? nil)
-            self.symlinkTargetPath = (item.symlinkTargetPath ?? nil)
+            self.creationDate = item.creationDate.flatMap { $0 }
+            self.contentModificationDate = item.contentModificationDate.flatMap { $0 }
+            self.symlinkTargetPath = item.symlinkTargetPath.flatMap { $0 }
         }
     }
 
@@ -814,7 +814,7 @@ public actor DriveFileProviderEngine {
         return FetchedFile(url: tempURL, item: fpItem)
     }
 
-    private nonisolated func fetchSingleBlock(
+    nonisolated private func fetchSingleBlock(
         index: Int,
         block: DriveBlock,
         backend: Backend,
@@ -1317,7 +1317,7 @@ public actor DriveFileProviderEngine {
         return Self.renderThumbnail(from: fetched.url, requestedSize: requestedSize)
     }
 
-    private nonisolated static func renderThumbnail(from url: URL, requestedSize: CGSize) -> Data? {
+    nonisolated private static func renderThumbnail(from url: URL, requestedSize: CGSize) -> Data? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             return nil
         }
@@ -1342,7 +1342,7 @@ public actor DriveFileProviderEngine {
 
     /// Fetches thumbnails for `itemIdentifiers` with bounded concurrency, invoking
     /// `onThumbnail` on each completion and honoring `Task` cancellation cleanly.
-    public nonisolated func fetchThumbnails(
+    nonisolated public func fetchThumbnails(
         for itemIdentifiers: [NSFileProviderItemIdentifier],
         requestedSize size: CGSize,
         maxConcurrency: Int = DriveFileProviderEngine.maxConcurrentThumbnails,

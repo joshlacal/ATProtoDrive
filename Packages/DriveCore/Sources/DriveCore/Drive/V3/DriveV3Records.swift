@@ -40,7 +40,7 @@ public struct DriveV3Item: Codable, Hashable, Identifiable, Sendable {
     public var starred: Bool
     public var trashedAt: Date?
     public var versions: [DriveV3Version]
-    public var sharedMount: DriveSharedMount? = nil
+    public var sharedMount: DriveSharedMount?
 
     public init(
         id: UUID,
@@ -289,7 +289,7 @@ public enum DriveV3Codec {
     public static func head(_ record: ATProtocolUnknown, key: String, _ keys: DriveV3Keys) throws -> DriveV3Head {
         let head = try decode(DriveV3Head.self, open(record, .head, key: key, keys).plain)
         guard (1...maximumSequence).contains(head.sequence), headKey(head.sequence) == key,
-              head.count >= 0, head.digest.count == 32, head.history.isValid else { throw DriveError.invalidData }
+              (0...).contains(head.count), head.digest.count == 32, head.history.isValid else { throw DriveError.invalidData }
         return head
     }
 

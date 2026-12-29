@@ -159,7 +159,7 @@ public actor DriveAuthClientCache<Value: Sendable> {
     /// Runs `operation` off-actor with a cached value for `did`. If `operation` fails
     /// with an auth or account-change error, coordinates a single rebuild under the
     /// cross-process auth lock and retries `operation` once.
-    public nonisolated func withValue<T: Sendable>(
+    nonisolated public func withValue<T: Sendable>(
         for did: String,
         lockURL: URL? = nil,
         lockTimeout: Duration = .seconds(15),

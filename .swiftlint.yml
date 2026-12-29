@@ -4,9 +4,11 @@ included:
   - ATProtoDriveSyncAgent
   - ATProtoDriveTests
   - Integration
+  - Packages
 
 excluded:
   - .build
+  - "**/.build"
   - DerivedData
   - DriveLabyrinth
   - build

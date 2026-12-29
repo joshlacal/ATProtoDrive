@@ -269,7 +269,7 @@ public actor DriveDomainStateStore {
         return Set(state.finderHiddenTrash.keys)
     }
 
-    public nonisolated func isHidden(item: DriveItem, hiddenIDs: Set<UUID>, in catalog: DriveCatalog) -> Bool {
+    nonisolated public func isHidden(item: DriveItem, hiddenIDs: Set<UUID>, in catalog: DriveCatalog) -> Bool {
         guard !hiddenIDs.isEmpty else { return false }
         if hiddenIDs.contains(item.id) { return true }
         return catalog.ancestors(of: item).contains { hiddenIDs.contains($0.id) }

@@ -152,7 +152,8 @@ public enum DriveSpaceCipher {
         var bytes = [UInt8](repeating: 0, count: 49)
         defer { bytes.withUnsafeMutableBufferPointer { atd_labyrinth_clear($0.baseAddress, $0.count) } }
         guard atd_labyrinth_generate(&bytes, 49) == 49 else { throw DriveError.invalidCode }
-        return String(decoding: bytes, as: UTF8.self)
+        guard let code = String(bytes: bytes, encoding: .utf8) else { throw DriveError.invalidCode }
+        return code
     }
 
     public static func generateSalt() throws -> Data {
@@ -308,7 +309,8 @@ public enum DriveSpaceCipher {
                 )
             }
             guard written == 64 else { throw DriveError.invalidCode }
-            return String(decoding: out, as: UTF8.self)
+            guard let rkey = String(bytes: out, encoding: .utf8) else { throw DriveError.invalidCode }
+            return rkey
         }
 
         private func aead(open: Bool, aad: Data, input: Data) throws -> Data {
@@ -640,7 +642,8 @@ public enum DriveSpaceCipher {
             }
         }
         guard written == 64 else { throw DriveError.invalidCode }
-        return String(decoding: out, as: UTF8.self)
+        guard let rkey = String(bytes: out, encoding: .utf8) else { throw DriveError.invalidCode }
+        return rkey
     }
 
     private static func aead(

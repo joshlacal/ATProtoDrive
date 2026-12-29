@@ -207,7 +207,7 @@ public struct DriveItem: Codable, Hashable, Identifiable, Sendable {
     public var sharedMount: DriveSharedMount?
 
     public init(id: UUID = UUID(), parent: UUID? = nil, name: String, kind: Kind,
-         date: Date = Date(), versions: [DriveVersion] = [], sharedMount: DriveSharedMount? = nil) {
+                date: Date = Date(), versions: [DriveVersion] = [], sharedMount: DriveSharedMount? = nil) {
         self.id = id
         self.parent = parent
         self.name = name
@@ -1187,10 +1187,8 @@ public struct DriveCatalogDelta: Equatable, Sendable {
 
     public func canApply(reversing: Bool, onto catalog: DriveCatalog) -> Bool {
         let expectedCurrent = reversing ? after : before
-        for (id, expectedItem) in expectedCurrent {
-            if catalog.items[id] != expectedItem {
-                return false
-            }
+        for (id, expectedItem) in expectedCurrent where catalog.items[id] != expectedItem {
+            return false
         }
         return true
     }

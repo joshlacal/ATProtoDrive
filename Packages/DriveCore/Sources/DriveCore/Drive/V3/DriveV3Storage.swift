@@ -22,8 +22,8 @@ public actor DriveV3Storage: DriveCloudStorage {
     private static let bytesAtOnce = 600_000
     private static let keptContents = 4
 
-    public nonisolated let spaceURI: String
-    public nonisolated var v3Space: String? { spaceURI }
+    nonisolated public let spaceURI: String
+    nonisolated public var v3Space: String? { spaceURI }
 
     public let store: DriveV3Store
     private let vaultStore: any DriveVaultKeyStore
@@ -80,7 +80,7 @@ public actor DriveV3Storage: DriveCloudStorage {
         try known?.remove()
     }
 
-    public nonisolated func invalidateUnlockedCache() {
+    nonisolated public func invalidateUnlockedCache() {
         Task { await self.evictUnlockedMemory() }
     }
 
@@ -167,7 +167,7 @@ public actor DriveV3Storage: DriveCloudStorage {
     /// Folders and small changes go first, then new files a few at a time, then deletions. Whatever was saved
     /// before an interruption is whole, and stays.
     public func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
-                progress: @escaping DriveProgress) async throws -> DriveCatalog {
+                       progress: @escaping DriveProgress) async throws -> DriveCatalog {
         try catalog.validate()
         var state = try await latest()
         if state.sequence < before.revision { state = try await current() }
@@ -269,7 +269,8 @@ public actor DriveV3Storage: DriveCloudStorage {
         for part in parts {
             var digits = part.key.utf8.makeIterator()
             while let high = digits.next(), let low = digits.next() {
-                guard let byte = UInt8(String(decoding: [high, low], as: UTF8.self), radix: 16) else { throw DriveError.invalidBlock }
+                guard let hex = String(bytes: [high, low], encoding: .utf8),
+                      let byte = UInt8(hex, radix: 16) else { throw DriveError.invalidBlock }
                 bytes.append(byte)
             }
         }

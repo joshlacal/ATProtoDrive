@@ -57,9 +57,9 @@ public struct TeamDriveMetadata: Codable, Hashable, Identifiable, Sendable {
 ///   `DriveV3Store` / Labyrinth before leaving the Mac; keys and recovery codes stay local to
 ///   `KeychainDriveVaultKeyStore`.
 public actor TeamDriveStorage: DriveCloudStorage {
-    public nonisolated let spaceURI: String
-    public nonisolated let groupDID: String
-    public nonisolated var v3Space: String? { spaceURI }
+    nonisolated public let spaceURI: String
+    nonisolated public let groupDID: String
+    nonisolated public var v3Space: String? { spaceURI }
 
     public let store: DriveV3Store
     public let v3Storage: DriveV3Storage
@@ -153,7 +153,7 @@ public actor TeamDriveStorage: DriveCloudStorage {
         try await v3Storage.lockLocally()
     }
 
-    public nonisolated func invalidateUnlockedCache() {
+    nonisolated public func invalidateUnlockedCache() {
         v3Storage.invalidateUnlockedCache()
     }
 
