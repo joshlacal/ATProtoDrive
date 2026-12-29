@@ -201,4 +201,66 @@ struct LabyrinthVaultCeremonyTests {
         #expect(fileExcluded == true)
         #expect(finalParentMode == initialParentMode)
     }
+
+    @Test func teamDriveCreationCeremonyParsesGatesChallengeExportsCardAndHandsOffCanonicalV2Code() throws {
+        let generated = try DriveSpaceCipher.generateRecoveryCode()
+        #expect(generated.utf8.count == 49)
+
+        let prepared = try #require(CreateTeamDriveSheet.prepareRecoveryCeremony(from: generated))
+        #expect(prepared.code.isValid)
+        #expect(prepared.code.canonicalV2Code == generated)
+        #expect(prepared.code.canonicalV2Code.utf8.count == 49)
+        #expect(CreateTeamDriveSheet.prepareRecoveryCeremony(from: "not-a-valid-code") == nil)
+
+        // Planned Team Drive space URI updates dynamically when groupDID or skey changes,
+        // and returns nil for invalid DIDs or empty skeys.
+        let initialSpaceURI = try #require(
+            CreateTeamDriveSheet.plannedTeamDriveSpaceURI(
+                groupDID: " did:plc:teamgroup1 ",
+                skey: " eng-docs "
+            )
+        )
+        #expect(initialSpaceURI == "at:space/did:plc:teamgroup1/\(DriveV3GroupHost.teamDriveSpaceType)/eng-docs")
+
+        let updatedSpaceURI = try #require(
+            CreateTeamDriveSheet.plannedTeamDriveSpaceURI(
+                groupDID: "did:plc:teamgroup2",
+                skey: "design-assets"
+            )
+        )
+        #expect(updatedSpaceURI == "at:space/did:plc:teamgroup2/\(DriveV3GroupHost.teamDriveSpaceType)/design-assets")
+        #expect(CreateTeamDriveSheet.plannedTeamDriveSpaceURI(groupDID: "invalid", skey: "eng-docs") == nil)
+        #expect(CreateTeamDriveSheet.plannedTeamDriveSpaceURI(groupDID: "did:plc:teamgroup1", skey: "   ") == nil)
+
+        // Two-segment challenge requires both prompted groups to match.
+        let challenge = prepared.challenge
+        let firstExpected = prepared.code.segment(at: challenge.firstIndex)
+        let secondExpected = prepared.code.segment(at: challenge.secondIndex)
+        #expect(!challenge.isSatisfied(first: "", second: ""))
+        #expect(!challenge.isSatisfied(first: firstExpected, second: ""))
+        #expect(!challenge.isSatisfied(first: "", second: secondExpected))
+        #expect(challenge.isSatisfied(first: firstExpected.lowercased(), second: secondExpected.lowercased()))
+
+        // Exported recovery card reflects the current Team Drive space URI and round-trips to the same code.
+        let cardText = LabyrinthRecoveryCode.formatRecoveryCardText(
+            code: prepared.code,
+            accountHandle: "alice.bsky.social",
+            spaceURI: updatedSpaceURI
+        )
+        #expect(cardText.contains("alice.bsky.social"))
+        #expect(cardText.contains(updatedSpaceURI))
+        let extracted = try #require(LabyrinthRecoveryCode.extract(fromFileContents: cardText))
+        #expect(extracted == prepared.code)
+
+        // Canonical v2 code hands off cleanly into DriveSpaceCipher for the Team Drive space.
+        let descriptor = try DriveSpaceCipher.makeDescriptor(
+            spaceURI: updatedSpaceURI,
+            recoveryCode: prepared.code.canonicalV2Code
+        )
+        try DriveSpaceCipher.verify(
+            descriptor: descriptor,
+            spaceURI: updatedSpaceURI,
+            recoveryCode: extracted.canonicalV2Code
+        )
+    }
 }

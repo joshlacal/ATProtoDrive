@@ -1434,6 +1434,9 @@ struct ForeignRepoArchiveLimitTests {
             ("DriveArchiveSheet", { code, pb, sched in
                 DriveArchiveSheet.copyRecoveryCode(code, pasteboard: pb, schedule: sched)
             }),
+            ("LabyrinthRecoveryCardView", { code, pb, sched in
+                LabyrinthRecoveryCardView.copyRecoveryCode(code, pasteboard: pb, schedule: sched)
+            }),
         ]
 
         for (_, copyAction) in copyFlows {

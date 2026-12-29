@@ -610,6 +610,7 @@ private struct LabyrinthVaultInlineContent: View {
     @State private var descriptor: DriveSpaceVaultDescriptor?
     @State private var hasStoredKeychainCode = false
     @State private var revealedCode: String?
+    @State private var copyFeedback = DriveCodeCopyFeedback()
     @State private var showingVerify = false
     @State private var verifyCode = LabyrinthRecoveryCode()
     @State private var verifyValidationMessage: String?
@@ -749,20 +750,34 @@ private struct LabyrinthVaultInlineContent: View {
                         RoundedRectangle(cornerRadius: 6)
                             .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
                     )
-                    .textSelection(.enabled)
                     .privacySensitive()
                 HStack(spacing: 8) {
-                    Button("Copy Code", systemImage: "doc.on.doc") {
-                        _ = DriveEncryptionSheet.copyRecoveryCode(displayCode)
+                    Button(
+                        copyFeedback.generation == nil ? "Copy Code" : "Copied",
+                        systemImage: copyFeedback.generation == nil ? "doc.on.doc" : "checkmark"
+                    ) {
+                        let generation = DriveEncryptionSheet.copyRecoveryCode(displayCode)
+                        copyFeedback.record(generation)
+                    }
+                    .task(id: copyFeedback.generation) {
+                        guard let generation = copyFeedback.generation else { return }
+                        while copyFeedback.generation == generation {
+                            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                            copyFeedback.refresh(observing: generation, current: NSPasteboard.general.changeCount)
+                        }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     Button("Hide Code") {
                         self.revealedCode = nil
+                        self.copyFeedback = DriveCodeCopyFeedback()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
+                Text("Drive clears the copied code from the clipboard after \(DriveCodeCopyFeedback.lifetime) seconds.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         } else {
             vaultActionButtons
@@ -1043,6 +1058,7 @@ private struct LabyrinthVaultInlineContent: View {
 
     private func clearAllTransientBuffers() {
         revealedCode = nil
+        copyFeedback = DriveCodeCopyFeedback()
         showingVerify = false
         confirmingLock = false
         hasPendingEdits = false

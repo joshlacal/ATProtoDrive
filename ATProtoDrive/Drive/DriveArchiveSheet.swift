@@ -571,7 +571,7 @@ struct DriveArchiveSheet: View {
             }
             Group {
                 if showCode {
-                    Text(code).textSelection(.enabled)
+                    Text(code)
                 } else {
                     Text(String(repeating: "•••• ", count: 10))
                         .textSelection(.disabled)

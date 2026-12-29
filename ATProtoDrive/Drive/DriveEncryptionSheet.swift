@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct DriveEncryptionSheet: View {
@@ -11,6 +12,7 @@ struct DriveEncryptionSheet: View {
     @State private var descriptor: DriveSpaceVaultDescriptor?
     @State private var hasStoredKeychainCode = false
     @State private var revealedCode: String?
+    @State private var copyFeedback = DriveCodeCopyFeedback()
     @State private var showingVerify = false
     @State private var verifyCode = LabyrinthRecoveryCode()
     @State private var verifyValidationMessage: String?
@@ -141,6 +143,7 @@ struct DriveEncryptionSheet: View {
 
     private func clearAllTransientBuffers() {
         revealedCode = nil
+        copyFeedback = DriveCodeCopyFeedback()
         showingVerify = false
         verifyCode.clear()
         verifyValidationMessage = nil
@@ -252,16 +255,30 @@ struct DriveEncryptionSheet: View {
                         RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
                             .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
                     )
-                    .textSelection(.enabled)
                     .privacySensitive()
                 HStack {
-                    Button("Copy Code", systemImage: "doc.on.doc") {
-                        _ = Self.copyRecoveryCode(displayCode)
+                    Button(
+                        copyFeedback.generation == nil ? "Copy Code" : "Copied",
+                        systemImage: copyFeedback.generation == nil ? "doc.on.doc" : "checkmark"
+                    ) {
+                        let generation = Self.copyRecoveryCode(displayCode)
+                        copyFeedback.record(generation)
+                    }
+                    .task(id: copyFeedback.generation) {
+                        guard let generation = copyFeedback.generation else { return }
+                        while copyFeedback.generation == generation {
+                            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                            copyFeedback.refresh(observing: generation, current: NSPasteboard.general.changeCount)
+                        }
                     }
                     Button("Hide Code") {
                         self.revealedCode = nil
+                        self.copyFeedback = DriveCodeCopyFeedback()
                     }
                 }
+                Text("Drive clears the copied code from the clipboard after \(DriveCodeCopyFeedback.lifetime) seconds.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         } else {
             HStack(spacing: 10) {

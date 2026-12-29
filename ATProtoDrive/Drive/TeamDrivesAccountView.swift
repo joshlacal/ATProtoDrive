@@ -369,8 +369,11 @@ struct CreateTeamDriveSheet: View {
     @State private var skey = UUID().uuidString.lowercased()
     @State private var roleDrafts = TeamDriveRoleGrantDraft.defaultDrafts
     @State private var unlisted = true
-    @State private var recoveryCode: String?
-    @State private var confirmedSaved = false
+    @State private var pendingCode: LabyrinthRecoveryCode?
+    @State private var pendingChallenge: LabyrinthRecoveryVerificationChallenge?
+    @State private var pendingFirstAnswer = ""
+    @State private var pendingSecondAnswer = ""
+    @State private var pendingHasRecordedCard = false
     @State private var isCreating = false
     @State private var error: String?
 
@@ -393,13 +396,38 @@ struct CreateTeamDriveSheet: View {
         (try? TeamDriveRoleGrantDraft.validatedGrants(from: roleDrafts)) != nil
     }
 
+    private var plannedSpaceURI: String? {
+        Self.plannedTeamDriveSpaceURI(groupDID: selectedGroupDID, skey: skey)
+    }
+
     private var canSubmit: Bool {
-        !isCreating
+        guard let pendingChallenge, pendingCode != nil else { return false }
+        return !isCreating
             && selectedGroupDID.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("did:")
             && !skey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && hasValidRoles
-            && recoveryCode != nil
-            && confirmedSaved
+            && pendingHasRecordedCard
+            && pendingChallenge.isSatisfied(first: pendingFirstAnswer, second: pendingSecondAnswer)
+    }
+
+    nonisolated static func plannedTeamDriveSpaceURI(groupDID: String, skey: String) -> String? {
+        let trimmedDID = groupDID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedKey = skey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedDID.hasPrefix("did:"), !trimmedKey.isEmpty else { return nil }
+        return try? SpaceRef(
+            spaceDID: trimmedDID,
+            spaceType: DriveV3GroupHost.teamDriveSpaceType,
+            skey: trimmedKey
+        ).uriString()
+    }
+
+    nonisolated static func prepareRecoveryCeremony(
+        from raw: String
+    ) -> (code: LabyrinthRecoveryCode, challenge: LabyrinthRecoveryVerificationChallenge)? {
+        guard let parsed = LabyrinthRecoveryCode.parse(raw),
+              let challenge = LabyrinthRecoveryVerificationChallenge(code: parsed)
+        else { return nil }
+        return (parsed, challenge)
     }
 
     var body: some View {
@@ -413,99 +441,111 @@ struct CreateTeamDriveSheet: View {
 
             Divider()
 
-            Form {
-                if !model.groups.isEmpty {
-                    Picker("Atmosphere Group", selection: $selectedGroupDID) {
-                        ForEach(model.groups) { group in
-                            Text("\(group.displayName) (\(group.did))").tag(group.did)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    Form {
+                        if !model.groups.isEmpty {
+                            Picker("Atmosphere Group", selection: $selectedGroupDID) {
+                                ForEach(model.groups) { group in
+                                    Text("\(group.displayName) (\(group.did))").tag(group.did)
+                                }
+                                if !model.groups.contains(where: { $0.did == account.id }) {
+                                    Text("Current Account (\(account.id))").tag(account.id)
+                                }
+                            }
+                        } else {
+                            TextField("Group Authority DID", text: $selectedGroupDID)
+                                .font(.body.monospaced())
                         }
-                        if !model.groups.contains(where: { $0.did == account.id }) {
-                            Text("Current Account (\(account.id))").tag(account.id)
+
+                        TextField("Display Name", text: $driveName, prompt: Text("Engineering Docs"))
+                        TextField("Space Key (skey)", text: $skey)
+                            .font(.body.monospaced())
+                        Toggle("Unlisted Space", isOn: $unlisted)
+                    }
+                    .formStyle(.columns)
+
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("Role Grants (org.atgrp.policy)")
+                                .font(.headline)
+                            Spacer()
+                            Button("Add Role", systemImage: "plus") {
+                                roleDrafts.append(TeamDriveRoleGrantDraft(role: "", read: true, write: false))
+                            }
+                            .controlSize(.small)
+                        }
+
+                        ForEach($roleDrafts) { $draft in
+                            HStack(spacing: 10) {
+                                TextField("Role name", text: $draft.role)
+                                    .textFieldStyle(.roundedBorder)
+                                Toggle("Read", isOn: $draft.read)
+                                    .toggleStyle(.checkbox)
+                                Toggle("Write", isOn: $draft.write)
+                                    .toggleStyle(.checkbox)
+                                Button("Remove", systemImage: "minus.circle") {
+                                    roleDrafts.removeAll { $0.id == draft.id }
+                                }
+                                .labelStyle(.iconOnly)
+                                .buttonStyle(.borderless)
+                                .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        if !hasValidRoles {
+                            Label("Add at least one unique role with Read or Write access. Empty role lists are rejected.", systemImage: "exclamationmark.triangle")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
                         }
                     }
-                } else {
-                    TextField("Group Authority DID", text: $selectedGroupDID)
-                        .font(.body.monospaced())
-                }
 
-                TextField("Display Name", text: $driveName, prompt: Text("Engineering Docs"))
-                TextField("Space Key (skey)", text: $skey)
-                    .font(.body.monospaced())
-                Toggle("Unlisted Space", isOn: $unlisted)
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("Labyrinth Encryption Vault", systemImage: "lock.shield.fill")
+                            .font(.headline)
+                        if let pendingCode, let pendingChallenge {
+                            Text("Save this 40-character recovery code and share it with authorized team members through a separate secure channel. It is never uploaded to the group host.")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            LabyrinthRecoveryCardView(
+                                code: pendingCode,
+                                challenge: pendingChallenge,
+                                accountHandle: account.handle,
+                                spaceURI: plannedSpaceURI,
+                                firstAnswer: $pendingFirstAnswer,
+                                secondAnswer: $pendingSecondAnswer,
+                                hasRecordedCard: $pendingHasRecordedCard,
+                                disabled: isCreating
+                            )
+                        } else {
+                            Button("Generate Labyrinth Recovery Code…") {
+                                do {
+                                    let raw = try DriveSpaceCipher.generateRecoveryCode()
+                                    guard let prepared = Self.prepareRecoveryCeremony(from: raw) else {
+                                        self.error = DriveBrowser.describe(DriveError.invalidCode)
+                                        return
+                                    }
+                                    pendingCode = prepared.code
+                                    pendingChallenge = prepared.challenge
+                                    pendingFirstAnswer = ""
+                                    pendingSecondAnswer = ""
+                                    pendingHasRecordedCard = false
+                                    error = nil
+                                } catch {
+                                    self.error = DriveBrowser.describe(error)
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.trailing, 2)
             }
-            .formStyle(.columns)
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Role Grants (org.atgrp.policy)")
-                        .font(.headline)
-                    Spacer()
-                    Button("Add Role", systemImage: "plus") {
-                        roleDrafts.append(TeamDriveRoleGrantDraft(role: "", read: true, write: false))
-                    }
-                    .controlSize(.small)
-                }
-
-                ForEach($roleDrafts) { $draft in
-                    HStack(spacing: 10) {
-                        TextField("Role name", text: $draft.role)
-                            .textFieldStyle(.roundedBorder)
-                        Toggle("Read", isOn: $draft.read)
-                            .toggleStyle(.checkbox)
-                        Toggle("Write", isOn: $draft.write)
-                            .toggleStyle(.checkbox)
-                        Button("Remove", systemImage: "minus.circle") {
-                            roleDrafts.removeAll { $0.id == draft.id }
-                        }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
-                        .foregroundStyle(.secondary)
-                    }
-                }
-
-                if !hasValidRoles {
-                    Label("Add at least one unique role with Read or Write access. Empty role lists are rejected.", systemImage: "exclamationmark.triangle")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-            }
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 8) {
-                Label("Labyrinth Encryption Vault", systemImage: "lock.shield.fill")
-                    .font(.headline)
-                if let recoveryCode {
-                    Text("Save this 40-character recovery code and share it with authorized team members through a separate secure channel. It is never uploaded to the group host.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    Text(recoveryCode)
-                        .font(.body.monospaced())
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 8))
-                        .textSelection(.enabled)
-                    HStack {
-                        Button("Copy Code", systemImage: "doc.on.doc") {
-                            _ = DriveWorkspace.copyRecoveryCode(recoveryCode)
-                        }
-                        Spacer()
-                    }
-                    Toggle("I have saved this 40-character Labyrinth recovery code", isOn: $confirmedSaved)
-                } else {
-                    Button("Generate Labyrinth Recovery Code…") {
-                        do {
-                            recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
-                            confirmedSaved = false
-                            error = nil
-                        } catch {
-                            self.error = DriveBrowser.describe(error)
-                        }
-                    }
-                }
-            }
+            .scrollBounceBehavior(.basedOnSize)
 
             if let error {
                 Text(error)
@@ -533,12 +573,26 @@ struct CreateTeamDriveSheet: View {
         }
         .padding(22)
         .frame(width: 540)
+        .frame(
+            minHeight: pendingCode != nil ? 620 : 480,
+            idealHeight: pendingCode != nil ? 680 : 520,
+            maxHeight: 760
+        )
         .interactiveDismissDisabled(isCreating)
-        .onDisappear { recoveryCode = nil }
+        .onDisappear { clearPendingRecoveryBuffers() }
+    }
+
+    private func clearPendingRecoveryBuffers() {
+        pendingCode = nil
+        pendingChallenge = nil
+        pendingFirstAnswer = ""
+        pendingSecondAnswer = ""
+        pendingHasRecordedCard = false
     }
 
     private func createDrive() {
-        guard let recoveryCode else { return }
+        guard let pendingCode else { return }
+        let canonicalCode = pendingCode.canonicalV2Code
         isCreating = true
         error = nil
         let targetDID = selectedGroupDID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -554,7 +608,7 @@ struct CreateTeamDriveSheet: View {
                     skey: skey,
                     drafts: roleDrafts,
                     unlisted: unlisted,
-                    recoveryCode: recoveryCode,
+                    recoveryCode: canonicalCode,
                     account: account
                 )
                 isCreating = false

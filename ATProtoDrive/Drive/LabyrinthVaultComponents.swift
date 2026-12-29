@@ -363,7 +363,6 @@ struct LabyrinthRecoveryCardView: View {
                             Text(code.segment(at: index))
                                 .font(.system(.callout, design: .monospaced).weight(.semibold))
                                 .monospacedDigit()
-                                .textSelection(.enabled)
                         }
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 7)
