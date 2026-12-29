@@ -1548,7 +1548,7 @@ private struct SideBySideDiffPane: View {
         state = .binary(leftImage: resolvedLeft, rightImage: resolvedRight)
     }
 
-    private nonisolated static func loadThumbnail(
+    nonisolated private static func loadThumbnail(
         version: DriveVersion?,
         fileExtension: String,
         from readable: (any DriveReadable)?,

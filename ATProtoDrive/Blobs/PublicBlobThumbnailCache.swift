@@ -176,7 +176,7 @@ public actor PublicBlobThumbnailCache {
         return InFlightEntry(id: entryID, task: workTask)
     }
 
-    private nonisolated static func fetchAndDecodeThumbnail(
+    nonisolated private static func fetchAndDecodeThumbnail(
         locator: BlobLocator,
         maxBytes: Int,
         maxSide: Int,
