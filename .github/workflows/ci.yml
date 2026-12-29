@@ -1,0 +1,206 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    # Daily RustSec advisory and dependency-policy check.
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  security-and-rust:
+    name: Linux Security, Rust & Script Checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout ATProtoDrive
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify dependency pins and provenance
+        run: |
+          set -euo pipefail
+          python3 script/verify_dependency_pins.py
+          python3 script/test_verify_dependency_pins.py
+
+      - name: Lint shell/Python scripts and verify no ungated XCTest in sources
+        run: |
+          set -euo pipefail
+          bash -n \
+            script/build_labyrinth.sh \
+            script/build_and_run.sh \
+            script/test_swan.sh \
+            script/verify_release_no_xctest.sh
+          shellcheck -S error \
+            script/build_labyrinth.sh \
+            script/build_and_run.sh \
+            script/test_swan.sh \
+            script/verify_release_no_xctest.sh
+          python3 -m py_compile \
+            script/test_recovery.py \
+            script/package_recovery.py \
+            script/verify_dependency_pins.py \
+            script/test_verify_dependency_pins.py
+          if command -v ruff >/dev/null 2>&1; then
+            ruff check --select=E,F,W --ignore=E501 \
+              script/test_recovery.py \
+              script/package_recovery.py \
+              script/verify_dependency_pins.py \
+              script/test_verify_dependency_pins.py
+          else
+            pipx run ruff check --select=E,F,W --ignore=E501 \
+              script/test_recovery.py \
+              script/package_recovery.py \
+              script/verify_dependency_pins.py \
+              script/test_verify_dependency_pins.py
+          fi
+          ./script/verify_release_no_xctest.sh
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Verify Rust >= 1.89
+        run: |
+          set -euo pipefail
+          rustc --version
+          python3 - <<'PY'
+          import re
+          import subprocess
+
+          out = subprocess.check_output(["rustc", "--version"], text=True).strip()
+          match = re.search(r"rustc\s+(\d+)\.(\d+)\.(\d+)", out)
+          assert match, f"unexpected rustc version: {out}"
+          major, minor = int(match.group(1)), int(match.group(2))
+          assert (major, minor) >= (1, 89), f"Rust >= 1.89 required, got {out}"
+          PY
+
+      - name: Install cargo-audit and cargo-deny
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2
+        with:
+          tool: cargo-audit,cargo-deny
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: DriveLabyrinth
+          key: ${{ hashFiles('DriveLabyrinth/Cargo.lock') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run cargo audit
+        run: cargo audit --file DriveLabyrinth/Cargo.lock
+
+      - name: Run cargo deny
+        run: cargo deny --manifest-path DriveLabyrinth/Cargo.toml check advisories bans sources
+
+      - name: Check Rust formatting, clippy, and locked tests
+        run: |
+          set -euo pipefail
+          cargo fmt --check --manifest-path DriveLabyrinth/Cargo.toml
+          cargo clippy --locked --all-targets --all-features --manifest-path DriveLabyrinth/Cargo.toml -- -D warnings
+          cargo test --locked --all-features --manifest-path DriveLabyrinth/Cargo.toml
+
+      - name: Verify standalone atd-recover on Linux against Practice.atdlock
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path DriveLabyrinth/Cargo.toml --features recovery-cli --bin atd-recover
+          python3 script/test_recovery.py \
+            DriveLabyrinth/target/debug/atd-recover \
+            ATProtoDrive/Support/Recovery/Practice.atdlock
+
+  macos:
+    name: macOS Build, Tests & Release Verification
+    if: github.event_name != 'schedule'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout ATProtoDrive
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain and macOS targets
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: DriveLabyrinth
+          key: ${{ hashFiles('DriveLabyrinth/Cargo.lock') }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache SwiftPM checkouts and DerivedData
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/Library/Caches/org.swift.swiftpm
+            .build/DerivedData/SourcePackages
+            .build/DerivedData/Build/Intermediates.noindex
+            .build/DerivedData/ModuleCache.noindex
+          key: ${{ runner.os }}-xcode-swiftpm-${{ hashFiles('ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'DriveLabyrinth/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-xcode-swiftpm-${{ hashFiles('ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}-
+            ${{ runner.os }}-xcode-swiftpm-
+
+      - name: Build and run offline ATProtoDriveTests
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          rm -rf .build/TestResults.xcresult
+          xcodebuild test \
+            -project ATProtoDrive.xcodeproj \
+            -scheme ATProtoDrive \
+            -destination 'platform=macOS' \
+            -skipMacroValidation \
+            -derivedDataPath .build/DerivedData \
+            -resultBundlePath .build/TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Build Release bundle and verify no XCTest references in compiled binaries
+        run: |
+          set -euo pipefail
+          xcodebuild build \
+            -project ATProtoDrive.xcodeproj \
+            -scheme ATProtoDrive \
+            -configuration Release \
+            -destination 'platform=macOS' \
+            -skipMacroValidation \
+            -derivedDataPath .build/DerivedDataRelease \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+          ./script/verify_release_no_xctest.sh \
+            --products-dir .build/DerivedDataRelease/Build/Products/Release
+
+      - name: Build release atd-recover and verify exported recovery fixtures
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --manifest-path DriveLabyrinth/Cargo.toml --features recovery-cli --bin atd-recover
+          rm -rf .build/recovery-attachments
+          xcrun xcresulttool export attachments \
+            --path .build/TestResults.xcresult \
+            --output-path .build/recovery-attachments
+          python3 script/test_recovery.py \
+            DriveLabyrinth/target/release/atd-recover \
+            .build/recovery-attachments

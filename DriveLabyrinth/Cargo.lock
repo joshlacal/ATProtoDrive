@@ -68,17 +68,18 @@ dependencies = [
 [[package]]
 name = "atproto-spaces"
 version = "0.1.0"
+source = "git+https://github.com/joshlacal/catbird-atproto.git?rev=0bb157717dec797afc0f720380ff2561b9dd0acb#0bb157717dec797afc0f720380ff2561b9dd0acb"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "blake3",
  "bytes",
  "ciborium",
  "cid",
- "ed25519-dalek 2.2.0",
+ "ed25519-dalek",
  "getrandom 0.4.3",
- "hkdf 0.12.4",
- "hmac 0.12.1",
+ "hkdf",
+ "hmac 0.13.0",
  "http",
  "ipld-core",
  "k256",
@@ -91,9 +92,9 @@ dependencies = [
  "serde_bytes",
  "serde_ipld_dagcbor",
  "serde_json",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "subtle",
- "thiserror 1.0.69",
+ "thiserror",
  "url",
  "uuid",
  "web-time",
@@ -436,22 +437,6 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
-version = "4.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00ec63202285a38b173f6a32e4d8accb41002d00329bffad4e59b9f2741dc8e2"
-dependencies = [
- "cfg-if",
- "cpufeatures 0.2.17",
- "curve25519-dalek-derive",
- "digest 0.10.7",
- "fiat-crypto 0.2.9",
- "rustc_version",
- "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "curve25519-dalek"
 version = "5.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6c9d0676e79dd3ef3a892be92b0f85c903a7a26b8ddd51f6af3eee884bfcdb57"
@@ -460,7 +445,7 @@ dependencies = [
  "cpufeatures 0.3.1",
  "curve25519-dalek-derive",
  "digest 0.11.3",
- "fiat-crypto 0.3.0",
+ "fiat-crypto",
  "rand_core 0.10.1",
  "rustc_version",
  "subtle",
@@ -595,9 +580,9 @@ dependencies = [
 
 [[package]]
 name = "ecdsa"
-version = "0.17.0"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0681a4fc24c767085329728d8dfba959af91228aa4610cca4f8ce317ba46ae0"
+checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
  "der 0.8.2",
  "digest 0.11.3",
@@ -610,35 +595,12 @@ dependencies = [
 
 [[package]]
 name = "ed25519"
-version = "2.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
-dependencies = [
- "pkcs8 0.10.2",
- "signature 2.2.0",
-]
-
-[[package]]
-name = "ed25519"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
 dependencies = [
+ "pkcs8 0.11.0",
  "signature 3.0.0",
-]
-
-[[package]]
-name = "ed25519-dalek"
-version = "2.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
-dependencies = [
- "curve25519-dalek 4.1.4",
- "ed25519 2.2.3",
- "serde",
- "sha2 0.10.9",
- "subtle",
- "zeroize",
 ]
 
 [[package]]
@@ -647,9 +609,11 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek 5.1.1",
- "ed25519 3.0.0",
+ "curve25519-dalek",
+ "ed25519",
+ "serde",
  "sha2 0.11.0",
+ "signature 3.0.0",
  "subtle",
  "zeroize",
 ]
@@ -686,7 +650,7 @@ dependencies = [
  "digest 0.11.3",
  "ff 0.14.0",
  "group 0.14.0",
- "hkdf 0.13.0",
+ "hkdf",
  "hybrid-array",
  "pem-rfc7468 1.0.0",
  "pkcs8 0.11.0",
@@ -754,12 +718,6 @@ dependencies = [
 
 [[package]]
 name = "fiat-crypto"
-version = "0.2.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
-
-[[package]]
-name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
@@ -772,9 +730,9 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "form_urlencoded"
-version = "1.2.2"
+version = "1.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
+checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
@@ -909,15 +867,6 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
-name = "hkdf"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b5f8eb2ad728638ea2c7d47a21db23b7b58a72ed6a38256b8a1849f15fbbdf7"
-dependencies = [
- "hmac 0.12.1",
-]
 
 [[package]]
 name = "hkdf"
@@ -1116,7 +1065,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93f50113171a713f4a4231ef82eb26703607139b35dcb56241f0ceab2ae1f7d8"
 dependencies = [
  "cpubits",
- "ecdsa 0.17.0",
+ "ecdsa 0.17.1",
  "elliptic-curve 0.14.3",
  "primeorder 0.14.0",
  "sha2 0.11.0",
@@ -1147,6 +1096,7 @@ dependencies = [
 [[package]]
 name = "labyrinth"
 version = "0.1.0"
+source = "git+https://github.com/joshlacal/labyrinth.git?rev=165081ed8057afd15f609adc51a6c29f554f70a0#165081ed8057afd15f609adc51a6c29f554f70a0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1156,12 +1106,11 @@ dependencies = [
  "blake3",
  "chacha20",
  "cid",
- "curve25519-dalek 5.1.1",
- "ed25519-dalek 3.0.0",
- "getrandom 0.2.17",
+ "curve25519-dalek",
+ "ed25519-dalek",
  "getrandom 0.4.3",
  "hex",
- "hkdf 0.13.0",
+ "hkdf",
  "hmac 0.13.0",
  "labyrinth-protocol",
  "ml-kem",
@@ -1174,32 +1123,32 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "subtle",
- "thiserror 2.0.21",
+ "thiserror",
  "web-time",
- "x25519-dalek 3.0.0",
+ "x25519-dalek",
  "zeroize",
 ]
 
 [[package]]
 name = "labyrinth-protocol"
 version = "0.1.0"
+source = "git+https://github.com/joshlacal/labyrinth.git?rev=165081ed8057afd15f609adc51a6c29f554f70a0#165081ed8057afd15f609adc51a6c29f554f70a0"
 dependencies = [
  "aes-gcm",
- "base64 0.22.1",
- "curve25519-dalek 4.1.4",
- "ed25519-dalek 2.2.0",
- "getrandom 0.2.17",
+ "base64 0.23.1",
+ "curve25519-dalek",
+ "ed25519-dalek",
  "getrandom 0.4.3",
  "hex",
- "hkdf 0.12.4",
- "hmac 0.12.1",
+ "hkdf",
+ "hmac 0.13.0",
  "ml-kem",
  "p256 0.13.2",
  "serde",
- "sha2 0.10.9",
+ "sha2 0.11.0",
  "subtle",
- "thiserror 2.0.21",
- "x25519-dalek 2.0.1",
+ "thiserror",
+ "x25519-dalek",
  "zeroize",
 ]
 
@@ -1321,7 +1270,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2c9239b2dbc807adbbe147e8cf72ea7450c3a0aabe62cb8e75ff4ec22e1f72a"
 dependencies = [
- "ecdsa 0.17.0",
+ "ecdsa 0.17.1",
  "elliptic-curve 0.14.3",
  "primefield",
  "primeorder 0.14.0",
@@ -1361,6 +1310,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "petrel-api"
 version = "0.1.0"
+source = "git+https://github.com/joshlacal/Petrel.git?rev=fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3#fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3"
 dependencies = [
  "petrel-core",
  "serde",
@@ -1369,6 +1319,7 @@ dependencies = [
 [[package]]
 name = "petrel-atproto"
 version = "0.1.0"
+source = "git+https://github.com/joshlacal/Petrel.git?rev=fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3#fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3"
 dependencies = [
  "async-lock",
  "base64 0.22.1",
@@ -1388,7 +1339,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 2.0.21",
+ "thiserror",
  "tracing",
  "url",
  "wasm-bindgen",
@@ -1401,19 +1352,21 @@ dependencies = [
 [[package]]
 name = "petrel-core"
 version = "0.1.0"
+source = "git+https://github.com/joshlacal/Petrel.git?rev=fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3#fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 2.0.21",
+ "thiserror",
  "web-time",
 ]
 
 [[package]]
 name = "petrel-crypto"
 version = "0.1.0"
+source = "git+https://github.com/joshlacal/Petrel.git?rev=fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3#fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3"
 dependencies = [
  "async-lock",
  "base64 0.22.1",
@@ -1429,7 +1382,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "subtle",
- "thiserror 2.0.21",
+ "thiserror",
  "web-time",
  "zeroize",
 ]
@@ -1437,6 +1390,7 @@ dependencies = [
 [[package]]
 name = "petrel-oauth-scopes"
 version = "0.1.0"
+source = "git+https://github.com/joshlacal/Petrel.git?rev=fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3#fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3"
 dependencies = [
  "serde",
  "serde_json",
@@ -1446,6 +1400,7 @@ dependencies = [
 [[package]]
 name = "petrel-spaces"
 version = "0.1.0"
+source = "git+https://github.com/joshlacal/Petrel.git?rev=fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3#fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3"
 dependencies = [
  "async-lock",
  "base64 0.22.1",
@@ -1459,7 +1414,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
- "thiserror 2.0.21",
+ "thiserror",
  "tracing",
  "url",
  "web-time",
@@ -1468,9 +1423,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs8"
@@ -1698,9 +1653,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -1718,18 +1673,18 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1921,31 +1876,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
-dependencies = [
- "thiserror-impl 1.0.69",
-]
-
-[[package]]
-name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl 2.0.21",
-]
-
-[[package]]
-name = "thiserror-impl"
-version = "1.0.69"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
+ "thiserror-impl",
 ]
 
 [[package]]
@@ -2033,9 +1968,9 @@ checksum = "eb066959b24b5196ae73cb057f45598450d2c5f71460e98c49b738086eff9c06"
 
 [[package]]
 name = "url"
-version = "2.5.8"
+version = "2.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ff67a8a4397373c3ef660812acab3268222035010ab8680ec4215f38ba3d0eed"
+checksum = "f00cd2407bb42c0ef17be88d4cf020f5cceffd121665bac9b8b9493a369b3b1a"
 dependencies = [
  "form_urlencoded",
  "idna",
@@ -2192,22 +2127,11 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "x25519-dalek"
-version = "2.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7e468321c81fb07fa7f4c636c3972b9100f0346e5b6a9f2bd0603a52f7ed277"
-dependencies = [
- "curve25519-dalek 4.1.4",
- "rand_core 0.6.4",
- "zeroize",
-]
-
-[[package]]
-name = "x25519-dalek"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
- "curve25519-dalek 5.1.1",
+ "curve25519-dalek",
  "rand_core 0.10.1",
  "zeroize",
 ]

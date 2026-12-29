@@ -6,13 +6,15 @@ Canonical instructions for coding agents working in `ATProtoDrive` (`CLAUDE.md` 
 
 `ATProtoDrive` is a native macOS 15.0+ (SwiftUI/AppKit + Rust FFI) file manager and repository browser for local files (**On My Mac**), public AT Protocol repositories (**Public Records** & **Public Files**), and permissioned AT Protocol Spaces (**My Drive**), with transparent end-to-end encryption (`format: 2` DNDK-GCM), Finder File Provider integration + `SMAppService` background sync, portable `.atdlock` / `.atprotodrivebackup` verified backups, and the standalone `atd-recover` offline recovery CLI.
 
-## Sibling Dependencies & Layout
+## Dependencies & Local Overrides
 
-Expects four sibling repositories beside `ATProtoDrive/`:
-- `../Petrel` (Swift ATProto SDK + `rust/` crates used by the Rust bridge)
-- `../Swan` (Swift Spaces host/types)
-- `../labyrinth` (Rust Partridge/Labyrinth encryption engine, built via `script/build_labyrinth.sh` with `--locked`)
-- `../catbird-atproto` (`atproto-spaces`)
+Clean checkouts resolve all Swift and Rust dependencies from commit-pinned GitHub revisions without sibling directories:
+- `Petrel` (`https://github.com/joshlacal/Petrel.git`, Swift ATProto SDK + `rust/` crates used by the Rust bridge)
+- `Swan` (`https://github.com/joshlacal/Swan.git`, Swift Spaces host/types)
+- `labyrinth` (`https://github.com/joshlacal/labyrinth.git`, Rust Partridge/Labyrinth encryption engine, built via `script/build_labyrinth.sh` with `--locked`)
+- `catbird-atproto` (`https://github.com/joshlacal/catbird-atproto.git`, `atproto-spaces`)
+
+For simultaneous multi-repository edits, use opt-in untracked local overrides (`DriveLabyrinth/.cargo/config.toml` copied from `DriveLabyrinth/.cargo/config.toml.local.example`, or a local untracked `*.local.xcworkspace` / Xcode package override) as documented in `README.md` and `SECURITY.md`.
 
 ## Build, Verify & Test Commands
 

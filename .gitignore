@@ -8,3 +8,5 @@ build/
 default.profraw
 
 DriveLabyrinth/target/
+DriveLabyrinth/.cargo/config.toml
+*.local.xcworkspace/

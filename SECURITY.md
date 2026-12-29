@@ -33,26 +33,45 @@ If you cannot access GitHub Security Advisories, contact the repository maintain
 
 ## Cryptographic & Supply-Chain Dependency Updates
 
-ATProtoDrive builds against local sibling checkouts of its core AT Protocol, Spaces, OAuth, and Labyrinth encryption repositories alongside locked transitive manifests (`Package.resolved` and `DriveLabyrinth/Cargo.lock`):
+ATProtoDrive builds by default against commit-pinned remote GitHub revisions of its core AT Protocol, Spaces, OAuth, and Labyrinth encryption repositories alongside locked transitive manifests (`Package.resolved` and `DriveLabyrinth/Cargo.lock`), so clean standalone checkouts resolve deterministically without sibling directories on disk:
 
-- **SwiftPM (`ATProtoDrive.xcodeproj/project.pbxproj`, `Package.resolved`, `Integration/Swan/**/Package.swift`):** `../Petrel` and `../Swan`.
-- **Cargo (`DriveLabyrinth/Cargo.toml`, `DriveLabyrinth/Cargo.lock`, `DriveLabyrinth/deny.toml`):** `../../labyrinth`, `../../catbird-atproto/atproto-spaces`, and `../../Petrel/rust/*`.
+- **SwiftPM (`ATProtoDrive.xcodeproj/project.pbxproj`, `Package.resolved`, `Integration/Swan/**/Package.swift`):** `joshlacal/Petrel` and `joshlacal/Swan` pinned by 40-character Git commit revision, with exact version pins for transitive integration dependencies such as `apple/swift-log`.
+- **Cargo (`DriveLabyrinth/Cargo.toml`, `DriveLabyrinth/Cargo.lock`, `DriveLabyrinth/deny.toml`, `.cargo/audit.toml`):** `joshlacal/labyrinth`, `joshlacal/catbird-atproto`, and `joshlacal/Petrel` pinned by 40-character Git commit revision, with `wildcards = "deny"` and explicit `allow-git` source allowlisting in `DriveLabyrinth/deny.toml`.
+
+### Opt-In Local Multi-Repository Overrides
+
+For simultaneous local development across sibling checkouts (`../Petrel`, `../Swan`, `../labyrinth`, `../catbird-atproto`), use untracked, gitignored local overrides rather than editing committed manifests:
+
+- **Cargo:** copy `DriveLabyrinth/.cargo/config.toml.local.example` to `DriveLabyrinth/.cargo/config.toml` (gitignored) and uncomment the `[patch]` entries for the local sibling repositories you are editing. Remove `DriveLabyrinth/.cargo/config.toml` before opening a pull request; CI rejects committed local override files.
+- **Xcode / SwiftPM:** use a local untracked `*.local.xcworkspace` or temporary Xcode package override during iteration, and revert before committing so `project.pbxproj` and `Package.resolved` stay pinned to upstream Git revisions.
+
+### Automated CI Security Gates
+
+GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request targeting `main`, on every push to `main`, and on a daily schedule (for newly published RustSec advisories) with least-privilege `contents: read` permissions and commit-SHA-pinned actions:
+
+- **Dependency provenance & manifest pin check (`script/verify_dependency_pins.py`):** rejects relative sibling path dependencies, floating SwiftPM version ranges, wildcard Cargo dependencies, unpinned Git references, missing `source` entries in `DriveLabyrinth/Cargo.lock`, weakened `deny.toml` policies, and tracked local override files.
+- **Rust vulnerability & policy checks:** runs `cargo audit --file DriveLabyrinth/Cargo.lock` and `cargo deny --manifest-path DriveLabyrinth/Cargo.toml check advisories bans sources` (with `wildcards = "deny"`).
+- **Locked Rust verification:** runs `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo test --locked --all-features`, and verifies `atd-recover` against `Practice.atdlock`.
+- **Release `XCTest` safety gate (`script/verify_release_no_xctest.sh`):** verifies production Swift sources on every PR and verifies compiled Release binaries (`ATProtoDrive`, `ATProtoDriveFileProvider`, `ATProtoDriveSyncAgent`) on macOS CI builds.
 
 ### Auditing and Updating Dependencies
 
 When updating any cryptographic or protocol dependency:
 
 1. **Review upstream changes:** Inspect the exact diff in `Petrel`, `Swan`, `labyrinth`, or `catbird-atproto`, paying particular attention to key derivation, AEAD/DNDK-GCM framing, OAuth/DPoP token handling, and `.atdlock` recovery parsing.
-2. **Run advisory and policy checks:**
+2. **Update pinned revisions and lockfiles:** Push the reviewed upstream commit, update the 40-character commit SHA in `DriveLabyrinth/Cargo.toml`, `ATProtoDrive.xcodeproj/project.pbxproj`, and `Integration/Swan/**/Package.swift` as applicable, and regenerate `DriveLabyrinth/Cargo.lock` / `Package.resolved`.
+3. **Run provenance, advisory, and policy checks:**
    ```bash
+   python3 script/verify_dependency_pins.py
    cargo audit --file DriveLabyrinth/Cargo.lock
    cargo deny --manifest-path DriveLabyrinth/Cargo.toml check advisories bans sources
    ```
-3. **Verify locked builds, clippy, Swan integration, and recovery interoperability:**
+4. **Verify locked builds, clippy, release safety, Swan integration, and recovery interoperability:**
    ```bash
    cargo test --locked --all-features --manifest-path DriveLabyrinth/Cargo.toml
    cargo clippy --locked --all-targets --all-features --manifest-path DriveLabyrinth/Cargo.toml -- -D warnings
+   ./script/verify_release_no_xctest.sh
    bash script/test_swan.sh
    python3 script/test_recovery.py DriveLabyrinth/target/debug/atd-recover <exported-xcresult-attachments-dir>
    ```
-4. **Verify deterministic recovery kits (for releases):** Re-run `script/package_recovery.py` with the newly built `atd-recover` binaries and confirm deterministic `SHA256SUMS` output before publishing.
+5. **Verify deterministic recovery kits (for releases):** Re-run `script/package_recovery.py` with the newly built `atd-recover` binaries and confirm deterministic `SHA256SUMS` output before publishing.

@@ -1,0 +1,9 @@
+# Cargo audit configuration for ATProtoDrive (DriveLabyrinth/Cargo.lock).
+# Each ignored advisory must be narrowly scoped with a documented rationale and removal condition.
+
+[advisories]
+ignore = [
+    # Transitive p256 0.13 -> crypto-bigint 0.5.5 inside upstream labyrinth/labyrinth-protocol;
+    # DriveLabyrinth does not invoke p256 0.13 ECDSA paths. Remove once upstream labyrinth drops p256 0.13.
+    "RUSTSEC-2026-0387",
+]

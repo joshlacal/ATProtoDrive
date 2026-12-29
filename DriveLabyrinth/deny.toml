@@ -1,14 +1,16 @@
-version = 2
-
 [advisories]
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
-ignore = []
+ignore = [
+    # Transitive p256 0.13 -> crypto-bigint 0.5.5 inside upstream labyrinth/labyrinth-protocol;
+    # DriveLabyrinth does not invoke p256 0.13 ECDSA paths. Remove once upstream labyrinth drops p256 0.13.
+    { id = "RUSTSEC-2026-0387", reason = "Transitive p256 0.13 dependency in upstream labyrinth/labyrinth-protocol; DriveLabyrinth does not use p256 0.13 ECDSA paths" },
+]
 
 [bans]
 multiple-versions = "warn"
-wildcards = "allow"
+wildcards = "deny"
 highlight = "all"
 deny = []
 
