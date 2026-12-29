@@ -217,11 +217,11 @@ public struct LocalBackupBrowserView: View {
     // Inspector & chrome state
     @State private var inspectorMode: InspectorMode = .tree
     @State private var expandedJSONNodes = Set<String>()
-    @State private var preparedJSONTree: PreparedJSONTree? = nil
-    @State private var preparedTreeKey: TreeTaskKey? = nil
+    @State private var preparedJSONTree: PreparedJSONTree?
+    @State private var preparedTreeKey: TreeTaskKey?
     @State private var isPreparingJSONTree: Bool = false
     @State private var preparedDiffLines: [BackupJSONDiffLine] = []
-    @State private var preparedDiffKey: DiffTaskKey? = nil
+    @State private var preparedDiffKey: DiffTaskKey?
     @State private var isPreparingDiff: Bool = false
     @State private var showingMetadataPopover: Bool = false
     @State private var verificationReport: BackupVerificationReport? = nil
