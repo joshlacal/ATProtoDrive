@@ -388,7 +388,7 @@ struct PublicBlobContactSheetAndInspectorTests {
         #expect(imageB?.width == 30)
     }
 
-    @Test("BlobInspectorView decodes inline preview images off MainActor and respects max pixel size")
+    @Test("BlobInspectorView decodes inline preview images off MainActor and enforces bounded downsampling")
     @MainActor
     func blobInspectorDecodesInlinePreviewOffMainActor() async throws {
         let root = try FixtureRoot.make(prefix: "blob-inspector-decode")
@@ -398,16 +398,111 @@ struct PublicBlobContactSheetAndInspectorTests {
         let fileURL = root.appendingPathComponent("preview.png")
         try png.write(to: fileURL)
 
+        // 1. Existing 600x300 success case respects maxPixelSize.
         let decoded = await BlobInspectorView.decodeInlinePreviewImage(from: fileURL, maxPixelSize: 200)
         #expect(decoded?.width == 200)
         #expect(decoded?.height == 100)
 
-        let cancelledTask = Task {
-            await BlobInspectorView.decodeInlinePreviewImage(from: fileURL, maxPixelSize: 200)
+        // 2. Invalid maxPixelSize values are rejected up front without invoking thumbnail decoding.
+        let invalidSizeInvoked = LockedFlag()
+        let zeroResult = await BlobInspectorView.decodeInlinePreviewImage(
+            from: fileURL,
+            maxPixelSize: 0,
+            thumbnailDecoder: { url, _ in
+                invalidSizeInvoked.set()
+                return BlobInspectorView.createBoundedThumbnail(from: url, maxPixelSize: 200)
+            }
+        )
+        let negativeResult = await BlobInspectorView.decodeInlinePreviewImage(
+            from: fileURL,
+            maxPixelSize: -200,
+            thumbnailDecoder: { url, _ in
+                invalidSizeInvoked.set()
+                return BlobInspectorView.createBoundedThumbnail(from: url, maxPixelSize: 200)
+            }
+        )
+        #expect(zeroResult == nil)
+        #expect(negativeResult == nil)
+        #expect(!invalidSizeInvoked.value)
+        #expect(BlobInspectorView.createBoundedThumbnail(from: fileURL, maxPixelSize: 0) == nil)
+        #expect(BlobInspectorView.createBoundedThumbnail(from: fileURL, maxPixelSize: -1) == nil)
+
+        // 3. When bounded thumbnail creation fails, decoding fails gracefully without falling back to full resolution.
+        let failedThumbnail = await BlobInspectorView.decodeInlinePreviewImage(
+            from: fileURL,
+            maxPixelSize: 200,
+            thumbnailDecoder: { _, _ in nil }
+        )
+        #expect(failedThumbnail == nil)
+
+        let invalidURL = root.appendingPathComponent("not-an-image.bin")
+        try Data("not a valid image".utf8).write(to: invalidURL)
+        #expect(await BlobInspectorView.decodeInlinePreviewImage(from: invalidURL, maxPixelSize: 200) == nil)
+
+        // 4. Returned images whose dimensions exceed maxPixelSize are rejected.
+        let fullResolutionImage = try #require(
+            BlobInspectorView.createBoundedThumbnail(from: fileURL, maxPixelSize: 600)
+        )
+        #expect(fullResolutionImage.width == 600)
+        #expect(fullResolutionImage.height == 300)
+        let oversizedRejected = await BlobInspectorView.decodeInlinePreviewImage(
+            from: fileURL,
+            maxPixelSize: 200,
+            thumbnailDecoder: { _, _ in fullResolutionImage }
+        )
+        #expect(oversizedRejected == nil)
+
+        // 5. Pre-cancelled task returns nil up front without invoking thumbnail decoding.
+        let preCancelInvoked = LockedFlag()
+        let preCancelStarted = DispatchSemaphore(value: 0)
+        let allowPreCancelCheck = DispatchSemaphore(value: 0)
+        let preCancelledTask = Task.detached { () -> CGImage? in
+            preCancelStarted.signal()
+            _ = allowPreCancelCheck.wait(timeout: .now() + .seconds(5))
+            return await BlobInspectorView.decodeInlinePreviewImage(
+                from: fileURL,
+                maxPixelSize: 200,
+                thumbnailDecoder: { url, limit in
+                    preCancelInvoked.set()
+                    return BlobInspectorView.createBoundedThumbnail(from: url, maxPixelSize: limit)
+                }
+            )
         }
+        let preCancelDidStart = await Task.detached {
+            preCancelStarted.wait(timeout: .now() + .seconds(5)) == .success
+        }.value
+        #expect(preCancelDidStart)
+        preCancelledTask.cancel()
+        allowPreCancelCheck.signal()
+        #expect(await preCancelledTask.value == nil)
+        #expect(!preCancelInvoked.value)
+
+        // 6. Mid-flight cancellation during thumbnail creation runs off MainActor and returns nil without full-res fallback.
+        let decodeStarted = DispatchSemaphore(value: 0)
+        let allowFinish = DispatchSemaphore(value: 0)
+        let ranOffMainThread = LockedFlag()
+        let cancelledTask = Task {
+            await BlobInspectorView.decodeInlinePreviewImage(
+                from: fileURL,
+                maxPixelSize: 200,
+                thumbnailDecoder: { url, limit in
+                    if !Thread.isMainThread {
+                        ranOffMainThread.set()
+                    }
+                    decodeStarted.signal()
+                    _ = allowFinish.wait(timeout: .now() + .seconds(5))
+                    return BlobInspectorView.createBoundedThumbnail(from: url, maxPixelSize: limit)
+                }
+            )
+        }
+        let didStartDecode = await Task.detached {
+            decodeStarted.wait(timeout: .now() + .seconds(5)) == .success
+        }.value
+        #expect(didStartDecode)
         cancelledTask.cancel()
-        // A pre-cancelled or mid-flight cancelled decode cleanly returns nil or completes without crashing.
-        _ = await cancelledTask.value
+        allowFinish.signal()
+        #expect(await cancelledTask.value == nil)
+        #expect(ranOffMainThread.value)
     }
 
     private static func makePNGData(width: Int, height: Int, fill: UInt8) throws -> Data {
@@ -516,5 +611,22 @@ private actor GatedPublicBlobTransport {
         if let waiters = cancelWaiters.removeValue(forKey: cid) {
             for waiter in waiters { waiter.resume() }
         }
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+
+    func set() {
+        lock.lock()
+        flag = true
+        lock.unlock()
+    }
+
+    var value: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return flag
     }
 }

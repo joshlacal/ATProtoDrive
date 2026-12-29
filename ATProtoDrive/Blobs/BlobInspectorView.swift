@@ -596,33 +596,50 @@ public struct BlobInspectorView: View {
 
     nonisolated static func decodeInlinePreviewImage(
         from fileURL: URL,
-        maxPixelSize: Int = inlinePreviewMaxPixelSize
+        maxPixelSize: Int = inlinePreviewMaxPixelSize,
+        thumbnailDecoder: @escaping @Sendable (URL, Int) -> CGImage? = BlobInspectorView.createBoundedThumbnail(from:maxPixelSize:)
     ) async -> CGImage? {
-        guard !Task.isCancelled else { return nil }
+        guard maxPixelSize > 0, !Task.isCancelled else { return nil }
         let decodeTask = Task.detached(priority: .userInitiated) { () -> CGImage? in
             guard !Task.isCancelled else { return nil }
-            let options = [kCGImageSourceShouldCache: false] as CFDictionary
-            guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, options) else { return nil }
-            let parameters = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true
-            ] as [CFString: Any] as CFDictionary
-            if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, parameters) {
-                return Task.isCancelled ? nil : thumbnail
-            }
-            let fallbackOptions = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
-            guard let fullImage = CGImageSourceCreateImageAtIndex(source, 0, fallbackOptions) else {
+            guard let thumbnail = thumbnailDecoder(fileURL, maxPixelSize) else {
                 return nil
             }
-            return Task.isCancelled ? nil : fullImage
+            guard !Task.isCancelled,
+                  thumbnail.width > 0,
+                  thumbnail.height > 0,
+                  max(thumbnail.width, thumbnail.height) <= maxPixelSize else {
+                return nil
+            }
+            return thumbnail
         }
         return await withTaskCancellationHandler {
             await decodeTask.value
         } onCancel: {
             decodeTask.cancel()
         }
+    }
+
+    nonisolated static func createBoundedThumbnail(
+        from fileURL: URL,
+        maxPixelSize: Int
+    ) -> CGImage? {
+        guard maxPixelSize > 0 else { return nil }
+        let options = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, options) else { return nil }
+        let parameters = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ] as [CFString: Any] as CFDictionary
+        guard let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, parameters),
+              thumbnail.width > 0,
+              thumbnail.height > 0,
+              max(thumbnail.width, thumbnail.height) <= maxPixelSize else {
+            return nil
+        }
+        return thumbnail
     }
 
     private func downloadBlob() {
