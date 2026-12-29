@@ -342,6 +342,7 @@
 		A77000000000000000000027 /* DriveV3GroupHost.swift in Sources */ = {isa = PBXBuildFile; fileRef = A76000000000000000000001 /* DriveV3GroupHost.swift */; };
 		A77000000000000000000029 /* TeamDriveStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = A77000000000000000000002 /* TeamDriveStorage.swift */; };
 		A7700000000000000000002A /* TeamDriveTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A77000000000000000000005 /* TeamDriveTests.swift */; };
+		A79000000000000000000002 /* BrowserAccessibilityAndSearchTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A79000000000000000000001 /* BrowserAccessibilityAndSearchTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -661,6 +662,7 @@
 		A77000000000000000000003 /* TeamDrivesModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamDrivesModel.swift; sourceTree = "<group>"; };
 		A77000000000000000000004 /* TeamDrivesAccountView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamDrivesAccountView.swift; sourceTree = "<group>"; };
 		A77000000000000000000005 /* TeamDriveTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TeamDriveTests.swift; sourceTree = "<group>"; };
+		A79000000000000000000001 /* BrowserAccessibilityAndSearchTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserAccessibilityAndSearchTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -792,6 +794,7 @@
 			isa = PBXGroup;
 			children = (
 				A77000000000000000000005 /* TeamDriveTests.swift */,
+				A79000000000000000000001 /* BrowserAccessibilityAndSearchTests.swift */,
 				E920C33349E0F59F07A799C9 /* DriveV3RepairTests.swift */,
 				E92FA2D220F1963C014DCF8A /* DriveCleanupTests.swift */,
 				E9513FE2B8C68F1BC4B4A38A /* DriveLocatorTests.swift */,
@@ -1603,6 +1606,7 @@
 				D10000000000000000000066 /* PublicCrudAndSpacePolicyTests.swift in Sources */,
 				D10000000000000000000067 /* TransferQueueTests.swift in Sources */,
 				A7700000000000000000002A /* TeamDriveTests.swift in Sources */,
+				A79000000000000000000002 /* BrowserAccessibilityAndSearchTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

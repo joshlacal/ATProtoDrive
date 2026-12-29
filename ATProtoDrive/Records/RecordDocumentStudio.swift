@@ -373,6 +373,8 @@ public struct RecordDocumentStudio: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .help("Dismiss Error")
+                .accessibilityLabel("Dismiss Error")
             }
         }
         .padding(.horizontal, 18)
@@ -611,6 +613,7 @@ public struct RecordDocumentStudio: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(session.isSubmitting)
+                            .accessibilityLabel("Remove \(tag)")
                         }
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
@@ -876,6 +879,7 @@ public struct RecordDocumentStudio: View {
         }
         .buttonStyle(.plain)
         .help("Remove \(fieldID)")
+        .accessibilityLabel("Remove \(fieldID)")
         .disabled(session.isSubmitting)
     }
 

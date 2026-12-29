@@ -150,6 +150,7 @@ struct DriveMenuBarView: View {
                     }
                     .buttonStyle(.borderless)
                     .help("Refresh Status")
+                    .accessibilityLabel("Refresh Status")
                 }
             }
 
@@ -221,6 +222,7 @@ struct DriveMenuBarView: View {
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
             .help("Open On My Mac in Finder")
+            .accessibilityLabel("Open On My Mac in Finder")
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 5)
@@ -253,6 +255,7 @@ struct DriveMenuBarView: View {
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
             .help("Open \(team.displayName) in Finder")
+            .accessibilityLabel("Open \(team.displayName) in Finder")
         }
         .padding(.horizontal, 6)
         .padding(.vertical, 5)
@@ -300,6 +303,8 @@ struct DriveMenuBarView: View {
                         .buttonStyle(.borderless)
                         .foregroundStyle(.secondary)
                         .help(isPaused ? "Resume \(handle)" : "Pause \(handle)")
+                        .accessibilityLabel(isPaused ? "Resume \(handle)" : "Pause \(handle)")
+                        .accessibilityValue(isPaused ? "Paused" : "Active")
 
                         Button {
                             guard let account else { return }
@@ -319,6 +324,7 @@ struct DriveMenuBarView: View {
                         .foregroundStyle(.secondary)
                         .disabled(account == nil || isBusy)
                         .help("Sync \(handle) Now")
+                        .accessibilityLabel(isBusy ? "Syncing \(handle)" : "Sync \(handle) Now")
 
                         Button {
                             Task { await finderController.openInFinder(domainID: domainID) }
@@ -330,6 +336,7 @@ struct DriveMenuBarView: View {
                         .buttonStyle(.borderless)
                         .foregroundStyle(.secondary)
                         .help("Open \(handle) in Finder")
+                        .accessibilityLabel("Open \(handle) in Finder")
                     }
                 }
             }
@@ -436,6 +443,7 @@ struct DriveMenuBarView: View {
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
                 .help("Reveal in Finder")
+                .accessibilityLabel("Reveal in Finder")
 
                 if !isSynced {
                     Button {
@@ -450,6 +458,7 @@ struct DriveMenuBarView: View {
                     .foregroundStyle(.secondary)
                     .disabled(account == nil || finderController.busyDomainIDs.contains(entry.domainID))
                     .help("Retry sync")
+                    .accessibilityLabel("Retry sync")
                 }
             }
         }

@@ -350,6 +350,7 @@ struct DriveRecoveryView: View {
                             .menuIndicator(.hidden)
                             .fixedSize()
                             .help("More actions")
+                            .accessibilityLabel("Backup actions")
                         }
                         .padding(.vertical, 10)
 

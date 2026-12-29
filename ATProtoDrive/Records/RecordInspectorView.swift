@@ -333,6 +333,7 @@ public struct RecordInspectorView: View {
                                 }
                                 .buttonStyle(.borderless)
                                 .help(isDownloadOnly ? "Download this file to view it" : "Quick Look")
+                                .accessibilityLabel("Quick Look blob")
                                 .disabled(isLoadingBlob || account == nil || isDownloadOnly)
 
                                 Button {
@@ -342,6 +343,7 @@ public struct RecordInspectorView: View {
                                 }
                                 .buttonStyle(.borderless)
                                 .help("Download…")
+                                .accessibilityLabel("Download blob")
                                 .disabled(isLoadingBlob || account == nil)
                             }
                             .padding(.horizontal, 16)
@@ -395,6 +397,7 @@ public struct RecordInspectorView: View {
                     }
                     .buttonStyle(.borderless)
                     .help("Copy JSON")
+                    .accessibilityLabel(copiedTarget == "json" ? "Copied JSON" : "Copy JSON")
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
@@ -515,6 +518,7 @@ public struct RecordInspectorView: View {
             }
             .buttonStyle(.borderless)
             .help(helpText)
+            .accessibilityLabel(copiedTarget == copyID ? "Copied \(label)" : helpText)
         }
     }
 

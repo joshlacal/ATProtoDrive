@@ -477,6 +477,7 @@ struct DriveShareFolderSheet: View {
                                         Image(systemName: "xmark.circle.fill")
                                     }
                                     .buttonStyle(.plain)
+                                    .accessibilityLabel("Remove \(recipient.handle)")
                                 }
                                 if recipient.keyChangedWarning {
                                     HStack(spacing: 8) {

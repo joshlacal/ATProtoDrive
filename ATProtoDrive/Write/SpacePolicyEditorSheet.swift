@@ -160,6 +160,7 @@ public struct SpacePolicyEditorSheet: View {
                         .font(.title3)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Close")
             }
             .padding()
 

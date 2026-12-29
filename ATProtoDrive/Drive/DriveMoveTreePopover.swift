@@ -409,6 +409,8 @@ struct DriveMoveTreePopover: View {
                         .frame(width: 14, height: 18)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(row.isExpanded ? "Collapse \(row.node.name)" : "Expand \(row.node.name)")
+                .accessibilityValue(row.isExpanded ? "Expanded" : "Collapsed")
             } else {
                 Spacer().frame(width: 14)
             }

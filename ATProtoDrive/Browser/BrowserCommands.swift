@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 
 @MainActor
@@ -17,6 +18,19 @@ public struct BrowserFocusSearchAction: Sendable {
     public init(perform: @escaping @MainActor @Sendable () -> Void) {
         self.perform = perform
     }
+}
+
+/// Stable trigger object for views that publish `browserFocusSearchAction`
+/// without churning focused scene values on body re-evaluations.
+@MainActor
+@Observable
+public final class BrowserSearchFocusTrigger {
+    public private(set) var request: Int = 0
+    @ObservationIgnored public lazy var action = BrowserFocusSearchAction { [weak self] in
+        self?.request &+= 1
+    }
+
+    public init() {}
 }
 
 @MainActor

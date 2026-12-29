@@ -40,6 +40,7 @@ public struct OpenSpaceSheet: View {
                         .font(.title3)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Close")
             }
             .padding()
 

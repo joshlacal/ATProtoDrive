@@ -224,6 +224,8 @@ public struct LocalBackupBrowserView: View {
     @State private var selectedCollectionFilter: CollectionFilter = .all
     @State private var diffFilter: BackupDiffFilter = .all
     @State private var searchText: String = ""
+    @FocusState private var isSearchFocused: Bool
+    @State private var searchFocusTrigger = BrowserSearchFocusTrigger()
     @State private var sortColumn: SortColumn = .collection
     @State private var sortAscending: Bool = true
     @State private var checkedRecordIDs: Set<BackupRecordEntry.ID> = []
@@ -516,6 +518,14 @@ public struct LocalBackupBrowserView: View {
             bottomStatusBar
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .focusedSceneValue(
+            \.browserFocusSearchAction,
+            (loadError == nil && exportError == nil) ? searchFocusTrigger.action : nil
+        )
+        .onChange(of: searchFocusTrigger.request) { _, _ in
+            guard loadError == nil, exportError == nil else { return }
+            isSearchFocused = true
+        }
         .task(id: LoadRequest(packageID: package.id, attempt: reloadAttempt)) {
             await initializeSnapshotView(for: package)
         }
@@ -576,6 +586,7 @@ public struct LocalBackupBrowserView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Back to Backups")
+                .accessibilityLabel("Back to Backups")
             }
 
             // Breadcrumb: Backups > @handle > Dec 27 Snapshot
@@ -615,23 +626,34 @@ public struct LocalBackupBrowserView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 TextField("Search records, CIDs…", text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.callout)
+                    .focused($isSearchFocused)
+                    .onExitCommand {
+                        searchText = ""
+                        isSearchFocused = false
+                    }
                 if !searchText.isEmpty {
                     Button {
                         searchText = ""
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                        Label("Clear Search", systemImage: "xmark.circle.fill")
                     }
+                    .labelStyle(.iconOnly)
                     .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .frame(minWidth: 160, idealWidth: 215, maxWidth: 260)
             .background(.quaternary.opacity(0.65), in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(isSearchFocused ? Color.accentColor : .clear, lineWidth: 2)
+            )
 
             // Primary selective export button
             Button {
@@ -699,6 +721,7 @@ public struct LocalBackupBrowserView: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .help("Snapshot actions")
+            .accessibilityLabel("Snapshot actions")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
@@ -1176,6 +1199,8 @@ public struct LocalBackupBrowserView: View {
             }
             .buttonStyle(.plain)
             .help(state == .on ? "Deselect all records" : "Select all records")
+            .accessibilityLabel(state == .on ? "Deselect all records" : "Select all records")
+            .accessibilityValue(state == .on ? "Selected" : (state == .mixed ? "Partially selected" : "Not selected"))
 
             Image(systemName: "tray.full")
                 .font(.caption)
@@ -1222,6 +1247,8 @@ public struct LocalBackupBrowserView: View {
             }
             .buttonStyle(.plain)
             .help(state == .on ? "Deselect \(group.nsid)" : "Select all records in \(group.nsid)")
+            .accessibilityLabel(state == .on ? "Deselect \(group.nsid)" : "Select all records in \(group.nsid)")
+            .accessibilityValue(state == .on ? "Selected" : (state == .mixed ? "Partially selected" : "Not selected"))
 
             Image(systemName: "folder.fill")
                 .font(.caption)
@@ -1333,6 +1360,8 @@ public struct LocalBackupBrowserView: View {
             .buttonStyle(.plain)
             .frame(width: 20)
             .help(headerState == .on ? "Deselect visible records" : "Select all visible records")
+            .accessibilityLabel(headerState == .on ? "Deselect visible records" : "Select all visible records")
+            .accessibilityValue(headerState == .on ? "Selected" : (headerState == .mixed ? "Partially selected" : "Not selected"))
 
             // Spacer for hover drag handle column
             Color.clear.frame(width: 14, height: 1)
@@ -1402,6 +1431,8 @@ public struct LocalBackupBrowserView: View {
             }
             .buttonStyle(.plain)
             .frame(width: 20)
+            .accessibilityLabel(isChecked ? "Deselect \(entry.rkey)" : "Select \(entry.rkey)")
+            .accessibilityValue(isChecked ? "Selected" : "Not selected")
 
             Image(systemName: "line.3.horizontal")
                 .font(.caption2)
@@ -1640,6 +1671,7 @@ public struct LocalBackupBrowserView: View {
                 }
                 .buttonStyle(.borderless)
                 .help("Copy JSON")
+                .accessibilityLabel("Copy JSON")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
@@ -1788,6 +1820,8 @@ public struct LocalBackupBrowserView: View {
                                 .frame(width: 10)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel(isExpanded ? "Collapse \(node.key ?? "node")" : "Expand \(node.key ?? "node")")
+                        .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
                     } else {
                         Color.clear.frame(width: 10, height: 1)
                     }
@@ -1815,6 +1849,7 @@ public struct LocalBackupBrowserView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Copy node value")
+                    .accessibilityLabel(node.key.map { "Copy \($0) value" } ?? "Copy node value")
                 }
                 .padding(.vertical, 2)
 

@@ -1189,7 +1189,9 @@ struct DriveWorkspace: View {
                 if chain.count > 2 {
                     Menu("…") {
                         ForEach(chain.dropLast(2)) { parent in Button(parent.name) { followBreadcrumb(parent.id) } }
-                    }.fixedSize()
+                    }
+                    .fixedSize()
+                    .accessibilityLabel("Parent folders")
                 }
                 ForEach(chain.suffix(2)) { parent in
                     Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)

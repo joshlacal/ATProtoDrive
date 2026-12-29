@@ -19,6 +19,9 @@ public struct RecordTableView: View {
     @State private var studioSession: RecordStudioSession?
     @State private var recordToDelete: RecordRow?
     @State private var actionError: String?
+    @State private var filterText: String = ""
+    @FocusState private var isFilterFocused: Bool
+    @State private var searchFocusTrigger = BrowserSearchFocusTrigger()
     public init(
         space: SpaceItem,
         repo: RepoEntry,
@@ -33,6 +36,20 @@ public struct RecordTableView: View {
         self.refreshToken = refreshToken
         self.session = session
         self.onBack = onBack
+    }
+
+    nonisolated public static func filterRows(_ rows: [RecordRow], query: String) -> [RecordRow] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return rows }
+        return rows.filter { row in
+            row.collection.localizedStandardContains(trimmed)
+                || row.rkey.localizedStandardContains(trimmed)
+                || row.cid.localizedStandardContains(trimmed)
+        }
+    }
+
+    private var filteredRows: [RecordRow] {
+        Self.filterRows(model.rows, query: filterText)
     }
 
     private var selectedRecord: RecordRow? {
@@ -123,8 +140,20 @@ public struct RecordTableView: View {
                                 }
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        } else if filteredRows.isEmpty {
+                            ContentUnavailableView {
+                                Label("No Matching Records", systemImage: "magnifyingglass")
+                            } description: {
+                                Text("No records match \"\(filterText.trimmingCharacters(in: .whitespacesAndNewlines))\".")
+                            } actions: {
+                                Button("Clear Filter") {
+                                    filterText = ""
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                         } else {
-                            Table(model.rows, selection: $selectedRecordID, sortOrder: $model.sortOrder) {
+                            Table(filteredRows, selection: $selectedRecordID, sortOrder: $model.sortOrder) {
                                 TableColumn("Collection", value: \.collection) { row in
                                     Text(row.collection)
                                         .font(.system(.body, design: .monospaced))
@@ -163,6 +192,14 @@ public struct RecordTableView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+                .focusedSceneValue(
+                    \.browserFocusSearchAction,
+                    (recordToDelete != nil || actionError != nil) ? nil : searchFocusTrigger.action
+                )
+                .onChange(of: searchFocusTrigger.request) { _, _ in
+                    guard studioSession == nil, recordToDelete == nil, actionError == nil else { return }
+                    isFilterFocused = true
+                }
             }
         }
         .navigationTitle("\(space.skey) / \(repo.did)")
@@ -191,7 +228,7 @@ public struct RecordTableView: View {
             }
         }
         .onKeyPress(.return) {
-            guard studioSession == nil, isOwnRepo, account != nil, let selectedRecord else {
+            guard !isFilterFocused, studioSession == nil, isOwnRepo, account != nil, let selectedRecord else {
                 return .ignored
             }
             activateStudioSession(.forEditing(record: selectedRecord))
@@ -261,6 +298,41 @@ public struct RecordTableView: View {
 
             Spacer()
 
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+
+                TextField("Filter records…", text: $filterText)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .focused($isFilterFocused)
+                    .onExitCommand {
+                        filterText = ""
+                        isFilterFocused = false
+                    }
+
+                if !filterText.isEmpty {
+                    Button {
+                        filterText = ""
+                    } label: {
+                        Label("Clear Filter", systemImage: "xmark.circle.fill")
+                    }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.vertical, 4)
+            .padding(.horizontal, 9)
+            .frame(minWidth: 120, idealWidth: 196, maxWidth: 240)
+            .background(.quaternary.opacity(0.65), in: .capsule)
+            .overlay(
+                Capsule()
+                    .strokeBorder(isFilterFocused ? Color.accentColor : .clear, lineWidth: 2)
+            )
+
             if isOwnRepo {
                 Button {
                     activateStudioSession(.forCreating())
@@ -303,8 +375,9 @@ public struct RecordTableView: View {
                         await model.load(space: space, repo: repo, account: account)
                     }
                 } label: {
-                    Image(systemName: "arrow.clockwise")
+                    Label("Reload Records", systemImage: "arrow.clockwise")
                 }
+                .labelStyle(.iconOnly)
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(model.isLoading)

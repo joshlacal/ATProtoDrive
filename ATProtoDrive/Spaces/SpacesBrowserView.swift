@@ -18,6 +18,7 @@ public struct SpacesBrowserView: View {
     @State private var selectedRepo: RepoEntry?
     @State private var searchText: String = ""
     @FocusState private var isSearchFocused: Bool
+    @State private var searchFocusTrigger = BrowserSearchFocusTrigger()
     @State private var showingCreateSpace = false
     @State private var spaceToDelete: SpaceItem?
     @State private var actionError: String?
@@ -262,6 +263,19 @@ public struct SpacesBrowserView: View {
                         Capsule()
                             .strokeBorder(isSearchFocused ? Color.accentColor : .clear, lineWidth: 2)
                     )
+                    .focusedSceneValue(
+                        \.browserFocusSearchAction,
+                        (showingCreateSpace || spaceToDelete != nil || actionError != nil)
+                            ? nil
+                            : searchFocusTrigger.action
+                    )
+                    .onChange(of: searchFocusTrigger.request) { _, _ in
+                        guard selectedSpace == nil,
+                              !showingCreateSpace,
+                              spaceToDelete == nil,
+                              actionError == nil else { return }
+                        isSearchFocused = true
+                    }
                 }
             }
 

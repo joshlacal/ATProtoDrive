@@ -382,6 +382,7 @@ struct DriveFinderStatusPopover: View {
             .buttonStyle(.borderless)
             .foregroundStyle(.secondary)
             .help("Reveal in Finder")
+            .accessibilityLabel("Reveal in Finder")
         }
     }
 

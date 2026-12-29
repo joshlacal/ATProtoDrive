@@ -16,6 +16,7 @@ public struct PrivateAppStateView: View {
     @State private var searchQuery = ""
     @State private var copiedJSON = false
     @FocusState private var isSearchFocused: Bool
+    @State private var searchFocusTrigger = BrowserSearchFocusTrigger()
 
     public init(
         accountDID: String,
@@ -181,6 +182,10 @@ public struct PrivateAppStateView: View {
             Capsule()
                 .strokeBorder(isSearchFocused ? Color.accentColor : .clear, lineWidth: 2)
         )
+        .focusedSceneValue(\.browserFocusSearchAction, searchFocusTrigger.action)
+        .onChange(of: searchFocusTrigger.request) { _, _ in
+            isSearchFocused = true
+        }
     }
 
     // MARK: - Content States

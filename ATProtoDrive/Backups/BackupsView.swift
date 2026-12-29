@@ -296,6 +296,7 @@ public struct BackupsView: View {
             .buttonStyle(.borderless)
             .disabled(backupStore.isLoading)
             .help("Refresh Backups")
+            .accessibilityLabel("Refresh Backups")
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
@@ -457,6 +458,7 @@ public struct BackupsView: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .help("Backup actions")
+                    .accessibilityLabel("Backup actions")
                 }
             }
 

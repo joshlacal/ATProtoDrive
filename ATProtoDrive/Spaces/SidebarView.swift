@@ -116,6 +116,7 @@ struct AccountSpacesSection: View {
                 }
                 .menuStyle(.borderlessButton)
                 .help("Add or Open Space")
+                .accessibilityLabel("Add or Open Space")
                 if model.isLoading {
                     ProgressView()
                         .controlSize(.mini)

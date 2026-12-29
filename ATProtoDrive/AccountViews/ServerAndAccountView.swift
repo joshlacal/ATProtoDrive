@@ -249,6 +249,7 @@ public struct ServerAndAccountView: View {
                     .buttonStyle(.borderless)
                     .foregroundStyle(.secondary)
                     .help("Copy DID")
+                    .accessibilityLabel(copiedDID ? "Copied DID" : "Copy DID")
                 }
             }
 
@@ -538,6 +539,7 @@ public struct ServerAndAccountView: View {
                             .buttonStyle(.borderless)
                             .foregroundStyle(.secondary)
                             .help("Copy DID")
+                            .accessibilityLabel(copiedDID ? "Copied DID" : "Copy DID")
                         }
                     }
 

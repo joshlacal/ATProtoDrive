@@ -42,6 +42,7 @@ public struct CreateSpaceSheet: View {
                         .font(.title3)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Close")
             }
             .padding()
 

@@ -717,10 +717,11 @@ struct DriveArchiveSheet: View {
                         Button {
                             search = ""
                         } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
+                            Label("Clear Filter", systemImage: "xmark.circle.fill")
                         }
+                        .labelStyle(.iconOnly)
                         .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.horizontal, 10)
@@ -840,6 +841,8 @@ struct DriveArchiveSheet: View {
             }
             .buttonStyle(.plain)
             .help(state == .all ? "Deselect" : "Select")
+            .accessibilityLabel(state == .all ? "Deselect \(item.name)" : "Select \(item.name)")
+            .accessibilityValue(state == .all ? "Selected" : (state == .partial ? "Partially selected" : "Not selected"))
 
             if row.hasChildren {
                 Button {
@@ -855,6 +858,8 @@ struct DriveArchiveSheet: View {
                         .frame(width: 12)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(row.isExpanded ? "Collapse \(item.name)" : "Expand \(item.name)")
+                .accessibilityValue(row.isExpanded ? "Expanded" : "Collapsed")
             } else {
                 Color.clear.frame(width: 12, height: 1)
             }
@@ -892,6 +897,7 @@ struct DriveArchiveSheet: View {
                 .buttonStyle(.borderless)
                 .disabled(item.current == nil || loadingPreviewID != nil)
                 .help("Quick Look preview (Space)")
+                .accessibilityLabel("Quick Look \(item.name)")
             }
         }
         .padding(.horizontal, 10)

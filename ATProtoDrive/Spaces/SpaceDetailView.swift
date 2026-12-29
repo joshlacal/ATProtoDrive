@@ -256,6 +256,7 @@ public struct SpaceDetailView: View {
             }
             .buttonStyle(.plain)
             .help("Dismiss Error")
+            .accessibilityLabel("Dismiss Error")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -306,6 +307,7 @@ public struct SpaceDetailView: View {
                     .controlSize(.small)
                     .disabled(model.isLoading)
                     .help("Reload Space Details")
+                    .accessibilityLabel("Reload Space Details")
                 }
 
                 Menu {
@@ -331,6 +333,8 @@ public struct SpaceDetailView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .help("Space Actions")
+                .accessibilityLabel("Space Actions")
             }
 
             HStack(spacing: 16) {
@@ -690,6 +694,7 @@ public struct SpaceDetailView: View {
                             .buttonStyle(.plain)
                             .disabled(updatingPolicyControl != nil)
                             .help("Remove \(appURI)")
+                            .accessibilityLabel("Remove \(appURI)")
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
@@ -1131,6 +1136,7 @@ public struct SpaceDetailView: View {
                                 .buttonStyle(.plain)
                                 .disabled(isUpdating)
                                 .help("Remove Member")
+                                .accessibilityLabel("Remove \(memberDID)")
                             }
                         }
                         .frame(minHeight: 40)
@@ -1288,6 +1294,7 @@ public struct SpaceDetailView: View {
                                     .foregroundStyle(.tertiary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Open \(repo.did)")
                         }
                         .frame(minHeight: 46)
                         .padding(.vertical, 4)

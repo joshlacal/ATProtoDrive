@@ -322,6 +322,7 @@ private struct InlineReferencedRecordInspector: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
                 .help("Back")
+                .accessibilityLabel("Back")
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 5) {

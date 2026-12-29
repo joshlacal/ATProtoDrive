@@ -44,6 +44,7 @@ public struct MemberEditor: View {
                         .font(.title3)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Close")
             }
             .padding()
 
