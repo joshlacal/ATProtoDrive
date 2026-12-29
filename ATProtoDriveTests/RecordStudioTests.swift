@@ -492,4 +492,57 @@ struct RecordStudioTests {
         #expect(profileStudio == nil)
         #expect(browserSession.path == postsPath)
     }
+
+    @MainActor
+    @Test("RecordStudioSession caches diff reads, coalesces rapid edits, and flushes deterministically")
+    func studioSessionDiffCachingAndCoalescing() async throws {
+        let row = RecordRow(
+            uri: "at://did:plc:alice/app.bsky.feed.post/3lbk2q8m9x22c",
+            collection: "app.bsky.feed.post",
+            rkey: "3lbk2q8m9x22c",
+            cid: "bafyreig7cidcache0000000001",
+            json: #"{"$type":"app.bsky.feed.post","text":"Initial"}"#
+        )
+        let session = RecordStudioSession.forEditing(
+            record: row,
+            diffDebounceNanoseconds: 40_000_000
+        )
+
+        // Repeated reads of diff, isDirty, and canSave never recompute diffs
+        #expect(session.diffComputationCount == 0)
+        _ = session.diff
+        _ = session.isDirty
+        _ = session.canSave
+        _ = session.diff
+        #expect(session.diffComputationCount == 0)
+
+        // Rapid edits coalesce into a single debounced off-main-thread diff computation
+        session.updateRawJSON(#"{"$type":"app.bsky.feed.post","text":"Edit 1"}"#)
+        session.updateRawJSON(#"{"$type":"app.bsky.feed.post","text":"Edit 2"}"#)
+        session.updateRawJSON(#"{"$type":"app.bsky.feed.post","text":"Edit 3"}"#)
+        #expect(session.isDirty)
+        #expect(session.canSave)
+        #expect(session.diffComputationCount == 0)
+
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(session.diffComputationCount == 1)
+        #expect(!session.isDiffPending)
+        #expect(session.diff.hasChanges)
+        #expect(session.diff.lines.contains(where: { $0.kind == .added && $0.text.contains("Edit 3") }))
+
+        // Additional reads after debounce settle still reuse cached diff
+        _ = session.diff
+        _ = session.isDirty
+        _ = session.canSave
+        #expect(session.diffComputationCount == 1)
+
+        // Whitespace/key-order-only raw JSON change flushes to clean before transition guard
+        session.updateRawJSON(#"{ "text" : "Initial", "$type" : "app.bsky.feed.post" }"#)
+        var didClose = false
+        let proceeded = session.requestTransition { didClose = true }
+        #expect(proceeded)
+        #expect(didClose)
+        #expect(!session.isDirty)
+        #expect(!session.pendingCloseConfirmation)
+    }
 }

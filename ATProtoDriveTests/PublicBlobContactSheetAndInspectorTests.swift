@@ -240,4 +240,76 @@ struct PublicBlobContactSheetAndInspectorTests {
         #expect(session.primarySelection == .blob(BlobLocator(scope: repository.scope, cid: targetCID)))
         #expect(session.isInspectorPresented)
     }
+
+    @Test("PreparedJSONTree precomputes container indexes in one pass and flattens visible rows lazily")
+    func preparedJSONTreeIndexesAndFlattensRows() throws {
+        let raw = #"""
+        {
+          "zFlag": true,
+          "aText": "hello",
+          "items": [1, 2],
+          "nested": {
+            "deeper": {
+              "leaf": 99
+            }
+          }
+        }
+        """#
+        let prepared = try #require(PreparedJSONTree.parse(rawJSON: raw, defaultMaxDepth: 1))
+        #expect(prepared.allContainerIDs == Set(["$", "$.items", "$.nested", "$.nested.deeper"]))
+        #expect(prepared.allExpandableChildIDs == Set(["$.items", "$.nested", "$.nested.deeper"]))
+        #expect(prepared.defaultExpandedIDs == Set(["$", "$.items", "$.nested"]))
+        #expect(prepared.defaultExpandedTopLevelChildIDs == Set(["$.items", "$.nested"]))
+
+        let initialRows = prepared.flattenedVisibleRows(
+            expanded: prepared.defaultExpandedIDs,
+            unwrapRootContainer: true,
+            includeEmptyRoot: true,
+            treatEmptyContainersAsExpandable: true
+        )
+        #expect(initialRows.map(\.id) == [
+            "$.aText",
+            "$.items",
+            "$.items[0]",
+            "$.items[1]",
+            "$.nested",
+            "$.nested.deeper",
+            "$.zFlag"
+        ])
+        #expect(initialRows.first(where: { $0.id == "$.nested.deeper" })?.isExpanded == false)
+
+        var expanded = prepared.defaultExpandedIDs
+        expanded.insert("$.nested.deeper")
+        let expandedRows = prepared.flattenedVisibleRows(
+            expanded: expanded,
+            unwrapRootContainer: true,
+            includeEmptyRoot: true,
+            treatEmptyContainersAsExpandable: true
+        )
+        #expect(expandedRows.contains(where: { $0.id == "$.nested.deeper.leaf" && $0.depth == 2 }))
+    }
+
+    @Test("PreparedJSONTree.prepare respects task cancellation and JSONTreeNode serializes container copy lazily")
+    func preparedJSONTreeCancellationAndLazyCopy() async throws {
+        let raw = #"{"b":2,"a":{"z":true,"m":[1,"x",null]}}"#
+
+        let cancelledTask = Task {
+            await PreparedJSONTree.prepare(rawJSON: raw)
+        }
+        cancelledTask.cancel()
+        let cancelledResult = await cancelledTask.value
+        #expect(cancelledResult == nil)
+
+        let prepared = try #require(await PreparedJSONTree.prepare(rawJSON: raw))
+        let containerNode = try #require(prepared.root.children.first(where: { $0.key == "a" }))
+        let copied = containerNode.serializedCopyString()
+        let data = try #require(copied.data(using: .utf8))
+        let reparsed = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(reparsed["z"] as? Bool == true)
+        #expect((reparsed["m"] as? [Any])?.count == 3)
+        // Verify sortedKeys formatting places "m" before "z"
+        let mRange = try #require(copied.range(of: "\"m\""))
+        let zRange = try #require(copied.range(of: "\"z\""))
+        #expect(mRange.lowerBound < zRange.lowerBound)
+    }
 }

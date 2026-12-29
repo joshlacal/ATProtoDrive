@@ -131,6 +131,9 @@ public struct RecordDocumentStudio: View {
         .onExitCommand {
             session.requestClose(onClose: onClose)
         }
+        .onDisappear {
+            session.cancelPendingDiff()
+        }
         .fileImporter(
             isPresented: $showingBlobImporter,
             allowedContentTypes: [.item],
@@ -908,7 +911,7 @@ public struct RecordDocumentStudio: View {
 
             GeometryReader { proxy in
                 ScrollView([.vertical, .horizontal]) {
-                    VStack(alignment: .leading, spacing: 0) {
+                    LazyVStack(alignment: .leading, spacing: 0) {
                         ForEach(diff.lines) { line in
                             diffLineRow(line, minWidth: proxy.size.width)
                         }
@@ -1086,6 +1089,7 @@ public struct RecordDocumentStudio: View {
         session.conflictMessage = nil
         session.apiError = nil
         session.revalidate()
+        await session.flushPendingDiff()
         guard session.canSave else { return }
 
         session.isSubmitting = true

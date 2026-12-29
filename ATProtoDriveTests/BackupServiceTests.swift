@@ -1300,6 +1300,36 @@ struct BackupServiceTests {
         #expect(!expandable.contains("$.text"))
     }
 
+    @Test("BackupJSONTreeNode lazily serializes nested container copyValue as sorted pretty-printed JSON")
+    func backupJSONTreeNodeLazyContainerCopy() throws {
+        let json = """
+        {
+          "meta": {
+            "zKey": true,
+            "aKey": 123,
+            "empty": null
+          },
+          "tags": ["alpha", "beta"]
+        }
+        """
+        let roots = BackupJSONTreeNode.parse(jsonString: json)
+        let meta = try #require(roots.first(where: { $0.key == "meta" }))
+        let copiedMeta = meta.copyValue
+        let metaData = try #require(copiedMeta.data(using: .utf8))
+        let parsedMeta = try #require(try JSONSerialization.jsonObject(with: metaData) as? [String: Any])
+        #expect(parsedMeta["aKey"] as? Int == 123)
+        #expect(parsedMeta["zKey"] as? Bool == true)
+        #expect(parsedMeta["empty"] is NSNull)
+        let aRange = try #require(copiedMeta.range(of: "\"aKey\""))
+        let zRange = try #require(copiedMeta.range(of: "\"zKey\""))
+        #expect(aRange.lowerBound < zRange.lowerBound)
+
+        let tags = try #require(roots.first(where: { $0.key == "tags" }))
+        let tagsData = try #require(tags.copyValue.data(using: .utf8))
+        let parsedTags = try #require(try JSONSerialization.jsonObject(with: tagsData) as? [String])
+        #expect(parsedTags == ["alpha", "beta"])
+    }
+
     @Test("BackupSnapshotDiff classifies added, modified, removed, and unchanged records accurately")
     func snapshotDiffClassifiesRecordsAndFilters() throws {
         let baseline: [BackupRecordEntry] = [

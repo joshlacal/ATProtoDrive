@@ -393,4 +393,62 @@ struct SpacesBrowserTests {
 
         #expect(RecordInspectorFieldParser.parseFields(from: "not-json").isEmpty)
     }
+
+    @MainActor
+    @Test("RecordInspectorFieldCache skips parsing in raw JSON mode, reuses cache, and drops stale results")
+    func testRecordInspectorFieldCacheRawSkipAndStaleCancellation() async {
+        actor InvocationCounter {
+            var count = 0
+            func increment() { count += 1 }
+            func value() -> Int { count }
+        }
+
+        let cache = RecordInspectorFieldCache()
+        let counter = InvocationCounter()
+        let jsonA = #"{"$type":"space.swan.doc","title":"Alpha"}"#
+        let jsonB = #"{"$type":"space.swan.doc","title":"Beta"}"#
+
+        // Raw JSON mode performs zero parses
+        await cache.prepare(recordID: "rec-a", json: jsonA, showRawJSON: true) { raw in
+            await counter.increment()
+            return RecordInspectorFieldParser.parseFields(from: raw)
+        }
+        #expect(await counter.value() == 0)
+        #expect(cache.parseCount == 0)
+        #expect(cache.fields.isEmpty)
+
+        // Switching to structured mode parses once
+        await cache.prepare(recordID: "rec-a", json: jsonA, showRawJSON: false) { raw in
+            await counter.increment()
+            return RecordInspectorFieldParser.parseFields(from: raw)
+        }
+        #expect(await counter.value() == 1)
+        #expect(cache.parseCount == 1)
+        #expect(cache.fields.contains(where: { $0.key == "title" && $0.value == "Alpha" }))
+
+        // Repeated prepare for the same record reuses cached fields without re-parsing
+        await cache.prepare(recordID: "rec-a", json: jsonA, showRawJSON: false) { raw in
+            await counter.increment()
+            return RecordInspectorFieldParser.parseFields(from: raw)
+        }
+        #expect(await counter.value() == 1)
+        #expect(cache.parseCount == 1)
+
+        // Stale slow parse for record A is dropped once record B supersedes it
+        let slowTaskA = Task {
+            await cache.prepare(recordID: "rec-stale", json: jsonA, showRawJSON: false) { raw in
+                try? await Task.sleep(for: .milliseconds(80))
+                return RecordInspectorFieldParser.parseFields(from: raw)
+            }
+        }
+        await Task.yield()
+        await cache.prepare(recordID: "rec-b", json: jsonB, showRawJSON: false) { raw in
+            RecordInspectorFieldParser.parseFields(from: raw)
+        }
+        await slowTaskA.value
+
+        #expect(cache.cachedKey == RecordInspectorFieldCache.Key(recordID: "rec-b", json: jsonB))
+        #expect(cache.fields.contains(where: { $0.key == "title" && $0.value == "Beta" }))
+        #expect(!cache.fields.contains(where: { $0.value == "Alpha" }))
+    }
 }
