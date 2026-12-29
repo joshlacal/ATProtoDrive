@@ -249,7 +249,8 @@ public final class SpaceListModel {
             }
             self.spaces = merged.isEmpty ? persistedItems : merged
             self.error = error.localizedDescription
-            spacesListLogger.error("Failed to load spaces: \(error.localizedDescription, privacy: .public)")
+            let errorSummary = error.redactedLogSummary
+            spacesListLogger.error("Failed to load spaces: \(errorSummary, privacy: .public)")
         }
     }
 
