@@ -8,6 +8,18 @@ extension UTType {
 
 @MainActor
 enum DrivePanels {
+    nonisolated static func uploadPickerMessage(
+        hasAccount: Bool,
+        isEncrypted: Bool,
+        isTeamDrive: Bool
+    ) -> String? {
+        guard hasAccount else { return nil }
+        if isEncrypted || isTeamDrive {
+            return "Files are encrypted on this Mac before upload. Uploaded folders include hidden files."
+        }
+        return "The server can read these files. Uploaded folders include hidden files. Use Backups to encrypt a folder before uploading."
+    }
+
     static func directory(_ prompt: String) -> URL? {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
@@ -40,8 +52,12 @@ extension DriveWorkspace {
             panel.message = "Select the same files or folders you brought into this folder earlier. You can review changes, including hidden files, before applying them."
         } else if let id, let item = model.catalog.items[id] {
             panel.message = "Choose the new contents of “\(item.name)”. The original version will be kept."
-        } else if model.account != nil {
-            panel.message = "The server can read these files. Uploaded folders include hidden files. Use Backups to encrypt a folder before uploading."
+        } else if let message = DrivePanels.uploadPickerMessage(
+            hasAccount: model.account != nil,
+            isEncrypted: model.isEncrypted,
+            isTeamDrive: model.teamDrive != nil
+        ) {
+            panel.message = message
         }
         guard panel.runModal() == .OK else { return }
         if compare { model.compareFinderFiles(panel.urls) }

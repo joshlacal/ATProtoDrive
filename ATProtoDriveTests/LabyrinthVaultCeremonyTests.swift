@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import ATProtoDrive
 
@@ -200,5 +201,84 @@ struct LabyrinthVaultCeremonyTests {
         #expect(fileMode == 0o600)
         #expect(fileExcluded == true)
         #expect(finalParentMode == initialParentMode)
+    }
+
+    @Test func uploadPickerMessageBranchesOnAccountAndEncryptionState() {
+        let encryptedMessage = "Files are encrypted on this Mac before upload. Uploaded folders include hidden files."
+        let plaintextWarning = "The server can read these files. Uploaded folders include hidden files. Use Backups to encrypt a folder before uploading."
+
+        #expect(
+            DrivePanels.uploadPickerMessage(hasAccount: true, isEncrypted: true, isTeamDrive: false)
+                == encryptedMessage
+        )
+        #expect(
+            DrivePanels.uploadPickerMessage(hasAccount: true, isEncrypted: true, isTeamDrive: true)
+                == encryptedMessage
+        )
+        #expect(
+            DrivePanels.uploadPickerMessage(hasAccount: true, isEncrypted: false, isTeamDrive: true)
+                == encryptedMessage
+        )
+        #expect(
+            DrivePanels.uploadPickerMessage(hasAccount: true, isEncrypted: false, isTeamDrive: false)
+                == plaintextWarning
+        )
+        #expect(
+            DrivePanels.uploadPickerMessage(hasAccount: false, isEncrypted: false, isTeamDrive: false)
+                == nil
+        )
+        #expect(
+            DrivePanels.uploadPickerMessage(hasAccount: false, isEncrypted: true, isTeamDrive: true)
+                == nil
+        )
+    }
+
+    @Test func revealedRecoveryCodeCopyFeedsCopyFeedbackAndClearsOnPasteboardChange() throws {
+        let pasteboard = InMemoryPasteboard()
+        let scheduledActions = OSAllocatedUnfairLock<[@Sendable () -> Void]>(initialState: [])
+        let schedule: SecurePasteboard.Scheduler = { _, action in
+            scheduledActions.withLock { $0.append(action) }
+        }
+
+        var feedback = DriveCodeCopyFeedback()
+        let firstGeneration = try #require(
+            DriveEncryptionSheet.copyRecoveryCode(
+                Self.sampleHyphenGroupedCode,
+                pasteboard: pasteboard,
+                schedule: schedule
+            )
+        )
+        feedback.record(firstGeneration)
+        #expect(feedback.generation == firstGeneration)
+        #expect(feedback.hasCopied)
+        #expect(pasteboard.readString() == Self.sampleHyphenGroupedCode)
+        #expect(pasteboard.markerTypes.contains(SecurePasteboard.concealedType))
+        #expect(pasteboard.markerTypes.contains(SecurePasteboard.transientType))
+
+        feedback.refresh(observing: firstGeneration, current: pasteboard.changeCount)
+        #expect(feedback.generation == firstGeneration)
+
+        // Overwriting the clipboard before expiry clears the transient "Copied" state.
+        #expect(pasteboard.copyString("unrelated clipboard entry"))
+        feedback.refresh(observing: firstGeneration, current: pasteboard.changeCount)
+        #expect(feedback.generation == nil)
+        #expect(feedback.hasCopied)
+
+        // Copying again and firing the 60-second auto-clear also advances changeCount and clears feedback.
+        let secondGeneration = try #require(
+            DriveEncryptionSheet.copyRecoveryCode(
+                Self.sampleHyphenGroupedCode,
+                pasteboard: pasteboard,
+                schedule: schedule
+            )
+        )
+        feedback.record(secondGeneration)
+        #expect(feedback.generation == secondGeneration)
+
+        let autoClear = try #require(scheduledActions.withLock { $0.last })
+        autoClear()
+        #expect(pasteboard.readString() == nil)
+        feedback.refresh(observing: secondGeneration, current: pasteboard.changeCount)
+        #expect(feedback.generation == nil)
     }
 }
