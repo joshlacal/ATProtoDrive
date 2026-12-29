@@ -15,10 +15,10 @@ struct DriveOfflineSheet: View {
     private var isMountedInFinder: Bool {
         if let finderController, !finderController.isDisabled {
             if let teamURI = model.teamDrive?.spaceURI {
-                return finderController.isMounted(forTeamSpaceURI: teamURI)
+                return finderController.isTeamDriveMountedInFinder(teamURI)
             }
             if let accountID = model.account?.id {
-                return finderController.isMounted(for: accountID)
+                return finderController.isAccountMountedInFinder(accountID)
             }
         }
         return model.isMountedInFinder
@@ -348,7 +348,7 @@ struct DriveOfflineSheet: View {
                 .font(.callout)
                 .foregroundStyle(DriveTheme.destructiveRed)
         }
-        if let problem = model.problem {
+        if let problem = model.sheetProblem {
             Text(problem)
                 .font(.callout)
                 .foregroundStyle(DriveTheme.destructiveRed)

@@ -66,9 +66,12 @@ protocol DriveV3ServerError: Error {
     var statusCode: Int { get }
     /// By lowercase name.
     var headers: [String: String] { get }
+    var serverMessage: String? { get }
 }
 
 extension DriveV3ServerError {
+    var serverMessage: String? { nil }
+
     /// The server can't take more work right now.
     var isBusy: Bool { statusCode == 503 }
 
@@ -78,8 +81,10 @@ extension DriveV3ServerError {
 
 extension ATProtoXRPCError: DriveV3ServerError {
     var name: String { error }
+    var serverMessage: String? { message }
 }
 
 extension ATProtoError: DriveV3ServerError {
     var name: String { error.errorName }
+    var serverMessage: String? { message }
 }

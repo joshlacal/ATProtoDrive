@@ -3,7 +3,7 @@ import ServiceManagement
 import SwiftUI
 
 struct DriveMenuBarView: View {
-    var onOpenDeepLink: (@MainActor (URL) -> Bool)? = nil
+    var onOpenDeepLink: (@MainActor (URL) -> Bool)?
     @Environment(DriveFinderController.self) private var finderController
     @Environment(AccountStore.self) private var accountStore
     @Environment(DriveAppCoordinator.self) private var appCoordinator: DriveAppCoordinator?
@@ -13,6 +13,7 @@ struct DriveMenuBarView: View {
     @State private var recoveryCodes: [String: String] = [:]
     @State private var unlockingDomainIDs: Set<String> = []
     @State private var unlockErrors: [String: String] = [:]
+    @State private var retryingRestoreDIDs: Set<String> = []
 
     private var enabledDIDs: [String] {
         finderController.config.enabledAccountDIDs.sorted()
@@ -377,11 +378,21 @@ struct DriveMenuBarView: View {
     private func teamDomainRow(for team: DrivePersistedTeamDriveRecord) -> some View {
         let domainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
         let account = accountStore.account(for: team.accountDID)
+        let disconnected = account == nil ? accountStore.disconnectedAccount(for: team.accountDID) : nil
         let isPaused = finderController.isPaused(accountDID: team.accountDID)
         let status = finderController.statuses[domainID]
-        let effectiveState: DriveSyncHealthState = isPaused ? .paused : (status?.state ?? .upToDate)
+        let effectiveState: DriveSyncHealthState
+        if isPaused {
+            effectiveState = .paused
+        } else if disconnected != nil && status?.state != .vaultLocked && status?.state != .conflict {
+            effectiveState = .authRequired
+        } else {
+            effectiveState = status?.state ?? .upToDate
+        }
         let pendingCount = status?.pendingChangesCount ?? 0
-        let isBusy = finderController.busyDomainIDs.contains(domainID) || unlockingDomainIDs.contains(domainID)
+        let isBusy = finderController.busyDomainIDs.contains(domainID)
+            || unlockingDomainIDs.contains(domainID)
+            || retryingRestoreDIDs.contains(team.accountDID)
         let needsApproval = finderController.registeredDomainIDs.contains(domainID)
             && !finderController.isUserEnabled(forTeamSpaceURI: team.spaceURI)
         let target = DriveRecoveryRequest.Target.teamDrive(accountDID: team.accountDID, spaceURI: team.spaceURI)
@@ -469,7 +480,13 @@ struct DriveMenuBarView: View {
                     finderController.openExtensionsSettings()
                 }
             } else {
-                domainRecoveryBanner(state: effectiveState, status: status, target: target)
+                domainRecoveryBanner(
+                    state: effectiveState,
+                    status: status,
+                    target: target,
+                    accountDID: team.accountDID,
+                    disconnected: disconnected
+                )
             }
         }
         .padding(.horizontal, 6)
@@ -483,14 +500,25 @@ struct DriveMenuBarView: View {
     private func accountDomainRow(for did: String) -> some View {
         let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: did)
         let account = accountStore.account(for: did)
+        let disconnected = account == nil ? accountStore.disconnectedAccount(for: did) : nil
         let handle = account?.handle
+            ?? disconnected?.handle
             ?? finderController.config.accountHandles[did]
             ?? String(did.suffix(8))
         let isPaused = finderController.isPaused(accountDID: did)
         let status = finderController.statuses[domainID]
-        let effectiveState: DriveSyncHealthState = isPaused ? .paused : (status?.state ?? .upToDate)
+        let effectiveState: DriveSyncHealthState
+        if isPaused {
+            effectiveState = .paused
+        } else if disconnected != nil && status?.state != .vaultLocked && status?.state != .conflict {
+            effectiveState = .authRequired
+        } else {
+            effectiveState = status?.state ?? .upToDate
+        }
         let pendingCount = status?.pendingChangesCount ?? 0
-        let isBusy = finderController.busyDomainIDs.contains(domainID) || unlockingDomainIDs.contains(domainID)
+        let isBusy = finderController.busyDomainIDs.contains(domainID)
+            || unlockingDomainIDs.contains(domainID)
+            || retryingRestoreDIDs.contains(did)
         let needsApproval = finderController.registeredDomainIDs.contains(domainID)
             && !finderController.isUserEnabled(for: did)
         let target = DriveRecoveryRequest.Target.personalDrive(accountDID: did)
@@ -585,7 +613,13 @@ struct DriveMenuBarView: View {
                     finderController.openExtensionsSettings()
                 }
             } else {
-                domainRecoveryBanner(state: effectiveState, status: status, target: target)
+                domainRecoveryBanner(
+                    state: effectiveState,
+                    status: status,
+                    target: target,
+                    accountDID: did,
+                    disconnected: disconnected
+                )
             }
         }
         .padding(.horizontal, 6)
@@ -600,7 +634,9 @@ struct DriveMenuBarView: View {
     private func domainRecoveryBanner(
         state: DriveSyncHealthState,
         status: DriveDomainSyncStatus?,
-        target: DriveRecoveryRequest.Target
+        target: DriveRecoveryRequest.Target,
+        accountDID: String,
+        disconnected: AccountStore.DisconnectedAccount?
     ) -> some View {
         switch state {
         case .conflict:
@@ -612,12 +648,21 @@ struct DriveMenuBarView: View {
                 routeRecovery(target: target, action: .resolveConflict)
             }
         case .authRequired:
-            inlineAttentionCTA(
-                message: "Sign in again to resume Finder sync.",
-                buttonTitle: "Sign In…",
-                tint: .orange
-            ) {
-                routeRecovery(target: target, action: .authenticate)
+            if let disconnected {
+                disconnectedOrAuthAttentionCTA(
+                    accountDID: accountDID,
+                    disconnected: disconnected,
+                    defaultMessage: "Sign in again to resume Finder sync.",
+                    defaultButtonTitle: "Sign In…"
+                )
+            } else {
+                inlineAttentionCTA(
+                    message: "Sign in again to resume Finder sync.",
+                    buttonTitle: "Sign In…",
+                    tint: .orange
+                ) {
+                    routeRecovery(target: target, action: .authenticate)
+                }
             }
         case .error:
             inlineAttentionCTA(
@@ -681,6 +726,68 @@ struct DriveMenuBarView: View {
                         .lineLimit(1)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func disconnectedOrAuthAttentionCTA(
+        accountDID: String,
+        disconnected: AccountStore.DisconnectedAccount?,
+        defaultMessage: String,
+        defaultButtonTitle: String
+    ) -> some View {
+        if let disconnected {
+            let isRetrying = retryingRestoreDIDs.contains(accountDID)
+            HStack(spacing: 6) {
+                Text(
+                    disconnected.reason.isPotentiallyTransient
+                        ? "\(disconnected.reason.summaryTitle). Retry restore or reconnect."
+                        : "Reconnect this account in ATProtoDrive to resume syncing."
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .lineLimit(2)
+                Spacer(minLength: 4)
+                if disconnected.reason.isPotentiallyTransient {
+                    Button(isRetrying ? "Retrying…" : "Retry") {
+                        performRetryRestore(did: accountDID)
+                    }
+                    .buttonStyle(.link)
+                    .font(.caption.weight(.medium))
+                    .disabled(isRetrying)
+                }
+                Button("Reconnect…") {
+                    if let url = DriveFinderController.deepLinkURL(action: "reconnect", accountDID: accountDID) {
+                        openAppRoute(url)
+                    } else {
+                        activateMainWindow()
+                    }
+                }
+                .buttonStyle(.link)
+                .font(.caption.weight(.medium))
+                .disabled(isRetrying)
+            }
+        } else {
+            inlineAttentionCTA(
+                message: defaultMessage,
+                buttonTitle: defaultButtonTitle,
+                tint: .orange
+            ) {
+                if let url = DriveFinderController.deepLinkURL(action: "reconnect", accountDID: accountDID) {
+                    openAppRoute(url)
+                } else {
+                    activateMainWindow()
+                }
+            }
+        }
+    }
+
+    private func performRetryRestore(did: String) {
+        guard !retryingRestoreDIDs.contains(did) else { return }
+        retryingRestoreDIDs.insert(did)
+        Task {
+            defer { retryingRestoreDIDs.remove(did) }
+            _ = await accountStore.retryRestore(did: did)
         }
     }
 

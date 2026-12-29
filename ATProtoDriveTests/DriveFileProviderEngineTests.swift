@@ -1560,4 +1560,223 @@ struct DriveFileProviderEngineTests {
         #expect(!matches(DriveCustomActionID.keepOffline, items: [trashedItem]))
         #expect(!matches(DriveCustomActionID.evictLocal, items: [trashedItem]))
     }
+
+    @Test func isUploadingUpdatesMetadataVersionAndMatchesMakeStamp() throws {
+        var catalog = DriveCatalog()
+        let itemID = UUID()
+        let version = DriveVersion(size: 512, blocks: nil)
+        let item = DriveItem(id: itemID, parent: nil, name: "draft.txt", kind: .file, versions: [version])
+        try catalog.insert(item)
+
+        let idleItem = DriveFileProviderItem(
+            item: item,
+            catalog: catalog,
+            isPendingUpload: true,
+            isUploading: false
+        )
+        let uploadingItem = DriveFileProviderItem(
+            item: item,
+            catalog: catalog,
+            isPendingUpload: true,
+            isUploading: true
+        )
+        let uploadedItem = DriveFileProviderItem(
+            item: item,
+            catalog: catalog,
+            isPendingUpload: false,
+            isUploading: false
+        )
+
+        #expect(!idleItem.isUploading)
+        #expect(!idleItem.isUploaded)
+        #expect(uploadingItem.isUploading)
+        #expect(!uploadingItem.isUploaded)
+        #expect(!uploadedItem.isUploading)
+        #expect(uploadedItem.isUploaded)
+
+        #expect(idleItem.itemVersion.metadataVersion != uploadingItem.itemVersion.metadataVersion)
+        #expect(uploadingItem.itemVersion.metadataVersion != uploadedItem.itemVersion.metadataVersion)
+        #expect(idleItem.itemVersion.contentVersion == uploadingItem.itemVersion.contentVersion)
+
+        let uploadingStamp = DriveFileProviderItem.makeStamp(
+            item: item,
+            catalog: catalog,
+            isPendingUpload: true,
+            isUploading: true
+        )
+        let idleStamp = DriveFileProviderItem.makeStamp(
+            item: item,
+            catalog: catalog,
+            isPendingUpload: true,
+            isUploading: false
+        )
+        #expect(uploadingStamp == uploadingItem.stamp)
+        #expect(idleStamp == idleItem.stamp)
+        #expect(uploadingStamp != idleStamp)
+    }
+
+    @Test func syncWithRemoteSignalsWorkingSetDuringActiveUploadAndClearsOnCompletion() async throws {
+        actor GatedCloudStorage: DriveStorage {
+            let underlying: any DriveStorage
+            private var gateCommit = false
+            private var gatedContinuation: CheckedContinuation<Void, Never>?
+            private var arrivedContinuation: CheckedContinuation<Void, Never>?
+            private var arrived = false
+
+            nonisolated var v3Space: String? { nil }
+
+            init(underlying: any DriveStorage) {
+                self.underlying = underlying
+            }
+
+            func enableGate() {
+                gateCommit = true
+                arrived = false
+            }
+
+            func waitForGateArrival() async {
+                if arrived { return }
+                await withCheckedContinuation { continuation in
+                    arrivedContinuation = continuation
+                }
+            }
+
+            func releaseGate() {
+                gateCommit = false
+                gatedContinuation?.resume()
+                gatedContinuation = nil
+            }
+
+            func load() async throws -> DriveCatalog {
+                try await underlying.load()
+            }
+
+            func get(_ block: DriveBlock) async throws -> Data {
+                try await underlying.get(block)
+            }
+
+            func commit(
+                _ catalog: DriveCatalog,
+                replacing before: DriveCatalog,
+                from source: any DriveReadable,
+                progress: @escaping DriveProgress
+            ) async throws -> DriveCatalog {
+                if gateCommit {
+                    arrived = true
+                    arrivedContinuation?.resume()
+                    arrivedContinuation = nil
+                    await withCheckedContinuation { continuation in
+                        gatedContinuation = continuation
+                    }
+                }
+                return try await underlying.commit(catalog, replacing: before, from: source, progress: progress)
+            }
+        }
+
+        final class SignalCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entries: [(domainID: String, workingSet: Bool)] = []
+
+            func record(_ domainID: String, _ workingSet: Bool) {
+                lock.lock()
+                entries.append((domainID, workingSet))
+                lock.unlock()
+            }
+
+            var workingSetCount: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return entries.filter(\.workingSet).count
+            }
+        }
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let accountDID = "did:plc:uploadsignal-\(UUID().uuidString.lowercased())"
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: accountDID)
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+
+        let baseRemote = DriveTestSpace().drive()
+        let gatedRemote = GatedCloudStorage(underlying: baseRemote)
+        let replica = DriveReplica(root: offlineRoot, account: accountDID)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let counter = SignalCounter()
+
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - upload.test",
+            backend: .cloud(
+                accountDID: accountDID,
+                replica: replica,
+                remoteProvider: { gatedRemote },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: accountDID, locksRoot: locksRoot)
+            ),
+            stateStore: stateStore,
+            configStore: configStore,
+            workingSetSignalCoalesceDelay: .milliseconds(10),
+            onNotifyChange: { id, ws in counter.record(id, ws) }
+        )
+
+        try await engine.ensureInitialized()
+
+        // Create a local file while paused so pending upload stays queued until we explicitly trigger syncWithRemote.
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [accountDID],
+            accountHandles: [accountDID: "upload.test"],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: false,
+            showMenuBarExtra: false,
+            syncPaused: true,
+            pollIntervalSeconds: 60
+        ))
+
+        let tempFile = dir.root.appendingPathComponent("upload.txt")
+        try Data("live upload payload".utf8).write(to: tempFile)
+        let template = TestItemTemplate(
+            id: "client-upload-1",
+            parent: .rootContainer,
+            name: "upload.txt",
+            type: .plainText,
+            size: 19
+        )
+        let created = try await engine.createItem(basedOn: template, fields: [.filename, .contents], contents: tempFile, options: [])
+        let createdUUID = try #require(UUID(uuidString: created.itemIdentifier.rawValue))
+
+        // Gate the remote commit inside syncWithRemote(force: true) to observe live upload state mid-flight.
+        await gatedRemote.enableGate()
+        let signalsBeforeSync = counter.workingSetCount
+        let syncTask = Task {
+            try await engine.syncWithRemote(force: true)
+        }
+        await gatedRemote.waitForGateArrival()
+
+        // Poll boundedly for the 10ms coalesced working-set signal to flush while the upload is actively in flight.
+        let signalDeadline = ContinuousClock.now + .seconds(2)
+        while counter.workingSetCount <= signalsBeforeSync && ContinuousClock.now < signalDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(await engine.activeUploadingItemIDs.contains(createdUUID))
+        #expect(counter.workingSetCount > signalsBeforeSync)
+
+        let liveItem = try #require(try await engine.item(for: created.itemIdentifier).value as? DriveFileProviderItem)
+        #expect(liveItem.isUploading)
+        #expect(!liveItem.isUploaded)
+        let anchorWhileUploading = try await engine.currentSyncAnchor()
+
+        // Release upload and verify activeUploadingItemIDs clears, sync anchor advances even at same revision, and item becomes uploaded.
+        await gatedRemote.releaseGate()
+        _ = try await syncTask.value
+        await engine.waitForBackgroundSync()
+
+        #expect(await engine.activeUploadingItemIDs.isEmpty)
+        let finalAnchor = try await engine.currentSyncAnchor()
+        #expect(finalAnchor != anchorWhileUploading)
+        let finalItem = try #require(try await engine.item(for: created.itemIdentifier).value as? DriveFileProviderItem)
+        #expect(!finalItem.isUploading)
+        #expect(finalItem.isUploaded)
+    }
 }

@@ -329,15 +329,22 @@ struct DriveEncryptionSheet: View {
                     Task {
                         do {
                             model.problem = nil
-                            revealedCode = try await model.storedRecoveryCode()
-                            showingVerify = false
-                            verifyCode.clear()
-                            verificationStatus = nil
+                            if let storedCode = try await model.storedRecoveryCode() {
+                                revealedCode = storedCode
+                                showingVerify = false
+                                verifyCode.clear()
+                                verificationStatus = nil
+                            } else {
+                                hasStoredKeychainCode = false
+                                revealedCode = nil
+                                model.problem = "No recovery code is stored in this Mac’s Keychain."
+                            }
                         } catch {
                             model.problem = DriveBrowser.describe(error)
                         }
                     }
                 }
+                .disabled(!hasStoredKeychainCode || model.busy != nil)
                 Button(
                     showingVerify ? "Hide Verify" : "Verify Saved Code",
                     systemImage: "checkmark.shield"
