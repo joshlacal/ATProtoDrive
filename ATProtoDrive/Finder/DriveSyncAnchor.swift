@@ -57,7 +57,7 @@ struct DriveCatalogGenerationSnapshot: Codable, Equatable, Sendable {
 
 /// Persists per-domain Finder sync state: generation snapshots for incremental
 /// change enumeration, non-destructive `finderHiddenTrash` records, per-item conflict IDs,
-/// and crash-replay `clientIDMap` entries for idempotent `createItem`.
+/// offline-pinned item IDs, and crash-replay `clientIDMap` entries for idempotent `createItem`.
 actor DriveDomainStateStore {
     struct PersistedState: Codable {
         var schema: Int = 1
@@ -66,12 +66,13 @@ actor DriveDomainStateStore {
         var hiddenTrashVersion: Int = 0
         var stateVersion: Int = 1
         var conflictItemIDs: Set<UUID> = []
+        var pinnedItemIDs: Set<UUID> = []
         var clientIDEntries: [ClientIDEntry] = []
 
         init() {}
 
         private enum CodingKeys: String, CodingKey {
-            case schema, snapshots, finderHiddenTrash, hiddenTrashVersion, stateVersion, conflictItemIDs, clientIDEntries
+            case schema, snapshots, finderHiddenTrash, hiddenTrashVersion, stateVersion, conflictItemIDs, pinnedItemIDs, clientIDEntries
         }
 
         init(from decoder: Decoder) throws {
@@ -82,6 +83,7 @@ actor DriveDomainStateStore {
             self.hiddenTrashVersion = try container.decodeIfPresent(Int.self, forKey: .hiddenTrashVersion) ?? 0
             self.stateVersion = try container.decodeIfPresent(Int.self, forKey: .stateVersion) ?? 1
             self.conflictItemIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .conflictItemIDs) ?? []
+            self.pinnedItemIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .pinnedItemIDs) ?? []
             self.clientIDEntries = try container.decodeIfPresent([ClientIDEntry].self, forKey: .clientIDEntries) ?? []
         }
     }
@@ -92,6 +94,7 @@ actor DriveDomainStateStore {
     }
 
     private let url: URL
+    private let lockURL: URL
     private let maxSnapshots = 64
     private let maxClientIDs = 4096
     private static let maxFileBytes = 32 * 1024 * 1024
@@ -104,6 +107,7 @@ actor DriveDomainStateStore {
         let safe = DriveFormat.digest(Data(domainID.utf8))
         self.url = root.appending(path: "domain-state", directoryHint: .isDirectory)
             .appendingPathComponent("\(safe).json")
+        self.lockURL = DriveCrossProcessLock.domainStateLockURL(forDomainID: domainID, root: root)
     }
 
     private func reloadFromDisk() -> PersistedState {
@@ -130,13 +134,11 @@ actor DriveDomainStateStore {
     }
 
     private func saveState(_ state: PersistedState) throws {
-        try DiskDriveStorage.makePrivateDirectory(url.deletingLastPathComponent())
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         let data = try encoder.encode(state)
         guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
-        try data.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try PrivateFileStorage.writePrivateFile(data, to: url)
         diskWriteCount += 1
         if let fingerprint = FileStatFingerprint.capture(at: url) {
             cached = state
@@ -144,6 +146,18 @@ actor DriveDomainStateStore {
         } else {
             cached = nil
             cachedFingerprint = nil
+        }
+    }
+
+    /// Serializes read-modify-write mutations across processes via per-domain advisory `flock(2)`.
+    private func mutateState<T>(_ body: (inout PersistedState) throws -> (changed: Bool, result: T)) throws -> T {
+        try DriveCrossProcessLock.withSyncLock(at: lockURL) {
+            var state = reloadFromDisk()
+            let (changed, result) = try body(&state)
+            if changed {
+                try saveState(state)
+            }
+            return result
         }
     }
 
@@ -167,38 +181,81 @@ actor DriveDomainStateStore {
 
     @discardableResult
     func setConflictItemIDs(_ ids: Set<UUID>) throws -> Bool {
-        var state = reloadFromDisk()
-        guard state.conflictItemIDs != ids else { return false }
-        state.conflictItemIDs = ids
-        state.stateVersion += 1
-        try saveState(state)
-        return true
+        try mutateState { state in
+            guard state.conflictItemIDs != ids else { return (false, false) }
+            state.conflictItemIDs = ids
+            state.stateVersion += 1
+            return (true, true)
+        }
+    }
+
+    func pinnedItemIDs() -> Set<UUID> {
+        reloadFromDisk().pinnedItemIDs
+    }
+
+    @discardableResult
+    func setPinned(_ ids: Set<UUID>, pinned: Bool) throws -> Bool {
+        guard !ids.isEmpty else { return false }
+        return try mutateState { state in
+            let before = state.pinnedItemIDs
+            if pinned {
+                state.pinnedItemIDs.formUnion(ids)
+            } else {
+                state.pinnedItemIDs.subtract(ids)
+            }
+            guard state.pinnedItemIDs != before else { return (false, false) }
+            state.stateVersion += 1
+            return (true, true)
+        }
+    }
+
+    func prunePinned(against catalog: DriveCatalog) throws -> Set<UUID> {
+        let current = reloadFromDisk().pinnedItemIDs
+        guard !current.isEmpty else { return [] }
+        let needsPrune = current.contains { id in
+            guard let item = catalog.items[id] else { return true }
+            return catalog.isTrashed(item)
+        }
+        guard needsPrune else { return current }
+        return try mutateState { state in
+            let before = state.pinnedItemIDs
+            state.pinnedItemIDs = state.pinnedItemIDs.filter { id in
+                guard let item = catalog.items[id] else { return false }
+                return !catalog.isTrashed(item)
+            }
+            guard state.pinnedItemIDs != before else { return (false, state.pinnedItemIDs) }
+            state.stateVersion += 1
+            return (true, state.pinnedItemIDs)
+        }
     }
 
     func recordSnapshot(generation: Int, stateVersion: Int? = nil, items: [UUID: DriveItemStamp]) throws {
-        var state = reloadFromDisk()
-        let effectiveStateVersion = stateVersion ?? state.stateVersion
-        let incoming = DriveCatalogGenerationSnapshot(
-            generation: generation,
-            stateVersion: effectiveStateVersion,
-            items: items
-        )
-        if state.snapshots.last == incoming {
-            return
+        try mutateState { state in
+            let effectiveStateVersion = stateVersion ?? state.stateVersion
+            let incoming = DriveCatalogGenerationSnapshot(
+                generation: generation,
+                stateVersion: effectiveStateVersion,
+                items: items
+            )
+            if state.snapshots.last == incoming {
+                return (false, ())
+            }
+            state.snapshots.removeAll { $0.generation == generation && ($0.stateVersion == effectiveStateVersion || $0.stateVersion == nil) }
+            state.snapshots.append(incoming)
+            if state.snapshots.count > maxSnapshots {
+                state.snapshots.removeFirst(state.snapshots.count - maxSnapshots)
+            }
+            return (true, ())
         }
-        state.snapshots.removeAll { $0.generation == generation && ($0.stateVersion == effectiveStateVersion || $0.stateVersion == nil) }
-        state.snapshots.append(incoming)
-        if state.snapshots.count > maxSnapshots {
-            state.snapshots.removeFirst(state.snapshots.count - maxSnapshots)
-        }
-        try saveState(state)
     }
 
     func snapshot(forGeneration generation: Int, stateVersion: Int? = nil) -> [UUID: DriveItemStamp]? {
         let snapshots = reloadFromDisk().snapshots
-        if let stateVersion,
-           let exact = snapshots.first(where: { $0.generation == generation && $0.stateVersion == stateVersion }) {
-            return exact.items
+        if let stateVersion {
+            if let exact = snapshots.first(where: { $0.generation == generation && $0.stateVersion == stateVersion }) {
+                return exact.items
+            }
+            return snapshots.first(where: { $0.generation == generation && $0.stateVersion == nil })?.items
         }
         return snapshots.first(where: { $0.generation == generation })?.items
     }
@@ -208,18 +265,22 @@ actor DriveDomainStateStore {
     }
 
     func hideInFinderTrash(id: UUID, trashedAt: Date) throws {
-        var state = reloadFromDisk()
-        if state.finderHiddenTrash[id] == trashedAt { return }
-        state.finderHiddenTrash[id] = trashedAt
-        state.hiddenTrashVersion += 1
-        try saveState(state)
+        try mutateState { state in
+            if state.finderHiddenTrash[id] == trashedAt { return (false, ()) }
+            state.finderHiddenTrash[id] = trashedAt
+            state.hiddenTrashVersion += 1
+            state.stateVersion += 1
+            return (true, ())
+        }
     }
 
     func clearHiddenTrash(id: UUID) throws {
-        var state = reloadFromDisk()
-        guard state.finderHiddenTrash.removeValue(forKey: id) != nil else { return }
-        state.hiddenTrashVersion += 1
-        try saveState(state)
+        try mutateState { state in
+            guard state.finderHiddenTrash.removeValue(forKey: id) != nil else { return (false, ()) }
+            state.hiddenTrashVersion += 1
+            state.stateVersion += 1
+            return (true, ())
+        }
     }
 
     func hiddenTrashIDs() -> Set<UUID> {
@@ -229,23 +290,36 @@ actor DriveDomainStateStore {
     /// Removes hidden-trash entries when an item has been restored in ATProtoDrive
     /// (or removed from the catalog entirely), so restored items reappear in Finder.
     func pruneHiddenTrash(against catalog: DriveCatalog) throws -> Set<UUID> {
-        var state = reloadFromDisk()
-        var changed = false
-        for (id, hiddenDate) in state.finderHiddenTrash {
+        let current = reloadFromDisk().finderHiddenTrash
+        guard !current.isEmpty else { return [] }
+        let needsPrune = current.contains { id, hiddenDate in
             guard let item = catalog.items[id],
-                  let currentTrashedAt = item.trashedAt,
+                  let currentTrashedAt = item.trashedAt ?? catalog.ancestors(of: item).compactMap(\.trashedAt).first,
                   abs(currentTrashedAt.timeIntervalSince(hiddenDate)) < 0.001
             else {
-                state.finderHiddenTrash.removeValue(forKey: id)
-                changed = true
-                continue
+                return true
             }
+            return false
         }
-        if changed {
-            state.hiddenTrashVersion += 1
-            try saveState(state)
+        guard needsPrune else { return Set(current.keys) }
+        return try mutateState { state in
+            var changed = false
+            for (id, hiddenDate) in state.finderHiddenTrash {
+                guard let item = catalog.items[id],
+                      let currentTrashedAt = item.trashedAt ?? catalog.ancestors(of: item).compactMap(\.trashedAt).first,
+                      abs(currentTrashedAt.timeIntervalSince(hiddenDate)) < 0.001
+                else {
+                    state.finderHiddenTrash.removeValue(forKey: id)
+                    changed = true
+                    continue
+                }
+            }
+            if changed {
+                state.hiddenTrashVersion += 1
+                state.stateVersion += 1
+            }
+            return (changed, Set(state.finderHiddenTrash.keys))
         }
-        return Set(state.finderHiddenTrash.keys)
     }
 
     nonisolated func isHidden(item: DriveItem, hiddenIDs: Set<UUID>, in catalog: DriveCatalog) -> Bool {
@@ -259,28 +333,35 @@ actor DriveDomainStateStore {
     }
 
     func rememberClientID(_ clientID: String, itemID: UUID) throws {
-        var state = reloadFromDisk()
-        state.clientIDEntries.removeAll { $0.clientID == clientID }
-        state.clientIDEntries.append(ClientIDEntry(clientID: clientID, itemID: itemID))
-        if state.clientIDEntries.count > maxClientIDs {
-            state.clientIDEntries.removeFirst(state.clientIDEntries.count - maxClientIDs)
+        try mutateState { state in
+            if state.clientIDEntries.last == ClientIDEntry(clientID: clientID, itemID: itemID) {
+                return (false, ())
+            }
+            state.clientIDEntries.removeAll { $0.clientID == clientID }
+            state.clientIDEntries.append(ClientIDEntry(clientID: clientID, itemID: itemID))
+            if state.clientIDEntries.count > maxClientIDs {
+                state.clientIDEntries.removeFirst(state.clientIDEntries.count - maxClientIDs)
+            }
+            return (true, ())
         }
-        try saveState(state)
     }
 
     func bumpStateVersion() throws {
-        var state = reloadFromDisk()
-        state.stateVersion += 1
-        try saveState(state)
+        try mutateState { state in
+            state.stateVersion += 1
+            return (true, ())
+        }
     }
 
     /// Permanently removes persisted Finder domain state (including cached item-name
     /// generation snapshots) from disk and clears the in-memory cache.
     func clear() throws {
-        cached = nil
-        cachedFingerprint = nil
-        if FileManager.default.fileExists(atPath: url.path) {
-            try FileManager.default.removeItem(at: url)
+        try DriveCrossProcessLock.withSyncLock(at: lockURL) {
+            cached = nil
+            cachedFingerprint = nil
+            if FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
         }
     }
 }

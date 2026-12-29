@@ -380,4 +380,118 @@ struct DriveWorkspaceLensTests {
         #expect(afterSync.catalog.items[copyItem.id] != nil)
         #expect(afterSync.catalog.items[sharedDuplicateID] != nil)
     }
+
+    @Test func offlineLensFolderSizesAndFiltersRemainExact() throws {
+        var catalog = DriveCatalog()
+        let rootFolder = try catalog.createFolder(named: "Design", parent: nil)
+        let nestedFolder = try catalog.createFolder(named: "Sketches", parent: rootFolder)
+
+        let pinnedFile = DriveItem(
+            parent: nestedFolder,
+            name: "Wireframe.txt",
+            kind: .file,
+            versions: [DriveVersion(size: 1_200, blocks: ["a"])]
+        )
+        let cloudFile = DriveItem(
+            parent: rootFolder,
+            name: "Spec.md",
+            kind: .file,
+            versions: [DriveVersion(size: 800, blocks: ["b"])]
+        )
+        var trashedFile = DriveItem(
+            parent: rootFolder,
+            name: "Old.txt",
+            kind: .file,
+            versions: [DriveVersion(size: 5_000, blocks: ["c"])]
+        )
+        trashedFile.trashedAt = Date()
+
+        try catalog.insert(pinnedFile)
+        try catalog.insert(cloudFile)
+        try catalog.insert(trashedFile)
+
+        let folderSizes = DriveOfflineSyncLensView.folderLogicalSizes(in: catalog)
+        #expect(folderSizes[nestedFolder] == 1_200)
+        #expect(folderSizes[rootFolder] == 2_000)
+
+        let allItems = catalog.items.values.filter { !catalog.isTrashed($0) }
+        let pinnedIDs: Set<UUID> = [pinnedFile.id, nestedFolder]
+        let onlyPinned = DriveOfflineSyncLensView.filterItems(allItems, pinnedIDs: pinnedIDs, availability: .pinned, query: "")
+        let onlyCloud = DriveOfflineSyncLensView.filterItems(allItems, pinnedIDs: pinnedIDs, availability: .cloudOnly, query: "")
+        let queryMatch = DriveOfflineSyncLensView.filterItems(allItems, pinnedIDs: pinnedIDs, availability: .all, query: "wire")
+
+        #expect(onlyPinned.count == 2)
+        #expect(onlyCloud.count == 2)
+        #expect(queryMatch.map(\.id) == [pinnedFile.id])
+    }
+
+    @MainActor @Test func finderUpdateReviewModelTracksCategoriesBreadcrumbsAndHiddenSelections() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root.appendingPathComponent("Drive"), isSample: true)
+        try await DriveSample.seed(library.disk)
+        let snapshot = try await library.disk.load()
+
+        let updatedNote = try folder.file("Design/Color reference.txt", bytes: Data("Updated palette".utf8))
+        _ = try folder.file("Design/Sketches/Proposal.txt", bytes: Data("New proposal".utf8))
+        let olderFile = try folder.file("Design/Site outline.md", bytes: Data("Older outline".utf8))
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date(timeIntervalSince1970: 1_500_000_000)],
+            ofItemAtPath: olderFile.path
+        )
+        let blockedFile = try folder.file("Receipts", bytes: Data("Type collision".utf8))
+
+        let plan = try await DriveFinderUpdate.compare(
+            [updatedNote.deletingLastPathComponent(), blockedFile],
+            into: nil,
+            catalog: snapshot,
+            storage: library.disk
+        )
+
+        let counts = DriveFinderUpdateReviewModel.categoryCounts(in: plan.rows)
+        #expect(counts.new >= 1)
+        #expect(counts.modified >= 1)
+        #expect(counts.olderCopy >= 1)
+        #expect(counts.blocked == 1)
+        #expect(counts.all == plan.rows.count)
+
+        let split = DriveFinderUpdateReviewModel.splitBreadcrumb(path: "Design / Sketches / Proposal.txt")
+        #expect(split.name == "Proposal.txt")
+        #expect(split.parentBreadcrumb == "Design › Sketches")
+        let rootSplit = DriveFinderUpdateReviewModel.splitBreadcrumb(path: "Receipts")
+        #expect(rootSplit.name == "Receipts")
+        #expect(rootSplit.parentBreadcrumb == nil)
+
+        // Select all applicable rows, then filter down to only `.new` rows; hiddenSelected must reflect modified + olderCopy selections.
+        let visibleNewOnly = DriveFinderUpdateReviewModel.filteredRows(in: plan, category: .new, query: "")
+        let summary = DriveFinderUpdateReviewModel.selectionSummary(
+            in: plan,
+            visibleRows: visibleNewOnly,
+            selected: plan.selectable
+        )
+        #expect(summary.totalSelected == plan.selectable.count)
+        #expect(summary.visibleSelected == visibleNewOnly.count)
+        #expect(summary.hiddenSelected == plan.selectable.count - visibleNewOnly.count)
+        #expect(summary.hiddenSelected > 0)
+        #expect(summary.selectedIncomingBytes > 0)
+    }
+
+    @Test func conflictCopyPreviewNameAndRepairBreadcrumbFormatting() throws {
+        #expect(DriveOfflineSheet.conflictedCopyPreviewName(for: "Notes.md") == "Notes (Conflicted Copy).md")
+        #expect(DriveOfflineSheet.conflictedCopyPreviewName(for: "README") == "README (Conflicted Copy)")
+
+        let veryLong = String(repeating: "a", count: 250) + ".txt"
+        let shortened = DriveOfflineSheet.conflictedCopyPreviewName(for: veryLong)
+        #expect(shortened.utf8.count <= 255)
+        #expect(shortened.hasSuffix(" (Conflicted Copy).txt"))
+
+        var catalog = DriveCatalog()
+        let projects = try catalog.createFolder(named: "Projects", parent: nil)
+        let alpha = try catalog.createFolder(named: "Alpha", parent: projects)
+        let doc = DriveItem(parent: alpha, name: "Plan.md", kind: .file, versions: [DriveVersion(size: 12, blocks: ["k"])])
+        try catalog.insert(doc)
+
+        #expect(DriveRepairView.parentBreadcrumb(for: doc, in: catalog) == "Projects › Alpha")
+        #expect(DriveRepairView.parentBreadcrumb(for: DriveItem(parent: nil, name: "Root.txt", kind: .file, versions: []), in: catalog) == nil)
+    }
 }

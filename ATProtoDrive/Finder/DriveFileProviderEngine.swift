@@ -3,12 +3,92 @@ import Darwin
 import FileProvider
 import Foundation
 import ImageIO
+#if canImport(QuickLookThumbnailing)
+import QuickLookThumbnailing
+#endif
 import UniformTypeIdentifiers
 import DriveCore
 
 private struct ProgressBox: @unchecked Sendable {
     let value: Progress
 }
+
+private struct SendableRefBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+private final class DriveThumbnailCache: @unchecked Sendable {
+    private let cache: NSCache<NSString, NSData>
+
+    init(countLimit: Int = 128, totalCostLimit: Int = 16 * 1024 * 1024) {
+        let cache = NSCache<NSString, NSData>()
+        cache.countLimit = countLimit
+        cache.totalCostLimit = totalCostLimit
+        self.cache = cache
+    }
+
+    func data(forKey key: String) -> Data? {
+        cache.object(forKey: key as NSString).map { Data(referencing: $0) }
+    }
+
+    func setData(_ data: Data, forKey key: String) {
+        cache.setObject(data as NSData, forKey: key as NSString, cost: data.count)
+    }
+
+    func clear() {
+        cache.removeAllObjects()
+    }
+}
+
+#if canImport(QuickLookThumbnailing)
+private final class QuickLookCancellationState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var continuation: CheckedContinuation<Data?, Never>?
+    private var timeoutTask: Task<Void, Never>?
+
+    func install(
+        continuation: CheckedContinuation<Data?, Never>,
+        timeoutTask: Task<Void, Never>
+    ) -> Bool {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            timeoutTask.cancel()
+            continuation.resume(returning: nil)
+            return false
+        }
+        self.continuation = continuation
+        self.timeoutTask = timeoutTask
+        lock.unlock()
+        return true
+    }
+
+    func finish(returning value: Data?) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        let timer = timeoutTask
+        timeoutTask = nil
+        lock.unlock()
+        timer?.cancel()
+        cont?.resume(returning: value)
+    }
+
+    func cancel(request: QLThumbnailGenerator.Request) {
+        lock.lock()
+        cancelled = true
+        let cont = continuation
+        continuation = nil
+        let timer = timeoutTask
+        timeoutTask = nil
+        lock.unlock()
+        timer?.cancel()
+        QLThumbnailGenerator.shared.cancel(request)
+        cont?.resume(returning: nil)
+    }
+}
+#endif
 
 /// Pure-Swift replicated File Provider engine backed by either the local
 /// `DiskDriveStorage` library or a cloud account's `DriveReplica` and drive.
@@ -82,6 +162,8 @@ actor DriveFileProviderEngine {
     let configStore: DriveSharedConfigStore
     let vaultStore: any DriveVaultKeyStore
     let onNotifyChange: @Sendable (_ domainID: String, _ signalWorkingSet: Bool) -> Void
+    let onOpenURL: @Sendable (URL) async -> Bool
+    let onCopyString: @Sendable (String) async -> Bool
 
     private var lastRemoteCheckAt: Date?
     private let minRemoteCheckInterval: TimeInterval = 15
@@ -91,7 +173,9 @@ actor DriveFileProviderEngine {
     private var backgroundSyncTask: Task<Void, Never>?
     private var backgroundSyncNeedsAnotherPass = false
     private var backgroundSyncForcePending = false
-    private static let supportedThumbnailTypes: Set<String> = [
+    private var activeUploadingItemIDs: Set<UUID> = []
+    private let thumbnailCache = DriveThumbnailCache()
+    private static let supportedImageTypes: Set<String> = [
         UTType.png.identifier,
         UTType.jpeg.identifier,
         UTType.heic.identifier,
@@ -101,7 +185,18 @@ actor DriveFileProviderEngine {
         UTType.tiff.identifier,
         UTType.bmp.identifier,
     ]
+    private static let supportedImageExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "heic", "heif", "webp", "gif", "tif", "tiff",
+        "bmp", "avif", "ico", "icns", "jp2", "psd", "dng", "cr2", "nef", "arw",
+    ]
+    private static let supportedQuickLookExtensions: Set<String> = [
+        "svg", "mp4", "mov", "m4v", "mkv", "webm", "avi",
+        "docx", "doc", "xlsx", "xls", "pptx", "ppt",
+        "pages", "numbers", "key", "odt", "ods", "odp",
+        "epub", "md", "markdown", "rtf", "html", "htm", "txt",
+    ]
     private static let maxThumbnailInputBytes = 16 * 1024 * 1024
+    private static let maxQuickLookThumbnailInputBytes = 64 * 1024 * 1024
 
     init(
         domainID: String,
@@ -110,7 +205,9 @@ actor DriveFileProviderEngine {
         stateStore: DriveDomainStateStore,
         configStore: DriveSharedConfigStore,
         vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
-        onNotifyChange: @escaping @Sendable (_ domainID: String, _ signalWorkingSet: Bool) -> Void = { _, _ in }
+        onNotifyChange: @escaping @Sendable (_ domainID: String, _ signalWorkingSet: Bool) -> Void = { _, _ in },
+        onOpenURL: @escaping @Sendable (URL) async -> Bool = { _ in false },
+        onCopyString: @escaping @Sendable (String) async -> Bool = { _ in false }
     ) {
         self.domainID = domainID
         self.displayName = displayName
@@ -119,11 +216,30 @@ actor DriveFileProviderEngine {
         self.configStore = configStore
         self.vaultStore = vaultStore
         self.onNotifyChange = onNotifyChange
+        self.onOpenURL = onOpenURL
+        self.onCopyString = onCopyString
     }
 
     var accountDID: String? {
         if case .cloud(let did, _, _, _) = backend { return did }
         return nil
+    }
+
+    var isCloudDomain: Bool {
+        if case .cloud = backend { return true }
+        return false
+    }
+
+    var teamSpaceURI: String? {
+        if case .cloud(_, let replica, _, _) = backend,
+           replica.ownerKey.hasPrefix("team|") {
+            return String(replica.ownerKey.dropFirst("team|".count))
+        }
+        return nil
+    }
+
+    func clearThumbnailCache() {
+        thumbnailCache.clear()
     }
 
     // MARK: - Initialization & Storage Access
@@ -144,6 +260,7 @@ actor DriveFileProviderEngine {
             try vaultStore.requireNotLocked(for: spaceURI)
         } catch {
             SpaceVaultLockRegistry.shared.lockSpace(spaceURI)
+            thumbnailCache.clear()
             await invalidateRemoteStorage()
             throw error
         }
@@ -253,7 +370,7 @@ actor DriveFileProviderEngine {
                     let refreshed = try await refreshRemoteStorageAfterAuthError(failedGeneration: generation)
                     _ = try await replica.sync(
                         with: refreshed,
-                        owner: did,
+                        owner: replica.ownerKey,
                         enable: true,
                         downloadAllBlocks: false,
                         waitForLock: .seconds(10)
@@ -354,23 +471,23 @@ actor DriveFileProviderEngine {
         resumesAt: Date? = nil,
         transferItems: [DriveDomainTransferItem]? = nil
     ) throws {
-        let existing = configStore.loadStatus(for: domainID)
-        let status = DriveDomainSyncStatus(
-            domainID: domainID,
-            accountDID: accountDID,
-            displayName: displayName,
-            state: state,
-            lastCheckedAt: lastCheckedAt ?? existing?.lastCheckedAt,
-            lastSyncedAt: lastSyncedAt ?? existing?.lastSyncedAt,
-            pendingChangesCount: pendingCount,
-            remoteRevision: remoteRevision ?? existing?.remoteRevision,
-            localGeneration: localGeneration ?? existing?.localGeneration,
-            lastError: lastError,
-            resumesAt: resumesAt,
-            updatedAt: Date(),
-            transferItems: transferItems ?? existing?.transferItems ?? []
-        )
-        try configStore.saveStatus(status)
+        try configStore.updateStatus(for: domainID) { existing in
+            DriveDomainSyncStatus(
+                domainID: domainID,
+                accountDID: accountDID,
+                displayName: displayName,
+                state: state,
+                lastCheckedAt: lastCheckedAt ?? existing?.lastCheckedAt,
+                lastSyncedAt: lastSyncedAt ?? existing?.lastSyncedAt,
+                pendingChangesCount: pendingCount,
+                remoteRevision: remoteRevision ?? existing?.remoteRevision,
+                localGeneration: localGeneration ?? existing?.localGeneration,
+                lastError: lastError,
+                resumesAt: resumesAt,
+                updatedAt: Date(),
+                transferItems: transferItems ?? existing?.transferItems ?? []
+            )
+        }
     }
 
     /// When the server takes requests again. Every process that syncs this drive reads the same status.
@@ -386,28 +503,189 @@ actor DriveFileProviderEngine {
         handleSyncError(error, pendingCount: (try? await replica.pendingItemIDs().count) ?? 0)
     }
 
+    // MARK: - Item Construction Context
+
+    private struct ItemBuildContext {
+        let hiddenIDs: Set<UUID>
+        let pinnedIDs: Set<UUID>
+        let badgedConflictIDs: Set<UUID>
+        let downloadedIDs: Set<UUID>?
+        let canEvictInDomain: Bool
+        let domainPendingUploadError: (any Error)?
+        let domainDownloadError: (any Error)?
+    }
+
+    private func domainStatusErrors() -> (uploading: (any Error)?, downloading: (any Error)?) {
+        guard isCloudDomain, let status = configStore.loadStatus(for: domainID) else {
+            return (nil, nil)
+        }
+        switch status.state {
+        case .vaultLocked:
+            let err = NSFileProviderError(
+                .notAuthenticated,
+                userInfo: [
+                    NSLocalizedDescriptionKey: DriveError.vaultLocked.localizedDescription,
+                ]
+            )
+            return (err, err)
+        case .authRequired:
+            let err = NSFileProviderError(
+                .notAuthenticated,
+                userInfo: [
+                    NSLocalizedDescriptionKey: status.lastError ?? DriveSyncAuthError.authenticationRequired.localizedDescription,
+                ]
+            )
+            return (err, err)
+        case .limited:
+            let err = NSFileProviderError(
+                .serverUnreachable,
+                userInfo: [
+                    NSLocalizedDescriptionKey: status.lastError ?? "Account server rate limit reached. Sync will resume automatically.",
+                ]
+            )
+            return (err, nil)
+        case .error:
+            if let message = status.lastError, !message.isEmpty {
+                let err = NSFileProviderError(
+                    .cannotSynchronize,
+                    userInfo: [NSLocalizedDescriptionKey: message]
+                )
+                return (err, nil)
+            }
+            return (nil, nil)
+        default:
+            return (nil, nil)
+        }
+    }
+
+    private func makeItemBuildContext(
+        snapshot: (catalog: DriveCatalog, pendingIDs: Set<UUID>, conflictItemIDs: Set<UUID>),
+        includeAvailabilityMap: Bool
+    ) async throws -> ItemBuildContext {
+        let hiddenIDs = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
+        let pinnedIDs = try await stateStore.prunePinned(against: snapshot.catalog)
+        let badgedConflictIDs = DriveFileProviderItem.conflictBadgedIDs(
+            in: snapshot.catalog,
+            conflictItemIDs: snapshot.conflictItemIDs
+        )
+        let downloadedIDs: Set<UUID>?
+        let canEvictInDomain: Bool
+        if case .cloud(_, let replica, _, _) = backend {
+            downloadedIDs = includeAvailabilityMap ? await replica.offlineItemAvailability(for: snapshot.catalog) : nil
+            let isLegacy = (try? await replica.copiesCurrentDrive()) ?? true
+            canEvictInDomain = !isLegacy
+        } else {
+            downloadedIDs = nil
+            canEvictInDomain = false
+        }
+        let errors = domainStatusErrors()
+        return ItemBuildContext(
+            hiddenIDs: hiddenIDs,
+            pinnedIDs: pinnedIDs,
+            badgedConflictIDs: badgedConflictIDs,
+            downloadedIDs: downloadedIDs,
+            canEvictInDomain: canEvictInDomain,
+            domainPendingUploadError: errors.uploading,
+            domainDownloadError: errors.downloading
+        )
+    }
+
+    private func isLocallyDownloaded(item: DriveItem, in catalog: DriveCatalog, context: ItemBuildContext) async -> Bool {
+        guard case .cloud(_, let replica, _, _) = backend else {
+            return true
+        }
+        if let map = context.downloadedIDs {
+            return map.contains(item.id)
+        }
+        if item.isFolder {
+            let descendants = catalog.items.values.filter { candidate in
+                !candidate.isFolder && !catalog.isTrashed(candidate)
+                    && catalog.ancestors(of: candidate).contains { $0.id == item.id }
+            }
+            for file in descendants {
+                if let ver = file.current, ver.size > 0, !(await replica.contains(ver)) {
+                    return false
+                }
+            }
+            return true
+        }
+        guard let current = item.current, current.size > 0 else { return true }
+        return await replica.contains(current)
+    }
+
+    private func uploadingError(
+        for itemID: UUID,
+        isPendingUpload: Bool,
+        conflictItemIDs: Set<UUID>,
+        context: ItemBuildContext
+    ) -> (any Error)? {
+        if conflictItemIDs.contains(itemID) {
+            return nil // DriveFileProviderItem attaches the standard conflict error automatically.
+        }
+        if isPendingUpload {
+            return context.domainPendingUploadError
+        }
+        return nil
+    }
+
+    private func makeFileProviderItem(
+        item: DriveItem,
+        snapshot: (catalog: DriveCatalog, pendingIDs: Set<UUID>, conflictItemIDs: Set<UUID>),
+        context: ItemBuildContext,
+        childItemCount: Int? = nil,
+        downloadedOverride: Bool? = nil
+    ) async -> DriveFileProviderItem {
+        let isPending = snapshot.pendingIDs.contains(item.id)
+        let isDownloaded: Bool
+        if let downloadedOverride {
+            isDownloaded = downloadedOverride
+        } else {
+            isDownloaded = await isLocallyDownloaded(item: item, in: snapshot.catalog, context: context)
+        }
+        let uploadErr = uploadingError(
+            for: item.id,
+            isPendingUpload: isPending,
+            conflictItemIDs: snapshot.conflictItemIDs,
+            context: context
+        )
+        let downloadErr = (!isDownloaded && isCloudDomain) ? context.domainDownloadError : nil
+        return DriveFileProviderItem(
+            item: item,
+            catalog: snapshot.catalog,
+            isPendingUpload: isPending,
+            conflictItemIDs: snapshot.conflictItemIDs,
+            badgedConflictIDs: context.badgedConflictIDs,
+            hiddenIDs: context.hiddenIDs,
+            childItemCount: childItemCount,
+            isUploading: activeUploadingItemIDs.contains(item.id),
+            isCloudDomain: isCloudDomain,
+            isTeamDrive: teamSpaceURI != nil,
+            currentAccountDID: accountDID,
+            isDownloadedLocally: isDownloaded,
+            isPinnedOffline: context.pinnedIDs.contains(item.id),
+            canEvictLocally: context.canEvictInDomain,
+            uploadingError: uploadErr,
+            downloadingError: downloadErr
+        )
+    }
+
     // MARK: - Item Lookup
 
     func item(for identifier: NSFileProviderItemIdentifier) async throws -> ItemBox {
-        if identifier == .rootContainer { return ItemBox(value: DriveRootFileProviderItem()) }
+        if identifier == .rootContainer { return ItemBox(value: DriveRootFileProviderItem(displayName: displayName)) }
         if identifier == .trashContainer { return ItemBox(value: DriveTrashFileProviderItem()) }
         guard let uuid = UUID(uuidString: identifier.rawValue) else {
             throw NSFileProviderError(.noSuchItem)
         }
         let snapshot = try await loadLocalSnapshot()
-        let hiddenIDs = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
+        let context = try await makeItemBuildContext(snapshot: snapshot, includeAvailabilityMap: false)
         guard let item = snapshot.catalog.items[uuid],
-              !stateStore.isHidden(item: item, hiddenIDs: hiddenIDs, in: snapshot.catalog)
+              !stateStore.isHidden(item: item, hiddenIDs: context.hiddenIDs, in: snapshot.catalog)
         else {
             throw NSFileProviderError(.noSuchItem)
         }
-        return ItemBox(value: DriveFileProviderItem(
-            item: item,
-            catalog: snapshot.catalog,
-            isPendingUpload: snapshot.pendingIDs.contains(item.id),
-            conflictItemIDs: snapshot.conflictItemIDs,
-            hiddenIDs: hiddenIDs
-        ))
+        let fpItem = await makeFileProviderItem(item: item, snapshot: snapshot, context: context)
+        return ItemBox(value: fpItem)
     }
 
     // MARK: - Enumeration & Incremental Changes
@@ -416,19 +694,33 @@ actor DriveFileProviderEngine {
         catalog: DriveCatalog,
         pendingIDs: Set<UUID>,
         conflictItemIDs: Set<UUID>,
-        badgedConflictIDs: Set<UUID>? = nil,
-        hiddenIDs: Set<UUID>
+        context: ItemBuildContext
     ) -> [UUID: DriveItemStamp] {
-        let resolvedBadgedIDs = badgedConflictIDs ?? DriveFileProviderItem.conflictBadgedIDs(in: catalog, conflictItemIDs: conflictItemIDs)
         var stamps: [UUID: DriveItemStamp] = [:]
         stamps.reserveCapacity(catalog.items.count)
+        let isTeam = teamSpaceURI != nil
+        let did = accountDID
         for item in catalog.items.values {
-            if stateStore.isHidden(item: item, hiddenIDs: hiddenIDs, in: catalog) { continue }
+            if stateStore.isHidden(item: item, hiddenIDs: context.hiddenIDs, in: catalog) { continue }
+            let isPending = pendingIDs.contains(item.id)
+            let uploadErr = uploadingError(
+                for: item.id,
+                isPendingUpload: isPending,
+                conflictItemIDs: conflictItemIDs,
+                context: context
+            )
             stamps[item.id] = DriveFileProviderItem.makeStamp(
                 item: item,
                 catalog: catalog,
-                isPendingUpload: pendingIDs.contains(item.id),
-                badgedConflictIDs: resolvedBadgedIDs
+                isPendingUpload: isPending,
+                conflictItemIDs: conflictItemIDs,
+                badgedConflictIDs: context.badgedConflictIDs,
+                isUploading: activeUploadingItemIDs.contains(item.id),
+                isDownloadedLocally: context.downloadedIDs?.contains(item.id) ?? true,
+                isPinnedOffline: context.pinnedIDs.contains(item.id),
+                isTeamDrive: isTeam,
+                currentAccountDID: did,
+                uploadingError: uploadErr
             )
         }
         return stamps
@@ -487,19 +779,18 @@ actor DriveFileProviderEngine {
     ) async throws -> EnumerationPage {
         let snapshot = try await loadLocalSnapshot()
         scheduleBackgroundRefreshIfStale()
-        let hiddenIDs = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
+        let context = try await makeItemBuildContext(snapshot: snapshot, includeAvailabilityMap: true)
 
         if container != .rootContainer && container != .trashContainer && container != .workingSet {
             guard let folderUUID = UUID(uuidString: container.rawValue),
                   let folder = snapshot.catalog.items[folderUUID],
                   folder.isFolder,
-                  !stateStore.isHidden(item: folder, hiddenIDs: hiddenIDs, in: snapshot.catalog)
+                  !stateStore.isHidden(item: folder, hiddenIDs: context.hiddenIDs, in: snapshot.catalog)
             else {
                 throw NSFileProviderError(.noSuchItem)
             }
         }
 
-        let badgedConflictIDs = DriveFileProviderItem.conflictBadgedIDs(in: snapshot.catalog, conflictItemIDs: snapshot.conflictItemIDs)
         let anchor = await stateStore.currentAnchor(generation: snapshot.catalog.revision)
         let shouldRecordSnapshot: Bool
         if pageOffset <= 0 {
@@ -517,8 +808,7 @@ actor DriveFileProviderEngine {
                 catalog: snapshot.catalog,
                 pendingIDs: snapshot.pendingIDs,
                 conflictItemIDs: snapshot.conflictItemIDs,
-                badgedConflictIDs: badgedConflictIDs,
-                hiddenIDs: hiddenIDs
+                context: context
             )
             try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, stateVersion: anchor.stateVersion, items: built)
             stamps = built
@@ -532,7 +822,7 @@ actor DriveFileProviderEngine {
             if let stamps {
                 matches = stamps[item.id].map { matchesContainer($0, container: container) } ?? false
             } else {
-                matches = matchesContainer(item: item, catalog: snapshot.catalog, hiddenIDs: hiddenIDs, container: container)
+                matches = matchesContainer(item: item, catalog: snapshot.catalog, hiddenIDs: context.hiddenIDs, container: container)
             }
             guard matches else { continue }
             let depth = item.trashedAt != nil ? 0 : snapshot.catalog.ancestors(of: item).count
@@ -551,30 +841,32 @@ actor DriveFileProviderEngine {
         let nextOffset: Int? = (safeOffset + slice.count) < entries.count ? (safeOffset + slice.count) : nil
 
         let childCounts: [UUID: Int] = slice.contains(where: { $0.item.isFolder })
-            ? DriveFileProviderItem.directChildCounts(in: snapshot.catalog, hiddenIDs: hiddenIDs)
+            ? DriveFileProviderItem.directChildCounts(in: snapshot.catalog, hiddenIDs: context.hiddenIDs)
             : [:]
-        let items: [NSFileProviderItem] = slice.map { pair in
-            DriveFileProviderItem(
+        var items: [NSFileProviderItem] = []
+        items.reserveCapacity(slice.count)
+        for pair in slice {
+            let downloaded = context.downloadedIDs?.contains(pair.item.id) ?? true
+            let fpItem = await makeFileProviderItem(
                 item: pair.item,
-                catalog: snapshot.catalog,
-                isPendingUpload: snapshot.pendingIDs.contains(pair.item.id),
-                badgedConflictIDs: badgedConflictIDs,
-                hiddenIDs: hiddenIDs,
-                childItemCount: pair.item.isFolder ? (childCounts[pair.item.id] ?? 0) : nil
+                snapshot: snapshot,
+                context: context,
+                childItemCount: pair.item.isFolder ? (childCounts[pair.item.id] ?? 0) : nil,
+                downloadedOverride: downloaded
             )
+            items.append(fpItem)
         }
         return EnumerationPage(items: items, nextOffset: nextOffset, syncAnchor: anchor)
     }
 
     func currentSyncAnchor() async throws -> DriveSyncAnchor {
         let snapshot = try await loadLocalSnapshot()
-        _ = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
-        let hiddenIDs = await stateStore.hiddenTrashIDs()
+        let context = try await makeItemBuildContext(snapshot: snapshot, includeAvailabilityMap: isCloudDomain)
         let stamps = buildStamps(
             catalog: snapshot.catalog,
             pendingIDs: snapshot.pendingIDs,
             conflictItemIDs: snapshot.conflictItemIDs,
-            hiddenIDs: hiddenIDs
+            context: context
         )
         let anchor = await stateStore.currentAnchor(generation: snapshot.catalog.revision)
         try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, stateVersion: anchor.stateVersion, items: stamps)
@@ -587,7 +879,7 @@ actor DriveFileProviderEngine {
     ) async throws -> ChangeSet {
         let snapshot = try await loadLocalSnapshot()
         scheduleBackgroundRefreshIfStale()
-        let hiddenIDs = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
+        let context = try await makeItemBuildContext(snapshot: snapshot, includeAvailabilityMap: true)
         let nextAnchor = await stateStore.currentAnchor(generation: snapshot.catalog.revision)
 
         if anchor == nextAnchor {
@@ -598,13 +890,11 @@ actor DriveFileProviderEngine {
             throw NSFileProviderError(.syncAnchorExpired)
         }
 
-        let badgedConflictIDs = DriveFileProviderItem.conflictBadgedIDs(in: snapshot.catalog, conflictItemIDs: snapshot.conflictItemIDs)
         let currentStamps = buildStamps(
             catalog: snapshot.catalog,
             pendingIDs: snapshot.pendingIDs,
             conflictItemIDs: snapshot.conflictItemIDs,
-            badgedConflictIDs: badgedConflictIDs,
-            hiddenIDs: hiddenIDs
+            context: context
         )
         try await stateStore.recordSnapshot(generation: snapshot.catalog.revision, stateVersion: nextAnchor.stateVersion, items: currentStamps)
 
@@ -637,17 +927,20 @@ actor DriveFileProviderEngine {
         deleted.sort { $0.rawValue < $1.rawValue }
 
         let childCounts: [UUID: Int] = updatedEntries.contains(where: { $0.item.isFolder })
-            ? DriveFileProviderItem.directChildCounts(in: snapshot.catalog, hiddenIDs: hiddenIDs)
+            ? DriveFileProviderItem.directChildCounts(in: snapshot.catalog, hiddenIDs: context.hiddenIDs)
             : [:]
-        let updatedItems: [NSFileProviderItem] = updatedEntries.map { pair in
-            DriveFileProviderItem(
+        var updatedItems: [NSFileProviderItem] = []
+        updatedItems.reserveCapacity(updatedEntries.count)
+        for pair in updatedEntries {
+            let downloaded = context.downloadedIDs?.contains(pair.item.id) ?? true
+            let fpItem = await makeFileProviderItem(
                 item: pair.item,
-                catalog: snapshot.catalog,
-                isPendingUpload: snapshot.pendingIDs.contains(pair.item.id),
-                badgedConflictIDs: badgedConflictIDs,
-                hiddenIDs: hiddenIDs,
-                childItemCount: pair.item.isFolder ? (childCounts[pair.item.id] ?? 0) : nil
+                snapshot: snapshot,
+                context: context,
+                childItemCount: pair.item.isFolder ? (childCounts[pair.item.id] ?? 0) : nil,
+                downloadedOverride: downloaded
             )
+            updatedItems.append(fpItem)
         }
         return ChangeSet(updated: updatedItems, deleted: deleted, nextAnchor: nextAnchor)
     }
@@ -660,21 +953,38 @@ actor DriveFileProviderEngine {
         destinationDirectory: URL,
         progress: Progress = Progress()
     ) async throws -> FetchedFile {
+        try Task.checkCancellation()
+        if progress.isCancelled { throw CancellationError() }
         guard let uuid = UUID(uuidString: identifier.rawValue) else {
             throw NSFileProviderError(.noSuchItem)
         }
         let snapshot = try await loadLocalSnapshot()
-        let hiddenIDs = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
+        let context = try await makeItemBuildContext(snapshot: snapshot, includeAvailabilityMap: false)
         guard let item = snapshot.catalog.items[uuid],
               !item.isFolder,
               let version = item.current,
-              !stateStore.isHidden(item: item, hiddenIDs: hiddenIDs, in: snapshot.catalog)
+              !stateStore.isHidden(item: item, hiddenIDs: context.hiddenIDs, in: snapshot.catalog)
         else {
             throw NSFileProviderError(.noSuchItem)
         }
 
+        if let requestedVersion, !requestedVersion.contentVersion.isEmpty {
+            let currentContentVersion = DriveFileProviderItem.contentVersion(for: item)
+            if requestedVersion.contentVersion != currentContentVersion {
+                throw NSFileProviderError(.versionNoLongerAvailable)
+            }
+        }
+
         try DiskDriveStorage.makePrivateDirectory(destinationDirectory)
-        let tempURL = destinationDirectory.appendingPathComponent("atd-fetch-\(UUID().uuidString)")
+        let sanitizedExt = String(
+            item.fileExtension.unicodeScalars
+                .filter { CharacterSet.alphanumerics.contains($0) }
+                .prefix(16)
+        )
+        let tempName = sanitizedExt.isEmpty
+            ? "atd-fetch-\(UUID().uuidString)"
+            : "atd-fetch-\(UUID().uuidString).\(sanitizedExt)"
+        let tempURL = destinationDirectory.appendingPathComponent(tempName)
         let fd = open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -745,7 +1055,7 @@ actor DriveFileProviderEngine {
                         try Task.checkCancellation()
                         if progressBox.value.isCancelled { throw CancellationError() }
                         let offset = UInt64(index) * UInt64(DriveFormat.blockSize)
-                        try handle.seek(toFileOffset: offset)
+                        try handle.seek(toOffset: offset)
                         try handle.write(contentsOf: data)
                         written += Int64(data.count)
                         progressBox.value.completedUnitCount = min(written, progressBox.value.totalUnitCount)
@@ -784,12 +1094,11 @@ actor DriveFileProviderEngine {
         progress.completedUnitCount = progress.totalUnitCount
         succeeded = true
 
-        let fpItem = DriveFileProviderItem(
+        let fpItem = await makeFileProviderItem(
             item: item,
-            catalog: snapshot.catalog,
-            isPendingUpload: snapshot.pendingIDs.contains(item.id),
-            conflictItemIDs: snapshot.conflictItemIDs,
-            hiddenIDs: hiddenIDs
+            snapshot: snapshot,
+            context: context,
+            downloadedOverride: true
         )
         return FetchedFile(url: tempURL, item: fpItem)
     }
@@ -965,13 +1274,10 @@ actor DriveFileProviderEngine {
         // Crash-replay idempotency: reuse previously committed UUID for this client ID.
         if let existingID = await stateStore.mappedUUID(forClientID: template.clientID) {
             let snapshot = try await loadLocalSnapshot()
-            if let existing = snapshot.catalog.items[existingID] {
-                return DriveFileProviderItem(
-                    item: existing,
-                    catalog: snapshot.catalog,
-                    isPendingUpload: snapshot.pendingIDs.contains(existing.id),
-                    conflictItemIDs: snapshot.conflictItemIDs
-                )
+            let context = try await makeItemBuildContext(snapshot: snapshot, includeAvailabilityMap: false)
+            if let existing = snapshot.catalog.items[existingID],
+               !stateStore.isHidden(item: existing, hiddenIDs: context.hiddenIDs, in: snapshot.catalog) {
+                return await makeFileProviderItem(item: existing, snapshot: snapshot, context: context)
             }
         }
 
@@ -987,10 +1293,20 @@ actor DriveFileProviderEngine {
         for attempt in 0..<5 {
             try Task.checkCancellation()
             let snapshot = try await loadLocalSnapshot()
+            let context = try await makeItemBuildContext(snapshot: snapshot, includeAvailabilityMap: false)
             var draft = snapshot.catalog
             if let parentID {
                 guard let parent = draft.items[parentID], parent.isFolder, !draft.isTrashed(parent) else {
                     throw NSFileProviderError(.noSuchItem)
+                }
+                let parentShared = DriveFileProviderItem.sharedState(
+                    for: parent,
+                    in: draft,
+                    isTeamDrive: teamSpaceURI != nil,
+                    currentAccountDID: accountDID
+                )
+                if parentShared.isReadOnly {
+                    throw CocoaError(.fileWriteNoPermission)
                 }
             }
             let nameKey = DriveFormat.nameKey(template.filename)
@@ -999,19 +1315,9 @@ actor DriveFileProviderEngine {
             }) {
                 if options.contains(.mayAlreadyExist) && colliding.isFolder == isFolder {
                     try await stateStore.rememberClientID(template.clientID, itemID: colliding.id)
-                    return DriveFileProviderItem(
-                        item: colliding,
-                        catalog: draft,
-                        isPendingUpload: snapshot.pendingIDs.contains(colliding.id),
-                        conflictItemIDs: snapshot.conflictItemIDs
-                    )
+                    return await makeFileProviderItem(item: colliding, snapshot: snapshot, context: context)
                 }
-                let collidingItem = DriveFileProviderItem(
-                    item: colliding,
-                    catalog: draft,
-                    isPendingUpload: snapshot.pendingIDs.contains(colliding.id),
-                    conflictItemIDs: snapshot.conflictItemIDs
-                )
+                let collidingItem = await makeFileProviderItem(item: colliding, snapshot: snapshot, context: context)
                 throw NSError(
                     domain: NSFileProviderErrorDomain,
                     code: NSFileProviderError.filenameCollision.rawValue,
@@ -1021,7 +1327,8 @@ actor DriveFileProviderEngine {
 
             let newID = UUID()
             let createdDate = template.creationDate ?? template.contentModificationDate ?? Date()
-            let modifiedDate = staged?.modified ?? template.contentModificationDate ?? createdDate
+            let explicitModified = fields.contains(.contentModificationDate) ? template.contentModificationDate : nil
+            let modifiedDate = explicitModified ?? staged?.modified ?? template.contentModificationDate ?? createdDate
             let versions: [DriveVersion] = isFolder ? [] : [
                 DriveVersion(date: modifiedDate, size: staged?.size ?? 0, blocks: staged?.blocks ?? [])
             ]
@@ -1041,11 +1348,13 @@ actor DriveFileProviderEngine {
                 try await stateStore.rememberClientID(template.clientID, itemID: newID)
                 let postState = await scheduleBackgroundPushIfCloud()
                 onNotifyChange(domainID, false)
-                return DriveFileProviderItem(
+                let postSnapshot = (catalog: next, pendingIDs: postState.pendingIDs, conflictItemIDs: postState.conflictItemIDs)
+                let postContext = try await makeItemBuildContext(snapshot: postSnapshot, includeAvailabilityMap: false)
+                return await makeFileProviderItem(
                     item: newItem,
-                    catalog: next,
-                    isPendingUpload: postState.pendingIDs.contains(newID),
-                    conflictItemIDs: postState.conflictItemIDs
+                    snapshot: postSnapshot,
+                    context: postContext,
+                    downloadedOverride: true
                 )
             } catch DriveError.conflict where attempt < 4 {
                 try await Task.sleep(for: .milliseconds(30 * (attempt + 1)))
@@ -1102,9 +1411,22 @@ actor DriveFileProviderEngine {
         for attempt in 0..<5 {
             try Task.checkCancellation()
             let snapshot = try await loadLocalSnapshot()
+            let context = try await makeItemBuildContext(snapshot: snapshot, includeAvailabilityMap: false)
             var draft = snapshot.catalog
-            guard let existing = draft.items[uuid] else {
+            guard let existing = draft.items[uuid],
+                  !stateStore.isHidden(item: existing, hiddenIDs: context.hiddenIDs, in: draft)
+            else {
                 throw NSFileProviderError(.noSuchItem)
+            }
+
+            let existingShared = DriveFileProviderItem.sharedState(
+                for: existing,
+                in: draft,
+                isTeamDrive: teamSpaceURI != nil,
+                currentAccountDID: accountDID
+            )
+            if existingShared.isReadOnly {
+                throw CocoaError(.fileWriteNoPermission)
             }
 
             let targetParentIdentifier = changedFields.contains(.parentItemIdentifier)
@@ -1112,23 +1434,35 @@ actor DriveFileProviderEngine {
                 : (existing.trashedAt != nil ? .trashContainer : (existing.parent.map { NSFileProviderItemIdentifier($0.uuidString.lowercased()) } ?? .rootContainer))
             let targetName = changedFields.contains(.filename) ? item.filename : existing.name
             let itemModified = item.contentModificationDate
-            let targetModified = staged?.modified ?? (changedFields.contains(.contentModificationDate) ? (itemModified ?? Date()) : existing.modified)
+            let explicitModified = changedFields.contains(.contentModificationDate) ? itemModified : nil
+            let targetModified = explicitModified ?? staged?.modified ?? existing.modified
 
             var didTrash = false
             var didRestore = false
 
             if changedFields.contains(.parentItemIdentifier) && item.parentItemIdentifier == .trashContainer {
-                if existing.trashedAt == nil {
+                if existing.trashedAt == nil && !draft.isTrashed(existing) {
                     try draft.trash([uuid])
                     didTrash = true
                 }
             } else if existing.trashedAt != nil && changedFields.contains(.parentItemIdentifier) && item.parentItemIdentifier != .trashContainer {
                 let destination = try parseParentID(targetParentIdentifier)
+                if let destination, let destFolder = draft.items[destination] {
+                    let destShared = DriveFileProviderItem.sharedState(
+                        for: destFolder,
+                        in: draft,
+                        isTeamDrive: teamSpaceURI != nil,
+                        currentAccountDID: accountDID
+                    )
+                    if destShared.isReadOnly {
+                        throw CocoaError(.fileWriteNoPermission)
+                    }
+                }
                 do {
                     try draft.restoreFromTrash(uuid, to: destination, named: targetName, modified: targetModified)
                     didRestore = true
                 } catch DriveError.duplicateName {
-                    throw collisionError(for: targetName, in: destination, excluding: uuid, snapshot: snapshot)
+                    throw await collisionError(for: targetName, in: destination, excluding: uuid, snapshot: snapshot, context: context)
                 } catch DriveError.invalidLocation {
                     throw NSFileProviderError(.noSuchItem)
                 }
@@ -1137,10 +1471,21 @@ actor DriveFileProviderEngine {
                     try draft.renameTrashed(uuid, to: targetName, modified: targetModified)
                 } else {
                     let destination = try parseParentID(targetParentIdentifier)
+                    if let destination, let destFolder = draft.items[destination] {
+                        let destShared = DriveFileProviderItem.sharedState(
+                            for: destFolder,
+                            in: draft,
+                            isTeamDrive: teamSpaceURI != nil,
+                            currentAccountDID: accountDID
+                        )
+                        if destShared.isReadOnly {
+                            throw CocoaError(.fileWriteNoPermission)
+                        }
+                    }
                     do {
                         try draft.relocate(uuid, to: destination, named: targetName, modified: targetModified)
                     } catch DriveError.duplicateName {
-                        throw collisionError(for: targetName, in: destination, excluding: uuid, snapshot: snapshot)
+                        throw await collisionError(for: targetName, in: destination, excluding: uuid, snapshot: snapshot, context: context)
                     } catch DriveError.invalidLocation {
                         throw NSFileProviderError(.noSuchItem)
                     }
@@ -1148,14 +1493,15 @@ actor DriveFileProviderEngine {
             }
 
             if let staged, !existing.isFolder, let currentItem = draft.items[uuid], !draft.isTrashed(currentItem) {
+                let contentDate = explicitModified ?? staged.modified
                 // A list that isn't on this Mac counts as a change, so this never asks the server.
                 if let currentVer = currentItem.current, currentVer.size == staged.size,
                    let blocks = try? await localStorage().blocks(of: currentVer), blocks == staged.blocks {
                     // Identical content bytes: avoid appending a redundant version entry.
-                    try draft.updateModified(uuid, to: staged.modified)
+                    try draft.updateModified(uuid, to: contentDate)
                 } else {
                     try draft.addVersion(
-                        DriveVersion(date: staged.modified, size: staged.size, blocks: staged.blocks),
+                        DriveVersion(date: contentDate, size: staged.size, blocks: staged.blocks),
                         to: uuid
                     )
                 }
@@ -1168,12 +1514,7 @@ actor DriveFileProviderEngine {
             }
 
             if draft.items == snapshot.catalog.items {
-                return DriveFileProviderItem(
-                    item: updatedItem,
-                    catalog: snapshot.catalog,
-                    isPendingUpload: snapshot.pendingIDs.contains(uuid),
-                    conflictItemIDs: snapshot.conflictItemIDs
-                )
+                return await makeFileProviderItem(item: updatedItem, snapshot: snapshot, context: context)
             }
 
             let next = try draft.nextRevision()
@@ -1184,11 +1525,13 @@ actor DriveFileProviderEngine {
                 }
                 let postState = await scheduleBackgroundPushIfCloud()
                 onNotifyChange(domainID, didTrash || didRestore)
-                return DriveFileProviderItem(
+                let postSnapshot = (catalog: next, pendingIDs: postState.pendingIDs, conflictItemIDs: postState.conflictItemIDs)
+                let postContext = try await makeItemBuildContext(snapshot: postSnapshot, includeAvailabilityMap: false)
+                return await makeFileProviderItem(
                     item: updatedItem,
-                    catalog: next,
-                    isPendingUpload: postState.pendingIDs.contains(uuid),
-                    conflictItemIDs: postState.conflictItemIDs
+                    snapshot: postSnapshot,
+                    context: postContext,
+                    downloadedOverride: staged != nil ? true : nil
                 )
             } catch DriveError.conflict where attempt < 4 {
                 try await Task.sleep(for: .milliseconds(30 * (attempt + 1)))
@@ -1202,18 +1545,14 @@ actor DriveFileProviderEngine {
         for name: String,
         in parent: UUID?,
         excluding id: UUID,
-        snapshot: (catalog: DriveCatalog, pendingIDs: Set<UUID>, conflictItemIDs: Set<UUID>)
-    ) -> Error {
+        snapshot: (catalog: DriveCatalog, pendingIDs: Set<UUID>, conflictItemIDs: Set<UUID>),
+        context: ItemBuildContext
+    ) async -> Error {
         let key = DriveFormat.nameKey(name)
         if let colliding = snapshot.catalog.items.values.first(where: {
             $0.parent == parent && $0.trashedAt == nil && $0.id != id && DriveFormat.nameKey($0.name) == key
         }) {
-            let fpItem = DriveFileProviderItem(
-                item: colliding,
-                catalog: snapshot.catalog,
-                isPendingUpload: snapshot.pendingIDs.contains(colliding.id),
-                conflictItemIDs: snapshot.conflictItemIDs
-            )
+            let fpItem = await makeFileProviderItem(item: colliding, snapshot: snapshot, context: context)
             return NSError(
                 domain: NSFileProviderErrorDomain,
                 code: NSFileProviderError.filenameCollision.rawValue,
@@ -1239,12 +1578,22 @@ actor DriveFileProviderEngine {
                 return
             }
 
-            if let trashedAt = existing.trashedAt {
+            if let effectiveTrashedAt = existing.trashedAt ?? draft.ancestors(of: existing).compactMap(\.trashedAt).first {
                 // Non-destructive Trash invariant: hide from Finder Trash while keeping
                 // the item recoverable inside ATProtoDrive.
-                try await stateStore.hideInFinderTrash(id: uuid, trashedAt: trashedAt)
+                try await stateStore.hideInFinderTrash(id: uuid, trashedAt: effectiveTrashedAt)
                 onNotifyChange(domainID, true)
                 return
+            }
+
+            let existingShared = DriveFileProviderItem.sharedState(
+                for: existing,
+                in: draft,
+                isTeamDrive: teamSpaceURI != nil,
+                currentAccountDID: accountDID
+            )
+            if existingShared.isReadOnly {
+                throw CocoaError(.fileWriteNoPermission)
             }
 
             if existing.isFolder && !options.contains(.recursive) {
@@ -1275,33 +1624,127 @@ actor DriveFileProviderEngine {
 
     // MARK: - Thumbnails
 
+    private enum ThumbnailKind {
+        case image
+        case pdf
+        case quickLook
+    }
+
+    private static func normalizedMaxPixel(for requestedSize: CGSize) -> Int {
+        let raw = max(requestedSize.width, requestedSize.height)
+        guard raw.isFinite, raw > 0 else { return 256 }
+        return max(32, min(1024, Int(raw.rounded())))
+    }
+
+    private static func thumbnailKind(for item: DriveItem) -> ThumbnailKind? {
+        let ext = item.fileExtension
+        let type = item.contentType
+        if type.conforms(to: .pdf) || ext == "pdf" {
+            return .pdf
+        }
+        if type == .svg || ext == "svg" {
+            return .quickLook
+        }
+        if supportedImageTypes.contains(type.identifier)
+            || supportedImageExtensions.contains(ext)
+            || type.conforms(to: .image) {
+            return .image
+        }
+        if supportedQuickLookExtensions.contains(ext)
+            || type.conforms(to: .movie)
+            || type.conforms(to: .audiovisualContent)
+            || type.conforms(to: .rtf)
+            || type.conforms(to: .rtfd)
+            || type.conforms(to: .html)
+            || type.conforms(to: .spreadsheet)
+            || type.conforms(to: .presentation)
+            || type.conforms(to: .plainText) {
+            return .quickLook
+        }
+        return nil
+    }
+
     func fetchThumbnail(for identifier: NSFileProviderItemIdentifier, requestedSize: CGSize) async throws -> Data? {
+        try Task.checkCancellation()
         guard let uuid = UUID(uuidString: identifier.rawValue) else { return nil }
         let snapshot = try await loadLocalSnapshot()
+        let hiddenIDs = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
         guard let item = snapshot.catalog.items[uuid],
               !item.isFolder,
+              !stateStore.isHidden(item: item, hiddenIDs: hiddenIDs, in: snapshot.catalog),
               let version = item.current,
               version.size > 0,
-              version.size <= Self.maxThumbnailInputBytes,
-              Self.supportedThumbnailTypes.contains(item.contentType.identifier)
+              let kind = Self.thumbnailKind(for: item)
         else { return nil }
 
-        // Finder asks for many of these at once, so they wait for the server's limit to end.
-        if case .cloud(_, let replica, _, _) = backend, limitEnds() != nil, await !replica.contains(version) {
-            throw NSFileProviderError(.serverUnreachable)
+        let sizeLimit = (kind == .quickLook) ? Self.maxQuickLookThumbnailInputBytes : Self.maxThumbnailInputBytes
+        guard version.size <= sizeLimit else { return nil }
+
+        let maxPixel = Self.normalizedMaxPixel(for: requestedSize)
+        let cacheKey = "\(version.id.uuidString.lowercased()):\(maxPixel)"
+        if let cached = thumbnailCache.data(forKey: cacheKey) {
+            return cached
         }
+
+        if case .cloud(_, let replica, _, _) = backend {
+            let isLocallyCached = await replica.contains(version)
+            if kind == .quickLook && !isLocallyCached {
+                // Never trigger surprise cloud downloads for large documents/videos just for thumbnails.
+                return nil
+            }
+            // Finder asks for many of these at once, so uncached items wait for the server's limit to end.
+            if limitEnds() != nil && !isLocallyCached {
+                throw NSFileProviderError(.serverUnreachable)
+            }
+        }
+
         let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-thumb-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let fetched = try await fetchContents(for: identifier, destinationDirectory: tempDir)
         try Task.checkCancellation()
-        return Self.renderThumbnail(from: fetched.url, requestedSize: requestedSize)
+
+        let rendered: Data?
+        let fileURL = fetched.url
+        switch kind {
+        case .image:
+            let direct = await Task.detached(priority: .utility) {
+                Self.renderImageThumbnail(from: fileURL, maxPixel: maxPixel)
+            }.value
+            try Task.checkCancellation()
+            if let direct {
+                rendered = direct
+            } else {
+                rendered = await Self.renderQuickLookThumbnail(from: fileURL, maxPixel: maxPixel)
+            }
+        case .pdf:
+            rendered = await Task.detached(priority: .utility) {
+                Self.renderPDFThumbnail(from: fileURL, maxPixel: maxPixel)
+            }.value
+        case .quickLook:
+            rendered = await Self.renderQuickLookThumbnail(from: fileURL, maxPixel: maxPixel)
+        }
+        try Task.checkCancellation()
+
+        if let rendered {
+            thumbnailCache.setData(rendered, forKey: cacheKey)
+        }
+        return rendered
     }
 
-    private nonisolated static func renderThumbnail(from url: URL, requestedSize: CGSize) -> Data? {
+    private nonisolated static func encodePNG(_ image: CGImage) -> Data? {
+        let output = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
+        }
+        CGImageDestinationAddImage(dest, image, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return output as Data
+    }
+
+    private nonisolated static func renderImageThumbnail(from url: URL, maxPixel: Int) -> Data? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             return nil
         }
-        let maxPixel = max(64, min(512, Int(max(requestedSize.width, requestedSize.height).rounded())))
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -1311,13 +1754,93 @@ actor DriveFileProviderEngine {
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return nil
         }
-        let output = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else {
+        return encodePNG(image)
+    }
+
+    private nonisolated static func renderPDFThumbnail(from url: URL, maxPixel: Int) -> Data? {
+        guard let document = CGPDFDocument(url as CFURL),
+              let page = document.page(at: 1)
+        else { return nil }
+
+        var box = page.getBoxRect(.cropBox)
+        if box.isEmpty || box.width <= 0 || box.height <= 0 {
+            box = page.getBoxRect(.mediaBox)
+        }
+        guard !box.isEmpty, box.width > 0, box.height > 0 else { return nil }
+
+        let rotation = ((page.rotationAngle % 360) + 360) % 360
+        let rotatedSize = (rotation == 90 || rotation == 270)
+            ? CGSize(width: box.height, height: box.width)
+            : box.size
+        let longestSide = max(rotatedSize.width, rotatedSize.height)
+        guard longestSide > 0 else { return nil }
+
+        let scale = CGFloat(maxPixel) / longestSide
+        let pixelWidth = max(1, Int((rotatedSize.width * scale).rounded()))
+        let pixelHeight = max(1, Int((rotatedSize.height * scale).rounded()))
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: pixelWidth,
+            height: pixelHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
             return nil
         }
-        CGImageDestinationAddImage(dest, image, nil)
-        guard CGImageDestinationFinalize(dest) else { return nil }
-        return output as Data
+
+        let targetRect = CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight)
+        context.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        context.fill(targetRect)
+        context.interpolationQuality = .high
+        let transform = page.getDrawingTransform(.cropBox, rect: targetRect, rotate: 0, preserveAspectRatio: true)
+        context.concatenate(transform)
+        context.drawPDFPage(page)
+
+        guard let image = context.makeImage() else { return nil }
+        return encodePNG(image)
+    }
+
+    private nonisolated static func renderQuickLookThumbnail(from url: URL, maxPixel: Int) async -> Data? {
+        #if canImport(QuickLookThumbnailing)
+        if Task.isCancelled { return nil }
+        let requestBox = SendableRefBox(value: QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: CGSize(width: maxPixel, height: maxPixel),
+            scale: 1.0,
+            representationTypes: .thumbnail
+        ))
+        let state = QuickLookCancellationState()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in
+                let timeoutTask = Task.detached(priority: .utility) {
+                    try? await Task.sleep(for: .seconds(5))
+                    state.cancel(request: requestBox.value)
+                }
+                guard state.install(continuation: continuation, timeoutTask: timeoutTask) else {
+                    QLThumbnailGenerator.shared.cancel(requestBox.value)
+                    return
+                }
+                if Task.isCancelled {
+                    state.cancel(request: requestBox.value)
+                    return
+                }
+                QLThumbnailGenerator.shared.generateBestRepresentation(for: requestBox.value) { representation, _ in
+                    guard let cgImage = representation?.cgImage else {
+                        state.finish(returning: nil)
+                        return
+                    }
+                    state.finish(returning: Self.encodePNG(cgImage))
+                }
+            }
+        } onCancel: {
+            state.cancel(request: requestBox.value)
+        }
+        #else
+        return nil
+        #endif
     }
 
     /// Fetches thumbnails for `itemIdentifiers` with bounded concurrency, invoking
@@ -1382,10 +1905,139 @@ actor DriveFileProviderEngine {
 
     // MARK: - Custom Actions
 
+    private func revealDeepLink(for itemIDs: [NSFileProviderItemIdentifier]) async throws -> URL {
+        let firstUUID = itemIDs.compactMap { UUID(uuidString: $0.rawValue) }.first
+        guard let firstUUID else {
+            return DriveDeepLink.revealURL(
+                domainID: domainID,
+                accountDID: accountDID,
+                teamSpaceURI: teamSpaceURI
+            )
+        }
+        let snapshot = try await loadLocalSnapshot()
+        guard let item = snapshot.catalog.items[firstUUID] else {
+            return DriveDeepLink.revealURL(
+                domainID: domainID,
+                accountDID: accountDID,
+                teamSpaceURI: teamSpaceURI,
+                itemID: firstUUID
+            )
+        }
+        let isTrashed = snapshot.catalog.isTrashed(item)
+        let folderID = isTrashed ? nil : item.parent
+        return DriveDeepLink.revealURL(
+            domainID: domainID,
+            accountDID: accountDID,
+            teamSpaceURI: teamSpaceURI,
+            folderID: folderID,
+            itemID: item.id,
+            section: isTrashed ? "trash" : "files"
+        )
+    }
+
     func performAction(identifier: NSFileProviderExtensionActionIdentifier, itemIDs: [NSFileProviderItemIdentifier]) async throws {
         if identifier == DriveCustomActionID.syncNow {
-            _ = try await syncWithRemote(force: true)
+            if isCloudDomain {
+                _ = try await syncWithRemote(force: true)
+            }
             onNotifyChange(domainID, true)
+            return
+        }
+        if identifier == DriveCustomActionID.revealInApp {
+            let url = try await revealDeepLink(for: itemIDs)
+            _ = await onOpenURL(url)
+            return
+        }
+        if identifier == DriveCustomActionID.resolveConflict {
+            let firstUUID = itemIDs.compactMap { UUID(uuidString: $0.rawValue) }.first
+            let url = DriveDeepLink.conflictsURL(
+                domainID: domainID,
+                accountDID: accountDID,
+                teamSpaceURI: teamSpaceURI,
+                itemID: firstUUID
+            )
+            _ = await onOpenURL(url)
+            return
+        }
+        if identifier == DriveCustomActionID.copyLink {
+            let url = try await revealDeepLink(for: itemIDs)
+            _ = await onCopyString(url.absoluteString)
+            return
+        }
+        if identifier == DriveCustomActionID.keepOffline {
+            guard case .cloud(let did, let replica, _, _) = backend else { return }
+            try await requireVaultUnlocked(for: did)
+            let snapshot = try await loadLocalSnapshot()
+            let hiddenIDs = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
+            let targetItems = itemIDs
+                .compactMap { UUID(uuidString: $0.rawValue) }
+                .compactMap { snapshot.catalog.items[$0] }
+                .filter { !snapshot.catalog.isTrashed($0) && !stateStore.isHidden(item: $0, hiddenIDs: hiddenIDs, in: snapshot.catalog) }
+            guard !targetItems.isEmpty else { return }
+
+            let (remote, generation) = try await resolveRemoteStorage()
+            var activeRemote = remote
+            var retriedAuth = false
+            for item in targetItems {
+                try Task.checkCancellation()
+                do {
+                    try await replica.pinItem(item, in: snapshot.catalog, from: activeRemote)
+                } catch {
+                    if error is CancellationError { throw error }
+                    if !retriedAuth, DriveSharedAuthClient.isAuthError(error) {
+                        retriedAuth = true
+                        activeRemote = try await refreshRemoteStorageAfterAuthError(failedGeneration: generation)
+                        try await replica.pinItem(item, in: snapshot.catalog, from: activeRemote)
+                    } else {
+                        await noteLimit(error, replica)
+                        throw error
+                    }
+                }
+            }
+            let pinnedIDs = Set(targetItems.map(\.id))
+            let changed = try await stateStore.setPinned(pinnedIDs, pinned: true)
+            if !changed {
+                try? await stateStore.bumpStateVersion()
+            }
+            onNotifyChange(domainID, true)
+            return
+        }
+        if identifier == DriveCustomActionID.evictLocal {
+            guard case .cloud(let did, let replica, _, _) = backend else { return }
+            try await requireVaultUnlocked(for: did)
+            let snapshot = try await loadLocalSnapshot()
+            let hiddenIDs = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
+            let targetItems = itemIDs
+                .compactMap { UUID(uuidString: $0.rawValue) }
+                .compactMap { snapshot.catalog.items[$0] }
+                .filter { !snapshot.catalog.isTrashed($0) && !stateStore.isHidden(item: $0, hiddenIDs: hiddenIDs, in: snapshot.catalog) }
+            guard !targetItems.isEmpty else { return }
+
+            var evictedIDs = Set<UUID>()
+            var firstError: Error?
+            for item in targetItems {
+                if Task.isCancelled {
+                    firstError = CancellationError()
+                    break
+                }
+                do {
+                    _ = try await replica.evictItem(item, in: snapshot.catalog)
+                    evictedIDs.insert(item.id)
+                } catch {
+                    firstError = error
+                    break
+                }
+            }
+            if !evictedIDs.isEmpty {
+                let unpinned = try await stateStore.setPinned(evictedIDs, pinned: false)
+                if !unpinned {
+                    try? await stateStore.bumpStateVersion()
+                }
+                onNotifyChange(domainID, true)
+            }
+            if let firstError {
+                throw firstError
+            }
             return
         }
         guard identifier == DriveCustomActionID.star || identifier == DriveCustomActionID.unstar else {
@@ -1396,11 +2048,13 @@ actor DriveFileProviderEngine {
         guard !uuids.isEmpty else { return }
 
         for attempt in 0..<5 {
+            try Task.checkCancellation()
             let snapshot = try await loadLocalSnapshot()
+            let hiddenIDs = try await stateStore.pruneHiddenTrash(against: snapshot.catalog)
             var draft = snapshot.catalog
             let activeIDs = uuids.filter { id in
                 guard let item = draft.items[id] else { return false }
-                return !draft.isTrashed(item)
+                return !draft.isTrashed(item) && !stateStore.isHidden(item: item, hiddenIDs: hiddenIDs, in: draft)
             }
             guard !activeIDs.isEmpty else { return }
             try draft.star(activeIDs, value: starValue)
@@ -1689,6 +2343,9 @@ actor DriveFileProviderEngine {
                 transferItems: activeItems
             )
 
+            activeUploadingItemIDs = pendingBefore
+            defer { activeUploadingItemIDs.removeAll() }
+
             let existingMode = beforeState?.syncMode ?? .onDemand
             do {
                 let result = try await replica.sync(
@@ -1810,29 +2467,80 @@ actor DriveFileProviderEngine {
         if let fp = error as? NSFileProviderError { return fp }
         if (error as NSError).domain == NSFileProviderErrorDomain { return error }
         if DriveSharedAuthClient.isAuthError(error) {
-            return NSFileProviderError(.notAuthenticated)
+            return NSFileProviderError(
+                .notAuthenticated,
+                userInfo: [
+                    NSLocalizedDescriptionKey: error.localizedDescription,
+                    NSLocalizedRecoverySuggestionErrorKey: "Open ATProtoDrive to reconnect this account.",
+                ]
+            )
         }
         if DriveSharedAuthClient.isNetworkUnreachableError(error) {
             return NSFileProviderError(.serverUnreachable)
         }
         if let driveError = error as? DriveError {
             switch driveError {
-            case .missing: return NSFileProviderError(.noSuchItem)
-            case .duplicateName: return NSFileProviderError(.filenameCollision)
-            case .invalidName: return CocoaError(.fileWriteInvalidFileName)
-            case .offline, .paused: return NSFileProviderError(.serverUnreachable)
-            case .offlineConflict, .conflict: return NSFileProviderError(.cannotSynchronize)
-            case .unsupportedFile: return NSFileProviderError(.excludedFromSync)
-            case .disconnected, .accountChanged, .vaultLocked: return NSFileProviderError(.notAuthenticated)
-            default: return NSFileProviderError(.cannotSynchronize)
+            case .missing:
+                return NSFileProviderError(.noSuchItem)
+            case .duplicateName:
+                return NSFileProviderError(.filenameCollision)
+            case .invalidName:
+                return CocoaError(.fileWriteInvalidFileName)
+            case .readOnly:
+                return CocoaError(.fileWriteNoPermission)
+            case .insufficientDiskSpace:
+                return CocoaError(.fileWriteOutOfSpace)
+            case .storageFull:
+                return NSFileProviderError(
+                    .insufficientQuota,
+                    userInfo: [NSLocalizedDescriptionKey: driveError.localizedDescription]
+                )
+            case .offline, .paused:
+                return NSFileProviderError(.serverUnreachable)
+            case .unsupportedFile:
+                return NSFileProviderError(.excludedFromSync)
+            case .vaultLocked:
+                return NSFileProviderError(
+                    .notAuthenticated,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: driveError.localizedDescription,
+                        NSLocalizedRecoverySuggestionErrorKey: "Open ATProtoDrive and enter your 40-character Labyrinth recovery code to unlock this drive.",
+                    ]
+                )
+            case .disconnected, .accountChanged, .uploadPermissionMissing:
+                return NSFileProviderError(
+                    .notAuthenticated,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: driveError.localizedDescription,
+                        NSLocalizedRecoverySuggestionErrorKey: "Open ATProtoDrive to reconnect this account.",
+                    ]
+                )
+            case .offlineConflict, .conflict, .vaultMissing, .rolledBack, .folderKeyOmitted, .wrongPolicy, .pendingChanges, .tooLarge, .expansionLimitExceeded:
+                return NSFileProviderError(
+                    .cannotSynchronize,
+                    userInfo: [NSLocalizedDescriptionKey: driveError.localizedDescription]
+                )
+            default:
+                return NSFileProviderError(
+                    .cannotSynchronize,
+                    userInfo: [NSLocalizedDescriptionKey: driveError.localizedDescription]
+                )
             }
         }
         if let keychainError = error as? DriveKeychainError {
             switch keychainError {
             case .locked, .authenticationFailed:
-                return NSFileProviderError(.notAuthenticated)
+                return NSFileProviderError(
+                    .notAuthenticated,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "Unlock your Mac Keychain or open ATProtoDrive to access this encrypted drive.",
+                    ]
+                )
             case .entitlementMissing, .invalidPayload, .unexpectedStatus:
-                return NSFileProviderError(.cannotSynchronize)
+                return NSFileProviderError(
+                    .cannotSynchronize,
+                    userInfo: [NSLocalizedDescriptionKey: keychainError.localizedDescription]
+                )
             }
         }
         return error

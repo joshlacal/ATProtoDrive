@@ -83,6 +83,8 @@ struct DriveCatalogIndex: Sendable {
     let compactLocationPathByFolder: [UUID: String]
     /// Per-lowercased-extension cache for `UTType`, `typeLabel`, and `DriveFilter` classification.
     let extensionCache: [String: ExtensionInfo]
+    /// True when the catalog contained a folder cycle or exceeded maximum nesting depth.
+    let hasMalformedHierarchy: Bool
 
     init(catalog: DriveCatalog) {
         self.revision = catalog.revision
@@ -100,6 +102,7 @@ struct DriveCatalogIndex: Sendable {
             self.locationPathByFolder = [:]
             self.compactLocationPathByFolder = [:]
             self.extensionCache = [:]
+            self.hasMalformedHierarchy = false
             return
         }
 
@@ -108,6 +111,7 @@ struct DriveCatalogIndex: Sendable {
         var directChildren: [UUID?: [DriveItem]] = [:]
         var directFolders: [UUID?: [DriveItem]] = [:]
         var allFoldersByParent: [UUID?: [DriveItem]] = [:]
+        var allFolders: [DriveItem] = []
         var fileCountsByFolder: [UUID: Int] = [:]
         var folderCountsByFolder: [UUID: Int] = [:]
         var extensions: [String: ExtensionInfo] = [:]
@@ -125,6 +129,7 @@ struct DriveCatalogIndex: Sendable {
                 }
             }
             if item.isFolder {
+                allFolders.append(item)
                 let effectiveParent: UUID? = item.parent.flatMap { catalog.items[$0]?.isFolder == true ? $0 : nil }
                 allFoldersByParent[effectiveParent, default: []].append(item)
             } else {
@@ -142,6 +147,7 @@ struct DriveCatalogIndex: Sendable {
         var compactLocationMap: [UUID: String] = [:]
         var trashedFolders = Set<UUID>()
         var visitedFolders = Set<UUID>()
+        var malformedHierarchy = false
 
         struct FolderFrame {
             let folder: DriveItem
@@ -168,7 +174,10 @@ struct DriveCatalogIndex: Sendable {
         while let frame = stack.popLast() {
             let folder = frame.folder
             guard visitedFolders.insert(folder.id).inserted else { continue }
-            guard frame.ancestors.count < DriveFormat.maximumDepth else { continue }
+            guard frame.ancestors.count < DriveFormat.maximumDepth else {
+                malformedHierarchy = true
+                continue
+            }
 
             var chain = frame.ancestors
             chain.append(folder)
@@ -196,6 +205,43 @@ struct DriveCatalogIndex: Sendable {
             }
         }
 
+        // Defensive fallback for malformed catalogs containing folder parent cycles
+        // (unreachable from `nil` root). Propagates trashed status without infinite recursion.
+        var cyclicFolderIDs = Set<UUID>()
+        if visitedFolders.count < allFolders.count {
+            malformedHierarchy = true
+            for folder in allFolders where !visitedFolders.contains(folder.id) {
+                cyclicFolderIDs.insert(folder.id)
+                var chain: [DriveItem] = []
+                var seen = Set<UUID>()
+                var cursor: DriveItem? = folder
+                var anyTrashed = false
+                while let current = cursor,
+                      seen.insert(current.id).inserted,
+                      chain.count < DriveFormat.maximumDepth {
+                    chain.append(current)
+                    if current.trashedAt != nil || trashedFolders.contains(current.id) {
+                        anyTrashed = true
+                    }
+                    if let parentID = current.parent,
+                       let parent = catalog.items[parentID],
+                       parent.isFolder {
+                        cursor = parent
+                    } else {
+                        cursor = nil
+                    }
+                }
+                let orderedChain = Array(chain.reversed())
+                ancestorsMap[folder.id] = orderedChain
+                locationMap[folder.id] = orderedChain.map(\.name).joined(separator: "  ›  ")
+                compactLocationMap[folder.id] = orderedChain.map(\.name).joined(separator: " › ")
+                if anyTrashed {
+                    trashedFolders.insert(folder.id)
+                }
+                visitedFolders.insert(folder.id)
+            }
+        }
+
         // Pass 3: Classify items into trashed, top-level trashed, active, activeFiles, activeStarred,
         // and finalize folder counts.
         var trashed = trashedFolders
@@ -210,7 +256,7 @@ struct DriveCatalogIndex: Sendable {
             let effectivelyTrashed = item.trashedAt != nil || parentTrashed
             if effectivelyTrashed {
                 trashed.insert(item.id)
-                if item.trashedAt != nil && !parentTrashed {
+                if item.trashedAt != nil && (!parentTrashed || cyclicFolderIDs.contains(item.id)) {
                     topTrashed.append(item)
                 }
             } else {
@@ -247,6 +293,7 @@ struct DriveCatalogIndex: Sendable {
         self.locationPathByFolder = locationMap
         self.compactLocationPathByFolder = compactLocationMap
         self.extensionCache = extensions
+        self.hasMalformedHierarchy = malformedHierarchy
     }
 
     func children(of parent: UUID?) -> [DriveItem] {
@@ -302,6 +349,28 @@ struct DriveCatalogIndex: Sendable {
             }
         }
         return result
+    }
+
+    /// Total logical bytes across the current versions of all active files.
+    var totalActiveBytes: Int64 {
+        activeFiles.reduce(into: Int64(0)) { total, file in
+            total += max(0, file.current?.size ?? 0)
+        }
+    }
+
+    /// Counts all active (non-trashed) descendant files and folders inside `folderID`.
+    func subtreeCounts(of folderID: UUID) -> FolderCounts {
+        let descendants = activeDescendants(of: folderID)
+        var files = 0
+        var folders = 0
+        for item in descendants {
+            if item.isFolder {
+                folders += 1
+            } else {
+                files += 1
+            }
+        }
+        return FolderCounts(files: files, folders: folders)
     }
 
     func contentType(for item: DriveItem) -> UTType {

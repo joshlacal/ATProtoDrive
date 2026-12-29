@@ -6,6 +6,20 @@ import Foundation
 public struct DriveFinderUpdate: Sendable {
     public enum Action: Sendable { case add, version, blocked }
 
+    public enum BlockedReason: Equatable, Sendable {
+        case fileOverExistingFolder
+        case folderOverExistingFile
+
+        public var summary: String {
+            switch self {
+            case .fileOverExistingFolder:
+                return "A folder with this name already exists in Drive."
+            case .folderOverExistingFile:
+                return "A file with this name already exists in Drive."
+            }
+        }
+    }
+
     public struct Row: Identifiable, Sendable {
         public let item: DriveItem
         public let action: Action
@@ -16,6 +30,21 @@ public struct DriveFinderUpdate: Sendable {
             self.item = item
             self.action = action
             self.previous = previous
+        }
+
+        /// True when an incoming Finder file's modification date precedes the current Drive version.
+        public var isOlderCopy: Bool {
+            guard action == .version,
+                  let previous,
+                  let incomingDate = item.current?.date else {
+                return false
+            }
+            return incomingDate < previous.date
+        }
+
+        /// Logical byte count that would be transferred when applying this row.
+        public var transferBytes: Int64 {
+            max(0, item.current?.size ?? 0)
         }
     }
 
@@ -34,7 +63,23 @@ public struct DriveFinderUpdate: Sendable {
     public let skipped: Int
 
     public var additions: Set<UUID> { Set(rows.lazy.filter { $0.action == .add }.map(\.id)) }
+    public var versions: Set<UUID> { Set(rows.lazy.filter { $0.action == .version }.map(\.id)) }
+    public var blocked: Set<UUID> { Set(rows.lazy.filter { $0.action == .blocked }.map(\.id)) }
+    public var olderCopies: Set<UUID> { Set(rows.lazy.filter(\.isOlderCopy).map(\.id)) }
     public var selectable: Set<UUID> { Set(rows.lazy.filter { $0.action != .blocked }.map(\.id)) }
+
+    public func blockedReason(for row: Row) -> BlockedReason? {
+        guard row.action == .blocked else { return nil }
+        return row.item.isFolder ? .folderOverExistingFile : .fileOverExistingFolder
+    }
+
+    public func selectedBytes(for selected: Set<UUID>) -> Int64 {
+        rows.reduce(into: Int64(0)) { total, row in
+            if selected.contains(row.id) {
+                total += row.transferBytes
+            }
+        }
+    }
 
     public func path(of row: Row) -> String {
         (incoming.catalog.ancestors(of: row.item).map(\.name) + [row.item.name]).joined(separator: " / ")
@@ -82,7 +127,13 @@ public struct DriveFinderUpdate: Sendable {
         let children = Dictionary(grouping: incoming.catalog.items.values, by: \.parent)
         var stack = [DriveItem]()
         func push(_ id: UUID?) {
-            stack += (children[id] ?? []).sorted { $0.name.localizedStandardCompare($1.name) == .orderedDescending }
+            stack += (children[id] ?? []).sorted { lhs, rhs in
+                let order = lhs.name.localizedStandardCompare(rhs.name)
+                if order != .orderedSame {
+                    return order == .orderedDescending
+                }
+                return lhs.id.uuidString > rhs.id.uuidString
+            }
         }
         push(nil)
         var rows = [Row]()

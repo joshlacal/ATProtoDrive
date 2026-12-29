@@ -7,6 +7,8 @@ struct OmniLocationPaletteOverlay: View {
     let publicRepositoryStore: PublicRepositoryStore
     let recentRepositoryStore: RecentRepositoryStore
     @Environment(AccountStore.self) private var accountStore
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let connected = accountStore.accounts.map {
@@ -25,7 +27,7 @@ struct OmniLocationPaletteOverlay: View {
         )
 
         ZStack(alignment: .top) {
-            Color.black.opacity(0.42)
+            Color.black.opacity(colorScheme == .dark ? 0.44 : 0.20)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture {
@@ -56,10 +58,10 @@ struct OmniLocationPaletteOverlay: View {
                     session.dismissOmniPalette()
                 }
             )
-            .padding(.top, 96)
+            .padding(.top, 84)
             .padding(.horizontal, 24)
         }
-        .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.985, anchor: .top)))
     }
 
     private var defaultSpaceAccountDID: String {
@@ -147,7 +149,11 @@ public struct OmniLocationPaletteView: View {
     let onDismiss: () -> Void
 
     @State private var model: OmniPaletteModel
+    @State private var hoveredRowID: OmniPaletteRowID?
     @FocusState private var isInputFocused: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         rows: [DriveSidebarRow],
@@ -185,35 +191,72 @@ public struct OmniLocationPaletteView: View {
         return accounts.first
     }
 
+    private var panelShape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: 14, style: .continuous)
+    }
+
+    private var panelBorderColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.14) : Color.black.opacity(0.12)
+    }
+
+    private var panelShadowColor: Color {
+        Color.black.opacity(colorScheme == .dark ? 0.48 : 0.18)
+    }
+
     public var body: some View {
-        let matches = model.matchingLocations
+        let groups = model.groupedLocationSections
         let actions = model.resolutionActions
         let highlighted = model.effectiveHighlightedRowID
 
         VStack(spacing: 0) {
             inputHeader
-            resultsList(matches: matches, actions: actions, highlighted: highlighted)
-            Divider()
+            if model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                quickIntentStrip
+                Rectangle()
+                    .fill(DriveTheme.hairlineDivider)
+                    .frame(height: 1)
+                    .accessibilityHidden(true)
+            }
+            resultsList(groups: groups, actions: actions, highlighted: highlighted)
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
             footerBar
         }
-        .frame(width: 560)
-        .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
-        )
-        .shadow(color: .black.opacity(0.45), radius: 28, x: 0, y: 14)
+        .frame(width: 580)
         .background {
-            // Invisible shortcut receiver for Cmd+Return secondary OAuth sign-in action
-            if let handle = model.signInHandleForShortcut, !model.isBusy {
-                Button("") {
-                    startSignIn(handle: handle)
-                }
-                .keyboardShortcut(.return, modifiers: .command)
-                .opacity(0)
-                .frame(width: 0, height: 0)
-                .accessibilityHidden(true)
+            if reduceTransparency {
+                panelShape.fill(DriveTheme.workspaceCanvas)
+            } else {
+                panelShape.fill(.ultraThickMaterial)
             }
+        }
+        .clipShape(panelShape)
+        .overlay(
+            panelShape
+                .strokeBorder(panelBorderColor, lineWidth: 1)
+        )
+        .shadow(color: panelShadowColor, radius: 28, x: 0, y: 14)
+        .background {
+            // Single window-level shortcut receivers so Esc never double-fires while busy
+            // and Cmd+Return triggers secondary OAuth sign-in cleanly.
+            ZStack {
+                Button("") {
+                    handleEscape()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                if let handle = model.signInHandleForShortcut, !model.isBusy {
+                    Button("") {
+                        startSignIn(handle: handle)
+                    }
+                    .keyboardShortcut(.return, modifiers: .command)
+                }
+            }
+            .opacity(0)
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
         }
         .onKeyPress(.upArrow) {
             guard !model.isBusy else { return .ignored }
@@ -224,9 +267,6 @@ public struct OmniLocationPaletteView: View {
             guard !model.isBusy else { return .ignored }
             model.moveSelection(delta: 1)
             return .handled
-        }
-        .onExitCommand {
-            handleEscape()
         }
         .onChange(of: rows) { _, newRows in
             model.updateRows(newRows)
@@ -243,12 +283,13 @@ public struct OmniLocationPaletteView: View {
     private var inputHeader: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
-                Image(systemName: "magnifyingglass")
+                Image(systemName: intentSymbol(for: model.activeIntent))
                     .font(.system(size: 16, weight: .medium))
-                    .foregroundStyle(isInputFocused ? DriveTheme.systemAccent : .secondary)
+                    .foregroundStyle(isInputFocused ? intentAccent(for: model.activeIntent) : .secondary)
+                    .frame(width: 20)
 
                 TextField(
-                    model.intent.placeholder,
+                    model.activeIntent.placeholder,
                     text: Binding(
                         get: { model.query },
                         set: { model.handleQueryChange($0) }
@@ -263,7 +304,17 @@ public struct OmniLocationPaletteView: View {
                     commitHighlightedRow()
                 }
                 .accessibilityLabel("Omni-Palette Search")
-                .accessibilityHint("Type a location, ATProto handle, DID, or Space URI. Use arrow keys to navigate and Return to open.")
+                .accessibilityHint("Type a location, ATProto handle, DID, Bluesky URL, or Space URI. Use arrow keys to navigate and Return to open.")
+
+                if let note = model.extractedIdentifierNote {
+                    Text(note)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(DriveTheme.systemAccent)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(DriveTheme.selectionFill, in: Capsule())
+                        .lineLimit(1)
+                }
 
                 if model.resolutionState.isResolving {
                     ProgressView()
@@ -275,8 +326,8 @@ public struct OmniLocationPaletteView: View {
                         model.handleQueryChange("")
                         isInputFocused = true
                     } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 12, weight: .semibold))
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
                             .foregroundStyle(.secondary)
                             .frame(width: 22, height: 22)
                             .contentShape(Circle())
@@ -290,77 +341,190 @@ public struct OmniLocationPaletteView: View {
             .frame(height: 54)
 
             Rectangle()
-                .fill(isInputFocused ? DriveTheme.systemAccent.opacity(0.85) : Color.primary.opacity(0.1))
+                .fill(isInputFocused ? intentAccent(for: model.activeIntent).opacity(0.85) : DriveTheme.hairlineDivider)
                 .frame(height: 1)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private var quickIntentStrip: some View {
+        HStack(spacing: 6) {
+            intentChip("All Locations", intent: .general, symbol: "magnifyingglass")
+            intentChip("Public Repo", intent: .openPublicRepository, symbol: "globe")
+            intentChip("Open Space", intent: .openSpace, symbol: "square.stack.3d.up")
+            intentChip("Sign In", intent: .addAccount, symbol: "person.badge.key")
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(DriveTheme.subtleSurfaceFill)
+    }
+
+    private func intentChip(_ title: String, intent: OmniPaletteIntent, symbol: String) -> some View {
+        let active = model.activeIntent == intent
+        let chipShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return Button {
+            model.selectIntent(intent)
+            isInputFocused = true
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.caption2.weight(active ? .semibold : .medium))
+                Text(title)
+                    .font(.caption.weight(active ? .semibold : .medium))
+            }
+            .foregroundStyle(active ? DriveTheme.systemAccent : .secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .background(
+                active ? DriveTheme.selectionFill : DriveTheme.subtleSurfaceFill,
+                in: chipShape
+            )
+            .overlay(
+                chipShape
+                    .strokeBorder(
+                        active ? DriveTheme.systemAccent.opacity(0.5) : DriveTheme.hairlineDivider,
+                        lineWidth: 1
+                    )
+            )
+            .clipShape(chipShape)
+            .contentShape(chipShape)
+        }
+        .buttonStyle(.plain)
+        .disabled(model.isBusy)
+        .accessibilityAddTraits(active ? .isSelected : [])
+    }
+
+    private func intentSymbol(for intent: OmniPaletteIntent) -> String {
+        switch intent {
+        case .general: "magnifyingglass"
+        case .openPublicRepository: "globe"
+        case .openSpace: "square.stack.3d.up"
+        case .addAccount: "key"
+        }
+    }
+
+    private func intentAccent(for intent: OmniPaletteIntent) -> Color {
+        switch intent {
+        case .openSpace: .indigo
+        default: DriveTheme.systemAccent
         }
     }
 
     private func resultsList(
-        matches: [DriveSidebarRow],
+        groups: [OmniLocationGroup],
         actions: [OmniResolutionAction],
         highlighted: OmniPaletteRowID?
     ) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 0) {
-                    if !matches.isEmpty {
-                        sectionHeader("Locations")
+                    if !actions.isEmpty, model.activeIntent != .general {
+                        resolutionSection(actions: actions, highlighted: highlighted)
+                        if !groups.isEmpty {
+                            Rectangle()
+                                .fill(DriveTheme.hairlineDivider)
+                                .frame(height: 1)
+                                .padding(.vertical, 4)
+                        }
+                    }
+
+                    ForEach(Array(groups.enumerated()), id: \.element.id) { index, group in
+                        if index > 0 {
+                            Rectangle()
+                                .fill(DriveTheme.hairlineDivider)
+                                .frame(height: 1)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 2)
+                        }
+                        sectionHeader(group.title, count: group.rows.count)
                         VStack(spacing: 2) {
-                            ForEach(matches) { row in
+                            ForEach(group.rows) { row in
                                 let rowID = OmniPaletteRowID.location(row.source)
-                                locationRow(row, selected: highlighted == rowID)
+                                locationRow(row, selected: highlighted == rowID, hovered: hoveredRowID == rowID)
                                     .id(rowID)
+                                    .onHover { isHovering in
+                                        hoveredRowID = isHovering ? rowID : (hoveredRowID == rowID ? nil : hoveredRowID)
+                                    }
                             }
                         }
                         .padding(.horizontal, 8)
                         .padding(.bottom, 8)
                     }
 
-                    if !matches.isEmpty && !actions.isEmpty {
-                        Divider()
-                            .padding(.vertical, 2)
+                    if !actions.isEmpty, model.activeIntent == .general {
+                        if !groups.isEmpty {
+                            Rectangle()
+                                .fill(DriveTheme.hairlineDivider)
+                                .frame(height: 1)
+                                .padding(.vertical, 2)
+                        }
+                        resolutionSection(actions: actions, highlighted: highlighted)
                     }
 
-                    if !actions.isEmpty {
-                        sectionHeader("Live ATProto Resolution")
-                        VStack(spacing: 2) {
-                            ForEach(actions) { action in
-                                resolutionActionRow(action, selected: highlighted == action.id)
-                                    .id(action.id)
-                            }
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.bottom, 8)
-
-                        if case .spaceURI = model.detectedIdentifier {
-                            spaceAccountSelectorRow
-                        }
-                    }
-
-                    if matches.isEmpty && actions.isEmpty {
+                    if groups.isEmpty && actions.isEmpty {
                         emptyResultsView
                     }
                 }
             }
-            .frame(maxHeight: 340)
+            .frame(maxHeight: 356)
             .onChange(of: highlighted) { _, newValue in
                 if let newValue {
-                    proxy.scrollTo(newValue, anchor: .center)
+                    if reduceMotion {
+                        proxy.scrollTo(newValue, anchor: .center)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.1)) {
+                            proxy.scrollTo(newValue, anchor: .center)
+                        }
+                    }
                 }
             }
         }
     }
 
-    private func sectionHeader(_ title: String) -> some View {
-        Text(title)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 16)
-            .padding(.top, 10)
-            .padding(.bottom, 6)
+    @ViewBuilder
+    private func resolutionSection(
+        actions: [OmniResolutionAction],
+        highlighted: OmniPaletteRowID?
+    ) -> some View {
+        sectionHeader("Live ATProto Resolution", count: actions.count)
+        VStack(spacing: 2) {
+            ForEach(actions) { action in
+                resolutionActionRow(action, selected: highlighted == action.id, hovered: hoveredRowID == action.id)
+                    .id(action.id)
+                    .onHover { isHovering in
+                        hoveredRowID = isHovering ? action.id : (hoveredRowID == action.id ? nil : hoveredRowID)
+                    }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 8)
+
+        if case .spaceURI = model.detectedIdentifier {
+            spaceAccountSelectorRow
+        }
     }
 
-    private func locationRow(_ row: DriveSidebarRow, selected: Bool) -> some View {
+    private func sectionHeader(_ title: String, count: Int? = nil) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .textCase(.uppercase)
+            Spacer(minLength: 0)
+            if let count, count > 0 {
+                Text("\(count)")
+                    .font(.system(size: 10, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 10)
+        .padding(.bottom, 5)
+    }
+
+    private func locationRow(_ row: DriveSidebarRow, selected: Bool, hovered: Bool) -> some View {
         Button {
             onSelectLocation(row.source)
         } label: {
@@ -376,10 +540,20 @@ public struct OmniLocationPaletteView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
 
-                Text(row.locationName)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                if row.accountDestination == .spaces {
+                    Text("Space")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.indigo)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Color.indigo.opacity(0.14), in: Capsule())
+                } else {
+                    Text(row.locationName)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
 
                 if row.source == current {
                     Image(systemName: "checkmark")
@@ -396,16 +570,23 @@ public struct OmniLocationPaletteView: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                } else if selected {
-                    keycap("Return")
+                        .frame(maxWidth: 210, alignment: .trailing)
+                }
+
+                if selected {
+                    keycap("↵")
                 }
             }
             .padding(.horizontal, 10)
             .frame(minHeight: 38)
             .contentShape(Rectangle())
             .background(
-                selected ? DriveTheme.selectionFill : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                rowBackground(selected: selected, hovered: hovered),
+                in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                    .strokeBorder(selected ? DriveTheme.systemAccent.opacity(0.35) : .clear, lineWidth: 1)
             )
         }
         .buttonStyle(.plain)
@@ -414,8 +595,14 @@ public struct OmniLocationPaletteView: View {
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    private func rowBackground(selected: Bool, hovered: Bool) -> Color {
+        if selected { return DriveTheme.selectionFill }
+        if hovered { return DriveTheme.hoverFill }
+        return .clear
+    }
+
     @ViewBuilder
-    private func resolutionActionRow(_ action: OmniResolutionAction, selected: Bool) -> some View {
+    private func resolutionActionRow(_ action: OmniResolutionAction, selected: Bool, hovered: Bool) -> some View {
         switch action {
         case .openPublicRepository(let identifier, let resolved):
             Button {
@@ -428,10 +615,18 @@ public struct OmniLocationPaletteView: View {
                         .frame(width: 20)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Open Public Repository")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
+                        HStack(spacing: 6) {
+                            Text("Open Public Repository")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                            if resolved != nil {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(DriveTheme.encryptedGreen)
+                                    .help("Resolved on ATProto network")
+                            }
+                        }
 
                         Text(repositorySubtitle(identifier: identifier, resolved: resolved))
                             .font(.system(size: 11, design: .monospaced))
@@ -443,15 +638,19 @@ public struct OmniLocationPaletteView: View {
                     Spacer(minLength: 10)
 
                     if selected {
-                        keycap("Return")
+                        keycap("↵")
                     }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .contentShape(Rectangle())
                 .background(
-                    selected ? DriveTheme.selectionFill : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    rowBackground(selected: selected, hovered: hovered),
+                    in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                        .strokeBorder(selected ? DriveTheme.systemAccent.opacity(0.35) : .clear, lineWidth: 1)
                 )
             }
             .buttonStyle(.plain)
@@ -481,25 +680,32 @@ public struct OmniLocationPaletteView: View {
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.middle)
+                        } else {
+                            Text("Authenticate with OAuth")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                     }
 
                     Spacer(minLength: 10)
 
                     if selected {
-                        keycap("Return")
+                        keycap("↵")
                     } else {
-                        Text("Cmd+Return")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(.secondary)
+                        keycap("⌘↵")
                     }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .contentShape(Rectangle())
                 .background(
-                    selected ? DriveTheme.selectionFill : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    rowBackground(selected: selected, hovered: hovered),
+                    in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                        .strokeBorder(selected ? DriveTheme.systemAccent.opacity(0.35) : .clear, lineWidth: 1)
                 )
             }
             .buttonStyle(.plain)
@@ -511,17 +717,27 @@ public struct OmniLocationPaletteView: View {
                 startOpenSpace(reference: reference)
             } label: {
                 HStack(spacing: 10) {
-                    Image(systemName: "square.stack.3d.up")
+                    Image(systemName: "square.stack.3d.up.fill")
                         .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(Color.indigo)
+                        .foregroundStyle(DriveTheme.vaultIndigoGradient)
                         .frame(width: 20)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Open Space \(reference.skey)")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        HStack(spacing: 6) {
+                            Text("Open Space \(reference.skey)")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if reference.isLegacyConverted {
+                                Text("Legacy URI")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(DriveTheme.conflictAmber)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(DriveTheme.conflictAmber.opacity(0.14), in: Capsule())
+                            }
+                        }
 
                         Text("\(reference.spaceType) · \(reference.authorityDID)")
                             .font(.system(size: 11, design: .monospaced))
@@ -533,15 +749,19 @@ public struct OmniLocationPaletteView: View {
                     Spacer(minLength: 10)
 
                     if selected, activeSpaceAccount != nil {
-                        keycap("Return")
+                        keycap("↵")
                     }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .contentShape(Rectangle())
                 .background(
-                    selected ? DriveTheme.selectionFill : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    rowBackground(selected: selected, hovered: hovered),
+                    in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                        .strokeBorder(selected ? Color.indigo.opacity(0.45) : .clear, lineWidth: 1)
                 )
             }
             .buttonStyle(.plain)
@@ -556,7 +776,7 @@ public struct OmniLocationPaletteView: View {
             HStack(spacing: 8) {
                 Image(systemName: "person.badge.key")
                     .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DriveTheme.conflictAmber)
                 Text("Sign in to an ATProto account first to open a permissioned Space.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -587,16 +807,64 @@ public struct OmniLocationPaletteView: View {
     }
 
     private var emptyResultsView: some View {
-        VStack(spacing: 6) {
-            Text("No Matching Locations")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(.primary)
-            Text("Enter a sidebar name, ATProto handle, DID, or at:space/ URI.")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+        VStack(spacing: 10) {
+            Image(systemName: model.detectedIdentifier != nil ? "exclamationmark.magnifyingglass" : "magnifyingglass")
+                .font(.title2)
+                .foregroundStyle(.tertiary)
+
+            VStack(spacing: 4) {
+                Text(model.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                     ? "Jump Anywhere in ATProtoDrive"
+                     : "No Matching Locations")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+
+                if case .invalidSpaceURI = model.detectedIdentifier {
+                    Text("Expected format:")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("at:space/{authorityDID}/{spaceType}/{skey}")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                } else {
+                    Text("Type a sidebar destination, handle, DID, Bluesky URL, or at:space/ URI.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                }
+            }
+
+            HStack(spacing: 8) {
+                exampleChip("bsky.app")
+                exampleChip("at:space/")
+            }
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 32)
+        .padding(.horizontal, 24)
+        .padding(.vertical, 28)
+    }
+
+    private func exampleChip(_ sample: String) -> some View {
+        Button {
+            model.handleQueryChange(sample)
+            isInputFocused = true
+        } label: {
+            Text(sample)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                )
+        }
+        .buttonStyle(.plain)
+        .help("Try \(sample)")
     }
 
     private var footerBar: some View {
@@ -632,12 +900,13 @@ public struct OmniLocationPaletteView: View {
             } else if let error = model.activeInlineError {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 11))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(DriveTheme.destructiveRed)
                 Text(error)
                     .font(.system(size: 11))
-                    .foregroundStyle(.red)
+                    .foregroundStyle(DriveTheme.destructiveRed)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .help(error)
                 Spacer(minLength: 8)
                 Button("Esc Close") {
                     handleEscape()
@@ -646,42 +915,54 @@ public struct OmniLocationPaletteView: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.secondary)
             } else {
-                Text(keyboardHintsText)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                HStack(spacing: 10) {
+                    footerHint(keys: "↑↓", label: "Navigate")
+                    footerHint(keys: "↵", label: "Open")
+                    if model.signInHandleForShortcut != nil {
+                        footerHint(keys: "⌘↵", label: "Sign In")
+                    }
+                }
                 Spacer(minLength: 8)
-                Button("Esc Close") {
+                Button {
                     handleEscape()
+                } label: {
+                    HStack(spacing: 5) {
+                        keycap("esc")
+                        Text("Close")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 .buttonStyle(.plain)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.secondary)
-                .keyboardShortcut(.cancelAction)
             }
         }
         .padding(.horizontal, 16)
         .frame(height: 40)
-        .background(Color.black.opacity(0.18))
+        .background(DriveTheme.subtleSurfaceFill)
     }
 
-    private var keyboardHintsText: String {
-        if model.signInHandleForShortcut != nil {
-            return "Up/Down Navigate · Return Open · Cmd+Return Sign In"
+    private func footerHint(keys: String, label: String) -> some View {
+        HStack(spacing: 4) {
+            keycap(keys)
+            Text(label)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
         }
-        return "Up/Down Navigate · Return Open"
     }
 
     private func keycap(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 11, weight: .medium))
+            .font(.system(size: 10, weight: .medium, design: .rounded))
             .foregroundStyle(.secondary)
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            .background(
+                Color.primary.opacity(colorScheme == .dark ? 0.10 : 0.06),
+                in: RoundedRectangle(cornerRadius: 4, style: .continuous)
+            )
             .overlay(
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                    .strokeBorder(Color.primary.opacity(colorScheme == .dark ? 0.16 : 0.12), lineWidth: 1)
             )
     }
 
@@ -701,6 +982,10 @@ public struct OmniLocationPaletteView: View {
 
     private func monospacedIdentifier(for row: DriveSidebarRow) -> String? {
         if row.section == .openedAndRecent, let did = row.subtitle, !did.isEmpty {
+            return did
+        }
+        if case .account(let did) = row.section,
+           row.accountDestination == .publicRecords || row.accountDestination == .spaces {
             return did
         }
         return nil

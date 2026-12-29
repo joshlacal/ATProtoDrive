@@ -109,10 +109,19 @@ public struct BackupJSONTreeNode: Identifiable, Sendable {
     }
 }
 
+@MainActor @Observable
+private final class BackupBrowserFind {
+    private(set) var request = 0
+    @ObservationIgnored lazy var action = BrowserFocusSearchAction { [weak self] in
+        self?.request &+= 1
+    }
+}
+
 public struct LocalBackupBrowserView: View {
     public let package: BackupPackageSummary
     public let backupStore: BackupStore?
     public let service: BackupService
+    public let initialCompareMode: Bool?
     public let onBack: (() -> Void)?
 
     @Environment(AccountStore.self) private var accountStore: AccountStore?
@@ -153,9 +162,10 @@ public struct LocalBackupBrowserView: View {
     private struct CollectionGroup: Identifiable, Sendable {
         let nsid: String
         let entries: [BackupRecordDiffEntry]
-        let blobCount: Int
+        let summary: BackupCollectionDeltaSummary
 
         var id: String { nsid }
+        var blobCount: Int { summary.blobCount }
     }
 
     private struct DerivedDiffSnapshot: Sendable {
@@ -224,6 +234,8 @@ public struct LocalBackupBrowserView: View {
     @State private var selectedCollectionFilter: CollectionFilter = .all
     @State private var diffFilter: BackupDiffFilter = .all
     @State private var searchText: String = ""
+    @State private var find = BackupBrowserFind()
+    @FocusState private var isSearchFocused: Bool
     @State private var sortColumn: SortColumn = .collection
     @State private var sortAscending: Bool = true
     @State private var checkedRecordIDs: Set<BackupRecordEntry.ID> = []
@@ -238,20 +250,71 @@ public struct LocalBackupBrowserView: View {
     @State private var isVerifying: Bool = false
     @State private var verificationError: String? = nil
     @State private var transientStatusText: String? = nil
+    @State private var transientStatusTask: Task<Void, Never>? = nil
     @State private var exportError: String? = nil
+
+    #if DEBUG
+    private let previewTimelineOverride: [BackupPackageSummary]?
+    private let skipInitialLoadForPreview: Bool
+    #endif
 
     public init(
         package: BackupPackageSummary,
         backupStore: BackupStore? = nil,
         service: BackupService = BackupService(),
+        initialCompareMode: Bool? = nil,
         onBack: (() -> Void)? = nil
     ) {
         self.package = package
         self.backupStore = backupStore
         self.service = service
+        self.initialCompareMode = initialCompareMode
         self.onBack = onBack
         self._activePackage = State(initialValue: package)
+        #if DEBUG
+        self.previewTimelineOverride = nil
+        self.skipInitialLoadForPreview = false
+        #endif
     }
+
+    #if DEBUG
+    init(
+        previewTargetPackage: BackupPackageSummary,
+        previewBaselinePackage: BackupPackageSummary,
+        baselineRecords: [BackupRecordEntry],
+        targetRecords: [BackupRecordEntry],
+        focusedID: BackupRecordEntry.ID? = nil
+    ) {
+        self.package = previewTargetPackage
+        self.backupStore = nil
+        self.service = BackupService()
+        self.initialCompareMode = true
+        self.onBack = {}
+        self.previewTimelineOverride = [previewBaselinePackage, previewTargetPackage]
+        self.skipInitialLoadForPreview = true
+
+        let diff = BackupSnapshotDiff.compute(baseline: baselineRecords, target: targetRecords)
+        let derived = Self.buildDerivedDiffSnapshot(
+            diff: diff,
+            collection: nil,
+            deltaFilter: .changed,
+            query: "",
+            sortColumn: .collection,
+            sortAscending: true
+        )
+        _activePackage = State(initialValue: previewTargetPackage)
+        _targetRecords = State(initialValue: targetRecords)
+        _baselineRecords = State(initialValue: baselineRecords)
+        _comparisonState = State(initialValue: .localSnapshot(baselineID: previewBaselinePackage.id))
+        _diffFilter = State(initialValue: .changed)
+        _inspectorMode = State(initialValue: .diff)
+        _activeSnapshotDiff = State(initialValue: derived.diff)
+        _entriesByID = State(initialValue: derived.entriesByID)
+        _collectionGroups = State(initialValue: derived.collectionGroups)
+        _filteredEntries = State(initialValue: derived.filtered)
+        _focusedRecordID = State(initialValue: focusedID ?? derived.filtered.first?.id)
+    }
+    #endif
 
     nonisolated public static func filterRecords(
         _ records: [BackupRecordEntry],
@@ -354,10 +417,9 @@ public struct LocalBackupBrowserView: View {
         from diff: BackupSnapshotDiff
     ) -> [CollectionGroup] {
         let grouped = Dictionary(grouping: diff.entries, by: \.collection)
-        return grouped.keys.sorted().map { nsid in
-            let entries = grouped[nsid] ?? []
-            let blobCount = entries.reduce(0) { $0 + $1.referencedBlobs.count }
-            return CollectionGroup(nsid: nsid, entries: entries, blobCount: blobCount)
+        return diff.collectionSummaries.map { summary in
+            let entries = grouped[summary.nsid] ?? []
+            return CollectionGroup(nsid: summary.nsid, entries: entries, summary: summary)
         }
     }
 
@@ -431,10 +493,31 @@ public struct LocalBackupBrowserView: View {
     // MARK: - Derived Data
 
     private var timelinePackages: [BackupPackageSummary] {
+        #if DEBUG
+        if let previewTimelineOverride {
+            return previewTimelineOverride
+        }
+        #endif
         if let backupStore {
             return backupStore.timelinePackages(matching: activePackage)
         }
         return [activePackage]
+    }
+
+    private var comparisonPairLabel: String {
+        let targetDate = activePackage.manifest.createdAt.formatted(.dateTime.month(.abbreviated).day())
+        switch comparisonState {
+        case .singleSnapshot:
+            return "\(targetDate) Snapshot"
+        case .localSnapshot(let baselineID):
+            if let baseline = timelinePackages.first(where: { $0.id == baselineID }) {
+                let baseDate = baseline.manifest.createdAt.formatted(.dateTime.month(.abbreviated).day())
+                return "\(baseDate) (A) → \(targetDate) (B)"
+            }
+            return "Baseline (A) → \(targetDate) (B)"
+        case .liveRemote:
+            return "\(targetDate) (A) → \(liveAnchorTitle) (B)"
+        }
     }
 
     private var isComparing: Bool {
@@ -487,6 +570,10 @@ public struct LocalBackupBrowserView: View {
             metadataHeaderStrip
             Divider()
             timelineScrubberBar
+            if isComparing {
+                Divider()
+                diffSummaryStrip
+            }
             Divider()
 
             if let loadError {
@@ -502,13 +589,13 @@ public struct LocalBackupBrowserView: View {
             } else {
                 HSplitView {
                     collectionsSidebar
-                        .frame(minWidth: 185, idealWidth: 210, maxWidth: 280, maxHeight: .infinity)
+                        .frame(minWidth: 195, idealWidth: 230, maxWidth: 280, maxHeight: .infinity)
 
                     recordsTablePane
-                        .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(minWidth: 420, idealWidth: 590, maxWidth: .infinity, maxHeight: .infinity)
 
                     inspectorPane
-                        .frame(minWidth: 300, idealWidth: 350, maxWidth: 500, maxHeight: .infinity)
+                        .frame(minWidth: 290, idealWidth: 345, maxWidth: 500, maxHeight: .infinity)
                 }
             }
 
@@ -516,7 +603,13 @@ public struct LocalBackupBrowserView: View {
             bottomStatusBar
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(DriveTheme.workspaceCanvas)
+        .focusedSceneValue(\.browserFocusSearchAction, find.action)
+        .onChange(of: find.request) { isSearchFocused = true }
         .task(id: LoadRequest(packageID: package.id, attempt: reloadAttempt)) {
+            #if DEBUG
+            if skipInitialLoadForPreview { return }
+            #endif
             await initializeSnapshotView(for: package)
         }
         .onChange(of: selectedCollectionFilter) { _, _ in
@@ -541,6 +634,8 @@ public struct LocalBackupBrowserView: View {
             }
         }
         .onDisappear {
+            transientStatusTask?.cancel()
+            transientStatusTask = nil
             filterTask?.cancel()
             filterTask = nil
             baselineLoadTask?.cancel()
@@ -615,23 +710,29 @@ public struct LocalBackupBrowserView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 TextField("Search records, CIDs…", text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.callout)
-                if !searchText.isEmpty {
-                    Button {
+                    .focused($isSearchFocused)
+                    .onExitCommand {
                         searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                        isSearchFocused = false
                     }
+                if !searchText.isEmpty {
+                    Button("Clear Search", systemImage: "xmark.circle.fill") {
+                        searchText = ""
+                    }
+                    .labelStyle(.iconOnly)
                     .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .frame(minWidth: 160, idealWidth: 215, maxWidth: 260)
-            .background(.quaternary.opacity(0.65), in: Capsule())
+            .background(DriveTheme.elevatedControlFill, in: Capsule())
+            .overlay(Capsule().strokeBorder(isSearchFocused ? DriveTheme.systemAccent : .clear, lineWidth: 2))
 
             // Primary selective export button
             Button {
@@ -707,10 +808,21 @@ public struct LocalBackupBrowserView: View {
     // MARK: - Hairline Metadata Header Strip (Replaces GroupBox)
 
     private var metadataHeaderStrip: some View {
-        HStack(spacing: 12) {
-            Text(activePackage.manifest.originLabel)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
+        let formatBadge = activePackage.manifest.isSpaceBackup ? "STAR" : "CAR"
+        let shortSHA = String(activePackage.manifest.carSHA256.prefix(10))
+
+        return HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Text(formatBadge)
+                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
+                Text(activePackage.manifest.originLabel)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
 
             verticalHairline
 
@@ -728,8 +840,26 @@ public struct LocalBackupBrowserView: View {
                 Text("Archive")
                     .foregroundStyle(.secondary)
                 Text(ByteCountFormatter.string(fromByteCount: activePackage.manifest.carByteCount, countStyle: .file))
+                    .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.primary)
                     .monospacedDigit()
+            }
+
+            if !shortSHA.isEmpty {
+                verticalHairline
+                Button {
+                    copyToPasteboard(activePackage.manifest.carSHA256, label: "Copied SHA-256")
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("SHA-256")
+                            .foregroundStyle(.secondary)
+                        Text("\(shortSHA)…")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("Click to copy full SHA-256: \(activePackage.manifest.carSHA256)")
             }
 
             if let handle = activePackage.manifest.handle, !handle.isEmpty {
@@ -755,7 +885,57 @@ public struct LocalBackupBrowserView: View {
         .font(.caption)
         .padding(.horizontal, 16)
         .frame(height: 30)
-        .background(Color.secondary.opacity(0.05))
+        .background(DriveTheme.subtleSurfaceFill)
+    }
+
+    private var diffSummaryStrip: some View {
+        let diff = activeSnapshotDiff
+        let changedCols = diff.changedCollectionCount
+        return HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.caption2)
+                    .foregroundStyle(DriveTheme.systemAccent)
+                Text(comparisonPairLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+            }
+
+            verticalHairline
+
+            HStack(spacing: 8) {
+                diffCountPill(prefix: "+", count: diff.addedCount, label: "added", tint: DriveTheme.encryptedGreen)
+                diffCountPill(prefix: "~", count: diff.modifiedCount, label: "modified", tint: DriveTheme.conflictAmber)
+                diffCountPill(prefix: "-", count: diff.removedCount, label: "removed", tint: DriveTheme.destructiveRed)
+            }
+
+            verticalHairline
+
+            Text("\(changedCols) \(changedCols == 1 ? "collection" : "collections") changed")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+
+            Spacer(minLength: 8)
+
+            Button("Single Snapshot") {
+                resetToSingleSnapshot()
+            }
+            .buttonStyle(.borderless)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(DriveTheme.systemAccent)
+            .help("Exit snapshot comparison and inspect this snapshot alone")
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 30)
+        .background(DriveTheme.selectionFill.opacity(0.45))
+    }
+
+    private func diffCountPill(prefix: String, count: Int, label: String, tint: Color) -> some View {
+        Text("\(prefix)\(count) \(label)")
+            .font(.system(.caption, design: .monospaced).weight(count > 0 ? .semibold : .regular))
+            .foregroundStyle(count > 0 ? tint : .secondary)
+            .monospacedDigit()
     }
 
     private var verticalHairline: some View {
@@ -928,6 +1108,7 @@ public struct LocalBackupBrowserView: View {
                     .frame(maxWidth: .infinity)
 
                 deltaFilterControl
+                    .fixedSize()
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
@@ -1235,7 +1416,24 @@ public struct LocalBackupBrowserView: View {
 
             Spacer(minLength: 4)
 
-            if group.blobCount > 0 {
+            if isComparing && group.summary.hasChanges {
+                HStack(spacing: 3) {
+                    if group.summary.addedCount > 0 {
+                        Text("+\(group.summary.addedCount)")
+                            .foregroundStyle(DriveTheme.encryptedGreen)
+                    }
+                    if group.summary.modifiedCount > 0 {
+                        Text("~\(group.summary.modifiedCount)")
+                            .foregroundStyle(DriveTheme.conflictAmber)
+                    }
+                    if group.summary.removedCount > 0 {
+                        Text("-\(group.summary.removedCount)")
+                            .foregroundStyle(DriveTheme.destructiveRed)
+                    }
+                }
+                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                .monospacedDigit()
+            } else if group.blobCount > 0 {
                 HStack(spacing: 2) {
                     Image(systemName: "paperclip")
                         .font(.caption2)
@@ -1322,7 +1520,7 @@ public struct LocalBackupBrowserView: View {
         let visibleIDs = filteredEntries.map(\.id)
         let headerState = BackupSelectionCoordinator.selectionState(for: visibleIDs, checkedIDs: checkedRecordIDs)
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: 6) {
             Button {
                 BackupSelectionCoordinator.toggleGroup(memberIDs: visibleIDs, in: &checkedRecordIDs)
             } label: {
@@ -1331,27 +1529,27 @@ public struct LocalBackupBrowserView: View {
                     .font(.callout)
             }
             .buttonStyle(.plain)
-            .frame(width: 20)
+            .frame(width: 18)
             .help(headerState == .on ? "Deselect visible records" : "Select all visible records")
 
             // Spacer for hover drag handle column
-            Color.clear.frame(width: 14, height: 1)
+            Color.clear.frame(width: 10, height: 1)
 
             sortableHeaderButton("Collection", column: .collection)
-                .frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
+                .frame(minWidth: 110, maxWidth: .infinity, alignment: .leading)
 
             sortableHeaderButton("Record Key", column: .rkey)
-                .frame(width: 128, alignment: .leading)
+                .frame(minWidth: 74, idealWidth: 96, maxWidth: 112, alignment: .leading)
 
             sortableHeaderButton("CID", column: .cid)
-                .frame(minWidth: 110, maxWidth: 155, alignment: .leading)
+                .frame(minWidth: 88, idealWidth: 108, maxWidth: 132, alignment: .leading)
 
             if isComparing {
                 sortableHeaderButton("Delta", column: .delta, alignment: .trailing)
-                    .frame(width: 72, alignment: .trailing)
+                    .frame(width: 68, alignment: .trailing)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(Color.secondary.opacity(0.05))
     }
@@ -1392,7 +1590,7 @@ public struct LocalBackupBrowserView: View {
             ? checkedEntries.map(\.displayRecord)
             : [entry.displayRecord]
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: 6) {
             Button {
                 BackupSelectionCoordinator.toggleRecord(entry.id, in: &checkedRecordIDs)
             } label: {
@@ -1401,13 +1599,13 @@ public struct LocalBackupBrowserView: View {
                     .font(.callout)
             }
             .buttonStyle(.plain)
-            .frame(width: 20)
+            .frame(width: 18)
 
             Image(systemName: "line.3.horizontal")
                 .font(.caption2)
                 .foregroundStyle(.tertiary)
                 .opacity(isHovered || isFocused ? 0.9 : 0.0)
-                .frame(width: 14)
+                .frame(width: 10)
 
             HStack(spacing: 5) {
                 Text(entry.collection)
@@ -1428,29 +1626,31 @@ public struct LocalBackupBrowserView: View {
                     .help("\(entry.referencedBlobs.count) referenced \(entry.referencedBlobs.count == 1 ? "blob" : "blobs")")
                 }
             }
-            .frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 110, maxWidth: .infinity, alignment: .leading)
 
             Text(entry.rkey)
                 .font(.system(.callout, design: .monospaced))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-                .frame(width: 128, alignment: .leading)
+                .frame(minWidth: 74, idealWidth: 96, maxWidth: 112, alignment: .leading)
 
             Text(truncatedCID(entry.cid))
                 .font(.system(.caption, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
-                .frame(minWidth: 110, maxWidth: 155, alignment: .leading)
+                .truncationMode(.middle)
+                .frame(minWidth: 88, idealWidth: 108, maxWidth: 132, alignment: .leading)
 
             if isComparing {
                 Text(entry.status.rawValue)
                     .font(.caption.weight(.medium))
                     .foregroundStyle(deltaColor(for: entry.status))
-                    .frame(width: 72, alignment: .trailing)
+                    .lineLimit(1)
+                    .frame(width: 68, alignment: .trailing)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(
             isFocused
@@ -1587,20 +1787,67 @@ public struct LocalBackupBrowserView: View {
                 baselineJSON: entry.baselineRecord?.prettyJSON,
                 targetJSON: entry.targetRecord?.prettyJSON
             )
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 1) {
-                    ForEach(lines) { line in
-                        Text(line.text)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(diffLineForeground(line.kind))
-                            .textSelection(.enabled)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(diffLineBackground(line.kind))
+            let lineCounts = BackupJSONDiffEngine.counts(in: lines)
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Text(entry.status.rawValue)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(deltaColor(for: entry.status))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(deltaColor(for: entry.status).opacity(0.14), in: Capsule())
+
+                    if lineCounts.totalChanges > 0 {
+                        HStack(spacing: 6) {
+                            if lineCounts.added > 0 {
+                                Text("+\(lineCounts.added)").foregroundStyle(DriveTheme.encryptedGreen)
+                            }
+                            if lineCounts.modified > 0 {
+                                Text("~\(lineCounts.modified)").foregroundStyle(DriveTheme.conflictAmber)
+                            }
+                            if lineCounts.removed > 0 {
+                                Text("-\(lineCounts.removed)").foregroundStyle(DriveTheme.destructiveRed)
+                            }
+                        }
+                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                        .monospacedDigit()
+                    } else {
+                        Text("No field changes")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
+
+                    Spacer()
+
+                    Button {
+                        let diffText = lines.map(\.text).joined(separator: "\n")
+                        copyToPasteboard(diffText, label: "Copied diff")
+                    } label: {
+                        Label("Copy Diff", systemImage: "doc.on.doc")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.borderless)
                 }
-                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+
+                Divider()
+
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 1) {
+                        ForEach(lines) { line in
+                            Text(line.text)
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(diffLineForeground(line.kind))
+                                .textSelection(.enabled)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(diffLineBackground(line.kind))
+                        }
+                    }
+                    .padding(.vertical, 8)
+                }
             }
         }
     }
@@ -1795,7 +2042,7 @@ public struct LocalBackupBrowserView: View {
                     if let key = node.key {
                         Text(key)
                             .font(.system(.caption, design: .monospaced).weight(.medium))
-                            .foregroundStyle(.cyan)
+                            .foregroundStyle(DriveTheme.systemAccent)
                         Text(":")
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.tertiary)
@@ -1978,6 +2225,28 @@ public struct LocalBackupBrowserView: View {
 
     // MARK: - Actions & Data Loading
 
+    nonisolated static func defaultComparisonPair(
+        for package: BackupPackageSummary,
+        in timeline: [BackupPackageSummary],
+        compareMode: Bool?
+    ) -> (baseline: BackupPackageSummary, target: BackupPackageSummary)? {
+        if compareMode == false {
+            return nil
+        }
+        guard let idx = timeline.firstIndex(where: { $0.id == package.id }) else {
+            return nil
+        }
+        if idx > 0 {
+            return (baseline: timeline[idx - 1], target: package)
+        }
+        // When explicitly comparing from the oldest snapshot, compare forward against
+        // the next chronological snapshot (oldest as A, newer as B).
+        if compareMode == true, idx + 1 < timeline.count {
+            return (baseline: package, target: timeline[idx + 1])
+        }
+        return nil
+    }
+
     private func initializeSnapshotView(for initialPackage: BackupPackageSummary) async {
         filterTask?.cancel()
         filterTask = nil
@@ -2011,40 +2280,71 @@ public struct LocalBackupBrowserView: View {
         let initialSortAscending = sortAscending
 
         do {
-            let loadedTarget = try await loadRecords(for: initialPackage)
-            try Task.checkCancellation()
-
-            // Automatically activate comparison with the previous chronological snapshot when available.
-            let previous = previousTimelineSnapshot(before: initialPackage)
+            let comparisonPair = Self.defaultComparisonPair(
+                for: initialPackage,
+                in: timelinePackages,
+                compareMode: initialCompareMode
+            )
+            let resolvedTargetPackage: BackupPackageSummary
+            let resolvedBaselinePackage: BackupPackageSummary?
+            let loadedTarget: [BackupRecordEntry]
             var loadedBaseline: [BackupRecordEntry]? = nil
-            if let previous {
-                loadedBaseline = try? await loadRecords(for: previous)
+
+            if let pair = comparisonPair {
+                if pair.target.id == initialPackage.id {
+                    loadedTarget = try await loadRecords(for: initialPackage)
+                    try Task.checkCancellation()
+                    if let base = try? await loadRecords(for: pair.baseline) {
+                        try Task.checkCancellation()
+                        resolvedTargetPackage = initialPackage
+                        resolvedBaselinePackage = pair.baseline
+                        loadedBaseline = base
+                    } else {
+                        resolvedTargetPackage = initialPackage
+                        resolvedBaselinePackage = nil
+                    }
+                } else {
+                    let base = try await loadRecords(for: initialPackage)
+                    try Task.checkCancellation()
+                    if let newer = try? await loadRecords(for: pair.target) {
+                        try Task.checkCancellation()
+                        resolvedTargetPackage = pair.target
+                        resolvedBaselinePackage = initialPackage
+                        loadedTarget = newer
+                        loadedBaseline = base
+                    } else {
+                        resolvedTargetPackage = initialPackage
+                        resolvedBaselinePackage = nil
+                        loadedTarget = base
+                    }
+                }
+            } else {
+                resolvedTargetPackage = initialPackage
+                resolvedBaselinePackage = nil
+                loadedTarget = try await loadRecords(for: initialPackage)
                 try Task.checkCancellation()
             }
 
             let nextComparisonState: ComparisonState
-            let nextDiffFilter: BackupDiffFilter
             let nextInspectorMode: InspectorMode
-            if let previous, loadedBaseline != nil {
-                nextComparisonState = .localSnapshot(baselineID: previous.id)
-                nextDiffFilter = .changed
+            if let baselinePkg = resolvedBaselinePackage, loadedBaseline != nil {
+                nextComparisonState = .localSnapshot(baselineID: baselinePkg.id)
                 nextInspectorMode = .diff
             } else {
                 nextComparisonState = .singleSnapshot
-                nextDiffFilter = .all
                 nextInspectorMode = .tree
             }
 
             let capturedBaseline = loadedBaseline
-            let derived = try await Self.runOffMainActor {
+            let computed = try await Self.runOffMainActor { () -> (DerivedDiffSnapshot, BackupDiffFilter) in
                 let diff: BackupSnapshotDiff
                 if let capturedBaseline {
                     diff = BackupSnapshotDiff.compute(baseline: capturedBaseline, target: loadedTarget)
                 } else {
                     diff = BackupSnapshotDiff.singleSnapshot(loadedTarget)
                 }
-                let effectiveDeltaFilter: BackupDiffFilter = (capturedBaseline != nil) ? nextDiffFilter : .all
-                return Self.buildDerivedDiffSnapshot(
+                let effectiveDeltaFilter: BackupDiffFilter = (capturedBaseline != nil && diff.changedCount > 0) ? .changed : .all
+                let derived = Self.buildDerivedDiffSnapshot(
                     diff: diff,
                     collection: nil,
                     deltaFilter: effectiveDeltaFilter,
@@ -2052,13 +2352,16 @@ public struct LocalBackupBrowserView: View {
                     sortColumn: initialSortColumn,
                     sortAscending: initialSortAscending
                 )
+                return (derived, effectiveDeltaFilter)
             }
             guard !Task.isCancelled else { return }
+            let (derived, nextDiffFilter) = computed
 
             filterTask?.cancel()
             filterTask = nil
             filterGeneration &+= 1
 
+            activePackage = resolvedTargetPackage
             targetRecords = loadedTarget
             baselineRecords = loadedBaseline
             comparisonState = nextComparisonState
@@ -2450,9 +2753,11 @@ public struct LocalBackupBrowserView: View {
     }
 
     private func showTransientStatus(_ label: String) {
+        transientStatusTask?.cancel()
         transientStatusText = label
-        Task {
+        transientStatusTask = Task {
             try? await Task.sleep(for: .seconds(2.0))
+            guard !Task.isCancelled else { return }
             if transientStatusText == label {
                 transientStatusText = nil
             }

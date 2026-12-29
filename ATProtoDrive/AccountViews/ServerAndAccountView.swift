@@ -20,7 +20,7 @@ public struct ServerAndAccountView: View {
     @State private var showingRemoveConfirmation = false
     @State private var actionFeedbackMessage: String?
     @State private var actionErrorMessage: String?
-    @State private var copiedDID = false
+    @State private var copiedField: String?
 
     /// Strictly closed list of actions exposed by this surface (verified by tests).
     nonisolated public static var exposedControlActions: [AccountControlAction] {
@@ -32,6 +32,35 @@ public struct ServerAndAccountView: View {
             ? (handleOrDID.isEmpty ? "this account" : handleOrDID)
             : "@\(handleOrDID)"
         return "This removes local credentials, cached data, Space credentials, and saved sources for \(formatted) from this Mac. Your remote account, server records, blobs, Spaces, memberships, and local backups are not affected. Any offline copy of My Drive, including unsynced edits, stays on this Mac. Reconnect this account to open it. Your provider may retain other sessions."
+    }
+
+    /// Formats a secret-free plain-text account diagnostics report suitable for copying to support or issue reports.
+    nonisolated public static func formatDiagnosticSummary(
+        accountDID: String,
+        handle: String,
+        authMode: AccountStore.AuthModeType,
+        snapshot: AccountDiagnosticsSnapshot?
+    ) -> String {
+        let modeText = authMode == .cab ? "CAB Confidential" : "Public OAuth"
+        let requested = snapshot?.requestedScopes ?? AccountStatusModel.parseScopes(from: AccountStore.scope)
+        let granted = snapshot?.grantedScopes ?? []
+        let diff = AccountStatusModel.diffScopes(requested: requested, granted: granted)
+        var lines: [String] = [
+            "ATProtoDrive Account Diagnostics",
+            "Account DID: \(accountDID)",
+            "Handle: \(handle.isEmpty ? "Unavailable" : handle)",
+            "OAuth Mode: \(modeText)",
+            "Status: \((snapshot?.status ?? .connected).displayTitle)",
+            "PDS (#atproto_pds): \(snapshot?.resolvedPDSURL?.absoluteString ?? "Missing")",
+            "KEM Key (#atproto_kem): \((snapshot?.hasSpaceKEMKey == true) ? "Published" : "Not Published")",
+            "Space Host (#atproto_space_host): \(snapshot?.spaceHostURL?.absoluteString ?? "Not Published")",
+            "Spaces Ready: \((snapshot?.supportsSpaces == true) ? "Yes" : "No")",
+            "OAuth Scopes: \(diff.matchedCount) matched, \(diff.missingCount) missing, \(diff.extraCount) extra",
+        ]
+        if let note = snapshot?.diagnosticNote, !note.isEmpty {
+            lines.append("Note: \(note)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     public init(
@@ -84,7 +113,7 @@ public struct ServerAndAccountView: View {
                     .frame(maxWidth: 920, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
-                .background(Color(NSColor.windowBackgroundColor))
+                .background(DriveTheme.workspaceCanvas)
                 .navigationTitle("Server & Account")
                 .task(id: "\(account.id)-\(refreshToken)") {
                     await statusModel.load(account: account)
@@ -171,6 +200,7 @@ public struct ServerAndAccountView: View {
         let status: AccountConnectionStatus = isAwaitingOAuth
             ? .reconnecting
             : (snapshot?.status ?? .connected)
+        let diagnosticsCopied = copiedField == "diagnostics"
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
@@ -189,6 +219,25 @@ public struct ServerAndAccountView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+
+                Button {
+                    let summary = Self.formatDiagnosticSummary(
+                        accountDID: account.id,
+                        handle: account.handle,
+                        authMode: account.authMode,
+                        snapshot: snapshot
+                    )
+                    copyToClipboard(summary, field: "diagnostics")
+                } label: {
+                    Label(
+                        diagnosticsCopied ? "Copied" : "Copy Diagnostics",
+                        systemImage: diagnosticsCopied ? "checkmark" : "doc.on.doc"
+                    )
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .foregroundStyle(diagnosticsCopied ? DriveTheme.encryptedGreen : .secondary)
+                .help("Copy secret-free account diagnostic summary")
 
                 Button {
                     Task {
@@ -229,28 +278,7 @@ public struct ServerAndAccountView: View {
             Divider()
 
             keyValueRow(label: "Exact Account DID") {
-                HStack(spacing: 6) {
-                    Text(account.id)
-                        .font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    Button {
-                        copyToClipboard(account.id)
-                        copiedDID = true
-                        Task {
-                            try? await Task.sleep(for: .seconds(1.5))
-                            copiedDID = false
-                        }
-                    } label: {
-                        Image(systemName: copiedDID ? "checkmark" : "doc.on.doc")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-                    .help("Copy DID")
-                }
+                copyableMonospaceValue(account.id, field: "did", helpText: "Copy Account DID")
             }
 
             Divider()
@@ -275,11 +303,11 @@ public struct ServerAndAccountView: View {
                     if snapshot.status == .connected && snapshot.did == account.id {
                         Text("Exact DID verified")
                             .font(.body.weight(.medium))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(DriveTheme.encryptedGreen)
                     } else if snapshot.status == .connectedNoSpaces && snapshot.did == account.id {
                         Text("Exact DID verified (No Spaces)")
                             .font(.body.weight(.medium))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                     } else if snapshot.status == .reconnecting {
                         Text("Reconnecting…")
                             .font(.body.weight(.medium))
@@ -287,7 +315,7 @@ public struct ServerAndAccountView: View {
                     } else {
                         Text("Needs attention")
                             .font(.body.weight(.medium))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                     }
                 }
 
@@ -296,10 +324,10 @@ public struct ServerAndAccountView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: snapshot.status == .needsAttention ? "exclamationmark.triangle" : "info.circle")
                             .font(.caption)
-                            .foregroundStyle(snapshot.status == .needsAttention ? Color.orange : Color.secondary)
+                            .foregroundStyle(snapshot.status == .needsAttention ? DriveTheme.conflictAmber : Color.secondary)
                         Text(note)
                             .font(.caption)
-                            .foregroundStyle(snapshot.status == .needsAttention ? Color.orange : Color.secondary)
+                            .foregroundStyle(snapshot.status == .needsAttention ? DriveTheme.conflictAmber : Color.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
@@ -343,15 +371,21 @@ public struct ServerAndAccountView: View {
 
             keyValueRow(label: "PDS Endpoint") {
                 if let pdsURL = snapshot?.resolvedPDSURL {
-                    Text(pdsURL.absoluteString)
-                        .font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
+                    copyableMonospaceValue(pdsURL.absoluteString, field: "pds", helpText: "Copy PDS Endpoint")
                 } else if isLoading {
                     Text("Resolving…")
                         .foregroundStyle(.secondary)
                 } else {
                     Text("Unavailable")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(DriveTheme.conflictAmber)
+                }
+            }
+
+            if let spaceHostURL = snapshot?.spaceHostURL {
+                Divider()
+
+                keyValueRow(label: "Space Host Endpoint") {
+                    copyableMonospaceValue(spaceHostURL.absoluteString, field: "spaceHost", helpText: "Copy Space Host Endpoint")
                 }
             }
 
@@ -405,7 +439,7 @@ public struct ServerAndAccountView: View {
 
                 Text("\(scopeDiff.matchedCount) matched · \(scopeDiff.missingCount) missing\(scopeDiff.extraCount > 0 ? " · \(scopeDiff.extraCount) extra" : "")")
                     .font(.caption)
-                    .foregroundStyle(scopeDiff.hasMissingGrants ? Color.orange : Color.secondary)
+                    .foregroundStyle(scopeDiff.hasMissingGrants ? DriveTheme.conflictAmber : Color.secondary)
                     .monospacedDigit()
 
                 if scopeDiff.hasMissingGrants {
@@ -498,8 +532,14 @@ public struct ServerAndAccountView: View {
                             .font(.headline)
                         Spacer()
                         Text(isAwaitingOAuth ? "Reconnecting…" : "Reconnect Required")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(isAwaitingOAuth ? Color.accentColor : Color.orange)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(isAwaitingOAuth ? DriveTheme.systemAccent : DriveTheme.conflictAmber)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                (isAwaitingOAuth ? DriveTheme.systemAccent : DriveTheme.conflictAmber).opacity(0.14),
+                                in: Capsule()
+                            )
                     }
                     .padding(.bottom, 8)
 
@@ -511,35 +551,14 @@ public struct ServerAndAccountView: View {
                                 .font(.body.weight(.medium))
                             Text(isAwaitingOAuth ? "Reconnecting…" : "Reconnect Required")
                                 .font(.caption.weight(.medium))
-                                .foregroundStyle(isAwaitingOAuth ? Color.accentColor : Color.orange)
+                                .foregroundStyle(isAwaitingOAuth ? Color.accentColor : DriveTheme.conflictAmber)
                         }
                     }
 
                     Divider()
 
                     keyValueRow(label: "Exact Account DID") {
-                        HStack(spacing: 6) {
-                            Text(account.id)
-                                .font(.system(.body, design: .monospaced))
-                                .textSelection(.enabled)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-
-                            Button {
-                                copyToClipboard(account.id)
-                                copiedDID = true
-                                Task {
-                                    try? await Task.sleep(for: .seconds(1.5))
-                                    copiedDID = false
-                                }
-                            } label: {
-                                Image(systemName: copiedDID ? "checkmark" : "doc.on.doc")
-                                    .font(.caption)
-                            }
-                            .buttonStyle(.borderless)
-                            .foregroundStyle(.secondary)
-                            .help("Copy DID")
-                        }
+                        copyableMonospaceValue(account.id, field: "reconnect-did", helpText: "Copy Account DID")
                     }
 
                     Divider()
@@ -554,10 +573,10 @@ public struct ServerAndAccountView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                         Text(account.reason)
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
@@ -567,6 +586,7 @@ public struct ServerAndAccountView: View {
                 }
 
                 accountControlsSection(
+                    emphasizeReconnect: true,
                     onReconnectTapped: {
                         performReconnect(did: account.id, handle: account.handle)
                     }
@@ -577,7 +597,7 @@ public struct ServerAndAccountView: View {
             .frame(maxWidth: 920, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
-        .background(Color(NSColor.windowBackgroundColor))
+        .background(DriveTheme.workspaceCanvas)
         .navigationTitle("Server & Account")
     }
 
@@ -585,13 +605,16 @@ public struct ServerAndAccountView: View {
 
     @ViewBuilder
     private func accountControlsSection(account: AccountStore.Account) -> some View {
-        accountControlsSection(onReconnectTapped: {
+        accountControlsSection(emphasizeReconnect: false, onReconnectTapped: {
             performReconnect(account: account)
         })
     }
 
     @ViewBuilder
-    private func accountControlsSection(onReconnectTapped: @escaping () -> Void) -> some View {
+    private func accountControlsSection(
+        emphasizeReconnect: Bool,
+        onReconnectTapped: @escaping () -> Void
+    ) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("Account Controls")
                 .font(.headline)
@@ -613,22 +636,11 @@ public struct ServerAndAccountView: View {
 
                     switch descriptor.action {
                     case .reconnect:
-                        Button {
-                            onReconnectTapped()
-                        } label: {
-                            if isAwaitingOAuth {
-                                HStack(spacing: 6) {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                    Text("Reconnecting…")
-                                }
-                            } else {
-                                Label(descriptor.title, systemImage: descriptor.systemImage)
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(isAwaitingOAuth || isRemoving)
+                        reconnectControlButton(
+                            descriptor: descriptor,
+                            prominent: emphasizeReconnect,
+                            action: onReconnectTapped
+                        )
 
                     case .removeFromApp:
                         Button(role: .destructive) {
@@ -681,14 +693,14 @@ public struct ServerAndAccountView: View {
             if let actionFeedbackMessage {
                 Label(actionFeedbackMessage, systemImage: "checkmark.circle.fill")
                     .font(.caption)
-                    .foregroundStyle(.green)
+                    .foregroundStyle(DriveTheme.encryptedGreen)
                     .padding(.top, 8)
             }
 
             if let actionErrorMessage {
                 Label(actionErrorMessage, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(DriveTheme.destructiveRed)
                     .padding(.top, 8)
             }
 
@@ -696,6 +708,36 @@ public struct ServerAndAccountView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .padding(.top, 8)
+        }
+    }
+
+    @ViewBuilder
+    private func reconnectControlButton(
+        descriptor: AccountControlDescriptor,
+        prominent: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let label = Group {
+            if isAwaitingOAuth {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Reconnecting…")
+                }
+            } else {
+                Label(descriptor.title, systemImage: descriptor.systemImage)
+            }
+        }
+        if prominent {
+            Button(action: action) { label }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(isAwaitingOAuth || isRemoving)
+        } else {
+            Button(action: action) { label }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isAwaitingOAuth || isRemoving)
         }
     }
 
@@ -758,6 +800,28 @@ public struct ServerAndAccountView: View {
     // MARK: - Subview Helpers
 
     @ViewBuilder
+    private func copyableMonospaceValue(_ value: String, field: String, helpText: String) -> some View {
+        let isCopied = copiedField == field
+        HStack(spacing: 6) {
+            Text(value)
+                .font(.system(.body, design: .monospaced))
+                .textSelection(.enabled)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Button {
+                copyToClipboard(value, field: field)
+            } label: {
+                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                    .font(.caption)
+                    .foregroundStyle(isCopied ? DriveTheme.encryptedGreen : .secondary)
+            }
+            .buttonStyle(.borderless)
+            .help(isCopied ? "Copied" : helpText)
+        }
+    }
+
+    @ViewBuilder
     private func keyValueRow<Value: View>(
         label: String,
         @ViewBuilder value: () -> Value
@@ -798,16 +862,16 @@ public struct ServerAndAccountView: View {
             if let probeResult {
                 switch probeResult.outcome {
                 case .reachable, .verifiedKey:
-                    return .green
+                    return DriveTheme.encryptedGreen
                 case .missing:
-                    return target.isRequired ? .orange : .secondary
+                    return target.isRequired ? DriveTheme.conflictAmber : .secondary
                 case .unreachable:
-                    return .orange
+                    return DriveTheme.conflictAmber
                 }
             }
             if isLoading && snapshot == nil { return .secondary }
-            if isPresent { return .green }
-            return target.isRequired ? .orange : .secondary
+            if isPresent { return DriveTheme.encryptedGreen }
+            return target.isRequired ? DriveTheme.conflictAmber : .secondary
         }()
 
         let detailText: String = {
@@ -822,65 +886,85 @@ public struct ServerAndAccountView: View {
                     : "Not published in DID document"
             case .spaceHost:
                 return snapshot?.spaceHostURL?.absoluteString
-                    ?? "Not published (November 12, 2026 alpha uses #atproto_pds)"
+                    ?? "Not published in DID document"
             }
         }()
 
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text(target.rawValue)
-                        .font(.system(.body, design: .monospaced).weight(.medium))
-                        .textSelection(.enabled)
-                    Text(target.label)
+        let hintText = isLoading && snapshot == nil
+            ? nil
+            : AccountOverviewView.actionableReadinessHint(for: target, isPresent: isPresent, probeResult: probeResult)
+
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text(target.rawValue)
+                            .font(.system(.body, design: .monospaced).weight(.medium))
+                            .textSelection(.enabled)
+                        Text(target.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Text(detailText)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle((!isPresent && target.isRequired && probeResult == nil) ? DriveTheme.conflictAmber : Color.secondary)
                         .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
                 }
 
-                Text(detailText)
+                Spacer(minLength: 12)
+
+                Text(stateText)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(stateColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(stateColor.opacity(0.13), in: Capsule())
+                    .fixedSize()
+
+                Text(probeResult?.latencyText ?? "—")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .frame(width: 58, alignment: .trailing)
+
+                Button {
+                    Task {
+                        _ = await statusModel.probe(target: target, for: account)
+                    }
+                } label: {
+                    if isProbing {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 44)
+                    } else {
+                        Text("Probe")
+                            .font(.caption.weight(.medium))
+                            .frame(width: 44, alignment: .trailing)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(Color.accentColor)
+                .disabled(isProbing)
+                .help("Probe \(target.rawValue)")
+            }
+
+            if let hintText {
+                Text(hintText)
                     .font(.caption)
-                    .foregroundStyle((!isPresent && target.isRequired && probeResult == nil) ? Color.orange : Color.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control))
             }
-
-            Spacer(minLength: 12)
-
-            Text(stateText)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(stateColor)
-                .fixedSize()
-
-            Text(probeResult?.latencyText ?? "—")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-                .frame(width: 58, alignment: .trailing)
-
-            Button {
-                Task {
-                    _ = await statusModel.probe(target: target, for: account)
-                }
-            } label: {
-                if isProbing {
-                    ProgressView()
-                        .controlSize(.small)
-                        .frame(width: 44)
-                } else {
-                    Text("Probe")
-                        .font(.caption.weight(.medium))
-                        .frame(width: 44, alignment: .trailing)
-                }
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(Color.accentColor)
-            .disabled(isProbing)
-            .help("Probe \(target.rawValue)")
         }
         .frame(minHeight: 38)
-        .padding(.vertical, 6)
+        .padding(.vertical, 7)
     }
 
     @ViewBuilder
@@ -910,15 +994,18 @@ public struct ServerAndAccountView: View {
 
             Text(entry.isGranted ? "Yes" : "No")
                 .font(.caption)
-                .foregroundStyle(entry.isGranted ? Color.green : Color.orange)
+                .foregroundStyle(entry.isGranted ? DriveTheme.encryptedGreen : DriveTheme.conflictAmber)
                 .frame(width: 72, alignment: .center)
 
             HStack(spacing: 8) {
                 switch entry.status {
                 case .matched:
                     Text("Matched")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.green)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(DriveTheme.encryptedGreen)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(DriveTheme.encryptedGreen.opacity(0.13), in: Capsule())
                 case .missing:
                     Button("Re-Consent") {
                         performReconnect(account: account)
@@ -929,8 +1016,11 @@ public struct ServerAndAccountView: View {
                     .disabled(isAwaitingOAuth || isRemoving)
                 case .extra:
                     Text("Extra")
-                        .font(.caption.weight(.medium))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(DriveTheme.subtleSurfaceFill, in: Capsule())
                 }
             }
             .frame(width: 110, alignment: .trailing)
@@ -956,10 +1046,10 @@ public struct ServerAndAccountView: View {
 
     private func statusColor(_ status: AccountConnectionStatus) -> Color {
         switch status {
-        case .connected: .green
-        case .connectedNoSpaces: .orange
-        case .reconnecting: .accentColor
-        case .needsAttention: .orange
+        case .connected: DriveTheme.encryptedGreen
+        case .connectedNoSpaces: DriveTheme.conflictAmber
+        case .reconnecting: DriveTheme.systemAccent
+        case .needsAttention: DriveTheme.conflictAmber
         case .disconnected: .secondary
         }
     }
@@ -971,9 +1061,14 @@ public struct ServerAndAccountView: View {
         return "@\(raw)"
     }
 
-    private func copyToClipboard(_ value: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(value, forType: .string)
+    private func copyToClipboard(_ value: String, field: String) {
+        guard PasteboardHelper.copyString(value) else { return }
+        copiedField = field
+        Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            if copiedField == field {
+                copiedField = nil
+            }
+        }
     }
 }

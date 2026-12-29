@@ -205,10 +205,96 @@ public enum DriveSidebarProjection {
     }
 }
 
+/// Subtle trailing Finder mount/sync indicator for sidebar Drive rows.
+struct DriveSidebarFinderBadge: Equatable, Sendable {
+    enum Tone: Equatable, Sendable {
+        case subtle
+        case active
+        case warning
+        case error
+    }
+
+    let symbolName: String
+    let tone: Tone
+    let helpText: String
+
+    static func resolve(
+        mounted: Bool,
+        needsEnablement: Bool,
+        paused: Bool,
+        state: DriveSyncHealthState?,
+        pendingCount: Int
+    ) -> DriveSidebarFinderBadge? {
+        guard mounted else { return nil }
+        if needsEnablement {
+            return DriveSidebarFinderBadge(
+                symbolName: "exclamationmark.triangle.fill",
+                tone: .warning,
+                helpText: "Enable ATProtoDrive under System Settings → File Providers"
+            )
+        }
+        let effectiveState: DriveSyncHealthState? = paused ? .paused : state
+        switch effectiveState {
+        case .conflict:
+            return DriveSidebarFinderBadge(
+                symbolName: "exclamationmark.icloud.fill",
+                tone: .warning,
+                helpText: "Sync conflict in Finder — open to resolve"
+            )
+        case .vaultLocked:
+            return DriveSidebarFinderBadge(
+                symbolName: "lock.icloud.fill",
+                tone: .warning,
+                helpText: "Unlock Labyrinth vault to resume Finder sync"
+            )
+        case .authRequired:
+            return DriveSidebarFinderBadge(
+                symbolName: "person.crop.circle.badge.exclamationmark",
+                tone: .warning,
+                helpText: "Reconnect account to resume Finder sync"
+            )
+        case .error:
+            return DriveSidebarFinderBadge(
+                symbolName: "exclamationmark.circle.fill",
+                tone: .error,
+                helpText: "Finder sync error"
+            )
+        case .syncing, .pendingUpload:
+            let detail = pendingCount > 0 ? " (\(pendingCount) pending)" : ""
+            return DriveSidebarFinderBadge(
+                symbolName: "icloud.and.arrow.up",
+                tone: .active,
+                helpText: "Syncing with Finder\(detail)"
+            )
+        case .paused:
+            return DriveSidebarFinderBadge(
+                symbolName: "pause.circle",
+                tone: .subtle,
+                helpText: "Mounted in Finder (sync paused)"
+            )
+        case .offline, .limited:
+            return DriveSidebarFinderBadge(
+                symbolName: "icloud.slash",
+                tone: .subtle,
+                helpText: "Mounted in Finder (offline)"
+            )
+        case .upToDate, .none:
+            return DriveSidebarFinderBadge(
+                symbolName: "externaldrive.badge.checkmark",
+                tone: .subtle,
+                helpText: "Mounted in Finder"
+            )
+        }
+    }
+}
+
 public struct DriveSidebarView: View {
     @Bindable var session: BrowserSession
     let recentRepositoryStore: RecentRepositoryStore
     @Environment(AccountStore.self) private var accountStore
+    @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
+    @Environment(DriveAppCoordinator.self) private var appCoordinator: DriveAppCoordinator?
+    @Environment(\.openSettings) private var openSettings
     @State private var expandedDiagnosticsAccountDIDs: Set<String> = []
 
     public init(session: BrowserSession, recentRepositoryStore: RecentRepositoryStore) {
@@ -404,8 +490,71 @@ public struct DriveSidebarView: View {
 
     @ViewBuilder
     private func rowView(for row: DriveSidebarRow) -> some View {
-        DriveSidebarRowView(row: row, dropTarget: session.activeDriveDropTarget)
-            .tag(row.source)
+        let finderInfo = finderRowInfo(for: row)
+        DriveSidebarRowView(
+            row: row,
+            dropTarget: session.activeDriveDropTarget,
+            finderBadge: finderInfo?.badge,
+            onOpenInFinder: finderInfo?.openInFinder,
+            onOpenFinderSettings: finderInfo != nil ? {
+                appCoordinator?.prepareSettings(tab: .finder)
+                openSettings()
+            } : nil
+        )
+        .tag(row.source)
+    }
+
+    private struct SidebarFinderRowInfo {
+        let badge: DriveSidebarFinderBadge?
+        let openInFinder: (() -> Void)?
+    }
+
+    private func finderRowInfo(for row: DriveSidebarRow) -> SidebarFinderRowInfo? {
+        guard let finderController, !finderController.isDisabled else { return nil }
+        switch row.source {
+        case .global(.localDrive):
+            let domainID = finderController.domainID(for: nil)
+            let mounted = finderController.isMounted(for: nil)
+            let needsEnable = mounted
+                && finderController.registeredDomainIDs.contains(domainID)
+                && !finderController.isUserEnabled(for: nil)
+            let badge = DriveSidebarFinderBadge.resolve(
+                mounted: mounted,
+                needsEnablement: needsEnable,
+                paused: false,
+                state: nil,
+                pendingCount: 0
+            )
+            return SidebarFinderRowInfo(
+                badge: badge,
+                openInFinder: mounted ? {
+                    Task { await finderController.openInFinder(domainID: domainID) }
+                } : nil
+            )
+        case .account(let did, .drive):
+            let domainID = finderController.domainID(for: did)
+            let mounted = finderController.isMounted(for: did)
+            let needsEnable = mounted
+                && finderController.registeredDomainIDs.contains(domainID)
+                && !finderController.isUserEnabled(for: did)
+            let status = finderController.status(for: did)
+            let paused = finderController.isPaused(accountDID: did)
+            let badge = DriveSidebarFinderBadge.resolve(
+                mounted: mounted,
+                needsEnablement: needsEnable,
+                paused: paused,
+                state: status?.state,
+                pendingCount: status?.pendingChangesCount ?? 0
+            )
+            return SidebarFinderRowInfo(
+                badge: badge,
+                openInFinder: mounted ? {
+                    Task { await finderController.openInFinder(domainID: domainID) }
+                } : nil
+            )
+        default:
+            return nil
+        }
     }
 
     private func syncAndVaultRow(for account: SidebarAccountSummary) -> some View {
@@ -441,6 +590,9 @@ public struct DriveSidebarView: View {
 private struct DriveSidebarRowView: View {
     let row: DriveSidebarRow
     let dropTarget: DriveSidebarDropTarget?
+    var finderBadge: DriveSidebarFinderBadge? = nil
+    var onOpenInFinder: (() -> Void)? = nil
+    var onOpenFinderSettings: (() -> Void)? = nil
     @State private var isInternalTargeted = false
     @State private var isURLTargeted = false
 
@@ -457,21 +609,31 @@ private struct DriveSidebarRowView: View {
     }
 
     var body: some View {
-        Label {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(row.title)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                if let subtitle = row.subtitle, subtitle != row.title {
-                    Text(subtitle)
+        HStack(spacing: 6) {
+            Label {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row.title)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if let subtitle = row.subtitle, subtitle != row.title {
+                        Text(subtitle)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
+            } icon: {
+                Image(systemName: row.symbolName)
             }
-        } icon: {
-            Image(systemName: row.symbolName)
+            if let finderBadge {
+                Spacer(minLength: 4)
+                Image(systemName: finderBadge.symbolName)
+                    .font(.caption2)
+                    .foregroundStyle(badgeColor(for: finderBadge.tone))
+                    .help(finderBadge.helpText)
+                    .accessibilityLabel(finderBadge.helpText)
+            }
         }
         .padding(.vertical, 2)
         .padding(.horizontal, 4)
@@ -484,6 +646,10 @@ private struct DriveSidebarRowView: View {
                 .strokeBorder(isDropHighlighted ? DriveTheme.systemAccent : Color.clear, lineWidth: 1.5)
         )
         .help(row.subtitle ?? row.title)
+        .modifier(DriveSidebarFinderContextMenu(
+            onOpenInFinder: onOpenInFinder,
+            onOpenFinderSettings: onOpenFinderSettings
+        ))
         .dropDestination(for: DriveDrag.self) { payloads, _ in
             guard let dropTarget, acceptsInternal,
                   let payload = payloads.first,
@@ -498,6 +664,35 @@ private struct DriveSidebarRowView: View {
             return dropTarget.handleFileDrop(row.source, urls)
         } isTargeted: { targeted in
             isURLTargeted = targeted && acceptsFiles
+        }
+    }
+
+    private func badgeColor(for tone: DriveSidebarFinderBadge.Tone) -> Color {
+        switch tone {
+        case .subtle: .secondary
+        case .active: DriveTheme.systemAccent
+        case .warning: DriveTheme.conflictAmber
+        case .error: DriveTheme.destructiveRed
+        }
+    }
+}
+
+private struct DriveSidebarFinderContextMenu: ViewModifier {
+    let onOpenInFinder: (() -> Void)?
+    let onOpenFinderSettings: (() -> Void)?
+
+    func body(content: Content) -> some View {
+        if onOpenInFinder != nil || onOpenFinderSettings != nil {
+            content.contextMenu {
+                if let onOpenInFinder {
+                    Button("Open in Finder", systemImage: "folder", action: onOpenInFinder)
+                }
+                if let onOpenFinderSettings {
+                    Button("Finder & Sync Settings…", systemImage: "gearshape", action: onOpenFinderSettings)
+                }
+            }
+        } else {
+            content
         }
     }
 }

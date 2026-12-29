@@ -1,5 +1,7 @@
+import AppKit
 import CoreGraphics
 import Foundation
+import SwiftUI
 import Testing
 @testable import ATProtoDrive
 @testable import DriveCore
@@ -584,6 +586,326 @@ struct DriveArchiveTests {
         #expect(!selection.contains(changedID))
         #expect(selection.contains(identicalID))
         #expect(selection.contains(newID))
+    }
+
+    @Test func copyFeedbackCountdownTracksElapsedSecondsAndClearsOnExpiry() {
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+        var feedback = DriveCodeCopyFeedback()
+        #expect(feedback.remainingSeconds(at: t0) == nil)
+
+        feedback.record(42, at: t0)
+        #expect(feedback.remainingSeconds(at: t0) == 60)
+        #expect(feedback.remainingSeconds(at: t0.addingTimeInterval(17.8)) == 43)
+        #expect(feedback.remainingSeconds(at: t0.addingTimeInterval(120)) == 0)
+
+        feedback.refresh(observing: 42, current: 43)
+        #expect(feedback.remainingSeconds(at: t0.addingTimeInterval(20)) == nil)
+        #expect(feedback.hasCopied)
+    }
+
+    @Test func archiveTreeSelectionSummaryAndConflictsOnlyFilterAreAccurate() async throws {
+        let archiveDir = try DriveTestDirectory()
+        let localDir = try DriveTestDirectory()
+        defer { archiveDir.cleanUp(); localDir.cleanUp() }
+
+        var archiveCat = DriveCatalog()
+        let folder = try archiveCat.createFolder(named: "Docs", parent: nil)
+        let s1 = try await DriveFiles.text(String(repeating: "a", count: 120), named: "Guide.txt", parent: folder, catalog: archiveCat, storage: archiveDir.disk)
+        let guideID = try #require(s1.selection.first)
+        let s2 = try await DriveFiles.text(String(repeating: "b", count: 80), named: "Notes.txt", parent: folder, catalog: s1.catalog, storage: archiveDir.disk)
+        let notesID = try #require(s2.selection.first)
+        let s3 = try await DriveFiles.text(String(repeating: "c", count: 50), named: "Old.txt", parent: nil, catalog: s2.catalog, storage: archiveDir.disk)
+        let oldID = try #require(s3.selection.first)
+        var finalArchive = s3.catalog
+        try finalArchive.trash([oldID])
+
+        // Local copy has a newer Notes.txt to trigger a collision
+        var localCat = DriveCatalog()
+        let localFolder = try localCat.createFolder(named: "Docs", parent: nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        let localSaved = try await DriveFiles.text("newer local notes", named: "Notes.txt", parent: localFolder, catalog: localCat, storage: localDir.disk)
+
+        let tree = DriveArchiveTree.build(archive: finalArchive, local: localSaved.catalog)
+
+        // Full archive summary (empty selection)
+        let full = tree.selectionSummary(for: [], in: finalArchive)
+        #expect(full.isFullArchive)
+        #expect(full.fileCount == 3)
+        #expect(full.folderCount == 1)
+        #expect(full.trashedCount == 1)
+        #expect(full.totalBytes == 250)
+        #expect(full.canExtractToFinder)
+
+        // Selecting a folder cascades its child files into byte total
+        let folderOnly = tree.selectionSummary(for: [folder], in: finalArchive)
+        #expect(!folderOnly.isFullArchive)
+        #expect(folderOnly.fileCount == 2)
+        #expect(folderOnly.folderCount == 1)
+        #expect(folderOnly.trashedCount == 0)
+        #expect(folderOnly.totalBytes == 200)
+        #expect(folderOnly.canExtractToFinder)
+
+        // Selecting a trashed item disables Save to Finder while reporting exact trashed count
+        let withTrash = tree.selectionSummary(for: [guideID, oldID], in: finalArchive)
+        #expect(withTrash.fileCount == 2)
+        #expect(withTrash.trashedCount == 1)
+        #expect(withTrash.totalBytes == 170)
+        #expect(!withTrash.canExtractToFinder)
+
+        // conflictsOnly keeps only the ancestor folder and conflicting Notes.txt
+        let conflictRows = tree.flattenedRows(section: .files, expanded: [], filter: "", conflictsOnly: true)
+        #expect(conflictRows.map(\.id) == [folder, notesID])
+        #expect(conflictRows.first?.isExpanded == true)
+    }
+
+    @Test("Backups, Archive Sheet, Snapshot Diff, Activity, and Private App State render cleanly in Dark and Light appearances")
+    @MainActor
+    func renderBackupsAndActivitySurfacesDarkAndLight() async throws {
+        let exportDir = ProcessInfo.processInfo.environment["ATPROTODRIVE_EXPORT_VISUALS_DIR"]
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let library = DriveLibrary(root: dir.root, isSample: false)
+        let store = BackupStore(rootDirectory: dir.root.appendingPathComponent("RepoBackups", isDirectory: true))
+        let queue = TransferQueue.inMemory()
+        queue.seedActivitySample()
+        let session = BrowserSession()
+        let suiteName = "ATProtoDrive.VisualCapture.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let accountStore = AccountStore(userDefaults: defaults)
+
+        // Populate 2 real encrypted backups on shelf (1 verified, 1 unverified)
+        let shelfFolder = try await library.backups.directory()
+        var cat = DriveCatalog()
+        let folder = try cat.createFolder(named: "Field Research", parent: nil)
+        let f1 = try await DriveFiles.text("Research summary notes\n", named: "Summary.md", parent: folder, catalog: cat, storage: library.disk)
+        let f2 = try await DriveFiles.text("Budget table values\n", named: "Budget.csv", parent: folder, catalog: f1.catalog, storage: library.disk)
+        let f3 = try await DriveFiles.text("Archived draft\n", named: "Draft-v1.txt", parent: nil, catalog: f2.catalog, storage: library.disk)
+        var withTrash = f3.catalog
+        if let f3ID = f3.selection.first { try withTrash.trash([f3ID]) }
+        let savedCatalog = try await library.disk.save(withTrash)
+
+        let code = try LabyrinthFrames.generateCode()
+        let archiveURL = try await DriveArchive.export(.drive(savedCatalog, library.disk), code: code, to: shelfFolder)
+        let verifiedSummary = try await DriveArchive.inspect(archiveURL, code: code)
+        try await library.backups.recordVerification(for: archiveURL, summary: verifiedSummary)
+        _ = try await DriveArchive.export(.drive(DriveCatalog(), library.disk), code: code, to: shelfFolder)
+        library.backupsChanged()
+
+        // Create local conflict for archive tree preview
+        var localCat = DriveCatalog()
+        let localFolder = try localCat.createFolder(named: "Field Research", parent: nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        let localConflict = try await DriveFiles.text("Newer local summary\n", named: "Summary.md", parent: localFolder, catalog: localCat, storage: dir.disk)
+        let previewCatalog = try #require(verifiedSummary.catalog)
+        let previewTree = DriveArchiveTree.build(archive: previewCatalog, local: localConflict.catalog)
+
+        // Synthetic snapshot diff fixtures
+        let did = "did:plc:ewvi7nxzyoun6zhxrhs64oiz"
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let baselineManifest = BackupManifest(
+            createdAt: Date().addingTimeInterval(-86_400 * 5),
+            accessClassification: .publicRepository(did: did),
+            did: did,
+            handle: "alice.bsky.social",
+            pdsURL: pdsURL,
+            commitRev: "3l3vbfz2zsk10",
+            commitCID: "bafyreia000baseline0001",
+            carSHA256: "4f9a2c1e8b3d7f6a1209348576abcdef0123456789abcdef0123456789abcdef",
+            carByteCount: 248_400,
+            recordCount: 3,
+            collectionCounts: ["app.bsky.actor.profile": 1, "app.bsky.feed.post": 2],
+            verified: true,
+            verificationSummary: "Cryptographically verified",
+            verificationTier: .cryptographicallyVerified
+        )
+        let targetManifest = BackupManifest(
+            createdAt: Date().addingTimeInterval(-3_600),
+            accessClassification: .publicRepository(did: did),
+            did: did,
+            handle: "alice.bsky.social",
+            pdsURL: pdsURL,
+            commitRev: "3l3vbfz2zsk22",
+            commitCID: "bafyreia000target000002",
+            carSHA256: "9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d",
+            carByteCount: 264_910,
+            recordCount: 3,
+            collectionCounts: ["app.bsky.actor.profile": 1, "app.bsky.feed.post": 2],
+            verified: true,
+            verificationSummary: "Cryptographically verified",
+            verificationTier: .cryptographicallyVerified
+        )
+        let baselinePkg = BackupPackageSummary(packageURL: dir.root.appendingPathComponent("RepoBackups/baseline.atprotodrivebackup"), manifest: baselineManifest)
+        let targetPkg = BackupPackageSummary(packageURL: dir.root.appendingPathComponent("RepoBackups/target.atprotodrivebackup"), manifest: targetManifest)
+        let spaceManifest = BackupManifest(
+            createdAt: Date().addingTimeInterval(-7_200),
+            accessClassification: .permissionedSpace(spaceURI: "at:space/\(did)/blue.catbird.drive/shared-notes", writerDID: did),
+            did: did,
+            handle: "alice.bsky.social",
+            pdsURL: pdsURL,
+            spaceURI: "at:space/\(did)/blue.catbird.drive/shared-notes",
+            commitRev: "3l3vbfz2zsk19",
+            commitCID: "bafyreia000space000003",
+            carSHA256: "7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b",
+            carByteCount: 112_800,
+            recordCount: 12,
+            collectionCounts: ["blue.catbird.drive.item": 12],
+            verified: true,
+            verificationSummary: "Space STAR archive verified",
+            verificationTier: .cryptographicallyVerified
+        )
+        let spacePkg = BackupPackageSummary(packageURL: dir.root.appendingPathComponent("RepoBackups/space.atprotodrivebackup"), manifest: spaceManifest)
+        for pkg in [baselinePkg, targetPkg, spacePkg] {
+            try FileManager.default.createDirectory(at: pkg.packageURL, withIntermediateDirectories: true)
+            try BackupCoding.makeEncoder().encode(pkg.manifest)
+                .write(to: pkg.packageURL.appendingPathComponent(BackupManifest.manifestFilename), options: [.atomic])
+        }
+        await store.reload()
+        let baselineRecords = [
+            BackupRecordEntry(collection: "app.bsky.actor.profile", rkey: "self", cid: "bafyreiprof111111111", prettyJSON: "{\n  \"displayName\": \"Alice\"\n}"),
+            BackupRecordEntry(collection: "app.bsky.feed.post", rkey: "3kpost1", cid: "bafyreipost11111111", prettyJSON: "{\n  \"$type\": \"app.bsky.feed.post\",\n  \"langs\": [\"en\"],\n  \"text\": \"Initial field draft\"\n}"),
+            BackupRecordEntry(collection: "app.bsky.feed.post", rkey: "3kdrop1", cid: "bafyreidrop11111111", prettyJSON: "{\n  \"$type\": \"app.bsky.feed.post\",\n  \"text\": \"Retired announcement\"\n}")
+        ]
+        let targetRecords = [
+            BackupRecordEntry(collection: "app.bsky.actor.profile", rkey: "self", cid: "bafyreiprof111111111", prettyJSON: "{\n  \"displayName\": \"Alice\"\n}"),
+            BackupRecordEntry(collection: "app.bsky.feed.post", rkey: "3kpost1", cid: "bafyreipost22222222", prettyJSON: "{\n  \"$type\": \"app.bsky.feed.post\",\n  \"langs\": [\"en\"],\n  \"text\": \"Verified field release notes\",\n  \"pinned\": true\n}"),
+            BackupRecordEntry(collection: "app.bsky.feed.post", rkey: "3knew01", cid: "bafyreinew111111111", prettyJSON: "{\n  \"$type\": \"app.bsky.feed.post\",\n  \"text\": \"Encrypted backup drill completed\"\n}")
+        ]
+
+        // Private App State preview items
+        let prefItems = [
+            PreferenceSummaryItem(
+                id: "0-adult",
+                typeIdentifier: "app.bsky.actor.defs#adultContentPref",
+                title: "Adult Content",
+                symbolName: "eye.trianglebadge.exclamationmark",
+                subtitle: "Enabled",
+                details: ["Adult content visibility: Enabled"],
+                rawItemJSON: "{\n  \"$type\": \"app.bsky.actor.defs#adultContentPref\",\n  \"enabled\": true\n}"
+            ),
+            PreferenceSummaryItem(
+                id: "1-feeds",
+                typeIdentifier: "app.bsky.actor.defs#savedFeedsPrefV2",
+                title: "Saved Feeds",
+                symbolName: "pin.square",
+                subtitle: "4 feeds (2 pinned)",
+                details: ["Pinned (timeline): following", "Pinned (feed): at://did:plc:catbird/app.bsky.feed.generator/discover"],
+                rawItemJSON: "{\n  \"$type\": \"app.bsky.actor.defs#savedFeedsPrefV2\",\n  \"items\": [\n    { \"pinned\": true, \"type\": \"timeline\", \"value\": \"following\" }\n  ]\n}"
+            ),
+            PreferenceSummaryItem(
+                id: "2-labelers",
+                typeIdentifier: "app.bsky.actor.defs#labelersPref",
+                title: "Subscribed Labelers",
+                symbolName: "shield.lefthalf.filled",
+                subtitle: "1 labeler",
+                details: ["did:plc:ar7c4by46qjdydhdevvrndac"],
+                rawItemJSON: "{\n  \"$type\": \"app.bsky.actor.defs#labelersPref\",\n  \"labelers\": [{ \"did\": \"did:plc:ar7c4by46qjdydhdevvrndac\" }]\n}"
+            )
+        ]
+        let rawPrefJSON = "[\n  {\n    \"$type\": \"app.bsky.actor.defs#adultContentPref\",\n    \"enabled\": true\n  }\n]"
+
+        func renderPNG<V: View>(
+            _ content: V,
+            size: CGSize,
+            dark: Bool,
+            filename: String
+        ) async throws {
+            let appearanceName: NSAppearance.Name = dark ? .darkAqua : .aqua
+            let appearance = try #require(NSAppearance(named: appearanceName))
+            let wrapped = content
+                .frame(width: size.width, height: size.height)
+                .environment(\.colorScheme, dark ? .dark : .light)
+            let hosting = NSHostingView(rootView: wrapped)
+            hosting.appearance = appearance
+            hosting.frame = NSRect(origin: .zero, size: size)
+
+            let window = NSWindow(
+                contentRect: NSRect(origin: NSPoint(x: -20_000, y: -20_000), size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.appearance = appearance
+            window.backgroundColor = .windowBackgroundColor
+            window.contentView = hosting
+            window.orderBack(nil)
+            defer { window.close() }
+
+            // Let async `.task` loaders populate shelf/destination checks cleanly.
+            try await Task.sleep(for: .milliseconds(250))
+            hosting.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+
+            let rep = try #require(hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds))
+            hosting.cacheDisplay(in: hosting.bounds, to: rep)
+            let data = try #require(rep.representation(using: .png, properties: [:]))
+            #expect(data.count > 4_000)
+
+            if let exportDir {
+                try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+                try data.write(to: exportDir.appendingPathComponent(filename), options: [.atomic])
+            }
+        }
+
+        // 1. Encrypted Backups Hub (Dark + Light)
+        let hubView = DriveRecoveryView(library: library, store: store, queue: queue, session: session)
+            .environment(accountStore)
+        try await renderPNG(hubView, size: CGSize(width: 960, height: 760), dark: true, filename: "drive-recovery-hub-dark.png")
+        try await renderPNG(hubView, size: CGSize(width: 960, height: 760), dark: false, filename: "drive-recovery-hub-light.png")
+
+        // 2. Drive Archive Sheet — Create ceremony + Selective Restore Tree (Dark)
+        let createSheet = DriveArchiveSheet(source: .drive(savedCatalog, library.disk), library: library, store: store, queue: queue)
+            .environment(accountStore)
+        try await renderPNG(createSheet, size: CGSize(width: 580, height: 540), dark: true, filename: "drive-archive-create-dark.png")
+
+        let selectedFileIDs = Set(previewTree.filesRoots.first?.children.prefix(1).map(\.id) ?? [])
+        let treeSheet = DriveArchiveSheet(
+            previewVerifiedSummary: verifiedSummary,
+            previewTree: previewTree,
+            previewInputURL: archiveURL,
+            previewSelection: selectedFileIDs,
+            library: library,
+            store: store,
+            queue: queue
+        ).environment(accountStore)
+        try await renderPNG(treeSheet, size: CGSize(width: 760, height: 680), dark: true, filename: "drive-archive-tree-dark.png")
+
+        // 3. Repository Backups List & Snapshot Diff Browser (Dark + Light)
+        let backupsListView = BackupsView(accountDID: did, backupStore: store)
+            .environment(accountStore)
+            .environment(library)
+            .environment(queue)
+        try await renderPNG(backupsListView, size: CGSize(width: 1080, height: 680), dark: true, filename: "backups-repo-list-dark.png")
+        try await renderPNG(backupsListView, size: CGSize(width: 1080, height: 680), dark: false, filename: "backups-repo-list-light.png")
+
+        let diffView = LocalBackupBrowserView(
+            previewTargetPackage: targetPkg,
+            previewBaselinePackage: baselinePkg,
+            baselineRecords: baselineRecords,
+            targetRecords: targetRecords,
+            focusedID: "app.bsky.feed.post/3kpost1"
+        ).environment(accountStore)
+        try await renderPNG(diffView, size: CGSize(width: 1180, height: 760), dark: true, filename: "backups-diff-browser-dark.png")
+        try await renderPNG(diffView, size: CGSize(width: 1180, height: 760), dark: false, filename: "backups-diff-browser-light.png")
+
+        // 4. Durable Activity Console (Dark + Light)
+        let activityView = ActivityView(transferQueue: queue).environment(accountStore)
+        try await renderPNG(activityView, size: CGSize(width: 1080, height: 680), dark: true, filename: "activity-console-dark.png")
+        try await renderPNG(activityView, size: CGSize(width: 1080, height: 680), dark: false, filename: "activity-console-light.png")
+
+        // 5. Private App State (Dark + Light)
+        let privateView = PrivateAppStateView(
+            accountDID: did,
+            previewResult: .loaded(prefItems, rawJSON: rawPrefJSON),
+            initialSearch: "",
+            initialExpandedIDs: ["1-feeds"]
+        ).environment(accountStore)
+        try await renderPNG(privateView, size: CGSize(width: 960, height: 680), dark: true, filename: "private-app-state-dark.png")
+        try await renderPNG(privateView, size: CGSize(width: 960, height: 680), dark: false, filename: "private-app-state-light.png")
     }
 
     private struct UnverifiedUpload: DriveStorage {
