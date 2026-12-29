@@ -209,7 +209,7 @@ public final class RecordPreviewLifecycle {
 }
 
 /// Caches off-main-thread parsed `RecordInspectorField` rows keyed by record identity and payload,
-/// skipping parsing when raw JSON mode is active and dropping stale or cancelled results.
+/// skipping parsing when raw JSON or tree mode is active and dropping stale or cancelled results.
 @MainActor
 @Observable
 public final class RecordInspectorFieldCache {
@@ -277,7 +277,7 @@ public struct RecordInspectorView: View {
     private struct FieldParseTaskID: Equatable, Sendable {
         let recordID: RecordRow.ID?
         let json: String?
-        let showRawJSON: Bool
+        let skipFields: Bool
     }
 
     @Environment(\.publicBlobPayloadService) private var environmentPayloadService
@@ -313,7 +313,7 @@ public struct RecordInspectorView: View {
         FieldParseTaskID(
             recordID: record?.id,
             json: record?.json,
-            showRawJSON: format != .fields
+            skipFields: format != .fields
         )
     }
 
@@ -633,7 +633,7 @@ public struct RecordInspectorView: View {
             await fieldCache.prepare(
                 recordID: fieldParseTaskID.recordID,
                 json: fieldParseTaskID.json,
-                showRawJSON: fieldParseTaskID.showRawJSON
+                showRawJSON: fieldParseTaskID.skipFields
             )
         }
     }

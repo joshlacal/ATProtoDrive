@@ -2048,6 +2048,7 @@ struct DriveBackgroundSyncTests {
         var domains: [DriveFinderDomainInfo] = []
         var agentStatus: SMAppService.Status = .notRegistered
         var registerError: Error?
+        var removeDomainError: Error?
         var registerCalls = 0
         var listCalls = 0
         var removedDomains: [(rawID: String, removeAll: Bool)] = []
@@ -2085,7 +2086,10 @@ struct DriveBackgroundSyncTests {
                     }
                 },
                 removeDomain: { [self] rawID, removeAll in
-                    self.withLock { state in
+                    try self.withLock { state in
+                        if let error = state.removeDomainError {
+                            throw error
+                        }
                         state.removedDomains.append((rawID, removeAll))
                         state.domains.removeAll { $0.rawID == rawID }
                     }
@@ -2962,5 +2966,650 @@ struct DriveBackgroundSyncTests {
             }
             print("ATPROTODRIVE_FINDER_PREVIEWS_DIR=\(baseURL.path)")
         }
+    }
+
+    @MainActor
+    @Test("DriveFinderController.syncAllNow runs bounded concurrent syncs, skips paused accounts and team drives, isolates errors, and refreshes once")
+    func finderControllerSyncAllNowBoundedConcurrencyAndSingleRefresh() async throws {
+        actor SyncBatchTracker {
+            private var activeCount = 0
+            private(set) var peakConcurrent = 0
+            private var arrivedFirstWave = 0
+            private var firstWaveWaiters: [CheckedContinuation<Void, Never>] = []
+            private(set) var syncedDomainIDs: Set<String> = []
+            private(set) var observedBusyWhileSyncing: Set<String> = []
+
+            func enter(domainID: String, targetWaveSize: Int) async {
+                activeCount += 1
+                if activeCount > peakConcurrent {
+                    peakConcurrent = activeCount
+                }
+                syncedDomainIDs.insert(domainID)
+
+                if arrivedFirstWave < targetWaveSize {
+                    arrivedFirstWave += 1
+                    if arrivedFirstWave >= targetWaveSize {
+                        let waiters = firstWaveWaiters
+                        firstWaveWaiters.removeAll()
+                        for waiter in waiters {
+                            waiter.resume()
+                        }
+                    } else {
+                        await withTaskGroup(of: Void.self) { group in
+                            group.addTask {
+                                await withCheckedContinuation { continuation in
+                                    Task { await self.addWaiter(continuation) }
+                                }
+                            }
+                            group.addTask {
+                                try? await Task.sleep(for: .seconds(2))
+                            }
+                            await group.next()
+                            group.cancelAll()
+                            self.releaseWaiters()
+                        }
+                    }
+                }
+            }
+
+            func recordBusyDomain(_ domainID: String) {
+                observedBusyWhileSyncing.insert(domainID)
+            }
+
+            func leave() {
+                activeCount -= 1
+            }
+
+            private func addWaiter(_ continuation: CheckedContinuation<Void, Never>) {
+                if arrivedFirstWave >= DriveFinderController.defaultMaxConcurrentSyncs {
+                    continuation.resume()
+                } else {
+                    firstWaveWaiters.append(continuation)
+                }
+            }
+
+            private func releaseWaiters() {
+                let waiters = firstWaveWaiters
+                firstWaveWaiters.removeAll()
+                for waiter in waiters {
+                    waiter.resume()
+                }
+            }
+        }
+
+        #expect(DriveFinderController.defaultMaxConcurrentSyncs == 4)
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let library = DriveLibrary(root: dir.root)
+        let configStore = DriveSharedConfigStore(root: dir.root.appendingPathComponent("SyncState"))
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: dummyClient))
+        let creds = SpaceCredentialManager(client: dummyClient, resolver: resolver)
+
+        let accounts = (1...5).map { index in
+            AccountStore.Account(
+                id: "did:plc:syncacct\(index)",
+                handle: "acct\(index).test",
+                client: dummyClient,
+                credentials: creds,
+                authMode: .cab
+            )
+        }
+        let pausedAccountID = "did:plc:syncacct5"
+        let failingAccountID = "did:plc:syncacct2"
+        let changedAccountID = "did:plc:syncacct1"
+
+        let team1 = DrivePersistedTeamDriveRecord(
+            spaceURI: "at:space/did:plc:team1/blue.catbird.drive.team/alpha",
+            groupDID: "did:plc:group1",
+            accountDID: accounts[0].id,
+            displayName: "Team Alpha"
+        )
+        let team2 = DrivePersistedTeamDriveRecord(
+            spaceURI: "at:space/did:plc:team2/blue.catbird.drive.team/beta",
+            groupDID: "did:plc:group2",
+            accountDID: accounts[2].id,
+            displayName: "Team Beta"
+        )
+        let pausedTeam = DrivePersistedTeamDriveRecord(
+            spaceURI: "at:space/did:plc:team3/blue.catbird.drive.team/paused",
+            groupDID: "did:plc:group3",
+            accountDID: pausedAccountID,
+            displayName: "Paused Team"
+        )
+
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: Set(accounts.map(\.id)),
+            accountHandles: Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0.handle) }),
+            enabledTeamDrives: [team1, team2, pausedTeam],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: false,
+            pollIntervalSeconds: 60,
+            pausedAccountDIDs: [pausedAccountID]
+        ))
+
+        @MainActor
+        final class SyncTestBox {
+            var controller: DriveFinderController?
+            var refreshCount = 0
+        }
+
+        let tracker = SyncBatchTracker()
+        let box = SyncTestBox()
+
+        let controller = DriveFinderController(
+            library: library,
+            configStore: configStore,
+            isDisabled: false,
+            startObserversOnInit: false,
+            accountSyncOperation: { account, domainID, _ in
+                await tracker.enter(domainID: domainID, targetWaveSize: DriveFinderController.defaultMaxConcurrentSyncs)
+                let isBusy = await MainActor.run { box.controller?.busyDomainIDs.contains(domainID) ?? false }
+                if isBusy {
+                    await tracker.recordBusyDomain(domainID)
+                }
+                await tracker.leave()
+
+                if account.id == failingAccountID {
+                    throw DriveError.offline
+                }
+                return account.id == changedAccountID
+            },
+            teamSyncOperation: { teamDrive, _, domainID, _ in
+                await tracker.enter(domainID: domainID, targetWaveSize: DriveFinderController.defaultMaxConcurrentSyncs)
+                let isBusy = await MainActor.run { box.controller?.busyDomainIDs.contains(domainID) ?? false }
+                if isBusy {
+                    await tracker.recordBusyDomain(domainID)
+                }
+                await tracker.leave()
+                return teamDrive.spaceURI == team1.spaceURI
+            },
+            refreshOperation: {
+                box.refreshCount += 1
+            }
+        )
+        box.controller = controller
+
+        let tokenBeforeAccount = library.token(changedAccountID)
+        let team1OwnerKey = TeamDriveMetadata.replicaKey(for: team1.spaceURI)
+        let tokenBeforeTeam1 = library.token(team1OwnerKey)
+
+        await controller.syncAllNow(accounts: accounts)
+
+        // 4 eligible personal accounts (acct1..acct4; acct5 paused) + 2 eligible team drives (pausedTeam skipped) = 6 drives synced.
+        let expectedDomains: Set<String> = [
+            DriveDomainDescriptor.domainRawID(forAccountDID: accounts[0].id),
+            DriveDomainDescriptor.domainRawID(forAccountDID: accounts[1].id),
+            DriveDomainDescriptor.domainRawID(forAccountDID: accounts[2].id),
+            DriveDomainDescriptor.domainRawID(forAccountDID: accounts[3].id),
+            DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team1.spaceURI),
+            DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team2.spaceURI),
+        ]
+
+        let syncedDomains = await tracker.syncedDomainIDs
+        let observedBusy = await tracker.observedBusyWhileSyncing
+        let peakConcurrent = await tracker.peakConcurrent
+
+        #expect(syncedDomains == expectedDomains)
+        #expect(!syncedDomains.contains(DriveDomainDescriptor.domainRawID(forTeamSpaceURI: pausedTeam.spaceURI)))
+        #expect(observedBusy == expectedDomains)
+        #expect(peakConcurrent >= 2)
+        #expect(peakConcurrent <= DriveFinderController.defaultMaxConcurrentSyncs)
+        #expect(controller.busyDomainIDs.isEmpty)
+        #expect(box.refreshCount == 1)
+        #expect(controller.lastError != nil)
+        #expect(library.token(changedAccountID) == tokenBeforeAccount + 1)
+        #expect(library.token(team1OwnerKey) == tokenBeforeTeam1 + 1)
+
+        // Single-drive syncNow(account:) and syncNow(teamDrive:account:) still call refresh() each time.
+        await controller.syncNow(account: accounts[0])
+        #expect(box.refreshCount == 2)
+
+        let team1Meta = TeamDriveMetadata(
+            spaceURI: team1.spaceURI,
+            groupDID: team1.groupDID,
+            groupHandle: nil,
+            groupDisplayName: team1.displayName,
+            driveName: team1.displayName,
+            roleGrants: [],
+            publicRead: false,
+            unlisted: true
+        )
+        await controller.syncNow(teamDrive: team1Meta, account: accounts[0])
+        #expect(box.refreshCount == 3)
+    }
+
+    @MainActor
+    @Test func finderControllerMarksDisconnectedPersonalAndTeamDrivesAuthRequiredAndClearsOnReconnect() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let groupDID = "did:plc:teamgroup1234567890abcd"
+        let teamSpaceURI = "at:space/\(groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/design"
+        let teamRecord = DrivePersistedTeamDriveRecord(
+            spaceURI: teamSpaceURI,
+            groupDID: groupDID,
+            accountDID: owner,
+            displayName: "Design Docs"
+        )
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [owner],
+            accountHandles: [owner: "owner.test"],
+            enabledTeamDrives: [teamRecord],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: false,
+            pollIntervalSeconds: 60
+        ))
+
+        let mock = MockBridgeState()
+        let controller = DriveFinderController(
+            library: DriveLibrary(root: dir.root),
+            configStore: configStore,
+            isDisabled: false,
+            bridge: mock.makeBridge(),
+            startObserversOnInit: false
+        )
+        let disconnected = AccountStore.DisconnectedAccount(
+            id: owner,
+            handle: "owner.test",
+            authMode: .cab,
+            reason: .missingSession
+        )
+
+        await controller.syncAccountsManifest([], disconnectedAccounts: [disconnected])
+
+        // Manifest preserves the disconnected account record.
+        let manifest = configStore.loadAccounts()
+        #expect(manifest.map(\.id) == [owner])
+        #expect(manifest.first?.authMode == "cab")
+
+        // Enabled personal and Team Drive domains are marked authRequired.
+        let personalDomainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let teamDomainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: teamSpaceURI)
+        #expect(controller.status(for: owner)?.state == .authRequired)
+        #expect(configStore.loadStatus(for: personalDomainID)?.state == .authRequired)
+        #expect(controller.status(forTeamSpaceURI: teamSpaceURI)?.state == .authRequired)
+        #expect(configStore.loadStatus(for: teamDomainID)?.state == .authRequired)
+        #expect(controller.aggregateHealthState == .authRequired)
+
+        // Reconnecting clears authRequired back to upToDate for both personal and Team Drive domains.
+        await controller.handleAccountReconnected(did: owner)
+        #expect(controller.status(for: owner)?.state == .upToDate)
+        #expect(configStore.loadStatus(for: personalDomainID)?.state == .upToDate)
+        #expect(controller.status(forTeamSpaceURI: teamSpaceURI)?.state == .upToDate)
+        #expect(configStore.loadStatus(for: teamDomainID)?.state == .upToDate)
+    }
+
+    @Test func backgroundSyncRunnerReportsAuthRequiredWhenManifestMissingOrAuthFailsWithoutBackoff() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let groupDID = "did:plc:teamgroup1234567890abcd"
+        let teamSpaceURI = "at:space/\(groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/shared"
+        let teamRecord = DrivePersistedTeamDriveRecord(
+            spaceURI: teamSpaceURI,
+            groupDID: groupDID,
+            accountDID: owner,
+            displayName: "Shared"
+        )
+
+        // Enabled account missing from accounts.json must still report authRequired instead of being silently skipped.
+        try await configStore.saveAccounts([])
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [owner],
+            accountHandles: [owner: "owner.test"],
+            enabledTeamDrives: [teamRecord],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: false,
+            pollIntervalSeconds: 60
+        ))
+
+        let runner = DriveBackgroundSyncRunner(
+            configStore: configStore,
+            offlineRoot: offlineRoot,
+            locksRoot: locksRoot,
+            storageFactory: { _ in throw DriveSyncAuthError.authenticationRequired },
+            teamStorageFactory: { _ in throw DriveSyncAuthError.authenticationRequired },
+            signalDomain: { _ in }
+        )
+
+        let missingManifestStatuses = await runner.syncAll(force: false)
+        let personalDomainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let teamDomainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: teamSpaceURI)
+        #expect(missingManifestStatuses.first { $0.domainID == personalDomainID }?.state == .authRequired)
+        #expect(missingManifestStatuses.first { $0.domainID == teamDomainID }?.state == .authRequired)
+        #expect(configStore.loadStatus(for: personalDomainID)?.state == .authRequired)
+        #expect(configStore.loadStatus(for: teamDomainID)?.state == .authRequired)
+        #expect(await runner.consecutiveFailures == 0)
+
+        // With manifest record present, auth errors from storage factories also report authRequired without backoff.
+        try await configStore.saveAccounts([
+            DrivePersistedAccountRecord(id: owner, handle: "owner.test", authMode: "cab")
+        ])
+        let authFailedStatuses = await runner.syncAll(force: false)
+        #expect(authFailedStatuses.first { $0.domainID == personalDomainID }?.state == .authRequired)
+        #expect(authFailedStatuses.first { $0.domainID == teamDomainID }?.state == .authRequired)
+        #expect(await runner.consecutiveFailures == 0)
+    }
+
+    @Test func sharedAuthClientMapsExistingManifestInitFailureAndMismatchToAuthenticationRequired() async throws {
+        struct InitFailure: Error {}
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let configStore = DriveSharedConfigStore(root: dir.root.appendingPathComponent("SyncState"))
+        try await configStore.saveAccounts([
+            DrivePersistedAccountRecord(id: owner, handle: "owner.test", authMode: "cab")
+        ])
+
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let groupDID = "did:plc:teamgroup1234567890abcd"
+        let teamSpaceURI = "at:space/\(groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/shared"
+
+        // Missing from manifest -> accountNotFound.
+        await #expect(throws: DriveSyncAuthError.accountNotFound) {
+            _ = try await DriveSharedAuthClient.makePersonalStorage(
+                for: "did:plc:absent",
+                configStore: configStore,
+                clientFactory: { _, _ in (dummyClient, "did:plc:absent") }
+            )
+        }
+        await #expect(throws: DriveSyncAuthError.accountNotFound) {
+            _ = try await DriveSharedAuthClient.makeTeamDriveStorage(
+                spaceURI: teamSpaceURI,
+                groupDID: groupDID,
+                accountDID: "did:plc:absent",
+                configStore: configStore,
+                clientFactory: { _, _ in (dummyClient, "did:plc:absent") }
+            )
+        }
+
+        // Present in manifest + init throws -> authenticationRequired (never accountNotFound).
+        await #expect(throws: DriveSyncAuthError.authenticationRequired) {
+            _ = try await DriveSharedAuthClient.makePersonalStorage(
+                for: owner,
+                configStore: configStore,
+                clientFactory: { _, _ in throw InitFailure() }
+            )
+        }
+        await #expect(throws: DriveSyncAuthError.authenticationRequired) {
+            _ = try await DriveSharedAuthClient.makeTeamDriveStorage(
+                spaceURI: teamSpaceURI,
+                groupDID: groupDID,
+                accountDID: owner,
+                configStore: configStore,
+                clientFactory: { _, _ in throw InitFailure() }
+            )
+        }
+
+        // Present in manifest + missing or mismatched stored DID -> authenticationRequired.
+        await #expect(throws: DriveSyncAuthError.authenticationRequired) {
+            _ = try await DriveSharedAuthClient.makePersonalStorage(
+                for: owner,
+                configStore: configStore,
+                clientFactory: { _, _ in (dummyClient, nil) }
+            )
+        }
+        await #expect(throws: DriveSyncAuthError.authenticationRequired) {
+            _ = try await DriveSharedAuthClient.makeTeamDriveStorage(
+                spaceURI: teamSpaceURI,
+                groupDID: groupDID,
+                accountDID: owner,
+                configStore: configStore,
+                clientFactory: { _, _ in (dummyClient, "did:plc:wrong") }
+            )
+        }
+    }
+
+    @MainActor
+    @Test func finderControllerUnmountForOfflineRemovalThrowsOnBridgeFailureAndUnmountsCleanlyOnSuccess() async throws {
+        struct UnmountFailure: LocalizedError {
+            var errorDescription: String? { "Finder domain busy" }
+        }
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let groupDID = "did:plc:teamgroup1234567890abcd"
+        let teamSpaceURI = "at:space/\(groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/guarded"
+        let teamRecord = DrivePersistedTeamDriveRecord(
+            spaceURI: teamSpaceURI,
+            groupDID: groupDID,
+            accountDID: owner,
+            displayName: "Guarded Team"
+        )
+        let personalDomainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let teamDomainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: teamSpaceURI)
+
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [owner],
+            accountHandles: [owner: "owner.test"],
+            enabledTeamDrives: [teamRecord],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: false,
+            pollIntervalSeconds: 60,
+            pausedAccountDIDs: [owner]
+        ))
+
+        let mock = MockBridgeState()
+        mock.domains = [
+            DriveFinderDomainInfo(rawID: personalDomainID, displayName: "My Drive - owner.test", userEnabled: true),
+            DriveFinderDomainInfo(rawID: teamDomainID, displayName: "Guarded Team", userEnabled: true),
+        ]
+
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: dummyClient))
+        let creds = SpaceCredentialManager(client: dummyClient, resolver: resolver)
+        let account = AccountStore.Account(
+            id: owner,
+            handle: "owner.test",
+            client: dummyClient,
+            credentials: creds,
+            authMode: .cab
+        )
+        let teamMeta = TeamDriveMetadata(
+            spaceURI: teamSpaceURI,
+            groupDID: groupDID,
+            groupHandle: nil,
+            groupDisplayName: "Guarded Team",
+            driveName: "Guarded Team",
+            roleGrants: [],
+            publicRead: false,
+            unlisted: true
+        )
+
+        let controller = DriveFinderController(
+            library: DriveLibrary(root: dir.root),
+            configStore: configStore,
+            isDisabled: false,
+            bridge: mock.makeBridge(),
+            startObserversOnInit: false
+        )
+        await controller.refresh()
+        #expect(controller.isAccountMountedInFinder(owner))
+        #expect(controller.isTeamDriveMountedInFinder(teamSpaceURI))
+
+        // Bridge failure must rethrow and preserve enabled config so offline removal aborts safely.
+        mock.removeDomainError = UnmountFailure()
+        await #expect(throws: UnmountFailure.self) {
+            try await controller.unmountAccountForOfflineRemoval(account: account)
+        }
+        #expect(controller.isAccountMountedInFinder(owner))
+        #expect(configStore.loadConfig().enabledAccountDIDs.contains(owner))
+        #expect(controller.lastError != nil)
+
+        await #expect(throws: UnmountFailure.self) {
+            try await controller.unmountTeamDriveForOfflineRemoval(drive: teamMeta)
+        }
+        #expect(controller.isTeamDriveMountedInFinder(teamSpaceURI))
+        #expect(configStore.loadConfig().enabledTeamDrives.contains { $0.spaceURI == teamSpaceURI })
+
+        // Once unmount succeeds, both personal and team domains are unmounted and removed from config.
+        mock.removeDomainError = nil
+        try await controller.unmountAccountForOfflineRemoval(account: account)
+        #expect(!controller.isAccountMountedInFinder(owner))
+        #expect(!configStore.loadConfig().enabledAccountDIDs.contains(owner))
+        #expect(!configStore.loadConfig().pausedAccountDIDs.contains(owner))
+
+        try await controller.unmountTeamDriveForOfflineRemoval(drive: teamMeta)
+        #expect(!controller.isTeamDriveMountedInFinder(teamSpaceURI))
+        #expect(!configStore.loadConfig().enabledTeamDrives.contains { $0.spaceURI == teamSpaceURI })
+        #expect(mock.removedDomains.map(\.rawID) == [personalDomainID, teamDomainID])
+    }
+
+    @MainActor
+    @Test func browserStopKeepingOfflineEnforcesFinderMountGuardAndAbortsOnUnmountFailure() async throws {
+        struct UnmountFailure: LocalizedError {
+            var errorDescription: String? { "Simulated Finder unmount failure." }
+        }
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let accountDID = "did:plc:mountguard-\(UUID().uuidString.lowercased())"
+        let library = DriveLibrary(root: dir.root, isSample: true)
+        let syncStateRoot = dir.root.appendingPathComponent("SyncState", isDirectory: true)
+        let locksRoot = dir.root.appendingPathComponent("Locks", isDirectory: true)
+        let configStore = DriveSharedConfigStore(root: syncStateRoot)
+
+        let client = await ATProtoClient(baseURL: try #require(URL(string: "https://example.invalid")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let credentials = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(
+            id: accountDID,
+            handle: "guard.test",
+            client: client,
+            credentials: credentials,
+            authMode: .publicOAuth
+        )
+
+        let remote = DriveTestSpace().drive()
+        _ = try await DriveFiles.text("guarded", named: "Guarded.txt", parent: nil, catalog: DriveCatalog(), storage: remote)
+        let replica = library.replica(for: accountDID)
+        _ = try await replica.sync(with: remote, owner: accountDID, enable: true)
+
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [accountDID],
+            accountHandles: [accountDID: "guard.test"],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: false,
+            pollIntervalSeconds: 60
+        ))
+
+        let browser = DriveBrowser(
+            storage: remote,
+            library: library,
+            account: account,
+            queue: .inMemory(),
+            locksRoot: locksRoot,
+            syncStateRoot: syncStateRoot
+        )
+        await browser.load(synchronize: false)
+        #expect(browser.isMountedInFinder)
+
+        // Hard guard refuses to trash while mounted when unmountFromFinder is false.
+        browser.stopKeepingOffline(unmountFromFinder: false)
+        let guardDeadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < guardDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(browser.problem != nil)
+        #expect(try await replica.snapshot() != nil)
+
+        // When unmountFromFinder is true and unmount fails, abort without trashing replica data.
+        var mounted = true
+        var unmountAttempts = 0
+        browser.isFinderMounted = { mounted }
+        browser.onUnmountFromFinder = {
+            unmountAttempts += 1
+            throw UnmountFailure()
+        }
+        browser.problem = nil
+        browser.stopKeepingOffline(unmountFromFinder: true)
+        let failDeadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < failDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(unmountAttempts == 1)
+        #expect(browser.problem?.contains("Simulated Finder unmount failure") == true)
+        #expect(try await replica.snapshot() != nil)
+
+        // When unmountFromFinder succeeds, replica is unmounted first and then moved to Trash.
+        browser.onUnmountFromFinder = {
+            unmountAttempts += 1
+            mounted = false
+        }
+        browser.problem = nil
+        browser.stopKeepingOffline(unmountFromFinder: true)
+        let okDeadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < okDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(unmountAttempts == 2)
+        #expect(browser.problem == nil)
+        #expect(browser.offlineStatus == nil)
+        #expect(try await replica.snapshot() == nil)
+    }
+
+    @MainActor
+    @Test func finderControllerHandleAccountRemovedLocksExclusiveOrphanedTeamDrives() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let library = DriveLibrary(root: dir.root, isSample: true)
+        let configStore = DriveSharedConfigStore(root: dir.root.appendingPathComponent("SyncState", isDirectory: true))
+        let registry = SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+
+        let aliceDID = "did:plc:alice-orphan"
+        let bobDID = "did:plc:bob-stays"
+        let exclusiveTeamURI = "at://did:plc:team-only-alice/blue.catbird.drive.team/main"
+        let sharedTeamURI = "at://did:plc:team-shared/blue.catbird.drive.team/main"
+
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: [aliceDID, bobDID],
+            accountHandles: [aliceDID: "alice.test", bobDID: "bob.test"],
+            enabledTeamDrives: [
+                DrivePersistedTeamDriveRecord(spaceURI: exclusiveTeamURI, groupDID: "did:plc:g1", accountDID: aliceDID, displayName: "Alice Team"),
+                DrivePersistedTeamDriveRecord(spaceURI: sharedTeamURI, groupDID: "did:plc:g2", accountDID: aliceDID, displayName: "Shared Team"),
+                DrivePersistedTeamDriveRecord(spaceURI: sharedTeamURI, groupDID: "did:plc:g2", accountDID: bobDID, displayName: "Shared Team"),
+            ],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: false,
+            showMenuBarExtra: true,
+            syncPaused: false,
+            pollIntervalSeconds: 60
+        ))
+
+        let controller = DriveFinderController(
+            library: library,
+            configStore: configStore,
+            isDisabled: true,
+            lockRegistry: registry
+        )
+
+        await controller.handleAccountRemoved(did: aliceDID)
+
+        #expect(registry.currentEpoch(for: exclusiveTeamURI) == 1)
+        #expect(registry.currentEpoch(for: sharedTeamURI) == 0)
     }
 }

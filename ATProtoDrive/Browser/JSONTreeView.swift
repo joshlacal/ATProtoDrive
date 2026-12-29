@@ -75,13 +75,18 @@ public struct JSONTreeNode: Identifiable, Equatable, Sendable {
             guard JSONSerialization.isValidJSONObject(object),
                   let data = try? JSONSerialization.data(
                       withJSONObject: object,
-                      options: [.prettyPrinted, .sortedKeys]
+                      options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
                   ),
                   let text = String(data: data, encoding: .utf8) else {
                 return collapsedSummary
             }
             return text
         }
+    }
+
+    /// Formats this node's value for clipboard export (raw text for scalars, pretty JSON for containers).
+    nonisolated public func formattedCopyValue() -> String {
+        serializedCopyString()
     }
 
     nonisolated internal func toJSONObject() -> Any {
@@ -198,30 +203,6 @@ public struct JSONTreeNode: Identifiable, Equatable, Sendable {
         }
         collect(root, depth: 0)
         return ids
-    }
-    /// Formats this node's value for clipboard export (raw text for scalars, pretty JSON for containers).
-    nonisolated public func formattedCopyValue() -> String {
-        switch value {
-        case .string(let text):
-            return text
-        case .number(let number):
-            return number
-        case .bool(let flag):
-            return flag ? "true" : "false"
-        case .null:
-            return "null"
-        case .object, .array:
-            let object = toJSONObject()
-            guard JSONSerialization.isValidJSONObject(object),
-                  let data = try? JSONSerialization.data(
-                      withJSONObject: object,
-                      options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-                  ),
-                  let text = String(data: data, encoding: .utf8) else {
-                return collapsedSummary
-            }
-            return text
-        }
     }
 
     /// Returns a pruned tree retaining nodes matching `query` (by key, path, or scalar value) and their ancestors.
@@ -513,6 +494,7 @@ public struct JSONTreeView: View {
         let tree = activeTree
         let displayedRoot = tree.flatMap { isFiltering ? $0.root.filtered(matching: filterText) : $0.root }
         let palette = JSONSyntaxPalette(colorScheme: colorScheme)
+
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Text("JSON")
@@ -528,6 +510,7 @@ public struct JSONTreeView: View {
                 }
 
                 Spacer(minLength: 0)
+
                 if tree != nil {
                     Button {
                         isFilterVisible.toggle()
@@ -620,32 +603,34 @@ public struct JSONTreeView: View {
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 6)
-            } else if let tree {
+                .padding(10)
+                .background(
+                    DriveTheme.subtleSurfaceFill,
+                    in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                )
+            } else if tree != nil {
                 if let displayedRoot {
-                    let rows: [JSONTreeVisibleRow] = if isFiltering {
-                        displayedRoot.flattenedVisibleRows(
-                            expanded: JSONTreeNode.allContainerIDs(in: displayedRoot),
-                            unwrapRootContainer: true,
-                            includeEmptyRoot: true,
-                            treatEmptyContainersAsExpandable: true
-                        )
-                    } else {
-                        tree.flattenedVisibleRows(
-                            expanded: expandedIDs,
-                            unwrapRootContainer: true,
-                            includeEmptyRoot: true,
-                            treatEmptyContainersAsExpandable: true
-                        )
-                    }
+                    let effectiveExpanded = isFiltering
+                        ? JSONTreeNode.allContainerIDs(in: displayedRoot)
+                        : expandedIDs
+                    let rows = displayedRoot.flattenedVisibleRows(
+                        expanded: effectiveExpanded,
+                        unwrapRootContainer: true,
+                        includeEmptyRoot: true,
+                        treatEmptyContainersAsExpandable: true
+                    )
                     LazyVStack(alignment: .leading, spacing: 4) {
                         ForEach(rows) { row in
                             JSONTreeRowView(
                                 row: row,
                                 palette: palette,
                                 onToggle: { toggleExpanded(row.id) },
-                                onExpandSubtree: { expandSubtree(row.node) },
-                                onCollapseSubtree: { collapseSubtree(row.node) },
+                                onExpandSubtree: { expandSubtree(of: row.node) },
+                                onCollapseSubtree: { collapseSubtree(of: row.node) },
                                 onOpenATURI: onOpenATURI,
                                 onCopy: { text, label in
                                     copyString(text, feedback: label)
@@ -721,11 +706,11 @@ public struct JSONTreeView: View {
         }
     }
 
-    private func expandSubtree(_ node: JSONTreeNode) {
+    private func expandSubtree(of node: JSONTreeNode) {
         expandedIDs.formUnion(JSONTreeNode.allContainerIDs(in: node))
     }
 
-    private func collapseSubtree(_ node: JSONTreeNode) {
+    private func collapseSubtree(of node: JSONTreeNode) {
         expandedIDs.subtract(JSONTreeNode.allContainerIDs(in: node))
     }
 
@@ -784,7 +769,7 @@ private struct JSONTreeRowView: View {
         .padding(.leading, CGFloat(row.depth) * 12)
         .contextMenu {
             Button("Copy Value", systemImage: "doc.on.doc") {
-                onCopy(node.formattedCopyValue(), "Copied value")
+                onCopy(node.serializedCopyString(), "Copied value")
             }
             Button("Copy Path", systemImage: "point.topleft.down.to.point.bottomright.curvepath") {
                 onCopy(node.id, "Copied path")

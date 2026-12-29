@@ -130,7 +130,7 @@ public enum RecordStudioDocumentSync {
     ]
 
     /// Pretty-prints valid JSON with sorted keys and unescaped slashes so diffs are deterministic.
-    public static func canonicalJSON(from jsonText: String) -> String? {
+    nonisolated public static func canonicalJSON(from jsonText: String) -> String? {
         guard let data = jsonText.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data, options: []),
               JSONSerialization.isValidJSONObject(object),
@@ -641,7 +641,7 @@ public enum RecordStudioDiffEngine {
         )
     }
 
-    private static func splitLines(_ text: String) -> [String] {
+    nonisolated private static func splitLines(_ text: String) -> [String] {
         if text.isEmpty { return [] }
         return text
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -686,8 +686,8 @@ public final class RecordStudioSession {
     public var workingJSON: String
     public private(set) var fields: [RecordStudioField]
     public private(set) var cachedDiff: RecordDiffResult
-    public private(set) var isDiffPending: Bool = false
-    public private(set) var diffComputationCount: Int = 0
+    public private(set) var isDiffPending = false
+    public private(set) var diffComputationCount = 0
     public private(set) var validationError: String?
     public private(set) var pendingTransition: RecordStudioPendingTransition?
     public var isSubmitting: Bool = false

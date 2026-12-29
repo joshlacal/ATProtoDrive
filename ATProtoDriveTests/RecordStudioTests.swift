@@ -497,6 +497,52 @@ struct RecordStudioTests {
     }
 
     @MainActor
+    @Test("renders offscreen Record Document Studio split snapshot when snapshot dir is configured")
+    func captureRecordStudioSnapshotIfRequested() async throws {
+        guard let dir = try OmniPaletteTests.snapshotOutputDirectory() else {
+            return
+        }
+
+        let row = RecordRow(
+            uri: "at://did:plc:alice/app.bsky.feed.post/3lbk2q8m9x22a",
+            collection: "app.bsky.feed.post",
+            rkey: "3lbk2q8m9x22a",
+            cid: "bafyreig7oldcid12345678904k2q",
+            json: #"{"$type":"app.bsky.feed.post","createdAt":"2026-12-28T14:19:44.108Z","langs":["en","fr","de","ja"],"text":"Original post text"}"#
+        )
+        let studioSession = RecordStudioSession.forEditing(record: row)
+        if var textField = studioSession.fields.first(where: { $0.key == "text" }) {
+            textField.kind = .text(value: "Polished Record Document Studio with live diff pills and wrapping tags.", isMultiline: true, maxGraphemes: 300)
+            studioSession.updateField(textField)
+        }
+        studioSession.flushPendingDiffIfNeeded()
+
+        let client = await ATProtoClient(baseURL: URL(string: "https://example.com")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
+        let creds = SpaceCredentialManager(client: client, resolver: resolver)
+        let account = AccountStore.Account(id: "did:plc:alice", handle: "alice.bsky.social", client: client, credentials: creds, authMode: .cab)
+
+        let studioView = RecordDocumentStudio(
+            session: studioSession,
+            backend: .publicRepository(
+                repository: ResolvedRepository.fixture,
+                account: account,
+                mutationService: PublicRecordMutationService(),
+                onRefreshRequested: nil
+            ),
+            backTitle: "Posts",
+            onClose: {}
+        )
+
+        try OmniPaletteTests.renderSnapshot(
+            view: studioView.preferredColorScheme(.dark),
+            appearance: NSAppearance(named: .darkAqua),
+            size: CGSize(width: 960, height: 600),
+            to: dir.appendingPathComponent("record-studio-split-dark.png")
+        )
+    }
+
+    @MainActor
     @Test("RecordStudioSession caches diff reads, coalesces rapid edits, and flushes deterministically")
     func studioSessionDiffCachingAndCoalescing() async throws {
         let row = RecordRow(
@@ -527,7 +573,10 @@ struct RecordStudioTests {
         #expect(session.canSave)
         #expect(session.diffComputationCount == 0)
 
-        try await Task.sleep(for: .milliseconds(120))
+        // Wait deterministically for the single coalesced off-main-thread diff task to settle.
+        for _ in 0 ..< 200 where session.isDiffPending {
+            try await Task.sleep(for: .milliseconds(15))
+        }
         #expect(session.diffComputationCount == 1)
         #expect(!session.isDiffPending)
         #expect(session.diff.hasChanges)
@@ -547,50 +596,5 @@ struct RecordStudioTests {
         #expect(didClose)
         #expect(!session.isDirty)
         #expect(!session.pendingCloseConfirmation)
-    }
-
-    @MainActor
-    @Test("renders offscreen Record Document Studio split snapshot when snapshot dir is configured")
-    func captureRecordStudioSnapshotIfRequested() async throws {
-        guard let dir = try OmniPaletteTests.snapshotOutputDirectory() else {
-            return
-        }
-
-        let row = RecordRow(
-            uri: "at://did:plc:alice/app.bsky.feed.post/3lbk2q8m9x22a",
-            collection: "app.bsky.feed.post",
-            rkey: "3lbk2q8m9x22a",
-            cid: "bafyreig7oldcid12345678904k2q",
-            json: #"{"$type":"app.bsky.feed.post","createdAt":"2026-12-28T14:19:44.108Z","langs":["en","fr","de","ja"],"text":"Original post text"}"#
-        )
-        let studioSession = RecordStudioSession.forEditing(record: row)
-        if var textField = studioSession.fields.first(where: { $0.key == "text" }) {
-            textField.kind = .text(value: "Polished Record Document Studio with live diff pills and wrapping tags.", isMultiline: true, maxGraphemes: 300)
-            studioSession.updateField(textField)
-        }
-
-        let client = await ATProtoClient(baseURL: URL(string: "https://example.com")!)
-        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: client))
-        let creds = SpaceCredentialManager(client: client, resolver: resolver)
-        let account = AccountStore.Account(id: "did:plc:alice", handle: "alice.bsky.social", client: client, credentials: creds, authMode: .cab)
-
-        let studioView = RecordDocumentStudio(
-            session: studioSession,
-            backend: .publicRepository(
-                repository: ResolvedRepository.fixture,
-                account: account,
-                mutationService: PublicRecordMutationService(),
-                onRefreshRequested: nil
-            ),
-            backTitle: "Posts",
-            onClose: {}
-        )
-
-        try OmniPaletteTests.renderSnapshot(
-            view: studioView.preferredColorScheme(.dark),
-            appearance: NSAppearance(named: .darkAqua),
-            size: CGSize(width: 960, height: 600),
-            to: dir.appendingPathComponent("record-studio-split-dark.png")
-        )
     }
 }
