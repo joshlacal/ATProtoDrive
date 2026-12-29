@@ -21,13 +21,15 @@ public actor MemoryRecentRepositoryPersistence: RecentRepositoryPersisting {
 public typealias AtomicDataWrite = @Sendable (Data, URL) throws -> Void
 
 public actor FileRecentRepositoryPersistence: RecentRepositoryPersisting {
+    public static let maximumFileBytes = 1024 * 1024
+
     public let fileURL: URL
     private let writeAtomically: AtomicDataWrite
 
     public init(
         fileURL: URL,
         writeAtomically: @escaping AtomicDataWrite = { data, url in
-            try data.write(to: url, options: .atomic)
+            try PrivateFileStorage.writePrivateFile(data, to: url, hardenDirectory: false)
         }
     ) {
         self.fileURL = fileURL
@@ -47,12 +49,18 @@ public actor FileRecentRepositoryPersistence: RecentRepositoryPersisting {
     }
 
     public func load() async throws -> Data? {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
-        return try Data(contentsOf: fileURL)
+        guard let data = try PrivateFileStorage.readBoundedIfPresent(
+            fileURL,
+            maximumBytes: Self.maximumFileBytes
+        ) else {
+            return nil
+        }
+        try? PrivateFileStorage.hardenExistingPrivateFile(fileURL)
+        return data
     }
 
     public func saveAtomically(_ data: Data) async throws {
-        try FileManager.default.createDirectory(
+        try PrivateFileStorage.createPrivateDirectory(
             at: fileURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )

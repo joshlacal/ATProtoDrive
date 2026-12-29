@@ -159,6 +159,28 @@ public enum PrivateFileStorage {
     public static let directoryPermissions = 0o700
     public static let filePermissions = 0o600
 
+    public enum ReadError: LocalizedError, Equatable, Sendable {
+        case unsupportedFile
+        case tooLarge(maximumBytes: Int)
+
+        public var errorDescription: String? {
+            switch self {
+            case .unsupportedFile:
+                return "Target must be a regular local file."
+            case .tooLarge(let maximumBytes):
+                return "File exceeds the maximum allowed size of \(maximumBytes) bytes."
+            }
+        }
+    }
+
+    private static func normalizedPath(_ url: URL) -> String {
+        let path = url.path
+        if path.count > 1, path.hasSuffix("/") {
+            return String(path.dropLast())
+        }
+        return path
+    }
+
     /// Marks an existing file or directory as excluded from Time Machine and cloud backups.
     public static func excludeFromBackup(_ url: URL) throws {
         var target = url
@@ -168,19 +190,158 @@ public enum PrivateFileStorage {
     }
 
     /// Creates (if needed) and hardens a private directory with `0o700` POSIX permissions
-    /// and `isExcludedFromBackup = true`.
+    /// and `isExcludedFromBackup = true`. Refuses to follow a symlink at `directory`.
     public static func createPrivateDirectory(
         at directory: URL,
         withIntermediateDirectories: Bool = true
     ) throws {
+        guard directory.isFileURL else { throw ReadError.unsupportedFile }
+        let dirPath = normalizedPath(directory)
+        var existingInfo = stat()
+        if lstat(dirPath, &existingInfo) == 0, (existingInfo.st_mode & S_IFMT) == S_IFLNK {
+            throw ReadError.unsupportedFile
+        }
         let fm = FileManager.default
         try fm.createDirectory(
             at: directory,
             withIntermediateDirectories: withIntermediateDirectories,
             attributes: [.posixPermissions: directoryPermissions]
         )
-        try fm.setAttributes([.posixPermissions: directoryPermissions], ofItemAtPath: directory.path)
+        try fm.setAttributes([.posixPermissions: directoryPermissions], ofItemAtPath: dirPath)
         try excludeFromBackup(directory)
+    }
+
+    /// Opens an existing local regular file using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`
+    /// and verifies `S_IFREG` via `fstat`. Returns `nil` when the path does not exist (`ENOENT`).
+    public static func openRegularFileIfPresent(_ url: URL) throws -> FileHandle? {
+        guard url.isFileURL else { throw ReadError.unsupportedFile }
+        let path = normalizedPath(url)
+        let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        if descriptor < 0 {
+            let err = errno
+            if err == ENOENT {
+                return nil
+            }
+            if err == ELOOP {
+                throw ReadError.unsupportedFile
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            close(descriptor)
+            throw ReadError.unsupportedFile
+        }
+        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    }
+
+    /// Opens an existing local regular file using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`
+    /// and verifies `S_IFREG` via `fstat`.
+    public static func openRegularFile(_ url: URL) throws -> FileHandle {
+        guard let handle = try openRegularFileIfPresent(url) else {
+            throw POSIXError(.ENOENT)
+        }
+        return handle
+    }
+
+    /// Reads an existing local regular file up to `maximumBytes` bytes without following
+    /// symbolic links or blocking on FIFOs. Returns `nil` when the path does not exist (`ENOENT`).
+    public static func readBoundedIfPresent(_ url: URL, maximumBytes: Int) throws -> Data? {
+        guard maximumBytes >= 0 else {
+            throw ReadError.tooLarge(maximumBytes: 0)
+        }
+        guard let handle = try openRegularFileIfPresent(url) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        return try readBounded(from: handle, maximumBytes: maximumBytes)
+    }
+
+    /// Reads a local regular file up to `maximumBytes` bytes without following symbolic links
+    /// or blocking on FIFOs.
+    public static func readBounded(_ url: URL, maximumBytes: Int) throws -> Data {
+        guard maximumBytes >= 0 else {
+            throw ReadError.tooLarge(maximumBytes: 0)
+        }
+        let handle = try openRegularFile(url)
+        defer { try? handle.close() }
+        return try readBounded(from: handle, maximumBytes: maximumBytes)
+    }
+
+    private static func readBounded(from handle: FileHandle, maximumBytes: Int) throws -> Data {
+        var info = stat()
+        if fstat(handle.fileDescriptor, &info) == 0, info.st_size > Int64(maximumBytes) {
+            throw ReadError.tooLarge(maximumBytes: maximumBytes)
+        }
+        let readLimit = maximumBytes < Int.max ? maximumBytes + 1 : Int.max
+        let data = try handle.read(upToCount: readLimit) ?? Data()
+        guard data.count <= maximumBytes else {
+            throw ReadError.tooLarge(maximumBytes: maximumBytes)
+        }
+        return data
+    }
+
+    /// Verifies that an existing file and its immediate parent directory are real non-symlink
+    /// entries (`S_IFDIR` and `S_IFREG` respectively) and idempotently tightens their POSIX
+    /// permissions (`0o700`/`0o600`) and backup-exclusion flags in place.
+    ///
+    /// Aborts without modifying link targets if either the parent directory or target file is
+    /// a symlink or does not have the expected file type.
+    public static func hardenExistingPrivateFile(_ url: URL) throws {
+        guard url.isFileURL else { throw ReadError.unsupportedFile }
+        let directory = url.deletingLastPathComponent()
+        let dirPath = normalizedPath(directory)
+        let filePath = normalizedPath(url)
+
+        let dirFD = open(dirPath, O_RDONLY | O_NOFOLLOW | O_DIRECTORY)
+        guard dirFD >= 0 else {
+            let err = errno
+            if err == ELOOP || err == ENOTDIR {
+                throw ReadError.unsupportedFile
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        defer { close(dirFD) }
+
+        var dirInfo = stat()
+        guard fstat(dirFD, &dirInfo) == 0, (dirInfo.st_mode & S_IFMT) == S_IFDIR else {
+            throw ReadError.unsupportedFile
+        }
+
+        let fileFD = open(filePath, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fileFD >= 0 else {
+            let err = errno
+            if err == ELOOP {
+                throw ReadError.unsupportedFile
+            }
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        defer { close(fileFD) }
+
+        var fileInfo = stat()
+        guard fstat(fileFD, &fileInfo) == 0, (fileInfo.st_mode & S_IFMT) == S_IFREG else {
+            throw ReadError.unsupportedFile
+        }
+
+        if Int(dirInfo.st_mode & 0o777) != directoryPermissions {
+            guard fchmod(dirFD, mode_t(directoryPermissions)) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+        if Int(fileInfo.st_mode & 0o777) != filePermissions {
+            guard fchmod(fileFD, mode_t(filePermissions)) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+
+        let freshDirectory = URL(fileURLWithPath: dirPath, isDirectory: true)
+        if try freshDirectory.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup != true {
+            try excludeFromBackup(freshDirectory)
+        }
+        let freshFile = URL(fileURLWithPath: filePath, isDirectory: false)
+        if try freshFile.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup != true {
+            try excludeFromBackup(freshFile)
+        }
     }
 
     /// Atomically writes `data` to `destination` by staging a `0o600`, backup-excluded
@@ -269,23 +430,25 @@ actor DiskDriveStorage: DriveBlockStorage {
     }
 
     static func openRegularFile(_ url: URL) throws -> FileHandle {
-        guard url.isFileURL else { throw DriveError.unsupportedFile }
-        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard descriptor >= 0 else { throw CocoaError(.fileReadUnknown) }
-        var info = stat()
-        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
-            close(descriptor)
+        do {
+            return try PrivateFileStorage.openRegularFile(url)
+        } catch PrivateFileStorage.ReadError.unsupportedFile {
             throw DriveError.unsupportedFile
+        } catch {
+            throw CocoaError(.fileReadUnknown)
         }
-        return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
     }
 
     static func readBounded(_ url: URL, maximum: Int) throws -> Data {
-        let handle = try openRegularFile(url)
-        defer { try? handle.close() }
-        let data = try handle.read(upToCount: maximum + 1) ?? Data()
-        guard data.count <= maximum else { throw DriveError.tooLarge }
-        return data
+        do {
+            return try PrivateFileStorage.readBounded(url, maximumBytes: maximum)
+        } catch PrivateFileStorage.ReadError.unsupportedFile {
+            throw DriveError.unsupportedFile
+        } catch PrivateFileStorage.ReadError.tooLarge {
+            throw DriveError.tooLarge
+        } catch {
+            throw CocoaError(.fileReadUnknown)
+        }
     }
 
     static func readBoundedWithFingerprint(_ url: URL, maximum: Int) throws -> (data: Data, fingerprint: FileStatFingerprint) {

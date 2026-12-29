@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Observation
 import PetrelCore
@@ -797,5 +798,160 @@ struct TransferQueueTests {
 
         let longETA = TransferTelemetry(bytesPerSecond: 1_000_000, estimatedSecondsRemaining: 3_665)
         #expect(longETA.formattedETA == "1:01:05")
+    }
+
+    @Test("TransferStore.save enforces 0o700 directory, 0o600 file, and isExcludedFromBackup")
+    func storeSaveEnforcesPrivateStorage() throws {
+        let root = try FixtureRoot.make(prefix: "transfer-store-private-save")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let storeDir = root.appendingPathComponent("ATProtoDrive", isDirectory: true)
+        let fileURL = storeDir.appendingPathComponent("transfers.json", isDirectory: false)
+        let store = TransferStore(fileURL: fileURL)
+        let record = TransferJobRecord(
+            kind: .backupExport,
+            title: "Space Backup: main",
+            subtitle: "at:space/did:plc:alice/blue.catbird.drive.library/main",
+            state: .completed,
+            requiredAccountDIDs: ["did:plc:alice"],
+            destinationPath: "/tmp/private-backup"
+        )
+
+        try store.save([record])
+
+        let fm = FileManager.default
+        let dirMode = try fm.attributesOfItem(atPath: storeDir.path)[.posixPermissions] as? Int
+        let fileMode = try fm.attributesOfItem(atPath: fileURL.path)[.posixPermissions] as? Int
+        let dirExcluded = try URL(fileURLWithPath: storeDir.path, isDirectory: true)
+            .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        let fileExcluded = try URL(fileURLWithPath: fileURL.path, isDirectory: false)
+            .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+
+        #expect(dirMode == 0o700)
+        #expect(fileMode == 0o600)
+        #expect(dirExcluded == true)
+        #expect(fileExcluded == true)
+    }
+
+    @Test("TransferStore.load tightens legacy 0o755/0o644 backup-included files in place")
+    func storeLoadTightensLegacyPermissionsAndBackupExclusion() throws {
+        let root = try FixtureRoot.make(prefix: "transfer-store-legacy-harden")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fm = FileManager.default
+        let storeDir = root.appendingPathComponent("LegacyATProtoDrive", isDirectory: true)
+        try fm.createDirectory(at: storeDir, withIntermediateDirectories: true)
+        let fileURL = storeDir.appendingPathComponent("transfers.json", isDirectory: false)
+
+        let timestamp = Date(timeIntervalSince1970: 1_750_000_000)
+        let record = TransferJobRecord(
+            kind: .blobDownload,
+            title: "archive.tar",
+            state: .completed,
+            destinationPath: "/tmp/archive.tar",
+            createdAt: timestamp,
+            updatedAt: timestamp
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let payload = try encoder.encode([record])
+        try payload.write(to: fileURL, options: [.atomic])
+
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: storeDir.path)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fileURL.path)
+        var dirResource = URLResourceValues()
+        dirResource.isExcludedFromBackup = false
+        var mutableDir = URL(fileURLWithPath: storeDir.path, isDirectory: true)
+        try mutableDir.setResourceValues(dirResource)
+        var fileResource = URLResourceValues()
+        fileResource.isExcludedFromBackup = false
+        var mutableFile = URL(fileURLWithPath: fileURL.path, isDirectory: false)
+        try mutableFile.setResourceValues(fileResource)
+
+        let loaded = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        #expect(loaded == [record])
+
+        let dirMode = try fm.attributesOfItem(atPath: storeDir.path)[.posixPermissions] as? Int
+        let fileMode = try fm.attributesOfItem(atPath: fileURL.path)[.posixPermissions] as? Int
+        let dirExcluded = try URL(fileURLWithPath: storeDir.path, isDirectory: true)
+            .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        let fileExcluded = try URL(fileURLWithPath: fileURL.path, isDirectory: false)
+            .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+
+        #expect(dirMode == 0o700)
+        #expect(fileMode == 0o600)
+        #expect(dirExcluded == true)
+        #expect(fileExcluded == true)
+    }
+
+    @Test("TransferStore.load rejects symlinks, FIFOs, directories, and oversized files without modifying link targets")
+    func storeLoadRejectsUnsafeTargetsAndOversizedFiles() throws {
+        let root = try FixtureRoot.make(prefix: "transfer-store-safe-reads")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fm = FileManager.default
+
+        // 1. Live symlink to a valid JSON file: must be rejected and target left untouched.
+        let targetFile = root.appendingPathComponent("target.json", isDirectory: false)
+        try Data("[]".utf8).write(to: targetFile)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: targetFile.path)
+        let liveLink = root.appendingPathComponent("live-link.json", isDirectory: false)
+        try fm.createSymbolicLink(at: liveLink, withDestinationURL: targetFile)
+        #expect(throws: PrivateFileStorage.ReadError.unsupportedFile) {
+            _ = try TransferStore(fileURL: liveLink).load(normalizeInFlight: false)
+        }
+        let targetMode = try fm.attributesOfItem(atPath: targetFile.path)[.posixPermissions] as? Int
+        #expect(targetMode == 0o644)
+
+        // 2. Dangling symlink: must be rejected rather than treated as missing.
+        let danglingLink = root.appendingPathComponent("dangling-link.json", isDirectory: false)
+        try fm.createSymbolicLink(
+            at: danglingLink,
+            withDestinationURL: root.appendingPathComponent("does-not-exist.json", isDirectory: false)
+        )
+        #expect(throws: PrivateFileStorage.ReadError.unsupportedFile) {
+            _ = try TransferStore(fileURL: danglingLink).load(normalizeInFlight: false)
+        }
+
+        // 3. FIFO (named pipe): must fail cleanly without blocking.
+        let fifoURL = root.appendingPathComponent("transfers.fifo", isDirectory: false)
+        #expect(mkfifo(fifoURL.path, 0o600) == 0)
+        #expect(throws: PrivateFileStorage.ReadError.unsupportedFile) {
+            _ = try TransferStore(fileURL: fifoURL).load(normalizeInFlight: false)
+        }
+
+        // 4. Directory at target path: must be rejected.
+        let dirAtFilePath = root.appendingPathComponent("dir-as-file.json", isDirectory: true)
+        try fm.createDirectory(at: dirAtFilePath, withIntermediateDirectories: true)
+        #expect(throws: PrivateFileStorage.ReadError.unsupportedFile) {
+            _ = try TransferStore(fileURL: dirAtFilePath).load(normalizeInFlight: false)
+        }
+
+        // 5. Oversized regular file: must be rejected cleanly.
+        let oversizedURL = root.appendingPathComponent("oversized.json", isDirectory: false)
+        let oversizedData = Data(repeating: 0x20, count: TransferStore.maximumFileBytes + 1)
+        try oversizedData.write(to: oversizedURL)
+        #expect(throws: PrivateFileStorage.ReadError.tooLarge(maximumBytes: TransferStore.maximumFileBytes)) {
+            _ = try TransferStore(fileURL: oversizedURL).load(normalizeInFlight: false)
+        }
+
+        // 6. Symlinked parent directory: legacy hardening must abort without modifying target directory.
+        let realDir = root.appendingPathComponent("real-dir", isDirectory: true)
+        try fm.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: realDir.path)
+        let realFile = realDir.appendingPathComponent("transfers.json", isDirectory: false)
+        try Data("[]".utf8).write(to: realFile)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: realFile.path)
+
+        let linkedDir = root.appendingPathComponent("linked-dir", isDirectory: true)
+        try fm.createSymbolicLink(at: linkedDir, withDestinationURL: realDir)
+        let fileViaLinkedDir = linkedDir.appendingPathComponent("transfers.json", isDirectory: false)
+
+        #expect(throws: PrivateFileStorage.ReadError.unsupportedFile) {
+            try PrivateFileStorage.hardenExistingPrivateFile(fileViaLinkedDir)
+        }
+        let realDirMode = try fm.attributesOfItem(atPath: realDir.path)[.posixPermissions] as? Int
+        let realFileMode = try fm.attributesOfItem(atPath: realFile.path)[.posixPermissions] as? Int
+        #expect(realDirMode == 0o755)
+        #expect(realFileMode == 0o644)
     }
 }

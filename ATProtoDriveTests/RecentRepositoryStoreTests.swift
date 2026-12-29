@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import ATProtoDrive
@@ -131,5 +132,158 @@ struct RecentRepositoryStoreTests {
         let newDiskData = try Data(contentsOf: fileURL)
         let newDiskEnvelope = try JSONDecoder().decode(RecentRepositoryEnvelope.self, from: newDiskData)
         #expect(newDiskEnvelope.entries.count == 1)
+    }
+
+    @Test("file persistence enforces 0o700 directory, 0o600 file, and isExcludedFromBackup on save")
+    func filePersistenceEnforcesPrivateStorageOnSave() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RecentRepositoryPrivateSave-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let storeDir = root.appendingPathComponent("ATProtoDrive", isDirectory: true)
+        let fileURL = storeDir.appendingPathComponent("RecentRepositories-v1.json", isDirectory: false)
+        let persistence = FileRecentRepositoryPersistence(fileURL: fileURL)
+        let envelope = RecentRepositoryEnvelope(
+            version: 1,
+            entries: [
+                OpenedRepositorySummary(
+                    did: ResolvedRepository.fixture.did,
+                    handle: "alice.test",
+                    pdsURL: ResolvedRepository.fixture.pdsURL,
+                    sourceAccountDID: ResolvedRepository.fixture.did,
+                    lastOpenedAt: Date(timeIntervalSince1970: 1_787_488_496)
+                )
+            ]
+        )
+        let payload = try JSONEncoder().encode(envelope)
+        try await persistence.saveAtomically(payload)
+
+        let fm = FileManager.default
+        let dirMode = try fm.attributesOfItem(atPath: storeDir.path)[.posixPermissions] as? Int
+        let fileMode = try fm.attributesOfItem(atPath: fileURL.path)[.posixPermissions] as? Int
+        let dirExcluded = try URL(fileURLWithPath: storeDir.path, isDirectory: true)
+            .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        let fileExcluded = try URL(fileURLWithPath: fileURL.path, isDirectory: false)
+            .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+
+        #expect(dirMode == 0o700)
+        #expect(fileMode == 0o600)
+        #expect(dirExcluded == true)
+        #expect(fileExcluded == true)
+    }
+
+    @Test("file persistence tightens legacy 0o755/0o644 backup-included files on load")
+    func filePersistenceTightensLegacyPermissionsOnLoad() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RecentRepositoryLegacyHarden-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fm = FileManager.default
+        let storeDir = root.appendingPathComponent("LegacyATProtoDrive", isDirectory: true)
+        try fm.createDirectory(at: storeDir, withIntermediateDirectories: true)
+        let fileURL = storeDir.appendingPathComponent("RecentRepositories-v1.json", isDirectory: false)
+
+        let summary = OpenedRepositorySummary(
+            did: ResolvedRepository.fixture.did,
+            handle: "alice.test",
+            pdsURL: ResolvedRepository.fixture.pdsURL,
+            sourceAccountDID: ResolvedRepository.fixture.did,
+            lastOpenedAt: Date(timeIntervalSince1970: 1_787_488_496)
+        )
+        let payload = try JSONEncoder().encode(RecentRepositoryEnvelope(version: 1, entries: [summary]))
+        try payload.write(to: fileURL, options: [.atomic])
+
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: storeDir.path)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: fileURL.path)
+        var dirResource = URLResourceValues()
+        dirResource.isExcludedFromBackup = false
+        var mutableDir = URL(fileURLWithPath: storeDir.path, isDirectory: true)
+        try mutableDir.setResourceValues(dirResource)
+        var fileResource = URLResourceValues()
+        fileResource.isExcludedFromBackup = false
+        var mutableFile = URL(fileURLWithPath: fileURL.path, isDirectory: false)
+        try mutableFile.setResourceValues(fileResource)
+
+        let persistence = FileRecentRepositoryPersistence(fileURL: fileURL)
+        let loadedData = try #require(try await persistence.load())
+        let decoded = try JSONDecoder().decode(RecentRepositoryEnvelope.self, from: loadedData)
+        #expect(decoded.version == 1)
+        #expect(decoded.entries == [summary])
+
+        let dirMode = try fm.attributesOfItem(atPath: storeDir.path)[.posixPermissions] as? Int
+        let fileMode = try fm.attributesOfItem(atPath: fileURL.path)[.posixPermissions] as? Int
+        let dirExcluded = try URL(fileURLWithPath: storeDir.path, isDirectory: true)
+            .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        let fileExcluded = try URL(fileURLWithPath: fileURL.path, isDirectory: false)
+            .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+
+        #expect(dirMode == 0o700)
+        #expect(fileMode == 0o600)
+        #expect(dirExcluded == true)
+        #expect(fileExcluded == true)
+    }
+
+    @Test("file persistence rejects symlinks, FIFOs, directories, and oversized files")
+    func filePersistenceRejectsUnsafeTargetsAndOversizedFiles() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RecentRepositorySafeReads-\(UUID().uuidString)", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        // 1. Live symlink to a valid envelope: rejected without modifying target.
+        let targetFile = root.appendingPathComponent("target.json", isDirectory: false)
+        let validPayload = try JSONEncoder().encode(RecentRepositoryEnvelope(version: 1, entries: []))
+        try validPayload.write(to: targetFile)
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: targetFile.path)
+        let liveLink = root.appendingPathComponent("live-link.json", isDirectory: false)
+        try fm.createSymbolicLink(at: liveLink, withDestinationURL: targetFile)
+        await #expect(throws: PrivateFileStorage.ReadError.unsupportedFile) {
+            _ = try await FileRecentRepositoryPersistence(fileURL: liveLink).load()
+        }
+        let targetMode = try fm.attributesOfItem(atPath: targetFile.path)[.posixPermissions] as? Int
+        #expect(targetMode == 0o644)
+
+        // 2. Dangling symlink: rejected cleanly.
+        let danglingLink = root.appendingPathComponent("dangling-link.json", isDirectory: false)
+        try fm.createSymbolicLink(
+            at: danglingLink,
+            withDestinationURL: root.appendingPathComponent("missing.json", isDirectory: false)
+        )
+        await #expect(throws: PrivateFileStorage.ReadError.unsupportedFile) {
+            _ = try await FileRecentRepositoryPersistence(fileURL: danglingLink).load()
+        }
+
+        // 3. FIFO: rejected without blocking.
+        let fifoURL = root.appendingPathComponent("recents.fifo", isDirectory: false)
+        #expect(mkfifo(fifoURL.path, 0o600) == 0)
+        await #expect(throws: PrivateFileStorage.ReadError.unsupportedFile) {
+            _ = try await FileRecentRepositoryPersistence(fileURL: fifoURL).load()
+        }
+
+        // 4. Directory at file path: rejected cleanly.
+        let dirAtFilePath = root.appendingPathComponent("dir-as-file.json", isDirectory: true)
+        try fm.createDirectory(at: dirAtFilePath, withIntermediateDirectories: true)
+        await #expect(throws: PrivateFileStorage.ReadError.unsupportedFile) {
+            _ = try await FileRecentRepositoryPersistence(fileURL: dirAtFilePath).load()
+        }
+
+        // 5. Oversized file: rejected cleanly and surfaced by RecentRepositoryStore.restore().
+        let oversizedURL = root.appendingPathComponent("oversized.json", isDirectory: false)
+        let oversizedData = Data(repeating: 0x20, count: FileRecentRepositoryPersistence.maximumFileBytes + 1)
+        try oversizedData.write(to: oversizedURL)
+        await #expect(
+            throws: PrivateFileStorage.ReadError.tooLarge(maximumBytes: FileRecentRepositoryPersistence.maximumFileBytes)
+        ) {
+            _ = try await FileRecentRepositoryPersistence(fileURL: oversizedURL).load()
+        }
+
+        let store = await RecentRepositoryStore(
+            persistence: FileRecentRepositoryPersistence(fileURL: oversizedURL),
+            maximumCount: 5
+        )
+        await store.restore()
+        let restoreFailure = await store.failure
+        #expect(restoreFailure != nil)
     }
 }

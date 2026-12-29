@@ -9,6 +9,7 @@ import Foundation
 public struct TransferStore: Sendable {
     public static let relaunchInterruptionMessage =
         "Interrupted because ATProtoDrive closed before the transfer finished."
+    public static let maximumFileBytes = 4 * 1024 * 1024
 
     public let fileURL: URL
 
@@ -35,10 +36,13 @@ public struct TransferStore: Sendable {
         normalizeInFlight: Bool = true,
         now: Date = Date()
     ) throws -> [TransferJobRecord] {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        guard let data = try PrivateFileStorage.readBoundedIfPresent(
+            fileURL,
+            maximumBytes: Self.maximumFileBytes
+        ) else {
             return []
         }
-        let data = try Data(contentsOf: fileURL)
+        try? PrivateFileStorage.hardenExistingPrivateFile(fileURL)
         if data.isEmpty {
             return []
         }
@@ -64,16 +68,9 @@ public struct TransferStore: Sendable {
 
     /// Atomically encodes and writes transfer job metadata to `fileURL`.
     public func save(_ jobs: [TransferJobRecord]) throws {
-        let directory = fileURL.deletingLastPathComponent()
-        if !FileManager.default.fileExists(atPath: directory.path) {
-            try FileManager.default.createDirectory(
-                at: directory,
-                withIntermediateDirectories: true
-            )
-        }
         let encoder = Self.makeEncoder()
         let data = try encoder.encode(Self.sortedRecords(jobs))
-        try data.write(to: fileURL, options: [.atomic])
+        try PrivateFileStorage.writePrivateFile(data, to: fileURL, hardenDirectory: true)
     }
 
     private static func makeEncoder() -> JSONEncoder {
