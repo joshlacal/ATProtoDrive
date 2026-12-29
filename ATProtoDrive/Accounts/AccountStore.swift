@@ -124,6 +124,7 @@ public final class AccountStore {
     nonisolated public static let redirectUri = DriveOAuthConfiguration.redirectUri
     nonisolated public static let scope = DriveOAuthConfiguration.scope
     nonisolated public static let pendingLoginTTL: TimeInterval = DriveOAuthConfiguration.pendingLoginTTL
+    nonisolated public static let defaultMaxConcurrentRestores: Int = DriveBackgroundSyncRunner.defaultMaxConcurrentAccounts
 
     private static let userDefaultsKey = "blue.catbird.atprotodrive.accounts"
     private let userDefaults: UserDefaults
@@ -657,8 +658,15 @@ public final class AccountStore {
         }
     }
 
+    private struct RestoreTaskResult: Sendable {
+        let index: Int
+        let item: PersistedAccount
+        let outcome: RestoreAccountOutcome
+    }
+
     private func restorePersistedAccounts(
-        using restorer: (PersistedAccount) async -> RestoreAccountOutcome
+        maxConcurrentRestores: Int = AccountStore.defaultMaxConcurrentRestores,
+        using restorer: @escaping @Sendable (PersistedAccount) async -> RestoreAccountOutcome
     ) async {
         guard let data = userDefaults.data(forKey: Self.userDefaultsKey),
               let persistedList = try? JSONDecoder().decode([PersistedAccount].self, from: data) else {
@@ -673,20 +681,49 @@ public final class AccountStore {
         let snapshotStartVersion = mutationSequence
         pendingRestoreAccounts = uniquePersistedList
 
-        for item in uniquePersistedList {
-            let outcome = await restorer(item)
+        let limit = max(1, maxConcurrentRestores)
+        var collectedResults: [RestoreTaskResult] = []
+        collectedResults.reserveCapacity(uniquePersistedList.count)
 
-            guard activeRestoreGeneration == restoreGeneration else {
-                return
+        if !uniquePersistedList.isEmpty {
+            await withTaskGroup(of: RestoreTaskResult.self) { group in
+                var nextIndex = 0
+
+                func enqueueNext(into group: inout TaskGroup<RestoreTaskResult>) {
+                    guard nextIndex < uniquePersistedList.count, !Task.isCancelled else { return }
+                    let index = nextIndex
+                    let item = uniquePersistedList[index]
+                    nextIndex += 1
+                    group.addTask {
+                        let outcome = await restorer(item)
+                        return RestoreTaskResult(index: index, item: item, outcome: outcome)
+                    }
+                }
+
+                for _ in 0..<min(limit, uniquePersistedList.count) {
+                    enqueueNext(into: &group)
+                }
+
+                while let result = await group.next() {
+                    collectedResults.append(result)
+                    enqueueNext(into: &group)
+                }
             }
+        }
 
+        guard activeRestoreGeneration == restoreGeneration else {
+            return
+        }
+
+        for result in collectedResults.sorted(by: { $0.index < $1.index }) {
+            let item = result.item
             pendingRestoreAccounts.removeAll { $0.id == item.id }
 
             if (accountMutationVersion[item.id] ?? 0) > snapshotStartVersion {
                 continue
             }
 
-            switch outcome {
+            switch result.outcome {
             case .restored(let account):
                 if (accountMutationVersion[account.id] ?? 0) > snapshotStartVersion {
                     continue
@@ -706,14 +743,6 @@ public final class AccountStore {
                     )
                 )
             }
-
-            if activeAccountID == nil || !accounts.contains(where: { $0.id == activeAccountID }) {
-                activeAccountID = accounts.first?.id
-            }
-        }
-
-        guard activeRestoreGeneration == restoreGeneration else {
-            return
         }
 
         pendingRestoreAccounts.removeAll()
@@ -914,9 +943,13 @@ public final class AccountStore {
     }
 
     func restoreForTesting(
-        using restorer: (PersistedAccount) async -> RestoreAccountOutcome
+        maxConcurrentRestores: Int = AccountStore.defaultMaxConcurrentRestores,
+        using restorer: @escaping @Sendable (PersistedAccount) async -> RestoreAccountOutcome
     ) async {
-        await restorePersistedAccounts(using: restorer)
+        await restorePersistedAccounts(
+            maxConcurrentRestores: maxConcurrentRestores,
+            using: restorer
+        )
     }
 
     func setSpaceModelForTesting(_ model: SpaceListModel, for accountID: String) {

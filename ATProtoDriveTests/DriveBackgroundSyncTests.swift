@@ -2011,4 +2011,212 @@ struct DriveBackgroundSyncTests {
         let backoffAfter = await runner.nextPollInterval(after: [])
         #expect(backoffAfter == backoffBefore)
     }
+
+    @MainActor
+    @Test("DriveFinderController.syncAllNow runs bounded concurrent syncs, tracks busy domains, isolates errors, and refreshes once")
+    func finderControllerSyncAllNowBoundedConcurrencyAndSingleRefresh() async throws {
+        actor SyncBatchTracker {
+            private var activeCount = 0
+            private(set) var peakConcurrent = 0
+            private var arrivedFirstWave = 0
+            private var firstWaveWaiters: [CheckedContinuation<Void, Never>] = []
+            private(set) var syncedDomainIDs: Set<String> = []
+            private(set) var observedBusyWhileSyncing: Set<String> = []
+
+            func enter(domainID: String, targetWaveSize: Int) async {
+                activeCount += 1
+                if activeCount > peakConcurrent {
+                    peakConcurrent = activeCount
+                }
+                syncedDomainIDs.insert(domainID)
+
+                if arrivedFirstWave < targetWaveSize {
+                    arrivedFirstWave += 1
+                    if arrivedFirstWave >= targetWaveSize {
+                        let waiters = firstWaveWaiters
+                        firstWaveWaiters.removeAll()
+                        for waiter in waiters {
+                            waiter.resume()
+                        }
+                    } else {
+                        await withTaskGroup(of: Void.self) { group in
+                            group.addTask {
+                                await withCheckedContinuation { continuation in
+                                    Task { await self.addWaiter(continuation) }
+                                }
+                            }
+                            group.addTask {
+                                try? await Task.sleep(for: .seconds(2))
+                            }
+                            await group.next()
+                            group.cancelAll()
+                            await self.releaseWaiters()
+                        }
+                    }
+                }
+            }
+
+            func recordBusyDomain(_ domainID: String) {
+                observedBusyWhileSyncing.insert(domainID)
+            }
+
+            func leave() {
+                activeCount -= 1
+            }
+
+            private func addWaiter(_ continuation: CheckedContinuation<Void, Never>) {
+                if arrivedFirstWave >= DriveFinderController.defaultMaxConcurrentSyncs {
+                    continuation.resume()
+                } else {
+                    firstWaveWaiters.append(continuation)
+                }
+            }
+
+            private func releaseWaiters() {
+                let waiters = firstWaveWaiters
+                firstWaveWaiters.removeAll()
+                for waiter in waiters {
+                    waiter.resume()
+                }
+            }
+        }
+
+        #expect(DriveFinderController.defaultMaxConcurrentSyncs == 4)
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let library = DriveLibrary(root: dir.root)
+        let configStore = DriveSharedConfigStore(root: dir.root.appendingPathComponent("SyncState"))
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: dummyClient))
+        let creds = SpaceCredentialManager(client: dummyClient, resolver: resolver)
+
+        let accounts = (1...5).map { index in
+            AccountStore.Account(
+                id: "did:plc:syncacct\(index)",
+                handle: "acct\(index).test",
+                client: dummyClient,
+                credentials: creds,
+                authMode: .cab
+            )
+        }
+        let pausedAccountID = "did:plc:syncacct5"
+        let failingAccountID = "did:plc:syncacct2"
+        let changedAccountID = "did:plc:syncacct1"
+
+        let team1 = DrivePersistedTeamDriveRecord(
+            spaceURI: "at:space/did:plc:team1/blue.catbird.drive.team/alpha",
+            groupDID: "did:plc:group1",
+            accountDID: accounts[0].id,
+            displayName: "Team Alpha"
+        )
+        let team2 = DrivePersistedTeamDriveRecord(
+            spaceURI: "at:space/did:plc:team2/blue.catbird.drive.team/beta",
+            groupDID: "did:plc:group2",
+            accountDID: accounts[2].id,
+            displayName: "Team Beta"
+        )
+
+        try await configStore.saveConfig(DriveFinderConfig(
+            enabledAccountDIDs: Set(accounts.map(\.id)),
+            accountHandles: Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0.handle) }),
+            enabledTeamDrives: [team1, team2],
+            localDriveEnabled: false,
+            backgroundSyncEnabled: true,
+            showMenuBarExtra: true,
+            syncPaused: false,
+            pollIntervalSeconds: 60,
+            pausedAccountDIDs: [pausedAccountID]
+        ))
+
+        @MainActor
+        final class SyncTestBox {
+            var controller: DriveFinderController?
+            var refreshCount = 0
+        }
+
+        let tracker = SyncBatchTracker()
+        let box = SyncTestBox()
+
+        let controller = DriveFinderController(
+            library: library,
+            configStore: configStore,
+            isDisabled: false,
+            startObserversOnInit: false,
+            accountSyncOperation: { account, domainID, _ in
+                await tracker.enter(domainID: domainID, targetWaveSize: DriveFinderController.defaultMaxConcurrentSyncs)
+                let isBusy = await MainActor.run { box.controller?.busyDomainIDs.contains(domainID) ?? false }
+                if isBusy {
+                    await tracker.recordBusyDomain(domainID)
+                }
+                await tracker.leave()
+
+                if account.id == failingAccountID {
+                    throw DriveError.offline
+                }
+                return account.id == changedAccountID
+            },
+            teamSyncOperation: { teamDrive, _, domainID, _ in
+                await tracker.enter(domainID: domainID, targetWaveSize: DriveFinderController.defaultMaxConcurrentSyncs)
+                let isBusy = await MainActor.run { box.controller?.busyDomainIDs.contains(domainID) ?? false }
+                if isBusy {
+                    await tracker.recordBusyDomain(domainID)
+                }
+                await tracker.leave()
+                return teamDrive.spaceURI == team1.spaceURI
+            },
+            refreshOperation: {
+                box.refreshCount += 1
+            }
+        )
+        box.controller = controller
+
+        let tokenBeforeAccount = library.token(changedAccountID)
+        let team1OwnerKey = TeamDriveMetadata.replicaKey(for: team1.spaceURI)
+        let tokenBeforeTeam1 = library.token(team1OwnerKey)
+
+        await controller.syncAllNow(accounts: accounts)
+
+        // 4 eligible personal accounts (acct1..acct4; acct5 is paused) + 2 team drives = 6 drives synced.
+        let expectedDomains: Set<String> = [
+            DriveDomainDescriptor.domainRawID(forAccountDID: accounts[0].id),
+            DriveDomainDescriptor.domainRawID(forAccountDID: accounts[1].id),
+            DriveDomainDescriptor.domainRawID(forAccountDID: accounts[2].id),
+            DriveDomainDescriptor.domainRawID(forAccountDID: accounts[3].id),
+            DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team1.spaceURI),
+            DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team2.spaceURI),
+        ]
+
+        let syncedDomains = await tracker.syncedDomainIDs
+        let observedBusy = await tracker.observedBusyWhileSyncing
+        let peakConcurrent = await tracker.peakConcurrent
+
+        #expect(syncedDomains == expectedDomains)
+        #expect(observedBusy == expectedDomains)
+        #expect(peakConcurrent >= 2)
+        #expect(peakConcurrent <= DriveFinderController.defaultMaxConcurrentSyncs)
+        #expect(controller.busyDomainIDs.isEmpty)
+        #expect(box.refreshCount == 1)
+        #expect(controller.lastError != nil)
+        #expect(library.token(changedAccountID) == tokenBeforeAccount + 1)
+        #expect(library.token(team1OwnerKey) == tokenBeforeTeam1 + 1)
+
+        // Single-drive syncNow(account:) and syncNow(teamDrive:account:) still call refresh() each time.
+        await controller.syncNow(account: accounts[0])
+        #expect(box.refreshCount == 2)
+
+        let team1Meta = TeamDriveMetadata(
+            spaceURI: team1.spaceURI,
+            groupDID: team1.groupDID,
+            groupHandle: nil,
+            groupDisplayName: team1.displayName,
+            driveName: team1.displayName,
+            roleGrants: [],
+            publicRead: false,
+            unlisted: true
+        )
+        await controller.syncNow(teamDrive: team1Meta, account: accounts[0])
+        #expect(box.refreshCount == 3)
+    }
 }

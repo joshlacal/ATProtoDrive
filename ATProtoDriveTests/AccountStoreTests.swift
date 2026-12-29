@@ -739,9 +739,6 @@ struct AccountStoreTests {
 
         await gate.waitUntilArrived()
 
-        // Eve already failed earlier in the restore and is visible as reconnect-required before being reconnected.
-        #expect(store.reconnectRequiredAccount(for: "did:plc:eve") != nil)
-
         // 1. Reconnect Alice while launch restore is still awaiting Alice's stale result.
         let reconnectedAlice = AccountStore.Account(
             id: "did:plc:alice",
@@ -803,5 +800,271 @@ struct AccountStoreTests {
         #expect(Set(savedAccounts.map(\.id)) == Set(["did:plc:alice", "did:plc:eve", "did:plc:carol", "did:plc:dave"]))
         #expect(savedAccounts.first(where: { $0.id == "did:plc:alice" })?.handle == "alice.reconnected.bsky.social")
         #expect(savedAccounts.first(where: { $0.id == "did:plc:eve" })?.handle == "eve.reconnected.bsky.social")
+    }
+
+    @MainActor
+    @Test("restore runs concurrently up to cap of 4, preserves persisted order, and isolates per-account failures")
+    func testRestoreConcurrentlyBoundedPreservingOrderAndIsolatingFailures() async throws {
+        actor RestoreConcurrencyTracker {
+            private var activeCount = 0
+            private(set) var peakConcurrent = 0
+            private var arrivedFirstWave = 0
+            private var firstWaveWaiters: [CheckedContinuation<Void, Never>] = []
+
+            func enterAndAwaitWave(targetWaveSize: Int) async {
+                activeCount += 1
+                if activeCount > peakConcurrent {
+                    peakConcurrent = activeCount
+                }
+                if arrivedFirstWave < targetWaveSize {
+                    arrivedFirstWave += 1
+                    if arrivedFirstWave >= targetWaveSize {
+                        let waiters = firstWaveWaiters
+                        firstWaveWaiters.removeAll()
+                        for waiter in waiters {
+                            waiter.resume()
+                        }
+                    } else {
+                        await withTaskGroup(of: Void.self) { group in
+                            group.addTask {
+                                await withCheckedContinuation { continuation in
+                                    Task { await self.addWaiter(continuation) }
+                                }
+                            }
+                            group.addTask {
+                                try? await Task.sleep(for: .seconds(2))
+                            }
+                            await group.next()
+                            group.cancelAll()
+                            await self.releaseWaiters()
+                        }
+                    }
+                }
+            }
+
+            func leave() {
+                activeCount -= 1
+            }
+
+            private func addWaiter(_ continuation: CheckedContinuation<Void, Never>) {
+                if arrivedFirstWave >= AccountStore.defaultMaxConcurrentRestores {
+                    continuation.resume()
+                } else {
+                    firstWaveWaiters.append(continuation)
+                }
+            }
+
+            private func releaseWaiters() {
+                let waiters = firstWaveWaiters
+                firstWaveWaiters.removeAll()
+                for waiter in waiters {
+                    waiter.resume()
+                }
+            }
+        }
+
+        #expect(AccountStore.defaultMaxConcurrentRestores == 4)
+
+        let suiteName = "AccountStoreTests.boundedConcurrentRestore.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let userDefaultsKey = "blue.catbird.atprotodrive.accounts"
+        let persisted = (1...6).map { index in
+            AccountStore.PersistedAccount(
+                id: "did:plc:acct\(index)",
+                handle: "acct\(index).test",
+                authMode: index.isMultiple(of: 2) ? .publicOAuth : .cab
+            )
+        }
+        defaults.set(try JSONEncoder().encode(persisted), forKey: userDefaultsKey)
+
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: dummyClient))
+        let creds = SpaceCredentialManager(client: dummyClient, resolver: resolver)
+        let tracker = RestoreConcurrencyTracker()
+
+        let store = AccountStore(userDefaults: defaults)
+        await store.restoreForTesting { item in
+            await tracker.enterAndAwaitWave(targetWaveSize: AccountStore.defaultMaxConcurrentRestores)
+
+            // Finish earlier accounts more slowly so completion order is reversed relative to persisted order.
+            if let suffix = item.id.last?.wholeNumberValue {
+                let delayMs = max(0, (7 - suffix) * 15)
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
+
+            await tracker.leave()
+
+            if item.id == "did:plc:acct2" {
+                return .reconnectRequired(reason: "Expired session")
+            }
+
+            return .restored(
+                AccountStore.Account(
+                    id: item.id,
+                    handle: item.handle,
+                    client: dummyClient,
+                    credentials: creds,
+                    authMode: item.authMode
+                )
+            )
+        }
+
+        let peak = await tracker.peakConcurrent
+        #expect(peak >= 2)
+        #expect(peak <= AccountStore.defaultMaxConcurrentRestores)
+
+        // Restored accounts must match the original persistedList order, skipping the failed account.
+        #expect(store.accounts.map(\.id) == [
+            "did:plc:acct1",
+            "did:plc:acct3",
+            "did:plc:acct4",
+            "did:plc:acct5",
+            "did:plc:acct6",
+        ])
+        #expect(store.activeAccountID == "did:plc:acct1")
+        #expect(store.reconnectRequiredAccounts.map(\.id) == ["did:plc:acct2"])
+        #expect(store.reconnectRequiredAccount(for: "did:plc:acct2")?.reason == "Expired session")
+
+        let savedData = try #require(defaults.data(forKey: userDefaultsKey))
+        let savedAccounts = try JSONDecoder().decode([AccountStore.PersistedAccount].self, from: savedData)
+        #expect(Set(savedAccounts.map(\.id)) == Set(persisted.map(\.id)))
+    }
+
+    @MainActor
+    @Test("startup tasks run BackupStore.reload() and RecentRepositoryStore.restore() concurrently without waiting on account restore")
+    func testStartupTasksRunIndependentStoresConcurrently() async throws {
+        actor StartupBarrier {
+            private var backupsFinished = false
+            private var recentsFinished = false
+            private var accountsFinished = false
+            private var backupsFinishedBeforeAccounts = false
+            private var recentsFinishedBeforeAccounts = false
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+
+            func markBackupsFinished() {
+                backupsFinished = true
+                backupsFinishedBeforeAccounts = !accountsFinished
+                resumeIfReady()
+            }
+
+            func markRecentsFinished() {
+                recentsFinished = true
+                recentsFinishedBeforeAccounts = !accountsFinished
+                resumeIfReady()
+            }
+
+            func waitForIndependentStoresOrTimeout() async {
+                if backupsFinished && recentsFinished {
+                    return
+                }
+                await withTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        await withCheckedContinuation { continuation in
+                            Task { await self.addWaiter(continuation) }
+                        }
+                    }
+                    group.addTask {
+                        try? await Task.sleep(for: .seconds(2))
+                    }
+                    await group.next()
+                    group.cancelAll()
+                    await self.releaseWaiters()
+                }
+            }
+
+            func markAccountsFinished() {
+                accountsFinished = true
+            }
+
+            func snapshot() -> (backupsFirst: Bool, recentsFirst: Bool) {
+                (backupsFinishedBeforeAccounts, recentsFinishedBeforeAccounts)
+            }
+
+            private func addWaiter(_ continuation: CheckedContinuation<Void, Never>) {
+                if backupsFinished && recentsFinished {
+                    continuation.resume()
+                } else {
+                    waiters.append(continuation)
+                }
+            }
+
+            private func resumeIfReady() {
+                guard backupsFinished && recentsFinished else { return }
+                releaseWaiters()
+            }
+
+            private func releaseWaiters() {
+                let pending = waiters
+                waiters.removeAll()
+                for waiter in pending {
+                    waiter.resume()
+                }
+            }
+        }
+
+        let barrier = StartupBarrier()
+        let tempBackupsDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ATProtoDrive-StartupTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempBackupsDir) }
+
+        let backupStore = BackupStore(
+            rootDirectory: tempBackupsDir,
+            listPackagesOperation: { _, _ in [] }
+        )
+
+        let persistence = MemoryRecentRepositoryPersistence()
+        let seedRecents = RecentRepositoryStore(persistence: persistence)
+        await seedRecents.remember(
+            OpenedRepositorySummary(
+                did: "did:plc:recent1",
+                handle: "recent.test",
+                pdsURL: URL(string: "https://bsky.social")!,
+                sourceAccountDID: nil,
+                lastOpenedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            )
+        )
+        let recentStore = RecentRepositoryStore(persistence: persistence)
+
+        await ATProtoDriveApp.runStartupTasks(
+            runLiveStores: true,
+            restoreAccountsAndFinder: {
+                await barrier.waitForIndependentStoresOrTimeout()
+                await barrier.markAccountsFinished()
+            },
+            reloadBackups: {
+                await backupStore.reload()
+                await barrier.markBackupsFinished()
+            },
+            restoreRecentRepositories: {
+                await recentStore.restore()
+                await barrier.markRecentsFinished()
+            }
+        )
+
+        let result = await barrier.snapshot()
+        #expect(result.backupsFirst)
+        #expect(result.recentsFirst)
+        #expect(recentStore.entries.map(\.did) == ["did:plc:recent1"])
+        #expect(!backupStore.isLoading)
+
+        // In fixture/testing mode (runLiveStores == false), only recentRepositoryStore.restore() runs.
+        @MainActor
+        final class StartupFlags {
+            var liveAccountBranchRan = false
+            var liveBackupBranchRan = false
+            var fixtureRecentsBranchRan = false
+        }
+        let flags = StartupFlags()
+        await ATProtoDriveApp.runStartupTasks(
+            runLiveStores: false,
+            restoreAccountsAndFinder: { flags.liveAccountBranchRan = true },
+            reloadBackups: { flags.liveBackupBranchRan = true },
+            restoreRecentRepositories: { flags.fixtureRecentsBranchRan = true }
+        )
+        #expect(!flags.liveAccountBranchRan)
+        #expect(!flags.liveBackupBranchRan)
+        #expect(flags.fixtureRecentsBranchRan)
     }
 }

@@ -247,19 +247,33 @@ struct ATProtoDriveApp: App {
             .environment(driveLibrary)
             .environment(finderController)
             .task {
-                if !isFixtureMode && !DriveSharedContainer.isTestingEnvironment() {
+                let runLiveStores = !isFixtureMode && !DriveSharedContainer.isTestingEnvironment()
+                let accountStore = self.accountStore
+                let finderController = self.finderController
+                let backupStore = self.backupStore
+                let recentRepositoryStore = self.recentRepositoryStore
+                if runLiveStores {
                     accountStore.onAccountRemoved = { [weak finderController] did in
                         await finderController?.handleAccountRemoved(did: did)
                     }
                     accountStore.onAccountAuthenticated = { [weak finderController] did in
                         await finderController?.handleAccountReconnected(did: did)
                     }
-                    await accountStore.restore()
-                    await finderController.syncAccountsManifest(accountStore.accounts)
-                    await finderController.refresh()
-                    await backupStore.reload()
                 }
-                await recentRepositoryStore.restore()
+                await Self.runStartupTasks(
+                    runLiveStores: runLiveStores,
+                    restoreAccountsAndFinder: {
+                        await accountStore.restore()
+                        await finderController.syncAccountsManifest(accountStore.accounts)
+                        await finderController.refresh()
+                    },
+                    reloadBackups: {
+                        await backupStore.reload()
+                    },
+                    restoreRecentRepositories: {
+                        await recentRepositoryStore.restore()
+                    }
+                )
             }
         }
         .defaultSize(width: 1280, height: 800)
@@ -280,5 +294,28 @@ struct ATProtoDriveApp: App {
                 .environment(accountStore)
         }
         .menuBarExtraStyle(.window)
+    }
+
+    @MainActor
+    static func runStartupTasks(
+        runLiveStores: Bool,
+        restoreAccountsAndFinder: @escaping @MainActor () async -> Void,
+        reloadBackups: @escaping @MainActor () async -> Void,
+        restoreRecentRepositories: @escaping @MainActor () async -> Void
+    ) async {
+        await withTaskGroup(of: Void.self) { group in
+            if runLiveStores {
+                group.addTask { @MainActor in
+                    await restoreAccountsAndFinder()
+                }
+                group.addTask { @MainActor in
+                    await reloadBackups()
+                }
+            }
+            group.addTask { @MainActor in
+                await restoreRecentRepositories()
+            }
+            await group.waitForAll()
+        }
     }
 }
