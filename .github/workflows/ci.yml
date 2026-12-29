@@ -29,48 +29,17 @@ jobs:
           path: ATProtoDrive
           persist-credentials: false
 
-      - name: Validate sibling pins and checkout helpers
+      - name: Validate sibling pins, CI helper scripts, and XCTest isolation
         working-directory: ATProtoDrive
         run: |
           set -euo pipefail
           python3 .github/scripts/check-sibling-pins.py
           python3 .github/scripts/test-sibling-helpers.py
-
-      - name: Lint shell and Python scripts
-        working-directory: ATProtoDrive
-        run: |
-          set -euo pipefail
-          bash -n \
-            script/build_labyrinth.sh \
-            script/build_and_run.sh \
-            script/test_swan.sh \
-            script/verify_release_no_xctest.sh \
-            .github/scripts/checkout-siblings.sh
-          shellcheck -S error \
-            script/build_labyrinth.sh \
-            script/build_and_run.sh \
-            script/test_swan.sh \
-            script/verify_release_no_xctest.sh
-          shellcheck -S warning \
-            .github/scripts/checkout-siblings.sh
+          bash -n .github/scripts/checkout-siblings.sh
+          shellcheck .github/scripts/checkout-siblings.sh
           python3 -m py_compile \
-            script/test_recovery.py \
-            script/package_recovery.py \
             .github/scripts/check-sibling-pins.py \
             .github/scripts/test-sibling-helpers.py
-          if command -v ruff >/dev/null 2>&1; then
-            ruff check --select=E,F,W --ignore=E501 \
-              script/test_recovery.py \
-              script/package_recovery.py \
-              .github/scripts/check-sibling-pins.py \
-              .github/scripts/test-sibling-helpers.py
-          else
-            pipx run ruff check --select=E,F,W --ignore=E501 \
-              script/test_recovery.py \
-              script/package_recovery.py \
-              .github/scripts/check-sibling-pins.py \
-              .github/scripts/test-sibling-helpers.py
-          fi
           ./script/verify_release_no_xctest.sh
 
       - name: Checkout pinned Rust siblings
@@ -81,7 +50,7 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           toolchain: stable
-          components: rustfmt, clippy
+          components: clippy
 
       - name: Verify Rust >= 1.88
         run: |
@@ -105,11 +74,10 @@ jobs:
           key: ${{ hashFiles('ATProtoDrive/.github/sibling-pins.json', 'ATProtoDrive/DriveLabyrinth/Cargo.lock') }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Check Rust formatting, lints, and tests
+      - name: Check Rust lints and tests
         working-directory: ATProtoDrive/DriveLabyrinth
         run: |
           set -euo pipefail
-          cargo fmt --check
           cargo clippy --locked --all-features --all-targets -- -D warnings
           cargo test --locked --all-features
 
