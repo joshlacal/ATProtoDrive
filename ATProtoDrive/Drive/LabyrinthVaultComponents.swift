@@ -45,7 +45,7 @@ protocol DeviceOwnerAuthenticating: Sendable {
 
 /// Reusable macOS `LocalAuthentication` helper using `.deviceOwnerAuthentication`
 /// (Touch ID, Apple Watch, Optic ID, or macOS account password fallback).
-struct LocalAuthenticationDeviceOwnerAuthenticator: DeviceOwnerAuthenticating {
+struct LocalDeviceOwnerAuthenticator: DeviceOwnerAuthenticating {
     func authenticate(reason: String) async -> DeviceOwnerAuthenticationResult {
         let context = LAContext()
         var policyError: NSError?
@@ -481,9 +481,9 @@ enum LabyrinthRecoveryCardExporter {
 struct LabyrinthRecoveryCardView: View {
     let code: LabyrinthRecoveryCode
     let challenge: LabyrinthRecoveryVerificationChallenge
-    var accountHandle: String? = nil
-    var spaceURI: String? = nil
-    var archiveFilename: String? = nil
+    var accountHandle: String?
+    var spaceURI: String?
+    var archiveFilename: String?
     @Binding var firstAnswer: String
     @Binding var secondAnswer: String
     @Binding var hasRecordedCard: Bool

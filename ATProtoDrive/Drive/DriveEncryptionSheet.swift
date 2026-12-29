@@ -8,7 +8,7 @@ struct DriveEncryptionSheet: View {
     }
 
     @Bindable var model: DriveBrowser
-    var authenticator: any DeviceOwnerAuthenticating = LocalAuthenticationDeviceOwnerAuthenticator()
+    var authenticator: any DeviceOwnerAuthenticating = LocalDeviceOwnerAuthenticator()
     var revealTimeout: Duration = .seconds(60)
 
     @State private var descriptor: DriveSpaceVaultDescriptor?
