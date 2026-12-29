@@ -1076,4 +1076,98 @@ struct DriveCatalog: Codable, Equatable, Sendable {
         self = result
         return pruned
     }
+
+    /// Duplicate each selected subtree into an active destination folder,
+    /// choosing non-colliding names in the destination while preserving descendants.
+    mutating func pasteCopies(of selection: Set<UUID>, into destination: UUID?) throws -> Set<UUID> {
+        let parentFolder = try folder(destination)
+        let sources = try roots(of: selection)
+        guard !sources.contains(where: isTrashed) else { throw DriveError.missing }
+        if let parentFolder,
+           selection.contains(parentFolder.id) || ancestors(of: parentFolder).contains(where: { selection.contains($0.id) }) {
+            throw DriveError.invalidLocation
+        }
+
+        let children = Dictionary(grouping: items.values.filter { $0.trashedAt == nil }, by: \.parent)
+        var result = self
+        var copies = Set<UUID>()
+        var taken = Set(children[destination, default: []].map { DriveFormat.nameKey($0.name) })
+        var pending = [(source: DriveItem, parent: UUID?, name: String)]()
+        for source in sources {
+            let name = try Self.uniqueName(source.name, excluding: taken)
+            taken.insert(DriveFormat.nameKey(name))
+            pending.append((source, destination, name))
+        }
+
+        let rootIDs = Set(sources.map(\.id))
+        while let (source, parent, name) = pending.popLast() {
+            var copy = DriveItem(parent: parent, name: name, kind: source.kind,
+                                 date: source.created, versions: source.versions)
+            copy.starred = source.starred
+            copy.modified = source.modified
+            try result.insert(copy)
+            if rootIDs.contains(source.id) { copies.insert(copy.id) }
+            for child in children[source.id, default: []] {
+                pending.append((child, copy.id, child.name))
+            }
+        }
+        try result.validate()
+        self = result
+        return copies
+    }
+
+    /// Replay a recorded undo or redo delta after verifying that every affected item
+    /// still matches the expected state.
+    mutating func apply(_ delta: DriveCatalogDelta, reversing: Bool) throws {
+        guard delta.canApply(reversing: reversing, onto: self) else {
+            throw DriveError.conflict
+        }
+        var result = self
+        let targetState = reversing ? delta.before : delta.after
+        for (id, item) in targetState {
+            if let item {
+                result.items[id] = item
+            } else {
+                result.items.removeValue(forKey: id)
+            }
+        }
+        try result.validate()
+        self = result
+    }
 }
+
+/// Minimal before/after item diff used by `UndoManager` to reverse or replay a catalog mutation.
+struct DriveCatalogDelta: Equatable, Sendable {
+    let before: [UUID: DriveItem?]
+    let after: [UUID: DriveItem?]
+
+    var isEmpty: Bool { before.isEmpty && after.isEmpty }
+    var affectedIDs: Set<UUID> { Set(before.keys).union(after.keys) }
+
+    init(from previous: DriveCatalog, to next: DriveCatalog) {
+        var beforeMap: [UUID: DriveItem?] = [:]
+        var afterMap: [UUID: DriveItem?] = [:]
+        let allIDs = Set(previous.items.keys).union(next.items.keys)
+        for id in allIDs {
+            let oldItem = previous.items[id]
+            let newItem = next.items[id]
+            if oldItem != newItem {
+                beforeMap[id] = oldItem
+                afterMap[id] = newItem
+            }
+        }
+        self.before = beforeMap
+        self.after = afterMap
+    }
+
+    func canApply(reversing: Bool, onto catalog: DriveCatalog) -> Bool {
+        let expectedCurrent = reversing ? after : before
+        for (id, expectedItem) in expectedCurrent {
+            if catalog.items[id] != expectedItem {
+                return false
+            }
+        }
+        return true
+    }
+}
+

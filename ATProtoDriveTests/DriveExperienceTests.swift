@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Petrel
@@ -438,6 +439,170 @@ struct DriveExperienceTests {
         try await finishPreview(browser)
         #expect(browser.preview == nil && browser.previewDirectory == nil)
         #expect(browser.selection == [first.id])
+    }
+
+    @MainActor @Test func replacingSelectionNeverDisplaysAnOldPreviewOrMutatesSelectionOnLateThumbnail() async throws {
+        actor ControlledPreviewStorage: DriveStorage {
+            let disk: DiskDriveStorage
+            private var gatedDigests: Set<String> = []
+            private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+            private var completedReads: [String: Int] = [:]
+
+            init(_ disk: DiskDriveStorage) { self.disk = disk }
+
+            func gate(_ digest: String) {
+                gatedDigests.insert(digest)
+            }
+
+            func isWaiting(for digest: String) -> Bool {
+                !(waiters[digest]?.isEmpty ?? true)
+            }
+
+            func completedCount(for digest: String) -> Int {
+                completedReads[digest, default: 0]
+            }
+
+            func release(_ digest: String) {
+                gatedDigests.remove(digest)
+                let continuations = waiters.removeValue(forKey: digest) ?? []
+                for continuation in continuations {
+                    continuation.resume()
+                }
+            }
+
+            func load() async throws -> DriveCatalog { try await disk.load() }
+
+            func get(_ block: DriveBlock) async throws -> Data {
+                if gatedDigests.contains(block.key) {
+                    await withCheckedContinuation { continuation in
+                        waiters[block.key, default: []].append(continuation)
+                    }
+                }
+                // Deliberately ignore Task cancellation to simulate a late-completing read.
+                let data = try await disk.get(block)
+                completedReads[block.key, default: 0] += 1
+                return data
+            }
+
+            func commit(
+                _ catalog: DriveCatalog,
+                replacing before: DriveCatalog,
+                from source: any DriveReadable,
+                progress: @escaping DriveProgress
+            ) async throws -> DriveCatalog {
+                throw DriveError.cannotWrite
+            }
+        }
+
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+
+        // Add a small PNG image so we can also exercise a late-finishing thumbnail read.
+        let bitmap = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 64,
+            pixelsHigh: 64,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let pixels = try #require(bitmap.bitmapData)
+        pixels.update(repeating: 180, count: bitmap.bytesPerPlane)
+        let pngBytes = try #require(bitmap.representation(using: .png, properties: [:]))
+        let photoURL = try folder.file("Cover.png", bytes: pngBytes)
+        let seededCatalog = try await library.disk.load()
+        _ = try await DriveFiles.importItems([photoURL], into: nil, catalog: seededCatalog, storage: library.disk)
+
+        let source = ControlledPreviewStorage(library.disk)
+        let browser = DriveBrowser(storage: source, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+
+        let first = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let second = try #require(browser.visible.first { $0.name == "Reading list.md" })
+        let photo = try #require(browser.visible.first { $0.name == "Cover.png" })
+        let firstDigest = try #require(first.current?.blocks?.first)
+        let photoDigest = try #require(photo.current?.blocks?.first)
+
+        func waitUntilWaiting(for digest: String) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !(await source.isWaiting(for: digest)), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let waiting = await source.isWaiting(for: digest)
+            try #require(waiting)
+        }
+
+        func waitUntilCompleted(for digest: String, count target: Int) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while (await source.completedCount(for: digest)) < target, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let completed = await source.completedCount(for: digest)
+            try #require(completed >= target)
+        }
+
+        // 1. Replacing selection while a preview read is in-flight must never display the old preview
+        //    even when the old read ignores cancellation and returns valid bytes late.
+        await source.gate(firstDigest)
+        browser.selection = [first.id]
+        #expect(browser.quickLook(first))
+        try await waitUntilWaiting(for: firstDigest)
+
+        browser.selection = [second.id]
+        await source.release(firstDigest)
+        try await waitUntilCompleted(for: firstDigest, count: 1)
+        await Task.yield()
+        try await finishPreview(browser)
+        #expect(browser.selection == [second.id])
+        #expect(browser.preview == nil)
+        #expect(browser.previewDirectory == nil)
+        #expect(browser.previewState == .idle)
+
+        // 2. Navigating to a new preview while an earlier preview read is in-flight must keep the
+        //    new preview active after the older read completes late.
+        await source.gate(firstDigest)
+        browser.selection = [first.id]
+        #expect(browser.quickLook(first))
+        try await waitUntilWaiting(for: firstDigest)
+
+        browser.requestRailSelect(second)
+        try await finishPreview(browser)
+        let secondPreview = try #require(browser.preview)
+        #expect(secondPreview.lastPathComponent == second.name)
+        #expect(browser.selection == [second.id])
+        #expect(browser.stage == .quickPreview(second))
+
+        await source.release(firstDigest)
+        try await waitUntilCompleted(for: firstDigest, count: 2)
+        await Task.yield()
+        try await finishPreview(browser)
+        #expect(browser.selection == [second.id])
+        #expect(browser.stage == .quickPreview(second))
+        #expect(browser.preview == secondPreview)
+        #expect(browser.preview?.lastPathComponent == second.name)
+        #expect(browser.previewState == .ready(secondPreview))
+
+        // 3. A thumbnail fetch for an earlier file finishing late must preserve the selected file
+        //    and its active preview.
+        await source.gate(photoDigest)
+        let lateThumbnail = Task {
+            try? await browser.thumbnails.image(photo, from: source, local: false)
+        }
+        try await waitUntilWaiting(for: photoDigest)
+        #expect(browser.selection == [second.id])
+        await source.release(photoDigest)
+        let rendered = await lateThumbnail.value
+        #expect(rendered != nil)
+        #expect(browser.selection == [second.id])
+        #expect(browser.selected?.id == second.id)
+        #expect(browser.preview == secondPreview)
     }
 
     @MainActor @Test func quickLookRefusesOversizedFilesWithoutCreatingPreviewDirectory() async throws {
@@ -1803,5 +1968,431 @@ extension DriveExperienceTests {
         let readOnlyBrowser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory(), readOnly: true)
         await readOnlyBrowser.load(synchronize: false)
         #expect(!readOnlyBrowser.canInlineRename(brief))
+    }
+
+    @MainActor @Test func activeTransferDoesNotBlockReadsOrMutationsAndCancelsIndividually() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load(synchronize: false)
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+
+        var firstCancelled = false
+        var secondCancelled = false
+        let firstTask = Task {
+            do { try await Task.sleep(for: .seconds(30)) } catch { firstCancelled = true }
+        }
+        let secondTask = Task {
+            do { try await Task.sleep(for: .seconds(30)) } catch { secondCancelled = true }
+        }
+        let firstID = browser.trackExternalTransfer(title: "Uploading Video.mov", task: firstTask)
+        let secondID = browser.trackExternalTransfer(title: "Exporting Archive.zip", task: secondTask)
+        defer {
+            firstTask.cancel()
+            secondTask.cancel()
+            browser.finishExternalTransfer(firstID)
+            browser.finishExternalTransfer(secondID)
+        }
+
+        #expect(browser.activeTransfers.count == 2)
+        #expect(browser.hasActiveTransfers)
+        #expect(!browser.hasModalOperation)
+        #expect(browser.canAdd)
+        #expect(browser.canMutateActiveItems)
+        #expect(!browser.isMutating(brief.id))
+
+        // Read track (Document Studio edit) and mutation track (star toggle) remain unblocked during active transfers.
+        let originalStar = brief.starred
+        browser.toggleStar(for: brief)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.activeMutationLabel != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(browser.catalog.items[brief.id]?.starred == !originalStar)
+
+        browser.edit(brief)
+        let editDeadline = ContinuousClock.now + .seconds(5)
+        while browser.isReadingDocument && ContinuousClock.now < editDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(browser.stage?.itemID == brief.id)
+
+        // Cancelling one transfer cancels only that transfer.
+        browser.cancelTransfer(id: firstID)
+        await firstTask.value
+        #expect(firstCancelled)
+        #expect(!secondCancelled)
+    }
+
+    @MainActor @Test func undoManagerReplaysAndRedoesCatalogMutations() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        browser.undoManager = undoManager
+        await browser.load(synchronize: false)
+
+        func waitForMutations() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while (browser.activeMutationLabel != nil || browser.hasModalOperation) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        // 1. Create folder -> Undo -> Redo
+        undoManager.beginUndoGrouping()
+        browser.createFolder(named: "Wave3Folder", in: nil)
+        try await waitForMutations()
+        undoManager.endUndoGrouping()
+        let createdFolder = try #require(browser.catalog.items.values.first { $0.name == "Wave3Folder" })
+        #expect(undoManager.canUndo)
+
+        undoManager.undo()
+        try await waitForMutations()
+        #expect(browser.catalog.items[createdFolder.id] == nil)
+        #expect(undoManager.canRedo)
+
+        undoManager.redo()
+        try await waitForMutations()
+        #expect(browser.catalog.items[createdFolder.id]?.name == "Wave3Folder")
+
+        // 2. Rename -> Undo -> Redo
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        undoManager.beginUndoGrouping()
+        browser.rename(brief.id, to: "Project brief v2.txt")
+        try await waitForMutations()
+        undoManager.endUndoGrouping()
+        #expect(browser.catalog.items[brief.id]?.name == "Project brief v2.txt")
+
+        undoManager.undo()
+        try await waitForMutations()
+        #expect(browser.catalog.items[brief.id]?.name == "Project brief.txt")
+
+        undoManager.redo()
+        try await waitForMutations()
+        #expect(browser.catalog.items[brief.id]?.name == "Project brief v2.txt")
+
+        // 3. Move -> Undo -> Redo
+        undoManager.beginUndoGrouping()
+        browser.moveItems([brief.id], into: createdFolder.id)
+        try await waitForMutations()
+        undoManager.endUndoGrouping()
+        #expect(browser.catalog.items[brief.id]?.parent == createdFolder.id)
+
+        undoManager.undo()
+        try await waitForMutations()
+        #expect(browser.catalog.items[brief.id]?.parent == nil)
+
+        // 4. Trash -> Undo
+        undoManager.beginUndoGrouping()
+        browser.trashItems([brief.id])
+        try await waitForMutations()
+        undoManager.endUndoGrouping()
+        #expect(browser.catalog.items[brief.id]?.trashedAt != nil)
+
+        undoManager.undo()
+        try await waitForMutations()
+        #expect(browser.catalog.items[brief.id]?.trashedAt == nil)
+    }
+
+    @MainActor @Test func undoRejectsStaleRevisionAfterExternalCatalogChange() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        browser.undoManager = undoManager
+        await browser.load(synchronize: false)
+
+        func waitForMutations() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while (browser.activeMutationLabel != nil || browser.hasModalOperation) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        undoManager.beginUndoGrouping()
+        browser.rename(brief.id, to: "Renamed.txt")
+        try await waitForMutations()
+        undoManager.endUndoGrouping()
+        #expect(browser.catalog.items[brief.id]?.name == "Renamed.txt")
+
+        // Simulate a concurrent external save advancing the catalog revision.
+        var external = browser.catalog
+        try external.rename(brief.id, to: "External.txt")
+        _ = try await library.disk.save(external)
+        library.changed(nil)
+        await browser.refreshIfNeeded()
+        #expect(browser.catalog.items[brief.id]?.name == "External.txt")
+
+        // Undo must not clobber the newer external state or leave a phantom Redo entry.
+        if undoManager.canUndo {
+            undoManager.undo()
+            try await waitForMutations()
+        }
+        #expect(browser.catalog.items[brief.id]?.name == "External.txt")
+        #expect(browser.problem == DriveError.conflict.localizedDescription)
+        #expect(!undoManager.canRedo)
+    }
+
+    @MainActor @Test func queuedMutationPreservesActiveMutationStateWhileFirstAwaitsStorage() async throws {
+        actor PausedSave: DriveStorage {
+            let disk: DiskDriveStorage
+            private var shouldPause = true
+            private var gate: CheckedContinuation<Void, Never>?
+            var waiting: Bool { gate != nil }
+
+            init(_ disk: DiskDriveStorage) { self.disk = disk }
+
+            func pauseNextCommit() { shouldPause = true }
+            func resume() { gate?.resume(); gate = nil }
+
+            func load() async throws -> DriveCatalog { try await disk.load() }
+            func get(_ block: DriveBlock) async throws -> Data { try await disk.get(block) }
+            func commit(
+                _ catalog: DriveCatalog,
+                replacing before: DriveCatalog,
+                from source: any DriveReadable,
+                progress: @escaping DriveProgress
+            ) async throws -> DriveCatalog {
+                if shouldPause {
+                    shouldPause = false
+                    await withCheckedContinuation { gate = $0 }
+                }
+                return try await disk.commit(catalog, replacing: before, from: source, progress: progress)
+            }
+        }
+
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let storage = PausedSave(library.disk)
+        let browser = DriveBrowser(storage: storage, library: library, queue: .inMemory())
+        await browser.load(synchronize: false)
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let readingList = try #require(browser.visible.first { $0.name == "Reading list.md" })
+        let originalReadingStar = readingList.starred
+
+        func waitUntilPaused() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !(await storage.waiting) && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let paused = await storage.waiting
+            try #require(paused)
+        }
+
+        func waitForMutations() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while browser.activeMutationLabel != nil && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+
+        // 1. Active item-scoped mutation paused while a second item-scoped mutation is enqueued.
+        browser.rename(brief.id, to: "Project brief paused.txt")
+        try await waitUntilPaused()
+        #expect(browser.mutatingItemIDs == [brief.id])
+        #expect(browser.isMutating(brief.id))
+        #expect(!browser.isMutating(readingList.id))
+
+        browser.toggleStar(for: readingList)
+        #expect(browser.mutatingItemIDs == [brief.id, readingList.id])
+        #expect(browser.isMutating(brief.id))
+        #expect(browser.isMutating(readingList.id))
+
+        await storage.resume()
+        try await waitForMutations()
+        #expect(browser.catalog.items[brief.id]?.name == "Project brief paused.txt")
+        #expect(browser.catalog.items[readingList.id]?.starred == !originalReadingStar)
+        #expect(browser.mutatingItemIDs.isEmpty)
+        #expect(!browser.hasCatalogWideMutation)
+
+        // 2. Active catalog-wide mutation paused while a non-catalog-wide mutation is enqueued.
+        await storage.pauseNextCommit()
+        let updatedBrief = try #require(browser.catalog.items[brief.id])
+        let updatedReadingList = try #require(browser.catalog.items[readingList.id])
+        browser.update("Catalog-wide pass", affectedIDs: [updatedBrief.id], catalogWide: true) { catalog in
+            try catalog.star([updatedBrief.id], value: !updatedBrief.starred)
+            return [updatedBrief.id]
+        }
+        try await waitUntilPaused()
+        #expect(browser.hasCatalogWideMutation)
+        #expect(browser.mutatingItemIDs == [updatedBrief.id])
+
+        browser.toggleStar(for: updatedReadingList)
+        #expect(browser.hasCatalogWideMutation)
+        #expect(browser.mutatingItemIDs == [updatedBrief.id, updatedReadingList.id])
+        #expect(browser.isMutating(updatedBrief.id))
+        #expect(browser.isMutating(updatedReadingList.id))
+
+        await storage.resume()
+        try await waitForMutations()
+        #expect(browser.catalog.items[updatedBrief.id]?.starred == !updatedBrief.starred)
+        #expect(browser.catalog.items[updatedReadingList.id]?.starred == !updatedReadingList.starred)
+        #expect(browser.mutatingItemIDs.isEmpty)
+        #expect(!browser.hasCatalogWideMutation)
+    }
+
+    @MainActor @Test func undoReplayRefusalAndSaveFailureDoNotLeaveRedoEntry() async throws {
+        actor FailingSaveStorage: DriveStorage {
+            let disk: DiskDriveStorage
+            private var nextCommitError: (any Error)?
+
+            init(_ disk: DiskDriveStorage) { self.disk = disk }
+
+            func failNextCommit(with error: any Error) { nextCommitError = error }
+
+            func load() async throws -> DriveCatalog { try await disk.load() }
+            func get(_ block: DriveBlock) async throws -> Data { try await disk.get(block) }
+            func commit(
+                _ catalog: DriveCatalog,
+                replacing before: DriveCatalog,
+                from source: any DriveReadable,
+                progress: @escaping DriveProgress
+            ) async throws -> DriveCatalog {
+                if let error = nextCommitError {
+                    nextCommitError = nil
+                    throw error
+                }
+                return try await disk.commit(catalog, replacing: before, from: source, progress: progress)
+            }
+        }
+
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let storage = FailingSaveStorage(library.disk)
+        let browser = DriveBrowser(storage: storage, library: library, queue: .inMemory())
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        browser.undoManager = undoManager
+        await browser.load(synchronize: false)
+
+        func waitForMutations() async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while browser.activeMutationLabel != nil && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+
+        // 1. Replay refused synchronously while a modal operation is active must not leave a Redo entry.
+        undoManager.beginUndoGrouping()
+        browser.rename(brief.id, to: "Renamed.txt")
+        try await waitForMutations()
+        undoManager.endUndoGrouping()
+        #expect(browser.catalog.items[brief.id]?.name == "Renamed.txt")
+        #expect(undoManager.canUndo)
+        #expect(!undoManager.canRedo)
+
+        browser.busy = "Unlocking"
+        undoManager.undo()
+        #expect(!undoManager.canRedo)
+        #expect(browser.catalog.items[brief.id]?.name == "Renamed.txt")
+        browser.busy = nil
+
+        // 2. Replay whose async storage save throws must clear the Redo entry.
+        undoManager.beginUndoGrouping()
+        browser.rename(brief.id, to: "Renamed Again.txt")
+        try await waitForMutations()
+        undoManager.endUndoGrouping()
+        #expect(browser.catalog.items[brief.id]?.name == "Renamed Again.txt")
+        #expect(undoManager.canUndo)
+        #expect(!undoManager.canRedo)
+
+        await storage.failNextCommit(with: DriveError.cannotWrite)
+        undoManager.undo()
+        try await waitForMutations()
+        #expect(browser.catalog.items[brief.id]?.name == "Renamed Again.txt")
+        #expect(browser.problem == DriveError.cannotWrite.localizedDescription)
+        #expect(!undoManager.canRedo)
+        #expect(!undoManager.canUndo)
+    }
+
+    @MainActor @Test func pasteCopiesIntoTargetFolderAndClipboardRoundTrip() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        let undoManager = UndoManager()
+        undoManager.groupsByEvent = false
+        browser.undoManager = undoManager
+        await browser.load(synchronize: false)
+
+        let pasteboard = NSPasteboard(name: NSPasteboard.Name("ATProtoDriveClipboardTest-\(UUID().uuidString)"))
+        defer { pasteboard.releaseGlobally() }
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+
+        browser.selection = [brief.id]
+        #expect(browser.copySelectionToPasteboard(pasteboard: pasteboard))
+        #expect(browser.canPasteFromPasteboard(pasteboard: pasteboard))
+
+        browser.navigate(to: design.id, section: .files)
+        undoManager.beginUndoGrouping()
+        browser.pasteFromPasteboard(pasteboard: pasteboard)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.activeMutationLabel != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        undoManager.endUndoGrouping()
+
+        let copied = try #require(browser.catalog.items.values.first { $0.parent == design.id && $0.name == "Project brief.txt" })
+        #expect(copied.id != brief.id)
+        #expect(copied.current?.blocks == brief.current?.blocks)
+
+        undoManager.undo()
+        let undoDeadline = ContinuousClock.now + .seconds(5)
+        while browser.activeMutationLabel != nil && ContinuousClock.now < undoDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(browser.catalog.items[copied.id] == nil)
+    }
+
+    @MainActor @Test func exportPromiseStreamsVerifiedFileAndFolderToDestination() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let catalog = try await library.disk.load()
+
+        let brief = try #require(catalog.items.values.first { $0.name == "Project brief.txt" })
+        let design = try #require(catalog.items.values.first { $0.name == "Design" })
+
+        let outDir = directory.root.appendingPathComponent("PromiseOut", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        let fileSubset = try catalog.projection(of: [brief.id])
+        let fileDest = outDir.appendingPathComponent("Project brief.txt")
+        try await DriveFiles.exportPromise(fileSubset, from: library.disk, to: fileDest)
+        #expect(FileManager.default.fileExists(atPath: fileDest.path))
+        let exportedData = try Data(contentsOf: fileDest)
+        #expect(!exportedData.isEmpty)
+
+        let folderSubset = try catalog.projection(of: [design.id])
+        let folderDest = outDir.appendingPathComponent("Design", isDirectory: true)
+        try await DriveFiles.exportPromise(folderSubset, from: library.disk, to: folderDest)
+        var isDir: ObjCBool = false
+        #expect(FileManager.default.fileExists(atPath: folderDest.path, isDirectory: &isDir) && isDir.boolValue)
+
+        // Ensure no temporary staging directories were left behind.
+        let contents = try FileManager.default.contentsOfDirectory(atPath: outDir.path)
+        #expect(!contents.contains { $0.hasPrefix(".ATProtoDrive-promise-") })
     }
 }

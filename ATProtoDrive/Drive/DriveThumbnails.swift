@@ -403,8 +403,10 @@ struct DriveThumbnail: View {
     let item: DriveItem
     let size: CGFloat
     @State private var rendered: CGImage?
+    @State private var renderedVersionID: UUID?
 
     private struct RequestID: Hashable {
+        let itemID: UUID
         let version: DriveVersion?
         let local: Bool
     }
@@ -413,26 +415,31 @@ struct DriveThumbnail: View {
         let isLocal = model.hasLocalContent
         let version = DriveThumbnails.supports(item, local: isLocal) ? item.current : nil
         Group {
-            if let rendered, version != nil {
+            if let rendered, let version, renderedVersionID == version.id {
                 Image(decorative: rendered, scale: 2)
                     .resizable().scaledToFit()
                     .frame(maxWidth: size * 1.65, maxHeight: size * 1.24)
                     .accessibilityLabel(item.typeLabel)
             } else { DriveIcon(item: item, size: size) }
         }
-        .task(id: RequestID(version: version, local: isLocal)) {
+        .task(id: RequestID(itemID: item.id, version: version, local: isLocal)) {
             guard let version else {
                 rendered = nil
+                renderedVersionID = nil
                 return
             }
             if let cached = await model.thumbnails.cachedImage(for: version.id) {
+                guard !Task.isCancelled, item.current?.id == version.id else { return }
                 rendered = cached
+                renderedVersionID = version.id
                 return
             }
             rendered = nil
+            renderedVersionID = nil
             let thumbnail = try? await model.thumbnails.image(item, from: model.storage, local: isLocal)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, item.current?.id == version.id else { return }
             rendered = thumbnail
+            renderedVersionID = thumbnail == nil ? nil : version.id
         }
     }
 }
