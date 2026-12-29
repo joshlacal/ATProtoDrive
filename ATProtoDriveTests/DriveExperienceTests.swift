@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import FileProvider
 import Foundation
 import Petrel
 import Testing
@@ -2098,5 +2099,65 @@ extension DriveExperienceTests {
         // Ensure no temporary staging directories were left behind.
         let contents = try FileManager.default.contentsOfDirectory(atPath: outDir.path)
         #expect(!contents.contains { $0.hasPrefix(".ATProtoDrive-promise-") })
+    }
+
+    @MainActor @Test func describeMapsLocalErrorsAndUsesNeutralFallback() {
+        struct CustomLocalizedError: LocalizedError {
+            let errorDescription: String?
+        }
+        struct UnknownError: Error {}
+
+        let serverMessage = DriveBrowser.describe(DriveError.unsupportedServer)
+        #expect(serverMessage == DriveError.unsupportedServer.localizedDescription)
+        #expect(serverMessage.contains("#atproto_space_host"))
+
+        let accountNotFound = DriveBrowser.describe(DriveSyncAuthError.accountNotFound)
+        #expect(accountNotFound == DriveSyncAuthError.accountNotFound.localizedDescription)
+        #expect(!accountNotFound.contains("#atproto_space_host"))
+
+        let authRequired = DriveBrowser.describe(DriveSyncAuthError.authenticationRequired)
+        #expect(authRequired == DriveSyncAuthError.authenticationRequired.localizedDescription)
+        #expect(!authRequired.contains("#atproto_space_host"))
+
+        let finderError = NSFileProviderError(.notAuthenticated)
+        let finderMessage = DriveBrowser.describe(finderError)
+        #expect(finderMessage == finderError.localizedDescription)
+        #expect(!finderMessage.contains("#atproto_space_host"))
+
+        let posixError = POSIXError(.ENOSPC)
+        let posixMessage = DriveBrowser.describe(posixError)
+        #expect(posixMessage == posixError.localizedDescription)
+        #expect(!posixMessage.contains("#atproto_space_host"))
+
+        let importLocalMessage = DriveBrowser.describe(
+            DriveImportError(saved: 2, total: 5, reason: POSIXError(.EACCES))
+        )
+        #expect(importLocalMessage == "Saved 2 of 5 items. \(POSIXError(.EACCES).localizedDescription)")
+        #expect(!importLocalMessage.contains("#atproto_space_host"))
+
+        let importUnknownMessage = DriveBrowser.describe(
+            DriveImportError(saved: 1, total: 3, reason: UnknownError())
+        )
+        #expect(importUnknownMessage == "Saved 1 of 3 items. \(DriveBrowser.genericFallbackDescription)")
+        #expect(!importUnknownMessage.contains("#atproto_space_host"))
+
+        let customMessage = DriveBrowser.describe(
+            CustomLocalizedError(errorDescription: "  Local vault index could not be opened.  ")
+        )
+        #expect(customMessage == "Local vault index could not be opened.")
+        #expect(!customMessage.contains("#atproto_space_host"))
+
+        let nilLocalizedMessage = DriveBrowser.describe(CustomLocalizedError(errorDescription: nil))
+        #expect(nilLocalizedMessage == DriveBrowser.genericFallbackDescription)
+        #expect(!nilLocalizedMessage.contains("#atproto_space_host"))
+
+        let blankLocalizedMessage = DriveBrowser.describe(CustomLocalizedError(errorDescription: "   \n\t  "))
+        #expect(blankLocalizedMessage == DriveBrowser.genericFallbackDescription)
+        #expect(!blankLocalizedMessage.contains("#atproto_space_host"))
+
+        let unknownMessage = DriveBrowser.describe(UnknownError())
+        #expect(unknownMessage == DriveBrowser.genericFallbackDescription)
+        #expect(!unknownMessage.contains("#atproto_space_host"))
+        #expect(!unknownMessage.contains("Space request"))
     }
 }

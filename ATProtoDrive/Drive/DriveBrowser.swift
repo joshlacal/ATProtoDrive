@@ -1,4 +1,5 @@
 import AppKit
+import FileProvider
 import Foundation
 import Observation
 import UniformTypeIdentifiers
@@ -1521,32 +1522,38 @@ final class DriveBrowser {
         cancelAllTransfers()
     }
 
+    static let genericFallbackDescription = "The operation could not be completed. Try again or check your local settings and connection."
+
     static func describe(_ error: any Error) -> String {
         if let error = error as? DriveImportError { return "\(error.progress) \(describe(error.reason))" }
         if let error = error as? DriveError { return error.localizedDescription }
         if let error = error as? DriveKeychainError { return error.localizedDescription }
+        if let error = error as? DriveSyncAuthError { return error.localizedDescription }
+        if let error = error as? NSFileProviderError { return error.localizedDescription }
         if let error = error as? CocoaError { return error.localizedDescription }
         if let error = error as? URLError { return error.localizedDescription }
+        if let error = error as? POSIXError { return error.localizedDescription }
         if let error = error as? BackupError { return error.localizedDescription }
         if let error = error as? SpaceAdminError { return error.localizedDescription }
 
-        let detail = ((error as? any LocalizedError)?.errorDescription ?? error.localizedDescription)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let lower = detail.lowercased()
-        if lower.contains("atproto_kem") || lower.contains("kem key") || lower.contains("kem") {
-            return detail.isEmpty
-                ? "My Drive requires an #atproto_kem key in your account’s DID document."
-                : "My Drive requires an #atproto_kem key in your account’s DID document. (\(detail))"
+        if let localized = error as? any LocalizedError,
+           let rawDescription = localized.errorDescription {
+            let detail = rawDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !detail.isEmpty {
+                let lower = detail.lowercased()
+                if lower.contains("atproto_kem") || lower.contains("kem key") {
+                    return "My Drive requires an #atproto_kem key in your account’s DID document. (\(detail))"
+                }
+                if lower.contains("atproto_space_host") || lower.contains("space_host") || lower.contains("space host") {
+                    return "My Drive requires an #atproto_space_host service in your account’s DID document. (\(detail))"
+                }
+                if lower.contains("com.atproto.space.") || (lower.contains("xrpcnotsupported") && lower.contains("space")) {
+                    return "\(DriveError.unsupportedServer.localizedDescription) (\(detail))"
+                }
+                return detail
+            }
         }
-        if lower.contains("atproto_space_host") || lower.contains("space_host") || lower.contains("space host") {
-            return detail.isEmpty
-                ? "My Drive requires an #atproto_space_host service in your account’s DID document."
-                : "My Drive requires an #atproto_space_host service in your account’s DID document. (\(detail))"
-        }
-        if !detail.isEmpty {
-            return "\(DriveError.unsupportedServer.localizedDescription) (\(detail))"
-        }
-        return DriveError.unsupportedServer.localizedDescription
+        return genericFallbackDescription
     }
 
     func apply(_ change: DriveChange, index: DriveCatalogIndex? = nil, reveal: (kind: ResultKind, start: UInt)? = nil) {
