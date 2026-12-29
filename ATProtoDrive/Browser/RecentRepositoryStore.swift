@@ -103,22 +103,73 @@ public final class RecentRepositoryStore {
         await persist()
     }
 
-    public func removeEntries(sourceAccountDID: String) async {
-        entries.removeAll { $0.sourceAccountDID == sourceAccountDID }
+    public func remove(id: String) async {
+        let originalCount = entries.count
+        entries.removeAll { $0.id == id }
+        if entries.count != originalCount || failure != nil {
+            await persist()
+        }
+    }
+
+    public func clear() async {
+        guard !entries.isEmpty || failure != nil else { return }
+        entries.removeAll()
         await persist()
     }
 
+    public func removeEntries(sourceAccountDID: String) async {
+        let originalCount = entries.count
+        entries.removeAll { $0.sourceAccountDID == sourceAccountDID }
+        if entries.count != originalCount || failure != nil {
+            await persist()
+        }
+    }
+
     private func normalized(_ values: [OpenedRepositorySummary]) -> [OpenedRepositorySummary] {
-        var seen = Set<String>()
-        return values.enumerated()
+        let sorted = values
+            .enumerated()
+            .filter { !$0.element.did.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .sorted {
                 $0.element.lastOpenedAt == $1.element.lastOpenedAt
                     ? $0.offset < $1.offset
                     : $0.element.lastOpenedAt > $1.element.lastOpenedAt
             }
-            .compactMap { seen.insert($0.element.id).inserted ? $0.element : nil }
+
+        var mergedByID: [String: OpenedRepositorySummary] = [:]
+        var orderedIDs: [String] = []
+        orderedIDs.reserveCapacity(min(sorted.count, maximumCount))
+
+        for item in sorted {
+            let entry = item.element
+            let cleanedHandle = entry.handle?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedHandle = (cleanedHandle?.isEmpty == false) ? cleanedHandle : nil
+
+            if let existing = mergedByID[entry.id] {
+                if existing.handle == nil, let fallbackHandle = normalizedHandle {
+                    mergedByID[entry.id] = OpenedRepositorySummary(
+                        did: existing.did,
+                        handle: fallbackHandle,
+                        pdsURL: existing.pdsURL,
+                        sourceAccountDID: existing.sourceAccountDID,
+                        lastOpenedAt: existing.lastOpenedAt
+                    )
+                }
+            } else {
+                orderedIDs.append(entry.id)
+                mergedByID[entry.id] = OpenedRepositorySummary(
+                    did: entry.did,
+                    handle: normalizedHandle,
+                    pdsURL: entry.pdsURL,
+                    sourceAccountDID: entry.sourceAccountDID,
+                    lastOpenedAt: entry.lastOpenedAt
+                )
+            }
+        }
+
+        return orderedIDs
             .prefix(maximumCount)
-            .map(\.self)
+            .compactMap { mergedByID[$0] }
     }
 
     private func persist() async {

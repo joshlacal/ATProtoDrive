@@ -1,14 +1,21 @@
+import AppKit
 import SwiftUI
 
+private enum DefaultPublicBlobEnvironment {
+    static let payloadService = BlobPayloadService()
+    static let thumbnailCache = PublicBlobThumbnailCache()
+}
+
 extension EnvironmentValues {
-    @Entry var publicBlobPayloadService = BlobPayloadService()
-    @Entry var publicBlobThumbnailCache = PublicBlobThumbnailCache()
+    @Entry var publicBlobPayloadService = DefaultPublicBlobEnvironment.payloadService
+    @Entry var publicBlobThumbnailCache = DefaultPublicBlobEnvironment.thumbnailCache
 }
 
 public struct MainWindowView: View {
     @Bindable var session: BrowserSession
     let publicRepositoryStore: PublicRepositoryStore
     let recentRepositoryStore: RecentRepositoryStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         session: BrowserSession,
@@ -18,6 +25,10 @@ public struct MainWindowView: View {
         self.session = session
         self.publicRepositoryStore = publicRepositoryStore
         self.recentRepositoryStore = recentRepositoryStore
+    }
+
+    private var showsSecondaryInspector: Bool {
+        session.isInspectorPresented && session.supportsInspector && session.selectedSource?.isDrive != true
     }
 
     public var body: some View {
@@ -33,11 +44,16 @@ public struct MainWindowView: View {
                     recentRepositoryStore: recentRepositoryStore
                 )
             }
-            if session.isInspectorPresented, session.supportsInspector, session.selectedSource?.isDrive != true {
-                Divider()
+            if showsSecondaryInspector {
+                Rectangle()
+                    .fill(DriveTheme.hairlineDivider)
+                    .frame(width: 1)
+                    .accessibilityHidden(true)
                 inspectorContent
                     .frame(width: 350)
                     .frame(maxHeight: .infinity)
+                    .background(DriveTheme.workspaceCanvas)
+                    .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
             }
         }
         .focusedSceneValue(\.browserSession, session)
@@ -50,7 +66,8 @@ public struct MainWindowView: View {
                 )
             }
         }
-        .animation(.easeOut(duration: 0.14), value: session.isLocationPickerPresented)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: session.isLocationPickerPresented)
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: showsSecondaryInspector)
     }
 
     private var inspectorContent: some View {
@@ -95,6 +112,81 @@ public struct MainWindowView: View {
     }
 }
 
+@MainActor
+private enum InspectorNavigationCoordinator {
+    static func openCollection(
+        _ locator: RecordLocator,
+        stack: InspectorReferenceStack,
+        store: PublicRepositoryStore,
+        session: BrowserSession
+    ) {
+        session.requestStudioNavigation(
+            prompt: "You have unsaved changes in this record draft. Discard your edits and open \(locator.collection)?",
+            confirmTitle: "Discard & Leave"
+        ) {
+            stack.popToRoot()
+            Task {
+                guard session.currentRepositoryScope == locator.scope else { return }
+                let opened = await PublicRepositoryOpenCoordinator.openCollection(
+                    locator.collection, store: store, session: session
+                )
+                if opened, store.record(for: .record(locator)) != nil {
+                    session.replaceSelection(with: [.record(locator)])
+                }
+            }
+        }
+    }
+
+    static func openInStudio(
+        _ locator: RecordLocator,
+        stack: InspectorReferenceStack,
+        store: PublicRepositoryStore,
+        session: BrowserSession
+    ) {
+        let isSameRecord = session.activeStudioSession?.recordURI == locator.uri
+        let prompt = isSameRecord
+            ? "You have unsaved changes in this record draft. Discard your edits and reload \(locator.rkey)?"
+            : "You have unsaved changes in this record draft. Discard your edits and switch to \(locator.rkey)?"
+        let confirmTitle = isSameRecord ? "Discard & Reload" : "Discard & Switch"
+        session.requestStudioNavigation(prompt: prompt, confirmTitle: confirmTitle) {
+            stack.popToRoot()
+            Task {
+                guard session.currentRepositoryScope == locator.scope else { return }
+                let opened = await PublicRepositoryOpenCoordinator.openCollection(
+                    locator.collection, store: store, session: session
+                )
+                if opened {
+                    session.replaceSelection(with: [.record(locator)])
+                    session.pendingStudioRecord = locator
+                }
+            }
+        }
+    }
+
+    static func openBlob(
+        cid: String,
+        scope: RepositoryScope,
+        stack: InspectorReferenceStack?,
+        store: PublicRepositoryStore,
+        session: BrowserSession
+    ) {
+        session.requestStudioNavigation(
+            prompt: "You have unsaved changes in this record draft. Discard your edits and open this blob?",
+            confirmTitle: "Discard & Leave"
+        ) {
+            stack?.popToRoot()
+            Task {
+                await PublicRepositoryOpenCoordinator.openBlob(
+                    cid: cid,
+                    in: scope,
+                    store: store,
+                    session: session
+                )
+            }
+        }
+    }
+}
+
 private struct FileReferenceInspector: View {
     @Environment(\.publicBlobPayloadService) private var payloadService
     let blob: BlobDescriptor
@@ -112,57 +204,13 @@ private struct FileReferenceInspector: View {
                 store: store,
                 session: session,
                 onOpenCollection: { locator in
-                    session.requestStudioNavigation(
-                        prompt: "You have unsaved changes in this record draft. Discard your edits and open \(locator.collection)?",
-                        confirmTitle: "Discard & Leave"
-                    ) {
-                        stack.popToRoot()
-                        Task {
-                            guard session.currentRepositoryScope == locator.scope else { return }
-                            let opened = await PublicRepositoryOpenCoordinator.openCollection(
-                                locator.collection, store: store, session: session
-                            )
-                            if opened, store.record(for: .record(locator)) != nil {
-                                session.replaceSelection(with: [.record(locator)])
-                            }
-                        }
-                    }
+                    InspectorNavigationCoordinator.openCollection(locator, stack: stack, store: store, session: session)
                 },
                 onOpenInStudio: { locator in
-                    let isSameRecord = session.activeStudioSession?.recordURI == locator.uri
-                    let prompt = isSameRecord
-                        ? "You have unsaved changes in this record draft. Discard your edits and reload \(locator.rkey)?"
-                        : "You have unsaved changes in this record draft. Discard your edits and switch to \(locator.rkey)?"
-                    let confirmTitle = isSameRecord ? "Discard & Reload" : "Discard & Switch"
-                    session.requestStudioNavigation(prompt: prompt, confirmTitle: confirmTitle) {
-                        stack.popToRoot()
-                        Task {
-                            guard session.currentRepositoryScope == locator.scope else { return }
-                            let opened = await PublicRepositoryOpenCoordinator.openCollection(
-                                locator.collection, store: store, session: session
-                            )
-                            if opened {
-                                session.replaceSelection(with: [.record(locator)])
-                                session.pendingStudioRecord = locator
-                            }
-                        }
-                    }
+                    InspectorNavigationCoordinator.openInStudio(locator, stack: stack, store: store, session: session)
                 },
                 onOpenBlob: { cid, scope in
-                    session.requestStudioNavigation(
-                        prompt: "You have unsaved changes in this record draft. Discard your edits and open this blob?",
-                        confirmTitle: "Discard & Leave"
-                    ) {
-                        stack.popToRoot()
-                        Task {
-                            await PublicRepositoryOpenCoordinator.openBlob(
-                                cid: cid,
-                                in: scope,
-                                store: store,
-                                session: session
-                            )
-                        }
-                    }
+                    InspectorNavigationCoordinator.openBlob(cid: cid, scope: scope, stack: stack, store: store, session: session)
                 }
             )
         } else {
@@ -197,57 +245,13 @@ private struct RecordReferenceInspector: View {
                 store: store,
                 session: session,
                 onOpenCollection: { locator in
-                    session.requestStudioNavigation(
-                        prompt: "You have unsaved changes in this record draft. Discard your edits and open \(locator.collection)?",
-                        confirmTitle: "Discard & Leave"
-                    ) {
-                        stack.popToRoot()
-                        Task {
-                            guard session.currentRepositoryScope == locator.scope else { return }
-                            let opened = await PublicRepositoryOpenCoordinator.openCollection(
-                                locator.collection, store: store, session: session
-                            )
-                            if opened, store.record(for: .record(locator)) != nil {
-                                session.replaceSelection(with: [.record(locator)])
-                            }
-                        }
-                    }
+                    InspectorNavigationCoordinator.openCollection(locator, stack: stack, store: store, session: session)
                 },
                 onOpenInStudio: { locator in
-                    let isSameRecord = session.activeStudioSession?.recordURI == locator.uri
-                    let prompt = isSameRecord
-                        ? "You have unsaved changes in this record draft. Discard your edits and reload \(locator.rkey)?"
-                        : "You have unsaved changes in this record draft. Discard your edits and switch to \(locator.rkey)?"
-                    let confirmTitle = isSameRecord ? "Discard & Reload" : "Discard & Switch"
-                    session.requestStudioNavigation(prompt: prompt, confirmTitle: confirmTitle) {
-                        stack.popToRoot()
-                        Task {
-                            guard session.currentRepositoryScope == locator.scope else { return }
-                            let opened = await PublicRepositoryOpenCoordinator.openCollection(
-                                locator.collection, store: store, session: session
-                            )
-                            if opened {
-                                session.replaceSelection(with: [.record(locator)])
-                                session.pendingStudioRecord = locator
-                            }
-                        }
-                    }
+                    InspectorNavigationCoordinator.openInStudio(locator, stack: stack, store: store, session: session)
                 },
                 onOpenBlob: { cid, scope in
-                    session.requestStudioNavigation(
-                        prompt: "You have unsaved changes in this record draft. Discard your edits and open this blob?",
-                        confirmTitle: "Discard & Leave"
-                    ) {
-                        stack.popToRoot()
-                        Task {
-                            await PublicRepositoryOpenCoordinator.openBlob(
-                                cid: cid,
-                                in: scope,
-                                store: store,
-                                session: session
-                            )
-                        }
-                    }
+                    InspectorNavigationCoordinator.openBlob(cid: cid, scope: scope, stack: stack, store: store, session: session)
                 }
             )
         } else {
@@ -257,19 +261,7 @@ private struct RecordReferenceInspector: View {
                 referenceScanComplete: referenceScanComplete,
                 onOpenBlob: { cid in
                     guard let scope = session.currentRepositoryScope else { return }
-                    session.requestStudioNavigation(
-                        prompt: "You have unsaved changes in this record draft. Discard your edits and open this blob?",
-                        confirmTitle: "Discard & Leave"
-                    ) {
-                        Task {
-                            await PublicRepositoryOpenCoordinator.openBlob(
-                                cid: cid,
-                                in: scope,
-                                store: store,
-                                session: session
-                            )
-                        }
-                    }
+                    InspectorNavigationCoordinator.openBlob(cid: cid, scope: scope, stack: nil, store: store, session: session)
                 },
                 onOpenATURI: { uri in
                     let title = ParsedATURI.parse(uri)?.collection == "app.bsky.feed.post"
@@ -295,6 +287,8 @@ private struct InlineReferencedRecordInspector: View {
     @State private var resolvedLocator: RecordLocator?
     @State private var failure: BrowserFailure?
     @State private var attempt = 0
+    @State private var isBackHovered = false
+    @State private var copiedURI = false
 
     private var activeLocator: RecordLocator? {
         resolvedLocator ?? item.locator
@@ -318,12 +312,19 @@ private struct InlineReferencedRecordInspector: View {
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.caption.weight(.semibold))
+                        .foregroundStyle(isBackHovered ? .primary : .secondary)
+                        .frame(width: 24, height: 24)
+                        .background(
+                            isBackHovered ? DriveTheme.hoverFill : .clear,
+                            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                        )
                 }
                 .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .help("Back")
+                .onHover { isBackHovered = $0 }
+                .help("Back to previous item")
+                .accessibilityLabel("Back")
 
-                ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(.horizontal) {
                     HStack(spacing: 5) {
                         ForEach(Array(stack.breadcrumbs.enumerated()), id: \.offset) { index, crumb in
                             if index > 0 {
@@ -340,19 +341,44 @@ private struct InlineReferencedRecordInspector: View {
                                 .foregroundStyle(.secondary)
                             } else {
                                 Text(crumb)
-                                    .font(.caption.weight(.medium))
+                                    .font(.caption.weight(.semibold))
                                     .foregroundStyle(.primary)
                                     .lineLimit(1)
                             }
                         }
                     }
                 }
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(.quaternary.opacity(0.2))
+                .scrollIndicators(.hidden)
 
-            Divider()
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(activeLocator?.uri ?? item.uri, forType: .string)
+                    copiedURI = true
+                    let targetID = item.id
+                    Task {
+                        try? await Task.sleep(for: .seconds(1.5))
+                        if item.id == targetID {
+                            copiedURI = false
+                        }
+                    }
+                } label: {
+                    Image(systemName: copiedURI ? "checkmark" : "link")
+                        .font(.caption)
+                        .foregroundStyle(copiedURI ? DriveTheme.encryptedGreen : .secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help(copiedURI ? "Copied AT URI" : "Copy referenced AT URI")
+                .accessibilityLabel("Copy referenced AT URI")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(DriveTheme.subtleSurfaceFill)
+
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
 
             Group {
                 if let row = resolvedRow, let locator = activeLocator {
@@ -387,9 +413,13 @@ private struct InlineReferencedRecordInspector: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(DriveTheme.workspaceCanvas)
 
             if let locator = activeLocator, canOpenInCurrentRepo {
-                Divider()
+                Rectangle()
+                    .fill(DriveTheme.hairlineDivider)
+                    .frame(height: 1)
+                    .accessibilityHidden(true)
                 HStack(spacing: 8) {
                     Button("Open Collection") {
                         onOpenCollection(locator)
@@ -407,13 +437,17 @@ private struct InlineReferencedRecordInspector: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
-                .background(.quaternary.opacity(0.18))
+                .background(DriveTheme.subtleSurfaceFill)
             }
+        }
+        .onExitCommand {
+            stack.pop()
         }
         .task(id: "\(item.id)-\(attempt)") {
             resolvedRow = nil
             resolvedLocator = item.locator
             failure = nil
+            copiedURI = false
             do {
                 if let locator = item.locator {
                     resolvedRow = try await store.referencedRecord(locator)

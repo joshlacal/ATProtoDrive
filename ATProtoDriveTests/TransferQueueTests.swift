@@ -954,4 +954,193 @@ struct TransferQueueTests {
         #expect(realDirMode == 0o755)
         #expect(realFileMode == 0o644)
     }
+
+    @Test("clearCompleted removes only completed jobs and dismiss removes one finished job")
+    func clearCompletedAndDismissBehavior() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-queue-clear-completed")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let started = AsyncSignal()
+        let release = AsyncSignal()
+        let queue = TransferQueue(store: TransferStore(fileURL: fileURL))
+
+        let completedID = queue.enqueueAndRun(kind: .backupExport, title: "done.atdlock") { _ in nil }
+        await queue.waitForJob(id: completedID)
+
+        let failedID = queue.enqueueAndRun(kind: .blobDownload, title: "failed.bin") { _ in
+            throw TransferTestError.transientFailure
+        }
+        await queue.waitForJob(id: failedID)
+
+        let activeID = queue.enqueueAndRun(kind: .blobDownload, title: "running.bin") { _ in
+            await started.signal()
+            await release.wait()
+            return nil
+        }
+        await started.wait()
+
+        #expect(queue.completedCount == 1)
+        #expect(queue.attentionCount == 1)
+        #expect(queue.activeCount == 1)
+
+        // dismiss ignores active jobs
+        queue.dismiss(jobID: activeID)
+        #expect(queue.job(id: activeID) != nil)
+
+        // clearCompleted removes only completed while keeping failed and active
+        queue.clearCompleted()
+        #expect(queue.job(id: completedID) == nil)
+        #expect(queue.job(id: failedID)?.state == .failed)
+        #expect(queue.job(id: activeID)?.state.isActive == true)
+        #expect(queue.completedCount == 0)
+        #expect(queue.attentionCount == 1)
+
+        // dismiss removes a single finished job and persists
+        queue.dismiss(jobID: failedID)
+        #expect(queue.job(id: failedID) == nil)
+        #expect(queue.attentionCount == 0)
+
+        let persisted = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        #expect(persisted.map(\.id) == [activeID])
+
+        await release.signal()
+        await queue.waitForJob(id: activeID)
+    }
+
+    @Test("updatePhase records live phase text and item counters and clears on completion")
+    func updatePhaseAndItemProgressLifecycle() async throws {
+        let queue = TransferQueue.inMemory()
+        let started = AsyncSignal()
+        let release = AsyncSignal()
+
+        let jobID = queue.enqueueAndRun(kind: .backupExport, title: "Archive.atdlock") { report in
+            report(.running, 512, 1_024)
+            await started.signal()
+            await release.wait()
+            return nil
+        }
+        await started.wait()
+
+        queue.updatePhase("Verifying encrypted backup", for: jobID, itemsCompleted: 3, totalItems: 8)
+        let activeJob = try #require(queue.job(id: jobID))
+        #expect(activeJob.effectivePhaseLabel == "Verifying encrypted backup")
+        #expect(activeJob.itemProgressLabel == "3 of 8 items")
+
+        await release.signal()
+        await queue.waitForJob(id: jobID)
+
+        let completedJob = try #require(queue.job(id: jobID))
+        #expect(completedJob.state == .completed)
+        #expect(completedJob.phaseDescription == nil)
+        #expect(completedJob.effectivePhaseLabel == "Completed")
+        #expect(completedJob.itemProgressLabel == "8 items")
+    }
+
+    @Test("ActivityResults tracks relaunch interruptions and applies deterministic sort orders")
+    func activityResultsSortingAndRelaunchCounts() {
+        let base = Date(timeIntervalSince1970: 1_760_000_000)
+        let smallOld = TransferJobRecord(
+            kind: .blobDownload,
+            title: "Alpha.txt",
+            state: .completed,
+            bytesCompleted: 100,
+            totalBytes: 100,
+            createdAt: base,
+            updatedAt: base
+        )
+        let relaunch = TransferJobRecord(
+            kind: .backupExport,
+            title: "Beta.atdlock",
+            state: .interrupted,
+            bytesCompleted: 500,
+            totalBytes: 5_000,
+            errorMessage: TransferStore.relaunchInterruptionMessage,
+            createdAt: base.addingTimeInterval(10),
+            updatedAt: base.addingTimeInterval(30)
+        )
+        let activeLarge = TransferJobRecord(
+            kind: .blobDownload,
+            title: "Gamma.mov",
+            state: .running,
+            bytesCompleted: 2_000,
+            totalBytes: 20_000,
+            createdAt: base.addingTimeInterval(20),
+            updatedAt: base.addingTimeInterval(20),
+            phaseDescription: "Verifying blocks"
+        )
+
+        let jobs = [smallOld, relaunch, activeLarge]
+        #expect(relaunch.isRelaunchInterrupted)
+        #expect(!smallOld.isRelaunchInterrupted)
+
+        let defaultOrder = ActivityResults(jobs, search: "", filter: .all, sortOrder: .queueOrder)
+        #expect(defaultOrder.jobs.map(\.id) == [smallOld.id, relaunch.id, activeLarge.id])
+        #expect(defaultOrder.relaunchInterrupted == 1)
+        #expect(defaultOrder.completed == 1)
+
+        let newest = ActivityResults(jobs, search: "", filter: .all, sortOrder: .newestFirst)
+        #expect(newest.jobs.map(\.id) == [relaunch.id, activeLarge.id, smallOld.id])
+
+        let byStatus = ActivityResults(jobs, search: "", filter: .all, sortOrder: .status)
+        #expect(byStatus.jobs.map(\.id) == [activeLarge.id, relaunch.id, smallOld.id])
+
+        let bySize = ActivityResults(jobs, search: "", filter: .all, sortOrder: .largestFirst)
+        #expect(bySize.jobs.map(\.id) == [activeLarge.id, relaunch.id, smallOld.id])
+
+        // Search also matches live phase descriptions
+        let phaseMatch = ActivityResults(jobs, search: "Verifying blocks", filter: .all)
+        #expect(phaseMatch.jobs.map(\.id) == [activeLarge.id])
+    }
+
+    @Test("effectivePhaseLabel ignores stale phaseDescription when non-active or paused, and markAccountsUnavailable clears it")
+    func stalePhaseDescriptionClearedAndIgnoredWhenInactiveOrParked() async throws {
+        // Non-active / relaunch-normalized record with leftover phaseDescription must report its terminal state
+        let relaunchWithStalePhase = TransferJobRecord(
+            kind: .backupExport,
+            title: "Backup.atdlock",
+            state: .interrupted,
+            errorMessage: TransferStore.relaunchInterruptionMessage,
+            phaseDescription: "Encrypting backup"
+        )
+        #expect(relaunchWithStalePhase.effectivePhaseLabel == "Interrupted")
+
+        // Paused record with active phaseDescription reports Paused
+        let pausedWithPhase = TransferJobRecord(
+            kind: .backupExport,
+            title: "Paused.atdlock",
+            state: .paused,
+            phaseDescription: "Encrypting backup"
+        )
+        #expect(pausedWithPhase.effectivePhaseLabel == "Paused")
+
+        // markAccountsUnavailable clears phaseDescription and parks job as Interrupted
+        let queue = TransferQueue.inMemory()
+        let started = AsyncSignal()
+        let release = AsyncSignal()
+        let jobID = queue.enqueueAndRun(
+            kind: .backupExport,
+            title: "Space Backup",
+            requiredAccountDIDs: ["did:plc:alice"]
+        ) { report in
+            report(.running, 100, 1_000)
+            await started.signal()
+            await release.wait()
+            return nil
+        }
+        await started.wait()
+
+        queue.updatePhase("Encrypting backup", for: jobID)
+        #expect(queue.job(id: jobID)?.effectivePhaseLabel == "Encrypting backup")
+
+        let parking = Task { @MainActor in
+            await queue.markAccountsUnavailable(["did:plc:alice"])
+        }
+        await release.signal()
+        _ = await parking.value
+
+        let parked = try #require(queue.job(id: jobID))
+        #expect(parked.state == .interrupted)
+        #expect(parked.phaseDescription == nil)
+        #expect(parked.effectivePhaseLabel == "Interrupted")
+    }
 }

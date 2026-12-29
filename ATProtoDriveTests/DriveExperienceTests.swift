@@ -2099,4 +2099,442 @@ extension DriveExperienceTests {
         let contents = try FileManager.default.contentsOfDirectory(atPath: outDir.path)
         #expect(!contents.contains { $0.hasPrefix(".ATProtoDrive-promise-") })
     }
+
+    @Test func deepLinkRouteParsesAndRoundTripsBothSchemesWhileIgnoringOAuthAndShare() throws {
+        let folderID = UUID()
+        let itemID = UUID()
+        let accountDID = "did:plc:alice1234567890"
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: accountDID)
+
+        let revealRoute = DriveDeepLinkRoute.reveal(
+            target: DriveDeepLinkTarget(domainID: domainID, accountDID: accountDID),
+            folderID: folderID,
+            itemID: itemID,
+            section: "files"
+        )
+        let revealURL = try #require(revealRoute.url())
+        #expect(revealURL.scheme == "atprotodrive")
+        #expect(DriveDeepLinkRoute.parse(revealURL) == revealRoute)
+
+        let bundleRevealURL = try #require(revealRoute.url(scheme: DriveDeepLinkRoute.bundleScheme))
+        #expect(DriveDeepLinkRoute.parse(bundleRevealURL) == revealRoute)
+
+        // Path-based reveal fallback (`atprotodrive://reveal/<domain>/<itemUUID>`)
+        let pathRevealURL = try #require(URL(string: "atprotodrive://reveal/local-drive/\(itemID.uuidString.lowercased())"))
+        #expect(DriveDeepLinkRoute.parse(pathRevealURL) == .reveal(
+            target: DriveDeepLinkTarget(domainID: "local-drive"),
+            folderID: nil,
+            itemID: itemID,
+            section: nil
+        ))
+
+        // Conflicts with optional item parameter (from Finder custom action)
+        let conflictsRoute = DriveDeepLinkRoute.conflicts(
+            target: DriveDeepLinkTarget(domainID: domainID, accountDID: accountDID),
+            itemID: itemID
+        )
+        let conflictsURL = try #require(conflictsRoute.url())
+        #expect(DriveDeepLinkRoute.parse(conflictsURL) == conflictsRoute)
+
+        // Unlock, sync, reconnect, backups, activity, finder, settings
+        let unlockURL = try #require(URL(string: "atprotodrive://unlock?account=\(accountDID)"))
+        #expect(DriveDeepLinkRoute.parse(unlockURL) == .unlock(target: DriveDeepLinkTarget(accountDID: accountDID)))
+
+        let syncURL = try #require(URL(string: "atprotodrive://sync?domain=\(domainID)"))
+        #expect(DriveDeepLinkRoute.parse(syncURL) == .sync(target: DriveDeepLinkTarget(domainID: domainID)))
+
+        let reconnectURL = try #require(URL(string: "atprotodrive://reconnect?account=\(accountDID)"))
+        #expect(DriveDeepLinkRoute.parse(reconnectURL) == .reconnect(accountDID: accountDID))
+
+        let finderURL = try #require(URL(string: "atprotodrive://finder"))
+        #expect(DriveDeepLinkRoute.parse(finderURL) == .settings(tab: .finder, accountDID: nil))
+
+        let settingsAccountsURL = try #require(URL(string: "atprotodrive://settings/accounts?account=\(accountDID)"))
+        #expect(DriveDeepLinkRoute.parse(settingsAccountsURL) == .settings(tab: .accounts, accountDID: accountDID))
+
+        let backupsURL = try #require(URL(string: "atprotodrive://backups?account=\(accountDID)"))
+        #expect(DriveDeepLinkRoute.parse(backupsURL) == .backups(accountDID: accountDID))
+
+        let activityURL = try #require(URL(string: "atprotodrive://activity"))
+        #expect(DriveDeepLinkRoute.parse(activityURL) == .activity(accountDID: nil))
+
+        // OAuth callback and PR #111 share URLs must NOT be intercepted.
+        let oauthCallback = try #require(URL(string: "blue.catbird.atprotodrive:/callback?code=abc&state=xyz&iss=https://bsky.social"))
+        #expect(DriveDeepLinkRoute.parse(oauthCallback) == nil)
+        let shareURL = try #require(URL(string: "blue.catbird.atprotodrive://share?uri=at:space/did:plc:abc/type/key"))
+        #expect(DriveDeepLinkRoute.parse(shareURL) == nil)
+        let unknownURL = try #require(URL(string: "atprotodrive://nonexistent"))
+        #expect(DriveDeepLinkRoute.parse(unknownURL) == nil)
+        let foreignURL = try #require(URL(string: "https://example.com/reveal"))
+        #expect(DriveDeepLinkRoute.parse(foreignURL) == nil)
+    }
+
+    @Test func deepLinkResolverMapsDomainHashesAccountsAndTeams() {
+        let aliceDID = "did:plc:alice000000000000000001"
+        let bobDID = "did:plc:bob00000000000000000002"
+        let teamURI = "at:space/did:plc:group1/blue.catbird.drive.team/main"
+        let aliceDomain = DriveDomainDescriptor.domainRawID(forAccountDID: aliceDID)
+        let bobDomain = DriveDomainDescriptor.domainRawID(forAccountDID: bobDID)
+        let teamDomain = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: teamURI)
+        let teamRecord = DrivePersistedTeamDriveRecord(
+            spaceURI: teamURI,
+            groupDID: "did:plc:group1",
+            accountDID: aliceDID,
+            displayName: "Design Team"
+        )
+
+        #expect(DriveDeepLinkResolver.resolve(
+            DriveDeepLinkTarget(domainID: DriveDomainDescriptor.localDomainRawID),
+            accountDIDs: [aliceDID]
+        ) == .local)
+
+        #expect(DriveDeepLinkResolver.resolve(
+            DriveDeepLinkTarget(domainID: aliceDomain),
+            accountDIDs: [aliceDID]
+        ) == .account(did: aliceDID))
+
+        #expect(DriveDeepLinkResolver.resolve(
+            DriveDeepLinkTarget(domainID: bobDomain),
+            accountDIDs: [aliceDID],
+            reconnectAccountDIDs: [bobDID]
+        ) == .account(did: bobDID))
+
+        #expect(DriveDeepLinkResolver.resolve(
+            DriveDeepLinkTarget(domainID: teamDomain),
+            accountDIDs: [aliceDID],
+            enabledTeamDrives: [teamRecord]
+        ) == .team(accountDID: aliceDID, spaceURI: teamURI))
+
+        #expect(DriveDeepLinkResolver.resolve(
+            DriveDeepLinkTarget(domainID: "account-unknown"),
+            accountDIDs: [aliceDID]
+        ) == .unresolved)
+
+        #expect(DriveDeepLinkResolver.resolve(
+            DriveDeepLinkTarget(),
+            accountDIDs: [aliceDID],
+            fallbackConflictDID: aliceDID,
+            defaultToLocalWhenEmpty: false
+        ) == .account(did: aliceDID))
+    }
+
+    @Test func commandEligibilityEnforcesFinderIdiomsAndGuards() {
+        let mountedFile = DriveCommandEligibility.evaluate(
+            loaded: true, readOnly: false, inTrash: false, canAdd: true, canDelete: true,
+            hasModalOperation: false, selectionCount: 1, singleItemIsFolder: false,
+            singleItemIsArchive: false, canInlineRenameSingle: true, isMountedInFinder: true,
+            canPasteFromPasteboard: true
+        )
+        #expect(mountedFile.canNewFolder)
+        #expect(mountedFile.canNewFolderWithSelection)
+        #expect(mountedFile.canNewTextDocument)
+        #expect(mountedFile.canOpenWithDefaultApp)
+        #expect(mountedFile.canQuickLook)
+        #expect(mountedFile.canRevealInFinder)
+        #expect(mountedFile.revealInFinderTitle == "Reveal in Finder")
+        #expect(mountedFile.canGetInfo)
+        #expect(mountedFile.canRename)
+        #expect(mountedFile.canDuplicate)
+        #expect(mountedFile.canCopyPath)
+        #expect(mountedFile.canCopyLink)
+        #expect(mountedFile.canMoveToTrash)
+        #expect(mountedFile.moveToTrashTitle == "Move to Trash")
+        #expect(mountedFile.canPaste)
+
+        let unmountedEmpty = DriveCommandEligibility.evaluate(
+            loaded: true, readOnly: false, inTrash: false, canAdd: true, canDelete: true,
+            hasModalOperation: false, selectionCount: 0, singleItemIsFolder: false,
+            singleItemIsArchive: false, canInlineRenameSingle: false, isMountedInFinder: false,
+            canPasteFromPasteboard: false
+        )
+        #expect(unmountedEmpty.canGetInfo)
+        #expect(unmountedEmpty.canCopyPath)
+        #expect(!unmountedEmpty.canRevealInFinder)
+        #expect(unmountedEmpty.revealInFinderTitle == "Save to Finder…")
+        #expect(!unmountedEmpty.canOpenWithDefaultApp)
+        #expect(!unmountedEmpty.canMoveToTrash)
+
+        let trashSelected = DriveCommandEligibility.evaluate(
+            loaded: true, readOnly: false, inTrash: true, canAdd: false, canDelete: true,
+            hasModalOperation: false, selectionCount: 1, singleItemIsFolder: false,
+            singleItemIsArchive: false, canInlineRenameSingle: false, isMountedInFinder: true,
+            canPasteFromPasteboard: false
+        )
+        #expect(!trashSelected.canNewFolder)
+        #expect(!trashSelected.canDuplicate)
+        #expect(!trashSelected.canCopyLink)
+        #expect(trashSelected.canMoveToTrash)
+        #expect(trashSelected.moveToTrashTitle == "Delete Permanently…")
+
+        let readOnlyArchive = DriveCommandEligibility.evaluate(
+            loaded: true, readOnly: true, inTrash: false, canAdd: false, canDelete: false,
+            hasModalOperation: false, selectionCount: 1, singleItemIsFolder: false,
+            singleItemIsArchive: true, canInlineRenameSingle: false, isMountedInFinder: false,
+            canPasteFromPasteboard: false
+        )
+        #expect(!readOnlyArchive.canOpenWithDefaultApp)
+        #expect(!readOnlyArchive.canMoveToTrash)
+        #expect(!readOnlyArchive.canDuplicate)
+        #expect(readOnlyArchive.canRevealInFinder)
+    }
+
+    @Test func dropValidationRejectsSelfDescendantCyclesTrashedAndNoOpMoves() throws {
+        var catalog = DriveCatalog()
+        let parent = try catalog.createFolder(named: "Design", parent: nil)
+        let child = try catalog.createFolder(named: "Sketches", parent: parent)
+        let sibling = try catalog.createFolder(named: "Receipts", parent: nil)
+        let trashed = try catalog.createFolder(named: "Old", parent: nil)
+        try catalog.trash([trashed])
+        let file = DriveItem(parent: parent, name: "brief.txt", kind: .file, date: Date())
+        try catalog.insert(file)
+
+        // Reject self-drop and dropping a folder into its own descendant
+        #expect(!DriveDropValidation.canMove([parent], into: parent, in: catalog))
+        #expect(!DriveDropValidation.canMove([parent], into: child, in: catalog))
+        // Reject dropping into a trashed folder or dropping a trashed item
+        #expect(!DriveDropValidation.canMove([file.id], into: trashed, in: catalog))
+        #expect(!DriveDropValidation.canMove([trashed], into: sibling, in: catalog))
+        // Reject no-op drop onto current parent
+        #expect(!DriveDropValidation.canMove([file.id], into: parent, in: catalog))
+        #expect(!DriveDropValidation.canMove([parent], into: nil, in: catalog))
+        // Accept valid moves (to sibling folder, subfolder, and drive root)
+        #expect(DriveDropValidation.canMove([file.id], into: child, in: catalog))
+        #expect(DriveDropValidation.canMove([file.id], into: sibling, in: catalog))
+        #expect(DriveDropValidation.canMove([file.id], into: nil, in: catalog))
+        #expect(DriveDropValidation.canMove([child], into: sibling, in: catalog))
+    }
+
+    @Test func windowChromeTitleAndInspectorPrivacyResolveAccurately() {
+        let rootChrome = DriveWindowChromeTitle.resolve(
+            location: "On My Mac · Sample",
+            baseSubtitle: "Temporary library",
+            sectionTitle: nil,
+            folderName: nil,
+            ancestorNames: []
+        )
+        #expect(rootChrome.title == "On My Mac · Sample")
+        #expect(rootChrome.subtitle == "Temporary library")
+
+        let nestedChrome = DriveWindowChromeTitle.resolve(
+            location: "My Drive",
+            baseSubtitle: "alice.bsky.social",
+            sectionTitle: nil,
+            folderName: "Sketches",
+            ancestorNames: ["Design"]
+        )
+        #expect(nestedChrome.title == "Sketches")
+        #expect(nestedChrome.subtitle == "My Drive › Design")
+
+        let starredChrome = DriveWindowChromeTitle.resolve(
+            location: "On My Mac",
+            baseSubtitle: "Local files",
+            sectionTitle: "Starred",
+            folderName: nil,
+            ancestorNames: []
+        )
+        #expect(starredChrome.title == "On My Mac")
+        #expect(starredChrome.subtitle == "Local files · Starred")
+
+        // Local On My Mac files must never show orange "Server-readable (unencrypted)"
+        #expect(DriveInspectorPrivacyStatus.resolve(
+            isLocalLibrary: true,
+            isReadOnlyLegacyShare: false,
+            sharedMountEncrypted: nil,
+            driveIsEncrypted: false
+        ) == .localOnly)
+
+        #expect(DriveInspectorPrivacyStatus.resolve(
+            isLocalLibrary: false,
+            isReadOnlyLegacyShare: false,
+            sharedMountEncrypted: nil,
+            driveIsEncrypted: true
+        ) == .encrypted)
+
+        #expect(DriveInspectorPrivacyStatus.resolve(
+            isLocalLibrary: false,
+            isReadOnlyLegacyShare: true,
+            sharedMountEncrypted: nil,
+            driveIsEncrypted: true
+        ) == .serverReadable)
+    }
+
+    @MainActor @Test func scopedPendingDriveActionRejectsCrossDriveHijackAndPreservesWindowReuseRules() {
+        let aliceDID = "did:plc:alice000000000000000001"
+        let bobDID = "did:plc:bob00000000000000000002"
+        let teamURI = "at:space/did:plc:group1/blue.catbird.drive.team/main"
+        let itemID = UUID()
+
+        let session = BrowserSession(selectedSource: .global(.localDrive))
+        let aliceAction = BrowserSession.DrivePendingAction(
+            targetSource: .account(did: aliceDID, destination: .drive),
+            kind: .openConflicts(itemID: itemID)
+        )
+        session.requestDriveAction(aliceAction)
+
+        // Outgoing On My Mac or another account / read-only workspace must NOT hijack Alice's action.
+        #expect(session.consumePendingDriveAction(matchingAccountDID: nil, readOnly: false, teamSpaceURI: nil) == nil)
+        #expect(session.consumePendingDriveAction(matchingAccountDID: bobDID, readOnly: false, teamSpaceURI: nil) == nil)
+        #expect(session.consumePendingDriveAction(matchingAccountDID: aliceDID, readOnly: true, teamSpaceURI: nil) == nil)
+        #expect(session.consumePendingDriveAction(matchingAccountDID: aliceDID, readOnly: false, teamSpaceURI: teamURI) == nil)
+        #expect(session.pendingDriveAction == aliceAction)
+
+        // Matching Alice My Drive workspace consumes it once.
+        #expect(session.consumePendingDriveAction(matchingAccountDID: aliceDID, readOnly: false, teamSpaceURI: nil) == aliceAction)
+        #expect(session.pendingDriveAction == nil)
+
+        // Team Drive actions only match exact teamSpaceURI.
+        let teamAction = BrowserSession.DrivePendingAction(
+            targetSource: .account(did: aliceDID, destination: .teamDrives),
+            teamSpaceURI: teamURI,
+            kind: .focusUnlock
+        )
+        session.requestDriveAction(teamAction)
+        #expect(session.consumePendingDriveAction(matchingAccountDID: aliceDID, readOnly: false, teamSpaceURI: nil) == nil)
+        #expect(session.consumePendingDriveAction(matchingAccountDID: aliceDID, readOnly: false, teamSpaceURI: "at:space/other") == nil)
+        #expect(session.consumePendingDriveAction(matchingAccountDID: aliceDID, readOnly: false, teamSpaceURI: teamURI) == teamAction)
+
+        // Local reveal actions match local workspace and preserve requested section.
+        let localStarredReveal = BrowserSession.DrivePendingAction(
+            targetSource: .global(.localStarred),
+            kind: .revealItem(itemID, preferredSection: .starred)
+        )
+        #expect(localStarredReveal.matchesWorkspace(accountDID: nil, readOnly: false, teamSpaceURI: nil))
+        #expect(!localStarredReveal.matchesWorkspace(accountDID: aliceDID, readOnly: false, teamSpaceURI: nil))
+
+        // Main window reuse matches visible OR minimized windows, while excluding Settings windows.
+        #expect(DriveAppCoordinator.shouldReuseMainWindow(canBecomeMain: true, isVisible: true, isMiniaturized: false, identifier: "main"))
+        #expect(DriveAppCoordinator.shouldReuseMainWindow(canBecomeMain: true, isVisible: false, isMiniaturized: true, identifier: "main"))
+        #expect(!DriveAppCoordinator.shouldReuseMainWindow(canBecomeMain: true, isVisible: false, isMiniaturized: false, identifier: "main"))
+        #expect(!DriveAppCoordinator.shouldReuseMainWindow(canBecomeMain: true, isVisible: true, isMiniaturized: false, identifier: "com_apple_SwiftUI_Settings_window"))
+        #expect(!DriveAppCoordinator.shouldReuseMainWindow(canBecomeMain: false, isVisible: true, isMiniaturized: false, identifier: nil))
+    }
+
+    @MainActor @Test func windowRepresentedURLAnchorClearsOnDetachWithoutClobberingNextDrive() {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+
+        let firstURL = URL(fileURLWithPath: "/tmp/ATD-Drive-A", isDirectory: true)
+        let secondURL = URL(fileURLWithPath: "/tmp/ATD-Drive-B", isDirectory: true)
+
+        let firstAnchor = DriveWindowAnchorNSView()
+        firstAnchor.desiredURL = firstURL
+        window.contentView?.addSubview(firstAnchor)
+        #expect(window.representedURL == firstURL)
+
+        // Detaching from window clears representedURL before SwiftUI dismantle runs.
+        firstAnchor.removeFromSuperview()
+        #expect(window.representedURL == nil)
+
+        // Switching directly to a second mounted drive must not be clobbered by firstAnchor's dismantle.
+        let secondAnchor = DriveWindowAnchorNSView()
+        secondAnchor.desiredURL = firstURL
+        window.contentView?.addSubview(secondAnchor)
+        #expect(window.representedURL == firstURL)
+        window.representedURL = secondURL
+        secondAnchor.removeFromSuperview()
+        secondAnchor.clearFromWindow()
+        #expect(window.representedURL == secondURL)
+    }
+
+    @Test func sharedDriveDeepLinkBuildersRoundTripThroughAppRouter() throws {
+        let accountDID = "did:plc:alice000000000000000001"
+        let accountDomain = DriveDomainDescriptor.domainRawID(forAccountDID: accountDID)
+        let teamURI = "at:space/did:plc:group1/blue.catbird.drive.team/main"
+        let teamDomain = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: teamURI)
+        let folderID = UUID()
+        let itemID = UUID()
+
+        #expect(DriveDeepLinkRoute.parse(DriveDeepLink.openURL()) == .open)
+
+        let revealPersonal = DriveDeepLink.revealURL(
+            domainID: accountDomain,
+            accountDID: accountDID,
+            folderID: folderID,
+            itemID: itemID,
+            section: "files"
+        )
+        #expect(DriveDeepLinkRoute.parse(revealPersonal) == .reveal(
+            target: DriveDeepLinkTarget(domainID: accountDomain, accountDID: accountDID),
+            folderID: folderID,
+            itemID: itemID,
+            section: "files"
+        ))
+
+        let revealTeam = DriveDeepLink.revealURL(
+            domainID: teamDomain,
+            accountDID: accountDID,
+            teamSpaceURI: teamURI,
+            folderID: nil,
+            itemID: itemID,
+            section: "trash"
+        )
+        #expect(DriveDeepLinkRoute.parse(revealTeam) == .reveal(
+            target: DriveDeepLinkTarget(domainID: teamDomain, accountDID: accountDID, teamSpaceURI: teamURI),
+            folderID: nil,
+            itemID: itemID,
+            section: "trash"
+        ))
+
+        let conflictsURL = DriveDeepLink.conflictsURL(
+            domainID: accountDomain,
+            accountDID: accountDID,
+            itemID: itemID
+        )
+        #expect(DriveDeepLinkRoute.parse(conflictsURL) == .conflicts(
+            target: DriveDeepLinkTarget(domainID: accountDomain, accountDID: accountDID),
+            itemID: itemID
+        ))
+
+        let unlockURL = DriveDeepLink.unlockURL(
+            domainID: teamDomain,
+            accountDID: accountDID,
+            teamSpaceURI: teamURI
+        )
+        #expect(DriveDeepLinkRoute.parse(unlockURL) == .unlock(
+            target: DriveDeepLinkTarget(domainID: teamDomain, accountDID: accountDID, teamSpaceURI: teamURI)
+        ))
+
+        let syncURL = DriveDeepLink.syncURL(
+            domainID: accountDomain,
+            accountDID: accountDID
+        )
+        #expect(DriveDeepLinkRoute.parse(syncURL) == .sync(
+            target: DriveDeepLinkTarget(domainID: accountDomain, accountDID: accountDID)
+        ))
+
+        let reconnectURL = DriveDeepLink.reconnectURL(accountDID: accountDID)
+        #expect(DriveDeepLinkRoute.parse(reconnectURL) == .reconnect(accountDID: accountDID))
+
+        #expect(DriveDeepLinkRoute.parse(DriveDeepLink.settingsURL()) == .settings(tab: .general, accountDID: nil))
+        #expect(DriveDeepLinkRoute.parse(DriveDeepLink.settingsURL(tab: "general")) == .settings(tab: .general, accountDID: nil))
+        #expect(DriveDeepLinkRoute.parse(DriveDeepLink.settingsURL(tab: "finder")) == .settings(tab: .finder, accountDID: nil))
+        #expect(DriveDeepLinkRoute.parse(DriveDeepLink.settingsURL(tab: "accounts")) == .settings(tab: .accounts, accountDID: nil))
+
+        // Verify DriveFinderController.deepLinkURL outputs also parse identically.
+        let controllerSettings = try #require(DriveFinderController.deepLinkURL(action: "settings", path: "finder"))
+        #expect(DriveDeepLinkRoute.parse(controllerSettings) == .settings(tab: .finder, accountDID: nil))
+
+        let controllerConflicts = try #require(DriveFinderController.deepLinkURL(
+            action: "conflicts",
+            domainID: accountDomain,
+            accountDID: accountDID,
+            itemID: itemID
+        ))
+        #expect(DriveDeepLinkRoute.parse(controllerConflicts) == .conflicts(
+            target: DriveDeepLinkTarget(domainID: accountDomain, accountDID: accountDID),
+            itemID: itemID
+        ))
+
+        let controllerReconnect = try #require(DriveFinderController.deepLinkURL(
+            action: "reconnect",
+            accountDID: accountDID
+        ))
+        #expect(DriveDeepLinkRoute.parse(controllerReconnect) == .reconnect(accountDID: accountDID))
+    }
 }

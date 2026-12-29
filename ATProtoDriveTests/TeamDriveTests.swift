@@ -323,6 +323,52 @@ struct TeamDriveTests {
         #expect(!controller.isUserEnabled(forTeamSpaceURI: Self.spaceURI))
         #expect(controller.domainID(forTeamSpaceURI: Self.spaceURI) == DriveDomainDescriptor.domainRawID(forTeamSpaceURI: Self.spaceURI))
     }
+
+    @Test("TeamDrivesModel normalizes HTTPS group hosts, default drive names, and detailed role validation")
+    func teamDriveHostNormalizationDefaultNamesAndRoleValidation() {
+        #expect(TeamDrivesModel.normalizedGroupHostURL(from: "https://groups.tidder.online")?.absoluteString == "https://groups.tidder.online")
+        #expect(TeamDrivesModel.normalizedGroupHostURL(from: "groups.tidder.online")?.absoluteString == "https://groups.tidder.online")
+        #expect(TeamDrivesModel.normalizedGroupHostURL(from: "http://groups.tidder.online") == nil)
+        #expect(TeamDrivesModel.normalizedGroupHostURL(from: "   ") == nil)
+
+        #expect(TeamDriveDiscoveryParser.defaultDriveName(forSkey: "design-docs") == "Team Drive · design-docs")
+        let uuidKey = "12345678-1234-1234-1234-1234567890ab"
+        #expect(TeamDriveDiscoveryParser.defaultDriveName(forSkey: uuidKey) == "Team Drive · 12345678")
+
+        #expect(TeamDriveRoleGrantDraft.validationError(for: TeamDriveRoleGrantDraft.defaultDrafts) == nil)
+        #expect(TeamDriveRoleGrantDraft.validationError(for: [])?.contains("at least one") == true)
+        #expect(TeamDriveRoleGrantDraft.validationError(for: [TeamDriveRoleGrantDraft(role: " ", read: true, write: false)])?.contains("role name") == true)
+        #expect(TeamDriveRoleGrantDraft.validationError(for: [
+            TeamDriveRoleGrantDraft(role: "member", read: true, write: true),
+            TeamDriveRoleGrantDraft(role: "member", read: true, write: false),
+        ])?.contains("Duplicate") == true)
+        #expect(TeamDriveRoleGrantDraft.validationError(for: [TeamDriveRoleGrantDraft(role: "guest", read: false, write: false)])?.contains("Read, Write") == true)
+    }
+
+    @Test("TeamDriveFinderReadiness maps controller and sync health states cleanly")
+    func teamDriveFinderReadinessStates() {
+        let baseStatus = DriveDomainSyncStatus(
+            domainID: "team-test",
+            accountDID: Self.accountDID,
+            displayName: "Team Drive",
+            state: .upToDate,
+            pendingChangesCount: 0
+        )
+
+        #expect(TeamDriveFinderReadiness.evaluate(isControllerDisabled: true, isMounted: true, isBusy: false, syncStatus: baseStatus) == .unavailable)
+        #expect(TeamDriveFinderReadiness.evaluate(isControllerDisabled: false, isMounted: false, isBusy: true, syncStatus: nil) == .mounting)
+        #expect(TeamDriveFinderReadiness.evaluate(isControllerDisabled: false, isMounted: false, isBusy: false, syncStatus: nil) == .notMounted)
+        #expect(TeamDriveFinderReadiness.evaluate(isControllerDisabled: false, isMounted: true, isBusy: false, syncStatus: baseStatus) == .mountedUpToDate)
+
+        var locked = baseStatus
+        locked.state = .vaultLocked
+        #expect(TeamDriveFinderReadiness.evaluate(isControllerDisabled: false, isMounted: true, isBusy: false, syncStatus: locked) == .vaultLocked)
+
+        var pending = baseStatus
+        pending.state = .pendingUpload
+        pending.pendingChangesCount = 3
+        #expect(TeamDriveFinderReadiness.evaluate(isControllerDisabled: false, isMounted: true, isBusy: false, syncStatus: pending) == .pendingUpload(3))
+    }
 }
 
 private actor TeamDriveTestCalls: DriveV3Calls {
