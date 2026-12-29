@@ -133,17 +133,15 @@ public enum DriveSidebarProjection {
         // Opened & Recent section (Developer Tools only)
         if showDeveloperTools {
             var seenDIDs = Set<String>()
-            for repo in openedRepositories {
-                if seenDIDs.insert(repo.did).inserted {
-                    let title = (repo.handle?.isEmpty == false) ? repo.handle! : repo.did
-                    result.append(DriveSidebarRow(
-                        source: .openedPublicRepository(did: repo.did),
-                        title: title,
-                        subtitle: repo.did,
-                        symbolName: "externaldrive.connected.to.line.below",
-                        section: .openedAndRecent
-                    ))
-                }
+            for repo in openedRepositories where seenDIDs.insert(repo.did).inserted {
+                let title = (repo.handle?.isEmpty == false) ? repo.handle! : repo.did
+                result.append(DriveSidebarRow(
+                    source: .openedPublicRepository(did: repo.did),
+                    title: title,
+                    subtitle: repo.did,
+                    symbolName: "externaldrive.connected.to.line.below",
+                    section: .openedAndRecent
+                ))
             }
         }
 
