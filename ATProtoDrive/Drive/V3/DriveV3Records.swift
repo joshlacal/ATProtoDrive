@@ -27,6 +27,7 @@ struct DriveV3Item: Codable, Hashable, Identifiable, Sendable {
     var starred: Bool
     var trashedAt: Date?
     var versions: [DriveV3Version]
+    var sharedMount: DriveSharedMount? = nil
 }
 
 enum DriveV3Entry: Codable, Equatable, Sendable {
@@ -221,11 +222,13 @@ enum DriveV3Codec {
 
     static func headKey(_ sequence: Int) -> String { String(format: "%012ld", sequence) }
 
-    /// Covers every item, so a server can't quietly leave one out.
-    static func stateDigest(_ hashes: [String: Data]) -> Data {
+    /// Covers every item (and any `pin` / `folderKey` records when present), so a server can't quietly leave one out.
+    static func stateDigest(_ hashes: [String: Data], extra: [String: Data] = [:]) -> Data {
+        var combined = hashes
+        for (key, hash) in extra { combined[key] = hash }
         var hasher = SHA256()
         hasher.update(data: Data("blue.catbird.drive.v3|state".utf8))
-        for (key, hash) in hashes.sorted(by: { $0.key < $1.key }) {
+        for (key, hash) in combined.sorted(by: { $0.key < $1.key }) {
             hasher.update(data: Data(key.utf8))
             hasher.update(data: hash)
         }
@@ -309,6 +312,7 @@ enum DriveV3Codec {
         let starred: Bool
         let trashedAt: Milliseconds?
         let versions: [Version]
+        let sharedMount: DriveSharedMount?
 
         init(_ item: DriveV3Item) {
             id = item.id
@@ -322,6 +326,7 @@ enum DriveV3Codec {
             versions = item.versions.map {
                 Version(id: $0.id, date: Milliseconds(date: $0.date), size: $0.size, content: $0.content)
             }
+            sharedMount = item.sharedMount
         }
 
         var item: DriveV3Item {
@@ -330,7 +335,8 @@ enum DriveV3Codec {
                 starred: starred, trashedAt: trashedAt?.date,
                 versions: versions.map {
                     DriveV3Version(id: $0.id, date: $0.date.date, size: $0.size, content: $0.content)
-                }
+                },
+                sharedMount: sharedMount
             )
         }
     }

@@ -411,6 +411,8 @@ struct CreateTeamDriveSheet: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
+            Divider()
+
             Form {
                 if !model.groups.isEmpty {
                     Picker("Atmosphere Group", selection: $selectedGroupDID) {
@@ -431,7 +433,9 @@ struct CreateTeamDriveSheet: View {
                     .font(.body.monospaced())
                 Toggle("Unlisted Space", isOn: $unlisted)
             }
-            .formStyle(.grouped)
+            .formStyle(.columns)
+
+            Divider()
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack {

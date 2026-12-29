@@ -128,6 +128,40 @@ public final class PublicRepositoryStore {
         return row
     }
 
+    /// Resolves a cross-referenced `at://` record URI (same-repo or external public repo)
+    /// for inline inspection inside the right-hand inspector stack.
+    func referencedRecord(uri: String, cid: String? = nil) async throws -> (row: RecordRow, locator: RecordLocator, repository: ResolvedRepository) {
+        guard let parsed = ParsedATURI.parse(uri) else {
+            throw BrowserFailure.notFound(resource: uri)
+        }
+
+        let targetRepository: ResolvedRepository
+        if let current = state.snapshot?.repository,
+           current.did == parsed.authority || current.handle == parsed.authority {
+            targetRepository = current
+        } else {
+            targetRepository = try await service.resolve(target: .publicIdentifier(parsed.authority))
+        }
+
+        try Task.checkCancellation()
+        let row = try await service.getRecord(
+            in: targetRepository,
+            collection: parsed.collection,
+            rkey: parsed.rkey,
+            cid: cid?.isEmpty == true ? nil : cid
+        )
+        try Task.checkCancellation()
+
+        let locator = RecordLocator(
+            scope: targetRepository.scope,
+            uri: row.uri,
+            collection: row.collection,
+            rkey: row.rkey,
+            cid: row.cid
+        )
+        return (row, locator, targetRepository)
+    }
+
     public func blobStore(for scope: RepositoryScope? = nil) -> BlobInventoryStore? {
         guard let repository = state.snapshot?.repository,
               scope == nil || scope == repository.scope else { return nil }
