@@ -10,36 +10,8 @@ struct DriveComparisonCanvas: View {
     @Bindable var model: DriveBrowser
     var onClose: () -> Void
 
-    // Version History state
-    @State private var selectedVersionIndex: Int = 0
+    @State private var session = DriveComparisonSession()
     @FocusState private var scrubberFocused: Bool
-
-    // Finder Update state
-    @State private var finderSelected: Set<UUID> = []
-    @State private var finderFilter = ""
-    @State private var activeFinderRowID: UUID?
-
-    // Offline Conflict state
-    @State private var resolutions: [UUID: DriveConflictResolution] = [:]
-    @State private var activeConflictID: UUID?
-
-    // Server Rollback Repair state
-    @State private var rollbackSelected: Set<UUID> = []
-    @State private var rollbackFilter = ""
-    @State private var activeRollbackID: UUID?
-    @State private var rollbackServerCatalog: DriveCatalog?
-
-    private enum RollbackRowKind: String {
-        case missing
-        case outdated
-        case lost
-    }
-
-    private struct RollbackRow: Identifiable {
-        let item: DriveItem
-        let kind: RollbackRowKind
-        var id: UUID { item.id }
-    }
 
     private enum ModeTab: String, CaseIterable, Identifiable {
         case versionHistory = "Version History"
@@ -95,34 +67,22 @@ struct DriveComparisonCanvas: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
-        .onAppear { seedState() }
-        .onChange(of: mode.id) { seedState() }
-        .onExitCommand { onClose() }
-    }
-
-    private func seedState() {
-        switch mode {
-        case .versionHistory(let item):
-            let count = item.versions.count
-            selectedVersionIndex = count >= 2 ? count - 2 : max(0, count - 1)
-            scrubberFocused = true
-        case .finderUpdate(let plan):
-            finderSelected = plan.additions
-            finderFilter = ""
-            activeFinderRowID = plan.rows.first(where: { $0.action == .version })?.id ?? plan.rows.first?.id
-        case .offlineConflicts(let conflicts):
-            var defaults = [UUID: DriveConflictResolution]()
-            for record in conflicts {
-                defaults[record.id] = .keepBoth
+        .onAppear {
+            session.configureIfNeeded(for: mode)
+            if case .versionHistory = mode {
+                scrubberFocused = true
             }
-            resolutions = defaults
-            activeConflictID = conflicts.first?.id
-        case .serverRollback(let plan):
-            rollbackSelected = plan.selectableIDs
-            rollbackFilter = ""
-            activeRollbackID = plan.missing.first?.id ?? plan.outdated.first?.id ?? plan.lost.first?.id
-            rollbackServerCatalog = try? plan.server.catalog()
         }
+        .onChange(of: mode.id) {
+            session.configure(for: mode)
+            if case .versionHistory = mode {
+                scrubberFocused = true
+            }
+        }
+        .onDisappear {
+            session.reset()
+        }
+        .onExitCommand { onClose() }
     }
 
     // MARK: - Top Breadcrumb & Mode Bar
@@ -176,26 +136,26 @@ struct DriveComparisonCanvas: View {
         switch mode {
         case .versionHistory(let item):
             return [location] + model.catalog.ancestors(of: item).map(\.name) + [item.name]
-        case .finderUpdate(let plan):
+        case .finderUpdate:
             var parts = [location]
             if let folderID = model.query.folder, let folder = model.catalog.items[folderID] {
                 parts += model.catalog.ancestors(of: folder).map(\.name) + [folder.name]
             }
-            if let row = activeFinderRow(in: plan) {
+            if let row = session.activeFinderRow {
                 parts.append(row.item.name)
             } else {
                 parts.append("Update from Finder")
             }
             return parts
-        case .offlineConflicts(let conflicts):
+        case .offlineConflicts:
             var parts = [location, "Offline Conflicts"]
-            if let record = activeConflictRecord(in: conflicts) {
+            if let record = session.activeConflictRecord {
                 parts.append(record.relativePath.isEmpty ? record.displayName : record.relativePath)
             }
             return parts
-        case .serverRollback(let plan):
+        case .serverRollback:
             var parts = [location, "Server Repair"]
-            if let row = activeRollbackRow(in: plan) {
+            if let row = session.activeRollbackRow {
                 parts.append(row.item.name)
             }
             return parts
@@ -267,7 +227,7 @@ struct DriveComparisonCanvas: View {
         switch mode {
         case .versionHistory(let item):
             let versions = item.versions
-            let clamped = min(max(0, selectedVersionIndex), max(0, versions.count - 1))
+            let clamped = session.committedVersionIndex(count: versions.count)
             let selectedVersion = versions.isEmpty ? nil : versions[clamped]
             let isCurrent = selectedVersion?.id == item.current?.id
 
@@ -294,18 +254,17 @@ struct DriveComparisonCanvas: View {
             }
 
         case .finderUpdate(let plan):
-            let selectable = plan.selectable
-            if selectable.isEmpty {
+            if session.finderSelectable.isEmpty {
                 Button("Done") { onClose() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
             } else {
                 Button("Apply Changes") {
-                    model.applyFinderUpdate(plan, selected: finderSelected)
+                    model.applyFinderUpdate(plan, selected: session.finderSelected)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(finderSelected.isEmpty || model.busy != nil)
+                .disabled(session.finderSelected.isEmpty || model.busy != nil)
             }
 
         case .offlineConflicts(let conflicts):
@@ -319,7 +278,7 @@ struct DriveComparisonCanvas: View {
 
             if !conflicts.isEmpty {
                 Button("Resolve Sync") {
-                    model.resolveOfflineConflicts(resolutions)
+                    model.resolveOfflineConflicts(session.resolutions)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -329,11 +288,11 @@ struct DriveComparisonCanvas: View {
         case .serverRollback(let plan):
             if plan.comparesFiles {
                 Button("Repair Selected from This Mac") {
-                    model.repair(selectedIDs: rollbackSelected)
+                    model.repair(selectedIDs: session.rollbackSelected)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
-                .disabled(model.busy != nil || (rollbackSelected.isEmpty && !plan.selectableIDs.isEmpty))
+                .disabled(model.busy != nil || (session.rollbackSelected.isEmpty && !session.rollbackSelectableIDs.isEmpty))
                 .help("Restore the checked items from this Mac to your server")
             } else {
                 Button("Open the Server's Copy") {
@@ -364,32 +323,21 @@ struct DriveComparisonCanvas: View {
                                    description: Text("This file has no recorded revisions yet."))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            let clamped = min(max(0, selectedVersionIndex), versions.count - 1)
+            let clamped = session.committedVersionIndex(count: versions.count)
             let selected = versions[clamped]
             let current = item.current ?? selected
 
             RevisionScrubberBar(
                 versions: versions,
-                selectedIndex: Binding(
-                    get: { clamped },
-                    set: { selectedVersionIndex = $0 }
-                )
+                session: session
             )
             .focusable()
             .focused($scrubberFocused)
             .onKeyPress(.leftArrow) {
-                if selectedVersionIndex > 0 {
-                    selectedVersionIndex -= 1
-                    return .handled
-                }
-                return .ignored
+                session.stepVersion(by: -1, count: versions.count) ? .handled : .ignored
             }
             .onKeyPress(.rightArrow) {
-                if selectedVersionIndex < versions.count - 1 {
-                    selectedVersionIndex += 1
-                    return .handled
-                }
-                return .ignored
+                session.stepVersion(by: 1, count: versions.count) ? .handled : .ignored
             }
             .onKeyPress(.return) {
                 if selected.id != current.id && !model.readOnly && model.busy == nil {
@@ -407,8 +355,9 @@ struct DriveComparisonCanvas: View {
             let rightLabel = "Current (v\(versions.count))"
 
             SideBySideDiffPane(
+                session: session,
                 model: model,
-                target: ComparisonTarget(
+                target: DriveComparisonTarget(
                     id: "\(item.id.uuidString)-\(selected.id.uuidString)-\(current.id.uuidString)",
                     fileName: item.name,
                     fileExtension: item.fileExtension,
@@ -418,9 +367,11 @@ struct DriveComparisonCanvas: View {
                     leftTitle: leftLabel,
                     leftVersion: selected,
                     leftReadable: model.storage,
+                    leftStorageIdentity: .primaryStorage,
                     rightTitle: rightLabel,
                     rightVersion: current,
-                    rightReadable: model.storage
+                    rightReadable: model.storage,
+                    rightStorageIdentity: .primaryStorage
                 )
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -444,19 +395,6 @@ struct DriveComparisonCanvas: View {
 
     // MARK: - Mode 2: Finder Update Review
 
-    private func activeFinderRow(in plan: DriveFinderUpdate) -> DriveFinderUpdate.Row? {
-        if let activeFinderRowID, let found = plan.rows.first(where: { $0.id == activeFinderRowID }) {
-            return found
-        }
-        return plan.rows.first
-    }
-
-    private func visibleFinderRows(in plan: DriveFinderUpdate) -> [DriveFinderUpdate.Row] {
-        let term = finderFilter.trimmingCharacters(in: .whitespacesAndNewlines)
-        if term.isEmpty { return plan.rows }
-        return plan.rows.filter { plan.path(of: $0).localizedCaseInsensitiveContains(term) }
-    }
-
     @ViewBuilder
     private func finderUpdateBody(_ plan: DriveFinderUpdate) -> some View {
         if plan.rows.isEmpty {
@@ -464,9 +402,11 @@ struct DriveComparisonCanvas: View {
                                    description: Text("All selected Finder items already match this folder."))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            let visible = visibleFinderRows(in: plan)
-            let additions = plan.additions
-            let selectable = plan.selectable
+            let visible = session.visibleFinderRows
+            let additions = session.finderAdditions
+            let selectable = session.finderSelectable
+            let activeRow = session.activeFinderRow
+            let activeRowID = activeRow?.id
 
             HStack(spacing: 0) {
                 // Slim non-alternating manifest rail
@@ -486,15 +426,15 @@ struct DriveComparisonCanvas: View {
                                 .font(.caption)
                                 .foregroundStyle(.orange)
                         }
-                        TextField("Filter by path", text: $finderFilter)
+                        TextField("Filter by path", text: $session.finderFilter)
                             .textFieldStyle(.roundedBorder)
                             .controlSize(.small)
                         HStack(spacing: 6) {
-                            Button("All") { finderSelected = selectable }
-                            Button("Only New") { finderSelected = additions }
-                            Button("None") { finderSelected.removeAll() }
+                            Button("All") { session.finderSelected = selectable }
+                            Button("Only New") { session.finderSelected = additions }
+                            Button("None") { session.finderSelected.removeAll() }
                             Spacer()
-                            Text("\(finderSelected.count) selected")
+                            Text("\(session.finderSelected.count) selected")
                                 .font(.caption)
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
@@ -509,14 +449,14 @@ struct DriveComparisonCanvas: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(visible) { row in
-                                finderManifestRow(row, in: plan)
+                                finderManifestRow(row, path: session.finderPath(for: row.id), isFocused: row.id == activeRowID)
                                 hairlineHorizontal
                             }
                         }
                     }
                     .overlay {
                         if visible.isEmpty {
-                            ContentUnavailableView.search(text: finderFilter)
+                            ContentUnavailableView.search(text: session.finderFilter)
                         }
                     }
                 }
@@ -526,7 +466,7 @@ struct DriveComparisonCanvas: View {
                 hairlineVertical
 
                 // Right comparison stage
-                if let row = activeFinderRow(in: plan) {
+                if let row = activeRow {
                     let incomingVersion = row.item.current
                     let existingVersion = row.previous
                     let textEligible = row.item.canEditText &&
@@ -534,8 +474,9 @@ struct DriveComparisonCanvas: View {
                         (incomingVersion?.size ?? 0) <= Int64(DriveSideBySideDiff.maximumBytes)
 
                     SideBySideDiffPane(
+                        session: session,
                         model: model,
-                        target: ComparisonTarget(
+                        target: DriveComparisonTarget(
                             id: "finder-\(row.id.uuidString)-\(incomingVersion?.id.uuidString ?? "none")",
                             fileName: row.item.name,
                             fileExtension: row.item.fileExtension,
@@ -545,9 +486,11 @@ struct DriveComparisonCanvas: View {
                             leftTitle: existingVersion == nil ? "Not in Drive" : "Current in Drive",
                             leftVersion: existingVersion,
                             leftReadable: existingVersion == nil ? nil : model.storage,
+                            leftStorageIdentity: .primaryStorage,
                             rightTitle: "Incoming from Finder",
                             rightVersion: incomingVersion,
-                            rightReadable: incomingVersion == nil ? nil : plan.incomingReadable
+                            rightReadable: incomingVersion == nil ? nil : plan.incomingReadable,
+                            rightStorageIdentity: .finderIncoming
                         )
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -559,9 +502,7 @@ struct DriveComparisonCanvas: View {
         }
     }
 
-    private func finderManifestRow(_ row: DriveFinderUpdate.Row, in plan: DriveFinderUpdate) -> some View {
-        let path = plan.path(of: row)
-        let isFocused = activeFinderRow(in: plan)?.id == row.id
+    private func finderManifestRow(_ row: DriveFinderUpdate.Row, path: String, isFocused: Bool) -> some View {
         let delta: Int64? = {
             guard let incoming = row.item.current?.size else { return nil }
             if let prev = row.previous?.size { return incoming - prev }
@@ -575,9 +516,9 @@ struct DriveComparisonCanvas: View {
                     .frame(width: 16, height: 18)
             } else {
                 Toggle(path, isOn: Binding(
-                    get: { finderSelected.contains(row.id) },
+                    get: { session.finderSelected.contains(row.id) },
                     set: { value in
-                        if value { finderSelected.insert(row.id) } else { finderSelected.remove(row.id) }
+                        if value { session.finderSelected.insert(row.id) } else { session.finderSelected.remove(row.id) }
                     }
                 ))
                 .labelsHidden()
@@ -633,7 +574,7 @@ struct DriveComparisonCanvas: View {
         .background(isFocused ? Color.accentColor.opacity(0.16) : Color.clear)
         .contentShape(Rectangle())
         .onTapGesture {
-            activeFinderRowID = row.id
+            session.activeFinderRowID = row.id
         }
     }
 
@@ -664,13 +605,6 @@ struct DriveComparisonCanvas: View {
 
     // MARK: - Mode 3: Offline Conflict Resolution
 
-    private func activeConflictRecord(in conflicts: [DriveConflictItem]) -> DriveConflictItem? {
-        if let activeConflictID, let found = conflicts.first(where: { $0.id == activeConflictID }) {
-            return found
-        }
-        return conflicts.first
-    }
-
     @ViewBuilder
     private func offlineConflictsBody(_ conflicts: [DriveConflictItem]) -> some View {
         if conflicts.isEmpty && model.catalogLevelOfflineConflict {
@@ -692,6 +626,9 @@ struct DriveComparisonCanvas: View {
                                    description: Text("This Mac and the server are ready to sync cleanly."))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+            let activeRecord = session.activeConflictRecord
+            let activeRecordID = activeRecord?.id
+
             HStack(spacing: 0) {
                 // Slim non-alternating conflict manifest rail
                 VStack(alignment: .leading, spacing: 0) {
@@ -713,7 +650,7 @@ struct DriveComparisonCanvas: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(conflicts) { record in
-                                conflictManifestRow(record, in: conflicts)
+                                conflictManifestRow(record, isFocused: record.id == activeRecordID)
                                 hairlineHorizontal
                             }
                         }
@@ -724,7 +661,7 @@ struct DriveComparisonCanvas: View {
 
                 hairlineVertical
 
-                if let record = activeConflictRecord(in: conflicts) {
+                if let record = activeRecord {
                     let display = record.displayItem
                     let localSize = record.localVersion?.size ?? 0
                     let remoteSize = record.remoteVersion?.size ?? 0
@@ -733,8 +670,9 @@ struct DriveComparisonCanvas: View {
                         remoteSize <= Int64(DriveSideBySideDiff.maximumBytes)
 
                     SideBySideDiffPane(
+                        session: session,
                         model: model,
-                        target: ComparisonTarget(
+                        target: DriveComparisonTarget(
                             id: "conflict-\(record.id.uuidString)-\(record.localVersion?.id.uuidString ?? "none")-\(record.remoteVersion?.id.uuidString ?? "none")",
                             fileName: display?.name ?? record.displayName,
                             fileExtension: display?.fileExtension ?? "",
@@ -744,9 +682,11 @@ struct DriveComparisonCanvas: View {
                             leftTitle: "Local (This Mac)",
                             leftVersion: record.localVersion,
                             leftReadable: record.localVersion == nil ? nil : model.storage,
+                            leftStorageIdentity: .primaryStorage,
                             rightTitle: "Remote (Server)",
                             rightVersion: record.remoteVersion,
-                            rightReadable: record.remoteVersion == nil ? nil : model.remoteStorage
+                            rightReadable: record.remoteVersion == nil ? nil : model.remoteStorage,
+                            rightStorageIdentity: .remoteStorage
                         )
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -758,12 +698,11 @@ struct DriveComparisonCanvas: View {
         }
     }
 
-    private func conflictManifestRow(_ record: DriveConflictItem, in conflicts: [DriveConflictItem]) -> some View {
-        let isFocused = activeConflictRecord(in: conflicts)?.id == record.id
+    private func conflictManifestRow(_ record: DriveConflictItem, isFocused: Bool) -> some View {
         let displayPath = record.relativePath.isEmpty ? record.displayName : record.relativePath
         let choiceBinding = Binding<DriveConflictResolution>(
-            get: { resolutions[record.id] ?? .keepBoth },
-            set: { resolutions[record.id] = $0 }
+            get: { session.resolutions[record.id] ?? .keepBoth },
+            set: { session.resolutions[record.id] = $0 }
         )
 
         return VStack(alignment: .leading, spacing: 8) {
@@ -815,32 +754,11 @@ struct DriveComparisonCanvas: View {
         .background(isFocused ? Color.accentColor.opacity(0.16) : Color.clear)
         .contentShape(Rectangle())
         .onTapGesture {
-            activeConflictID = record.id
+            session.activeConflictID = record.id
         }
     }
 
     // MARK: - Mode 4: Server Rollback Repair
-
-    private func allRollbackRows(in plan: DriveRepair) -> [RollbackRow] {
-        plan.missing.map { RollbackRow(item: $0, kind: .missing) }
-            + plan.outdated.map { RollbackRow(item: $0, kind: .outdated) }
-            + plan.lost.map { RollbackRow(item: $0, kind: .lost) }
-    }
-
-    private func visibleRollbackRows(in plan: DriveRepair) -> [RollbackRow] {
-        let rows = allRollbackRows(in: plan)
-        let term = rollbackFilter.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !term.isEmpty else { return rows }
-        return rows.filter { $0.item.name.localizedStandardContains(term) }
-    }
-
-    private func activeRollbackRow(in plan: DriveRepair) -> RollbackRow? {
-        let rows = allRollbackRows(in: plan)
-        if let activeRollbackID, let found = rows.first(where: { $0.id == activeRollbackID }) {
-            return found
-        }
-        return rows.first
-    }
 
     @ViewBuilder
     private func serverRollbackBody(_ plan: DriveRepair) -> some View {
@@ -871,9 +789,11 @@ struct DriveComparisonCanvas: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            let visible = visibleRollbackRows(in: plan)
-            let selectable = plan.selectableIDs
-            let missingIDs = Set(plan.missing.map(\.id))
+            let visible = session.visibleRollbackRows
+            let selectable = session.rollbackSelectableIDs
+            let missingIDs = session.rollbackMissingIDs
+            let activeRow = session.activeRollbackRow
+            let activeRowID = activeRow?.id
 
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 0) {
@@ -893,18 +813,18 @@ struct DriveComparisonCanvas: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        TextField("Filter by filename", text: $rollbackFilter)
+                        TextField("Filter by filename", text: $session.rollbackFilter)
                             .textFieldStyle(.roundedBorder)
                             .controlSize(.small)
 
                         HStack(spacing: 6) {
-                            Button("All") { rollbackSelected = selectable }
+                            Button("All") { session.rollbackSelected = selectable }
                             if !plan.outdated.isEmpty {
-                                Button("Missing Only") { rollbackSelected = missingIDs }
+                                Button("Missing Only") { session.rollbackSelected = missingIDs }
                             }
-                            Button("None") { rollbackSelected.removeAll() }
+                            Button("None") { session.rollbackSelected.removeAll() }
                             Spacer()
-                            Text("\(rollbackSelected.count) selected")
+                            Text("\(session.rollbackSelected.count) selected")
                                 .font(.caption)
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
@@ -918,14 +838,14 @@ struct DriveComparisonCanvas: View {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(visible) { row in
-                                rollbackManifestRow(row, in: plan)
+                                rollbackManifestRow(row, isFocused: row.id == activeRowID)
                                 hairlineHorizontal
                             }
                         }
                     }
                     .overlay {
                         if visible.isEmpty {
-                            ContentUnavailableView.search(text: rollbackFilter)
+                            ContentUnavailableView.search(text: session.rollbackFilter)
                         }
                     }
 
@@ -942,7 +862,7 @@ struct DriveComparisonCanvas: View {
 
                 hairlineVertical
 
-                if let row = activeRollbackRow(in: plan) {
+                if let row = activeRow {
                     if row.kind == .lost {
                         ContentUnavailableView {
                             Label("Cannot be recovered", systemImage: "exclamationmark.triangle")
@@ -952,7 +872,7 @@ struct DriveComparisonCanvas: View {
                         }
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
-                        let serverItem = rollbackServerCatalog?.items[row.item.id]
+                        let serverItem = session.rollbackServerCatalog?.items[row.item.id]
                         let repairedItem = plan.catalog.items[row.item.id] ?? plan.localCatalog?.items[row.item.id] ?? row.item
                         let serverVersion = serverItem?.current
                         let localVersion = repairedItem.current
@@ -961,8 +881,9 @@ struct DriveComparisonCanvas: View {
                             (localVersion?.size ?? 0) <= Int64(DriveSideBySideDiff.maximumBytes)
 
                         SideBySideDiffPane(
+                            session: session,
                             model: model,
-                            target: ComparisonTarget(
+                            target: DriveComparisonTarget(
                                 id: "rollback-\(row.id.uuidString)-\(serverVersion?.id.uuidString ?? "none")-\(localVersion?.id.uuidString ?? "none")",
                                 fileName: repairedItem.name,
                                 fileExtension: repairedItem.fileExtension,
@@ -972,9 +893,11 @@ struct DriveComparisonCanvas: View {
                                 leftTitle: serverVersion == nil ? "Server Copy (Missing)" : "Server Copy",
                                 leftVersion: serverVersion,
                                 leftReadable: serverVersion == nil ? nil : model.remoteStorage,
+                                leftStorageIdentity: .remoteStorage,
                                 rightTitle: row.kind == .outdated ? "This Mac (Earlier Version)" : "This Mac (Will Restore)",
                                 rightVersion: localVersion,
-                                rightReadable: localVersion == nil ? nil : model.storage
+                                rightReadable: localVersion == nil ? nil : model.storage,
+                                rightStorageIdentity: .primaryStorage
                             )
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -987,9 +910,8 @@ struct DriveComparisonCanvas: View {
         }
     }
 
-    private func rollbackManifestRow(_ row: RollbackRow, in plan: DriveRepair) -> some View {
-        let isFocused = activeRollbackRow(in: plan)?.id == row.id
-        return HStack(alignment: .top, spacing: 8) {
+    private func rollbackManifestRow(_ row: DriveComparisonSession.RollbackRow, isFocused: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
             if row.kind == .lost {
                 Image(systemName: "xmark.circle")
                     .foregroundStyle(.red)
@@ -997,9 +919,9 @@ struct DriveComparisonCanvas: View {
                     .help("This item cannot be recovered from this Mac")
             } else {
                 Toggle(row.item.name, isOn: Binding(
-                    get: { rollbackSelected.contains(row.id) },
+                    get: { session.rollbackSelected.contains(row.id) },
                     set: { checked in
-                        if checked { rollbackSelected.insert(row.id) } else { rollbackSelected.remove(row.id) }
+                        if checked { session.rollbackSelected.insert(row.id) } else { session.rollbackSelected.remove(row.id) }
                     }
                 ))
                 .labelsHidden()
@@ -1055,7 +977,7 @@ struct DriveComparisonCanvas: View {
         .background(isFocused ? Color.accentColor.opacity(0.16) : Color.clear)
         .contentShape(Rectangle())
         .onTapGesture {
-            activeRollbackID = row.id
+            session.activeRollbackID = row.id
         }
     }
 
@@ -1094,7 +1016,7 @@ struct DriveComparisonCanvas: View {
 
 private struct RevisionScrubberBar: View {
     let versions: [DriveVersion]
-    @Binding var selectedIndex: Int
+    let session: DriveComparisonSession
 
     private func delta(at index: Int) -> Int64 {
         if index == 0 { return versions[0].size }
@@ -1102,6 +1024,8 @@ private struct RevisionScrubberBar: View {
     }
 
     var body: some View {
+        let displayIndex = session.displayedVersionIndex(count: versions.count)
+
         VStack(spacing: 6) {
             GeometryReader { geo in
                 let width = max(1, geo.size.width)
@@ -1131,7 +1055,7 @@ private struct RevisionScrubberBar: View {
                     // Tick marks, floating signed byte deltas, and tabular timestamps
                     ForEach(Array(versions.enumerated()), id: \.element.id) { idx, version in
                         let x = xForIndex(idx)
-                        let isSelected = idx == selectedIndex
+                        let isSelected = idx == displayIndex
                         let byteDelta = delta(at: idx)
                         let deltaColor: Color = idx == 0 ? .secondary : (byteDelta > 0 ? .green : (byteDelta < 0 ? .red : .secondary))
 
@@ -1165,16 +1089,18 @@ private struct RevisionScrubberBar: View {
                             RoundedRectangle(cornerRadius: 3)
                                 .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
                         )
-                        .position(x: xForIndex(selectedIndex), y: 34)
+                        .position(x: xForIndex(displayIndex), y: 34)
                 }
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
                             let next = indexForX(value.location.x)
-                            if next != selectedIndex {
-                                selectedIndex = next
-                            }
+                            session.updateScrubIndex(next, count: count)
+                        }
+                        .onEnded { value in
+                            let finalIndex = indexForX(value.location.x)
+                            session.endScrub(at: finalIndex, count: count)
                         }
                 )
             }
@@ -1185,39 +1111,17 @@ private struct RevisionScrubberBar: View {
         .background(.quaternary.opacity(0.18))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Revision timeline scrubber")
-        .accessibilityValue("Revision \(selectedIndex + 1) of \(versions.count)")
+        .accessibilityValue("Revision \(displayIndex + 1) of \(versions.count)")
     }
 }
 
 // MARK: - Side-by-Side Diff Pane
 
-private struct ComparisonTarget {
-    let id: String
-    let fileName: String
-    let fileExtension: String
-    let contentType: UTType
-    let isFolder: Bool
-    let canEditText: Bool
-    let leftTitle: String
-    let leftVersion: DriveVersion?
-    let leftReadable: (any DriveReadable)?
-    let rightTitle: String
-    let rightVersion: DriveVersion?
-    let rightReadable: (any DriveReadable)?
-}
-
 private struct SideBySideDiffPane: View {
+    let session: DriveComparisonSession
     let model: DriveBrowser
-    let target: ComparisonTarget
+    let target: DriveComparisonTarget
 
-    private enum ContentState {
-        case loading
-        case text(DriveSideBySideDiff)
-        case binary(leftImage: CGImage?, rightImage: CGImage?)
-        case folder
-    }
-
-    @State private var state: ContentState = .loading
     @State private var changesOnly = false
 
     private var sizeDelta: Int64? {
@@ -1231,7 +1135,7 @@ private struct SideBySideDiffPane: View {
             Rectangle().fill(.separator).frame(height: 1)
 
             Group {
-                switch state {
+                switch session.contentState {
                 case .loading:
                     ProgressView("Loading comparison…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1246,9 +1150,25 @@ private struct SideBySideDiffPane: View {
                     binaryComparisonView(leftImage: leftImage, rightImage: rightImage)
                 }
             }
+            .overlay(alignment: .topTrailing) {
+                if session.isLoadingComparison && !session.isInitialLoading {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Updating…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(Capsule().stroke(.separator, lineWidth: 1))
+                    .padding(10)
+                }
+            }
         }
         .task(id: target.id) {
-            await loadComparison()
+            await session.loadComparison(for: target, thumbnails: model.thumbnails)
         }
     }
 
@@ -1324,7 +1244,7 @@ private struct SideBySideDiffPane: View {
 
             Rectangle().fill(.separator).frame(height: 1)
 
-            let rows = changesOnly ? diff.rows.filter(\.changed) : diff.rows
+            let rows = changesOnly ? diff.changedRows : diff.rows
             if rows.isEmpty {
                 ContentUnavailableView("No text differences", systemImage: "equal.circle",
                                        description: Text("Both copies contain identical UTF-8 text."))
@@ -1478,62 +1398,5 @@ private struct SideBySideDiffPane: View {
                 .monospacedDigit()
                 .foregroundStyle(.primary)
         }
-    }
-
-    // MARK: - Async Loader
-
-    private func loadComparison() async {
-        state = .loading
-        if target.isFolder {
-            state = .folder
-            return
-        }
-
-        if target.canEditText {
-            do {
-                let leftString: String
-                if let version = target.leftVersion, let readable = target.leftReadable {
-                    let data = try await DriveFiles.read(version, from: readable, maximum: DriveSideBySideDiff.maximumBytes)
-                    guard let decoded = String(data: data, encoding: .utf8) else { throw DriveTextChanges.Failure.unavailable }
-                    leftString = decoded
-                } else {
-                    leftString = ""
-                }
-
-                let rightString: String
-                if let version = target.rightVersion, let readable = target.rightReadable {
-                    let data = try await DriveFiles.read(version, from: readable, maximum: DriveSideBySideDiff.maximumBytes)
-                    guard let decoded = String(data: data, encoding: .utf8) else { throw DriveTextChanges.Failure.unavailable }
-                    rightString = decoded
-                } else {
-                    rightString = ""
-                }
-
-                try Task.checkCancellation()
-                let diff = try await Task.detached(priority: .userInitiated) {
-                    try DriveSideBySideDiff(left: leftString, right: rightString)
-                }.value
-                try Task.checkCancellation()
-                state = .text(diff)
-                return
-            } catch is CancellationError {
-                return
-            } catch {
-                // Fall through cleanly to paired binary/metadata preview stage.
-            }
-        }
-
-        var leftImage: CGImage?
-        var rightImage: CGImage?
-        if let version = target.leftVersion, let readable = target.leftReadable,
-           DriveThumbnails.supports(version: version, fileExtension: target.fileExtension) {
-            leftImage = try? await model.thumbnails.image(version: version, fileExtension: target.fileExtension, from: readable)
-        }
-        if let version = target.rightVersion, let readable = target.rightReadable,
-           DriveThumbnails.supports(version: version, fileExtension: target.fileExtension) {
-            rightImage = try? await model.thumbnails.image(version: version, fileExtension: target.fileExtension, from: readable)
-        }
-        guard !Task.isCancelled else { return }
-        state = .binary(leftImage: leftImage, rightImage: rightImage)
     }
 }

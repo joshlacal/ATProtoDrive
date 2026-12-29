@@ -172,4 +172,24 @@ struct DriveTextChangesTests {
         #expect(DriveByteDelta.format(1_400).hasPrefix("+"))
         #expect(DriveByteDelta.format(-2_500).hasPrefix("−"))
     }
+
+    @Test func sideBySideDiffPrecomputesChangedRowsEquivalentToFilter() throws {
+        let pairs: [(String, String)] = [
+            ("", ""),
+            ("Same\nLines\n", "Same\nLines\n"),
+            ("Only left\nSecond\n", ""),
+            ("", "Only right\nSecond\n"),
+            ("Alpha\nOld line\nGamma\nDelta\n", "Alpha\nNew line\nExtra\nGamma\nDelta\n"),
+            ("A\nB\nC\nD\n", "A\nX\nC\nY\nZ\n")
+        ]
+        for (left, right) in pairs {
+            let diff = try DriveSideBySideDiff(left: left, right: right)
+            #expect(diff.changedRows == diff.rows.filter(\.changed))
+            #expect(diff.changedRows.allSatisfy(\.changed))
+        }
+
+        let identical = try DriveSideBySideDiff(left: "Hello\nWorld\n", right: "Hello\nWorld\n")
+        #expect(identical.changedRows.isEmpty)
+        #expect(identical.rows.count == 2)
+    }
 }
