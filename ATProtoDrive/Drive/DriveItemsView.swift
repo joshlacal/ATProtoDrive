@@ -75,18 +75,45 @@ struct DriveDragSession: Sendable {
     let storage: any DriveReadable
     let sourceAccounts: Set<String>
     let createdAt: Date
+    let expiresAt: Date
     let onError: (@Sendable (any Error) -> Void)?
 }
 
 final class DriveDragCoordinator: @unchecked Sendable {
     static let shared = DriveDragCoordinator()
+    static let defaultSessionTTL: TimeInterval = 900
 
     private let lock = NSLock()
     private var sessions: [UUID: DriveDragSession] = [:]
-    private let maxSessionCount = 16
-    private let sessionTTL: TimeInterval = 900
+    private let maxSessionCount: Int
+    private let sessionTTL: TimeInterval
+    private let clock: any Clock<Duration>
+    private let now: @Sendable () -> Date
+    private var expirationTask: Task<Void, Never>?
+    private var scheduledExpirationDate: Date?
+    private var expirationGeneration: UInt64 = 0
 
-    init() {}
+    init(
+        maxSessionCount: Int = 16,
+        sessionTTL: TimeInterval = DriveDragCoordinator.defaultSessionTTL,
+        clock: any Clock<Duration> = ContinuousClock(),
+        now: @escaping @Sendable () -> Date = { Date() }
+    ) {
+        self.maxSessionCount = maxSessionCount
+        self.sessionTTL = sessionTTL
+        self.clock = clock
+        self.now = now
+    }
+
+    deinit {
+        expirationTask?.cancel()
+    }
+
+    var activeSessionCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions.count
+    }
 
     func register(
         windowID: UUID,
@@ -96,9 +123,10 @@ final class DriveDragCoordinator: @unchecked Sendable {
         snapshot: DriveCatalog,
         storage: any DriveReadable,
         sourceAccounts: Set<String> = [],
-        now: Date = Date(),
+        now: Date? = nil,
         onError: (@Sendable (any Error) -> Void)? = nil
     ) -> DriveDrag {
+        let currentTime = now ?? self.now()
         let token = UUID()
         let session = DriveDragSession(
             windowID: windowID,
@@ -108,13 +136,21 @@ final class DriveDragCoordinator: @unchecked Sendable {
             snapshot: snapshot,
             storage: storage,
             sourceAccounts: sourceAccounts,
-            createdAt: now,
+            createdAt: currentTime,
+            expiresAt: currentTime.addingTimeInterval(sessionTTL),
             onError: onError
         )
-        lock.lock()
-        defer { lock.unlock() }
-        pruneLocked(now: now)
-        sessions[token] = session
+        let taskToCancel: Task<Void, Never>? = {
+            lock.lock()
+            defer { lock.unlock() }
+            pruneExpiredLocked(now: currentTime)
+            enforceCapacityLocked(reserving: 1)
+            if session.expiresAt > currentTime {
+                sessions[token] = session
+            }
+            return rescheduleExpirationLocked(now: currentTime)
+        }()
+        taskToCancel?.cancel()
         return DriveDrag(
             windowID: windowID,
             libraryKey: libraryKey,
@@ -144,15 +180,30 @@ final class DriveDragCoordinator: @unchecked Sendable {
     }
 
     func session(for token: UUID) -> DriveDragSession? {
-        lock.lock()
-        defer { lock.unlock() }
-        return sessions[token]
+        let result: (session: DriveDragSession?, taskToCancel: Task<Void, Never>?) = {
+            lock.lock()
+            defer { lock.unlock() }
+            let currentTime = now()
+            pruneExpiredLocked(now: currentTime)
+            let taskToCancel = rescheduleExpirationLocked(now: currentTime)
+            return (sessions[token], taskToCancel)
+        }()
+        result.taskToCancel?.cancel()
+        return result.session
     }
 
     func removeSession(for token: UUID) {
-        lock.lock()
-        defer { lock.unlock() }
-        sessions.removeValue(forKey: token)
+        let taskToCancel: Task<Void, Never>? = {
+            lock.lock()
+            defer { lock.unlock() }
+            let currentTime = now()
+            let removed = sessions.removeValue(forKey: token) != nil
+            let countBeforePrune = sessions.count
+            pruneExpiredLocked(now: currentTime)
+            guard removed || sessions.count != countBeforePrune else { return nil }
+            return rescheduleExpirationLocked(now: currentTime)
+        }()
+        taskToCancel?.cancel()
     }
 
     @MainActor
@@ -191,19 +242,78 @@ final class DriveDragCoordinator: @unchecked Sendable {
         return true
     }
 
-    private func pruneLocked(now: Date) {
-        let cutoff = now.addingTimeInterval(-sessionTTL)
-        sessions = sessions.filter { $0.value.createdAt >= cutoff }
-        if sessions.count >= maxSessionCount {
-            let overflow = sessions.count - maxSessionCount + 1
-            let oldestKeys = sessions
-                .sorted { $0.value.createdAt < $1.value.createdAt }
-                .prefix(overflow)
-                .map(\.key)
-            for key in oldestKeys {
-                sessions.removeValue(forKey: key)
-            }
+    private func pruneExpiredLocked(now: Date) {
+        sessions = sessions.filter { $0.value.expiresAt > now }
+    }
+
+    private func enforceCapacityLocked(reserving slots: Int) {
+        let limit = max(0, maxSessionCount - slots)
+        guard sessions.count > limit else { return }
+        let overflow = sessions.count - limit
+        let oldestKeys = sessions
+            .sorted { $0.value.createdAt < $1.value.createdAt }
+            .prefix(overflow)
+            .map(\.key)
+        for key in oldestKeys {
+            sessions.removeValue(forKey: key)
         }
+    }
+
+    private func rescheduleExpirationLocked(now: Date) -> Task<Void, Never>? {
+        guard let nextExpiry = sessions.values.map(\.expiresAt).min() else {
+            let previous = expirationTask
+            expirationTask = nil
+            scheduledExpirationDate = nil
+            expirationGeneration &+= 1
+            return previous
+        }
+        if expirationTask != nil, scheduledExpirationDate == nextExpiry {
+            return nil
+        }
+        let previous = expirationTask
+        expirationGeneration &+= 1
+        let generation = expirationGeneration
+        scheduledExpirationDate = nextExpiry
+        let delay = max(0, nextExpiry.timeIntervalSince(now))
+        expirationTask = Self.makeExpirationTask(
+            on: clock,
+            delay: .seconds(delay),
+            generation: generation,
+            coordinator: self
+        )
+        return previous
+    }
+
+    private static func makeExpirationTask<C: Clock>(
+        on clock: C,
+        delay: Duration,
+        generation: UInt64,
+        coordinator: DriveDragCoordinator
+    ) -> Task<Void, Never> where C.Duration == Duration {
+        let deadline = clock.now.advanced(by: delay)
+        return Task.detached(priority: .utility) { [weak coordinator] in
+            do {
+                try await clock.sleep(until: deadline, tolerance: nil)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            coordinator?.expireSessions(generation: generation)
+        }
+    }
+
+    private func expireSessions(generation: UInt64) {
+        let taskToCancel: Task<Void, Never>? = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard generation == expirationGeneration else { return nil }
+            let currentTime = now()
+            expirationTask = nil
+            scheduledExpirationDate = nil
+            pruneExpiredLocked(now: currentTime)
+            return rescheduleExpirationLocked(now: currentTime)
+        }()
+        taskToCancel?.cancel()
     }
 }
 
@@ -222,6 +332,9 @@ enum DriveDragExporter {
     ) async throws -> URL {
         guard let session = coordinator.session(for: drag.token) else {
             throw DriveError.missing
+        }
+        defer {
+            coordinator.removeSession(for: drag.token)
         }
         do {
             let (exportDirectory, exportedURL) = try await exportItems(
@@ -571,6 +684,7 @@ private final class DriveDragMonitor {
 private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
     var model: DriveBrowser?
     var item: DriveItem?
+    private var activeDragTokens: [ObjectIdentifier: UUID] = [:]
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         nil
@@ -656,9 +770,13 @@ private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
             draggingItem.setDraggingFrame(frame, contents: icon)
             draggingItems.append(draggingItem)
         }
-        guard !draggingItems.isEmpty else { return false }
+        guard !draggingItems.isEmpty else {
+            DriveDragCoordinator.shared.removeSession(for: dragPayload.token)
+            return false
+        }
 
         let session = beginDraggingSession(with: draggingItems, event: event, source: self)
+        activeDragTokens[ObjectIdentifier(session)] = dragPayload.token
         session.animatesToStartingPositionsOnCancelOrFail = true
         session.draggingFormation = draggingItems.count > 1 ? .pile : .none
         return true
@@ -675,6 +793,16 @@ private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
             return .copy
         @unknown default:
             return .copy
+        }
+    }
+
+    func draggingSession(
+        _ session: NSDraggingSession,
+        endedAt screenPoint: NSPoint,
+        operation: NSDragOperation
+    ) {
+        if let token = activeDragTokens.removeValue(forKey: ObjectIdentifier(session)) {
+            DriveDragCoordinator.shared.removeSession(for: token)
         }
     }
 }

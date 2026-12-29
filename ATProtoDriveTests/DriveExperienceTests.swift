@@ -2052,6 +2052,182 @@ extension DriveExperienceTests {
         #expect(!FileManager.default.fileExists(atPath: autoCleanDir.path))
     }
 
+    @MainActor @Test func dragCoordinatorExpiresSessionsWithControlledClockIncludingFinalDrag() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let catalog = try await library.disk.load()
+        let brief = try #require(catalog.items.values.first { $0.name == "Project brief.txt" })
+
+        let clock = ControlledDragClock()
+        let coordinator = DriveDragCoordinator(clock: clock, now: { clock.date })
+
+        func waitUntilCount(_ expected: Int) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while coordinator.activeSessionCount != expected && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+
+        weak var weakFirstStorage: ProbeReadableStorage?
+        let firstDrag: DriveDrag = {
+            let storage = ProbeReadableStorage(library.disk)
+            weakFirstStorage = storage
+            return coordinator.register(
+                windowID: UUID(),
+                libraryKey: nil,
+                driveIdentity: "test:first",
+                ids: [brief.id],
+                snapshot: catalog,
+                storage: storage
+            )
+        }()
+
+        clock.advance(by: .seconds(450))
+
+        weak var weakFinalStorage: ProbeReadableStorage?
+        let finalDrag: DriveDrag = {
+            let storage = ProbeReadableStorage(library.disk)
+            weakFinalStorage = storage
+            return coordinator.register(
+                windowID: UUID(),
+                libraryKey: nil,
+                driveIdentity: "test:final",
+                ids: [brief.id],
+                snapshot: catalog,
+                storage: storage
+            )
+        }()
+
+        #expect(coordinator.activeSessionCount == 2)
+        clock.advance(by: .seconds(449))
+        #expect(coordinator.session(for: firstDrag.token) != nil)
+        #expect(coordinator.session(for: finalDrag.token) != nil)
+
+        // Reaching 900s expires the first drag independently of registering another drag.
+        clock.advance(by: .seconds(1))
+        try await waitUntilCount(1)
+        #expect(coordinator.activeSessionCount == 1)
+        #expect(weakFirstStorage == nil)
+        #expect(coordinator.session(for: firstDrag.token) == nil)
+        #expect(coordinator.session(for: finalDrag.token) != nil)
+        #expect(weakFinalStorage != nil)
+
+        // The final drag is never followed by another drag and still expires after 900s.
+        clock.advance(by: .seconds(450))
+        try await waitUntilCount(0)
+        #expect(coordinator.activeSessionCount == 0)
+        #expect(weakFinalStorage == nil)
+        #expect(coordinator.session(for: finalDrag.token) == nil)
+
+        // session(for:) and export also reject an expired entry immediately upon clock advance.
+        let directDrag = coordinator.register(
+            windowID: UUID(),
+            libraryKey: nil,
+            driveIdentity: "test:direct",
+            ids: [brief.id],
+            snapshot: catalog,
+            storage: library.disk
+        )
+        clock.advance(by: .seconds(DriveDragCoordinator.defaultSessionTTL))
+        #expect(coordinator.session(for: directDrag.token) == nil)
+        #expect(coordinator.activeSessionCount == 0)
+        await #expect(throws: DriveError.missing) {
+            _ = try await DriveDragExporter.export(
+                drag: directDrag,
+                coordinator: coordinator,
+                rootDirectory: directory.root.appendingPathComponent("ExpiredExport", isDirectory: true),
+                cleanupDelay: nil
+            )
+        }
+    }
+
+    @MainActor @Test func dragCoordinatorReleasesExportedAndCanceledSessionsWhenNoLongerNeeded() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let catalog = try await library.disk.load()
+        let brief = try #require(catalog.items.values.first { $0.name == "Project brief.txt" })
+        let exportRoot = directory.root.appendingPathComponent("ReleaseExports", isDirectory: true)
+
+        let clock = ControlledDragClock()
+        let coordinator = DriveDragCoordinator(clock: clock, now: { clock.date })
+
+        // 1. Successful Finder export releases the coordinator session and its storage object.
+        weak var weakExportStorage: ProbeReadableStorage?
+        let exportDrag: DriveDrag = {
+            let storage = ProbeReadableStorage(library.disk)
+            weakExportStorage = storage
+            return coordinator.register(
+                windowID: UUID(),
+                libraryKey: nil,
+                driveIdentity: "test:export",
+                ids: [brief.id],
+                snapshot: catalog,
+                storage: storage
+            )
+        }()
+        let exportedURL = try await DriveDragExporter.export(
+            drag: exportDrag,
+            coordinator: coordinator,
+            rootDirectory: exportRoot,
+            cleanupDelay: nil
+        )
+        #expect(FileManager.default.fileExists(atPath: exportedURL.path))
+        #expect(coordinator.activeSessionCount == 0)
+        #expect(coordinator.session(for: exportDrag.token) == nil)
+        #expect(weakExportStorage == nil)
+
+        // 2. Failed export also releases the coordinator session.
+        weak var weakFailedStorage: ProbeReadableStorage?
+        let failedDrag: DriveDrag = {
+            let storage = ProbeReadableStorage(library.disk)
+            weakFailedStorage = storage
+            return coordinator.register(
+                windowID: UUID(),
+                libraryKey: nil,
+                driveIdentity: "test:failed-export",
+                ids: [],
+                snapshot: catalog,
+                storage: storage
+            )
+        }()
+        await #expect(throws: DriveError.noSelection) {
+            _ = try await DriveDragExporter.export(
+                drag: failedDrag,
+                coordinator: coordinator,
+                rootDirectory: exportRoot,
+                cleanupDelay: nil
+            )
+        }
+        #expect(coordinator.activeSessionCount == 0)
+        #expect(coordinator.session(for: failedDrag.token) == nil)
+        #expect(weakFailedStorage == nil)
+
+        // 3. Canceled drag releases its entry immediately and cancels any pending expiry sleep.
+        weak var weakCanceledStorage: ProbeReadableStorage?
+        let canceledDrag: DriveDrag = {
+            let storage = ProbeReadableStorage(library.disk)
+            weakCanceledStorage = storage
+            return coordinator.register(
+                windowID: UUID(),
+                libraryKey: nil,
+                driveIdentity: "test:canceled",
+                ids: [brief.id],
+                snapshot: catalog,
+                storage: storage
+            )
+        }()
+        #expect(coordinator.activeSessionCount == 1)
+        #expect(weakCanceledStorage != nil)
+        coordinator.removeSession(for: canceledDrag.token)
+        #expect(coordinator.activeSessionCount == 0)
+        #expect(coordinator.session(for: canceledDrag.token) == nil)
+        #expect(weakCanceledStorage == nil)
+    }
+
     @MainActor @Test func activeTransferDoesNotBlockReadsOrMutationsAndCancelsIndividually() async throws {
         let directory = try DriveTestDirectory()
         defer { directory.cleanUp() }
@@ -2476,5 +2652,120 @@ extension DriveExperienceTests {
         // Ensure no temporary staging directories were left behind.
         let contents = try FileManager.default.contentsOfDirectory(atPath: outDir.path)
         #expect(!contents.contains { $0.hasPrefix(".ATProtoDrive-promise-") })
+    }
+}
+
+private final class ProbeReadableStorage: DriveReadable, @unchecked Sendable {
+    private let underlying: any DriveReadable
+
+    init(_ underlying: any DriveReadable) {
+        self.underlying = underlying
+    }
+
+    func blocks(of version: DriveVersion) async throws -> [String] {
+        try await underlying.blocks(of: version)
+    }
+
+    func get(_ block: DriveBlock) async throws -> Data {
+        try await underlying.get(block)
+    }
+}
+
+private final class ControlledDragClock: Clock, @unchecked Sendable {
+    struct Instant: InstantProtocol {
+        var offset: Duration = .zero
+
+        func advanced(by duration: Duration) -> Instant {
+            Instant(offset: offset + duration)
+        }
+
+        func duration(to other: Instant) -> Duration {
+            other.offset - offset
+        }
+
+        static func < (lhs: Instant, rhs: Instant) -> Bool {
+            lhs.offset < rhs.offset
+        }
+    }
+
+    private struct Waiter {
+        let id: UUID
+        let deadline: Instant
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+
+    private let start: Date
+    private let lock = NSLock()
+    private var current = Instant()
+    private var waiters: [Waiter] = []
+    private var cancelledIDs: Set<UUID> = []
+
+    init(start: Date = Date(timeIntervalSince1970: 1_798_000_000)) {
+        self.start = start
+    }
+
+    var now: Instant {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    var minimumResolution: Duration { .zero }
+
+    var date: Date {
+        start.addingTimeInterval(now.offset / .seconds(1))
+    }
+
+    func sleep(until deadline: Instant, tolerance: Duration?) async throws {
+        try Task.checkCancellation()
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                lock.lock()
+                if cancelledIDs.remove(waiterID) != nil || Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if current >= deadline {
+                    lock.unlock()
+                    continuation.resume()
+                    return
+                }
+                waiters.append(Waiter(id: waiterID, deadline: deadline, continuation: continuation))
+                lock.unlock()
+            }
+        } onCancel: {
+            let cancelled: CheckedContinuation<Void, any Error>? = {
+                lock.lock()
+                defer { lock.unlock() }
+                if let index = waiters.firstIndex(where: { $0.id == waiterID }) {
+                    return waiters.remove(at: index).continuation
+                }
+                cancelledIDs.insert(waiterID)
+                return nil
+            }()
+            cancelled?.resume(throwing: CancellationError())
+        }
+    }
+
+    func advance(by duration: Duration) {
+        let ready: [CheckedContinuation<Void, any Error>] = {
+            lock.lock()
+            defer { lock.unlock() }
+            current = current.advanced(by: duration)
+            var due: [CheckedContinuation<Void, any Error>] = []
+            waiters.removeAll { waiter in
+                if waiter.deadline <= current {
+                    due.append(waiter.continuation)
+                    return true
+                }
+                return false
+            }
+            return due
+        }()
+        for continuation in ready {
+            continuation.resume()
+        }
     }
 }
