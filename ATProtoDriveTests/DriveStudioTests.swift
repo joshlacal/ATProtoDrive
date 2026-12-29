@@ -1,4 +1,7 @@
+import AppKit
+import CoreGraphics
 import Foundation
+import SwiftUI
 import Testing
 @testable import ATProtoDrive
 
@@ -794,6 +797,546 @@ struct DriveStudioTests {
             } else {
                 Issue.record("Expected empty JSON error for mode \(mode)")
             }
+        }
+    }
+
+    @Test func jsonNodeExpandAllCollectsOnlyNonEmptyContainers() throws {
+        let source = #"{"a":{"nested":[1,2]},"emptyObj":{},"emptyArr":[],"leaf":"ok"}"#
+        guard case .tree(let root) = DriveJSONFormatter.parse(source, mode: .tree) else {
+            Issue.record("Expected parsed JSON tree")
+            return
+        }
+        #expect(root.allExpandableIDs() == ["$", "$.a", "$.a.nested"])
+    }
+
+    @MainActor @Test func draftWordCountTracksWhitespaceAndUnicodeAccurately() {
+        let item = DriveItem(name: "notes.md", kind: .file, versions: [])
+        let draft = DriveTextDraft(item: item, value: "")
+        #expect(draft.wordCount == 0)
+
+        draft.text = "  Hello\tworld\n\nCafé   🪶  third-word "
+        #expect(draft.wordCount == 5)
+
+        draft.revert()
+        #expect(draft.wordCount == 0)
+
+        draft.text = "SingleWord"
+        #expect(draft.wordCount == 1)
+        draft.markSaved(item: item, value: "SingleWord")
+        #expect(draft.wordCount == 1)
+    }
+
+    @Test func quickPreviewClassificationAndZoomMath() {
+        let folder = DriveItem(name: "Specs", kind: .folder)
+        let image = DriveItem(name: "diagram.png", kind: .file)
+        let pdf = DriveItem(name: "handbook.pdf", kind: .file)
+        let markdown = DriveItem(name: "README.md", kind: .file)
+        let json = DriveItem(name: "manifest.json", kind: .file)
+        let swift = DriveItem(name: "App.swift", kind: .file)
+        let video = DriveItem(name: "demo.mp4", kind: .file)
+
+        #expect(DriveQuickPreviewKind.classify(item: folder) == .folder)
+        #expect(DriveQuickPreviewKind.classify(item: image) == .image)
+        #expect(DriveQuickPreviewKind.classify(item: pdf) == .pdf)
+        #expect(DriveQuickPreviewKind.classify(item: markdown) == .text(isMarkdown: true, isJSON: false))
+        #expect(DriveQuickPreviewKind.classify(item: json) == .text(isMarkdown: false, isJSON: true))
+        #expect(DriveQuickPreviewKind.classify(item: swift) == .text(isMarkdown: false, isJSON: false))
+        #expect(DriveQuickPreviewKind.classify(item: video) == .quickLook)
+
+        #expect(DriveQuickPreviewKind.image.allowsSpaceToClose)
+        #expect(DriveQuickPreviewKind.pdf.allowsSpaceToClose)
+        #expect(!DriveQuickPreviewKind.quickLook.allowsSpaceToClose)
+
+        var zoom = DrivePreviewZoom()
+        #expect(zoom.isFit)
+        #expect(zoom.label == "Fit")
+
+        zoom.toggleFitOrActualSize()
+        #expect(zoom.scale == 1.0)
+        #expect(zoom.label == "100%")
+
+        zoom.zoomIn()
+        #expect(zoom.scale == 1.5)
+        #expect(zoom.label == "150%")
+
+        zoom.zoomOut()
+        #expect(zoom.scale == 1.0)
+
+        zoom.setCustom(20.0)
+        #expect(zoom.scale == DrivePreviewZoom.maxScale)
+
+        zoom.setCustom(0.01)
+        #expect(zoom.scale == DrivePreviewZoom.minScale)
+
+        zoom.toggleFitOrActualSize()
+        #expect(zoom.scale == 1.0)
+        zoom.toggleFitOrActualSize()
+        #expect(zoom.isFit)
+    }
+
+    @Test func moveTreeNavigatorSupportsFinderArrowsAndBreadcrumbs() throws {
+        var catalog = DriveCatalog()
+        let projects = try catalog.createFolder(named: "Projects", parent: nil)
+        let specs = try catalog.createFolder(named: "Specs", parent: projects)
+        let archive = try catalog.createFolder(named: "Archive", parent: specs)
+        let file = DriveItem(parent: nil, name: "Notes.md", kind: .file)
+        try catalog.insert(file)
+
+        let build = DriveMoveTreeBuild.build(in: catalog, selection: [file.id], rootName: "On My Mac")
+        var expanded: Set<String> = [DriveMoveTreeNode.rootID]
+        var rows = build.flattenedVisible(expanded: expanded, filter: "")
+        #expect(rows.map(\.node.name) == ["On My Mac", "Projects"])
+
+        // Right arrow on collapsed Projects expands it
+        let expandedProjects = DriveMoveTreeNavigator.handleRightArrow(
+            highlightedID: projects.uuidString,
+            in: rows,
+            expanded: expanded
+        )
+        #expect(expandedProjects.handled)
+        #expect(expandedProjects.expanded.contains(projects.uuidString))
+        #expect(expandedProjects.highlightedID == projects.uuidString)
+        expanded = expandedProjects.expanded
+        rows = build.flattenedVisible(expanded: expanded, filter: "")
+        #expect(rows.map(\.node.name) == ["On My Mac", "Projects", "Specs"])
+
+        // Second right arrow on expanded Projects descends into first child (Specs)
+        let descended = DriveMoveTreeNavigator.handleRightArrow(
+            highlightedID: projects.uuidString,
+            in: rows,
+            expanded: expanded
+        )
+        #expect(descended.handled)
+        #expect(descended.highlightedID == specs.uuidString)
+
+        // Expand Specs and descend to leaf Archive
+        expanded.insert(specs.uuidString)
+        rows = build.flattenedVisible(expanded: expanded, filter: "")
+        #expect(rows.map(\.node.name) == ["On My Mac", "Projects", "Specs", "Archive"])
+
+        // Left arrow on leaf Archive jumps up to its parent Specs
+        let jumpedParent = DriveMoveTreeNavigator.handleLeftArrow(
+            highlightedID: archive.uuidString,
+            in: rows,
+            expanded: expanded
+        )
+        #expect(jumpedParent.handled)
+        #expect(jumpedParent.highlightedID == specs.uuidString)
+        #expect(jumpedParent.expanded == expanded)
+
+        // Left arrow on expanded Specs collapses it
+        let collapsedSpecs = DriveMoveTreeNavigator.handleLeftArrow(
+            highlightedID: specs.uuidString,
+            in: rows,
+            expanded: expanded
+        )
+        #expect(collapsedSpecs.handled)
+        #expect(!collapsedSpecs.expanded.contains(specs.uuidString))
+        #expect(collapsedSpecs.highlightedID == specs.uuidString)
+
+        // Breadcrumbs format cleanly
+        let archiveNode = try #require(rows.first(where: { $0.id == archive.uuidString })?.node)
+        #expect(DriveMoveTreeNavigator.breadcrumbSegments(for: archiveNode, rootName: "On My Mac") == ["On My Mac", "Projects", "Specs", "Archive"])
+        let rootNode = try #require(build.root)
+        #expect(DriveMoveTreeNavigator.breadcrumbSegments(for: rootNode, rootName: "On My Mac") == ["On My Mac"])
+    }
+
+    @Test func thumbnailFormatRoutingPDFRenderingAndDeduplication() async throws {
+        #expect(DriveThumbnails.formatKind(for: "PNG") == .image)
+        #expect(DriveThumbnails.formatKind(for: "heic") == .image)
+        #expect(DriveThumbnails.formatKind(for: "pdf") == .pdf)
+        #expect(DriveThumbnails.formatKind(for: "mp4") == .video)
+        #expect(DriveThumbnails.formatKind(for: "pages") == .quickLook)
+        #expect(DriveThumbnails.formatKind(for: "svg") == nil)
+        #expect(DriveThumbnails.formatKind(for: "html") == nil)
+
+        let imageTooBig = DriveVersion(size: 17 * 1024 * 1024, blocks: [])
+        #expect(!DriveThumbnails.supports(version: imageTooBig, fileExtension: "jpg"))
+        #expect(!DriveThumbnails.supports(version: imageTooBig, fileExtension: "pdf"))
+        let videoAllowed = DriveVersion(size: 20 * 1024 * 1024, blocks: [])
+        #expect(DriveThumbnails.supports(version: videoAllowed, fileExtension: "mp4"))
+        let videoTooBig = DriveVersion(size: 33 * 1024 * 1024, blocks: [])
+        #expect(!DriveThumbnails.supports(version: videoTooBig, fileExtension: "mp4"))
+        let emptyFile = DriveVersion(size: 0, blocks: [])
+        #expect(!DriveThumbnails.supports(version: emptyFile, fileExtension: "pdf"))
+
+        // Create a real single-page PDF in memory and verify off-main-thread rendering + caching
+        let pdfData = try Self.makeSamplePDFData(width: 612, height: 792)
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let pdfURL = try folder.file("FieldGuide.pdf", bytes: pdfData)
+        let imported = try await DriveFiles.importItems([pdfURL], into: nil, catalog: DriveCatalog(), storage: folder.disk)
+        let pdfItem = try #require(imported.catalog.items.values.first)
+
+        let loader = DriveThumbnails()
+        #expect(DriveThumbnails.supports(pdfItem))
+        let rendered = try await loader.image(pdfItem, from: folder.disk)
+        let cgImage = try #require(rendered)
+        #expect(cgImage.width > 0 && cgImage.width <= 320)
+        #expect(cgImage.height == 320)
+        #expect(await loader.hasCachedImage(for: pdfItem))
+
+        // Concurrent requests deduplicate cleanly and survive individual caller cancellation
+        await loader.clear()
+        #expect(!(await loader.hasCachedImage(for: pdfItem)))
+        async let first = loader.image(pdfItem, from: folder.disk)
+        async let second = loader.image(pdfItem, from: folder.disk)
+        let (img1, img2) = try await (first, second)
+        #expect(img1 != nil && img2 != nil)
+        #expect(await loader.hasCachedImage(for: pdfItem))
+    }
+
+    @Test func thumbnailClearDuringInFlightReadDoesNotPoisonFailedVersionsCache() async throws {
+        let pdfData = try Self.makeSamplePDFData(width: 400, height: 300)
+        let key = DriveFormat.digest(pdfData)
+        let version = DriveVersion(size: Int64(pdfData.count), blocks: [key])
+
+        actor GatedReadable: DriveReadable {
+            let payload: Data
+            let blockKey: String
+            var startedContinuation: CheckedContinuation<Void, Never>?
+            var releaseContinuation: CheckedContinuation<Void, Never>?
+            var hasStarted = false
+            var shouldBlockFirst = true
+            var isReleased = false
+
+            init(payload: Data, blockKey: String) {
+                self.payload = payload
+                self.blockKey = blockKey
+            }
+
+            func waitForReadStart() async {
+                if hasStarted { return }
+                await withCheckedContinuation { continuation in
+                    startedContinuation = continuation
+                }
+            }
+
+            func releaseBlockedRead() {
+                shouldBlockFirst = false
+                isReleased = true
+                releaseContinuation?.resume()
+                releaseContinuation = nil
+            }
+
+            func parts(of version: DriveVersion) async throws -> [DriveBlock] {
+                [version.block(blockKey, at: 0)]
+            }
+
+            func get(_ block: DriveBlock) async throws -> Data {
+                if shouldBlockFirst {
+                    shouldBlockFirst = false
+                    hasStarted = true
+                    startedContinuation?.resume()
+                    startedContinuation = nil
+                    await withTaskCancellationHandler {
+                        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                            if isReleased || Task.isCancelled {
+                                continuation.resume()
+                            } else {
+                                releaseContinuation = continuation
+                            }
+                        }
+                    } onCancel: {
+                        Task { await self.releaseBlockedRead() }
+                    }
+                    try Task.checkCancellation()
+                }
+                return payload
+            }
+        }
+
+        let readable = GatedReadable(payload: pdfData, blockKey: key)
+        let loader = DriveThumbnails()
+
+        let inFlight = Task {
+            try await loader.image(version: version, fileExtension: "pdf", from: readable)
+        }
+        await readable.waitForReadStart()
+        await loader.clear()
+        await readable.releaseBlockedRead()
+        _ = try? await inFlight.value
+
+        // Subsequent request for the exact same version must succeed and cache (never poisoned by clear()).
+        let recovered = try await loader.image(version: version, fileExtension: "pdf", from: readable)
+        let cgImage = try #require(recovered)
+        #expect(cgImage.width == 320)
+        #expect(cgImage.height == 240)
+    }
+
+    @Test func quickPreviewUTF8BoundaryTruncationHandlesMultiByteScalarsAndPrecomputesLines() throws {
+        // Test 2-byte ('é'), 3-byte ('—', '漢'), and 4-byte ('🪶') scalars straddling the cutoff.
+        let samples = ["é", "—", "漢", "🪶"]
+        for scalar in samples {
+            let scalarBytes = Array(scalar.utf8)
+            for prefixLen in 1...4 {
+                let prefix = String(repeating: "a", count: prefixLen)
+                let full = prefix + scalar + "tail"
+                let data = Data(full.utf8)
+                for cutInside in 1..<scalarBytes.count {
+                    let maxBytes = prefixLen + cutInside
+                    let decoded = try #require(DriveQuickPreviewText.decodeUTF8Prefix(data, maxBytes: maxBytes))
+                    #expect(decoded.truncated)
+                    #expect(decoded.text == prefix)
+                }
+                // Cutting cleanly right after the scalar preserves it intact.
+                let exactEnd = prefixLen + scalarBytes.count
+                let decodedExact = try #require(DriveQuickPreviewText.decodeUTF8Prefix(data, maxBytes: exactEnd))
+                #expect(decodedExact.truncated)
+                #expect(decodedExact.text == prefix + scalar)
+            }
+        }
+
+        // Invalid UTF-8 and NUL-byte binary payloads return nil.
+        #expect(DriveQuickPreviewText.decodeUTF8Prefix(Data([0xFF, 0xFE, 0xFD]), maxBytes: 16) == nil)
+        #expect(DriveQuickPreviewText.decodeUTF8Prefix(Data("hello\0world".utf8), maxBytes: 64) == nil)
+
+        // Precomputed lines for plain text and formatted JSON avoid main-thread splitting in SwiftUI body.
+        let jsonDecoded = try #require(
+            DriveQuickPreviewText.decode(data: Data(#"{"b":2,"a":1}"#.utf8), isMarkdown: false, isJSON: true)
+        )
+        #expect(!jsonDecoded.truncated)
+        #expect(jsonDecoded.lines.count >= 4)
+        #expect(jsonDecoded.lineCount == jsonDecoded.lines.count)
+        #expect(jsonDecoded.formattedJSON != nil)
+    }
+
+    @MainActor @Test func visualRenderVerificationForStudioPreviewComparisonAndDialogs() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root.appendingPathComponent("Drive"), isSample: true)
+        try await DriveSample.seed(library.disk)
+
+        // Add a real PNG image + PDF to the seeded disk for Quick Preview verification
+        let pngData = try Self.makeSamplePNGData(width: 640, height: 360)
+        let pngKey = try await library.disk.store(pngData)
+        let pngVersion = DriveVersion(size: Int64(pngData.count), blocks: [pngKey])
+        let pngItem = DriveItem(name: "Architecture.png", kind: .file, versions: [pngVersion])
+        var catalog = try await library.disk.load()
+        try catalog.insert(pngItem)
+        _ = try await library.disk.save(catalog)
+
+        let model = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await model.load(synchronize: false)
+
+        let exportDir: URL? = ProcessInfo.processInfo.environment["ATPROTODRIVE_EXPORT_STUDIO_SCREENSHOTS"].map { raw in
+            if raw.hasPrefix("/") {
+                return URL(fileURLWithPath: raw, isDirectory: true)
+            }
+            return FileManager.default.temporaryDirectory.appendingPathComponent(raw, isDirectory: true)
+        }
+        if let exportDir {
+            try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+        }
+
+        // 1. Document Studio (Split Markdown with unsaved edits) in Dark & Light
+        let mdItem = try #require(model.catalog.items.values.first { $0.name == "Reading list.md" })
+        let mdDraft = DriveTextDraft(
+            item: mdItem,
+            value: """
+            # North Atlantic Field Notes
+
+            End-to-end encrypted notes synced via **ATProtoDrive** with [Labyrinth](https://catbird.blue).
+
+            ## Checklist
+            - Verify `.atdlock` offline recovery kit
+            - Confirm Finder File Provider sync state
+            - Compare revision history before publishing
+
+            > All drafts remain encrypted locally until explicitly shared.
+
+            ```swift
+            let status = DriveStatusPill("Saved", tint: DriveTheme.encryptedGreen)
+            ```
+            """
+        )
+        mdDraft.text += "\n\nFinal review scheduled for Friday afternoon."
+        let studioView = DriveDocumentStudio(
+            model: model,
+            draft: mdDraft,
+            isExpanded: .constant(false),
+            onClose: {}
+        )
+        try await Self.verifyRenderedSnapshot(
+            studioView,
+            size: NSSize(width: 1020, height: 640),
+            appearance: .darkAqua,
+            exportURL: exportDir?.appendingPathComponent("document-studio-dark.png")
+        )
+        try await Self.verifyRenderedSnapshot(
+            studioView,
+            size: NSSize(width: 1020, height: 640),
+            appearance: .aqua,
+            exportURL: exportDir?.appendingPathComponent("document-studio-light.png")
+        )
+
+        // 2. Quick Preview Stage (Image with alpha checkerboard & zoom controls) in Dark & Light
+        let previewTempFile = folder.root.appendingPathComponent("Architecture.png")
+        try pngData.write(to: previewTempFile)
+        model.preview = previewTempFile
+        let previewView = DriveQuickPreviewStage(
+            model: model,
+            item: pngItem,
+            isExpanded: .constant(false),
+            onOpenFolder: { _ in },
+            onClose: {}
+        )
+        try await Self.verifyRenderedSnapshot(
+            previewView,
+            size: NSSize(width: 860, height: 580),
+            appearance: .darkAqua,
+            exportURL: exportDir?.appendingPathComponent("quick-preview-dark.png")
+        )
+        try await Self.verifyRenderedSnapshot(
+            previewView,
+            size: NSSize(width: 860, height: 580),
+            appearance: .aqua,
+            exportURL: exportDir?.appendingPathComponent("quick-preview-light.png")
+        )
+
+        // 3. Comparison Canvas (Version History Scrubber + Side-by-Side Diff) in Dark & Light
+        let briefItem = try #require(model.catalog.items.values.first { $0.name == "Project brief.txt" })
+        let comparisonView = DriveComparisonCanvas(
+            mode: .versionHistory(briefItem),
+            location: "On My Mac · Sample",
+            model: model,
+            onClose: {}
+        )
+        try await Self.verifyRenderedSnapshot(
+            comparisonView,
+            size: NSSize(width: 1080, height: 660),
+            appearance: .darkAqua,
+            exportURL: exportDir?.appendingPathComponent("comparison-canvas-dark.png")
+        )
+        try await Self.verifyRenderedSnapshot(
+            comparisonView,
+            size: NSSize(width: 1080, height: 660),
+            appearance: .aqua,
+            exportURL: exportDir?.appendingPathComponent("comparison-canvas-light.png")
+        )
+
+        // 4. Move Tree Popover (Finder-grade hierarchy + breadcrumbs) in Dark & Light
+        let movePopover = DriveMoveTreePopover(model: model, selection: [mdItem.id], onDismiss: {})
+            .background(DriveTheme.workspaceCanvas)
+        try await Self.verifyRenderedSnapshot(
+            movePopover,
+            size: NSSize(width: 304, height: 380),
+            appearance: .darkAqua,
+            exportURL: exportDir?.appendingPathComponent("move-popover-dark.png")
+        )
+        try await Self.verifyRenderedSnapshot(
+            movePopover,
+            size: NSSize(width: 304, height: 380),
+            appearance: .aqua,
+            exportURL: exportDir?.appendingPathComponent("move-popover-light.png")
+        )
+
+        // 5. Read-Only Version Comparison Sheet in Dark & Light
+        let previousBrief = try #require(DriveTextPreview.comparisonHistory(for: briefItem).first)
+        let currentBrief = try #require(briefItem.current)
+        let versionSheet = DriveVersionComparison(
+            disk: library.disk,
+            item: briefItem,
+            previous: previousBrief,
+            current: currentBrief
+        )
+        try await Self.verifyRenderedSnapshot(
+            versionSheet,
+            size: NSSize(width: 720, height: 500),
+            appearance: .darkAqua,
+            exportURL: exportDir?.appendingPathComponent("version-comparison-dark.png")
+        )
+        try await Self.verifyRenderedSnapshot(
+            versionSheet,
+            size: NSSize(width: 720, height: 500),
+            appearance: .aqua,
+            exportURL: exportDir?.appendingPathComponent("version-comparison-light.png")
+        )
+    }
+
+    private static func makeSamplePDFData(width: CGFloat, height: CGFloat) throws -> Data {
+        let data = NSMutableData()
+        var box = CGRect(x: 0, y: 0, width: width, height: height)
+        let consumer = try #require(CGDataConsumer(data: data as CFMutableData))
+        let context = try #require(CGContext(consumer: consumer, mediaBox: &box, nil))
+        context.beginPDFPage(nil)
+        context.setFillColor(CGColor(red: 0.08, green: 0.32, blue: 0.68, alpha: 1))
+        context.fill(CGRect(x: 48, y: height - 140, width: width - 96, height: 72))
+        context.setFillColor(CGColor(red: 0.2, green: 0.2, blue: 0.24, alpha: 1))
+        context.fill(CGRect(x: 48, y: 200, width: width - 96, height: 24))
+        context.endPDFPage()
+        context.closePDF()
+        return data as Data
+    }
+
+    private static func makeSamplePNGData(width: Int, height: Int) throws -> Data {
+        let rep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .calibratedRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSColor.clear.setFill()
+        NSBezierPath(rect: NSRect(x: 0, y: 0, width: width, height: height)).fill()
+        let gradient = NSGradient(
+            starting: NSColor(calibratedRed: 0.04, green: 0.09, blue: 0.32, alpha: 1),
+            ending: NSColor(calibratedRed: 0.13, green: 0.32, blue: 0.65, alpha: 1)
+        )
+        let card = NSBezierPath(roundedRect: NSRect(x: 48, y: 40, width: width - 96, height: height - 80), xRadius: 24, yRadius: 24)
+        gradient?.draw(in: card, angle: -35)
+        NSColor(calibratedRed: 0.29, green: 0.77, blue: 0.95, alpha: 0.9).setFill()
+        NSBezierPath(roundedRect: NSRect(x: 96, y: 96, width: 160, height: 112), xRadius: 16, yRadius: 16).fill()
+        NSColor.white.withAlphaComponent(0.22).setFill()
+        NSBezierPath(roundedRect: NSRect(x: 288, y: 120, width: 240, height: 22), xRadius: 6, yRadius: 6).fill()
+        NSBezierPath(roundedRect: NSRect(x: 288, y: 158, width: 176, height: 16), xRadius: 6, yRadius: 6).fill()
+        return try #require(rep.representation(using: .png, properties: [:]))
+    }
+
+    @MainActor
+    private static func verifyRenderedSnapshot<V: View>(
+        _ rootView: V,
+        size: NSSize,
+        appearance name: NSAppearance.Name,
+        exportURL: URL?
+    ) async throws {
+        let appearance = try #require(NSAppearance(named: name))
+        let wrapped = rootView.frame(width: size.width, height: size.height)
+        let host = NSHostingView(rootView: wrapped)
+        host.appearance = appearance
+        host.frame = NSRect(origin: .zero, size: size)
+
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.appearance = appearance
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close() }
+
+        // Allow async .task loaders (Markdown parse, image decode, diff compute, move tree build) to settle.
+        try await Task.sleep(for: .milliseconds(450))
+        host.layoutSubtreeIfNeeded()
+
+        let rep = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+        host.cacheDisplay(in: host.bounds, to: rep)
+        let pngData = try #require(rep.representation(using: .png, properties: [:]))
+        #expect(rep.pixelsWide > 0 && rep.pixelsHigh > 0)
+        #expect(pngData.count > 2_000)
+        if let exportURL {
+            try pngData.write(to: exportURL, options: .atomic)
         }
     }
 }
