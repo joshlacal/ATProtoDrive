@@ -23,6 +23,11 @@ struct DriveEncryptionSheet: View {
     @State private var confirmingLock = false
     @State private var hasPendingEdits = false
     @State private var showTechnicalDetails = false
+    @State private var copiedField: String?
+
+    private var vaultName: String {
+        model.teamDrive?.displayTitle ?? "My Drive"
+    }
 
     private var canCommitUpgrade: Bool {
         guard let challenge = pendingChallenge, pendingCode != nil else { return false }
@@ -47,26 +52,49 @@ struct DriveEncryptionSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label(
-                model.isEncrypted ? "End-to-End Encryption Active" : "Turn On End-to-End Encryption",
-                systemImage: model.isEncrypted ? "lock.shield.fill" : "lock.shield"
-            )
-            .font(.title2.bold())
-            .foregroundStyle(model.isEncrypted ? Color.green : Color.primary)
+        VStack(spacing: 0) {
+            sheetHeader
+                .padding(.horizontal, 22)
+                .padding(.top, 20)
+                .padding(.bottom, 14)
 
-            if model.isEncrypted {
-                activeView
-            } else {
-                upgradeView
-            }
+            Divider()
 
-            if let error = model.problem {
-                Text(error)
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .textSelection(.enabled)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if model.isEncrypted {
+                        activeView
+                    } else {
+                        upgradeView
+                    }
+
+                    if let error = model.problem {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.callout)
+                                .foregroundStyle(DriveTheme.destructiveRed)
+                                .padding(.top, 1)
+                            Text(error)
+                                .font(.callout)
+                                .foregroundStyle(DriveTheme.destructiveRed)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(DriveTheme.destructiveRed.opacity(0.09), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                                .strokeBorder(DriveTheme.destructiveRed.opacity(0.28), lineWidth: 1)
+                        )
+                    }
+                }
+                .padding(.horizontal, 22)
+                .padding(.vertical, 16)
             }
+            .frame(maxHeight: 540)
+
+            Divider()
 
             HStack {
                 if let busy = model.busy {
@@ -77,10 +105,11 @@ struct DriveEncryptionSheet: View {
                     .keyboardShortcut(model.isEncrypted ? .defaultAction : .cancelAction)
                     .disabled(model.busy != nil)
             }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 14)
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(24)
-        .frame(width: 490)
+        .frame(width: 460)
+        .background(DriveTheme.workspaceCanvas)
         .interactiveDismissDisabled(model.busy != nil)
         .task {
             descriptor = try? await model.spaceStorage?.encryptionDescriptor()
@@ -131,6 +160,40 @@ struct DriveEncryptionSheet: View {
         }
     }
 
+    private var sheetHeader: some View {
+        HStack(spacing: 14) {
+            LabyrinthVaultEmblem(
+                systemImage: model.isEncrypted ? "lock.shield.fill" : "lock.shield",
+                accent: model.isEncrypted ? .indigo : .accentColor,
+                size: 44
+            )
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 8) {
+                    Text(model.isEncrypted ? "End-to-End Encryption" : "Turn On End-to-End Encryption")
+                        .font(.title2.bold())
+                    Text(model.isEncrypted ? "Active" : "Unencrypted")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(model.isEncrypted ? DriveTheme.encryptedGreen : DriveTheme.conflictAmber)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            (model.isEncrypted ? DriveTheme.encryptedGreen : DriveTheme.conflictAmber).opacity(0.14),
+                            in: Capsule()
+                        )
+                }
+                Text(
+                    model.teamDrive != nil
+                        ? vaultName
+                        : (model.account?.handle ?? "My Drive")
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+
     private func refreshStoredKeychainStatus() async {
         do {
             hasStoredKeychainCode = try await model.storedRecoveryCode() != nil
@@ -146,6 +209,7 @@ struct DriveEncryptionSheet: View {
         verifyCode.clear()
         verifyValidationMessage = nil
         verificationStatus = nil
+        copiedField = nil
         clearPendingUpgradeBuffers()
     }
 
@@ -155,6 +219,17 @@ struct DriveEncryptionSheet: View {
         pendingFirstAnswer = ""
         pendingSecondAnswer = ""
         pendingHasRecordedCard = false
+    }
+
+    private func copyMetadata(_ value: String, field: String) {
+        guard PasteboardHelper.copyString(value) else { return }
+        copiedField = field
+        Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            if copiedField == field {
+                copiedField = nil
+            }
+        }
     }
 
     private func verifySavedCode() {
@@ -193,87 +268,80 @@ struct DriveEncryptionSheet: View {
         Text(model.teamDrive != nil
              ? "Files, folder names, and version history in this Team Drive are encrypted on this Mac before upload. Only people with group access and the recovery code can read them."
              : "Files, folder names, and version history in My Drive are encrypted on this Mac before upload. Your server cannot read your file names or contents.")
+            .font(.callout)
             .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
 
         if let space = model.cloud {
-            VStack(alignment: .leading, spacing: 8) {
-                LabeledContent("This Mac") {
-                    Text(hasStoredKeychainCode ? "Unlocked" : "Locked")
-                        .foregroundStyle(hasStoredKeychainCode ? Color.green : Color.secondary)
+            VStack(alignment: .leading, spacing: 0) {
+                metadataRow("This Mac") {
+                    Label(
+                        hasStoredKeychainCode ? "Unlocked" : "Locked",
+                        systemImage: hasStoredKeychainCode ? "checkmark.circle.fill" : "lock.fill"
+                    )
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(hasStoredKeychainCode ? DriveTheme.encryptedGreen : .secondary)
                 }
 
+                Divider()
+
                 DisclosureGroup("Technical details", isExpanded: $showTechnicalDetails) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        LabeledContent("Suite", value: model.teamDrive != nil ? "Labyrinth Storage v3" : DriveSpaceVaultDescriptor.suiteName)
+                    VStack(spacing: 0) {
+                        metadataRow("Suite") {
+                            Text(model.teamDrive != nil ? "Labyrinth Storage v3" : DriveSpaceVaultDescriptor.suiteName)
+                                .font(.callout)
+                        }
                         if let team = model.teamDrive {
-                            LabeledContent("Group Authority") {
-                                Text(team.groupDID)
-                                    .font(.caption.monospaced())
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .textSelection(.enabled)
+                            Divider()
+                            metadataRow("Group Authority") {
+                                copyableMonospaceValue(team.groupDID, field: "groupDID")
                             }
                         }
-                        LabeledContent("Space") {
-                            Text(space.spaceURI)
-                                .font(.caption.monospaced())
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .textSelection(.enabled)
+                        Divider()
+                        metadataRow("Space") {
+                            copyableMonospaceValue(space.spaceURI, field: "spaceURI")
                         }
                         if let descriptor {
-                            LabeledContent("Salt fingerprint") {
+                            Divider()
+                            metadataRow("Salt fingerprint") {
                                 Text(String(descriptor.saltHex.prefix(16)) + "…")
-                                    .font(.caption.monospaced())
+                                    .font(.system(.caption, design: .monospaced))
+                                    .monospacedDigit()
                                     .textSelection(.enabled)
                             }
                         }
                     }
-                    .padding(.top, 6)
+                    .padding(.top, 4)
                 }
+                .font(.callout)
                 .foregroundStyle(.secondary)
+                .padding(.vertical, 8)
             }
-            .font(.callout)
-            .padding(.vertical, 4)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+            .overlay(
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                    .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+            )
         }
 
         if model.teamDrive == nil {
             Text("Shared copies created with Share a Copy are stored separately without end-to-end encryption and can be read by the server.")
-                .font(.callout)
+                .font(.caption)
                 .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
 
-        Divider()
-
         if let revealedCode {
-            let displayCode = LabyrinthRecoveryCode.parse(revealedCode)?.groupedHyphenated ?? revealedCode
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Recovery code (keep this somewhere separate and safe):")
-                    .font(.callout.weight(.medium))
-                Text(displayCode)
-                    .font(.body.monospaced())
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(DriveTheme.inputSurface, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                            .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
-                    )
-                    .textSelection(.enabled)
-                    .privacySensitive()
-                HStack {
-                    Button("Copy Code", systemImage: "doc.on.doc") {
-                        _ = Self.copyRecoveryCode(displayCode)
-                    }
-                    Button("Hide Code") {
-                        self.revealedCode = nil
-                    }
-                }
-            }
+            LabyrinthRevealedCodeCard(
+                rawCode: revealedCode,
+                accountHandle: model.teamDrive?.groupHandle ?? model.account?.handle,
+                spaceURI: model.spaceStorage?.spaceURI,
+                onHide: { self.revealedCode = nil }
+            )
         } else {
-            HStack(spacing: 10) {
-                Button("Reveal Recovery Code", systemImage: "key") {
+            HStack(spacing: 8) {
+                Button("Reveal Code", systemImage: "key") {
                     Task {
                         do {
                             model.problem = nil
@@ -298,20 +366,23 @@ struct DriveEncryptionSheet: View {
                     }
                 }
                 .disabled(descriptor == nil)
-                Spacer()
-                Button("Lock on This Mac…", systemImage: "lock", role: .destructive) {
+                Spacer(minLength: 4)
+                Button("Lock…", systemImage: "lock", role: .destructive) {
                     Task {
                         hasPendingEdits = await model.hasPendingOfflineEdits()
                         confirmingLock = true
                     }
                 }
                 .disabled(model.busy != nil)
+                .help("Lock \(vaultName) on this Mac")
             }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
         }
 
         if showingVerify && revealedCode == nil {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Test a saved recovery code against this vault without locking My Drive on this Mac.")
+                Text("Test a saved recovery code against this vault without locking \(vaultName) on this Mac.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -329,17 +400,17 @@ struct DriveEncryptionSheet: View {
                 if let verificationStatus {
                     switch verificationStatus {
                     case .matched:
-                        Label("Recovery code matches this My Drive vault.", systemImage: "checkmark.circle.fill")
+                        Label("Recovery code matches this \(vaultName) vault.", systemImage: "checkmark.circle.fill")
                             .font(.callout)
-                            .foregroundStyle(.green)
+                            .foregroundStyle(DriveTheme.encryptedGreen)
                     case .mismatch:
-                        Label("That recovery code does not match this My Drive vault.", systemImage: "xmark.circle.fill")
+                        Label("That recovery code does not match this \(vaultName) vault.", systemImage: "xmark.circle.fill")
                             .font(.callout)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(DriveTheme.destructiveRed)
                     case .unavailable:
                         Label("Vault descriptor is not loaded yet. Try reopening this sheet.", systemImage: "exclamationmark.triangle")
                             .font(.callout)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                     }
                 }
 
@@ -347,25 +418,48 @@ struct DriveEncryptionSheet: View {
                     Button("Import Recovery File") {
                         importCodeForVerification()
                     }
+                    .controlSize(.small)
                     Spacer()
                     Button("Verify Recovery Code") {
                         verifySavedCode()
                     }
                     .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
                     .disabled(!verifyCode.isValid || descriptor == nil)
                 }
             }
-            .padding(.top, 2)
+            .padding(12)
+            .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+            .overlay(
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                    .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+            )
         }
     }
 
     @ViewBuilder
     private var upgradeView: some View {
         Text("Encrypt My Drive on this Mac before files are uploaded so your server cannot read your file names, folder names, or file contents.")
-
-        Text("Important: Turning on encryption protects new and updated files going forward. Earlier unencrypted files already uploaded may still remain on the server.")
             .font(.callout)
-            .foregroundStyle(.orange)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.callout)
+                .foregroundStyle(DriveTheme.conflictAmber)
+                .padding(.top, 1)
+            Text("Important: Turning on encryption protects new and updated files going forward. Earlier unencrypted files already uploaded may still remain on the server.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .background(DriveTheme.conflictAmber.opacity(0.09), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .strokeBorder(DriveTheme.conflictAmber.opacity(0.28), lineWidth: 1)
+        )
 
         if let pendingCode, let pendingChallenge {
             VStack(alignment: .leading, spacing: 12) {
@@ -381,7 +475,7 @@ struct DriveEncryptionSheet: View {
                 )
                 HStack {
                     Spacer()
-                    Button("Encrypt My Drive") {
+                    Button("Encrypt \(vaultName)") {
                         let canonical = pendingCode.canonicalV2Code
                         model.upgradeToEncrypted(recoveryCode: canonical)
                     }
@@ -410,6 +504,39 @@ struct DriveEncryptionSheet: View {
             }
             .buttonStyle(.borderedProminent)
             .disabled(model.busy != nil || model.spaceStorage == nil)
+        }
+    }
+
+    private func metadataRow<Value: View>(_ label: String, @ViewBuilder value: () -> Value) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
+            value()
+        }
+        .padding(.vertical, 8)
+    }
+
+    private func copyableMonospaceValue(_ value: String, field: String) -> some View {
+        HStack(spacing: 6) {
+            Text(value)
+                .font(.system(.caption, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .help(value)
+            Button {
+                copyMetadata(value, field: field)
+            } label: {
+                Image(systemName: copiedField == field ? "checkmark" : "doc.on.doc")
+                    .font(.caption2)
+                    .foregroundStyle(copiedField == field ? DriveTheme.encryptedGreen : .secondary)
+            }
+            .buttonStyle(.borderless)
+            .help(copiedField == field ? "Copied" : "Copy")
+            .accessibilityLabel(copiedField == field ? "Copied" : "Copy \(field)")
         }
     }
 }

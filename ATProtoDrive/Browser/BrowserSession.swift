@@ -40,6 +40,9 @@ struct DriveSidebarDropTarget {
     func acceptsInternalDrop(on target: BrowserSource) -> Bool {
         guard !readOnly, !inTrash else { return false }
         if let accountDID {
+            if source == .account(did: accountDID, destination: .teamDrives) {
+                return target == .account(did: accountDID, destination: .teamDrives)
+            }
             return target == .account(did: accountDID, destination: .drive)
                 || target == .account(did: accountDID, destination: .driveStarred)
                 || target == .account(did: accountDID, destination: .driveTrash)
@@ -50,6 +53,9 @@ struct DriveSidebarDropTarget {
     func acceptsFileDrop(on target: BrowserSource) -> Bool {
         guard !readOnly, !inTrash else { return false }
         if let accountDID {
+            if source == .account(did: accountDID, destination: .teamDrives) {
+                return target == .account(did: accountDID, destination: .teamDrives)
+            }
             return target == .account(did: accountDID, destination: .drive)
                 || target == .account(did: accountDID, destination: .driveStarred)
         }
@@ -88,6 +94,42 @@ public final class BrowserSession {
         let shouldAllow: @MainActor (NavigationTransition) -> Bool
     }
 
+    struct DrivePendingAction: Equatable, Sendable {
+        enum Kind: Equatable, Sendable {
+            case revealItem(UUID, preferredSection: DriveSection)
+            case openConflicts(itemID: UUID?)
+            case focusUnlock
+        }
+
+        let targetSource: BrowserSource
+        let teamSpaceURI: String?
+        let kind: Kind
+
+        init(targetSource: BrowserSource, teamSpaceURI: String? = nil, kind: Kind) {
+            self.targetSource = targetSource
+            self.teamSpaceURI = teamSpaceURI
+            self.kind = kind
+        }
+
+        /// Matches against a `DriveWorkspace`'s own immutable identity rather than
+        /// `session.selectedSource` so an outgoing workspace cannot hijack a deep-link
+        /// action intended for the incoming workspace during a cross-drive transition.
+        func matchesWorkspace(accountDID: String?, readOnly: Bool, teamSpaceURI currentTeamURI: String?) -> Bool {
+            guard !readOnly else { return false }
+            switch targetSource {
+            case .global(let dest) where BrowserSource.global(dest).isLocalDrive:
+                return accountDID == nil && teamSpaceURI == nil && currentTeamURI == nil
+            case .account(let did, .drive):
+                return accountDID == did && teamSpaceURI == nil && currentTeamURI == nil
+            case .account(let did, .teamDrives):
+                guard let teamSpaceURI else { return false }
+                return accountDID == did && currentTeamURI == teamSpaceURI
+            default:
+                return false
+            }
+        }
+    }
+
     var isLocationPickerPresented = false
     public var isAddAccountSheetPresented = false
     var activeDriveDropTarget: DriveSidebarDropTarget?
@@ -95,6 +137,8 @@ public final class BrowserSession {
     var activeDriveLens: DriveWorkspaceLens?
     var requestedDriveLens: DriveWorkspaceLens?
     private(set) var requestedDriveLensToken = 0
+    var pendingDriveAction: DrivePendingAction?
+    private(set) var pendingDriveActionToken = 0
 
     func requestDriveLens(_ lens: DriveWorkspaceLens, for accountDID: String) {
         if selectedSource?.accountDriveDID != accountDID {
@@ -103,6 +147,23 @@ public final class BrowserSession {
         guard selectedSource?.accountDriveDID == accountDID else { return }
         requestedDriveLens = lens
         requestedDriveLensToken &+= 1
+    }
+
+    func requestDriveAction(_ action: DrivePendingAction) {
+        pendingDriveAction = action
+        pendingDriveActionToken &+= 1
+    }
+
+    func consumePendingDriveAction(
+        matchingAccountDID accountDID: String?,
+        readOnly: Bool,
+        teamSpaceURI: String?
+    ) -> DrivePendingAction? {
+        guard let pending = pendingDriveAction,
+              pending.matchesWorkspace(accountDID: accountDID, readOnly: readOnly, teamSpaceURI: teamSpaceURI)
+        else { return nil }
+        pendingDriveAction = nil
+        return pending
     }
     public var isInspectorPresented: Bool {
         didSet {

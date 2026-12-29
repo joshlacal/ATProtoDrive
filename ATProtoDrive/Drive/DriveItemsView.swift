@@ -551,6 +551,28 @@ enum DriveGridRange {
     }
 }
 
+/// Pure, cycle-safe validation for internal folder and breadcrumb drops.
+enum DriveDropValidation {
+    static func canMove(_ ids: Set<UUID>, into destination: UUID?, in catalog: DriveCatalog) -> Bool {
+        guard !ids.isEmpty else { return false }
+        if let destination {
+            guard let target = catalog.items[destination],
+                  target.isFolder,
+                  !catalog.isTrashed(target),
+                  !ids.contains(destination)
+            else { return false }
+            let ancestorIDs = Set(catalog.ancestors(of: target).map(\.id))
+            if !ancestorIDs.isDisjoint(with: ids) {
+                return false
+            }
+        }
+        return ids.contains { id in
+            guard let item = catalog.items[id], !catalog.isTrashed(item) else { return false }
+            return item.parent != destination
+        }
+    }
+}
+
 extension DriveBrowser {
     private var acceptsFileCommands: Bool {
         loaded && !hasModalOperation && dialog == nil && comparison == nil && activeLens == nil && preview == nil && inlineRename == nil
@@ -606,42 +628,92 @@ extension DriveWorkspace {
     var itemsArea: some View {
         let items = model.visible
         let openSelection = searching ? nil : DriveOpenAction(model: model, session: session, open: open)
+        let isInteractiveCanvas = !(searching || model.inlineRename != nil || model.dialog != nil || model.comparison != nil
+            || model.activeLens != nil || model.preview != nil || session.isLocationPickerPresented)
         let fileCommands: DriveFileCommands?
-        if searching || model.inlineRename != nil || model.dialog != nil || model.comparison != nil
-            || model.activeLens != nil || model.preview != nil || session.isLocationPickerPresented {
+        let viewCommands: DriveViewCommands?
+        if !isInteractiveCanvas {
             fileCommands = nil
+            viewCommands = nil
         } else {
             let model = self.model
             let session = self.session
-            let duplicateAction: (@MainActor @Sendable () -> Void)?
-            if !model.readOnly && model.query.section != .trash && !model.selection.isEmpty && !model.hasModalOperation {
-                duplicateAction = { @MainActor @Sendable in model.duplicate() }
-            } else {
-                duplicateAction = nil
-            }
-            let getInfoAction: (@MainActor @Sendable () -> Void)?
-            if !model.selection.isEmpty {
-                getInfoAction = { @MainActor @Sendable in session.isInspectorPresented = true }
-            } else {
-                getInfoAction = nil
-            }
-            let copyAction: (@MainActor @Sendable () -> Void)?
-            if !model.readOnly && model.query.section != .trash && !model.selection.isEmpty {
-                copyAction = { @MainActor @Sendable in _ = model.copySelectionToPasteboard() }
-            } else {
-                copyAction = nil
-            }
-            let pasteAction: (@MainActor @Sendable () -> Void)?
-            if model.canAdd && model.canPasteFromPasteboard() {
-                pasteAction = { @MainActor @Sendable in _ = model.pasteFromPasteboard() }
-            } else {
-                pasteAction = nil
-            }
+            let selected = model.selected
+            let mounted = isMountedInFinder
+            let eligibility = DriveCommandEligibility.evaluate(
+                loaded: model.loaded,
+                readOnly: model.readOnly,
+                inTrash: model.query.section == .trash,
+                canAdd: model.canAdd,
+                canDelete: model.canDelete,
+                hasModalOperation: model.hasModalOperation,
+                selectionCount: model.selection.count,
+                singleItemIsFolder: selected?.isFolder ?? false,
+                singleItemIsArchive: selected?.fileExtension == DriveArchive.fileExtension,
+                canInlineRenameSingle: selected.map { model.canInlineRename($0) } ?? false,
+                isMountedInFinder: mounted,
+                canPasteFromPasteboard: model.canPasteFromPasteboard()
+            )
+
             fileCommands = DriveFileCommands(
-                duplicate: duplicateAction,
-                getInfo: getInfoAction,
-                copy: copyAction,
-                paste: pasteAction
+                newFolder: eligibility.canNewFolder ? { @MainActor @Sendable in model.dialog = .newFolder } : nil,
+                newFolderWithSelection: eligibility.canNewFolderWithSelection ? { @MainActor @Sendable in
+                    model.prepareGroup(model.selection)
+                } : nil,
+                newTextDocument: eligibility.canNewTextDocument ? { @MainActor @Sendable in
+                    model.requestNewTextDocument()
+                } : nil,
+                duplicate: eligibility.canDuplicate ? { @MainActor @Sendable in model.duplicate() } : nil,
+                getInfo: eligibility.canGetInfo ? { @MainActor @Sendable in
+                    session.isInspectorPresented.toggle()
+                } : nil,
+                rename: eligibility.canRename ? { @MainActor @Sendable in
+                    if let target = model.selected {
+                        model.beginInlineRename(target, surface: .canvas)
+                    }
+                } : nil,
+                quickLook: eligibility.canQuickLook ? { @MainActor @Sendable in
+                    if let target = model.selected {
+                        _ = model.requestQuickLook(target)
+                    }
+                } : nil,
+                openWithDefaultApp: eligibility.canOpenWithDefaultApp ? { @MainActor @Sendable in
+                    if let target = model.selected {
+                        openWithDefaultApp(target)
+                    }
+                } : nil,
+                revealInFinder: eligibility.canRevealInFinder ? { @MainActor @Sendable in
+                    revealInFinderOrSave(model.selection)
+                } : nil,
+                revealInFinderTitle: eligibility.revealInFinderTitle,
+                copyPath: eligibility.canCopyPath ? { @MainActor @Sendable in
+                    copyPath(for: model.selection)
+                } : nil,
+                copyLink: eligibility.canCopyLink ? { @MainActor @Sendable in
+                    copyDeepLink(for: model.selection)
+                } : nil,
+                moveToTrash: eligibility.canMoveToTrash ? { @MainActor @Sendable in
+                    if model.query.section == .trash {
+                        model.deletion = .items(model.selection)
+                    } else {
+                        model.trashOrRestore()
+                    }
+                } : nil,
+                moveToTrashTitle: eligibility.moveToTrashTitle,
+                copy: eligibility.canCopy ? { @MainActor @Sendable in
+                    _ = model.copySelectionToPasteboard()
+                } : nil,
+                paste: eligibility.canPaste ? { @MainActor @Sendable in
+                    _ = model.pasteFromPasteboard()
+                } : nil
+            )
+            viewCommands = DriveViewCommands(
+                isGrid: grid,
+                showList: { @MainActor @Sendable in grid = false },
+                showGrid: { @MainActor @Sendable in grid = true },
+                openGoToFolder: model.loaded && !model.hasModalOperation ? { @MainActor @Sendable in
+                    model.dialog = .goToFolder
+                } : nil
             )
         }
         return Group {
@@ -674,6 +746,7 @@ extension DriveWorkspace {
         } isTargeted: { dropTarget = $0 }
         .focusedValue(\.driveOpen, openSelection)
         .focusedValue(\.driveFileCommands, fileCommands)
+        .focusedValue(\.driveViewCommands, viewCommands)
         .onDeleteCommand {
             guard !searching, model.inlineRename == nil, !model.readOnly, !model.selection.isEmpty else { return }
             guard model.query.section != .trash else {
@@ -1153,7 +1226,10 @@ private struct DriveDropTargetModifier: ViewModifier {
                 DriveFilePromiseDragBridge(model: model, item: item)
             }
         }
-        if !canDrop {
+        // Only attach folder drop destinations to folders so Finder file drops over
+        // regular file rows bubble cleanly to the canvas drop overlay instead of
+        // swallowing `isTargeted` with no visual feedback.
+        if !canDrop || !item.isFolder {
             draggableContent
         } else {
             draggableContent
@@ -1170,18 +1246,20 @@ private struct DriveDropTargetModifier: ViewModifier {
                 }
                 .dropDestination(for: URL.self) { urls, _ in
                     guard model.canAdd, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
-                    model.importFiles(urls, into: item.isFolder ? item.id : nil)
+                    model.importFiles(urls, into: item.id)
                     return true
                 } isTargeted: { targeted in
-                    isURLTargeted = targeted && item.isFolder && model.canAdd
+                    isURLTargeted = targeted && model.canAdd
                 }
                 .dropDestination(for: DriveDrag.self) { payloads, _ in
-                    guard item.isFolder, model.canMutateActiveItems, let payload = payloads.first,
-                          payload.windowID == model.windowID, !payload.ids.contains(item.id) else { return false }
+                    guard model.canMutateActiveItems, let payload = payloads.first,
+                          payload.windowID == model.windowID,
+                          DriveDropValidation.canMove(payload.ids, into: item.id, in: model.catalog)
+                    else { return false }
                     model.moveItems(payload.ids, into: item.id)
                     return true
                 } isTargeted: { targeted in
-                    isInternalTargeted = targeted && item.isFolder && model.canMutateActiveItems
+                    isInternalTargeted = targeted && model.canMutateActiveItems
                 }
         }
     }

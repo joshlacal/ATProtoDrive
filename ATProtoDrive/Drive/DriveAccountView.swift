@@ -13,6 +13,10 @@ struct DriveAccountView: View {
     @State private var owned = false
     @State private var managing: SpaceItem?
     @State private var forgetting: SpaceItem?
+    @State private var copiedSpaceURI: String?
+    @State private var copiedSpaceResetToken = 0
+    @State private var copiedOpenedAuthority = false
+    @State private var copiedOpenedResetToken = 0
     private var source: BrowserSource { .account(did: account.id, destination: .sharedDrive) }
     private var opened: SpaceRef? {
         guard session.path?.source == source, let address = session.path?.driveShareURI else { return nil }
@@ -43,27 +47,62 @@ struct DriveAccountView: View {
         if shared {
             if let opened, let storage = try? DriveSpaces(account: account).openShare(opened.uriString()) {
                 VStack(spacing: 0) {
-                    HStack {
+                    HStack(spacing: 10) {
                         Button(opened.spaceDID == account.id ? "Shared by Me" : "Shared with Me", systemImage: "chevron.left") {
                             owned = opened.spaceDID == account.id
                             session.navigate(to: BrowserPath(source: source))
                         }
-                        Text(opened.spaceDID == account.id ? "Shared by you" : "Shared copy")
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .help(opened.uriString())
-                        Spacer()
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        HStack(spacing: 5) {
+                            Text(opened.spaceDID == account.id ? "Shared by you" : "Shared copy")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .help(opened.uriString())
+                            Button {
+                                guard PasteboardHelper.copyString(opened.uriString()) else { return }
+                                copiedOpenedAuthority = true
+                                copiedOpenedResetToken += 1
+                            } label: {
+                                Image(systemName: copiedOpenedAuthority ? "checkmark" : "doc.on.doc")
+                                    .font(.caption)
+                                    .foregroundStyle(copiedOpenedAuthority ? DriveTheme.encryptedGreen : .secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .help(copiedOpenedAuthority ? "Copied share link" : "Copy share link")
+                            .task(id: copiedOpenedResetToken) {
+                                guard copiedOpenedResetToken > 0 else { return }
+                                try? await Task.sleep(for: .seconds(1.8))
+                                if !Task.isCancelled {
+                                    copiedOpenedAuthority = false
+                                }
+                            }
+                        }
+
+                        Spacer(minLength: 8)
                         if opened.spaceDID == account.id {
                             Button("Manage Access…", systemImage: "person.2") {
                                 managing = SpaceItem(ref: opened, accountDID: account.id)
                             }
+                            .controlSize(.small)
                         } else {
-                            Label("Read only", systemImage: "eye")
+                            Label("Read Only", systemImage: "eye")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(DriveTheme.subtleSurfaceFill, in: Capsule())
+                                .overlay(Capsule().strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
                             DriveRememberAddress(space: SpaceItem(ref: opened, accountDID: account.id), storage: storage)
                                 .id(opened.uriString())
+                                .controlSize(.small)
                         }
                     }
-                    .padding(12)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(DriveTheme.workspaceCanvas)
                     Divider()
                     DriveWorkspace(session: session, refreshToken: refreshToken, storage: storage, library: library,
                                    queue: queue, account: account, readOnly: true)
@@ -81,70 +120,149 @@ struct DriveAccountView: View {
         let list = accounts.spaceModel(for: account.id)
         let sharedSpaces = list.spaces.filter { $0.accountDID == account.id && $0.isOwnAuthority == owned && $0.spaceType == SpaceDriveStorage.shareType }
         let saved = Set(SpaceListModel.loadCustomSpaceURIs(for: account.id))
+        let trimmedAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
         return VStack(alignment: .leading, spacing: 14) {
-            Picker("Copies", selection: $owned) {
-                Text("Shared with Me").tag(false)
-                Text("Shared by Me").tag(true)
-            }.pickerStyle(.segmented).labelsHidden().fixedSize()
-            if owned {
-                Text("Manage shared copies").font(.title2.bold())
-                Text("Check who has access to each copy. Changes to your original files stay private.")
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(owned ? "Shared by Me" : "Shared with Me")
+                        .font(.title2.bold())
+                    Text(
+                        owned
+                            ? "Review and revoke access to shared copies. Changes to your original files stay private."
+                            : "Paste a share link from the sender or open a previously shared copy."
+                    )
+                    .font(.callout)
                     .foregroundStyle(.secondary)
-            } else {
-                Text("Open a shared copy").font(.title2.bold())
-                Text("Paste the share link from the sender. Only accounts with permission can open the files.")
-                    .foregroundStyle(.secondary)
-                HStack {
+                }
+                Spacer(minLength: 12)
+                Picker("Copies", selection: $owned) {
+                    Text("Shared with Me").tag(false)
+                    Text("Shared by Me").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+
+            if !owned {
+                HStack(spacing: 8) {
                     TextField("Paste share link…", text: $address)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { open(address) }
-                    Button("Open") { open(address) }.buttonStyle(.borderedProminent).disabled(address.isEmpty)
+                    Button("Open") { open(address) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(trimmedAddress.isEmpty)
                 }
-                if let error { Text(error).foregroundStyle(.red) }
+                if let error {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                }
             }
+
             Divider()
-            if list.isLoading { ProgressView().controlSize(.small) }
-            if let problem = list.error { Text(problem).foregroundStyle(.secondary).textSelection(.enabled) }
-            if sharedSpaces.isEmpty {
-                ContentUnavailableView("No shared copies", systemImage: "person.2",
-                                       description: Text(owned ? "Select files in your drive and choose Share a Copy." : "Ask the sender for a share link to open a shared copy here."))
-            } else {
+            if list.isLoading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Loading shared copies…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let problem = list.error {
+                Text(problem)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            if sharedSpaces.isEmpty && !list.isLoading {
+                ContentUnavailableView(
+                    owned ? "No Shared Copies Created" : "No Shared Copies",
+                    systemImage: "person.2",
+                    description: Text(owned
+                        ? "Select files in My Drive and choose Share a Copy to create a read-only copy for specific accounts."
+                        : "Ask the sender for a share link and paste it above to open a shared copy here.")
+                )
+            } else if !sharedSpaces.isEmpty {
                 List(sharedSpaces) { space in
+                    let uri = space.ref.uriString()
+                    let isCopied = copiedSpaceURI == uri
                     HStack(spacing: 12) {
-                        Button { open(space.ref.uriString()) } label: {
+                        Button { open(uri) } label: {
                             HStack(spacing: 10) {
-                                Image(systemName: "folder.badge.person.crop").font(.title2).foregroundStyle(.tint)
+                                Image(systemName: "folder.badge.person.crop")
+                                    .font(.title2)
+                                    .foregroundStyle(DriveTheme.folderCyanGradient)
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text("Shared copy · \(space.skey.prefix(6))")
-                                        .fontWeight(.medium).lineLimit(1)
+                                    HStack(spacing: 6) {
+                                        Text("Shared copy · \(space.skey.prefix(6))")
+                                            .fontWeight(.medium)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                        Text(owned ? "Owner" : "Viewer")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(owned ? Color.indigo : Color.secondary)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 1)
+                                            .background((owned ? Color.indigo : Color.secondary).opacity(0.13), in: Capsule())
+                                    }
                                     Text(owned ? "Shared by you" : "From \(space.authorityDID)")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                        .lineLimit(1).truncationMode(.middle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                 }
                                 Spacer()
                             }
                             .contentShape(.rect)
                         }
                         .buttonStyle(.plain)
-                        .help(space.ref.uriString())
-                        Button("Copy Share Link", systemImage: "doc.on.doc") {
-                            _ = PasteboardHelper.copyString(space.ref.uriString())
-                        }.labelStyle(.iconOnly).help("Copy share link")
+                        .help(uri)
+
+                        Button(
+                            isCopied ? "Copied" : "Copy Share Link",
+                            systemImage: isCopied ? "checkmark" : "doc.on.doc"
+                        ) {
+                            copySpaceURI(uri)
+                        }
+                        .controlSize(.small)
+                        .foregroundStyle(isCopied ? DriveTheme.encryptedGreen : .primary)
+                        .help(isCopied ? "Copied share link" : "Copy share link")
+
                         if owned {
                             Button("Manage Access…") { managing = space }
-                        } else if saved.contains(space.ref.uriString()) {
+                                .controlSize(.small)
+                        } else if saved.contains(uri) {
                             Button("Forget Link…", systemImage: "bookmark.slash") { forgetting = space }
-                                .labelStyle(.iconOnly).help("Forget this saved share link on this Mac")
+                                .labelStyle(.iconOnly)
+                                .controlSize(.small)
+                                .help("Forget this saved share link on this Mac")
                         }
                     }
-                    .buttonStyle(.bordered).padding(.vertical, 5)
+                    .buttonStyle(.bordered)
+                    .padding(.vertical, 5)
                 }
+                .listStyle(.inset)
             }
             Spacer(minLength: 0)
         }
         .padding(24)
+        .background(DriveTheme.workspaceCanvas)
         .navigationTitle(owned ? "Shared by Me" : "Shared with Me")
         .task(id: refreshToken) { await list.load(account: account) }
+        .task(id: copiedSpaceResetToken) {
+            guard copiedSpaceResetToken > 0 else { return }
+            try? await Task.sleep(for: .seconds(1.8))
+            if !Task.isCancelled {
+                copiedSpaceURI = nil
+            }
+        }
+    }
+
+    private func copySpaceURI(_ uri: String) {
+        guard PasteboardHelper.copyString(uri) else { return }
+        copiedSpaceURI = uri
+        copiedSpaceResetToken += 1
     }
 
     private func open(_ uri: String) {
@@ -221,6 +339,8 @@ private struct DriveRememberAddress: View {
         return Group {
             if saved || list.isCustomSpace(space, accountDID: space.accountDID) {
                 Label("Link Saved", systemImage: "bookmark.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(DriveTheme.encryptedGreen)
             } else {
                 Button(saving ? "Checking Access…" : "Save Link", systemImage: "bookmark") {
                     saving = true
@@ -256,61 +376,138 @@ private struct DriveShareMembersView: View {
     @State private var members: [SpaceMemberEntry]?
     @State private var selected: SpaceMemberEntry?
     @State private var busy = false
+    @State private var copiedAddress = false
+    @State private var copyResetToken = 0
     @State private var problem: String?
     @State private var showTechnicalDetails = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Manage Access", systemImage: "person.2").font(.title2.bold())
-            Text("Removing someone affects this shared copy only. They can keep files they already saved, and existing access may last until their session expires.")
-                .foregroundStyle(.secondary)
-            if let problem { Text(problem).foregroundStyle(.red).textSelection(.enabled) }
-            if let members {
-                if members.isEmpty {
-                    Text("No other accounts are listed.").foregroundStyle(.secondary)
-                } else {
-                    List(members) { member in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(member.did == account.id && !account.handle.isEmpty ? account.handle : "Shared recipient")
-                                    .fontWeight(.medium)
-                                Text(member.write ? "Can edit" : member.read ? "Can view" : "No file access")
-                                    .font(.callout).foregroundStyle(.secondary)
-                                Text(member.did)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.tertiary)
-                                    .lineLimit(1)
-                                    .truncationMode(.middle)
-                                    .textSelection(.enabled)
-                            }
-                            Spacer()
-                            Button("Remove…", role: .destructive) { selected = member }
-                                .buttonStyle(.bordered).disabled(busy)
-                        }.padding(.vertical, 5)
-                    }.frame(height: 178)
+            HStack(spacing: 10) {
+                Image(systemName: "person.2.fill")
+                    .font(.title3)
+                    .foregroundStyle(DriveTheme.systemAccent)
+                Text("Manage Access")
+                    .font(.title2.bold())
+                Spacer()
+                if let members {
+                    Text("\(members.count) \(members.count == 1 ? "person" : "people")")
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                 }
             }
-            DisclosureGroup("Technical details", isExpanded: $showTechnicalDetails) {
-                LabeledContent("Share link") {
-                    Text(space.ref.uriString())
-                        .font(.caption.monospaced())
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
+
+            Text("Removing someone affects this shared copy only. They can keep files they already saved, and existing access may last until their session expires.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if let problem {
+                Text(problem)
+                    .font(.callout)
+                    .foregroundStyle(DriveTheme.destructiveRed)
+                    .textSelection(.enabled)
+            }
+
+            if let members {
+                if members.isEmpty {
+                    ContentUnavailableView(
+                        "No Other Accounts Listed",
+                        systemImage: "person.slash",
+                        description: Text("Only your account currently has access to this shared copy.")
+                    )
+                    .frame(height: 150)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(members.enumerated()), id: \.element.id) { index, member in
+                                if index > 0 {
+                                    Divider()
+                                }
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(member.did == account.id && !account.handle.isEmpty ? account.handle : "Shared recipient")
+                                            .fontWeight(.medium)
+                                        Text(member.did)
+                                            .font(.system(.caption, design: .monospaced))
+                                            .foregroundStyle(.tertiary)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .textSelection(.enabled)
+                                        memberPermissionBadge(member)
+                                    }
+                                    Spacer()
+                                    Button("Remove…", role: .destructive) { selected = member }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .disabled(busy)
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                            }
+                        }
+                    }
+                    .frame(height: min(CGFloat(members.count) * 64 + 8, 190))
+                    .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                    .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
                 }
-                .padding(.top, 4)
+            } else if busy {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Checking current access…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, minHeight: 80)
+            }
+
+            DisclosureGroup("Technical details", isExpanded: $showTechnicalDetails) {
+                Text(space.ref.uriString())
+                    .font(.system(.caption, design: .monospaced))
+                    .padding(9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(DriveTheme.inputSurface, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                    .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
+                    .textSelection(.enabled)
+                    .padding(.top, 4)
             }
             .font(.callout)
             .foregroundStyle(.secondary)
-            HStack {
-                Button("Copy Share Link") { _ = PasteboardHelper.copyString(space.ref.uriString()) }
-                Button("Refresh") { Task { await refresh() } }.disabled(busy)
+
+            Divider()
+
+            HStack(spacing: 8) {
+                Button(
+                    copiedAddress ? "Copied" : "Copy Share Link",
+                    systemImage: copiedAddress ? "checkmark" : "doc.on.doc"
+                ) {
+                    guard PasteboardHelper.copyString(space.ref.uriString()) else { return }
+                    copiedAddress = true
+                    copyResetToken += 1
+                }
+                .foregroundStyle(copiedAddress ? DriveTheme.encryptedGreen : .primary)
+                .task(id: copyResetToken) {
+                    guard copyResetToken > 0 else { return }
+                    try? await Task.sleep(for: .seconds(1.8))
+                    if !Task.isCancelled {
+                        copiedAddress = false
+                    }
+                }
+
+                Button("Refresh", systemImage: "arrow.clockwise") { Task { await refresh() } }
+                    .disabled(busy)
                 if busy { ProgressView().controlSize(.small) }
                 Spacer()
-                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction).disabled(busy)
+                Button("Done") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(busy)
             }
         }
-        .padding(24).frame(width: 500)
+        .padding(24)
+        .frame(width: 520)
+        .background(DriveTheme.workspaceCanvas)
         .interactiveDismissDisabled(busy)
         .task { await refresh() }
         .alert("Remove access to this copy?", isPresented: Binding(get: { selected != nil }, set: { if !$0 { selected = nil } }),
@@ -320,6 +517,22 @@ private struct DriveShareMembersView: View {
         } message: { member in
             Text("Remove \(member.did) from this shared copy. Your own files stay in place.")
         }
+    }
+
+    private func memberPermissionBadge(_ member: SpaceMemberEntry) -> some View {
+        let (title, icon, tint): (String, String, Color) = if member.write {
+            ("Editor (Read & Write)", "pencil", DriveTheme.systemAccent)
+        } else if member.read {
+            ("Viewer (Read Only)", "eye", .secondary)
+        } else {
+            ("No File Access", "slash.circle", DriveTheme.conflictAmber)
+        }
+        return Label(title, systemImage: icon)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.13), in: Capsule())
     }
 
     @MainActor private func refresh(removing id: String? = nil) async {
