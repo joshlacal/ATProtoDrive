@@ -225,7 +225,7 @@ struct ATProtoDriveApp: App {
             _finderController = State(initialValue: DriveFinderController(library: sampleLibrary, isDisabled: true))
         } else {
             DriveSharedContainer.migrateLegacyLibraryIfNeeded()
-            _transferQueue = State(initialValue: TransferQueue())
+            _transferQueue = State(initialValue: TransferQueue(restoreOnInit: false))
             _backupStore = State(initialValue: BackupStore())
             let liveLibrary = DriveLibrary()
             _driveLibrary = State(initialValue: liveLibrary)
@@ -248,6 +248,7 @@ struct ATProtoDriveApp: App {
             .environment(finderController)
             .task {
                 if !isFixtureMode && !DriveSharedContainer.isTestingEnvironment() {
+                    await transferQueue.restore()
                     accountStore.onAccountRemoved = { [weak finderController] did in
                         await finderController?.handleAccountRemoved(did: did)
                     }
