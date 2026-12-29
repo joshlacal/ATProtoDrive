@@ -228,7 +228,26 @@ The app verifies the full archive before writing recoverable files, binds the re
 
 ## Verification
 
-Run from the ATProtoDrive repository with the [sibling checkouts and toolchains](../README.md#prerequisites). The examples use the shared workspace’s registered `CTL_AGENT` and build slots. A standalone checkout without this control plane can run the underlying commands directly.
+Automated lint and format checks are defined in [`.pre-commit-config.yaml`](../.pre-commit-config.yaml) and enforced on every pull request and push to `main` by [`.github/workflows/lint.yml`](../.github/workflows/lint.yml). Install the hooks once locally to run the same checks before committing and pushing:
+
+```sh
+pre-commit install --install-hooks
+pre-commit run --all-files
+pre-commit run --hook-stage pre-push --all-files
+```
+
+Direct per-language lint and format checks (matching the hooks):
+
+```sh
+ruff check script/
+ruff format --check script/
+shellcheck script/*.sh
+rustfmt --edition 2024 --config-path DriveLabyrinth/rustfmt.toml --check DriveLabyrinth/src/lib.rs DriveLabyrinth/src/recovery.rs DriveLabyrinth/src/recovery/tests.rs DriveLabyrinth/src/bin/atd-recover.rs
+```
+
+On macOS, the `swiftlint` (`.swiftlint.yml` with checked-in baseline `.swiftlint-baseline.json` so pre-existing findings are tracked while new violations fail strictly; regenerate with `./script/update_swiftlint_baseline.sh`) and `swift-format` (`.swift-format`) hooks run on staged Swift files when installed. The `pre-push` `cargo-clippy` hook honors `CTL_AGENT` (`ctl run --slot cargo --`) and skips cleanly when the sibling `../labyrinth` checkout is absent.
+
+Run full app, test, and Rust crate verification from the ATProtoDrive repository with the [sibling checkouts and toolchains](../README.md#prerequisites). The examples use the shared workspace’s registered `CTL_AGENT` and build slots. A standalone checkout without this control plane can run the underlying commands directly.
 
 ```sh
 ctl run --slot xcode -- ./script/build_and_run.sh --drive-fixture --verify

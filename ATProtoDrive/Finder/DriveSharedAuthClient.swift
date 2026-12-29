@@ -226,11 +226,15 @@ enum DriveSharedAuthClient {
         replica: DriveReplica? = nil,
         configStore: DriveSharedConfigStore = DriveSharedConfigStore(),
         locksRoot: URL = DriveSharedContainer.locksRootURL(),
-        acquireAuthLock: Bool = true
+        acquireAuthLock: Bool = true,
+        builder: (@Sendable () async throws -> CachedPersonalStorage)? = nil
     ) async throws -> any DriveCloudStorage {
         let lockURL = acquireAuthLock ? DriveCrossProcessLock.authLockURL(forAccountDID: did, locksRoot: locksRoot) : nil
         let cached = try await storageCache.getOrCreate(for: did, lockURL: lockURL) {
-            try await buildPersonalStorage(for: did, replica: replica, configStore: configStore)
+            if let builder {
+                return try await builder()
+            }
+            return try await buildPersonalStorage(for: did, replica: replica, configStore: configStore)
         }
         return cached.storage
     }

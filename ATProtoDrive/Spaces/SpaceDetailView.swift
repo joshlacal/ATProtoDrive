@@ -27,7 +27,7 @@ public struct SpaceDetailView: View {
     @State private var model = SpaceDetailModel()
     @State private var recordListModel = RecordListModel()
     @State private var showingAddMemberSheet = false
-    @State private var showingCreateRecordSheet = false
+    @State private var createStudioSession: RecordStudioSession?
     @State private var showingEditPolicySheet = false
     @State private var pendingPolicyOverride: SpacePolicySummary?
     @State private var updatingPolicyControl: InlinePolicyControl?
@@ -78,53 +78,79 @@ public struct SpaceDetailView: View {
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                headerSection
-
-                if let inlineMutationError {
-                    inlineErrorBanner(inlineMutationError)
-                }
-
-                Divider()
-
-                if account == nil {
-                    ContentUnavailableView(
-                        "Account Unavailable",
-                        systemImage: "person.crop.circle.badge.exclamationmark",
-                        description: Text("The owning account for this space is no longer available. Please sign in again.")
-                    )
-                    .padding(.top, 24)
-                } else if model.isLoading && model.repos.isEmpty && model.policySummary == nil && model.errorState == nil {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("Loading space details…")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+        Group {
+            if let createStudioSession, let account {
+                RecordDocumentStudio(
+                    session: createStudioSession,
+                    backend: .permissionedSpace(
+                        space: space,
+                        repo: RepoEntry(did: account.id, rev: "", hash: ""),
+                        account: account,
+                        model: recordListModel
+                    ),
+                    backTitle: space.skey,
+                    onSaved: { _ in
+                        await model.load(space: space, account: account)
+                        if let myRepo = model.repos.first(where: { $0.did == account.id }) {
+                            selectedRepo = myRepo
+                        } else {
+                            selectedRepo = RepoEntry(did: account.id, rev: "", hash: "")
+                        }
+                    },
+                    onClose: {
+                        self.createStudioSession = nil
                     }
-                    .frame(maxWidth: .infinity, alignment: .center)
-                    .padding(.vertical, 32)
-                } else {
-                    if effectivePolicySummary != nil {
-                        policySection
-                        Divider()
-                    }
+                )
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 20) {
+                        headerSection
 
-                    if let errorState = model.errorState {
-                        errorStateView(errorState)
-                    } else {
-                        if let members = model.members {
-                            membersSection(members)
-                            Divider()
+                        if let inlineMutationError {
+                            inlineErrorBanner(inlineMutationError)
                         }
 
-                        reposSection
+                        Divider()
+
+                        if account == nil {
+                            ContentUnavailableView(
+                                "Account Unavailable",
+                                systemImage: "person.crop.circle.badge.exclamationmark",
+                                description: Text("The owning account for this space is no longer available. Please sign in again.")
+                            )
+                            .padding(.top, 24)
+                        } else if model.isLoading && model.repos.isEmpty && model.policySummary == nil && model.errorState == nil {
+                            HStack(spacing: 8) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Loading space details…")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 32)
+                        } else {
+                            if effectivePolicySummary != nil {
+                                policySection
+                                Divider()
+                            }
+
+                            if let errorState = model.errorState {
+                                errorStateView(errorState)
+                            } else {
+                                if let members = model.members {
+                                    membersSection(members)
+                                    Divider()
+                                }
+
+                                reposSection
+                            }
+                        }
                     }
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 18)
                 }
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 18)
         }
         .id(space.id)
         .navigationTitle(space.skey)
@@ -136,25 +162,6 @@ public struct SpaceDetailView: View {
         .refreshable {
             if let account {
                 await model.load(space: space, account: account)
-            }
-        }
-        .sheet(isPresented: $showingCreateRecordSheet) {
-            if let account {
-                RecordEditorSheet(
-                    space: space,
-                    repo: RepoEntry(did: account.id, rev: "", hash: ""),
-                    account: account,
-                    model: recordListModel
-                ) {
-                    Task {
-                        await model.load(space: space, account: account)
-                        if let myRepo = model.repos.first(where: { $0.did == account.id }) {
-                            selectedRepo = myRepo
-                        } else {
-                            selectedRepo = RepoEntry(did: account.id, rev: "", hash: "")
-                        }
-                    }
-                }
             }
         }
         .sheet(isPresented: $showingAddMemberSheet) {
@@ -280,7 +287,7 @@ public struct SpaceDetailView: View {
 
                 if let account {
                     Button {
-                        showingCreateRecordSheet = true
+                        createStudioSession = .forCreating()
                     } label: {
                         Label("New Record", systemImage: "plus")
                     }
@@ -1147,16 +1154,16 @@ public struct SpaceDetailView: View {
         Button(action: action) {
             Text(title)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(isActive ? Color.white : Color.secondary)
+                .foregroundStyle(isActive ? DriveTheme.onAccentForeground : Color.secondary)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
                 .background {
                     if isActive {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(Color.accentColor)
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                            .fill(DriveTheme.systemAccent)
                     } else {
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill(.quaternary.opacity(0.65))
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                            .fill(DriveTheme.elevatedControlFill)
                     }
                 }
         }
@@ -1197,7 +1204,7 @@ public struct SpaceDetailView: View {
                         }
                         if account != nil {
                             Button {
-                                showingCreateRecordSheet = true
+                                createStudioSession = .forCreating()
                             } label: {
                                 Label("Create First Record", systemImage: "plus.circle")
                             }

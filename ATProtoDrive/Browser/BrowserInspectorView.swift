@@ -44,6 +44,7 @@ public struct BrowserInspectorView: View {
     public let primaryRecord: RecordRow?
     public let referenceScanComplete: Bool
     public let onOpenBlob: ((String) -> Void)?
+    public let onOpenATURI: ((String) -> Void)?
 
     @State private var copiedField: String?
 
@@ -51,24 +52,28 @@ public struct BrowserInspectorView: View {
         references: [ResourceReference] = [],
         primaryRecord: RecordRow? = nil,
         referenceScanComplete: Bool = false,
-        onOpenBlob: ((String) -> Void)? = nil
+        onOpenBlob: ((String) -> Void)? = nil,
+        onOpenATURI: ((String) -> Void)? = nil
     ) {
         self.references = references
         self.primaryRecord = primaryRecord
         self.referenceScanComplete = referenceScanComplete
         self.onOpenBlob = onOpenBlob
+        self.onOpenATURI = onOpenATURI
     }
 
     public init(
         reference: ResourceReference?,
         record: RecordRow? = nil,
         referenceScanComplete: Bool = false,
-        onOpenBlob: ((String) -> Void)? = nil
+        onOpenBlob: ((String) -> Void)? = nil,
+        onOpenATURI: ((String) -> Void)? = nil
     ) {
         self.references = reference.map { [$0] } ?? []
         self.primaryRecord = record
         self.referenceScanComplete = referenceScanComplete
         self.onOpenBlob = onOpenBlob
+        self.onOpenATURI = onOpenATURI
     }
 
     public var body: some View {
@@ -233,7 +238,7 @@ public struct BrowserInspectorView: View {
 
                 Divider()
 
-                JSONTreeView(rawJSON: value.rawJSON)
+                JSONTreeView(rawJSON: value.rawJSON, onOpenATURI: onOpenATURI)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)

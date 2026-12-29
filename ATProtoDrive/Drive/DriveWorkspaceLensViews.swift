@@ -1,0 +1,1093 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Shared Inline Lens Header Bar
+
+struct DriveWorkspaceLensHeaderBar: View {
+    @Bindable var model: DriveBrowser
+    let activeLens: DriveWorkspaceLens
+    let location: String
+    let close: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Button {
+                close()
+            } label: {
+                Label("Back to Files", systemImage: "chevron.left")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Return to file browser (Esc)")
+
+            Spacer(minLength: 8)
+
+            lensSwitcher
+
+            Spacer(minLength: 8)
+
+            trailingActions
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var lensSwitcher: some View {
+        HStack(spacing: 2) {
+            if model.supportsSyncAndVaultLenses {
+                lensTabButton(title: "Offline Sync", isSelected: activeLens == .offlineSync) {
+                    model.openLens(.offlineSync)
+                }
+                lensTabButton(title: "Labyrinth Vault", isSelected: activeLens == .vault) {
+                    model.openLens(.vault)
+                }
+                if model.rolledBack {
+                    lensTabButton(title: "Server Repair", isSelected: false, tint: .orange) {
+                        model.openServerRollbackRepair()
+                    }
+                }
+            }
+            lensTabButton(title: "Storage", isSelected: activeLens == .storage) {
+                model.openLens(.storage)
+            }
+        }
+        .padding(3)
+        .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+        )
+    }
+
+    private func lensTabButton(
+        title: String,
+        isSelected: Bool,
+        tint: Color? = nil,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.callout.weight(isSelected ? .semibold : .regular))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 4)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(isSelected ? Color.secondary.opacity(0.22) : Color.clear)
+                )
+                .foregroundStyle(isSelected ? Color.primary : (tint ?? Color.secondary))
+        }
+        .buttonStyle(.plain)
+        .disabled(isSelected)
+    }
+
+    @ViewBuilder
+    private var trailingActions: some View {
+        switch activeLens {
+        case .offlineSync:
+            if model.offlineConflict {
+                Button {
+                    model.openOfflineConflicts()
+                } label: {
+                    Label("Resolve Conflicts…", systemImage: "exclamationmark.icloud")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(model.busy != nil)
+            } else if model.offlineStatus != nil {
+                Button {
+                    model.sync()
+                } label: {
+                    Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(model.busy != nil)
+                .help("Sync \(location) with your server now")
+            } else {
+                Button {
+                    model.sync(enable: true)
+                } label: {
+                    Label("Keep Offline", systemImage: "icloud.and.arrow.down")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(model.busy != nil)
+                .help("Keep \(location) available offline on this Mac")
+            }
+        case .vault:
+            if model.isEncrypted {
+                Label("Encrypted", systemImage: "lock.shield.fill")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.green)
+            } else {
+                Label("Not Encrypted", systemImage: "lock.open")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        case .storage:
+            EmptyView()
+        }
+    }
+}
+
+// MARK: - Inline Offline Sync Lens
+
+struct DriveOfflineSyncLensView: View {
+    @Bindable var model: DriveBrowser
+    let location: String
+    let close: () -> Void
+    let reveal: (DriveItem) -> Void
+
+    @State private var filterText = ""
+    @State private var confirmingRemoveOffline = false
+    @State private var hoveredItemID: UUID?
+
+    private var nonTrashedItems: [DriveItem] {
+        let all = model.catalog.items.values.filter { !model.catalog.isTrashed($0) }
+        let trimmed = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = trimmed.isEmpty
+            ? all
+            : all.filter { $0.name.localizedStandardContains(trimmed) }
+        return filtered.sorted { lhs, rhs in
+            if lhs.isFolder != rhs.isFolder { return lhs.isFolder }
+            let order = lhs.name.localizedStandardCompare(rhs.name)
+            return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
+        }
+    }
+
+    private var pinnedCount: Int {
+        nonTrashedItems.filter { model.pinnedOfflineItemIDs.contains($0.id) }.count
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            DriveWorkspaceLensHeaderBar(
+                model: model,
+                activeLens: .offlineSync,
+                location: location,
+                close: close
+            )
+            Divider()
+
+            GeometryReader { geo in
+                let showVaultInspector = model.isEncrypted && geo.size.width >= 860
+                HStack(spacing: 0) {
+                    mainOfflineSurface
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                    if showVaultInspector {
+                        Divider()
+                        LabyrinthVaultInspectorStrip(model: model, location: location)
+                            .frame(width: 276)
+                            .frame(maxHeight: .infinity)
+                    }
+                }
+            }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onAppear {
+            model.refreshOfflineAvailability()
+        }
+        .onChange(of: model.offlineStatus) { _, _ in
+            confirmingRemoveOffline = false
+            model.refreshOfflineAvailability()
+        }
+        .onExitCommand { close() }
+    }
+
+    @ViewBuilder
+    private var mainOfflineSurface: some View {
+        if let status = model.offlineStatus {
+            VStack(spacing: 0) {
+                offlineSummaryBar(status: status)
+                Divider()
+
+                if confirmingRemoveOffline {
+                    removeOfflineConfirmationStrip
+                    Divider()
+                }
+
+                if model.offlineConflict {
+                    offlineConflictInlineNotice
+                    Divider()
+                }
+
+                offlineTableHeader
+                Divider()
+
+                let items = nonTrashedItems
+                if items.isEmpty {
+                    ContentUnavailableView {
+                        Label(
+                            filterText.isEmpty ? "No files in \(location)" : "No matching files",
+                            systemImage: filterText.isEmpty ? "icloud" : "magnifyingglass"
+                        )
+                    } description: {
+                        Text(filterText.isEmpty
+                             ? "Files added to \(location) will appear here with per-item offline pin and evict controls."
+                             : "Try a different filename filter.")
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                                if index > 0 {
+                                    Divider().padding(.leading, 48)
+                                }
+                                offlineItemRow(item, status: status)
+                            }
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        } else {
+            enableOfflineView
+        }
+    }
+
+    private func offlineSummaryBar(status: DriveReplica.Status) -> some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text(status.pending ? "Changes pending on this Mac" : "Up to date on this Mac")
+                        .font(.headline)
+                    Text("·")
+                        .foregroundStyle(.tertiary)
+                    Text("Last synced \(status.lastSync.formatted(date: .abbreviated, time: .shortened))")
+                        .font(.callout)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
+                Text("\(pinnedCount.formatted()) of \(nonTrashedItems.count.formatted()) items pinned offline · Toggle individual items to pin or evict cached data.")
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 12)
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("Filter items", text: $filterText)
+                    .textFieldStyle(.plain)
+                    .font(.callout)
+                    .frame(width: 132)
+                if !filterText.isEmpty {
+                    Button("Clear", systemImage: "xmark.circle.fill") { filterText = "" }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(.quaternary.opacity(0.65), in: .capsule)
+
+            Button("Check and Repair Offline Files") {
+                model.verifyOfflineFiles()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(model.busy != nil)
+            .help("Verify offline file contents and download missing or damaged parts")
+
+            Button("Move Offline Copy to Finder Trash…", role: .destructive) {
+                confirmingRemoveOffline.toggle()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(status.pending || model.offlineConflict || model.busy != nil)
+            .help(status.pending
+                  ? "Sync pending local changes before removing the offline copy"
+                  : "Move this Mac’s offline copy to Finder Trash while keeping files on the server")
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 12)
+    }
+
+    private var removeOfflineConfirmationStrip: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "trash")
+                .foregroundStyle(.red)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Remove this offline copy?")
+                    .font(.callout.weight(.semibold))
+                Text("The files in your personal Space will stay on the server. You’ll need a connection to open \(location).")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 12)
+            Button("Cancel") {
+                confirmingRemoveOffline = false
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            Button("Move to Finder Trash", role: .destructive) {
+                confirmingRemoveOffline = false
+                model.stopKeepingOffline()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .controlSize(.small)
+            .disabled(model.busy != nil)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+        .background(Color.red.opacity(0.08))
+    }
+
+    private var offlineConflictInlineNotice: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.icloud")
+                .foregroundStyle(.orange)
+            let count = model.offlineConflicts.count
+            Text(count > 0
+                 ? (count == 1 ? "1 item has conflicting changes between this Mac and the server." : "\(count) items have conflicting changes between this Mac and the server.")
+                 : "The server and this Mac have incompatible catalog changes. Sync has paused to keep both copies intact.")
+                .font(.callout)
+            Spacer()
+            Button("Resolve in Comparison Canvas…") {
+                model.openOfflineConflicts()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 10)
+        .background(Color.orange.opacity(0.10))
+    }
+
+    private var offlineTableHeader: some View {
+        HStack(spacing: 12) {
+            Text("Name")
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Text("Offline State")
+                .frame(width: 144, alignment: .leading)
+            Text("Last Synced")
+                .frame(width: 210, alignment: .leading)
+            Text("Size")
+                .frame(width: 96, alignment: .trailing)
+        }
+        .font(.caption.weight(.medium))
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+    }
+
+    private func offlineItemRow(_ item: DriveItem, status: DriveReplica.Status) -> some View {
+        let isPinned = model.pinnedOfflineItemIDs.contains(item.id)
+        let isToggling = model.togglingOfflineItemIDs.contains(item.id)
+        let isHovered = hoveredItemID == item.id
+        let parents = model.catalog.ancestors(of: item).map(\.name)
+        let subtitlePath = parents.isEmpty ? nil : parents.joined(separator: " › ")
+        let itemSize = logicalSize(of: item)
+
+        return HStack(spacing: 12) {
+            HStack(spacing: 10) {
+                if item.isFolder {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 16))
+                        .foregroundStyle(.cyan.gradient)
+                        .frame(width: 20, height: 20)
+                } else {
+                    DriveIcon(item: item, size: 20)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(item.name)
+                        .font(.body.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    if let subtitlePath {
+                        Text(subtitlePath)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    }
+                }
+                Spacer(minLength: 4)
+                if isHovered {
+                    Button("Reveal") {
+                        reveal(item)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .help("Show \(item.name) in Files")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 8) {
+                if isToggling {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .frame(width: 28, alignment: .center)
+                } else {
+                    Toggle(
+                        "Keep \(item.name) offline",
+                        isOn: Binding(
+                            get: { isPinned },
+                            set: { newValue in
+                                model.setOfflinePinned(newValue, for: item)
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .disabled(model.busy != nil)
+                }
+                Text(isPinned ? "Pinned" : "Cloud Only")
+                    .font(.caption)
+                    .foregroundStyle(isPinned ? .primary : .secondary)
+            }
+            .frame(width: 144, alignment: .leading)
+
+            HStack(spacing: 8) {
+                Text(status.lastSync.formatted(date: .abbreviated, time: .shortened))
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if model.isEncrypted {
+                    Label("Encrypted", systemImage: "lock.fill")
+                        .font(.caption)
+                        .foregroundStyle(.indigo)
+                } else if isPinned {
+                    Label("Verified", systemImage: "checkmark.shield")
+                        .font(.caption)
+                        .foregroundStyle(.cyan)
+                }
+            }
+            .frame(width: 210, alignment: .leading)
+
+            Text(DriveUsage.formatSize(itemSize))
+                .font(.system(.callout, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+                .frame(width: 96, alignment: .trailing)
+        }
+        .padding(.horizontal, 20)
+        .frame(minHeight: 40)
+        .background(isHovered ? Color.primary.opacity(0.04) : Color.clear)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            hoveredItemID = hovering ? item.id : (hoveredItemID == item.id ? nil : hoveredItemID)
+        }
+    }
+
+    private func logicalSize(of item: DriveItem) -> Int64 {
+        if !item.isFolder {
+            return item.current?.size ?? 0
+        }
+        return model.catalog.items.values
+            .filter { !$0.isFolder && !model.catalog.isTrashed($0) && model.catalog.ancestors(of: $0).contains(where: { $0.id == item.id }) }
+            .reduce(0) { $0 + ($1.current?.size ?? 0) }
+    }
+
+    private var enableOfflineView: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                HStack(spacing: 12) {
+                    Image(systemName: "icloud.and.arrow.down")
+                        .font(.system(size: 28, weight: .semibold))
+                        .foregroundStyle(.cyan.gradient)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("\(location) on this Mac")
+                            .font(.title2.bold())
+                        if let handle = model.account?.handle {
+                            Text(handle)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                Divider()
+
+                Text("Keep all \(model.catalog.items.count.formatted()) items, previous versions, and Trash on this Mac so you can open, edit, and selectively pin or evict files offline.")
+                    .font(.body)
+
+                Text("Drive syncs this account’s changes when you edit, open, or refresh \(location). On My Mac stays separate.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+
+                Text(model.isEncrypted
+                     ? "Everything synced to your personal Space stays end-to-end encrypted with Labyrinth. Locking \(location) on this Mac permanently removes the local offline copy and cached previews while keeping your encrypted files on the server."
+                     : "The local copy is unencrypted and stays on this Mac after sign-out. Remove it here before signing out if you don’t want to keep it.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 12) {
+                    Button("Keep \(location) Offline") {
+                        model.sync(enable: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(model.busy != nil)
+
+                    Button("Back to Files") {
+                        close()
+                    }
+                    .buttonStyle(.bordered)
+                }
+                .padding(.top, 4)
+            }
+            .frame(maxWidth: 540, alignment: .leading)
+            .padding(28)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+        }
+    }
+}
+
+// MARK: - Inline Labyrinth Vault Lens & Right Inspector Strip
+
+struct DriveLabyrinthVaultLensView: View {
+    @Bindable var model: DriveBrowser
+    let location: String
+    let close: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            DriveWorkspaceLensHeaderBar(
+                model: model,
+                activeLens: .vault,
+                location: location,
+                close: close
+            )
+            Divider()
+
+            ScrollView {
+                LabyrinthVaultInlineContent(
+                    model: model,
+                    location: location,
+                    compactInspector: false
+                )
+                .frame(maxWidth: 640, alignment: .leading)
+                .padding(28)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+            }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .onExitCommand { close() }
+    }
+}
+
+/// Hairline-divided right-hand Labyrinth Vault inspector strip shown beside the Offline Sync table.
+struct LabyrinthVaultInspectorStrip: View {
+    @Bindable var model: DriveBrowser
+    let location: String
+
+    var body: some View {
+        ScrollView {
+            LabyrinthVaultInlineContent(
+                model: model,
+                location: location,
+                compactInspector: true
+            )
+            .padding(16)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+}
+
+private struct LabyrinthVaultInlineContent: View {
+    private enum VerificationStatus: Equatable {
+        case matched
+        case mismatch
+        case unavailable
+    }
+
+    @Bindable var model: DriveBrowser
+    let location: String
+    let compactInspector: Bool
+
+    @State private var descriptor: DriveSpaceVaultDescriptor?
+    @State private var hasStoredKeychainCode = false
+    @State private var revealedCode: String?
+    @State private var showingVerify = false
+    @State private var verifyCode = LabyrinthRecoveryCode()
+    @State private var verifyValidationMessage: String?
+    @State private var verificationStatus: VerificationStatus?
+    @State private var pendingCode: LabyrinthRecoveryCode?
+    @State private var pendingChallenge: LabyrinthRecoveryVerificationChallenge?
+    @State private var pendingFirstAnswer = ""
+    @State private var pendingSecondAnswer = ""
+    @State private var pendingHasRecordedCard = false
+    @State private var confirmingLock = false
+    @State private var hasPendingEdits = false
+
+    private var canCommitUpgrade: Bool {
+        guard let challenge = pendingChallenge, pendingCode != nil else { return false }
+        return pendingHasRecordedCard
+            && challenge.isSatisfied(first: pendingFirstAnswer, second: pendingSecondAnswer)
+            && model.busy == nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compactInspector ? 14 : 18) {
+            headerSection
+
+            if model.isEncrypted {
+                activeVaultSection
+            } else {
+                upgradeVaultSection
+            }
+        }
+        .task(id: model.cloud?.spaceURI) {
+            descriptor = try? await model.spaceStorage?.encryptionDescriptor()
+            await refreshStoredKeychainStatus()
+        }
+        .onChange(of: model.isEncrypted) { _, encrypted in
+            if encrypted {
+                clearPendingUpgradeBuffers()
+                Task { await refreshStoredKeychainStatus() }
+            }
+        }
+        .onChange(of: model.activeLens) { _, newLens in
+            if newLens != .vault && newLens != .offlineSync {
+                clearAllTransientBuffers()
+            }
+        }
+        .onDisappear {
+            clearAllTransientBuffers()
+        }
+    }
+
+    private var headerSection: some View {
+        VStack(alignment: .leading, spacing: compactInspector ? 8 : 6) {
+            HStack(spacing: 8) {
+                Image(systemName: model.isEncrypted ? "lock.shield.fill" : "lock.shield")
+                    .font(compactInspector ? .headline : .title2)
+                    .foregroundStyle(model.isEncrypted ? Color.indigo : Color.secondary)
+                Text(compactInspector ? "Labyrinth Vault" : (model.isEncrypted ? "Labyrinth Encryption Active" : "Encrypt \(location) with Labyrinth"))
+                    .font(compactInspector ? .headline : .title2.bold())
+            }
+            if !compactInspector {
+                Text(model.teamDrive != nil
+                     ? "Every file, folder name, version history entry, and catalog revision stored in this Team Shared Drive is encrypted on this Mac before upload using Labyrinth Storage v3. Access policy is governed by the Atmosphere Group (`org.atgrp.policy`) while ciphertext keys stay local."
+                     : "Every file, folder name, version history entry, and catalog revision stored in your personal Space is encrypted on this Mac before upload using Labyrinth v1.1 (AES-256-DNDK-GCM) with keyed record identifiers.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Divider()
+        }
+    }
+
+    @ViewBuilder
+    private var activeVaultSection: some View {
+        if let space = model.cloud {
+            VStack(spacing: 0) {
+                vaultMetadataRow("Suite") {
+                    Text(model.teamDrive != nil ? "Labyrinth Storage v3" : DriveSpaceVaultDescriptor.suiteName)
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                }
+                if let team = model.teamDrive {
+                    Divider()
+                    vaultMetadataRow("Group Authority") {
+                        Text(team.groupDID)
+                            .font(.system(.caption, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                }
+                Divider()
+                vaultMetadataRow("Space") {
+                    Text(space.spaceURI)
+                        .font(.system(.caption, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                        .help(space.spaceURI)
+                }
+                if let descriptor {
+                    Divider()
+                    vaultMetadataRow("Salt fingerprint") {
+                        Text(String(descriptor.saltHex.prefix(16)) + "…")
+                            .font(.system(.caption, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.cyan)
+                            .textSelection(.enabled)
+                    }
+                }
+                Divider()
+                vaultMetadataRow("Keychain") {
+                    Text(hasStoredKeychainCode ? "Unlocked on this Mac" : "Locked on this Mac")
+                        .font(.callout)
+                        .foregroundStyle(hasStoredKeychainCode ? Color.green : Color.secondary)
+                }
+            }
+        }
+
+        if !compactInspector && model.teamDrive == nil {
+            Text("Shared copies created with Share a Copy are separate restricted Spaces and remain readable by their hosting server.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+
+        Divider()
+
+        if let revealedCode {
+            let displayCode = LabyrinthRecoveryCode.parse(revealedCode)?.groupedHyphenated ?? revealedCode
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Recovery code (keep this somewhere separate and safe):")
+                    .font(.callout.weight(.medium))
+                Text(displayCode)
+                    .font(.system(compactInspector ? .caption : .body, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 10)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+                    )
+                    .textSelection(.enabled)
+                    .privacySensitive()
+                HStack(spacing: 8) {
+                    Button("Copy Code", systemImage: "doc.on.doc") {
+                        _ = DriveEncryptionSheet.copyRecoveryCode(displayCode)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button("Hide Code") {
+                        self.revealedCode = nil
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        } else {
+            vaultActionButtons
+        }
+
+        if showingVerify && revealedCode == nil {
+            Divider()
+            verifyCodeSection
+        }
+
+        if confirmingLock {
+            Divider()
+            inlineLockConfirmationSection
+        }
+    }
+
+    @ViewBuilder
+    private var vaultActionButtons: some View {
+        let revealButton = Button {
+            Task {
+                do {
+                    model.problem = nil
+                    revealedCode = try await model.storedRecoveryCode()
+                    showingVerify = false
+                    confirmingLock = false
+                    verifyCode.clear()
+                    verificationStatus = nil
+                } catch {
+                    model.problem = DriveBrowser.describe(error)
+                }
+            }
+        } label: {
+            Label("Reveal Recovery Code", systemImage: "eye")
+                .frame(maxWidth: compactInspector ? .infinity : nil)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(compactInspector ? .regular : .regular)
+
+        let verifyButton = Button {
+            showingVerify.toggle()
+            confirmingLock = false
+            if !showingVerify {
+                verifyCode.clear()
+                verifyValidationMessage = nil
+                verificationStatus = nil
+            }
+        } label: {
+            Label(showingVerify ? "Hide Verify" : "Verify Saved Code", systemImage: "checkmark.shield")
+                .frame(maxWidth: compactInspector ? .infinity : nil)
+        }
+        .buttonStyle(.bordered)
+        .disabled(descriptor == nil)
+
+        let lockButton = Button(role: .destructive) {
+            Task {
+                hasPendingEdits = await model.hasPendingOfflineEdits()
+                showingVerify = false
+                confirmingLock.toggle()
+            }
+        } label: {
+            Label("Lock on This Mac", systemImage: "lock")
+                .frame(maxWidth: compactInspector ? .infinity : nil)
+        }
+        .buttonStyle(.bordered)
+        .disabled(model.busy != nil)
+
+        if compactInspector {
+            VStack(spacing: 8) {
+                revealButton
+                verifyButton
+                lockButton
+            }
+        } else {
+            HStack(spacing: 10) {
+                revealButton
+                verifyButton
+                Spacer(minLength: 8)
+                lockButton
+            }
+        }
+    }
+
+    private var verifyCodeSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Test a saved recovery code against this vault without locking \(location) on this Mac.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            LabyrinthRecoveryCodeField(
+                code: $verifyCode,
+                validationMessage: $verifyValidationMessage,
+                disabled: model.busy != nil,
+                autoFocus: true,
+                onSubmitComplete: verifySavedCode
+            )
+            .onChange(of: verifyCode) { _, _ in
+                verificationStatus = nil
+            }
+
+            if let verificationStatus {
+                switch verificationStatus {
+                case .matched:
+                    Label("Recovery code matches this \(location) vault.", systemImage: "checkmark.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.green)
+                case .mismatch:
+                    Label("That recovery code does not match this \(location) vault.", systemImage: "xmark.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                case .unavailable:
+                    Label("Vault descriptor is not loaded yet. Try reopening this lens.", systemImage: "exclamationmark.triangle")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button("Import Recovery File") {
+                    importCodeForVerification()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Spacer()
+                Button("Verify Recovery Code") {
+                    verifySavedCode()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(!verifyCode.isValid || descriptor == nil)
+            }
+        }
+    }
+
+    private var inlineLockConfirmationSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(
+                hasPendingEdits
+                    ? "Unsynced changes on this Mac"
+                    : (model.teamDrive != nil ? "Lock Team Drive on this Mac?" : "Lock \(location) on this Mac?"),
+                systemImage: "exclamationmark.triangle.fill"
+            )
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(hasPendingEdits ? .orange : .red)
+
+            Text(lockConfirmationMessage)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 8) {
+                Button("Cancel") {
+                    confirmingLock = false
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer(minLength: 4)
+
+                if hasPendingEdits {
+                    Button("Sync Now") {
+                        confirmingLock = false
+                        if model.offlineStatus != nil {
+                            model.sync()
+                        } else {
+                            Task { await model.load(synchronize: true) }
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("Discard Edits & Lock", role: .destructive) {
+                        confirmingLock = false
+                        Task { _ = await model.lockVaultLocally(discardingPendingEdits: true) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+                    .disabled(model.busy != nil)
+                } else {
+                    Button("Confirm Lock", role: .destructive) {
+                        confirmingLock = false
+                        Task { _ = await model.lockVaultLocally() }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .controlSize(.small)
+                    .disabled(model.busy != nil)
+                }
+            }
+        }
+    }
+
+    private var lockConfirmationMessage: String {
+        if hasPendingEdits {
+            return model.teamDrive != nil
+                ? "You have local edits that haven’t synced to this Team Shared Drive yet. Locking permanently removes the local offline copy, cached previews, Finder cache, and recovery code from this Mac, discarding unsynced edits. Your encrypted files on the server stay intact."
+                : "You have local edits that haven’t synced to your personal Space yet. Locking permanently removes the local offline copy, cached previews, Finder cache, and recovery code from this Mac, discarding unsynced edits. Your encrypted files on the server stay intact."
+        }
+        return "This removes the recovery code from this Mac’s Keychain and permanently deletes the local offline copy, cached previews, and Finder cache from this Mac. Background Finder sync pauses until you enter your 40-character Labyrinth recovery code again. Your encrypted files stay on the server."
+    }
+
+    @ViewBuilder
+    private var upgradeVaultSection: some View {
+        Text("Encrypt your personal Space end-to-end using Labyrinth so your hosting server can only see ciphertext sizes and opaque record keys — never filenames, folder names, or file contents.")
+            .font(.body)
+
+        Text("Important: Upgrading encrypts the new revision and all future edits. Earlier plaintext records that were already written to your Space may still remain on the server.")
+            .font(.callout)
+            .foregroundStyle(.orange)
+
+        if let pendingCode, let pendingChallenge {
+            VStack(alignment: .leading, spacing: 12) {
+                LabyrinthRecoveryCardView(
+                    code: pendingCode,
+                    challenge: pendingChallenge,
+                    accountHandle: model.account?.handle,
+                    spaceURI: model.spaceStorage?.spaceURI,
+                    firstAnswer: $pendingFirstAnswer,
+                    secondAnswer: $pendingSecondAnswer,
+                    hasRecordedCard: $pendingHasRecordedCard,
+                    disabled: model.busy != nil
+                )
+                HStack {
+                    Spacer()
+                    Button("Encrypt \(location)") {
+                        let canonical = pendingCode.canonicalV2Code
+                        model.upgradeToEncrypted(recoveryCode: canonical)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canCommitUpgrade)
+                }
+            }
+        } else {
+            Button("Generate Recovery Code & Upgrade") {
+                do {
+                    let raw = try DriveSpaceCipher.generateRecoveryCode()
+                    guard let parsed = LabyrinthRecoveryCode.parse(raw),
+                          let challenge = LabyrinthRecoveryVerificationChallenge(code: parsed)
+                    else {
+                        model.problem = DriveBrowser.describe(DriveError.invalidCode)
+                        return
+                    }
+                    pendingCode = parsed
+                    pendingChallenge = challenge
+                    pendingFirstAnswer = ""
+                    pendingSecondAnswer = ""
+                    pendingHasRecordedCard = false
+                } catch {
+                    model.problem = DriveBrowser.describe(error)
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(model.busy != nil)
+        }
+    }
+
+    private func vaultMetadataRow<Value: View>(_ label: String, @ViewBuilder value: () -> Value) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .layoutPriority(1)
+            Spacer(minLength: 8)
+            value()
+                .multilineTextAlignment(.trailing)
+        }
+        .padding(.vertical, compactInspector ? 9 : 11)
+    }
+
+    private func refreshStoredKeychainStatus() async {
+        do {
+            hasStoredKeychainCode = try await model.storedRecoveryCode() != nil
+        } catch {
+            hasStoredKeychainCode = false
+            model.problem = DriveBrowser.describe(error)
+        }
+    }
+
+    private func clearAllTransientBuffers() {
+        revealedCode = nil
+        showingVerify = false
+        confirmingLock = false
+        hasPendingEdits = false
+        verifyCode.clear()
+        verifyValidationMessage = nil
+        verificationStatus = nil
+        clearPendingUpgradeBuffers()
+    }
+
+    private func clearPendingUpgradeBuffers() {
+        pendingCode = nil
+        pendingChallenge = nil
+        pendingFirstAnswer = ""
+        pendingSecondAnswer = ""
+        pendingHasRecordedCard = false
+    }
+
+    private func verifySavedCode() {
+        guard verifyCode.isValid else { return }
+        guard let descriptor, let spaceURI = model.spaceStorage?.spaceURI, !spaceURI.isEmpty else {
+            verificationStatus = .unavailable
+            return
+        }
+        do {
+            try DriveSpaceCipher.verify(
+                descriptor: descriptor,
+                spaceURI: spaceURI,
+                recoveryCode: verifyCode.canonicalV2Code
+            )
+            verificationStatus = .matched
+            verifyValidationMessage = nil
+        } catch {
+            verificationStatus = .mismatch
+        }
+    }
+
+    private func importCodeForVerification() {
+        guard let result = LabyrinthRecoveryFileImporter.importRecoveryCode() else { return }
+        switch result {
+        case .success(let parsed):
+            verifyCode = parsed
+            verifyValidationMessage = nil
+            verificationStatus = nil
+        case .failure(let error):
+            verifyValidationMessage = error.message
+        }
+    }
+}
