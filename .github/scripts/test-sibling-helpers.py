@@ -82,7 +82,9 @@ class SiblingHelpersSafetyTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_checkout_siblings_refuses_existing_default_parent_and_preserves_marker(self) -> None:
+    def test_checkout_siblings_refuses_existing_default_parent_and_preserves_marker(
+        self,
+    ) -> None:
         ws = self.tmp_path / "local-dev-checkout"
         fake_repo = setup_fake_repo(ws, self.pins)
 
@@ -113,7 +115,12 @@ class SiblingHelpersSafetyTests(unittest.TestCase):
         dangling.symlink_to(self.tmp_path / "does-not-exist")
 
         proc = subprocess.run(
-            ["./.github/scripts/checkout-siblings.sh", "--dest", str(custom_dest), "Swan"],
+            [
+                "./.github/scripts/checkout-siblings.sh",
+                "--dest",
+                str(custom_dest),
+                "Swan",
+            ],
             cwd=fake_repo,
             env=self.base_env,
             capture_output=True,
@@ -142,12 +149,19 @@ class SiblingHelpersSafetyTests(unittest.TestCase):
             text=True,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertEqual(run_git(named_dest / "Petrel", "rev-parse", "HEAD"), self.pins["Petrel"])
+        self.assertEqual(
+            run_git(named_dest / "Petrel", "rev-parse", "HEAD"), self.pins["Petrel"]
+        )
         self.assertFalse((named_dest / "Swan").exists())
 
         all_dest = self.tmp_path / "all-dest"
         proc_all = subprocess.run(
-            ["./.github/scripts/checkout-siblings.sh", "--dest", str(all_dest), "--all"],
+            [
+                "./.github/scripts/checkout-siblings.sh",
+                "--dest",
+                str(all_dest),
+                "--all",
+            ],
             cwd=fake_repo,
             env=self.base_env,
             capture_output=True,
@@ -155,7 +169,9 @@ class SiblingHelpersSafetyTests(unittest.TestCase):
         )
         self.assertEqual(proc_all.returncode, 0, proc_all.stderr)
         for name, expected_sha in self.pins.items():
-            self.assertEqual(run_git(all_dest / name, "rev-parse", "HEAD"), expected_sha)
+            self.assertEqual(
+                run_git(all_dest / name, "rev-parse", "HEAD"), expected_sha
+            )
 
     def test_checkout_siblings_fails_closed_on_malformed_manifest(self) -> None:
         cases = [
@@ -180,7 +196,12 @@ class SiblingHelpersSafetyTests(unittest.TestCase):
                 )
                 dest = self.tmp_path / f"malformed-dest-{label}"
                 proc = subprocess.run(
-                    ["./.github/scripts/checkout-siblings.sh", "--dest", str(dest), "--all"],
+                    [
+                        "./.github/scripts/checkout-siblings.sh",
+                        "--dest",
+                        str(dest),
+                        "--all",
+                    ],
                     cwd=fake_repo,
                     env=self.base_env,
                     capture_output=True,
