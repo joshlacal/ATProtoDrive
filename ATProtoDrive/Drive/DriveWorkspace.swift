@@ -159,6 +159,10 @@ struct DriveWorkspace: View {
     @State private var setupFirstAnswer = ""
     @State private var setupSecondAnswer = ""
     @State private var setupHasRecordedCard = false
+    @State private var mountInFinderAfterSetup = true
+    @State private var pendingOnboardingFinderMount = false
+    @State var dismissedFinderApprovalStrip = false
+    @State var onboardingFinderMountAttempted = false
     @State private var unlockCode = LabyrinthRecoveryCode()
     @State private var unlockValidationMessage: String?
     @State private var stageRailWidth: CGFloat = 256
@@ -390,6 +394,24 @@ struct DriveWorkspace: View {
             .onChange(of: model.hasActiveEditorStage) { _, active in
                 if !active { Task { await model.refreshIfNeeded() } }
             }
+            .onChange(of: model.setupRequired) { wasRequired, isRequired in
+                guard wasRequired, !isRequired, pendingOnboardingFinderMount else { return }
+                pendingOnboardingFinderMount = false
+                guard !model.vaultLocked,
+                      let account = model.account,
+                      let controller = finderController,
+                      !controller.isDisabled else { return }
+                dismissedFinderApprovalStrip = false
+                onboardingFinderMountAttempted = true
+                Task { @MainActor in
+                    await controller.setAccountFinderEnabled(true, account: account)
+                }
+            }
+            .onChange(of: model.busy) { _, busy in
+                if busy == nil, model.setupRequired {
+                    pendingOnboardingFinderMount = false
+                }
+            }
             .alert(
                 model.pendingStageTransition == .revertDraft ? "Revert unsaved changes?" : "Discard unsaved changes?",
                 isPresented: pendingTransitionAlertPresented
@@ -551,6 +573,7 @@ struct DriveWorkspace: View {
                     }
                     if let note = model.droppedNote { banner(note, failed: true) { Task { await model.dismissDropped() } } }
                     if let note = model.newerItemsNote { banner(note, failed: true, dismiss: nil) }
+                    finderApprovalStrip
                     workspaceContent
                     Divider()
                     statusBar
@@ -803,8 +826,12 @@ struct DriveWorkspace: View {
         guard let code = setupRecoveryCode, canCreateEncryptedSetup, model.busy == nil else { return }
         let canonical = code.canonicalV2Code
         if model.teamDrive != nil {
+            pendingOnboardingFinderMount = false
             model.initializeTeamVault(recoveryCode: canonical)
         } else {
+            pendingOnboardingFinderMount = mountInFinderAfterSetup
+                && model.account != nil
+                && finderController?.isDisabled == false
             model.createPersonal(recoveryCode: canonical)
         }
     }
@@ -930,6 +957,26 @@ struct DriveWorkspace: View {
                     }
 
                     if team == nil {
+                        if let finderController, !finderController.isDisabled, model.account != nil {
+                            DriveHairline(.horizontal)
+                            HStack(alignment: .center, spacing: 12) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Mount in Finder after setup")
+                                        .font(.callout.weight(.semibold))
+                                    Text("Add My Drive to Finder’s sidebar and enable background sync.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                                Toggle("Mount in Finder after setup", isOn: $mountInFinderAfterSetup)
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                                    .disabled(model.busy != nil)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+
                         Text("Local files stay on this Mac until you choose to copy them.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -1159,9 +1206,9 @@ struct DriveWorkspace: View {
                     Button("Create Encrypted Backup…", systemImage: "lock.shield") { model.dialog = .backup }
                     Button("Verify or Restore…", systemImage: "arrow.counterclockwise") { model.dialog = .recover }
                 } label: {
-                    toolbarLabel("Backups", symbol: "lock.shield")
+                    toolbarLabel("Encrypted Archive", symbol: "lock.shield")
                 }
-                .menuStyle(.button).fixedSize().help("Create, verify or restore an encrypted backup")
+                .menuStyle(.button).fixedSize().help("Create, verify or restore an encrypted .atdlock archive")
                 .disabled(model.hasModalOperation || model.isPreparingBackup)
                 if model.supportsSyncAndVaultLenses {
                     Button {
@@ -1381,7 +1428,9 @@ struct DriveWorkspace: View {
                 if chain.count > 2 {
                     Menu("…") {
                         ForEach(chain.dropLast(2)) { parent in Button(parent.name) { followBreadcrumb(parent.id) } }
-                    }.fixedSize()
+                    }
+                    .fixedSize()
+                    .accessibilityLabel("Parent folders")
                 }
                 ForEach(chain.suffix(2)) { parent in
                     Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)

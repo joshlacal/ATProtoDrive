@@ -346,6 +346,7 @@ struct DriveSharingIdentitySetupView: View {
                         }
                         .buttonStyle(.borderless)
                         .help(copiedFingerprint ? "Copied" : "Copy full key fingerprint")
+                        .accessibilityLabel(copiedFingerprint ? "Copied key fingerprint" : "Copy full key fingerprint")
                         .task(id: copyResetToken) {
                             guard copyResetToken > 0 else { return }
                             try? await Task.sleep(for: .seconds(1.8))
@@ -778,6 +779,7 @@ struct DriveShareFolderSheet: View {
                 }
                 .buttonStyle(.plain)
                 .help("Remove \(value.handle) from recipient list")
+                .accessibilityLabel("Remove \(value.handle)")
             }
 
             if value.keyChangedWarning {
