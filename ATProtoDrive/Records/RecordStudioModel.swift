@@ -130,7 +130,7 @@ public enum RecordStudioDocumentSync {
     ]
 
     /// Pretty-prints valid JSON with sorted keys and unescaped slashes so diffs are deterministic.
-    public static func canonicalJSON(from jsonText: String) -> String? {
+    nonisolated public static func canonicalJSON(from jsonText: String) -> String? {
         guard let data = jsonText.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data, options: []),
               JSONSerialization.isValidJSONObject(object),
@@ -550,8 +550,28 @@ public struct RecordDiffResult: Equatable, Sendable {
 }
 
 public enum RecordStudioDiffEngine {
+    /// Builds an unchanged diff result directly without running collection diffing.
+    nonisolated public static func unchangedDiff(for text: String) -> RecordDiffResult {
+        let lines = splitLines(text).enumerated().map { index, line in
+            RecordDiffLine(id: index, lineNumber: index + 1, kind: .unchanged, text: line)
+        }
+        return RecordDiffResult(lines: lines, addedCount: 0, removedCount: 0)
+    }
+
+    /// Canonicalizes `working` (when valid JSON) and computes the line-by-line diff against `base`.
+    nonisolated public static func computeNormalizedDiff(base: String, working: String) -> RecordDiffResult {
+        if base == working {
+            return unchangedDiff(for: base)
+        }
+        let normalizedWorking = RecordStudioDocumentSync.canonicalJSON(from: working) ?? working
+        if base == normalizedWorking {
+            return unchangedDiff(for: base)
+        }
+        return diff(base: base, working: normalizedWorking)
+    }
+
     /// Computes an ordered line-by-line diff between `base` (last saved revision) and `working` draft.
-    public static func diff(base: String, working: String) -> RecordDiffResult {
+    nonisolated public static func diff(base: String, working: String) -> RecordDiffResult {
         let baseLines = splitLines(base)
         let workingLines = splitLines(working)
         let difference = workingLines.difference(from: baseLines)
@@ -621,7 +641,7 @@ public enum RecordStudioDiffEngine {
         )
     }
 
-    private static func splitLines(_ text: String) -> [String] {
+    nonisolated private static func splitLines(_ text: String) -> [String] {
         if text.isEmpty { return [] }
         return text
             .replacingOccurrences(of: "\r\n", with: "\n")
@@ -665,6 +685,9 @@ public final class RecordStudioSession {
     public private(set) var baseJSON: String
     public var workingJSON: String
     public private(set) var fields: [RecordStudioField]
+    public private(set) var cachedDiff: RecordDiffResult
+    public private(set) var isDiffPending = false
+    public private(set) var diffComputationCount = 0
     public private(set) var validationError: String?
     public private(set) var pendingTransition: RecordStudioPendingTransition?
     public var isSubmitting: Bool = false
@@ -677,6 +700,9 @@ public final class RecordStudioSession {
     }
 
     @ObservationIgnored private var blobFilenames: [String: String] = [:]
+    @ObservationIgnored private var diffTask: Task<Void, Never>?
+    @ObservationIgnored private var diffGeneration: UInt64 = 0
+    @ObservationIgnored private var diffDebounceNanoseconds: UInt64
 
     public init(
         collection: String,
@@ -684,7 +710,8 @@ public final class RecordStudioSession {
         isEditing: Bool,
         baseCID: String? = nil,
         recordURI: String? = nil,
-        initialJSON: String? = nil
+        initialJSON: String? = nil,
+        diffDebounceNanoseconds: UInt64 = 120_000_000
     ) {
         let trimmedCollection = collection.trimmingCharacters(in: .whitespacesAndNewlines)
         self.collection = trimmedCollection
@@ -692,44 +719,59 @@ public final class RecordStudioSession {
         self.isEditing = isEditing
         self.baseCID = baseCID
         self.recordURI = recordURI
+        self.diffDebounceNanoseconds = diffDebounceNanoseconds
 
         let startingRaw = initialJSON ?? RecordStudioDocumentSync.defaultTemplateJSON(for: trimmedCollection)
         let canonical = RecordStudioDocumentSync.canonicalJSON(from: startingRaw) ?? startingRaw
         self.baseJSON = canonical
         self.workingJSON = canonical
         self.fields = RecordStudioDocumentSync.extractFields(from: canonical, collection: trimmedCollection)
+        self.cachedDiff = RecordStudioDiffEngine.unchangedDiff(for: canonical)
         revalidate()
     }
 
-    public static func forEditing(record: RecordRow) -> RecordStudioSession {
+    public static func forEditing(
+        record: RecordRow,
+        diffDebounceNanoseconds: UInt64 = 120_000_000
+    ) -> RecordStudioSession {
         RecordStudioSession(
             collection: record.collection,
             rkey: record.rkey,
             isEditing: true,
             baseCID: record.cid,
             recordURI: record.uri,
-            initialJSON: record.json
+            initialJSON: record.json,
+            diffDebounceNanoseconds: diffDebounceNanoseconds
         )
     }
 
-    public static func forCreating(defaultCollection: String? = nil) -> RecordStudioSession {
+    public static func forCreating(
+        defaultCollection: String? = nil,
+        diffDebounceNanoseconds: UInt64 = 120_000_000
+    ) -> RecordStudioSession {
         RecordStudioSession(
             collection: defaultCollection ?? "",
             rkey: "",
             isEditing: false,
             baseCID: nil,
             recordURI: nil,
-            initialJSON: nil
+            initialJSON: nil,
+            diffDebounceNanoseconds: diffDebounceNanoseconds
         )
     }
 
     public var diff: RecordDiffResult {
-        let normalizedWorking = RecordStudioDocumentSync.canonicalJSON(from: workingJSON) ?? workingJSON
-        return RecordStudioDiffEngine.diff(base: baseJSON, working: normalizedWorking)
+        cachedDiff
     }
 
     public var isDirty: Bool {
-        diff.hasChanges
+        if workingJSON == baseJSON {
+            return false
+        }
+        if isDiffPending {
+            return true
+        }
+        return cachedDiff.hasChanges
     }
 
     public var canSave: Bool {
@@ -760,6 +802,7 @@ public final class RecordStudioSession {
         }
         pendingTransition = nil
         revalidate()
+        scheduleDiffRecompute()
     }
 
     public func updateField(_ updatedField: RecordStudioField) {
@@ -775,6 +818,7 @@ public final class RecordStudioSession {
         )
         pendingTransition = nil
         revalidate()
+        scheduleDiffRecompute()
     }
 
     public func attachBlob(_ attachment: RecordStudioBlobAttachment, to fieldPath: String) {
@@ -794,6 +838,7 @@ public final class RecordStudioSession {
         )
         pendingTransition = nil
         revalidate()
+        scheduleDiffRecompute()
     }
 
     public func addField(key: String, kind: RecordStudioFieldKind) {
@@ -810,6 +855,7 @@ public final class RecordStudioSession {
         )
         pendingTransition = nil
         revalidate()
+        scheduleDiffRecompute()
     }
 
     public func removeField(id: String) {
@@ -821,6 +867,7 @@ public final class RecordStudioSession {
         )
         pendingTransition = nil
         revalidate()
+        scheduleDiffRecompute()
     }
 
     public func updateRawJSON(_ newJSON: String) {
@@ -834,6 +881,7 @@ public final class RecordStudioSession {
                 blobFilenames: blobFilenames
             )
         }
+        scheduleDiffRecompute()
     }
 
     public func formatRawJSON() {
@@ -846,6 +894,7 @@ public final class RecordStudioSession {
             )
         }
         revalidate()
+        scheduleDiffRecompute()
     }
 
     public func revertDraft() {
@@ -859,6 +908,7 @@ public final class RecordStudioSession {
         apiError = nil
         pendingTransition = nil
         revalidate()
+        resetCleanDiff()
     }
 
     public func markSaved(cid: String?, uri: String? = nil, rkey: String? = nil) {
@@ -883,6 +933,112 @@ public final class RecordStudioSession {
         apiError = nil
         pendingTransition = nil
         revalidate()
+        resetCleanDiff()
+    }
+
+    /// Cancels any pending debounced diff computation (for example when the studio view disappears).
+    public func cancelPendingDiff() {
+        diffGeneration &+= 1
+        diffTask?.cancel()
+        diffTask = nil
+    }
+
+    /// Synchronously resolves any pending debounced diff so transition guards have exact
+    /// canonical `isDirty` state before deciding whether to prompt.
+    public func flushPendingDiffIfNeeded() {
+        guard isDiffPending else { return }
+        diffGeneration &+= 1
+        diffTask?.cancel()
+        diffTask = nil
+        cachedDiff = RecordStudioDiffEngine.computeNormalizedDiff(base: baseJSON, working: workingJSON)
+        isDiffPending = false
+        diffComputationCount += 1
+    }
+
+    /// Awaits off-main-thread resolution of any pending debounced diff before save submission.
+    public func flushPendingDiff() async {
+        guard isDiffPending else { return }
+        diffGeneration &+= 1
+        let expectedGeneration = diffGeneration
+        diffTask?.cancel()
+        diffTask = nil
+
+        if workingJSON == baseJSON {
+            cachedDiff = RecordStudioDiffEngine.unchangedDiff(for: baseJSON)
+            isDiffPending = false
+            return
+        }
+
+        let base = baseJSON
+        let working = workingJSON
+        let computed = await Self.computeDiffOffMainActor(base: base, working: working)
+        guard !Task.isCancelled, diffGeneration == expectedGeneration, let computed else {
+            return
+        }
+        cachedDiff = computed
+        isDiffPending = false
+        diffComputationCount += 1
+    }
+
+    private func resetCleanDiff() {
+        diffGeneration &+= 1
+        diffTask?.cancel()
+        diffTask = nil
+        cachedDiff = RecordStudioDiffEngine.unchangedDiff(for: baseJSON)
+        isDiffPending = false
+    }
+
+    private func scheduleDiffRecompute() {
+        diffGeneration &+= 1
+        diffTask?.cancel()
+        diffTask = nil
+
+        if workingJSON == baseJSON {
+            cachedDiff = RecordStudioDiffEngine.unchangedDiff(for: baseJSON)
+            isDiffPending = false
+            return
+        }
+
+        isDiffPending = true
+        let expectedGeneration = diffGeneration
+        let base = baseJSON
+        let working = workingJSON
+        let debounce = diffDebounceNanoseconds
+
+        diffTask = Task { [weak self] in
+            if debounce > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: debounce)
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+            let computed = await Self.computeDiffOffMainActor(base: base, working: working)
+            guard !Task.isCancelled, let self, self.diffGeneration == expectedGeneration, let computed else {
+                return
+            }
+            self.cachedDiff = computed
+            self.isDiffPending = false
+            self.diffComputationCount += 1
+            self.diffTask = nil
+        }
+    }
+
+    nonisolated private static func computeDiffOffMainActor(
+        base: String,
+        working: String
+    ) async -> RecordDiffResult? {
+        guard !Task.isCancelled else { return nil }
+        let task = Task.detached(priority: .userInitiated) { () -> RecordDiffResult? in
+            guard !Task.isCancelled else { return nil }
+            return RecordStudioDiffEngine.computeNormalizedDiff(base: base, working: working)
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     /// Routes any action that would close, reload, switch records, or navigate out of the
@@ -894,6 +1050,7 @@ public final class RecordStudioSession {
         confirmTitle: String = "Discard Changes",
         perform action: @escaping @MainActor () -> Void
     ) -> Bool {
+        flushPendingDiffIfNeeded()
         if isDirty {
             pendingTransition = RecordStudioPendingTransition(
                 prompt: prompt,

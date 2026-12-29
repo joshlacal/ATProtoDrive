@@ -3,6 +3,7 @@ import SwiftUI
 
 struct DriveOfflineSheet: View {
     @Bindable var model: DriveBrowser
+    @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
     @State private var removing = false
     @State private var previewURL: URL?
     @State private var previewDirectory: URL?
@@ -10,6 +11,18 @@ struct DriveOfflineSheet: View {
     @State private var previewError: String?
 
     private var hasPerItemConflicts: Bool { !model.offlineConflicts.isEmpty }
+
+    private var isMountedInFinder: Bool {
+        if let finderController, !finderController.isDisabled {
+            if let teamURI = model.teamDrive?.spaceURI {
+                return finderController.isTeamDriveMountedInFinder(teamURI)
+            }
+            if let accountID = model.account?.id {
+                return finderController.isAccountMountedInFinder(accountID)
+            }
+        }
+        return model.isMountedInFinder
+    }
 
     private var driveTitle: String {
         model.teamDrive?.displayTitle ?? "My Drive"
@@ -136,19 +149,44 @@ struct DriveOfflineSheet: View {
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
+            if isMountedInFinder {
+                Text("Finder uses this same local replica for \(driveTitle). Removing the offline copy will unmount it from Finder first.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
             HStack(spacing: 8) {
                 Button("Check and Repair Offline Files") { model.verifyOfflineFiles() }
                     .disabled(model.busy != nil)
-                Button("Move Offline Copy to Finder Trash…", role: .destructive) { removing = true }
+                Button(
+                    isMountedInFinder ? "Unmount from Finder and Move to Trash…" : "Move Offline Copy to Finder Trash…",
+                    role: .destructive
+                ) { removing = true }
                     .disabled(status.pending || model.busy != nil)
                     .help(status.pending ? "Sync pending local changes before removing the offline copy" : "Move this Mac’s offline copy to Finder Trash")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .confirmationDialog("Remove this offline copy?", isPresented: $removing) {
-                Button("Move to Finder Trash", role: .destructive) { model.stopKeepingOffline() }
+            .confirmationDialog(
+                isMountedInFinder ? "Unmount from Finder and remove offline copy?" : "Remove this offline copy?",
+                isPresented: $removing
+            ) {
+                if isMountedInFinder {
+                    Button("Unmount from Finder and Move to Trash", role: .destructive) {
+                        model.stopKeepingOffline(unmountFromFinder: true)
+                    }
+                } else {
+                    Button("Move to Finder Trash", role: .destructive) {
+                        model.stopKeepingOffline()
+                    }
+                }
             } message: {
-                Text("The files in your personal Space will stay on the server. You’ll need a connection to open \(driveTitle).")
+                if isMountedInFinder {
+                    Text("Finder uses the same local replica for \(driveTitle). ATProtoDrive will unmount it from Finder first, then move the offline copy to Finder Trash. Your files will stay on the server.")
+                } else {
+                    Text("The files in your personal Space will stay on the server. You’ll need a connection to open \(driveTitle).")
+                }
             }
         }
 
@@ -310,7 +348,7 @@ struct DriveOfflineSheet: View {
                 .font(.callout)
                 .foregroundStyle(DriveTheme.destructiveRed)
         }
-        if let problem = model.problem {
+        if let problem = model.sheetProblem {
             Text(problem)
                 .font(.callout)
                 .foregroundStyle(DriveTheme.destructiveRed)

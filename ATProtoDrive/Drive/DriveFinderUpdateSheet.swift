@@ -7,9 +7,9 @@ enum DriveFinderUpdateNotice: Equatable, Sendable {
     var message: String {
         switch self {
         case .encrypted:
-            "Files and folder names are encrypted on this Mac before upload."
+            "Files and folder names are encrypted on this Mac before upload. Check hidden files before continuing."
         case .unencrypted:
-            "The server can read uploaded files. Turn on end-to-end encryption or use Backups to encrypt files before uploading."
+            "The server can read uploaded files. Check hidden files before continuing, or turn on end-to-end encryption."
         }
     }
 
@@ -20,9 +20,9 @@ enum DriveFinderUpdateNotice: Equatable, Sendable {
         }
     }
 
-    static func resolve(hasAccount: Bool, isEncrypted: Bool) -> Self? {
+    static func resolve(hasAccount: Bool, isEncrypted: Bool, isTeamDrive: Bool = false) -> Self? {
         guard hasAccount else { return nil }
-        return isEncrypted ? .encrypted : .unencrypted
+        return (isEncrypted || isTeamDrive) ? .encrypted : .unencrypted
     }
 }
 
@@ -405,6 +405,17 @@ struct DriveFinderUpdateSheet: View {
                     Label("\(plan.skipped.formatted()) \(plan.skipped == 1 ? "item blocked" : "items blocked") by file/folder type collision", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(DriveTheme.conflictAmber)
+                }
+
+                if let notice = DriveFinderUpdateNotice.resolve(
+                    hasAccount: model.account != nil,
+                    isEncrypted: model.isEncrypted,
+                    isTeamDrive: model.teamDrive != nil
+                ) {
+                    Label(notice.message, systemImage: notice.systemImage)
+                        .font(.caption)
+                        .foregroundStyle(notice == .encrypted ? DriveTheme.encryptedGreen : DriveTheme.conflictAmber)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(12)
