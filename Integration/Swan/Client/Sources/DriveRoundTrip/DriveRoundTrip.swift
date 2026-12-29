@@ -233,8 +233,9 @@ struct DriveRoundTrip {
             guard ctBytes.data.range(of: marker) == nil,
                   ctBytes.data.range(of: Data(secretName.utf8)) == nil else { throw DriveError.invalidBlock }
         }
-        guard !String(decoding: rawRevData, as: UTF8.self).contains(secretName),
-              !String(decoding: rawRevData, as: UTF8.self).contains("Classified Labyrinth") else { throw DriveError.invalidData }
+        guard let rawRevText = String(bytes: rawRevData, encoding: .utf8),
+              !rawRevText.contains(secretName),
+              !rawRevText.contains("Classified Labyrinth") else { throw DriveError.invalidData }
 
         // Fresh reader without key throws vaultLocked; wrong code throws invalidCode; real code decrypts.
         let secondStore = InMemoryDriveVaultKeyStore()

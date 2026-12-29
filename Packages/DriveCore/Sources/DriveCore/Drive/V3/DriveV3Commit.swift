@@ -121,11 +121,11 @@ public enum DriveV3Batches {
     }
 
     private static func depth(of id: UUID, _ parents: [UUID: UUID?]) throws -> Int {
-        var depth = 0, current = parents[id] ?? nil
+        var depth = 0, current = parents[id].flatMap { $0 }
         while let parent = current {
             depth += 1
             guard depth <= DriveFormat.maximumDepth else { throw DriveError.invalidLocation }
-            current = parents[parent] ?? nil
+            current = parents[parent].flatMap { $0 }
         }
         return depth
     }

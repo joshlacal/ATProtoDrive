@@ -209,17 +209,21 @@ struct SwanSimpleSpaceFixture: Sendable {
 
 struct November12MACProvider: SpaceRepositoryCommitSigner {
     static var key: P256.KeyAgreement.PrivateKey {
-        try! P256.KeyAgreement.PrivateKey(
-            rawRepresentation: Data(repeating: 0x51, count: 32)
-        )
+        get throws {
+            try P256.KeyAgreement.PrivateKey(
+                rawRepresentation: Data(repeating: 0x51, count: 32)
+            )
+        }
     }
 
     static var publicKey: String {
-        P256DIDKey(
-            publicKey: try! P256.Signing.PublicKey(
-                x963Representation: key.publicKey.x963Representation
-            )
-        ).value
+        get throws {
+            try P256DIDKey(
+                publicKey: P256.Signing.PublicKey(
+                    x963Representation: key.publicKey.x963Representation
+                )
+            ).value
+        }
     }
 
     func sharedSecret(author: String, keyID: String) async throws -> Data {

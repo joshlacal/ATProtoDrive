@@ -1193,10 +1193,8 @@ public struct DriveCatalogDelta: Equatable, Sendable {
 
     public func canApply(reversing: Bool, onto catalog: DriveCatalog) -> Bool {
         let expectedCurrent = reversing ? after : before
-        for (id, expectedItem) in expectedCurrent {
-            if catalog.items[id] != expectedItem {
-                return false
-            }
+        for (id, expectedItem) in expectedCurrent where catalog.items[id] != expectedItem {
+            return false
         }
         return true
     }

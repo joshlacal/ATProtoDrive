@@ -74,11 +74,15 @@ extension DriveRoundTrip {
             state = try await store.save(
                 [.init(version: UUID(), date: date, size: Int64(bytes.count)) {
                     bytes.subdata(in: $0 * DriveFormat.blockSize..<min(bytes.count, ($0 + 1) * DriveFormat.blockSize))
-                }], journal: journal, on: state, progress: { _, _ in }
-            ) { prepared in
-                .init(put: prepared.map { item(name, in: inner.id, $0.version) }, remove: [],
-                      contents: prepared.flatMap(\.contents), dropContents: [])
-            }
+                }],
+                journal: journal,
+                on: state,
+                progress: { _, _ in },
+                edits: { prepared in
+                    .init(put: prepared.map { item(name, in: inner.id, $0.version) }, remove: [],
+                          contents: prepared.flatMap(\.contents), dropContents: [])
+                }
+            )
         }
 
         // A second Mac needs the code, then sees the same bytes.
@@ -105,7 +109,8 @@ extension DriveRoundTrip {
         for kind in [DriveV3Kind.vault, .item, .content, .head] {
             for record in try await host.list(kind, values: true) {
                 guard let value = record.record else { throw DriveError.invalidData }
-                let raw = try String(decoding: JSONEncoder().encode(value), as: UTF8.self)
+                let encoded = try JSONEncoder().encode(value)
+                guard let raw = String(bytes: encoded, encoding: .utf8) else { throw DriveError.invalidData }
                 for secret in ["Outer", "Inner", "Small", "Large", "hello", small.base64EncodedString()] {
                     guard !raw.contains(secret) else { throw DriveError.invalidData }
                 }

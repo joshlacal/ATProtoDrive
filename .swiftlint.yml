@@ -4,12 +4,17 @@ included:
   - ATProtoDriveSyncAgent
   - ATProtoDriveTests
   - Integration
+  - Packages
 
 excluded:
   - .build
   - DerivedData
   - DriveLabyrinth
   - build
+  - Packages/DriveCore/.build
+  - Integration/Swan/.build
+  - Integration/Swan/Channel/.build
+  - Integration/Swan/Client/.build
 
 disabled_rules:
   - cyclomatic_complexity

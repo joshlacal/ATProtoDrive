@@ -28,7 +28,7 @@ public struct DriveRemoteCommitCheckpoint: Codable, Equatable, Sendable {
     }
 }
 
-fileprivate protocol SpaceRPCError: Error {
+private protocol SpaceRPCError: Error {
     var errorNameString: String { get }
     var statusCode: Int { get }
 }

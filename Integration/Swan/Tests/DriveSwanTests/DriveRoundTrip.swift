@@ -159,7 +159,8 @@ final class DriveRoundTripTests: XCTestCase, @unchecked Sendable {
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
         XCTAssertEqual(process.terminationStatus, 0, "Drive client failed to report OAuth scope")
-        let scope = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let scope = try XCTUnwrap(String(bytes: data, encoding: .utf8))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         XCTAssertFalse(scope.isEmpty, "DriveCore OAuth scope must not be empty")
         return scope
     }

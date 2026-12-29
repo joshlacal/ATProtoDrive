@@ -269,7 +269,8 @@ public actor DriveV3Storage: DriveCloudStorage {
         for part in parts {
             var digits = part.key.utf8.makeIterator()
             while let high = digits.next(), let low = digits.next() {
-                guard let byte = UInt8(String(decoding: [high, low], as: UTF8.self), radix: 16) else { throw DriveError.invalidBlock }
+                guard let hex = String(bytes: [high, low], encoding: .utf8),
+                      let byte = UInt8(hex, radix: 16) else { throw DriveError.invalidBlock }
                 bytes.append(byte)
             }
         }
