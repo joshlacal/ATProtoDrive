@@ -224,6 +224,8 @@ enum DriveSharedAuthClient {
         DriveOAuthConfiguration.namespace(for: did)
     }
 
+    typealias PinnedClientFactory = @Sendable (DrivePersistedAccountRecord, String) async throws -> (client: ATProtoClient, storedDID: String?)
+
     /// The account's drive, in whichever format it has. When the server's limit is reached this storage stops
     /// instead of waiting, because its callers hold a lock that other processes need.
     static func makePersonalStorage(
@@ -232,6 +234,7 @@ enum DriveSharedAuthClient {
         configStore: DriveSharedConfigStore = DriveSharedConfigStore(),
         locksRoot: URL = DriveSharedContainer.locksRootURL(),
         acquireAuthLock: Bool = true,
+        clientFactory: PinnedClientFactory? = nil,
         builder: (@Sendable () async throws -> CachedPersonalStorage)? = nil
     ) async throws -> any DriveCloudStorage {
         let lockURL = acquireAuthLock ? DriveCrossProcessLock.authLockURL(forAccountDID: did, locksRoot: locksRoot) : nil
@@ -239,7 +242,12 @@ enum DriveSharedAuthClient {
             if let builder {
                 return try await builder()
             }
-            return try await buildPersonalStorage(for: did, replica: replica, configStore: configStore)
+            return try await buildPersonalStorage(
+                for: did,
+                replica: replica,
+                configStore: configStore,
+                clientFactory: clientFactory
+            )
         }
         return cached.storage
     }
@@ -257,30 +265,54 @@ enum DriveSharedAuthClient {
         await storageCache.invalidateIfAuthError(error, for: did)
     }
 
+    private static func makePinnedClient(
+        for record: DrivePersistedAccountRecord,
+        expectedDID: String,
+        clientFactory: PinnedClientFactory?
+    ) async throws -> ATProtoClient {
+        let client: ATProtoClient
+        let storedDID: String?
+        do {
+            if let clientFactory {
+                (client, storedDID) = try await clientFactory(record, expectedDID)
+            } else {
+                let isCAB = record.authMode == "cab"
+                let initialized = try await ATProtoClient(
+                    oauthConfig: OAuthConfig(
+                        clientId: isCAB ? cabClientId : publicClientId,
+                        redirectUri: redirectUri,
+                        scope: scope
+                    ),
+                    namespace: namespace(for: expectedDID),
+                    authMode: isCAB ? .cab(backendURL: cabBackendURL) : .publicOAuth,
+                    accessGroup: DriveSharedContainer.keychainAccessGroup,
+                    accountSelectionMode: .pinned(did: expectedDID)
+                )
+                let (activeDID, _, _) = await initialized.getActiveAccountInfo()
+                client = initialized
+                storedDID = activeDID
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw DriveSyncAuthError.authenticationRequired
+        }
+        guard storedDID == expectedDID else {
+            throw DriveSyncAuthError.authenticationRequired
+        }
+        return client
+    }
+
     private static func buildPersonalStorage(
         for did: String,
         replica: DriveReplica?,
-        configStore: DriveSharedConfigStore
+        configStore: DriveSharedConfigStore,
+        clientFactory: PinnedClientFactory?
     ) async throws -> CachedPersonalStorage {
         guard let record = configStore.loadAccounts().first(where: { $0.id == did }) else {
             throw DriveSyncAuthError.accountNotFound
         }
-        let isCAB = record.authMode == "cab"
-        let client = try await ATProtoClient(
-            oauthConfig: OAuthConfig(
-                clientId: isCAB ? cabClientId : publicClientId,
-                redirectUri: redirectUri,
-                scope: scope
-            ),
-            namespace: namespace(for: did),
-            authMode: isCAB ? .cab(backendURL: cabBackendURL) : .publicOAuth,
-            accessGroup: DriveSharedContainer.keychainAccessGroup,
-            accountSelectionMode: .pinned(did: did)
-        )
-        let (storedDID, _, _) = await client.getActiveAccountInfo()
-        guard storedDID == did else {
-            throw DriveSyncAuthError.authenticationRequired
-        }
+        let client = try await makePinnedClient(for: record, expectedDID: did, clientFactory: clientFactory)
         let storage: any DriveCloudStorage
         if let replica {
             let location = try await DriveLocator.live(client: client, did: did)
@@ -301,7 +333,8 @@ enum DriveSharedAuthClient {
         groupDID: String,
         accountDID: String,
         replica: DriveReplica? = nil,
-        configStore: DriveSharedConfigStore = DriveSharedConfigStore()
+        configStore: DriveSharedConfigStore = DriveSharedConfigStore(),
+        clientFactory: PinnedClientFactory? = nil
     ) async throws -> TeamDriveStorage {
         guard let record = configStore.loadAccounts().first(where: { $0.id == accountDID }) else {
             throw DriveSyncAuthError.accountNotFound
@@ -310,22 +343,7 @@ enum DriveSharedAuthClient {
         guard ref.spaceType == DriveV3GroupHost.teamDriveSpaceType, ref.spaceDID == groupDID else {
             throw DriveError.wrongPolicy
         }
-        let isCAB = record.authMode == "cab"
-        let client = try await ATProtoClient(
-            oauthConfig: OAuthConfig(
-                clientId: isCAB ? cabClientId : publicClientId,
-                redirectUri: redirectUri,
-                scope: scope
-            ),
-            namespace: namespace(for: accountDID),
-            authMode: isCAB ? .cab(backendURL: cabBackendURL) : .publicOAuth,
-            accessGroup: DriveSharedContainer.keychainAccessGroup,
-            accountSelectionMode: .pinned(did: accountDID)
-        )
-        let (storedDID, _, _) = await client.getActiveAccountInfo()
-        guard storedDID == accountDID else {
-            throw DriveSyncAuthError.authenticationRequired
-        }
+        let client = try await makePinnedClient(for: record, expectedDID: accountDID, clientFactory: clientFactory)
         let calls = DriveV3ClientCalls(client: client, did: accountDID)
         return try TeamDriveStorage(space: ref, groupDID: groupDID, calls: calls, replica: replica)
     }
