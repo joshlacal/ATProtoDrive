@@ -728,6 +728,7 @@ public final class AccountStore {
                 if (accountMutationVersion[account.id] ?? 0) > snapshotStartVersion {
                     continue
                 }
+                pendingRestoreAccounts.removeAll { $0.id == account.id }
                 reconnectRequiredAccounts.removeAll { $0.id == item.id || $0.id == account.id }
                 accounts.removeAll { $0.id == item.id || $0.id == account.id }
                 accounts.append(account)
@@ -745,7 +746,9 @@ public final class AccountStore {
             }
         }
 
-        pendingRestoreAccounts.removeAll()
+        // Preserve unprocessed accounts that were never enqueued due to cancellation,
+        // while dropping entries explicitly removed or otherwise mutated since restore began.
+        pendingRestoreAccounts.removeAll { (accountMutationVersion[$0.id] ?? 0) > snapshotStartVersion }
         if activeAccountID == nil || !accounts.contains(where: { $0.id == activeAccountID }) {
             activeAccountID = accounts.first?.id
         }

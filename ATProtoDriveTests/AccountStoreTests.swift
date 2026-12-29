@@ -933,6 +933,343 @@ struct AccountStoreTests {
     }
 
     @MainActor
+    @Test("cancellation while first restorer is suspended preserves unprocessed accounts in UserDefaults for next launch")
+    func testRestoreCancellationWhileFirstRestorerSuspendedPreservesUnprocessedAccounts() async throws {
+        actor RestoreGate {
+            private var entered = false
+            private var enteredContinuation: CheckedContinuation<Void, Never>?
+            private var released = false
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+            func arriveAndWait() async {
+                entered = true
+                enteredContinuation?.resume()
+                enteredContinuation = nil
+                if !released {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        releaseContinuation = continuation
+                    }
+                }
+            }
+
+            func waitUntilArrived() async {
+                if !entered {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        enteredContinuation = continuation
+                    }
+                }
+            }
+
+            func release() {
+                released = true
+                releaseContinuation?.resume()
+                releaseContinuation = nil
+            }
+        }
+
+        actor StartedTracker {
+            private var ids: [String] = []
+
+            func record(_ id: String) {
+                ids.append(id)
+            }
+
+            func snapshot() -> [String] {
+                ids
+            }
+        }
+
+        let suiteName = "AccountStoreTests.restoreCancelMidFlight.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let userDefaultsKey = "blue.catbird.atprotodrive.accounts"
+        let persisted = [
+            AccountStore.PersistedAccount(id: "did:plc:alice", handle: "alice.bsky.social", authMode: .cab),
+            AccountStore.PersistedAccount(id: "did:plc:bob", handle: "bob.bsky.social", authMode: .publicOAuth),
+        ]
+        defaults.set(try JSONEncoder().encode(persisted), forKey: userDefaultsKey)
+
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: dummyClient))
+        let creds = SpaceCredentialManager(client: dummyClient, resolver: resolver)
+
+        let store = AccountStore(userDefaults: defaults)
+        let gate = RestoreGate()
+        let tracker = StartedTracker()
+
+        let restoreTask = Task { @MainActor in
+            await store.restoreForTesting(maxConcurrentRestores: 1) { item in
+                await tracker.record(item.id)
+                if item.id == "did:plc:alice" {
+                    await gate.arriveAndWait()
+                }
+                return .restored(
+                    AccountStore.Account(
+                        id: item.id,
+                        handle: item.handle,
+                        client: dummyClient,
+                        credentials: creds,
+                        authMode: item.authMode
+                    )
+                )
+            }
+        }
+
+        await gate.waitUntilArrived()
+        restoreTask.cancel()
+        await gate.release()
+        await restoreTask.value
+
+        // Cancellation stopped enqueueing the second account while the first was suspended.
+        #expect(await tracker.snapshot() == ["did:plc:alice"])
+        #expect(store.accounts.map(\.id) == ["did:plc:alice"])
+        #expect(store.activeAccountID == "did:plc:alice")
+        #expect(store.reconnectRequiredAccounts.isEmpty)
+
+        // Both persisted accounts survive in UserDefaults so the unprocessed account is never dropped.
+        let savedData = try #require(defaults.data(forKey: userDefaultsKey))
+        let savedAccounts = try JSONDecoder().decode([AccountStore.PersistedAccount].self, from: savedData)
+        #expect(savedAccounts.map(\.id) == ["did:plc:alice", "did:plc:bob"])
+        #expect(savedAccounts.map(\.handle) == ["alice.bsky.social", "bob.bsky.social"])
+        #expect(savedAccounts.map(\.authMode) == [.cab, .publicOAuth])
+
+        // Next launch restores the full account list from the same UserDefaults suite.
+        let nextLaunchStore = AccountStore(userDefaults: defaults)
+        await nextLaunchStore.restoreForTesting { item in
+            .restored(
+                AccountStore.Account(
+                    id: item.id,
+                    handle: item.handle,
+                    client: dummyClient,
+                    credentials: creds,
+                    authMode: item.authMode
+                )
+            )
+        }
+        #expect(nextLaunchStore.accounts.map(\.id) == ["did:plc:alice", "did:plc:bob"])
+        #expect(nextLaunchStore.activeAccountID == "did:plc:alice")
+    }
+
+    @MainActor
+    @Test("cancellation before first enqueue preserves the entire persisted account list for next launch")
+    func testRestoreCancellationBeforeFirstEnqueuePreservesAllPersistedAccounts() async throws {
+        actor PreCancelGate {
+            private var entered = false
+            private var enteredContinuation: CheckedContinuation<Void, Never>?
+            private var released = false
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+            func arriveAndWait() async {
+                entered = true
+                enteredContinuation?.resume()
+                enteredContinuation = nil
+                if !released {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        releaseContinuation = continuation
+                    }
+                }
+            }
+
+            func waitUntilArrived() async {
+                if !entered {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        enteredContinuation = continuation
+                    }
+                }
+            }
+
+            func release() {
+                released = true
+                releaseContinuation?.resume()
+                releaseContinuation = nil
+            }
+        }
+
+        actor StartedTracker {
+            private var ids: [String] = []
+
+            func record(_ id: String) {
+                ids.append(id)
+            }
+
+            func snapshot() -> [String] {
+                ids
+            }
+        }
+
+        let suiteName = "AccountStoreTests.restoreCancelBeforeEnqueue.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let userDefaultsKey = "blue.catbird.atprotodrive.accounts"
+        let persisted = [
+            AccountStore.PersistedAccount(id: "did:plc:alice", handle: "alice.bsky.social", authMode: .cab),
+            AccountStore.PersistedAccount(id: "did:plc:bob", handle: "bob.bsky.social", authMode: .publicOAuth),
+        ]
+        defaults.set(try JSONEncoder().encode(persisted), forKey: userDefaultsKey)
+
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: dummyClient))
+        let creds = SpaceCredentialManager(client: dummyClient, resolver: resolver)
+
+        let store = AccountStore(userDefaults: defaults)
+        let gate = PreCancelGate()
+        let tracker = StartedTracker()
+
+        let restoreTask = Task { @MainActor in
+            await gate.arriveAndWait()
+            await store.restoreForTesting(maxConcurrentRestores: 1) { item in
+                await tracker.record(item.id)
+                return .restored(
+                    AccountStore.Account(
+                        id: item.id,
+                        handle: item.handle,
+                        client: dummyClient,
+                        credentials: creds,
+                        authMode: item.authMode
+                    )
+                )
+            }
+        }
+
+        await gate.waitUntilArrived()
+        restoreTask.cancel()
+        await gate.release()
+        await restoreTask.value
+
+        // Pre-cancelled task never enqueues any account and must not wipe UserDefaults.
+        #expect(await tracker.snapshot().isEmpty)
+        #expect(store.accounts.isEmpty)
+        #expect(store.reconnectRequiredAccounts.isEmpty)
+        #expect(store.activeAccountID == nil)
+
+        let savedData = try #require(defaults.data(forKey: userDefaultsKey))
+        let savedAccounts = try JSONDecoder().decode([AccountStore.PersistedAccount].self, from: savedData)
+        #expect(savedAccounts.map(\.id) == ["did:plc:alice", "did:plc:bob"])
+        #expect(savedAccounts.map(\.handle) == ["alice.bsky.social", "bob.bsky.social"])
+        #expect(savedAccounts.map(\.authMode) == [.cab, .publicOAuth])
+
+        // Next launch restores the full account list from the same UserDefaults suite.
+        let nextLaunchStore = AccountStore(userDefaults: defaults)
+        await nextLaunchStore.restoreForTesting { item in
+            .restored(
+                AccountStore.Account(
+                    id: item.id,
+                    handle: item.handle,
+                    client: dummyClient,
+                    credentials: creds,
+                    authMode: item.authMode
+                )
+            )
+        }
+        #expect(nextLaunchStore.accounts.map(\.id) == ["did:plc:alice", "did:plc:bob"])
+        #expect(nextLaunchStore.activeAccountID == "did:plc:alice")
+    }
+
+    @MainActor
+    @Test("cancelled restore preserves unprocessed accounts while still honoring explicit removals")
+    func testRestoreCancellationHonorsExplicitRemovalWhilePreservingUnprocessedAccounts() async throws {
+        actor RestoreGate {
+            private var entered = false
+            private var enteredContinuation: CheckedContinuation<Void, Never>?
+            private var released = false
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+            func arriveAndWait() async {
+                entered = true
+                enteredContinuation?.resume()
+                enteredContinuation = nil
+                if !released {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        releaseContinuation = continuation
+                    }
+                }
+            }
+
+            func waitUntilArrived() async {
+                if !entered {
+                    await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                        enteredContinuation = continuation
+                    }
+                }
+            }
+
+            func release() {
+                released = true
+                releaseContinuation?.resume()
+                releaseContinuation = nil
+            }
+        }
+
+        let suiteName = "AccountStoreTests.restoreCancelWithRemoval.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let userDefaultsKey = "blue.catbird.atprotodrive.accounts"
+        let persisted = [
+            AccountStore.PersistedAccount(id: "did:plc:alice", handle: "alice.bsky.social", authMode: .cab),
+            AccountStore.PersistedAccount(id: "did:plc:bob", handle: "bob.bsky.social", authMode: .publicOAuth),
+            AccountStore.PersistedAccount(id: "did:plc:carol", handle: "carol.bsky.social", authMode: .cab),
+        ]
+        defaults.set(try JSONEncoder().encode(persisted), forKey: userDefaultsKey)
+
+        let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: dummyClient))
+        let creds = SpaceCredentialManager(client: dummyClient, resolver: resolver)
+
+        let store = AccountStore(userDefaults: defaults)
+        let gate = RestoreGate()
+
+        let restoreTask = Task { @MainActor in
+            await store.restoreForTesting(maxConcurrentRestores: 1) { item in
+                if item.id == "did:plc:alice" {
+                    await gate.arriveAndWait()
+                }
+                return .restored(
+                    AccountStore.Account(
+                        id: item.id,
+                        handle: item.handle,
+                        client: dummyClient,
+                        credentials: creds,
+                        authMode: item.authMode
+                    )
+                )
+            }
+        }
+
+        await gate.waitUntilArrived()
+        // Explicitly remove Bob while Alice is suspended, then cancel before Carol is enqueued.
+        await store.remove("did:plc:bob")
+        restoreTask.cancel()
+        await gate.release()
+        await restoreTask.value
+
+        #expect(store.accounts.map(\.id) == ["did:plc:alice"])
+        #expect(store.account(for: "did:plc:bob") == nil)
+
+        // Explicitly removed Bob stays deleted, while restored Alice and unprocessed Carol survive.
+        let savedData = try #require(defaults.data(forKey: userDefaultsKey))
+        let savedAccounts = try JSONDecoder().decode([AccountStore.PersistedAccount].self, from: savedData)
+        #expect(savedAccounts.map(\.id) == ["did:plc:alice", "did:plc:carol"])
+
+        // Next launch restores Alice and Carol without resurrecting Bob.
+        let nextLaunchStore = AccountStore(userDefaults: defaults)
+        await nextLaunchStore.restoreForTesting { item in
+            .restored(
+                AccountStore.Account(
+                    id: item.id,
+                    handle: item.handle,
+                    client: dummyClient,
+                    credentials: creds,
+                    authMode: item.authMode
+                )
+            )
+        }
+        #expect(nextLaunchStore.accounts.map(\.id) == ["did:plc:alice", "did:plc:carol"])
+    }
+
+    @MainActor
     @Test("startup tasks run BackupStore.reload() and RecentRepositoryStore.restore() concurrently without waiting on account restore")
     func testStartupTasksRunIndependentStoresConcurrently() async throws {
         actor StartupBarrier {
