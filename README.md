@@ -132,7 +132,7 @@ pre-commit run --hook-stage pre-push --all-files
 - **Python (`script/`):** `ruff check` and `ruff format --check` configured via `ruff.toml`.
 - **Shell (`script/*.sh`):** `shellcheck` configured via `.shellcheckrc`.
 - **Rust (`DriveLabyrinth/`):** `rustfmt --edition 2024 --check` (`DriveLabyrinth/rustfmt.toml`) on commit, and `cargo clippy --locked --all-targets -- -D warnings` (`[lints]` in `DriveLabyrinth/Cargo.toml`, honoring `CTL_AGENT`) on `pre-push` when `../labyrinth` is present.
-- **Swift (macOS):** `swiftlint` (`.swiftlint.yml` with checked-in baseline `.swiftlint-baseline.json`, regenerated via `./script/update_swiftlint_baseline.sh`) and `swift-format` (`.swift-format`) run on staged Swift files on macOS and skip cleanly on Linux CI; Xcode builds enforce `SWIFT_TREAT_WARNINGS_AS_ERRORS = YES`.
+- **Swift (macOS):** `swiftlint` (`.swiftlint.yml` with checked-in baseline `.swiftlint-baseline.json`, regenerated via `./script/update_swiftlint_baseline.sh`) and `swift-format` (`.swift-format`) run on staged Swift files on macOS and skip cleanly on Linux CI.
 
 ---
 

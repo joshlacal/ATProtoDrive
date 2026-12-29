@@ -14,7 +14,8 @@ if ! command -v "$swiftlint_bin" >/dev/null 2>&1; then
     exit 1
 fi
 
-tmp_baseline="$(mktemp "${TMPDIR:-/tmp}/swiftlint-baseline.XXXXXX.json")"
+tmp_dir="${TMPDIR:-/tmp}"
+tmp_baseline="$(mktemp "${tmp_dir%/}/swiftlint-baseline.XXXXXX")"
 trap 'rm -f "$tmp_baseline"' EXIT
 
 # SwiftLint exits 2 when strict violations are recorded while writing the baseline.
