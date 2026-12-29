@@ -106,8 +106,8 @@ struct DriveArchiveTree: Sendable {
     let preOrderIndexByID: [UUID: Int]
     /// Maps each node ID to the exclusive end index of its subtree in `preOrderIDs`.
     private let subtreeEndByID: [UUID: Int]
-    /// Tree-structure parent map (`nil` for roots in both Files and Trash sections).
-    private let parentMap: [UUID: UUID?]
+    /// Tree-structure parent map (roots in both Files and Trash sections are omitted).
+    private let parentMap: [UUID: UUID]
     /// Direct child IDs in tree order.
     private let childrenMap: [UUID: [UUID]]
 
@@ -161,7 +161,7 @@ struct DriveArchiveTree: Sendable {
         preOrderIndexByID.reserveCapacity(itemCount)
         var subtreeEndByID: [UUID: Int] = [:]
         subtreeEndByID.reserveCapacity(itemCount)
-        var parentMap: [UUID: UUID?] = [:]
+        var parentMap: [UUID: UUID] = [:]
         parentMap.reserveCapacity(itemCount)
         var childrenIDMap: [UUID: [UUID]] = [:]
         childrenIDMap.reserveCapacity(itemCount)
@@ -205,7 +205,9 @@ struct DriveArchiveTree: Sendable {
             let myIndex = preOrderIDs.count
             preOrderIDs.append(item.id)
             preOrderIndexByID[item.id] = myIndex
-            parentMap[item.id] = parentInTree
+            if let parentInTree {
+                parentMap[item.id] = parentInTree
+            }
 
             let displayPath = displayPrefix.isEmpty ? item.name : "\(displayPrefix)/\(item.name)"
             let normalizedPath: String
@@ -343,7 +345,7 @@ struct DriveArchiveTree: Sendable {
     }
 
     func parentID(of id: UUID) -> UUID? {
-        parentMap[id] ?? nil
+        parentMap[id]
     }
 
     func childIDs(of id: UUID) -> [UUID] {
@@ -380,10 +382,8 @@ struct DriveArchiveTree: Sendable {
             let slotIndex = rows.count
             rows.append(DriveArchiveTreeRow(node: node, hasChildren: !node.children.isEmpty, isExpanded: false))
             var anyChildMatches = false
-            for child in node.children {
-                if visitFiltered(child) {
-                    anyChildMatches = true
-                }
+            for child in node.children where visitFiltered(child) {
+                anyChildMatches = true
             }
             guard selfMatches || anyChildMatches else {
                 rows.removeLast()
@@ -407,10 +407,8 @@ struct DriveArchiveTree: Sendable {
             return .none
         }
         var selectedCount = 0
-        for index in range {
-            if selection.contains(preOrderIDs[index]) {
-                selectedCount += 1
-            }
+        for index in range where selection.contains(preOrderIDs[index]) {
+            selectedCount += 1
         }
         if selectedCount == 0 {
             return .none
@@ -1427,9 +1425,15 @@ struct DriveArchiveSheet: View {
         guard let input else { return }
         let secret = recoveryCode, service = store.service, disk = library.disk, shelf = library.backups
         run {
-            let inspected = try await queue.driveOperation("Verifying backup", accounts: accounts, kind: .backupExport, onStart: { job = $0 }) { report in
-                try await DriveArchive.inspectWithSession(input, code: secret, service: service, progress: report)
-            }
+            let inspected = try await queue.driveOperation(
+                "Verifying backup",
+                accounts: accounts,
+                kind: .backupExport,
+                onStart: { job = $0 },
+                perform: { report in
+                    try await DriveArchive.inspectWithSession(input, code: secret, service: service, progress: report)
+                }
+            )
             let verified = inspected.summary
             try? await shelf.recordVerification(for: input, summary: verified)
             library.backupsChanged()
