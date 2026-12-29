@@ -79,6 +79,42 @@ struct DriveUsageEntry: Identifiable, Hashable, Sendable {
     }
 }
 
+/// On-disk local footprint breakdown for ATProtoDrive's library directories on this Mac.
+struct DriveLocalFootprint: Equatable, Sendable {
+    let objectsCacheBytes: Int64
+    let offlineReplicaBytes: Int64
+    let encryptedBackupsBytes: Int64
+
+    var totalBytes: Int64 {
+        objectsCacheBytes + offlineReplicaBytes + encryptedBackupsBytes
+    }
+
+    init(
+        objectsCacheBytes: Int64 = 0,
+        offlineReplicaBytes: Int64 = 0,
+        encryptedBackupsBytes: Int64 = 0
+    ) {
+        self.objectsCacheBytes = max(0, objectsCacheBytes)
+        self.offlineReplicaBytes = max(0, offlineReplicaBytes)
+        self.encryptedBackupsBytes = max(0, encryptedBackupsBytes)
+    }
+
+    nonisolated static func measure(
+        libraryRoot: URL,
+        offlineRoot: URL? = nil,
+        backupsRoot: URL? = nil
+    ) -> DriveLocalFootprint {
+        let objectsDir = libraryRoot.appendingPathComponent("Objects", isDirectory: true)
+        let offlineDir = offlineRoot ?? libraryRoot.appendingPathComponent("Offline", isDirectory: true)
+        let backupsDir = backupsRoot ?? libraryRoot.appendingPathComponent("Encrypted Backups", isDirectory: true)
+        return DriveLocalFootprint(
+            objectsCacheBytes: DriveUsage.computeLocalDiskFootprintSync(at: objectsDir),
+            offlineReplicaBytes: DriveUsage.computeLocalDiskFootprintSync(at: offlineDir),
+            encryptedBackupsBytes: DriveUsage.computeLocalDiskFootprintSync(at: backupsDir)
+        )
+    }
+}
+
 /// Logical file sizes in a single validated snapshot. Never infer a server
 /// quota or disk use from reachable blocks. A host may retain older records.
 struct DriveUsage: Equatable, Sendable {
@@ -90,6 +126,8 @@ struct DriveUsage: Equatable, Sendable {
     private(set) var trashCount = 0
     /// Nil when the drive keeps its block lists to itself.
     private(set) var distinctBytes: Int64?
+    /// Local on-disk footprint for Objects cache, Offline replica, and Encrypted Backups.
+    private(set) var localFootprint: DriveLocalFootprint?
     private(set) var currentItems: [DriveUsageEntry] = []
     private(set) var previousItems: [DriveUsageEntry] = []
     private(set) var trashItems: [DriveUsageEntry] = []
@@ -136,7 +174,12 @@ struct DriveUsage: Equatable, Sendable {
         }.value
     }
 
-    private nonisolated static func computeLocalDiskFootprintSync(at directory: URL) -> Int64 {
+    nonisolated fileprivate static func computeLocalDiskFootprintSync(at directory: URL) -> Int64 {
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: directory.path, isDirectory: &isDir),
+              isDir.boolValue else {
+            return 0
+        }
         let keys: [URLResourceKey] = [
             .isRegularFileKey,
             .isSymbolicLinkKey,
@@ -167,7 +210,13 @@ struct DriveUsage: Equatable, Sendable {
         return total
     }
 
-    static func measure(_ catalog: DriveCatalog, index: DriveCatalogIndex? = nil) async throws -> Self {
+    static func measure(
+        _ catalog: DriveCatalog,
+        index: DriveCatalogIndex? = nil,
+        libraryRoot: URL? = nil,
+        offlineRoot: URL? = nil,
+        backupsRoot: URL? = nil
+    ) async throws -> Self {
         let resolvedIndex = index ?? DriveCatalogIndex(catalog: catalog)
         var result = Self()
         var currentEntries: [DriveUsageEntry] = []
@@ -210,6 +259,14 @@ struct DriveUsage: Equatable, Sendable {
         result.previousItems = previousEntries.sorted(by: rank)
         result.trashItems = trashEntries.sorted(by: rank)
         if catalog.isListed { result.distinctBytes = try catalog.blocks().values.reduce(0) { $0 + Int64($1.size) } }
+        if let libraryRoot {
+            try Task.checkCancellation()
+            result.localFootprint = DriveLocalFootprint.measure(
+                libraryRoot: libraryRoot,
+                offlineRoot: offlineRoot,
+                backupsRoot: backupsRoot
+            )
+        }
         return result
     }
 }
@@ -217,18 +274,42 @@ struct DriveUsage: Equatable, Sendable {
 struct DriveStorageLensView: View {
     @Bindable var model: DriveBrowser
     let location: String
-    var showLensSwitcher: Bool = false
+    var showLensSwitcher = false
     let close: () -> Void
     let reveal: (DriveItem) -> Void
+    var openDiagnostics: (() -> Void)?
+    var exportSupportBundle: (() -> Void)?
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedCategory: DriveUsageCategory = .current
     @State private var confirmEmptyTrash = false
     @State private var confirmPruneVersions = false
+    @State private var measuredFootprint: DriveLocalFootprint?
     @AccessibilityFocusState private var focusedCategory: DriveUsageCategory?
 
+    init(
+        model: DriveBrowser,
+        location: String,
+        showLensSwitcher: Bool = false,
+        close: @escaping () -> Void,
+        reveal: @escaping (DriveItem) -> Void,
+        openDiagnostics: (() -> Void)? = nil,
+        exportSupportBundle: (() -> Void)? = nil
+    ) {
+        self.model = model
+        self.location = location
+        self.showLensSwitcher = showLensSwitcher
+        self.close = close
+        self.reveal = reveal
+        self.openDiagnostics = openDiagnostics
+        self.exportSupportBundle = exportSupportBundle
+    }
+
     private var usage: DriveUsage { model.usage ?? DriveUsage() }
-    private var showsSharedHeaderBar: Bool { showLensSwitcher && model.supportsSyncAndVaultLenses }
+    private var displayedFootprint: DriveLocalFootprint? { usage.localFootprint ?? measuredFootprint }
+    private var showsSharedHeaderBar: Bool {
+        showLensSwitcher && (model.supportsSyncAndVaultLenses || model.supportsVaultLens)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -258,6 +339,12 @@ struct DriveStorageLensView: View {
                     }
                     .padding(.horizontal, 22)
                     .padding(.vertical, 16)
+                    if let footprint = displayedFootprint {
+                        Divider()
+                        onThisMacSection(footprint)
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 14)
+                    }
                     Divider()
                     breakdownList
                 }
@@ -265,6 +352,19 @@ struct DriveStorageLensView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .task(id: "\(model.library.disk.root.path)-\(model.library.backupGeneration)") {
+            guard usage.localFootprint == nil else { return }
+            let libraryRoot = model.library.disk.root
+            let backupsRoot = model.library.backups.root
+            let measured = await Task.detached(priority: .utility) {
+                DriveLocalFootprint.measure(
+                    libraryRoot: libraryRoot,
+                    backupsRoot: backupsRoot
+                )
+            }.value
+            guard !Task.isCancelled else { return }
+            measuredFootprint = measured
+        }
         .onExitCommand { close() }
         .confirmsDeletion(model)
         .confirmationDialog("Empty Trash?", isPresented: $confirmEmptyTrash, titleVisibility: .visible) {
@@ -466,6 +566,61 @@ struct DriveStorageLensView: View {
         .padding(.horizontal, 12)
         .frame(height: 38)
         .background(isSelected ? Color.primary.opacity(0.06) : Color.clear)
+    }
+
+    private func onThisMacSection(_ footprint: DriveLocalFootprint) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
+                Text("On This Mac")
+                    .font(.headline)
+                Spacer(minLength: 8)
+                if let openDiagnostics {
+                    Button("Open Diagnostics") {
+                        openDiagnostics()
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.secondary)
+                }
+                if let exportSupportBundle {
+                    Button("Export Support Bundle…") {
+                        exportSupportBundle()
+                    }
+                    .controlSize(.small)
+                    .help("Save a redacted diagnostics bundle without tokens or filenames")
+                }
+            }
+
+            VStack(spacing: 0) {
+                localFootprintRow(label: "Objects cache", bytes: footprint.objectsCacheBytes)
+                Divider()
+                localFootprintRow(label: "Offline replica", bytes: footprint.offlineReplicaBytes)
+                Divider()
+                localFootprintRow(label: "Encrypted Backups", bytes: footprint.encryptedBackupsBytes)
+            }
+            .clipShape(.rect(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+            )
+        }
+    }
+
+    private func localFootprintRow(label: String, bytes: Int64) -> some View {
+        HStack(spacing: 12) {
+            Text(label)
+                .font(.body)
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 8)
+            Text(DriveUsage.formatSize(bytes))
+                .monospacedDigit()
+                .contentTransition(.numericText())
+                .foregroundStyle(.primary)
+                .frame(minWidth: 78, alignment: .trailing)
+                .help("\(bytes.formatted()) bytes")
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 34)
     }
 
     private var deduplicationNote: some View {

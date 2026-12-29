@@ -5,6 +5,7 @@
 
 import AppKit
 import Foundation
+import Observation
 import QuickLook
 import SwiftUI
 import Petrel
@@ -36,6 +37,20 @@ public struct RecordInspectorField: Identifiable, Equatable, Sendable {
 }
 
 public enum RecordInspectorFieldParser {
+    /// Parses a JSON record payload off `@MainActor`, respecting structured task cancellation.
+    nonisolated public static func parseFieldsAsync(from jsonString: String) async -> [RecordInspectorField] {
+        guard !Task.isCancelled else { return [] }
+        let task = Task.detached(priority: .userInitiated) { () -> [RecordInspectorField] in
+            guard !Task.isCancelled else { return [] }
+            return parseFields(from: jsonString)
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
     /// Parses a JSON record payload into ordered structured key-value rows for inspector display.
     /// Returns an empty array if the payload is not a valid JSON object.
     nonisolated public static func parseFields(from jsonString: String) -> [RecordInspectorField] {
@@ -193,7 +208,78 @@ public final class RecordPreviewLifecycle {
     }
 }
 
+/// Caches off-main-thread parsed `RecordInspectorField` rows keyed by record identity and payload,
+/// skipping parsing when raw JSON or tree mode is active and dropping stale or cancelled results.
+@MainActor
+@Observable
+public final class RecordInspectorFieldCache {
+    public struct Key: Equatable, Sendable {
+        public let recordID: RecordRow.ID
+        public let json: String
+
+        public init(recordID: RecordRow.ID, json: String) {
+            self.recordID = recordID
+            self.json = json
+        }
+    }
+
+    public private(set) var fields: [RecordInspectorField] = []
+    public private(set) var cachedKey: Key?
+    public private(set) var isParsing = false
+    public private(set) var parseCount = 0
+
+    @ObservationIgnored private var generation: UInt64 = 0
+
+    public init() {}
+
+    public func prepare(
+        recordID: RecordRow.ID?,
+        json: String?,
+        showRawJSON: Bool,
+        parse: @escaping @Sendable (String) async -> [RecordInspectorField] = {
+            await RecordInspectorFieldParser.parseFieldsAsync(from: $0)
+        }
+    ) async {
+        generation &+= 1
+        let capturedGeneration = generation
+
+        guard let recordID, let json else {
+            fields = []
+            cachedKey = nil
+            isParsing = false
+            return
+        }
+
+        guard !showRawJSON else {
+            isParsing = false
+            return
+        }
+
+        let targetKey = Key(recordID: recordID, json: json)
+        if cachedKey == targetKey {
+            isParsing = false
+            return
+        }
+
+        isParsing = true
+        let parsed = await parse(json)
+        guard !Task.isCancelled, generation == capturedGeneration else {
+            return
+        }
+        fields = parsed
+        cachedKey = targetKey
+        parseCount += 1
+        isParsing = false
+    }
+}
+
 public struct RecordInspectorView: View {
+    private struct FieldParseTaskID: Equatable, Sendable {
+        let recordID: RecordRow.ID?
+        let json: String?
+        let skipFields: Bool
+    }
+
     @Environment(\.publicBlobPayloadService) private var environmentPayloadService
     let record: RecordRow?
     let commit: (rev: String, hash: String)?
@@ -211,6 +297,7 @@ public struct RecordInspectorView: View {
     }
 
     @State private var format: InspectorFormat = .fields
+    @State private var fieldCache = RecordInspectorFieldCache()
     @State private var copiedTarget: String?
     @State private var quickLookURL: URL?
     @State private var previewLifecycle = RecordPreviewLifecycle()
@@ -220,6 +307,14 @@ public struct RecordInspectorView: View {
 
     private var activePayloadService: BlobPayloadService {
         injectedPayloadService ?? environmentPayloadService
+    }
+
+    private var fieldParseTaskID: FieldParseTaskID {
+        FieldParseTaskID(
+            recordID: record?.id,
+            json: record?.json,
+            skipFields: format != .fields
+        )
     }
 
     public init(
@@ -241,10 +336,9 @@ public struct RecordInspectorView: View {
     }
 
     public var body: some View {
-        if let record = record {
-            let structuredFields = RecordInspectorFieldParser.parseFields(from: record.json)
-
-            VStack(alignment: .leading, spacing: 0) {
+        Group {
+            if let record = record {
+                VStack(alignment: .leading, spacing: 0) {
                 // Header with copyable CID and URI
                 VStack(alignment: .leading, spacing: 8) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -440,13 +534,25 @@ public struct RecordInspectorView: View {
                             .padding(16)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     case .fields:
-                        if structuredFields.isEmpty {
+                        let expectedKey = RecordInspectorFieldCache.Key(recordID: record.id, json: record.json)
+                        if fieldCache.cachedKey != expectedKey {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Parsing fields…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        } else if fieldCache.fields.isEmpty {
                             Text(record.json)
                                 .font(.system(.caption, design: .monospaced))
                                 .textSelection(.enabled)
                                 .padding(16)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         } else {
+                            let structuredFields = fieldCache.fields
                             LazyVStack(alignment: .leading, spacing: 0) {
                                 ForEach(Array(structuredFields.enumerated()), id: \.element.id) { index, field in
                                     structuredFieldRow(field)
@@ -521,6 +627,14 @@ public struct RecordInspectorView: View {
             )
             .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
             .background(DriveTheme.workspaceCanvas)
+        }
+        }
+        .task(id: fieldParseTaskID) {
+            await fieldCache.prepare(
+                recordID: fieldParseTaskID.recordID,
+                json: fieldParseTaskID.json,
+                showRawJSON: fieldParseTaskID.skipFields
+            )
         }
     }
 

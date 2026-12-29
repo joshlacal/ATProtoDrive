@@ -5,6 +5,64 @@ import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Bounded, cancellation-aware async slot limiter used to cap concurrent PDS fetches
+/// and CPU-intensive ImageIO decodes without blocking cache actors.
+private actor PublicBlobThumbnailSlotLimiter {
+    private let limit: Int
+    private var active = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    init(limit: Int) {
+        self.limit = max(1, limit)
+    }
+
+    /// Acquires a slot, returning `true` if acquired or `false` if cancelled while waiting.
+    func acquire() async -> Bool {
+        if Task.isCancelled { return false }
+        if active < limit {
+            active += 1
+            return true
+        }
+
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if active < limit {
+                    active += 1
+                    continuation.resume(returning: true)
+                    return
+                }
+                waiters.append((id: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task {
+                await self.cancelWaiter(id: waiterID)
+            }
+        }
+    }
+
+    /// Releases a held slot, handing it directly to the next queued waiter if present.
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume(returning: true)
+            return
+        }
+        active = max(0, active - 1)
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: index)
+            waiter.continuation.resume(returning: false)
+        }
+    }
+}
+
 /// Bounded, memory-only lazy thumbnail cache for public AT Protocol image blobs.
 ///
 /// Security & performance invariants:
@@ -12,7 +70,7 @@ import UniformTypeIdentifiers
 /// - Strictly blocks active/download-only formats (`BlobPayloadService.isActiveDownloadOnlyFormat`)
 ///   on both declared record metadata and the verified HTTP `Content-Type` header.
 /// - Verifies CIDv1 SHA-256 digests before decoding any image bytes.
-/// - Caps both in-memory cache size and concurrent PDS fetches so contact sheets scroll at 60fps.
+/// - Caps both in-memory cache size and concurrent PDS fetches/decodes so contact sheets scroll at 60fps.
 public actor PublicBlobThumbnailCache {
     public static let defaultMaximumBytes = 16 * 1024 * 1024
     public static let defaultMaximumSide = 320
@@ -30,8 +88,8 @@ public actor PublicBlobThumbnailCache {
     private let cache = NSCache<NSString, CGImage>()
     private let maximumBytes: Int
     private let maximumSide: Int
-    private let fetchLimiter: ThumbnailSlotLimiter
-    private let decodeLimiter: ThumbnailSlotLimiter
+    private let fetchLimiter: PublicBlobThumbnailSlotLimiter
+    private let decodeLimiter: PublicBlobThumbnailSlotLimiter
     private let decode: ThumbnailDecoder
 
     private var inFlight: [BlobLocator: InFlightEntry] = [:]
@@ -46,8 +104,8 @@ public actor PublicBlobThumbnailCache {
     ) {
         self.maximumBytes = max(1, maximumBytes)
         self.maximumSide = max(32, maximumSide)
-        self.fetchLimiter = ThumbnailSlotLimiter(limit: maxConcurrentFetches)
-        self.decodeLimiter = ThumbnailSlotLimiter(limit: Self.defaultMaxConcurrentDecodes)
+        self.fetchLimiter = PublicBlobThumbnailSlotLimiter(limit: maxConcurrentFetches)
+        self.decodeLimiter = PublicBlobThumbnailSlotLimiter(limit: Self.defaultMaxConcurrentDecodes)
         self.decode = Self.decodeThumbnail(from:maxPixelSize:)
         cache.totalCostLimit = totalCostLimit
         cache.countLimit = countLimit
@@ -64,8 +122,8 @@ public actor PublicBlobThumbnailCache {
     ) {
         self.maximumBytes = max(1, maximumBytes)
         self.maximumSide = max(32, maximumSide)
-        self.fetchLimiter = ThumbnailSlotLimiter(limit: maxConcurrentFetches)
-        self.decodeLimiter = ThumbnailSlotLimiter(limit: maxConcurrentDecodes)
+        self.fetchLimiter = PublicBlobThumbnailSlotLimiter(limit: maxConcurrentFetches)
+        self.decodeLimiter = PublicBlobThumbnailSlotLimiter(limit: maxConcurrentDecodes)
         self.decode = decoder
         cache.totalCostLimit = totalCostLimit
         cache.countLimit = countLimit
@@ -154,7 +212,7 @@ public actor PublicBlobThumbnailCache {
         let decode = self.decode
 
         let workTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let image: CGImage? = await Self.fetchAndDecodeThumbnail(
+            let image = await Self.fetchAndDecodeThumbnail(
                 locator: locator,
                 maxBytes: maxBytes,
                 maxSide: maxSide,
@@ -181,8 +239,8 @@ public actor PublicBlobThumbnailCache {
         maxBytes: Int,
         maxSide: Int,
         payloadService: BlobPayloadService,
-        fetchLimiter: ThumbnailSlotLimiter,
-        decodeLimiter: ThumbnailSlotLimiter,
+        fetchLimiter: PublicBlobThumbnailSlotLimiter,
+        decodeLimiter: PublicBlobThumbnailSlotLimiter,
         decode: ThumbnailDecoder
     ) async -> CGImage? {
         guard await fetchLimiter.acquire() else { return nil }

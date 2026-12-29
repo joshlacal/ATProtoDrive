@@ -340,6 +340,36 @@ struct PublicBlobContactSheetAndInspectorTests {
         #expect(await cache.cachedThumbnail(for: blobB.locator) == nil)
     }
 
+    @Test("thumbnail cache clear bumps generation, cancels in-flight work, and rejects stale decode repopulation")
+    func thumbnailCacheClearGenerationPreventsStaleRepopulation() async throws {
+        let png = try Self.makePNGData(width: 22, height: 22, fill: 150)
+        let cid = CID.fromBlob(png).string
+        let blob = Self.makeBlob(locator: .fixturePublic(cid: cid), mimeType: "image/png", declaredSize: png.count)
+
+        let service = BlobPayloadService { _, _ in
+            BlobPayloadResponse(data: png, contentType: "image/png")
+        }
+
+        let decodeStarted = DispatchSemaphore(value: 0)
+        let allowFinish = DispatchSemaphore(value: 0)
+        let cache = PublicBlobThumbnailCache(decoder: { data, maxSide in
+            decodeStarted.signal()
+            _ = allowFinish.wait(timeout: .now() + .seconds(5))
+            return PublicBlobThumbnailCache.decodeThumbnail(from: data, maxPixelSize: maxSide)
+        })
+
+        let inFlight = Task { await cache.thumbnail(for: blob, using: service) }
+        let started = await Self.waitForSemaphore(decodeStarted)
+        #expect(started)
+
+        await cache.clear()
+        #expect(await inFlight.value == nil)
+
+        allowFinish.signal()
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(await cache.cachedThumbnail(for: blob.locator) == nil)
+    }
+
     @Test("cachedThumbnail completes immediately without waiting behind an in-progress decode")
     func cachedThumbnailDoesNotWaitBehindInProgressDecode() async throws {
         let pngA = try Self.makePNGData(width: 20, height: 20, fill: 50)
@@ -374,9 +404,7 @@ struct PublicBlobContactSheetAndInspectorTests {
         #expect(await cache.thumbnail(for: blobA, using: service) != nil)
 
         let slowTask = Task { await cache.thumbnail(for: blobB, using: service) }
-        let started = await Task.detached {
-            decodeStarted.wait(timeout: .now() + .seconds(5)) == .success
-        }.value
+        let started = await Self.waitForSemaphore(decodeStarted)
         #expect(started)
 
         // Must return immediately while blobB is still decoding off-actor.
@@ -458,7 +486,7 @@ struct PublicBlobContactSheetAndInspectorTests {
         let allowPreCancelCheck = DispatchSemaphore(value: 0)
         let preCancelledTask = Task.detached { () -> CGImage? in
             preCancelStarted.signal()
-            _ = allowPreCancelCheck.wait(timeout: .now() + .seconds(5))
+            _ = await Self.waitForSemaphore(allowPreCancelCheck)
             return await BlobInspectorView.decodeInlinePreviewImage(
                 from: fileURL,
                 maxPixelSize: 200,
@@ -468,9 +496,7 @@ struct PublicBlobContactSheetAndInspectorTests {
                 }
             )
         }
-        let preCancelDidStart = await Task.detached {
-            preCancelStarted.wait(timeout: .now() + .seconds(5)) == .success
-        }.value
+        let preCancelDidStart = await Self.waitForSemaphore(preCancelStarted)
         #expect(preCancelDidStart)
         preCancelledTask.cancel()
         allowPreCancelCheck.signal()
@@ -495,14 +521,150 @@ struct PublicBlobContactSheetAndInspectorTests {
                 }
             )
         }
-        let didStartDecode = await Task.detached {
-            decodeStarted.wait(timeout: .now() + .seconds(5)) == .success
-        }.value
+        let didStartDecode = await Self.waitForSemaphore(decodeStarted)
         #expect(didStartDecode)
         cancelledTask.cancel()
         allowFinish.signal()
         #expect(await cancelledTask.value == nil)
         #expect(ranOffMainThread.value)
+    }
+
+    @Test("PreparedJSONTree precomputes container indexes in one pass and flattens visible rows lazily")
+    func preparedJSONTreeIndexesAndFlattensRows() throws {
+        let raw = #"""
+        {
+          "zFlag": true,
+          "aText": "hello",
+          "items": [1, 2],
+          "nested": {
+            "deeper": {
+              "leaf": 99
+            }
+          }
+        }
+        """#
+        let prepared = try #require(PreparedJSONTree.parse(rawJSON: raw, defaultMaxDepth: 1))
+        #expect(prepared.allContainerIDs == Set(["$", "$.items", "$.nested", "$.nested.deeper"]))
+        #expect(prepared.allExpandableChildIDs == Set(["$.items", "$.nested", "$.nested.deeper"]))
+        #expect(prepared.defaultExpandedIDs == Set(["$", "$.items", "$.nested"]))
+        #expect(prepared.defaultExpandedTopLevelChildIDs == Set(["$.items", "$.nested"]))
+
+        let initialRows = prepared.flattenedVisibleRows(
+            expanded: prepared.defaultExpandedIDs,
+            unwrapRootContainer: true,
+            includeEmptyRoot: true,
+            treatEmptyContainersAsExpandable: true
+        )
+        #expect(initialRows.map(\.id) == [
+            "$.aText",
+            "$.items",
+            "$.items[0]",
+            "$.items[1]",
+            "$.nested",
+            "$.nested.deeper",
+            "$.zFlag"
+        ])
+        #expect(initialRows.first(where: { $0.id == "$.nested.deeper" })?.isExpanded == false)
+
+        var expanded = prepared.defaultExpandedIDs
+        expanded.insert("$.nested.deeper")
+        let expandedRows = prepared.flattenedVisibleRows(
+            expanded: expanded,
+            unwrapRootContainer: true,
+            includeEmptyRoot: true,
+            treatEmptyContainersAsExpandable: true
+        )
+        #expect(expandedRows.contains(where: { $0.id == "$.nested.deeper.leaf" && $0.depth == 2 }))
+    }
+
+    @Test("PreparedJSONTree.prepare respects task cancellation and JSONTreeNode serializes container copy lazily")
+    func preparedJSONTreeCancellationAndLazyCopy() async throws {
+        let raw = #"{"b":2,"a":{"z":true,"m":[1,"x",null]}}"#
+
+        let cancelledTask = Task {
+            await PreparedJSONTree.prepare(rawJSON: raw)
+        }
+        cancelledTask.cancel()
+        let cancelledResult = await cancelledTask.value
+        #expect(cancelledResult == nil)
+
+        let prepared = try #require(await PreparedJSONTree.prepare(rawJSON: raw))
+        let containerNode = try #require(prepared.root.children.first(where: { $0.key == "a" }))
+        let copied = containerNode.serializedCopyString()
+        let data = try #require(copied.data(using: .utf8))
+        let reparsed = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(reparsed["z"] as? Bool == true)
+        #expect((reparsed["m"] as? [Any])?.count == 3)
+        let mRange = try #require(copied.range(of: "\"m\""))
+        let zRange = try #require(copied.range(of: "\"z\""))
+        #expect(mRange.lowerBound < zRange.lowerBound)
+    }
+
+    @MainActor
+    @Test("RecordInspectorFieldCache skips parsing in raw/tree mode, reuses cache, and drops stale results")
+    func recordInspectorFieldCacheRawSkipAndStaleCancellation() async {
+        actor InvocationCounter {
+            var count = 0
+            func increment() { count += 1 }
+            func value() -> Int { count }
+        }
+
+        let cache = RecordInspectorFieldCache()
+        let counter = InvocationCounter()
+        let jsonA = #"{"$type":"space.swan.doc","title":"Alpha"}"#
+        let jsonB = #"{"$type":"space.swan.doc","title":"Beta"}"#
+
+        // Raw/Tree mode performs zero parses
+        await cache.prepare(recordID: "rec-a", json: jsonA, showRawJSON: true) { raw in
+            await counter.increment()
+            return RecordInspectorFieldParser.parseFields(from: raw)
+        }
+        #expect(await counter.value() == 0)
+        #expect(cache.parseCount == 0)
+        #expect(cache.fields.isEmpty)
+
+        // Switching to structured fields mode parses once
+        await cache.prepare(recordID: "rec-a", json: jsonA, showRawJSON: false) { raw in
+            await counter.increment()
+            return RecordInspectorFieldParser.parseFields(from: raw)
+        }
+        #expect(await counter.value() == 1)
+        #expect(cache.parseCount == 1)
+        #expect(cache.fields.contains(where: { $0.key == "title" && $0.value == "Alpha" }))
+
+        // Repeated prepare for the same record reuses cached fields without re-parsing
+        await cache.prepare(recordID: "rec-a", json: jsonA, showRawJSON: false) { raw in
+            await counter.increment()
+            return RecordInspectorFieldParser.parseFields(from: raw)
+        }
+        #expect(await counter.value() == 1)
+        #expect(cache.parseCount == 1)
+
+        // Stale slow parse for record A is dropped once record B supersedes it
+        let slowTaskA = Task {
+            await cache.prepare(recordID: "rec-stale", json: jsonA, showRawJSON: false) { raw in
+                try? await Task.sleep(for: .milliseconds(80))
+                return RecordInspectorFieldParser.parseFields(from: raw)
+            }
+        }
+        await Task.yield()
+        await cache.prepare(recordID: "rec-b", json: jsonB, showRawJSON: false) { raw in
+            RecordInspectorFieldParser.parseFields(from: raw)
+        }
+        await slowTaskA.value
+
+        #expect(cache.cachedKey == RecordInspectorFieldCache.Key(recordID: "rec-b", json: jsonB))
+        #expect(cache.fields.contains(where: { $0.key == "title" && $0.value == "Beta" }))
+        #expect(!cache.fields.contains(where: { $0.value == "Alpha" }))
+    }
+
+    private static func waitForSemaphore(_ semaphore: DispatchSemaphore, seconds: Int = 5) async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = semaphore.wait(timeout: .now() + .seconds(seconds)) == .success
+                continuation.resume(returning: result)
+            }
+        }
     }
 
     private static func makePNGData(width: Int, height: Int, fill: UInt8) throws -> Data {

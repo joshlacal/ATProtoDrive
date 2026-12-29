@@ -5,6 +5,7 @@
 
 import AppKit
 import Foundation
+import os
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -102,9 +103,110 @@ public struct BackupReferencedBlob: Hashable, Codable, Sendable {
     }
 }
 
+/// Thread-safe, bounded CID-keyed cache of extracted ATProto blob references.
+public final class BackupBlobMetadataCache: Sendable {
+    public static let defaultMaxEntries = 50_000
+
+    private struct Storage: Sendable {
+        var blobsByCID: [String: [BackupReferencedBlob]] = [:]
+        var insertionOrder: [String] = []
+        var hitCount = 0
+        var missCount = 0
+    }
+
+    private let maxEntries: Int
+    private let storage = OSAllocatedUnfairLock(initialState: Storage())
+
+    public init(maxEntries: Int = BackupBlobMetadataCache.defaultMaxEntries) {
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    /// Returns cached blob references for `cid`, or computes and stores them via `extract` on a cache miss.
+    public func blobs(
+        forCID cid: String,
+        extract: () -> [BackupReferencedBlob]
+    ) -> [BackupReferencedBlob] {
+        guard !cid.isEmpty else {
+            return extract()
+        }
+        if let cached = storage.withLock({ state -> [BackupReferencedBlob]? in
+            if let existing = state.blobsByCID[cid] {
+                state.hitCount += 1
+                return existing
+            }
+            return nil
+        }) {
+            return cached
+        }
+
+        let extracted = extract()
+
+        storage.withLock { state in
+            if state.blobsByCID[cid] == nil {
+                state.missCount += 1
+                if state.blobsByCID.count >= maxEntries {
+                    let evictCount = max(1, maxEntries / 2)
+                    let toEvict = state.insertionOrder.prefix(evictCount)
+                    for key in toEvict {
+                        state.blobsByCID.removeValue(forKey: key)
+                    }
+                    state.insertionOrder.removeFirst(min(evictCount, state.insertionOrder.count))
+                }
+                state.blobsByCID[cid] = extracted
+                state.insertionOrder.append(cid)
+            } else {
+                state.hitCount += 1
+            }
+        }
+
+        return extracted
+    }
+
+    public func blobs(forCID cid: String, prettyJSON: String) -> [BackupReferencedBlob] {
+        blobs(forCID: cid) {
+            BackupBlobReferenceExtractor.extract(from: prettyJSON)
+        }
+    }
+
+    public func cachedBlobs(forCID cid: String) -> [BackupReferencedBlob]? {
+        guard !cid.isEmpty else { return nil }
+        return storage.withLock { $0.blobsByCID[cid] }
+    }
+
+    public func snapshot() -> [String: [BackupReferencedBlob]] {
+        storage.withLock { $0.blobsByCID }
+    }
+
+    public func removeAll() {
+        storage.withLock { state in
+            state.blobsByCID.removeAll()
+            state.insertionOrder.removeAll()
+        }
+    }
+
+    public var count: Int {
+        storage.withLock { $0.blobsByCID.count }
+    }
+
+    var metrics: (hits: Int, misses: Int) {
+        storage.withLock { ($0.hitCount, $0.missCount) }
+    }
+}
+
 /// Extracts ATProto `$type: "blob"` references from pretty-printed record JSON offline.
 public enum BackupBlobReferenceExtractor {
+    static func mightContainBlobReference(_ prettyJSON: String) -> Bool {
+        if prettyJSON.range(of: "\\u", options: .literal) != nil {
+            return true
+        }
+        return prettyJSON.range(of: "\"$type\"", options: .literal) != nil
+            && prettyJSON.range(of: "\"blob\"", options: .literal) != nil
+    }
+
     public static func extract(from prettyJSON: String) -> [BackupReferencedBlob] {
+        guard mightContainBlobReference(prettyJSON) else {
+            return []
+        }
         guard let data = prettyJSON.data(using: .utf8),
               let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
         else {
@@ -194,7 +296,8 @@ public struct BackupRecordDiffEntry: Identifiable, Hashable, Sendable {
     public init(
         status: BackupRecordDeltaStatus,
         baselineRecord: BackupRecordEntry?,
-        targetRecord: BackupRecordEntry?
+        targetRecord: BackupRecordEntry?,
+        blobCache: BackupBlobMetadataCache? = nil
     ) {
         let primary = targetRecord ?? baselineRecord!
         self.id = primary.id
@@ -203,7 +306,12 @@ public struct BackupRecordDiffEntry: Identifiable, Hashable, Sendable {
         self.status = status
         self.baselineRecord = baselineRecord
         self.targetRecord = targetRecord
-        let blobs = BackupBlobReferenceExtractor.extract(from: primary.prettyJSON)
+        let blobs: [BackupReferencedBlob]
+        if let blobCache {
+            blobs = blobCache.blobs(forCID: primary.cid, prettyJSON: primary.prettyJSON)
+        } else {
+            blobs = BackupBlobReferenceExtractor.extract(from: primary.prettyJSON)
+        }
         self.referencedBlobs = blobs
         self.estimatedExportBytes = Int64(primary.prettyJSON.utf8.count)
     }
@@ -248,7 +356,8 @@ public struct BackupSnapshotDiff: Hashable, Sendable {
     /// keyed by `(collection, rkey)` and compared by `cid` and JSON payload.
     public static func compute(
         baseline: [BackupRecordEntry],
-        target: [BackupRecordEntry]
+        target: [BackupRecordEntry],
+        blobCache: BackupBlobMetadataCache? = nil
     ) -> BackupSnapshotDiff {
         var baselineByID: [String: BackupRecordEntry] = [:]
         baselineByID.reserveCapacity(baseline.count)
@@ -274,13 +383,15 @@ public struct BackupSnapshotDiff: Hashable, Sendable {
                 entries.append(BackupRecordDiffEntry(
                     status: .added,
                     baselineRecord: nil,
-                    targetRecord: added
+                    targetRecord: added,
+                    blobCache: blobCache
                 ))
             case (let removed?, nil):
                 entries.append(BackupRecordDiffEntry(
                     status: .removed,
                     baselineRecord: removed,
-                    targetRecord: nil
+                    targetRecord: nil,
+                    blobCache: blobCache
                 ))
             case (let old?, let new?):
                 let status: BackupRecordDeltaStatus = (old.cid != new.cid || old.prettyJSON != new.prettyJSON)
@@ -289,7 +400,8 @@ public struct BackupSnapshotDiff: Hashable, Sendable {
                 entries.append(BackupRecordDiffEntry(
                     status: status,
                     baselineRecord: old,
-                    targetRecord: new
+                    targetRecord: new,
+                    blobCache: blobCache
                 ))
             case (nil, nil):
                 continue
@@ -307,10 +419,20 @@ public struct BackupSnapshotDiff: Hashable, Sendable {
     }
 
     /// Creates a single-snapshot view where every record is `.unchanged`.
-    public static func singleSnapshot(_ records: [BackupRecordEntry]) -> BackupSnapshotDiff {
+    public static func singleSnapshot(
+        _ records: [BackupRecordEntry],
+        blobCache: BackupBlobMetadataCache? = nil
+    ) -> BackupSnapshotDiff {
         let entries = records
             .sorted { ($0.collection, $0.rkey) < ($1.collection, $1.rkey) }
-            .map { BackupRecordDiffEntry(status: .unchanged, baselineRecord: $0, targetRecord: $0) }
+            .map {
+                BackupRecordDiffEntry(
+                    status: .unchanged,
+                    baselineRecord: $0,
+                    targetRecord: $0,
+                    blobCache: blobCache
+                )
+            }
         return BackupSnapshotDiff(entries: entries)
     }
 

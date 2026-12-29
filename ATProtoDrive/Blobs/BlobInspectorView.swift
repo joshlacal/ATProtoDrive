@@ -630,7 +630,7 @@ public struct BlobInspectorView: View {
         }
     }
 
-    static let inlinePreviewMaxPixelSize = 1024
+    nonisolated static let inlinePreviewMaxPixelSize = 1024
 
     nonisolated static func decodeInlinePreviewImage(
         from fileURL: URL,
