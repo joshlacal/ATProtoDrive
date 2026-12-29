@@ -245,4 +245,40 @@ struct DriveUsageTests {
         #expect(draft.text == "Unsaved edits")
         model.closeStage()
     }
+
+    @Test func formatSizeClampsNegativesAndMeasureUsesNaturalNameTieBreaker() async throws {
+        #expect(DriveUsage.formatSize(0) == "0 bytes")
+        #expect(DriveUsage.formatSize(-128) == "0 bytes")
+
+        var catalog = DriveCatalog()
+        let file10 = DriveItem(name: "Photo 10.png", kind: .file, versions: [version("same")])
+        let file2 = DriveItem(name: "Photo 2.png", kind: .file, versions: [version("same")])
+        try catalog.insert(file10)
+        try catalog.insert(file2)
+
+        let usage = try await DriveUsage.measure(catalog)
+        #expect(usage.currentItems.map(\.item.name) == ["Photo 2.png", "Photo 10.png"])
+        #expect(usage.sharedBytes == 4)
+    }
+
+    @Test func measureLocalDiskFootprintCountsRegularFilesAndSkipsSymlinksAndMissingDirs() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let missing = dir.root.appendingPathComponent("DoesNotExist", isDirectory: true)
+        #expect(await DriveUsage.measureLocalDiskFootprint(at: missing) == 0)
+
+        let payload = Data(repeating: 0x41, count: 8_192)
+        let realFile = try dir.file("nested/cache.bin", bytes: payload)
+        let symlink = dir.root.appendingPathComponent("alias.bin")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: realFile)
+
+        let footprint = await DriveUsage.measureLocalDiskFootprint(at: dir.root)
+        #expect(footprint >= Int64(payload.count))
+
+        // Footprint should match the single real file (symlink must not double-count).
+        let singleFileValues = try realFile.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey])
+        let expected = Int64(singleFileValues.totalFileAllocatedSize ?? singleFileValues.fileAllocatedSize ?? singleFileValues.fileSize ?? payload.count)
+        #expect(footprint == expected)
+    }
 }

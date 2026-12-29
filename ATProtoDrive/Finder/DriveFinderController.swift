@@ -5,11 +5,180 @@ import Observation
 import Petrel
 import ServiceManagement
 
+/// Snapshot of a File Provider domain registered with macOS.
+struct DriveFinderDomainInfo: Equatable, Sendable {
+    let rawID: String
+    let displayName: String
+    let userEnabled: Bool
+}
+
+/// Summary of an on-demand local cache eviction pass.
+struct DriveEvictionResult: Equatable, Sendable {
+    let evictedItemCount: Int
+    let reclaimedBytes: Int64
+    let skippedPendingCount: Int
+}
+
+/// High-level Menu Bar badge state reflecting both sync health and macOS approval gates.
+enum DriveMenuBarBadgeState: Equatable, Sendable {
+    case unmounted
+    case upToDate
+    case syncing
+    case pendingUpload
+    case paused
+    case needsApproval
+    case vaultLocked
+    case authRequired
+    case conflict
+    case limited
+    case offline
+    case error
+
+    var displayLabel: String {
+        switch self {
+        case .unmounted: "Not mounted"
+        case .upToDate: "Up to date"
+        case .syncing: "Syncing"
+        case .pendingUpload: "Changes pending"
+        case .paused: "Paused"
+        case .needsApproval: "Approval needed"
+        case .vaultLocked: "Unlock required"
+        case .authRequired: "Sign in required"
+        case .conflict: "Conflict"
+        case .limited: "Waiting for server"
+        case .offline: "Offline"
+        case .error: "Sync error"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .unmounted: "icloud"
+        case .upToDate: "checkmark.icloud"
+        case .syncing: "arrow.triangle.2.circlepath.icloud"
+        case .pendingUpload: "icloud.and.arrow.up"
+        case .paused: "pause.circle"
+        case .needsApproval: "exclamationmark.triangle"
+        case .vaultLocked: "lock.icloud"
+        case .authRequired: "person.crop.circle.badge.exclamationmark"
+        case .conflict: "exclamationmark.icloud"
+        case .limited: "hourglass"
+        case .offline: "icloud.slash"
+        case .error: "exclamationmark.triangle"
+        }
+    }
+}
+
 /// Main-app coordinator for Finder File Provider domains and the background sync agent.
 /// All `NSFileProviderManager` and `SMAppService` calls are automatically skipped during
-/// XCTest and fixture runs so automated suites remain completely isolated.
+/// XCTest and fixture runs unless a custom `EnvironmentBridge` is supplied for unit testing.
 @MainActor @Observable
 final class DriveFinderController {
+    struct EnvironmentBridge: Sendable {
+        var listDomains: @Sendable () async throws -> [DriveFinderDomainInfo]
+        var addDomain: @Sendable (NSFileProviderDomain) async throws -> Void
+        var removeDomain: @Sendable (_ rawID: String, _ removeAll: Bool) async throws -> Void
+        var signalWorkingSet: @Sendable (_ rawID: String, _ includeRoot: Bool) async -> Void
+        var reimportItems: @Sendable (_ rawID: String) async throws -> Void
+        var evictItem: @Sendable (_ rawID: String, _ itemID: UUID) async throws -> Void
+        var userVisibleURL: @Sendable (_ rawID: String, _ itemID: UUID?) async throws -> URL?
+        var signalErrorResolved: @Sendable (_ rawID: String, _ error: NSFileProviderError) async -> Void
+        var agentStatus: @Sendable (_ plistName: String) -> SMAppService.Status
+        var registerAgent: @Sendable (_ plistName: String) throws -> SMAppService.Status
+        var unregisterAgent: @Sendable (_ plistName: String) async throws -> SMAppService.Status
+        var canOpenURL: @Sendable (URL) -> Bool
+        var openURL: @Sendable (URL) -> Bool
+        var activateFinderSelecting: @Sendable ([URL]) -> Void
+        var openLoginItemsSettings: @Sendable () -> Void
+
+        static let live = EnvironmentBridge(
+            listDomains: {
+                let domains = try await NSFileProviderManager.domains()
+                return domains.map {
+                    DriveFinderDomainInfo(
+                        rawID: $0.identifier.rawValue,
+                        displayName: $0.displayName,
+                        userEnabled: $0.userEnabled
+                    )
+                }
+            },
+            addDomain: { domain in
+                try await NSFileProviderManager.add(domain)
+            },
+            removeDomain: { rawID, removeAll in
+                let domains = try await NSFileProviderManager.domains()
+                guard let domain = domains.first(where: { $0.identifier.rawValue == rawID }) else { return }
+                let mode: NSFileProviderManager.DomainRemovalMode = removeAll ? .removeAll : .preserveDownloadedUserData
+                _ = try await NSFileProviderManager.remove(domain, mode: mode)
+            },
+            signalWorkingSet: { rawID, includeRoot in
+                guard let domains = try? await NSFileProviderManager.domains(),
+                      let domain = domains.first(where: { $0.identifier.rawValue == rawID }),
+                      let manager = NSFileProviderManager(for: domain)
+                else { return }
+                try? await manager.signalEnumerator(for: .workingSet)
+                if includeRoot {
+                    try? await manager.signalEnumerator(for: .rootContainer)
+                }
+            },
+            reimportItems: { rawID in
+                let domains = try await NSFileProviderManager.domains()
+                guard let domain = domains.first(where: { $0.identifier.rawValue == rawID }),
+                      let manager = NSFileProviderManager(for: domain)
+                else { return }
+                try await manager.reimportItems(below: .rootContainer)
+            },
+            evictItem: { rawID, itemID in
+                let domains = try await NSFileProviderManager.domains()
+                guard let domain = domains.first(where: { $0.identifier.rawValue == rawID }),
+                      let manager = NSFileProviderManager(for: domain)
+                else { return }
+                try await manager.evictItem(identifier: NSFileProviderItemIdentifier(itemID.uuidString.lowercased()))
+            },
+            userVisibleURL: { rawID, itemID in
+                let domains = try await NSFileProviderManager.domains()
+                guard let domain = domains.first(where: { $0.identifier.rawValue == rawID }),
+                      let manager = NSFileProviderManager(for: domain)
+                else { return nil }
+                let identifier = itemID.map { NSFileProviderItemIdentifier($0.uuidString.lowercased()) } ?? .rootContainer
+                return try await manager.getUserVisibleURL(for: identifier)
+            },
+            signalErrorResolved: { rawID, error in
+                guard let domains = try? await NSFileProviderManager.domains(),
+                      let domain = domains.first(where: { $0.identifier.rawValue == rawID }),
+                      let manager = NSFileProviderManager(for: domain)
+                else { return }
+                try? await manager.signalErrorResolved(error)
+                try? await manager.signalEnumerator(for: .workingSet)
+            },
+            agentStatus: { plistName in
+                SMAppService.agent(plistName: plistName).status
+            },
+            registerAgent: { plistName in
+                let service = SMAppService.agent(plistName: plistName)
+                try service.register()
+                return service.status
+            },
+            unregisterAgent: { plistName in
+                let service = SMAppService.agent(plistName: plistName)
+                try await service.unregister()
+                return service.status
+            },
+            canOpenURL: { url in
+                NSWorkspace.shared.urlForApplication(toOpen: url) != nil
+            },
+            openURL: { url in
+                NSWorkspace.shared.open(url)
+            },
+            activateFinderSelecting: { urls in
+                NSWorkspace.shared.activateFileViewerSelecting(urls)
+            },
+            openLoginItemsSettings: {
+                SMAppService.openSystemSettingsLoginItems()
+            }
+        )
+    }
+
     let configStore: DriveSharedConfigStore
     let library: DriveLibrary
     let isDisabled: Bool
@@ -19,14 +188,19 @@ final class DriveFinderController {
     private(set) var statuses: [String: DriveDomainSyncStatus] = [:]
     private(set) var registeredDomainIDs: Set<String> = []
     private(set) var userEnabledDomainIDs: Set<String> = []
+    private(set) var domainRootURLs: [String: URL] = [:]
+    private(set) var staleDomainIDs: Set<String> = []
     private(set) var agentStatus: SMAppService.Status = .notRegistered
     private(set) var busyDomainIDs: Set<String> = []
+    private(set) var isPollingForApproval: Bool = false
     private(set) var lastError: String?
 
     @ObservationIgnored let signalLedger: DriveSignalLedger
+    @ObservationIgnored private let bridge: EnvironmentBridge
     @ObservationIgnored private nonisolated(unsafe) var signalTokens: [DriveSignalObserverToken] = []
     @ObservationIgnored private nonisolated(unsafe) var driveChangeCoalescer: DriveSignalCoalescer<DriveSignalScope>?
     @ObservationIgnored private nonisolated(unsafe) var localNotificationTokens: [NSObjectProtocol] = []
+    @ObservationIgnored private nonisolated(unsafe) var workspaceNotificationTokens: [NSObjectProtocol] = []
     @ObservationIgnored private var agentPlistName: String { DriveSharedContainer.syncAgentPlistName }
 
     var showMenuBarExtra: Bool {
@@ -43,13 +217,15 @@ final class DriveFinderController {
         configStore: DriveSharedConfigStore = DriveSharedConfigStore(),
         signalLedger: DriveSignalLedger? = nil,
         isDisabled: Bool = DriveSharedContainer.isTestingOrFixtureEnvironment(),
-        lockRegistry: SpaceVaultLockRegistry = .shared
+        lockRegistry: SpaceVaultLockRegistry = .shared,
+        bridge: EnvironmentBridge = .live
     ) {
         self.library = library
         self.configStore = configStore
         self.signalLedger = signalLedger ?? DriveSignalLedger(root: configStore.root)
         self.isDisabled = isDisabled
         self.lockRegistry = lockRegistry
+        self.bridge = bridge
         self.config = isDisabled ? DriveFinderConfig() : configStore.loadConfig()
         if !isDisabled {
             self.statuses = configStore.loadAllStatuses()
@@ -67,6 +243,9 @@ final class DriveFinderController {
         for token in localNotificationTokens {
             NotificationCenter.default.removeObserver(token)
         }
+        for token in workspaceNotificationTokens {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
     }
 
     private func startObservers() {
@@ -75,9 +254,16 @@ final class DriveFinderController {
         }
         driveChangeCoalescer = coalescer
 
-        let token = signalLedger.observe(kinds: [.driveDidChange]) { entry in
-            Task {
-                await coalescer.submit(entry.scope)
+        let token = signalLedger.observe(kinds: [.driveDidChange, .configDidChange, .authResolved]) { [weak self] entry in
+            switch entry.kind {
+            case .driveDidChange:
+                Task {
+                    await coalescer.submit(entry.scope)
+                }
+            case .configDidChange, .authResolved, .syncRequested:
+                Task { @MainActor [weak self] in
+                    await self?.refresh()
+                }
             }
         }
         signalTokens.append(token)
@@ -92,6 +278,28 @@ final class DriveFinderController {
             }
         }
         localNotificationTokens.append(domainToken)
+
+        let activeToken = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refresh()
+            }
+        }
+        localNotificationTokens.append(activeToken)
+
+        let wakeToken = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refresh()
+            }
+        }
+        workspaceNotificationTokens.append(wakeToken)
     }
 
     private func handleCoalescedDriveChanges(_ scopes: Set<DriveSignalScope>) async {
@@ -169,15 +377,136 @@ final class DriveFinderController {
         return userEnabledDomainIDs.contains(id)
     }
 
+    var hasAnyMountedDrive: Bool {
+        config.localDriveEnabled
+            || !config.enabledAccountDIDs.isEmpty
+            || !config.enabledTeamDrives.isEmpty
+            || !registeredDomainIDs.isEmpty
+    }
+
     var hasDisabledMountedDomains: Bool {
-        registeredDomainIDs.contains { !userEnabledDomainIDs.contains($0) }
+        registeredDomainIDs
+            .subtracting(staleDomainIDs)
+            .contains { !userEnabledDomainIDs.contains($0) }
+    }
+
+    var needsLoginItemsApproval: Bool {
+        agentStatus == .requiresApproval
+    }
+
+    var needsApprovalAttention: Bool {
+        hasDisabledMountedDomains || needsLoginItemsApproval
+    }
+
+    var needsHelperRegistration: Bool {
+        config.backgroundSyncEnabled && (agentStatus == .notRegistered || agentStatus == .notFound)
+    }
+
+    nonisolated static func expectedEnabledDomainIDs(for config: DriveFinderConfig) -> Set<String> {
+        var expected = Set<String>()
+        if config.localDriveEnabled {
+            expected.insert(DriveDomainDescriptor.localDomainRawID)
+        }
+        for did in config.enabledAccountDIDs {
+            expected.insert(DriveDomainDescriptor.domainRawID(forAccountDID: did))
+        }
+        for team in config.enabledTeamDrives {
+            expected.insert(DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI))
+        }
+        return expected
+    }
+
+    nonisolated static func agentStatusSubtitle(for status: SMAppService.Status, backgroundSyncEnabled: Bool) -> String {
+        guard backgroundSyncEnabled else { return "Background sync off" }
+        switch status {
+        case .enabled:
+            return "Background sync active"
+        case .requiresApproval:
+            return "Background helper needs approval"
+        case .notRegistered:
+            return "Background helper not registered"
+        case .notFound:
+            return "Background helper unavailable"
+        @unknown default:
+            return "Background helper not registered"
+        }
+    }
+
+    nonisolated static func deepLinkURL(
+        action: String,
+        path: String? = nil,
+        domainID: String? = nil,
+        accountDID: String? = nil,
+        teamSpaceURI: String? = nil,
+        itemID: UUID? = nil
+    ) -> URL? {
+        var components = URLComponents()
+        components.scheme = "atprotodrive"
+        components.host = action
+        if let path, !path.isEmpty {
+            components.path = path.hasPrefix("/") ? path : "/\(path)"
+        }
+        var items: [URLQueryItem] = []
+        if let domainID, !domainID.isEmpty {
+            items.append(URLQueryItem(name: "domain", value: domainID))
+        }
+        if let accountDID, !accountDID.isEmpty {
+            items.append(URLQueryItem(name: "account", value: accountDID))
+        }
+        if let teamSpaceURI, !teamSpaceURI.isEmpty {
+            items.append(URLQueryItem(name: "team", value: teamSpaceURI))
+        }
+        if let itemID {
+            items.append(URLQueryItem(name: "item", value: itemID.uuidString.lowercased()))
+        }
+        if !items.isEmpty {
+            components.queryItems = items
+        }
+        return components.url
+    }
+
+    /// Opens a deep-link URL only when an application is registered to handle its scheme,
+    /// preventing macOS from presenting an "unregistered URL scheme" alert.
+    @discardableResult
+    func openAppDeepLink(_ url: URL) -> Bool {
+        guard !isDisabled else { return false }
+        guard bridge.canOpenURL(url) else { return false }
+        return bridge.openURL(url)
+    }
+
+    func pollForApprovalWhilePending(
+        maxIterations: Int = 45,
+        interval: Duration = .seconds(2)
+    ) async {
+        guard !isDisabled, !isPollingForApproval else { return }
+        isPollingForApproval = true
+        defer { isPollingForApproval = false }
+        var checks = 0
+        while !Task.isCancelled && needsApprovalAttention && checks < maxIterations {
+            do {
+                try await Task.sleep(for: interval)
+            } catch {
+                break
+            }
+            guard !Task.isCancelled else { break }
+            checks += 1
+            await refresh()
+        }
     }
 
     struct AggregateTransferEntry: Identifiable, Equatable, Sendable {
         var id: String { "\(domainID):\(item.id)" }
         let domainID: String
         let accountDID: String?
+        let teamSpaceURI: String?
         let item: DriveDomainTransferItem
+
+        init(domainID: String, accountDID: String?, teamSpaceURI: String? = nil, item: DriveDomainTransferItem) {
+            self.domainID = domainID
+            self.accountDID = accountDID
+            self.teamSpaceURI = teamSpaceURI
+            self.item = item
+        }
     }
 
     func status(for accountID: String?) -> DriveDomainSyncStatus? {
@@ -209,7 +538,7 @@ final class DriveFinderController {
             let id = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
             guard let status = statuses[id] else { continue }
             for item in status.transferItems {
-                entries.append(AggregateTransferEntry(domainID: id, accountDID: team.accountDID, item: item))
+                entries.append(AggregateTransferEntry(domainID: id, accountDID: team.accountDID, teamSpaceURI: team.spaceURI, item: item))
             }
         }
         entries.sort { lhs, rhs in
@@ -240,6 +569,23 @@ final class DriveFinderController {
             .reduce(Int64(0)) { $0 + $1.item.byteSize }
     }
 
+    var mostRecentSyncDate: Date? {
+        var dates: [Date] = []
+        for did in config.enabledAccountDIDs {
+            let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
+            if let synced = statuses[id]?.lastSyncedAt {
+                dates.append(synced)
+            }
+        }
+        for team in config.enabledTeamDrives {
+            let id = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
+            if let synced = statuses[id]?.lastSyncedAt {
+                dates.append(synced)
+            }
+        }
+        return dates.max()
+    }
+
     var aggregateHealthState: DriveSyncHealthState {
         if config.syncPaused { return .paused }
         let enabledDIDs = config.enabledAccountDIDs
@@ -260,21 +606,71 @@ final class DriveFinderController {
         if activeStatuses.contains(where: { $0.state == .authRequired }) { return .authRequired }
         if activeStatuses.contains(where: { $0.state == .error }) { return .error }
         if activeStatuses.contains(where: { $0.state == .limited }) { return .limited }
-        if activeStatuses.contains(where: { $0.state == .syncing }) { return .syncing }
+        let activeBusy = busyDomainIDs.contains { domainID in
+            guard domainID != DriveDomainDescriptor.localDomainRawID else { return false }
+            if let did = accountDID(forDomainID: domainID) {
+                return !config.isPaused(accountDID: did)
+            }
+            if let teamURI = teamSpaceURI(forDomainID: domainID),
+               let team = enabledTeams.first(where: { $0.spaceURI == teamURI }) {
+                return !config.isPaused(accountDID: team.accountDID)
+            }
+            return true
+        }
+        if activeBusy || activeStatuses.contains(where: { $0.state == .syncing }) { return .syncing }
         if activeStatuses.contains(where: { $0.state == .pendingUpload }) { return .pendingUpload }
         if activeStatuses.contains(where: { $0.state == .offline }) { return .offline }
         return .upToDate
+    }
+
+    var menuBarBadgeState: DriveMenuBarBadgeState {
+        guard hasAnyMountedDrive else { return .unmounted }
+        let health = aggregateHealthState
+        switch health {
+        case .conflict: return .conflict
+        case .vaultLocked: return .vaultLocked
+        case .authRequired: return .authRequired
+        case .error: return .error
+        default: break
+        }
+        if needsApprovalAttention {
+            return .needsApproval
+        }
+        switch health {
+        case .limited: return .limited
+        case .syncing: return .syncing
+        case .pendingUpload: return .pendingUpload
+        case .paused: return .paused
+        case .offline: return .offline
+        case .upToDate: return .upToDate
+        case .conflict, .vaultLocked, .authRequired, .error: return .error
+        }
+    }
+
+    var menuBarSystemImage: String {
+        menuBarBadgeState.systemImage
     }
 
     func refresh() async {
         guard !isDisabled else { return }
         config = configStore.loadConfig()
         statuses = configStore.loadAllStatuses()
-        agentStatus = SMAppService.agent(plistName: agentPlistName).status
+        agentStatus = bridge.agentStatus(agentPlistName)
         do {
-            let domains = try await NSFileProviderManager.domains()
-            registeredDomainIDs = Set(domains.map(\.identifier.rawValue))
-            userEnabledDomainIDs = Set(domains.filter(\.userEnabled).map(\.identifier.rawValue))
+            let domains = try await bridge.listDomains()
+            let registered = Set(domains.map(\.rawID))
+            let enabled = Set(domains.filter(\.userEnabled).map(\.rawID))
+            registeredDomainIDs = registered
+            userEnabledDomainIDs = enabled
+            staleDomainIDs = registered.subtracting(Self.expectedEnabledDomainIDs(for: config))
+
+            var resolvedURLs: [String: URL] = [:]
+            for domain in domains where domain.userEnabled {
+                if let url = try? await bridge.userVisibleURL(domain.rawID, nil) {
+                    resolvedURLs[domain.rawID] = url
+                }
+            }
+            domainRootURLs = resolvedURLs
         } catch {
             lastError = error.localizedDescription
         }
@@ -308,10 +704,8 @@ final class DriveFinderController {
         let domain = DriveDomainDescriptor.makeLocalDomain()
         do {
             if enabled {
-                try await NSFileProviderManager.add(domain)
-                if let manager = NSFileProviderManager(for: domain) {
-                    try? await manager.signalEnumerator(for: .workingSet)
-                }
+                try await bridge.addDomain(domain)
+                await bridge.signalWorkingSet(id, false)
             } else {
                 try await removeDomainIfPresent(rawID: id)
             }
@@ -345,10 +739,8 @@ final class DriveFinderController {
                     library.changed(account.id)
                 }
 
-                try await NSFileProviderManager.add(domain)
-                if let manager = NSFileProviderManager(for: domain) {
-                    try? await manager.signalEnumerator(for: .workingSet)
-                }
+                try await bridge.addDomain(domain)
+                await bridge.signalWorkingSet(id, false)
                 config = try await configStore.updateConfig { cfg in
                     cfg.enabledAccountDIDs.insert(account.id)
                     cfg.accountHandles[account.id] = account.handle
@@ -407,10 +799,8 @@ final class DriveFinderController {
             displayName: drive.displayTitle
         )
         do {
-            try await NSFileProviderManager.add(domain)
-            if let manager = NSFileProviderManager(for: domain) {
-                try? await manager.signalEnumerator(for: .workingSet)
-            }
+            try await bridge.addDomain(domain)
+            await bridge.signalWorkingSet(id, false)
             config = try await configStore.updateConfig { cfg in
                 cfg.enabledTeamDrives.removeAll { $0.spaceURI == persisted.spaceURI }
                 cfg.enabledTeamDrives.append(persisted)
@@ -420,7 +810,7 @@ final class DriveFinderController {
                 domainID: id,
                 accountDID: accountDID,
                 displayName: domain.displayName,
-                state: config.syncPaused ? .paused : .upToDate,
+                state: config.isPaused(accountDID: accountDID) ? .paused : .upToDate,
                 lastCheckedAt: Date(),
                 lastSyncedAt: Date(),
                 pendingChangesCount: 0
@@ -473,10 +863,8 @@ final class DriveFinderController {
                     library.changed(replica.ownerKey)
                 }
 
-                try await NSFileProviderManager.add(domain)
-                if let manager = NSFileProviderManager(for: domain) {
-                    try? await manager.signalEnumerator(for: .workingSet)
-                }
+                try await bridge.addDomain(domain)
+                await bridge.signalWorkingSet(id, false)
                 config = try await configStore.updateConfig { cfg in
                     cfg.enabledTeamDrives.removeAll { $0.spaceURI == persisted.spaceURI }
                     cfg.enabledTeamDrives.append(persisted)
@@ -486,7 +874,7 @@ final class DriveFinderController {
                     domainID: id,
                     accountDID: account.id,
                     displayName: domain.displayName,
-                    state: config.syncPaused ? .paused : .upToDate,
+                    state: config.isPaused(accountDID: account.id) ? .paused : .upToDate,
                     lastCheckedAt: Date(),
                     lastSyncedAt: Date(),
                     pendingChangesCount: (try? await replica.pendingItemIDs().count) ?? 0
@@ -510,15 +898,15 @@ final class DriveFinderController {
     func setBackgroundSyncEnabled(_ enabled: Bool) async {
         guard !isDisabled else { return }
         lastError = nil
-        let service = SMAppService.agent(plistName: agentPlistName)
+        let currentStatus = bridge.agentStatus(agentPlistName)
         do {
             if enabled {
-                if service.status != .enabled {
-                    try service.register()
+                if currentStatus != .enabled {
+                    agentStatus = try bridge.registerAgent(agentPlistName)
                 }
             } else {
-                if service.status == .enabled || service.status == .requiresApproval {
-                    try await service.unregister()
+                if currentStatus == .enabled || currentStatus == .requiresApproval {
+                    agentStatus = try await bridge.unregisterAgent(agentPlistName)
                 }
             }
             config = try await configStore.updateConfig { cfg in
@@ -532,25 +920,51 @@ final class DriveFinderController {
         }
     }
 
+    @discardableResult
+    func registerBackgroundAgent() -> Bool {
+        guard !isDisabled else { return false }
+        do {
+            agentStatus = try bridge.registerAgent(agentPlistName)
+            if agentStatus == .enabled || agentStatus == .requiresApproval {
+                lastError = nil
+            }
+            return true
+        } catch {
+            agentStatus = bridge.agentStatus(agentPlistName)
+            lastError = "Could not register background helper: \(error.localizedDescription)"
+            return false
+        }
+    }
+
+    func retryRegisterBackgroundAgent() async {
+        guard !isDisabled else { return }
+        lastError = nil
+        let succeeded = registerBackgroundAgent()
+        let registrationError = lastError
+        await refresh()
+        if !succeeded, lastError == nil {
+            lastError = registrationError
+        }
+    }
+
     private func registerBackgroundAgentIfNeeded() {
-        let service = SMAppService.agent(plistName: agentPlistName)
-        guard service.status == .notRegistered || service.status == .notFound else { return }
-        try? service.register()
-        agentStatus = service.status
+        let status = bridge.agentStatus(agentPlistName)
+        guard status == .notRegistered || status == .notFound else { return }
+        _ = registerBackgroundAgent()
     }
 
     func openLoginItemsSettings() {
         guard !isDisabled else { return }
-        SMAppService.openSystemSettingsLoginItems()
+        bridge.openLoginItemsSettings()
     }
 
     func openExtensionsSettings() {
         guard !isDisabled else { return }
         if let url = URL(string: "x-apple.systempreferences:com.apple.LoginItems-Settings.extension"),
-           NSWorkspace.shared.open(url) {
+           bridge.openURL(url) {
             return
         }
-        SMAppService.openSystemSettingsLoginItems()
+        bridge.openLoginItemsSettings()
     }
 
     func setSyncPaused(_ paused: Bool) async {
@@ -567,16 +981,11 @@ final class DriveFinderController {
         }) ?? config
         for did in config.enabledAccountDIDs {
             let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
-            if var existing = statuses[id] {
-                if paused {
-                    existing.state = .paused
-                } else if existing.state == .paused {
-                    existing.state = existing.pendingChangesCount > 0 ? .pendingUpload : .upToDate
-                }
-                existing.updatedAt = Date()
-                try? configStore.saveStatus(existing)
-                statuses[id] = existing
-            }
+            updateCachedPauseStatus(forDomainID: id, paused: paused)
+        }
+        for team in config.enabledTeamDrives {
+            let id = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
+            updateCachedPauseStatus(forDomainID: id, paused: paused)
         }
         signalLedger.record(.configDidChange, scope: .global)
         if !paused {
@@ -588,14 +997,14 @@ final class DriveFinderController {
     func setAccountSyncPaused(_ paused: Bool, did: String) async {
         guard !isDisabled else { return }
         let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
-        let enabledDIDs = config.enabledAccountDIDs
+        let allAccountDIDs = config.enabledAccountDIDs.union(config.enabledTeamDrives.map(\.accountDID))
         config = (try? await configStore.updateConfig { cfg in
             if paused {
                 cfg.pausedAccountDIDs.insert(did)
             } else {
                 if cfg.syncPaused {
                     cfg.syncPaused = false
-                    for otherDID in enabledDIDs where otherDID != did {
+                    for otherDID in allAccountDIDs where otherDID != did {
                         cfg.pausedAccountDIDs.insert(otherDID)
                     }
                 }
@@ -603,22 +1012,33 @@ final class DriveFinderController {
             }
         }) ?? config
 
-        if var existing = statuses[id] {
-            if paused {
-                existing.state = .paused
-            } else if existing.state == .paused {
-                existing.state = existing.pendingChangesCount > 0 ? .pendingUpload : .upToDate
-            }
-            existing.updatedAt = Date()
-            try? configStore.saveStatus(existing)
-            statuses[id] = existing
+        updateCachedPauseStatus(forDomainID: id, paused: paused)
+        for team in config.enabledTeamDrives where team.accountDID == did {
+            let teamID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
+            updateCachedPauseStatus(forDomainID: teamID, paused: paused)
         }
 
         signalLedger.record(.configDidChange, scope: .domain(id))
         if !paused && !config.syncPaused {
             signalLedger.record(.syncRequested, scope: .domain(id))
+            for team in config.enabledTeamDrives where team.accountDID == did {
+                let teamID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
+                signalLedger.record(.syncRequested, scope: .domain(teamID))
+            }
         }
         await refresh()
+    }
+
+    private func updateCachedPauseStatus(forDomainID id: String, paused: Bool) {
+        guard var existing = statuses[id] else { return }
+        if paused {
+            existing.state = .paused
+        } else if existing.state == .paused {
+            existing.state = existing.pendingChangesCount > 0 ? .pendingUpload : .upToDate
+        }
+        existing.updatedAt = Date()
+        try? configStore.saveStatus(existing)
+        statuses[id] = existing
     }
 
     func unlockVault(for account: AccountStore.Account, recoveryCode: String) async throws {
@@ -652,6 +1072,40 @@ final class DriveFinderController {
         }
     }
 
+    func userVisibleURL(domainID: String, itemID: UUID? = nil) async -> URL? {
+        guard !isDisabled else { return nil }
+        if itemID == nil, let cached = domainRootURLs[domainID] {
+            return cached
+        }
+        return try? await bridge.userVisibleURL(domainID, itemID)
+    }
+
+    func userVisibleURL(accountID: String?, itemID: UUID? = nil) async -> URL? {
+        await userVisibleURL(domainID: domainID(for: accountID), itemID: itemID)
+    }
+
+    func userVisibleURL(teamSpaceURI: String, itemID: UUID? = nil) async -> URL? {
+        await userVisibleURL(domainID: domainID(forTeamSpaceURI: teamSpaceURI), itemID: itemID)
+    }
+
+    @discardableResult
+    func revealItemInFinderIfMounted(domainID: String, itemID: UUID?) async -> Bool {
+        guard !isDisabled else { return false }
+        lastError = nil
+        do {
+            if let itemID, let itemURL = try? await bridge.userVisibleURL(domainID, itemID) {
+                bridge.activateFinderSelecting([itemURL])
+                return true
+            }
+            guard let rootURL = try await bridge.userVisibleURL(domainID, nil) else {
+                return false
+            }
+            return bridge.openURL(rootURL)
+        } catch {
+            return false
+        }
+    }
+
     func openInFinder(domainID: String) async {
         await revealItemInFinder(domainID: domainID, itemID: nil)
     }
@@ -660,23 +1114,170 @@ final class DriveFinderController {
         guard !isDisabled else { return }
         lastError = nil
         do {
-            let domains = try await NSFileProviderManager.domains()
-            guard let domain = domains.first(where: { $0.identifier.rawValue == domainID }),
-                  let manager = NSFileProviderManager(for: domain)
-            else {
+            if let itemID,
+               let itemURL = try? await bridge.userVisibleURL(domainID, itemID) {
+                bridge.activateFinderSelecting([itemURL])
+                return
+            }
+            guard let url = try await bridge.userVisibleURL(domainID, nil) else {
                 lastError = "This drive is not currently mounted in Finder."
                 return
             }
-            if let itemID,
-               let itemURL = try? await manager.getUserVisibleURL(for: NSFileProviderItemIdentifier(itemID.uuidString.lowercased())) {
-                NSWorkspace.shared.activateFileViewerSelecting([itemURL])
-                return
-            }
-            let url = try await manager.getUserVisibleURL(for: .rootContainer)
-            NSWorkspace.shared.open(url)
+            _ = bridge.openURL(url)
         } catch {
             lastError = "Could not open Finder folder: \(error.localizedDescription)"
         }
+    }
+
+    /// Forces Finder to re-scan materialized metadata and re-enumerate working set & root container.
+    func reindexDomain(domainID: String) async {
+        guard !isDisabled else { return }
+        busyDomainIDs.insert(domainID)
+        lastError = nil
+        defer { busyDomainIDs.remove(domainID) }
+
+        do {
+            try await bridge.reimportItems(domainID)
+        } catch {
+            // Fall through to signaling even if reimport is unavailable for a domain state.
+            lastError = "Re-index signal sent (\(error.localizedDescription))"
+        }
+        await bridge.signalWorkingSet(domainID, true)
+        signalLedger.record(.driveDidChange, scope: .domain(domainID))
+        await refresh()
+    }
+
+    /// Evicts locally downloaded cloud copies for synced items while preserving any unsynced local edits.
+    func evictDownloadedCopies(accountID: String) async -> DriveEvictionResult {
+        guard !isDisabled else {
+            return DriveEvictionResult(evictedItemCount: 0, reclaimedBytes: 0, skippedPendingCount: 0)
+        }
+        let id = domainID(for: accountID)
+        let replica = library.replica(for: accountID)
+        return await evictDownloadedCopies(domainID: id, replica: replica)
+    }
+
+    /// Evicts locally downloaded cloud copies for synced Team Drive items while preserving unsynced edits.
+    func evictDownloadedCopies(teamSpaceURI: String) async -> DriveEvictionResult {
+        guard !isDisabled else {
+            return DriveEvictionResult(evictedItemCount: 0, reclaimedBytes: 0, skippedPendingCount: 0)
+        }
+        let id = domainID(forTeamSpaceURI: teamSpaceURI)
+        let replica = library.replica(forTeamSpaceURI: teamSpaceURI)
+        return await evictDownloadedCopies(domainID: id, replica: replica)
+    }
+
+    private func evictDownloadedCopies(domainID: String, replica: DriveReplica) async -> DriveEvictionResult {
+        busyDomainIDs.insert(domainID)
+        lastError = nil
+        defer { busyDomainIDs.remove(domainID) }
+
+        guard let readState = try? await replica.readState(),
+              (try? await replica.copiesCurrentDrive()) == false
+        else {
+            return DriveEvictionResult(evictedItemCount: 0, reclaimedBytes: 0, skippedPendingCount: 0)
+        }
+        let catalog = readState.snapshot.catalog
+        let pendingIDs = readState.pendingItemIDs
+        var evictedCount = 0
+        var reclaimedBytes: Int64 = 0
+        var skippedPending = 0
+
+        for item in catalog.items.values where !item.isFolder && !catalog.isTrashed(item) {
+            if pendingIDs.contains(item.id) {
+                skippedPending += 1
+                continue
+            }
+            var itemEvicted = false
+            if userEnabledDomainIDs.contains(domainID) {
+                if (try? await bridge.evictItem(domainID, item.id)) != nil {
+                    itemEvicted = true
+                }
+            }
+            if let freed = try? await replica.evictItem(item, in: catalog) {
+                reclaimedBytes += freed
+                if freed > 0 {
+                    itemEvicted = true
+                }
+            }
+            if itemEvicted {
+                evictedCount += 1
+            }
+        }
+
+        if evictedCount > 0 {
+            await bridge.signalWorkingSet(domainID, false)
+            signalLedger.record(.driveDidChange, scope: .domain(domainID))
+            await refresh()
+        }
+        return DriveEvictionResult(
+            evictedItemCount: evictedCount,
+            reclaimedBytes: reclaimedBytes,
+            skippedPendingCount: skippedPending
+        )
+    }
+
+    /// Computes on-disk cached bytes for a personal cloud replica without blocking the main actor.
+    func cachedFootprintBytes(forAccountID accountID: String) async -> Int64 {
+        let root = await library.replica(for: accountID).localDisk().root
+        return await Self.directoryAllocatedBytes(at: root.appending(path: "Objects", directoryHint: .isDirectory))
+    }
+
+    /// Computes on-disk cached bytes for a Team Drive replica without blocking the main actor.
+    func cachedFootprintBytes(forTeamSpaceURI spaceURI: String) async -> Int64 {
+        let root = await library.replica(forTeamSpaceURI: spaceURI).localDisk().root
+        return await Self.directoryAllocatedBytes(at: root.appending(path: "Objects", directoryHint: .isDirectory))
+    }
+
+    private nonisolated static func directoryAllocatedBytes(at directory: URL) async -> Int64 {
+        await Task.detached(priority: .utility) {
+            Self.syncDirectoryAllocatedBytes(at: directory)
+        }.value
+    }
+
+    private nonisolated static func syncDirectoryAllocatedBytes(at directory: URL) -> Int64 {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.path),
+              let enumerator = fm.enumerator(
+                  at: directory,
+                  includingPropertiesForKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey],
+                  options: [.skipsHiddenFiles]
+              )
+        else {
+            return Int64(0)
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileSizeKey]),
+                  values.isRegularFile == true
+            else { continue }
+            total += Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
+        }
+        return total
+    }
+
+    /// Removes orphaned File Provider domains registered in macOS that are no longer enabled in configuration.
+    @discardableResult
+    func cleanupStaleDomains() async -> Int {
+        guard !isDisabled else { return 0 }
+        lastError = nil
+        let targets = staleDomainIDs.sorted()
+        guard !targets.isEmpty else { return 0 }
+        var removed = 0
+        for rawID in targets {
+            do {
+                try await bridge.removeDomain(rawID, false)
+                configStore.removeStatus(for: rawID)
+                removed += 1
+            } catch {
+                lastError = "Could not remove stale Finder domain: \(error.localizedDescription)"
+            }
+        }
+        if removed > 0 {
+            signalLedger.record(.configDidChange, scope: .global)
+        }
+        await refresh()
+        return removed
     }
 
     func syncNow(account: AccountStore.Account?) async {
@@ -719,6 +1320,20 @@ final class DriveFinderController {
             notifyLocalChange(accountID: nil)
         }
         await refresh()
+    }
+
+    func syncNow(teamRecord: DrivePersistedTeamDriveRecord, account: AccountStore.Account) async {
+        let meta = TeamDriveMetadata(
+            spaceURI: teamRecord.spaceURI,
+            groupDID: teamRecord.groupDID,
+            groupHandle: nil,
+            groupDisplayName: teamRecord.displayName,
+            driveName: teamRecord.displayName,
+            roleGrants: [],
+            publicRead: false,
+            unlisted: true
+        )
+        await syncNow(teamDrive: meta, account: account)
     }
 
     func syncNow(teamDrive: TeamDriveMetadata, account: AccountStore.Account) async {
@@ -773,19 +1388,9 @@ final class DriveFinderController {
             await syncNow(account: account)
         }
         let accountByID = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
-        for record in config.enabledTeamDrives {
+        for record in config.enabledTeamDrives where !config.pausedAccountDIDs.contains(record.accountDID) {
             guard let account = accountByID[record.accountDID] else { continue }
-            let meta = TeamDriveMetadata(
-                spaceURI: record.spaceURI,
-                groupDID: record.groupDID,
-                groupHandle: nil,
-                groupDisplayName: record.displayName,
-                driveName: record.displayName,
-                roleGrants: [],
-                publicRead: false,
-                unlisted: true
-            )
-            await syncNow(teamDrive: meta, account: account)
+            await syncNow(teamRecord: record, account: account)
         }
     }
 
@@ -793,12 +1398,9 @@ final class DriveFinderController {
         guard !isDisabled else { return }
         let id = domainID(for: accountID)
         let ledger = signalLedger
+        let bridge = self.bridge
         Task {
-            if let domains = try? await NSFileProviderManager.domains(),
-               let domain = domains.first(where: { $0.identifier.rawValue == id }),
-               let manager = NSFileProviderManager(for: domain) {
-                try? await manager.signalEnumerator(for: .workingSet)
-            }
+            await bridge.signalWorkingSet(id, false)
             ledger.record(.driveDidChange, scope: .domain(id))
         }
     }
@@ -807,12 +1409,9 @@ final class DriveFinderController {
         guard !isDisabled else { return }
         let id = domainID(forTeamSpaceURI: spaceURI)
         let ledger = signalLedger
+        let bridge = self.bridge
         Task {
-            if let domains = try? await NSFileProviderManager.domains(),
-               let domain = domains.first(where: { $0.identifier.rawValue == id }),
-               let manager = NSFileProviderManager(for: domain) {
-                try? await manager.signalEnumerator(for: .workingSet)
-            }
+            await bridge.signalWorkingSet(id, false)
             ledger.record(.driveDidChange, scope: .domain(id))
         }
     }
@@ -856,12 +1455,7 @@ final class DriveFinderController {
     func handleAccountReconnected(did: String) async {
         guard !isDisabled else { return }
         let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
-        if let domains = try? await NSFileProviderManager.domains(),
-           let domain = domains.first(where: { $0.identifier.rawValue == id }),
-           let manager = NSFileProviderManager(for: domain) {
-            try? await manager.signalErrorResolved(NSFileProviderError(.notAuthenticated))
-            try? await manager.signalEnumerator(for: .workingSet)
-        }
+        await bridge.signalErrorResolved(id, NSFileProviderError(.notAuthenticated))
         signalLedger.record(.authResolved, scope: .domain(id))
         for team in config.enabledTeamDrives where team.accountDID == did {
             await handleVaultUnlocked(teamSpaceURI: team.spaceURI)
@@ -876,12 +1470,7 @@ final class DriveFinderController {
     func handleVaultUnlocked(teamSpaceURI spaceURI: String) async {
         guard !isDisabled else { return }
         let id = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: spaceURI)
-        if let domains = try? await NSFileProviderManager.domains(),
-           let domain = domains.first(where: { $0.identifier.rawValue == id }),
-           let manager = NSFileProviderManager(for: domain) {
-            try? await manager.signalErrorResolved(NSFileProviderError(.notAuthenticated))
-            try? await manager.signalEnumerator(for: .workingSet)
-        }
+        await bridge.signalErrorResolved(id, NSFileProviderError(.notAuthenticated))
         signalLedger.record(.authResolved, scope: .domain(id))
         await refresh()
     }
@@ -913,14 +1502,16 @@ final class DriveFinderController {
         statuses[id] = lockedStatus
 
         guard !isDisabled else { return }
-        if let domains = try? await NSFileProviderManager.domains(),
-           let domain = domains.first(where: { $0.identifier.rawValue == id }) {
-            _ = try? await NSFileProviderManager.remove(domain, mode: .removeAll)
+        let domains = (try? await bridge.listDomains()) ?? []
+        if domains.contains(where: { $0.rawID == id }) {
+            try? await bridge.removeDomain(id, true)
             if config.enabledAccountDIDs.contains(did) {
-                try? await NSFileProviderManager.add(domain)
-                if let manager = NSFileProviderManager(for: domain) {
-                    try? await manager.signalEnumerator(for: .workingSet)
-                }
+                let domain = DriveDomainDescriptor.makeAccountDomain(
+                    did: did,
+                    handle: config.accountHandles[did] ?? ""
+                )
+                try? await bridge.addDomain(domain)
+                await bridge.signalWorkingSet(id, false)
             }
         }
         signalLedger.record(.driveDidChange, scope: .domain(id))
@@ -953,14 +1544,18 @@ final class DriveFinderController {
         statuses[id] = lockedStatus
 
         guard !isDisabled else { return }
-        if let domains = try? await NSFileProviderManager.domains(),
-           let domain = domains.first(where: { $0.identifier.rawValue == id }) {
-            _ = try? await NSFileProviderManager.remove(domain, mode: .removeAll)
-            if teamRecord != nil {
-                try? await NSFileProviderManager.add(domain)
-                if let manager = NSFileProviderManager(for: domain) {
-                    try? await manager.signalEnumerator(for: .workingSet)
-                }
+        let domains = (try? await bridge.listDomains()) ?? []
+        if domains.contains(where: { $0.rawID == id }) {
+            try? await bridge.removeDomain(id, true)
+            if let teamRecord {
+                let domain = DriveDomainDescriptor.makeTeamDomain(
+                    spaceURI: teamRecord.spaceURI,
+                    groupDID: teamRecord.groupDID,
+                    accountDID: teamRecord.accountDID,
+                    displayName: teamRecord.displayName
+                )
+                try? await bridge.addDomain(domain)
+                await bridge.signalWorkingSet(id, false)
             }
         }
         signalLedger.record(.driveDidChange, scope: .domain(id))
@@ -968,8 +1563,6 @@ final class DriveFinderController {
     }
 
     private func removeDomainIfPresent(rawID: String) async throws {
-        let domains = try await NSFileProviderManager.domains()
-        guard let domain = domains.first(where: { $0.identifier.rawValue == rawID }) else { return }
-        _ = try await NSFileProviderManager.remove(domain, mode: .preserveDownloadedUserData)
+        try await bridge.removeDomain(rawID, false)
     }
 }
