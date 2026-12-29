@@ -415,10 +415,8 @@ enum DrivePreviewTrustPolicy {
             .propertyList,
             .sourceCode
         ]
-        for forbidden in disallowed {
-            if type.conforms(to: forbidden) {
-                return true
-            }
+        for forbidden in disallowed where type.conforms(to: forbidden) {
+            return true
         }
         return false
     }
