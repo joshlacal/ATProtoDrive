@@ -156,20 +156,64 @@ public enum RecordInspectorFieldParser {
     }
 }
 
+/// Tracks materialized temporary Quick Look preview files for `RecordInspectorView`
+/// and deterministically removes them on dismissal, replacement, record change, or view teardown.
+@MainActor
+public final class RecordPreviewLifecycle {
+    public private(set) var activePreviewURL: URL?
+    private let removeItem: (URL) -> Void
+
+    public init(removeItem: @escaping (URL) -> Void = { BlobPayloadService.cleanupPreviewFile(at: $0) }) {
+        self.removeItem = removeItem
+    }
+
+    /// Replaces any previously tracked preview URL with `url`, deleting the previous file.
+    public func activate(_ url: URL) {
+        if let previous = activePreviewURL, previous != url {
+            removeItem(previous)
+        }
+        activePreviewURL = url
+    }
+
+    /// Handles changes to SwiftUI's `.quickLookPreview($quickLookURL)` binding.
+    public func handleQuickLookURLChange(_ newURL: URL?) {
+        if newURL == nil {
+            cleanup()
+        } else if let previous = activePreviewURL, previous != newURL {
+            removeItem(previous)
+            activePreviewURL = newURL
+        }
+    }
+
+    /// Deletes the tracked preview file (if any) and clears `activePreviewURL`.
+    public func cleanup() {
+        guard let url = activePreviewURL else { return }
+        activePreviewURL = nil
+        removeItem(url)
+    }
+}
+
 public struct RecordInspectorView: View {
+    @Environment(\.publicBlobPayloadService) private var environmentPayloadService
     let record: RecordRow?
     let commit: (rev: String, hash: String)?
     let space: SpaceItem?
     let repo: RepoEntry?
     let account: AccountStore.Account?
     let model: RecordListModel?
+    private let injectedPayloadService: BlobPayloadService?
 
     @State private var showRawJSON = false
     @State private var copiedTarget: String?
     @State private var quickLookURL: URL?
+    @State private var previewLifecycle = RecordPreviewLifecycle()
     @State private var isLoadingBlob = false
     @State private var activeBlobCID: String?
     @State private var blobError: String?
+
+    private var activePayloadService: BlobPayloadService {
+        injectedPayloadService ?? environmentPayloadService
+    }
 
     public init(
         record: RecordRow?,
@@ -177,7 +221,8 @@ public struct RecordInspectorView: View {
         space: SpaceItem? = nil,
         repo: RepoEntry? = nil,
         account: AccountStore.Account? = nil,
-        model: RecordListModel? = nil
+        model: RecordListModel? = nil,
+        payloadService: BlobPayloadService? = nil
     ) {
         self.record = record
         self.commit = commit
@@ -185,6 +230,7 @@ public struct RecordInspectorView: View {
         self.repo = repo
         self.account = account
         self.model = model
+        self.injectedPayloadService = payloadService
     }
 
     public var body: some View {
@@ -253,6 +299,7 @@ public struct RecordInspectorView: View {
                         .padding(.vertical, 8)
 
                         ForEach(Array(record.blobEntries.enumerated()), id: \.element.id) { index, entry in
+                            let isDownloadOnly = BlobPayloadService.isKnownDownloadOnlyFormat(mimeType: entry.mimeType)
                             HStack(spacing: 8) {
                                 Image(systemName: "doc.zipper")
                                     .foregroundStyle(.secondary)
@@ -264,9 +311,16 @@ public struct RecordInspectorView: View {
                                         .truncationMode(.middle)
 
                                     if let mime = entry.mimeType {
-                                        Text(mime)
-                                            .font(.system(.caption2, design: .monospaced))
-                                            .foregroundStyle(.secondary)
+                                        HStack(spacing: 4) {
+                                            Text(mime)
+                                                .font(.system(.caption2, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                            if isDownloadOnly {
+                                                Text("· Download only")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
                                     }
                                 }
 
@@ -278,8 +332,8 @@ public struct RecordInspectorView: View {
                                     Image(systemName: "eye")
                                 }
                                 .buttonStyle(.borderless)
-                                .help("Quick Look")
-                                .disabled(isLoadingBlob || account == nil)
+                                .help(isDownloadOnly ? "Download this file to view it" : "Quick Look")
+                                .disabled(isLoadingBlob || account == nil || isDownloadOnly)
 
                                 Button {
                                     downloadBlob(entry)
@@ -397,6 +451,17 @@ public struct RecordInspectorView: View {
             .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
             .background(Color(NSColor.windowBackgroundColor))
             .quickLookPreview($quickLookURL)
+            .onChange(of: quickLookURL) { _, newValue in
+                previewLifecycle.handleQuickLookURLChange(newValue)
+            }
+            .onChange(of: record.id) { _, _ in
+                quickLookURL = nil
+                previewLifecycle.cleanup()
+            }
+            .onDisappear {
+                quickLookURL = nil
+                previewLifecycle.cleanup()
+            }
             .alert("Blob Action Error", isPresented: Binding(
                 get: { blobError != nil },
                 set: { if !$0 { blobError = nil } }
@@ -503,6 +568,7 @@ public struct RecordInspectorView: View {
 
         if savePanel.runModal() == .OK, let targetURL = savePanel.url {
             let modelToUse = model ?? RecordListModel()
+            let service = activePayloadService
             activeBlobCID = entry.cid
             isLoadingBlob = true
             Task {
@@ -511,13 +577,13 @@ public struct RecordInspectorView: View {
                     activeBlobCID = nil
                 }
                 do {
-                    let data = try await modelToUse.getBlob(
+                    let result = try await modelToUse.getBlobWithMetadata(
                         space: space,
                         repo: repo,
                         cid: entry.cid,
                         account: account
                     )
-                    try BlobFileHelper.saveBlobData(data, to: targetURL)
+                    try await service.writeQuarantinedDownload(result.data, to: targetURL)
                 } catch {
                     blobError = error.localizedDescription
                 }
@@ -527,7 +593,14 @@ public struct RecordInspectorView: View {
 
     private func quickLookBlob(_ entry: BlobRefEntry) {
         guard let space = space, let repo = repo, let account = account else { return }
+        if let normalizedMIME = BlobPayloadService.normalizedMIMEType(entry.mimeType),
+           !BlobPayloadService.isSafePreviewFormat(mimeType: normalizedMIME) {
+            blobError = BlobPayloadError.activeFormatDownloadOnly(mimeType: normalizedMIME).localizedDescription
+            return
+        }
         let modelToUse = model ?? RecordListModel()
+        let service = activePayloadService
+        let expectedRecordID = record?.id
         activeBlobCID = entry.cid
         isLoadingBlob = true
         Task {
@@ -536,19 +609,34 @@ public struct RecordInspectorView: View {
                 activeBlobCID = nil
             }
             do {
-                let data = try await modelToUse.getBlob(
+                let blobResult = try await modelToUse.getBlobWithMetadata(
                     space: space,
                     repo: repo,
                     cid: entry.cid,
                     account: account
                 )
-                let tempURL = try BlobFileHelper.writeTempFile(
-                    cid: entry.cid,
-                    mimeType: entry.mimeType,
-                    data: data
+                let locator = BlobLocator(
+                    scope: .permissionedSpace(
+                        spaceURI: space.ref.uriString(),
+                        writerDID: repo.did,
+                        accountDID: account.id
+                    ),
+                    cid: entry.cid
+                )
+                let preview = try await service.materializeVerifiedPreview(
+                    for: locator,
+                    data: blobResult.data,
+                    declaredMIMEType: entry.mimeType,
+                    verifiedContentType: blobResult.contentType,
+                    requireVerifiedContentType: repo.did != account.id
                 )
                 await MainActor.run {
-                    quickLookURL = tempURL
+                    guard !Task.isCancelled, record?.id == expectedRecordID else {
+                        BlobPayloadService.cleanupPreviewFile(at: preview.fileURL)
+                        return
+                    }
+                    previewLifecycle.activate(preview.fileURL)
+                    quickLookURL = preview.fileURL
                 }
             } catch {
                 blobError = error.localizedDescription

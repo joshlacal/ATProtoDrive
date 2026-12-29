@@ -296,7 +296,7 @@ struct DriveFinderStatusPopover: View {
                     Spacer()
                     Button("Resolve Changes…") {
                         dismissPopover()
-                        model.dialog = .offline
+                        model.openOfflineConflicts()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)

@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+
+<html class="dark" lang="en"><head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1.0" name="viewport"/>
+<title>Finder — Account Overview</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+<script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+<script id="tailwind-config">
+    tailwind.config = {
+      darkMode: "class",
+      theme: {
+        extend: {
+          "colors": {
+            "secondary": "#7bd0ff",
+            "surface-container-highest": "#333538",
+            "error": "#ffb4ab",
+            "on-error": "#690005",
+            "on-primary-container": "#002957",
+            "inverse-primary": "#005db8",
+            "surface-container-lowest": "#0c0e11",
+            "primary-container": "#3e90ff",
+            "on-secondary": "#00354a",
+            "error-container": "#93000a",
+            "primary-fixed-dim": "#aac7ff",
+            "inverse-surface": "#e2e2e6",
+            "secondary-fixed": "#c4e7ff",
+            "primary": "#aac7ff",
+            "on-tertiary-fixed": "#002106",
+            "tertiary-fixed-dim": "#47e266",
+            "on-surface-variant": "#c0c6d6",
+            "outline-variant": "#414754",
+            "surface-tint": "#aac7ff",
+            "on-tertiary": "#003910",
+            "background": "#111317",
+            "surface": "#111317",
+            "secondary-container": "#00a6e0",
+            "outline": "#8b91a0",
+            "tertiary-fixed": "#6cff82",
+            "on-secondary-fixed-variant": "#004c69",
+            "primary-fixed": "#d6e3ff",
+            "on-tertiary-fixed-variant": "#00531a",
+            "on-background": "#e2e2e6",
+            "on-secondary-container": "#00374d",
+            "surface-container-high": "#282a2d",
+            "inverse-on-surface": "#2f3034",
+            "tertiary": "#47e266",
+            "surface-bright": "#37393d",
+            "secondary-fixed-dim": "#7bd0ff",
+            "surface-dim": "#111317",
+            "surface-variant": "#333538",
+            "on-tertiary-container": "#00320d",
+            "on-primary-fixed-variant": "#00468d",
+            "on-surface": "#e2e2e6",
+            "on-primary": "#003064",
+            "on-secondary-fixed": "#001e2c",
+            "surface-container": "#1e2023",
+            "surface-container-low": "#1a1c1f",
+            "tertiary-container": "#00a73e",
+            "on-primary-fixed": "#001b3e",
+            "on-error-container": "#ffdad6"
+          },
+          "borderRadius": {
+            "DEFAULT": "0.125rem",
+            "lg": "0.25rem",
+            "xl": "0.5rem",
+            "full": "0.75rem"
+          },
+          "spacing": {
+            "space-xl": "1.5rem",
+            "space-lg": "1rem",
+            "margin": "1rem",
+            "space-sm": "0.5rem",
+            "space-xs": "0.25rem",
+            "space-md": "0.75rem",
+            "gutter": "0px"
+          },
+          "fontFamily": {
+            "mono-sm": ["JetBrains Mono"],
+            "headline-lg": ["Inter"],
+            "headline-md": ["Inter"],
+            "body-sm": ["Inter"],
+            "headline-sm": ["Inter"],
+            "label-sm": ["Inter"],
+            "mono-md": ["JetBrains Mono"],
+            "label-md": ["Inter"],
+            "body-md": ["Inter"],
+            "label-lg": ["Inter"],
+            "body-lg": ["Inter"]
+          },
+          "fontSize": {
+            "mono-sm": ["11px", { "lineHeight": "14px", "fontWeight": "400" }],
+            "headline-lg": ["20px", { "lineHeight": "28px", "letterSpacing": "-0.02em", "fontWeight": "600" }],
+            "headline-md": ["16px", { "lineHeight": "22px", "letterSpacing": "-0.015em", "fontWeight": "600" }],
+            "body-sm": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "headline-sm": ["14px", { "lineHeight": "20px", "letterSpacing": "-0.01em", "fontWeight": "600" }],
+            "label-sm": ["10px", { "lineHeight": "12px", "letterSpacing": "0.04em", "fontWeight": "600" }],
+            "mono-md": ["12px", { "lineHeight": "16px", "fontWeight": "400" }],
+            "label-md": ["11px", { "lineHeight": "14px", "letterSpacing": "0.02em", "fontWeight": "500" }],
+            "body-md": ["13px", { "lineHeight": "18px", "fontWeight": "400" }],
+            "label-lg": ["12px", { "lineHeight": "16px", "fontWeight": "500" }],
+            "body-lg": ["14px", { "lineHeight": "20px", "fontWeight": "400" }]
+          }
+        }
+      }
+    }
+  </script>
+<style>
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+    .material-symbols-outlined {
+      font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 20;
+      font-size: 18px;
+      line-height: 1;
+    }
+  </style>
+</head>
+<body class="bg-surface text-on-surface font-body-md text-body-md antialiased selection:bg-primary-container/30 selection:text-on-surface overflow-hidden">
+<!-- Desktop Window Container (1280x800) -->
+<div class="w-screen h-screen flex flex-col bg-surface">
+<!-- Top macOS Window Chrome & Toolbar -->
+<header class="bg-surface-container border-b border-outline-variant flex justify-between items-center w-full px-space-lg h-12 shrink-0 select-none">
+<!-- Left: Traffic Lights + Navigation -->
+<div class="flex items-center gap-space-lg">
+<!-- macOS Traffic Lights -->
+<div class="flex items-center gap-space-sm pr-space-sm">
+<span class="w-3 h-3 rounded-full bg-error inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-secondary inline-block"></span>
+<span class="w-3 h-3 rounded-full bg-tertiary inline-block"></span>
+</div>
+<!-- Back / Forward -->
+<div class="flex items-center gap-space-xs">
+<button class="p-space-xs rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-95 transition-all duration-150" title="Back" type="button">
+<span class="material-symbols-outlined">chevron_left</span>
+</button>
+<button class="p-space-xs rounded-lg text-on-surface-variant/50 cursor-default" title="Forward" type="button">
+<span class="material-symbols-outlined">chevron_right</span>
+</button>
+</div>
+<!-- Window Title -->
+<div class="flex items-center gap-space-sm">
+<span class="font-headline-sm text-headline-sm font-semibold text-on-surface">Finder</span>
+<span class="text-outline-variant">/</span>
+<span class="font-body-md text-body-md text-on-surface-variant">Overview</span>
+</div>
+</div>
+<!-- Right: Search & View Controls -->
+<div class="flex items-center gap-space-sm">
+<div class="relative flex items-center">
+<span class="material-symbols-outlined absolute left-space-sm text-on-surface-variant pointer-events-none" style="font-size: 16px;">search</span>
+<input class="bg-surface-container-lowest border border-outline-variant rounded-lg pl-7 pr-space-md py-1 font-body-sm text-body-sm text-on-surface placeholder:text-outline focus:outline-none focus:border-primary-container w-48 transition-colors" placeholder="Search" type="text"/>
+</div>
+<div class="h-4 w-px bg-outline-variant mx-space-xs"></div>
+<button class="p-space-xs rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-95 transition-all duration-150" title="List View" type="button">
+<span class="material-symbols-outlined">view_list</span>
+</button>
+<button class="p-space-xs rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-95 transition-all duration-150" title="Grid View" type="button">
+<span class="material-symbols-outlined">grid_view</span>
+</button>
+<button class="p-space-xs rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface active:scale-95 transition-all duration-150" title="Info" type="button">
+<span class="material-symbols-outlined">info</span>
+</button>
+</div>
+</header>
+<!-- Main Body: Left Sidebar + Main Workspace -->
+<div class="flex flex-1 min-h-0">
+<!-- Left Sidebar (240px / w-60, translucent charcoal surface-container-low, 1px hairline right border) -->
+<aside class="w-60 shrink-0 bg-surface-container-low border-r border-outline-variant flex flex-col justify-between h-full overflow-y-auto py-space-md px-space-sm select-none">
+<div class="space-y-space-lg">
+<!-- Section: ON MY MAC -->
+<div>
+<div class="px-space-sm pb-space-xs font-label-sm text-label-sm uppercase tracking-wider text-outline">ON MY MAC</div>
+<nav class="space-y-0.5">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined text-secondary">folder</span>
+<span class="font-body-md text-body-md">Files</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">schedule</span>
+<span class="font-body-md text-body-md">Recent</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">star</span>
+<span class="font-body-md text-body-md">Starred</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">delete</span>
+<span class="font-body-md text-body-md">Trash</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">backup</span>
+<span class="font-body-md text-body-md">Backups</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">history</span>
+<span class="font-body-md text-body-md">Activity</span>
+</a>
+</nav>
+</div>
+<!-- Section: CONNECTED ACCOUNT -->
+<div>
+<div class="px-space-sm pb-space-xs font-label-sm text-label-sm uppercase tracking-wider text-outline">CONNECTED ACCOUNT</div>
+<nav class="space-y-0.5">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">cloud</span>
+<span class="font-body-md text-body-md">My Drive</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">group</span>
+<span class="font-body-md text-body-md">Shared with Me</span>
+</a>
+<!-- Active Item: Overview -->
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg bg-surface-container-high text-primary font-medium transition-colors" href="#">
+<span class="material-symbols-outlined text-primary" style="font-variation-settings: 'FILL' 1;">account_circle</span>
+<span class="font-body-md text-body-md">Overview</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">public</span>
+<span class="font-body-md text-body-md">Public Records</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">folder_open</span>
+<span class="font-body-md text-body-md">Public Files</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">workspaces</span>
+<span class="font-body-md text-body-md">Spaces</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">lock</span>
+<span class="font-body-md text-body-md">Private App State</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">cloud_done</span>
+<span class="font-body-md text-body-md">Backups</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">timeline</span>
+<span class="font-body-md text-body-md">Activity</span>
+</a>
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">dns</span>
+<span class="font-body-md text-body-md">Server &amp; Account</span>
+</a>
+</nav>
+</div>
+<!-- Section: UTILITIES -->
+<div>
+<div class="px-space-sm pb-space-xs font-label-sm text-label-sm uppercase tracking-wider text-outline">UTILITIES</div>
+<nav class="space-y-0.5">
+<a class="flex items-center gap-space-sm px-space-sm py-1.5 rounded-lg text-on-surface-variant hover:bg-surface-container-high hover:text-on-surface transition-colors" href="#">
+<span class="material-symbols-outlined">build</span>
+<span class="font-body-md text-body-md">Utilities</span>
+</a>
+</nav>
+</div>
+</div>
+</aside>
+<!-- Main Workspace (Deep Obsidian #111317 / surface, zero floating cards, zero shadows, 1px hairline dividers) -->
+<main class="flex-1 bg-surface overflow-y-auto">
+<div class="max-w-4xl mx-auto px-space-xl py-space-xl">
+<!-- 1. Account Identity Header -->
+<section class="flex items-center justify-between pb-space-lg border-b border-outline-variant">
+<div>
+<h1 class="font-headline-lg text-headline-lg text-on-surface">@alice.bsky.social</h1>
+<p class="font-mono-md text-mono-md text-on-surface-variant mt-space-xs">did:plc:z72i7hdynmk6r22z27h6tvur</p>
+</div>
+<button class="inline-flex items-center gap-space-xs px-space-md py-1.5 rounded-lg border border-outline-variant bg-transparent text-on-surface font-label-lg text-label-lg hover:bg-surface-container-high active:scale-95 transition-all duration-150" id="refreshBtn" type="button">
+<span class="material-symbols-outlined" style="font-size: 16px;">refresh</span>
+<span>Refresh</span>
+</button>
+</section>
+<!-- 2. DID Document Readiness Section (hairline-divided) -->
+<section class="pt-space-lg pb-space-lg border-b border-outline-variant">
+<h2 class="font-label-sm text-label-sm uppercase tracking-wider text-outline mb-space-sm">DID Document Readiness</h2>
+<div class="border-t border-outline-variant">
+<!-- Row 1: #atproto_pds -->
+<div class="flex items-center justify-between py-space-md border-b border-outline-variant">
+<div class="flex items-center gap-space-sm">
+<span class="material-symbols-outlined text-tertiary" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+<span class="font-mono-md text-mono-md text-on-surface">#atproto_pds</span>
+</div>
+<div class="flex items-center gap-space-md">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">https://bsky.social</span>
+<span class="font-label-md text-label-md text-tertiary">Verified</span>
+</div>
+</div>
+<!-- Row 2: #atproto_kem -->
+<div class="flex items-center justify-between py-space-md border-b border-outline-variant">
+<div class="flex items-center gap-space-sm">
+<span class="material-symbols-outlined text-tertiary" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+<span class="font-mono-md text-mono-md text-on-surface">#atproto_kem</span>
+</div>
+<div class="flex items-center gap-space-md">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">X25519 Key Encapsulation</span>
+<span class="font-label-md text-label-md text-tertiary">Verified</span>
+</div>
+</div>
+<!-- Row 3: #atproto_space_host -->
+<div class="flex items-center justify-between py-space-md">
+<div class="flex items-center gap-space-sm">
+<span class="material-symbols-outlined text-tertiary" style="font-variation-settings: 'FILL' 1;">check_circle</span>
+<span class="font-mono-md text-mono-md text-on-surface">#atproto_space_host</span>
+</div>
+<div class="flex items-center gap-space-md">
+<span class="font-mono-sm text-mono-sm text-on-surface-variant">https://spaces.labyrinth.network</span>
+<span class="font-label-md text-label-md text-tertiary">Verified</span>
+</div>
+</div>
+</div>
+</section>
+<!-- 3. Summary Strip (hairline-divided) -->
+<section class="grid grid-cols-3 border-b border-outline-variant">
+<div class="py-space-lg pr-space-lg border-r border-outline-variant">
+<div class="font-label-md text-label-md text-on-surface-variant">Spaces loaded</div>
+<div class="font-headline-lg text-headline-lg text-on-surface tabular-nums mt-space-xs">4</div>
+</div>
+<div class="py-space-lg px-space-lg border-r border-outline-variant">
+<div class="font-label-md text-label-md text-on-surface-variant">Public Collections</div>
+<div class="font-headline-lg text-headline-lg text-on-surface tabular-nums mt-space-xs">12</div>
+</div>
+<div class="py-space-lg pl-space-lg">
+<div class="font-label-md text-label-md text-on-surface-variant">Verified Backups</div>
+<div class="font-headline-lg text-headline-lg text-on-surface tabular-nums mt-space-xs">3</div>
+</div>
+</section>
+<!-- 4. Quick Destinations List (hairline-divided) -->
+<section class="pt-space-lg">
+<h2 class="font-label-sm text-label-sm uppercase tracking-wider text-outline mb-space-sm">Quick Destinations</h2>
+<div class="border-t border-outline-variant">
+<a class="flex items-center justify-between py-space-md border-b border-outline-variant hover:bg-surface-container-low px-space-sm -mx-space-sm rounded-lg transition-colors group" href="#">
+<div class="flex items-center gap-space-md">
+<span class="material-symbols-outlined text-on-surface-variant group-hover:text-on-surface">cloud</span>
+<span class="font-body-md text-body-md text-on-surface">My Drive</span>
+</div>
+<span class="font-body-lg text-body-lg text-on-surface-variant group-hover:text-on-surface">›</span>
+</a>
+<a class="flex items-center justify-between py-space-md border-b border-outline-variant hover:bg-surface-container-low px-space-sm -mx-space-sm rounded-lg transition-colors group" href="#">
+<div class="flex items-center gap-space-md">
+<span class="material-symbols-outlined text-on-surface-variant group-hover:text-on-surface">public</span>
+<span class="font-body-md text-body-md text-on-surface">Public Records</span>
+</div>
+<span class="font-body-lg text-body-lg text-on-surface-variant group-hover:text-on-surface">›</span>
+</a>
+<a class="flex items-center justify-between py-space-md border-b border-outline-variant hover:bg-surface-container-low px-space-sm -mx-space-sm rounded-lg transition-colors group" href="#">
+<div class="flex items-center gap-space-md">
+<span class="material-symbols-outlined text-on-surface-variant group-hover:text-on-surface">folder_open</span>
+<span class="font-body-md text-body-md text-on-surface">Public Files</span>
+</div>
+<span class="font-body-lg text-body-lg text-on-surface-variant group-hover:text-on-surface">›</span>
+</a>
+<a class="flex items-center justify-between py-space-md border-b border-outline-variant hover:bg-surface-container-low px-space-sm -mx-space-sm rounded-lg transition-colors group" href="#">
+<div class="flex items-center gap-space-md">
+<span class="material-symbols-outlined text-on-surface-variant group-hover:text-on-surface">workspaces</span>
+<span class="font-body-md text-body-md text-on-surface">Spaces</span>
+</div>
+<span class="font-body-lg text-body-lg text-on-surface-variant group-hover:text-on-surface">›</span>
+</a>
+<a class="flex items-center justify-between py-space-md border-b border-outline-variant hover:bg-surface-container-low px-space-sm -mx-space-sm rounded-lg transition-colors group" href="#">
+<div class="flex items-center gap-space-md">
+<span class="material-symbols-outlined text-on-surface-variant group-hover:text-on-surface">cloud_done</span>
+<span class="font-body-md text-body-md text-on-surface">Backups</span>
+</div>
+<span class="font-body-lg text-body-lg text-on-surface-variant group-hover:text-on-surface">›</span>
+</a>
+<a class="flex items-center justify-between py-space-md border-b border-outline-variant hover:bg-surface-container-low px-space-sm -mx-space-sm rounded-lg transition-colors group" href="#">
+<div class="flex items-center gap-space-md">
+<span class="material-symbols-outlined text-on-surface-variant group-hover:text-on-surface">dns</span>
+<span class="font-body-md text-body-md text-on-surface">Server &amp; Account</span>
+</div>
+<span class="font-body-lg text-body-lg text-on-surface-variant group-hover:text-on-surface">›</span>
+</a>
+</div>
+</section>
+</div>
+</main>
+</div>
+</div>
+<script>
+    const refreshBtn = document.getElementById('refreshBtn');
+    if (refreshBtn) {
+      refreshBtn.addEventListener('click', () => {
+        const icon = refreshBtn.querySelector('.material-symbols-outlined');
+        icon.classList.add('animate-spin');
+        setTimeout(() => {
+          icon.classList.remove('animate-spin');
+        }, 600);
+      });
+    }
+  </script>
+</body></html>

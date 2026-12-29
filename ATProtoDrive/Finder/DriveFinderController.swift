@@ -22,7 +22,9 @@ final class DriveFinderController {
     private(set) var busyDomainIDs: Set<String> = []
     private(set) var lastError: String?
 
-    @ObservationIgnored private nonisolated(unsafe) var notificationTokens: [NSObjectProtocol] = []
+    @ObservationIgnored let signalLedger: DriveSignalLedger
+    @ObservationIgnored private nonisolated(unsafe) var signalTokens: [DriveSignalObserverToken] = []
+    @ObservationIgnored private nonisolated(unsafe) var driveChangeCoalescer: DriveSignalCoalescer<DriveSignalScope>?
     @ObservationIgnored private nonisolated(unsafe) var localNotificationTokens: [NSObjectProtocol] = []
     @ObservationIgnored private var agentPlistName: String { DriveSharedContainer.syncAgentPlistName }
 
@@ -38,10 +40,12 @@ final class DriveFinderController {
     init(
         library: DriveLibrary,
         configStore: DriveSharedConfigStore = DriveSharedConfigStore(),
+        signalLedger: DriveSignalLedger? = nil,
         isDisabled: Bool = DriveSharedContainer.isTestingOrFixtureEnvironment()
     ) {
         self.library = library
         self.configStore = configStore
+        self.signalLedger = signalLedger ?? DriveSignalLedger(root: configStore.root)
         self.isDisabled = isDisabled
         self.config = isDisabled ? DriveFinderConfig() : configStore.loadConfig()
         if !isDisabled {
@@ -51,8 +55,11 @@ final class DriveFinderController {
     }
 
     deinit {
-        for token in notificationTokens {
-            DriveDistributedSignals.removeObserver(token)
+        for token in signalTokens {
+            token.invalidate()
+        }
+        if let coalescer = driveChangeCoalescer {
+            Task { await coalescer.cancel() }
         }
         for token in localNotificationTokens {
             NotificationCenter.default.removeObserver(token)
@@ -60,24 +67,17 @@ final class DriveFinderController {
     }
 
     private func startObservers() {
-        let token = DriveDistributedSignals.observe(DriveDistributedSignals.driveDidChange) { [weak self] domainID in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if domainID == DriveDomainDescriptor.localDomainRawID {
-                    self.library.changed(nil)
-                } else if let domainID {
-                    if let teamURI = self.teamSpaceURI(forDomainID: domainID) {
-                        self.library.changed(TeamDriveMetadata.replicaKey(for: teamURI))
-                    } else if let did = self.accountDID(forDomainID: domainID) {
-                        self.library.changed(did)
-                    } else {
-                        self.library.changed(nil)
-                    }
-                }
-                await self.refresh()
+        let coalescer = DriveSignalCoalescer<DriveSignalScope>(delay: .milliseconds(150)) { [weak self] scopes in
+            await self?.handleCoalescedDriveChanges(scopes)
+        }
+        driveChangeCoalescer = coalescer
+
+        let token = signalLedger.observe(kinds: [.driveDidChange]) { entry in
+            Task {
+                await coalescer.submit(entry.scope)
             }
         }
-        notificationTokens.append(token)
+        signalTokens.append(token)
 
         let domainToken = NotificationCenter.default.addObserver(
             forName: .fileProviderDomainDidChange,
@@ -89,6 +89,30 @@ final class DriveFinderController {
             }
         }
         localNotificationTokens.append(domainToken)
+    }
+
+    private func handleCoalescedDriveChanges(_ scopes: Set<DriveSignalScope>) async {
+        var notifiedKeys = Set<String?>()
+        for scope in scopes {
+            switch scope {
+            case .global:
+                notifiedKeys.insert(nil)
+            case .domain(let domainID):
+                if domainID == DriveDomainDescriptor.localDomainRawID {
+                    notifiedKeys.insert(nil)
+                } else if let teamURI = teamSpaceURI(forDomainID: domainID) {
+                    notifiedKeys.insert(TeamDriveMetadata.replicaKey(for: teamURI))
+                } else if let did = accountDID(forDomainID: domainID) {
+                    notifiedKeys.insert(did)
+                } else {
+                    notifiedKeys.insert(nil)
+                }
+            }
+        }
+        for key in notifiedKeys {
+            library.changed(key)
+        }
+        await refresh()
     }
 
     private func accountDID(forDomainID domainID: String) -> String? {
@@ -291,7 +315,7 @@ final class DriveFinderController {
             config = try await configStore.updateConfig { cfg in
                 cfg.localDriveEnabled = enabled
             }
-            DriveDistributedSignals.post(DriveDistributedSignals.configDidChange, domainID: id)
+            signalLedger.record(.configDidChange, scope: .domain(id))
             await refresh()
         } catch {
             lastError = error.localizedDescription
@@ -353,7 +377,7 @@ final class DriveFinderController {
                     cfg.pausedAccountDIDs.remove(account.id)
                 }
             }
-            DriveDistributedSignals.post(DriveDistributedSignals.configDidChange, domainID: id)
+            signalLedger.record(.configDidChange, scope: .domain(id))
             await refresh()
         } catch {
             lastError = DriveBrowser.describe(error)
@@ -401,7 +425,7 @@ final class DriveFinderController {
             if config.backgroundSyncEnabled {
                 registerBackgroundAgentIfNeeded()
             }
-            DriveDistributedSignals.post(DriveDistributedSignals.configDidChange, domainID: id)
+            signalLedger.record(.configDidChange, scope: .domain(id))
             await refresh()
         } catch {
             lastError = DriveBrowser.describe(error)
@@ -473,7 +497,7 @@ final class DriveFinderController {
                     cfg.enabledTeamDrives.removeAll { $0.spaceURI == drive.spaceURI }
                 }
             }
-            DriveDistributedSignals.post(DriveDistributedSignals.configDidChange, domainID: id)
+            signalLedger.record(.configDidChange, scope: .domain(id))
             await refresh()
         } catch {
             lastError = DriveBrowser.describe(error)
@@ -497,7 +521,7 @@ final class DriveFinderController {
             config = try await configStore.updateConfig { cfg in
                 cfg.backgroundSyncEnabled = enabled
             }
-            DriveDistributedSignals.post(DriveDistributedSignals.configDidChange)
+            signalLedger.record(.configDidChange, scope: .global)
             await refresh()
         } catch {
             lastError = "Could not update background sync helper: \(error.localizedDescription)"
@@ -551,9 +575,9 @@ final class DriveFinderController {
                 statuses[id] = existing
             }
         }
-        DriveDistributedSignals.post(DriveDistributedSignals.configDidChange)
+        signalLedger.record(.configDidChange, scope: .global)
         if !paused {
-            DriveDistributedSignals.post(DriveDistributedSignals.syncRequested)
+            signalLedger.record(.syncRequested, scope: .global)
         }
         await refresh()
     }
@@ -587,9 +611,9 @@ final class DriveFinderController {
             statuses[id] = existing
         }
 
-        DriveDistributedSignals.post(DriveDistributedSignals.configDidChange, domainID: id)
+        signalLedger.record(.configDidChange, scope: .domain(id))
         if !paused && !config.syncPaused {
-            DriveDistributedSignals.post(DriveDistributedSignals.syncRequested, domainID: id)
+            signalLedger.record(.syncRequested, scope: .domain(id))
         }
         await refresh()
     }
@@ -614,7 +638,7 @@ final class DriveFinderController {
         let clamped = min(max(seconds, 15), 3600)
         config.pollIntervalSeconds = clamped
         persistConfig { $0.pollIntervalSeconds = clamped }
-        DriveDistributedSignals.post(DriveDistributedSignals.configDidChange)
+        signalLedger.record(.configDidChange, scope: .global)
     }
 
     private func persistConfig(_ mutate: @escaping @Sendable (inout DriveFinderConfig) -> Void) {
@@ -655,7 +679,8 @@ final class DriveFinderController {
     func syncNow(account: AccountStore.Account?) async {
         guard !isDisabled else { return }
         let id = domainID(for: account?.id)
-        DriveDistributedSignals.post(DriveDistributedSignals.syncRequested, domainID: id)
+        let ledger = signalLedger
+        ledger.record(.syncRequested, scope: .domain(id))
         if let account {
             busyDomainIDs.insert(id)
             defer { busyDomainIDs.remove(id) }
@@ -678,7 +703,7 @@ final class DriveFinderController {
                     onNotifyChange: { [weak self] changedID, _ in
                         Task { @MainActor [weak self] in
                             self?.notifyLocalChange(accountID: account.id)
-                            DriveDistributedSignals.post(DriveDistributedSignals.driveDidChange, domainID: changedID)
+                            ledger.record(.driveDidChange, scope: .domain(changedID))
                         }
                     }
                 )
@@ -696,7 +721,8 @@ final class DriveFinderController {
     func syncNow(teamDrive: TeamDriveMetadata, account: AccountStore.Account) async {
         guard !isDisabled else { return }
         let id = domainID(forTeamSpaceURI: teamDrive.spaceURI)
-        DriveDistributedSignals.post(DriveDistributedSignals.syncRequested, domainID: id)
+        let ledger = signalLedger
+        ledger.record(.syncRequested, scope: .domain(id))
         busyDomainIDs.insert(id)
         defer { busyDomainIDs.remove(id) }
         let replica = library.replica(forTeamSpaceURI: teamDrive.spaceURI)
@@ -725,7 +751,7 @@ final class DriveFinderController {
                 onNotifyChange: { [weak self] changedID, _ in
                     Task { @MainActor [weak self] in
                         self?.notifyLocalChange(teamSpaceURI: teamDrive.spaceURI)
-                        DriveDistributedSignals.post(DriveDistributedSignals.driveDidChange, domainID: changedID)
+                        ledger.record(.driveDidChange, scope: .domain(changedID))
                     }
                 }
             )
@@ -739,7 +765,7 @@ final class DriveFinderController {
 
     func syncAllNow(accounts: [AccountStore.Account]) async {
         guard !isDisabled else { return }
-        DriveDistributedSignals.post(DriveDistributedSignals.syncRequested)
+        signalLedger.record(.syncRequested, scope: .global)
         for account in accounts where config.enabledAccountDIDs.contains(account.id) && !config.pausedAccountDIDs.contains(account.id) {
             await syncNow(account: account)
         }
@@ -763,26 +789,28 @@ final class DriveFinderController {
     func notifyLocalChange(accountID: String?) {
         guard !isDisabled else { return }
         let id = domainID(for: accountID)
+        let ledger = signalLedger
         Task {
             if let domains = try? await NSFileProviderManager.domains(),
                let domain = domains.first(where: { $0.identifier.rawValue == id }),
                let manager = NSFileProviderManager(for: domain) {
                 try? await manager.signalEnumerator(for: .workingSet)
             }
-            DriveDistributedSignals.post(DriveDistributedSignals.driveDidChange, domainID: id)
+            ledger.record(.driveDidChange, scope: .domain(id))
         }
     }
 
     func notifyLocalChange(teamSpaceURI spaceURI: String) {
         guard !isDisabled else { return }
         let id = domainID(forTeamSpaceURI: spaceURI)
+        let ledger = signalLedger
         Task {
             if let domains = try? await NSFileProviderManager.domains(),
                let domain = domains.first(where: { $0.identifier.rawValue == id }),
                let manager = NSFileProviderManager(for: domain) {
                 try? await manager.signalEnumerator(for: .workingSet)
             }
-            DriveDistributedSignals.post(DriveDistributedSignals.driveDidChange, domainID: id)
+            ledger.record(.driveDidChange, scope: .domain(id))
         }
     }
 
@@ -803,7 +831,7 @@ final class DriveFinderController {
             cfg.accountHandles.removeValue(forKey: did)
             cfg.enabledTeamDrives.removeAll { $0.accountDID == did }
         }) ?? config
-        DriveDistributedSignals.post(DriveDistributedSignals.configDidChange, domainID: id)
+        signalLedger.record(.configDidChange, scope: .domain(id))
         await refresh()
     }
 
@@ -816,7 +844,7 @@ final class DriveFinderController {
             try? await manager.signalErrorResolved(NSFileProviderError(.notAuthenticated))
             try? await manager.signalEnumerator(for: .workingSet)
         }
-        DriveDistributedSignals.post(DriveDistributedSignals.authResolved, domainID: id)
+        signalLedger.record(.authResolved, scope: .domain(id))
         for team in config.enabledTeamDrives where team.accountDID == did {
             await handleVaultUnlocked(teamSpaceURI: team.spaceURI)
         }
@@ -836,7 +864,7 @@ final class DriveFinderController {
             try? await manager.signalErrorResolved(NSFileProviderError(.notAuthenticated))
             try? await manager.signalEnumerator(for: .workingSet)
         }
-        DriveDistributedSignals.post(DriveDistributedSignals.authResolved, domainID: id)
+        signalLedger.record(.authResolved, scope: .domain(id))
         await refresh()
     }
 
@@ -877,7 +905,7 @@ final class DriveFinderController {
                 }
             }
         }
-        DriveDistributedSignals.post(DriveDistributedSignals.driveDidChange, domainID: id)
+        signalLedger.record(.driveDidChange, scope: .domain(id))
         await refresh()
     }
 
@@ -917,7 +945,7 @@ final class DriveFinderController {
                 }
             }
         }
-        DriveDistributedSignals.post(DriveDistributedSignals.driveDidChange, domainID: id)
+        signalLedger.record(.driveDidChange, scope: .domain(id))
         await refresh()
     }
 

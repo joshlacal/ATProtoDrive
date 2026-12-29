@@ -588,8 +588,7 @@ public struct BackupsView: View {
         let subtitle = knownHandle.map { "@\($0)" } ?? targetDID
 
         let work: @Sendable (@escaping @Sendable (Int64, Int64?) -> Void) async throws -> URL? = { progress in
-            let resolver = DIDDocumentPDSResolver()
-            let resolved = try await resolver.resolvePDS(for: targetDID)
+            let resolved = try await DIDDocumentPDSResolver.shared.resolvePDS(for: targetDID)
             let summary = try await store.createPublicBackup(
                 did: resolved.did,
                 handle: (knownHandle?.isEmpty == false) ? knownHandle : resolved.declaredHandle,
@@ -726,6 +725,8 @@ private struct SpaceBackupPickerSheet: View {
                 )
                 .frame(maxWidth: .infinity, minHeight: 160)
             } else {
+                Divider()
+
                 Form {
                     Picker("Space", selection: $selectedSpaceID) {
                         ForEach(spaceModel.spaces) { space in
@@ -766,11 +767,14 @@ private struct SpaceBackupPickerSheet: View {
                         if let detailError = detailModel.error {
                             Label(detailError, systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(DriveTheme.conflictAmber)
                         }
                     }
                 }
-                .formStyle(.grouped)
+                .formStyle(.columns)
+
+                Spacer(minLength: 0)
+                Divider()
             }
 
             HStack {
