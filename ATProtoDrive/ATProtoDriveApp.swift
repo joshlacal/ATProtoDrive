@@ -155,44 +155,7 @@ enum DriveDeepLinkResolver {
     }
 
     static func parseShareLinkURL(_ url: URL) -> SpaceRef? {
-        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              DriveDeepLinkRoute.isSupportedScheme(components.scheme)
-        else {
-            return nil
-        }
-
-        let lowerHost = (components.host ?? "").lowercased()
-        let path = components.path
-
-        if lowerHost.isEmpty && path == DriveOAuthConfiguration.callbackPath {
-            return nil
-        }
-
-        let isShareRoute = (lowerHost == "share") || (lowerHost.isEmpty && path.lowercased() == "/share")
-        guard isShareRoute else { return nil }
-
-        if let rawURI = components.queryItems?.first(where: { $0.name == "uri" })?.value {
-            let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty,
-                  let ref = try? SpaceRef(uriString: LegacySpaceURI.normalized(trimmed)),
-                  ref.spaceType == SpaceDriveStorage.shareType
-            else {
-                return nil
-            }
-            return ref
-        }
-
-        if lowerHost == "share" {
-            let segments = path.split(separator: "/").map(String.init)
-            if segments.count == 2,
-               DID.isValidDID(segments[0]),
-               !segments[1].isEmpty,
-               let ref = try? SpaceRef(spaceDID: segments[0], spaceType: SpaceDriveStorage.shareType, skey: segments[1]) {
-                return ref
-            }
-        }
-
-        return nil
+        DriveShareLink.parse(url)
     }
 }
 

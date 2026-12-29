@@ -132,7 +132,63 @@ public struct ContentBrowserView: View {
     @State private var spacesRefreshToken: Int = 0
     @State private var overviewRefreshToken: Int = 0
     @State private var privateStateRefreshToken: Int = 0
-    @State private var backupsRefreshToken: Int = 0
+    @State private var backupsRefreshToken = 0
+
+    private var recoveryHubTabBinding: Binding<RecoveryHubTab> {
+        Binding(
+            get: {
+                switch session.recoverySection {
+                case .encryptedArchives: .encryptedArchives
+                case .repositorySnapshots: .repositorySnapshots
+                }
+            },
+            set: { newTab in
+                switch newTab {
+                case .encryptedArchives: session.recoverySection = .encryptedArchives
+                case .repositorySnapshots: session.recoverySection = .repositorySnapshots
+                }
+            }
+        )
+    }
+
+    private var activityAccountScopeBinding: Binding<ActivityAccountScope> {
+        Binding(
+            get: {
+                switch session.activityAccountFilter {
+                case .allAccounts: .allAccounts
+                case .localOnly: .localOnly
+                case .account(let did): .account(did)
+                }
+            },
+            set: { newScope in
+                switch newScope {
+                case .allAccounts: session.activityAccountFilter = .allAccounts
+                case .localOnly: session.activityAccountFilter = .localOnly
+                case .account(let did): session.activityAccountFilter = .account(did)
+                }
+            }
+        )
+    }
+
+    private func registerBackupTransfer(
+        title: String,
+        subtitle: String?,
+        accountDIDs: Set<String>,
+        work: @escaping @Sendable (@escaping @Sendable (Int64, Int64?) -> Void) async throws -> URL?
+    ) {
+        let queue = activeTransferQueue
+        queue.enqueueAndRun(
+            kind: .backupExport,
+            title: title,
+            subtitle: subtitle,
+            requiredAccountDIDs: accountDIDs
+        ) { report in
+            report(.running, 0, nil)
+            return try await work { completed, total in
+                report(.running, completed, total)
+            }
+        }
+    }
     @State private var serverAccountRefreshToken: Int = 0
 
     private var activeTransferQueue: TransferQueue {
@@ -290,16 +346,23 @@ public struct ContentBrowserView: View {
                             library: driveLibrary,
                             store: activeBackupStore,
                             queue: activeTransferQueue,
-                            session: session
+                            session: session,
+                            onRegisterTransfer: registerBackupTransfer,
+                            refreshToken: backupsRefreshToken,
+                            tab: recoveryHubTabBinding,
+                            accountDID: $session.recoveryAccountDID
                         )
                         .onAppear {
                             session.selectSource(.account(did: did, destination: .backups))
                         }
                     case .activity:
-                        ActivityView(transferQueue: activeTransferQueue)
-                            .onAppear {
-                                session.selectSource(.account(did: did, destination: .activity))
-                            }
+                        ActivityView(
+                            transferQueue: activeTransferQueue,
+                            accountScope: activityAccountScopeBinding
+                        )
+                        .onAppear {
+                            session.selectSource(.account(did: did, destination: .activity))
+                        }
                     case .serverAndAccount:
                         if accountStore.account(for: did) == nil,
                            let disconnected = accountStore.disconnectedAccount(for: did) {
@@ -337,9 +400,21 @@ public struct ContentBrowserView: View {
                         DriveWorkspace(session: session, refreshToken: session.driveRefreshToken, storage: driveLibrary.disk,
                                        library: driveLibrary, queue: activeTransferQueue)
                     case .recovery:
-                        DriveRecoveryView(library: driveLibrary, store: activeBackupStore, queue: activeTransferQueue, session: session)
+                        DriveRecoveryView(
+                            library: driveLibrary,
+                            store: activeBackupStore,
+                            queue: activeTransferQueue,
+                            session: session,
+                            onRegisterTransfer: registerBackupTransfer,
+                            refreshToken: backupsRefreshToken,
+                            tab: recoveryHubTabBinding,
+                            accountDID: $session.recoveryAccountDID
+                        )
                     case .localActivity:
-                        ActivityView(transferQueue: activeTransferQueue)
+                        ActivityView(
+                            transferQueue: activeTransferQueue,
+                            accountScope: activityAccountScopeBinding
+                        )
                     case .openPublicRepository:
                         Color.clear
                             .onAppear {
