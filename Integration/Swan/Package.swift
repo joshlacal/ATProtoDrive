@@ -19,7 +19,6 @@ let package = Package(
         .testTarget(
             name: "DriveSwanTests",
             dependencies: [
-                .product(name: "SwanTestSupport", package: "Swan"),
                 .product(name: "SwanHTTP", package: "Swan"),
                 .product(name: "SwanCore", package: "Swan"),
                 .product(name: "SwanSQLite", package: "Swan"),

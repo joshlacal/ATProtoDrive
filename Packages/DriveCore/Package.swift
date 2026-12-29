@@ -1,4 +1,4 @@
-// swift-tools-version: 6.1
+// swift-tools-version: 6.0
 import PackageDescription
 
 let package = Package(
@@ -9,14 +9,17 @@ let package = Package(
         .library(name: "DriveCoreTestFixtures", targets: ["DriveCoreTestFixtures"]),
     ],
     dependencies: [
-        .package(path: "../../DriveLabyrinth"),
         .package(path: "../../../Petrel"),
     ],
     targets: [
+        .systemLibrary(
+            name: "CDriveLabyrinth",
+            path: "Sources/CDriveLabyrinth"
+        ),
         .target(
             name: "DriveCore",
             dependencies: [
-                .product(name: "DriveLabyrinth", package: "DriveLabyrinth"),
+                "CDriveLabyrinth",
                 .product(name: "Petrel", package: "Petrel"),
                 .product(name: "PetrelGroups", package: "Petrel"),
             ]

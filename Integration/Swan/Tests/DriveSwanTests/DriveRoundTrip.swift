@@ -14,7 +14,6 @@ import SwanOAuth
 import SwanSQLite
 import SwanSpaces
 import SwanStorage
-import SwanTestSupport
 import XCTest
 
 final class DriveRoundTripTests: XCTestCase, @unchecked Sendable {
