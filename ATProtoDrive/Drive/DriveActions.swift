@@ -62,6 +62,10 @@ extension DriveWorkspace {
             Button("New Folder…", systemImage: "folder.badge.plus") { model.dialog = .newFolder }
             Button("New Text Document…", systemImage: "doc.badge.plus") { model.requestNewTextDocument() }
             Button(model.account == nil ? "Import…" : "Upload…", systemImage: "arrow.up.doc") { chooseFiles() }
+            if model.canPasteFromPasteboard() {
+                Divider()
+                Button("Paste", systemImage: "doc.on.clipboard") { model.pasteFromPasteboard() }
+            }
         }
     }
 
@@ -152,6 +156,10 @@ extension DriveWorkspace {
                     Button("New Folder with Selection…", systemImage: "folder.badge.plus") { model.prepareGroup(ids) }
                 }
                 Button("Move to…", systemImage: "folder") { model.selection = ids; model.movePopoverPresented = true }
+                Button("Copy", systemImage: "doc.on.doc") { model.selection = ids; model.copySelectionToPasteboard() }
+                if model.canAdd && model.canPasteFromPasteboard() {
+                    Button("Paste", systemImage: "doc.on.clipboard") { model.pasteFromPasteboard() }
+                }
                 Button("Duplicate", systemImage: "plus.square.on.square") { model.selection = ids; model.duplicate() }
                 Divider()
                 Button("Move to Trash", systemImage: "trash", role: .destructive) {

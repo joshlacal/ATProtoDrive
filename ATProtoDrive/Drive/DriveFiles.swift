@@ -401,4 +401,85 @@ enum DriveFiles {
         try manager.moveItem(at: ready, to: output)
         return output
     }
+
+    /// Streams a single root file or folder to the exact destination URL requested by an
+    /// `NSFilePromiseProvider`, staging verified blocks in a private sibling directory first.
+    static func exportPromise(
+        _ subset: DriveCatalog,
+        from storage: any DriveReadable,
+        to destinationURL: URL,
+        maximumExpandedBytes: Int64 = DriveFormat.maximumExpandedBytes,
+        expansionBaselineBytes: Int64 = DriveFormat.expansionBaselineBytes,
+        maximumExpansionFactor: Int64 = DriveFormat.maximumExpansionFactor,
+        freeSpaceHeadroomBytes: Int64 = DriveFormat.exportFreeSpaceHeadroomBytes,
+        availableSpace: @Sendable (URL) throws -> Int64 = availableVolumeCapacity(at:),
+        maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
+        progress: DriveProgress = { _, _ in }
+    ) async throws {
+        let directory = destinationURL.deletingLastPathComponent()
+        let access = directory.startAccessingSecurityScopedResource()
+        defer { if access { directory.stopAccessingSecurityScopedResource() } }
+        try subset.validate()
+        let roots = subset.items.values.filter { $0.parent == nil }
+        guard roots.count == 1 else { throw DriveError.noSelection }
+        let budget = try subset.validateExpansion(
+            maximumExpandedBytes: maximumExpandedBytes,
+            expansionBaselineBytes: expansionBaselineBytes,
+            maximumExpansionFactor: maximumExpansionFactor
+        )
+        let (requiredSpace, spaceOverflow) = budget.expandedBytes.addingReportingOverflow(freeSpaceHeadroomBytes)
+        guard !spaceOverflow else { throw DriveError.expansionLimitExceeded }
+        let available = try availableSpace(directory)
+        guard available >= requiredSpace else {
+            throw DriveError.insufficientDiskSpace(required: requiredSpace, available: available)
+        }
+        let manager = FileManager.default
+        let stage = directory.appendingPathComponent(".ATProtoDrive-promise-\(UUID().uuidString)", isDirectory: true)
+        try manager.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: stage) }
+        var paths: [UUID: URL] = [:]
+        let total = budget.expandedBytes
+        var done: Int64 = 0
+        let ordered = subset.items.values.map { ($0, subset.ancestors(of: $0).count) }.sorted { $0.1 < $1.1 }
+        for (item, _) in ordered {
+            try Task.checkCancellation()
+            guard !subset.isTrashed(item) else { throw DriveError.invalidData }
+            let url = (item.parent.flatMap { paths[$0] } ?? stage).appendingPathComponent(item.name, isDirectory: item.isFolder)
+            paths[item.id] = url
+            if item.isFolder {
+                try manager.createDirectory(at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            } else if let version = item.current {
+                let fd = open(url.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+                guard fd >= 0 else { throw DriveError.cannotWrite }
+                let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                defer { try? file.close() }
+                let parts = try await storage.parts(of: version)
+                try await DriveBlockRunner.forEachOrdered(
+                    parts,
+                    maxConcurrency: maxConcurrency,
+                    operation: { _, block in
+                        try await storage.verified(block)
+                    },
+                    consume: { _, data in
+                        let (nextDone, overflow) = done.addingReportingOverflow(Int64(data.count))
+                        guard !overflow, nextDone <= budget.expandedBytes, nextDone <= maximumExpandedBytes else {
+                            throw DriveError.expansionLimitExceeded
+                        }
+                        try file.write(contentsOf: data)
+                        done = nextDone
+                        progress(done, total)
+                    }
+                )
+                try file.close()
+            }
+        }
+        try Task.checkCancellation()
+        for (item, _) in ordered.reversed() {
+            try Task.checkCancellation()
+            guard let outputURL = paths[item.id] else { throw DriveError.invalidLocation }
+            try manager.setAttributes([.modificationDate: item.current?.date ?? item.modified], ofItemAtPath: outputURL.path)
+        }
+        guard let ready = paths[roots[0].id] else { throw DriveError.invalidLocation }
+        try manager.moveItem(at: ready, to: destinationURL)
+    }
 }

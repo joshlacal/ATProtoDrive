@@ -157,11 +157,11 @@ struct DriveDialogView: View {
                     default: EmptyView()
                     }
                     if let error = model.problem { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-                    if let busy = model.busy { ProgressView(busy).controlSize(.small) }
+                    if let busy = model.modalBusy ?? model.activeMutationLabel { ProgressView(busy).controlSize(.small) }
                 }
                 .padding(24)
-                .disabled(model.busy != nil)
-                .interactiveDismissDisabled(model.busy != nil)
+                .disabled(model.hasModalOperation || model.activeMutationLabel != nil)
+                .interactiveDismissDisabled(model.hasModalOperation || model.activeMutationLabel != nil)
             }
         }
     }
@@ -249,10 +249,7 @@ struct DriveDialogView: View {
                     if let item {
                         model.rename(item.id, to: name)
                     } else {
-                        let folder = model.query.folder, newName = name
-                        model.update("Creating folder", reveal: .added) { catalog in
-                            try [catalog.createFolder(named: newName, parent: folder)]
-                        }
+                        model.createFolder(named: name, in: model.query.folder)
                     }
                 }
                 .keyboardShortcut(.defaultAction)
