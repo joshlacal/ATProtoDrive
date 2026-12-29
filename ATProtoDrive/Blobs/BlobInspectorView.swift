@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
@@ -134,6 +135,7 @@ public struct BlobInspectorView: View {
     @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
 
     @State private var previewID: UUID?
+    @State private var previewTask: Task<Void, Never>?
     private var isLoadingPreview: Bool {
         guard let previewID else { return false }
         return session == nil || session?.publicFilePreview.pendingInspector == previewID
@@ -536,11 +538,13 @@ public struct BlobInspectorView: View {
         errorMessage = nil
         statusMessage = nil
 
-        Task {
+        previewTask?.cancel()
+        previewTask = Task {
             defer {
                 session?.finishInspectorCheck(check, in: inventory)
                 if inspectionID == request, previewID == id {
                     previewID = nil
+                    previewTask = nil
                 }
             }
             do {
@@ -550,8 +554,16 @@ public struct BlobInspectorView: View {
                 )
                 guard inspectionID == request, previewID == id, isLoadingPreview else { return }
                 let effectiveMIME = result.contentType ?? mimeType
-                let loadedImage = BlobPayloadService.isInlinePreviewableImage(mimeType: effectiveMIME)
-                    ? NSImage(contentsOf: result.fileURL) : nil
+                let loadedImage: NSImage?
+                if BlobPayloadService.isInlinePreviewableImage(mimeType: effectiveMIME) {
+                    let decoded = await Self.decodeInlinePreviewImage(from: result.fileURL)
+                    guard inspectionID == request, previewID == id, isLoadingPreview else { return }
+                    loadedImage = decoded.map {
+                        NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height))
+                    }
+                } else {
+                    loadedImage = nil
+                }
                 if let session, let inventory {
                     guard session.publicFilePreview.finish(
                         id, file: result.fileURL, in: session, store: inventory, inline: loadedImage != nil
@@ -577,6 +589,39 @@ public struct BlobInspectorView: View {
                     verifiedState = .failed(reason: message)
                 }
             }
+        }
+    }
+
+    static let inlinePreviewMaxPixelSize = 1024
+
+    nonisolated static func decodeInlinePreviewImage(
+        from fileURL: URL,
+        maxPixelSize: Int = inlinePreviewMaxPixelSize
+    ) async -> CGImage? {
+        guard !Task.isCancelled else { return nil }
+        let decodeTask = Task.detached(priority: .userInitiated) { () -> CGImage? in
+            guard !Task.isCancelled else { return nil }
+            let options = [kCGImageSourceShouldCache: false] as CFDictionary
+            guard let source = CGImageSourceCreateWithURL(fileURL as CFURL, options) else { return nil }
+            let parameters = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true
+            ] as [CFString: Any] as CFDictionary
+            if let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, parameters) {
+                return Task.isCancelled ? nil : thumbnail
+            }
+            let fallbackOptions = [kCGImageSourceShouldCacheImmediately: true] as CFDictionary
+            guard let fullImage = CGImageSourceCreateImageAtIndex(source, 0, fallbackOptions) else {
+                return nil
+            }
+            return Task.isCancelled ? nil : fullImage
+        }
+        return await withTaskCancellationHandler {
+            await decodeTask.value
+        } onCancel: {
+            decodeTask.cancel()
         }
     }
 
@@ -664,6 +709,8 @@ public struct BlobInspectorView: View {
 
     private func resetTransientState() {
         inspectionID = UUID()
+        previewTask?.cancel()
+        previewTask = nil
         if let previewID, session?.publicFilePreview.pendingInspector == previewID {
             session?.publicFilePreview.dismissInspector()
         }

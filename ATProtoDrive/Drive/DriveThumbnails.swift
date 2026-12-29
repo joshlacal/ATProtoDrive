@@ -3,21 +3,107 @@ import Foundation
 import ImageIO
 import SwiftUI
 
+/// Bounded, cancellation-aware async slot limiter used to cap concurrent fetches
+/// and CPU-intensive ImageIO decodes without blocking cache actors.
+actor ThumbnailSlotLimiter {
+    private let limit: Int
+    private var active = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    init(limit: Int) {
+        self.limit = max(1, limit)
+    }
+
+    /// Acquires a slot, returning `true` if acquired or `false` if cancelled while waiting.
+    func acquire() async -> Bool {
+        if Task.isCancelled { return false }
+        if active < limit {
+            active += 1
+            return true
+        }
+
+        let waiterID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if active < limit {
+                    active += 1
+                    continuation.resume(returning: true)
+                    return
+                }
+                waiters.append((id: waiterID, continuation: continuation))
+            }
+        } onCancel: {
+            Task {
+                await self.cancelWaiter(id: waiterID)
+            }
+        }
+    }
+
+    /// Releases a held slot, handing it directly to the next queued waiter if present.
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume(returning: true)
+            return
+        }
+        active = max(0, active - 1)
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let index = waiters.firstIndex(where: { $0.id == id }) {
+            let waiter = waiters.remove(at: index)
+            waiter.continuation.resume(returning: false)
+        }
+    }
+}
+
 /// Bounded, memory-only thumbnails belong to a single Drive window. Scrolling
 /// through a remote directory never fetches the file payloads automatically.
 actor DriveThumbnails {
+    typealias ThumbnailDecoder = @Sendable (Data, Int) -> CGImage?
+
     private static let maximumBytes = 16 * 1024 * 1024
     private static let maximumSide = 320
+    static let defaultMaxConcurrentDecodes = max(2, min(ProcessInfo.processInfo.activeProcessorCount, 4))
     private static let formats: Set<String> = ["avif", "gif", "heic", "heif", "jpeg", "jpg", "png", "tif", "tiff", "webp"]
-    private let cache = NSCache<NSString, CGImage>()
 
-    init() {
+    private struct InFlightEntry {
+        let id: UUID
+        let task: Task<Void, Never>
+        var waiters: [UUID: CheckedContinuation<CGImage?, Error>] = [:]
+    }
+
+    private let cache = NSCache<NSString, CGImage>()
+    private let decodeLimiter: ThumbnailSlotLimiter
+    private let decode: ThumbnailDecoder
+    private var inFlight: [UUID: InFlightEntry] = [:]
+    private var generation: UInt64 = 0
+
+    init(
+        maxConcurrentDecodes: Int = DriveThumbnails.defaultMaxConcurrentDecodes,
+        decoder: @escaping ThumbnailDecoder = DriveThumbnails.decodeThumbnail(from:maxPixelSize:)
+    ) {
+        self.decodeLimiter = ThumbnailSlotLimiter(limit: maxConcurrentDecodes)
+        self.decode = decoder
         cache.totalCostLimit = 24 * 1024 * 1024
         cache.countLimit = 160
     }
 
     func clear() {
+        generation &+= 1
         cache.removeAllObjects()
+        let entries = Array(inFlight.values)
+        inFlight.removeAll()
+        for entry in entries {
+            entry.task.cancel()
+            for continuation in entry.waiters.values {
+                continuation.resume(throwing: CancellationError())
+            }
+        }
     }
 
     func hasCachedImage(for item: DriveItem) -> Bool {
@@ -44,19 +130,113 @@ actor DriveThumbnails {
         try Task.checkCancellation()
         let key = version.id.uuidString as NSString
         if let hit = cache.object(forKey: key) { return hit }
-        let data = try await DriveFiles.read(version, from: storage, maximum: Self.maximumBytes)
-        try Task.checkCancellation()
+
+        let versionID = version.id
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CGImage?, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if let hit = cache.object(forKey: key) {
+                    continuation.resume(returning: hit)
+                    return
+                }
+                if inFlight[versionID] == nil {
+                    inFlight[versionID] = startInFlight(version: version, from: storage)
+                }
+                inFlight[versionID]?.waiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task {
+                await self.cancelWaiter(versionID: versionID, waiterID: waiterID)
+            }
+        }
+    }
+
+    private func startInFlight(version: DriveVersion, from storage: any DriveReadable) -> InFlightEntry {
+        let versionID = version.id
+        let entryID = UUID()
+        let startGeneration = generation
+        let decodeLimiter = self.decodeLimiter
+        let decode = self.decode
+
+        let workTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let result: Result<CGImage?, Error>
+            do {
+                let data = try await DriveFiles.read(version, from: storage, maximum: Self.maximumBytes)
+                try Task.checkCancellation()
+                guard await decodeLimiter.acquire() else {
+                    throw CancellationError()
+                }
+                let preview: CGImage?
+                if Task.isCancelled {
+                    await decodeLimiter.release()
+                    throw CancellationError()
+                }
+                preview = decode(data, Self.maximumSide)
+                await decodeLimiter.release()
+                try Task.checkCancellation()
+                result = .success(preview)
+            } catch {
+                result = .failure(error)
+            }
+
+            await self?.completeInFlight(
+                versionID: versionID,
+                entryID: entryID,
+                generation: startGeneration,
+                result: result
+            )
+        }
+
+        return InFlightEntry(id: entryID, task: workTask)
+    }
+
+    private func cancelWaiter(versionID: UUID, waiterID: UUID) {
+        guard var entry = inFlight[versionID],
+              let continuation = entry.waiters.removeValue(forKey: waiterID) else {
+            return
+        }
+        continuation.resume(throwing: CancellationError())
+        if entry.waiters.isEmpty {
+            inFlight.removeValue(forKey: versionID)
+            entry.task.cancel()
+        } else {
+            inFlight[versionID] = entry
+        }
+    }
+
+    private func completeInFlight(
+        versionID: UUID,
+        entryID: UUID,
+        generation: UInt64,
+        result: Result<CGImage?, Error>
+    ) {
+        guard let entry = inFlight[versionID], entry.id == entryID else {
+            return
+        }
+        inFlight.removeValue(forKey: versionID)
+        if generation == self.generation, case .success(let image?) = result {
+            cache.setObject(image, forKey: versionID.uuidString as NSString, cost: image.bytesPerRow * image.height)
+        }
+        for continuation in entry.waiters.values {
+            continuation.resume(with: result)
+        }
+    }
+
+    nonisolated static func decodeThumbnail(from data: Data, maxPixelSize: Int = maximumSide) -> CGImage? {
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, options) else { return nil }
         let parameters = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: Self.maximumSide,
-            kCGImageSourceCreateThumbnailWithTransform: true
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
         ] as [CFString: Any] as CFDictionary
         guard let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, parameters),
-              max(preview.width, preview.height) <= Self.maximumSide else { return nil }
-        try Task.checkCancellation()
-        cache.setObject(preview, forKey: key, cost: preview.bytesPerRow * preview.height)
+              max(preview.width, preview.height) <= maxPixelSize else { return nil }
         return preview
     }
 }

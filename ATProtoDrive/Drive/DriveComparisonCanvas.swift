@@ -1523,17 +1523,41 @@ private struct SideBySideDiffPane: View {
             }
         }
 
-        var leftImage: CGImage?
-        var rightImage: CGImage?
-        if let version = target.leftVersion, let readable = target.leftReadable,
-           DriveThumbnails.supports(version: version, fileExtension: target.fileExtension) {
-            leftImage = try? await model.thumbnails.image(version: version, fileExtension: target.fileExtension, from: readable)
-        }
-        if let version = target.rightVersion, let readable = target.rightReadable,
-           DriveThumbnails.supports(version: version, fileExtension: target.fileExtension) {
-            rightImage = try? await model.thumbnails.image(version: version, fileExtension: target.fileExtension, from: readable)
-        }
+        let thumbnails = model.thumbnails
+        let fileExtension = target.fileExtension
+        let leftVersion = target.leftVersion
+        let leftReadable = target.leftReadable
+        let rightVersion = target.rightVersion
+        let rightReadable = target.rightReadable
+
+        async let leftImage = Self.loadThumbnail(
+            version: leftVersion,
+            fileExtension: fileExtension,
+            from: leftReadable,
+            using: thumbnails
+        )
+        async let rightImage = Self.loadThumbnail(
+            version: rightVersion,
+            fileExtension: fileExtension,
+            from: rightReadable,
+            using: thumbnails
+        )
+
+        let (resolvedLeft, resolvedRight) = await (leftImage, rightImage)
         guard !Task.isCancelled else { return }
-        state = .binary(leftImage: leftImage, rightImage: rightImage)
+        state = .binary(leftImage: resolvedLeft, rightImage: resolvedRight)
+    }
+
+    private nonisolated static func loadThumbnail(
+        version: DriveVersion?,
+        fileExtension: String,
+        from readable: (any DriveReadable)?,
+        using thumbnails: DriveThumbnails
+    ) async -> CGImage? {
+        guard let version, let readable,
+              DriveThumbnails.supports(version: version, fileExtension: fileExtension) else {
+            return nil
+        }
+        return try? await thumbnails.image(version: version, fileExtension: fileExtension, from: readable)
     }
 }

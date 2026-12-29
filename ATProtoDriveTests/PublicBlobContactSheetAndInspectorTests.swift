@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import PetrelCore
@@ -239,5 +240,281 @@ struct PublicBlobContactSheetAndInspectorTests {
         #expect(session.selectedSource == .account(did: repository.did, destination: .publicBlobs))
         #expect(session.primarySelection == .blob(BlobLocator(scope: repository.scope, cid: targetCID)))
         #expect(session.isInspectorPresented)
+    }
+
+    @Test("thumbnail cache cancels queued waiters before acquiring a fetch slot")
+    func thumbnailCacheCancelsQueuedWaiterBeforeAcquiringFetchSlot() async throws {
+        let png1 = try Self.makePNGData(width: 16, height: 16, fill: 40)
+        let png2 = try Self.makePNGData(width: 18, height: 18, fill: 120)
+        let png3 = try Self.makePNGData(width: 20, height: 20, fill: 200)
+        let cid1 = CID.fromBlob(png1).string
+        let cid2 = CID.fromBlob(png2).string
+        let cid3 = CID.fromBlob(png3).string
+
+        let transport = GatedPublicBlobTransport(
+            payloads: [cid1: png1, cid2: png2, cid3: png3],
+            gatedCIDs: [cid1]
+        )
+        let service = BlobPayloadService { url, _ in
+            try await transport.fetch(url: url)
+        }
+        let cache = PublicBlobThumbnailCache(maxConcurrentFetches: 1)
+
+        let blob1 = Self.makeBlob(locator: .fixturePublic(cid: cid1), mimeType: "image/png", declaredSize: png1.count)
+        let blob2 = Self.makeBlob(locator: .fixturePublic(cid: cid2), mimeType: "image/png", declaredSize: png2.count)
+        let blob3 = Self.makeBlob(locator: .fixturePublic(cid: cid3), mimeType: "image/png", declaredSize: png3.count)
+
+        let task1 = Task { await cache.thumbnail(for: blob1, using: service) }
+        await transport.waitForStart(cid: cid1)
+
+        // Queued behind blob1 on the single fetch slot.
+        let task2 = Task { await cache.thumbnail(for: blob2, using: service) }
+        try await Task.sleep(for: .milliseconds(25))
+        task2.cancel()
+        #expect(await task2.value == nil)
+
+        // Visible blob3 queues and acquires the slot as soon as blob1 releases it.
+        let task3 = Task { await cache.thumbnail(for: blob3, using: service) }
+        try await Task.sleep(for: .milliseconds(20))
+
+        await transport.release(cid: cid1)
+
+        let image1 = await task1.value
+        let image3 = await task3.value
+        #expect(image1?.width == 16)
+        #expect(image3?.width == 20)
+
+        let started = await transport.startedCIDs
+        #expect(started.contains(cid1))
+        #expect(started.contains(cid3))
+        #expect(!started.contains(cid2))
+    }
+
+    @Test("thumbnail cache preserves in-flight fetch until last caller cancels, then cancels fetch")
+    func thumbnailCacheReferenceCountedCancellation() async throws {
+        let pngA = try Self.makePNGData(width: 24, height: 24, fill: 90)
+        let pngB = try Self.makePNGData(width: 28, height: 28, fill: 170)
+        let cidA = CID.fromBlob(pngA).string
+        let cidB = CID.fromBlob(pngB).string
+
+        let transport = GatedPublicBlobTransport(
+            payloads: [cidA: pngA, cidB: pngB],
+            gatedCIDs: [cidA, cidB]
+        )
+        let service = BlobPayloadService { url, _ in
+            try await transport.fetch(url: url)
+        }
+        let cache = PublicBlobThumbnailCache(maxConcurrentFetches: 2)
+
+        let blobA = Self.makeBlob(locator: .fixturePublic(cid: cidA), mimeType: "image/png", declaredSize: pngA.count)
+        let blobB = Self.makeBlob(locator: .fixturePublic(cid: cidB), mimeType: "image/png", declaredSize: pngB.count)
+
+        // Part 1: cancelling one of two callers keeps the shared fetch alive for the remaining caller.
+        let callerA1 = Task { await cache.thumbnail(for: blobA, using: service) }
+        await transport.waitForStart(cid: cidA)
+        let callerA2 = Task { await cache.thumbnail(for: blobA, using: service) }
+        try await Task.sleep(for: .milliseconds(25))
+
+        callerA1.cancel()
+        #expect(await callerA1.value == nil)
+        #expect(!(await transport.cancelledCIDs.contains(cidA)))
+
+        await transport.release(cid: cidA)
+        let imageA = await callerA2.value
+        #expect(imageA?.width == 24)
+        #expect(await transport.startedCIDs.filter { $0 == cidA }.count == 1)
+
+        // Part 2: cancelling the final caller cancels the underlying in-flight fetch.
+        let callerB1 = Task { await cache.thumbnail(for: blobB, using: service) }
+        await transport.waitForStart(cid: cidB)
+        let callerB2 = Task { await cache.thumbnail(for: blobB, using: service) }
+        try await Task.sleep(for: .milliseconds(25))
+
+        callerB1.cancel()
+        callerB2.cancel()
+
+        await transport.waitForCancellation(cid: cidB)
+        #expect(await callerB1.value == nil)
+        #expect(await callerB2.value == nil)
+        #expect(await transport.cancelledCIDs.contains(cidB))
+        #expect(await cache.cachedThumbnail(for: blobB.locator) == nil)
+    }
+
+    @Test("cachedThumbnail completes immediately without waiting behind an in-progress decode")
+    func cachedThumbnailDoesNotWaitBehindInProgressDecode() async throws {
+        let pngA = try Self.makePNGData(width: 20, height: 20, fill: 50)
+        let pngB = try Self.makePNGData(width: 30, height: 30, fill: 220)
+        let cidA = CID.fromBlob(pngA).string
+        let cidB = CID.fromBlob(pngB).string
+
+        let service = BlobPayloadService { url, _ in
+            let cid = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?
+                .first(where: { $0.name == "cid" })?
+                .value
+            if cid == cidA {
+                return BlobPayloadResponse(data: pngA, contentType: "image/png")
+            }
+            return BlobPayloadResponse(data: pngB, contentType: "image/png")
+        }
+
+        let decodeStarted = DispatchSemaphore(value: 0)
+        let allowFinish = DispatchSemaphore(value: 0)
+        let cache = PublicBlobThumbnailCache(decoder: { data, maxSide in
+            if data == pngB {
+                decodeStarted.signal()
+                _ = allowFinish.wait(timeout: .now() + .seconds(5))
+            }
+            return PublicBlobThumbnailCache.decodeThumbnail(from: data, maxPixelSize: maxSide)
+        })
+
+        let blobA = Self.makeBlob(locator: .fixturePublic(cid: cidA), mimeType: "image/png", declaredSize: pngA.count)
+        let blobB = Self.makeBlob(locator: .fixturePublic(cid: cidB), mimeType: "image/png", declaredSize: pngB.count)
+
+        #expect(await cache.thumbnail(for: blobA, using: service) != nil)
+
+        let slowTask = Task { await cache.thumbnail(for: blobB, using: service) }
+        let started = await Task.detached {
+            decodeStarted.wait(timeout: .now() + .seconds(5)) == .success
+        }.value
+        #expect(started)
+
+        // Must return immediately while blobB is still decoding off-actor.
+        let cachedA = await cache.cachedThumbnail(for: blobA.locator)
+        #expect(cachedA?.width == 20)
+
+        allowFinish.signal()
+        let imageB = await slowTask.value
+        #expect(imageB?.width == 30)
+    }
+
+    @Test("BlobInspectorView decodes inline preview images off MainActor and respects max pixel size")
+    @MainActor
+    func blobInspectorDecodesInlinePreviewOffMainActor() async throws {
+        let root = try FixtureRoot.make(prefix: "blob-inspector-decode")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let png = try Self.makePNGData(width: 600, height: 300, fill: 180)
+        let fileURL = root.appendingPathComponent("preview.png")
+        try png.write(to: fileURL)
+
+        let decoded = await BlobInspectorView.decodeInlinePreviewImage(from: fileURL, maxPixelSize: 200)
+        #expect(decoded?.width == 200)
+        #expect(decoded?.height == 100)
+
+        let cancelledTask = Task {
+            await BlobInspectorView.decodeInlinePreviewImage(from: fileURL, maxPixelSize: 200)
+        }
+        cancelledTask.cancel()
+        // A pre-cancelled or mid-flight cancelled decode cleanly returns nil or completes without crashing.
+        _ = await cancelledTask.value
+    }
+
+    private static func makePNGData(width: Int, height: Int, fill: UInt8) throws -> Data {
+        let rep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let pixels = try #require(rep.bitmapData)
+        pixels.update(repeating: fill, count: rep.bytesPerPlane)
+        return try #require(rep.representation(using: .png, properties: [:]))
+    }
+}
+
+private actor GatedPublicBlobTransport {
+    private let payloads: [String: Data]
+    private var gatedCIDs: Set<String>
+    private(set) var startedCIDs: [String] = []
+    private(set) var cancelledCIDs: Set<String> = []
+    private var startWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var cancelWaiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+    private var pendingFetches: [String: [UUID: CheckedContinuation<Void, Error>]] = [:]
+
+    init(payloads: [String: Data], gatedCIDs: Set<String>) {
+        self.payloads = payloads
+        self.gatedCIDs = gatedCIDs
+    }
+
+    func fetch(url: URL) async throws -> BlobPayloadResponse {
+        let cid = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first(where: { $0.name == "cid" })?
+            .value ?? ""
+
+        startedCIDs.append(cid)
+        if let waiters = startWaiters.removeValue(forKey: cid) {
+            for waiter in waiters { waiter.resume() }
+        }
+
+        if gatedCIDs.contains(cid) {
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    if Task.isCancelled {
+                        recordCancellation(cid: cid)
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    if !gatedCIDs.contains(cid) {
+                        continuation.resume()
+                        return
+                    }
+                    pendingFetches[cid, default: [:]][id] = continuation
+                }
+            } onCancel: {
+                Task { await self.cancelPendingFetch(cid: cid, id: id) }
+            }
+        }
+
+        try Task.checkCancellation()
+        guard let data = payloads[cid] else {
+            throw BlobPayloadError.blobNotFound(cid: cid)
+        }
+        return BlobPayloadResponse(data: data, contentType: "image/png")
+    }
+
+    func waitForStart(cid: String) async {
+        if startedCIDs.contains(cid) { return }
+        await withCheckedContinuation { continuation in
+            startWaiters[cid, default: []].append(continuation)
+        }
+    }
+
+    func waitForCancellation(cid: String) async {
+        if cancelledCIDs.contains(cid) { return }
+        await withCheckedContinuation { continuation in
+            cancelWaiters[cid, default: []].append(continuation)
+        }
+    }
+
+    func release(cid: String) {
+        gatedCIDs.remove(cid)
+        if let pending = pendingFetches.removeValue(forKey: cid) {
+            for continuation in pending.values {
+                continuation.resume()
+            }
+        }
+    }
+
+    private func cancelPendingFetch(cid: String, id: UUID) {
+        if let continuation = pendingFetches[cid]?.removeValue(forKey: id) {
+            recordCancellation(cid: cid)
+            continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func recordCancellation(cid: String) {
+        cancelledCIDs.insert(cid)
+        if let waiters = cancelWaiters.removeValue(forKey: cid) {
+            for waiter in waiters { waiter.resume() }
+        }
     }
 }

@@ -366,4 +366,214 @@ struct DriveLibraryTests {
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
     }
+
+    @Test func thumbnailsCoalesceConcurrentReadsAndKeepWorkAliveUntilLastCallerCancels() async throws {
+        let png = try Self.makePNGData(width: 120, height: 80, fill: 180)
+        let key = DriveFormat.digest(png)
+        let version = DriveVersion(size: Int64(png.count), blocks: [key])
+        let storage = GatedDriveReadable(blocks: [key: png], gated: true)
+        let loader = DriveThumbnails()
+
+        let first = Task {
+            try await loader.image(version: version, fileExtension: "png", from: storage)
+        }
+        await storage.waitForReadStart()
+
+        let second = Task {
+            try await loader.image(version: version, fileExtension: "png", from: storage)
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(await storage.readCount == 1)
+
+        first.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await first.value
+        }
+        #expect(await storage.cancelledReads == 0)
+
+        await storage.releaseAll()
+        let rendered = try await second.value
+        #expect(rendered?.width == 120)
+        #expect(rendered?.height == 80)
+        #expect(await storage.readCount == 1)
+    }
+
+    @Test func thumbnailsCancelUnderlyingReadWhenFinalCallerCancels() async throws {
+        let png = try Self.makePNGData(width: 96, height: 64, fill: 140)
+        let key = DriveFormat.digest(png)
+        let version = DriveVersion(size: Int64(png.count), blocks: [key])
+        let storage = GatedDriveReadable(blocks: [key: png], gated: true)
+        let loader = DriveThumbnails()
+
+        let first = Task {
+            try await loader.image(version: version, fileExtension: "png", from: storage)
+        }
+        await storage.waitForReadStart()
+
+        let second = Task {
+            try await loader.image(version: version, fileExtension: "png", from: storage)
+        }
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(await storage.readCount == 1)
+
+        first.cancel()
+        second.cancel()
+
+        await storage.waitForCancellation()
+        await #expect(throws: CancellationError.self) {
+            _ = try await first.value
+        }
+        await #expect(throws: CancellationError.self) {
+            _ = try await second.value
+        }
+        #expect(await storage.cancelledReads == 1)
+
+        // Subsequent request after full cancellation starts fresh and succeeds.
+        await storage.releaseAll()
+        let retry = try await loader.image(version: version, fileExtension: "png", from: storage)
+        #expect(retry?.width == 96)
+        #expect(retry?.height == 64)
+        #expect(await storage.readCount == 2)
+    }
+
+    @Test func hasCachedImageCompletesWithoutWaitingBehindInProgressDecode() async throws {
+        let pngA = try Self.makePNGData(width: 32, height: 32, fill: 64)
+        let pngB = try Self.makePNGData(width: 48, height: 48, fill: 210)
+        let keyA = DriveFormat.digest(pngA)
+        let keyB = DriveFormat.digest(pngB)
+        let versionA = DriveVersion(size: Int64(pngA.count), blocks: [keyA])
+        let versionB = DriveVersion(size: Int64(pngB.count), blocks: [keyB])
+        let itemA = DriveItem(parent: nil, name: "a.png", kind: .file, versions: [versionA])
+        let storage = GatedDriveReadable(blocks: [keyA: pngA, keyB: pngB], gated: false)
+
+        let decodeStarted = DispatchSemaphore(value: 0)
+        let allowFinish = DispatchSemaphore(value: 0)
+        let loader = DriveThumbnails(decoder: { data, maxSide in
+            if data == pngB {
+                decodeStarted.signal()
+                _ = allowFinish.wait(timeout: .now() + .seconds(5))
+            }
+            return DriveThumbnails.decodeThumbnail(from: data, maxPixelSize: maxSide)
+        })
+
+        let cachedA = try await loader.image(version: versionA, fileExtension: "png", from: storage)
+        #expect(cachedA != nil)
+        #expect(await loader.hasCachedImage(for: itemA))
+
+        let slowTask = Task {
+            try await loader.image(version: versionB, fileExtension: "png", from: storage)
+        }
+        let started = await Task.detached {
+            decodeStarted.wait(timeout: .now() + .seconds(5)) == .success
+        }.value
+        #expect(started)
+
+        // Must complete immediately while item B is still blocked inside ImageIO decoding.
+        #expect(await loader.hasCachedImage(for: itemA))
+
+        allowFinish.signal()
+        let renderedB = try await slowTask.value
+        #expect(renderedB?.width == 48)
+    }
+
+    private static func makePNGData(width: Int, height: Int, fill: UInt8) throws -> Data {
+        let rep = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: width,
+            pixelsHigh: height,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let pixels = try #require(rep.bitmapData)
+        pixels.update(repeating: fill, count: rep.bytesPerPlane)
+        return try #require(rep.representation(using: .png, properties: [:]))
+    }
+}
+
+private actor GatedDriveReadable: DriveReadable {
+    private let blocks: [String: Data]
+    private var gated: Bool
+    private(set) var readCount = 0
+    private(set) var cancelledReads = 0
+    private var readStartedWaiters: [CheckedContinuation<Void, Never>] = []
+    private var cancelWaiters: [CheckedContinuation<Void, Never>] = []
+    private var pendingReads: [UUID: CheckedContinuation<Void, Error>] = [:]
+
+    init(blocks: [String: Data], gated: Bool) {
+        self.blocks = blocks
+        self.gated = gated
+    }
+
+    func get(_ block: DriveBlock) async throws -> Data {
+        readCount += 1
+        let waiters = readStartedWaiters
+        readStartedWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+
+        if gated {
+            let id = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    if Task.isCancelled {
+                        recordCancellation()
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    if !gated {
+                        continuation.resume()
+                        return
+                    }
+                    pendingReads[id] = continuation
+                }
+            } onCancel: {
+                Task { await self.cancelPendingRead(id: id) }
+            }
+        }
+
+        try Task.checkCancellation()
+        guard let data = blocks[block.key] else { throw DriveError.invalidBlock }
+        return data
+    }
+
+    func waitForReadStart() async {
+        if readCount > 0 { return }
+        await withCheckedContinuation { continuation in
+            readStartedWaiters.append(continuation)
+        }
+    }
+
+    func waitForCancellation() async {
+        if cancelledReads > 0 { return }
+        await withCheckedContinuation { continuation in
+            cancelWaiters.append(continuation)
+        }
+    }
+
+    func releaseAll() {
+        gated = false
+        let pending = Array(pendingReads.values)
+        pendingReads.removeAll()
+        for continuation in pending {
+            continuation.resume()
+        }
+    }
+
+    private func cancelPendingRead(id: UUID) {
+        if let continuation = pendingReads.removeValue(forKey: id) {
+            recordCancellation()
+            continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    private func recordCancellation() {
+        cancelledReads += 1
+        let waiters = cancelWaiters
+        cancelWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
 }
