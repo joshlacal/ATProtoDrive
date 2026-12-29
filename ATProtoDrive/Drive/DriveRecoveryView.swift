@@ -28,7 +28,7 @@ struct DriveRecoveryView: View {
     let store: BackupStore
     let queue: TransferQueue
     @Bindable var session: BrowserSession
-    var onRegisterTransfer: BackupsView.RegisterTransferHandler? = nil
+    var onRegisterTransfer: BackupsView.RegisterTransferHandler?
     var refreshToken: Int = 0
 
     private struct BackupRequest: Identifiable {
