@@ -219,18 +219,15 @@ public struct BlobInspectorView: View {
                 actionBar
 
                 if let feedback = downloadFeedback?.resolved(in: transferQueue) {
-                    Label(feedback.message, systemImage: feedback.symbol)
-                        .font(.callout)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .textSelection(.enabled)
+                    downloadFeedbackBanner(feedback)
                 }
 
                 if isLoadingPreview || previewResult != nil || errorMessage != nil || statusMessage != nil {
-                    Divider()
+                    hairlineDivider
                     previewStatusSection
                 }
 
-                Divider()
+                hairlineDivider
                 inspectorSection("Details") {
                     metadataRow("MIME Type", blob.displayMIMEType)
                     tabularRow("Declared Size", BlobTableItem(blob: blob).declaredSizeLabel)
@@ -259,7 +256,7 @@ public struct BlobInspectorView: View {
                     }
                 }
 
-                Divider()
+                hairlineDivider
                 inspectorSection("Identity & Access") {
                     copyableMetadataRow("CID", blob.locator.cid, fieldKey: "cid", lines: 3)
                     copyableMetadataRow("Owner DID", blob.ownerDID, fieldKey: "did", lines: 2)
@@ -274,13 +271,14 @@ public struct BlobInspectorView: View {
                     )
                 }
 
-                Divider()
+                hairlineDivider
                 referenceSection
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(DriveTheme.workspaceCanvas)
         .background {
             Color.clear.quickLookPreview($standalonePreviewURL)
         }
@@ -306,8 +304,8 @@ public struct BlobInspectorView: View {
     @ViewBuilder
     private var inlinePreviewStage: some View {
         let stage = ZStack(alignment: .topTrailing) {
-            RoundedRectangle(cornerRadius: 10)
-                .fill(.quaternary.opacity(0.65))
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(DriveTheme.elevatedControlFill)
                 .frame(maxWidth: .infinity)
                 .frame(minHeight: 112, maxHeight: 220)
                 .overlay {
@@ -316,7 +314,7 @@ public struct BlobInspectorView: View {
                             .resizable()
                             .aspectRatio(contentMode: .fit)
                             .frame(maxWidth: .infinity, maxHeight: 204)
-                            .clipShape(.rect(cornerRadius: 6))
+                            .clipShape(RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous))
                             .padding(8)
                     } else if PublicBlobThumbnailCache.supportsThumbnail(for: blob) {
                         PublicBlobThumbnailView(
@@ -332,11 +330,15 @@ public struct BlobInspectorView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                )
 
             if case .hashVerified = effectiveVerification {
                 Image(systemName: "checkmark.shield.fill")
                     .font(.callout)
-                    .foregroundStyle(.green)
+                    .foregroundStyle(DriveTheme.encryptedGreen)
                     .padding(8)
                     .help("CIDv1 SHA-256 verified")
             }
@@ -349,6 +351,42 @@ public struct BlobInspectorView: View {
         } else {
             stage
         }
+    }
+
+    private var hairlineDivider: some View {
+        Rectangle()
+            .fill(DriveTheme.hairlineDivider)
+            .frame(height: 1)
+            .accessibilityHidden(true)
+    }
+
+    private func downloadFeedbackBanner(_ feedback: BlobDownloadFeedback) -> some View {
+        let tint: Color = switch feedback {
+        case .saved: DriveTheme.encryptedGreen
+        case .failed: DriveTheme.destructiveRed
+        case .tracking, .saving: DriveTheme.systemAccent
+        case .cancelled, .cleared: .secondary
+        }
+        return HStack(alignment: .top, spacing: 8) {
+            Image(systemName: feedback.symbol)
+                .font(.callout)
+                .foregroundStyle(tint)
+            Text(feedback.message)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(
+            DriveTheme.subtleSurfaceFill,
+            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                .strokeBorder(tint.opacity(0.28), lineWidth: 1)
+        )
     }
 
     private var fileHeader: some View {
@@ -791,9 +829,15 @@ public struct BlobInspectorView: View {
                 Button {
                     copyValue(value, fieldKey: fieldKey)
                 } label: {
-                    Image(systemName: copiedField == fieldKey ? "checkmark" : "doc.on.doc")
-                        .font(.caption2)
-                        .foregroundStyle(copiedField == fieldKey ? Color.green : Color.secondary)
+                    HStack(spacing: 3) {
+                        Image(systemName: copiedField == fieldKey ? "checkmark" : "doc.on.doc")
+                            .font(.caption2)
+                        if copiedField == fieldKey {
+                            Text("Copied")
+                                .font(.caption2.weight(.medium))
+                        }
+                    }
+                    .foregroundStyle(copiedField == fieldKey ? DriveTheme.encryptedGreen : Color.secondary)
                 }
                 .buttonStyle(.plain)
                 .help("Copy \(label)")
@@ -893,8 +937,10 @@ public struct BlobInspectorView: View {
         }
         .help(Text(verbatim: details))
         .contextMenu {
-            Button("Copy Record URI") { copyReference(occurrence.record.uri) }
-            Button("Copy JSON Pointer") { copyReference(occurrence.jsonPointer) }
+            Button("Copy Record URI", systemImage: "link") { copyValue(occurrence.record.uri, fieldKey: "ref-uri-\(occurrence.record.uri)") }
+            Button("Copy JSON Pointer", systemImage: "point.topleft.down.to.point.bottomright.curvepath") {
+                copyValue(occurrence.jsonPointer, fieldKey: "ref-ptr-\(occurrence.jsonPointer)")
+            }
         }
     }
 
@@ -911,10 +957,5 @@ public struct BlobInspectorView: View {
                 .truncationMode(.middle)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func copyReference(_ value: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
     }
 }

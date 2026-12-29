@@ -280,7 +280,9 @@ public struct PublicBlobThumbnailView: View {
     public var symbolFont: Font = .system(size: 28, weight: .regular)
 
     @Environment(\.publicBlobThumbnailCache) private var cache
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var rendered: CGImage?
+    @State private var isLoading = false
 
     public init(
         blob: BlobDescriptor,
@@ -298,34 +300,45 @@ public struct PublicBlobThumbnailView: View {
 
     public var body: some View {
         let supports = PublicBlobThumbnailCache.supportsThumbnail(for: blob)
-        Group {
+        ZStack {
             if let rendered, supports {
                 Image(decorative: rendered, scale: 2)
                     .resizable()
                     .scaledToFit()
                     .frame(maxWidth: maxWidth ?? .infinity, maxHeight: maxHeight)
-                    .clipShape(.rect(cornerRadius: 6))
+                    .clipShape(RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous))
                     .accessibilityLabel(blob.suggestedFilename)
+                    .transition(.opacity)
             } else {
                 Image(systemName: blob.fileSymbolName)
                     .font(symbolFont)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(.secondary.opacity(isLoading ? 0.45 : 1))
                     .frame(maxWidth: maxWidth ?? .infinity, maxHeight: maxHeight)
                     .accessibilityLabel(blob.displayMIMEType)
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .accessibilityHidden(true)
+                }
             }
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: rendered != nil)
         .task(id: ThumbnailRequestID(locator: blob.locator, mimeType: blob.mimeType, declaredSize: blob.declaredSize)) {
             guard supports else {
                 rendered = nil
+                isLoading = false
                 return
             }
             if let cached = await cache.cachedThumbnail(for: blob.locator) {
                 rendered = cached
+                isLoading = false
                 return
             }
             rendered = nil
+            isLoading = true
             let image = await cache.thumbnail(for: blob, using: payloadService)
             guard !Task.isCancelled else { return }
+            isLoading = false
             rendered = image
         }
     }
