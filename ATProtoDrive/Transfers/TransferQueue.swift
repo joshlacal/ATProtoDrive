@@ -26,15 +26,15 @@ final class PublicFilePublication {
     }
 }
 
-private struct TransferPersistenceWriteOutcome: Sendable {
+struct TransferPersistenceWriteOutcome: Sendable {
     let writtenRevision: UInt64
     let errorMessage: String?
 }
 
 /// Serialized background actor executing all `TransferStore` disk reads and atomic
 /// writes off `@MainActor`, coalescing rapid non-terminal updates while preserving
-/// strict revision ordering.
-private actor TransferPersistenceActor {
+/// strict revision ordering and never delaying terminal immediate writes.
+actor TransferPersistenceActor {
     private let store: TransferStore
     private let coalesceInterval: Duration
     private var latestRevision: UInt64 = 0
@@ -59,6 +59,14 @@ private actor TransferPersistenceActor {
         onDebouncedWrite: @escaping @Sendable (TransferPersistenceWriteOutcome) -> Void
     ) -> TransferPersistenceWriteOutcome? {
         guard revision > latestRevision else {
+            // If an earlier immediate (e.g. terminal) write arrives after a newer
+            // debounced non-terminal write due to Task scheduling order, flush the
+            // pending newer snapshot immediately so terminal state is never delayed.
+            if immediate, pendingSnapshot != nil {
+                debounceTask?.cancel()
+                debounceTask = nil
+                return drainPendingWrite()
+            }
             return nil
         }
         latestRevision = revision
@@ -148,10 +156,10 @@ private actor TransferPersistenceActor {
 /// retry closures, and atomic metadata persistence.
 @MainActor @Observable
 public final class TransferQueue {
-    public nonisolated static let accountRemovalInterruptionMessage =
+    nonisolated public static let accountRemovalInterruptionMessage =
         "Interrupted because account access was removed."
-    public static let defaultMaxFinishedHistoryCount = 200
-    public static let defaultCoalesceInterval: Duration = .milliseconds(250)
+    nonisolated public static let defaultMaxFinishedHistoryCount = 200
+    nonisolated public static let defaultCoalesceInterval: Duration = .milliseconds(250)
 
     public private(set) var jobs: [TransferJobRecord] = []
     public private(set) var lastPersistenceError: String?
@@ -274,8 +282,9 @@ public final class TransferQueue {
             await existingTask.value
             return
         }
-        let task = Task { @MainActor [weak self] in
-            await self?.performRestore()
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performRestore()
         }
         restoreTask = task
         await task.value

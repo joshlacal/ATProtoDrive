@@ -670,21 +670,46 @@ struct ATProtoDriveApp: App {
             .environment(finderController)
             .environment(appCoordinator)
             .task {
-                if !isFixtureMode && !DriveSharedContainer.isTestingEnvironment() {
-                    await transferQueue.restore()
-                    let controller = finderController
+                let isTesting = DriveSharedContainer.isTestingEnvironment()
+                if !isTesting {
+                    Task.detached(priority: .utility) {
+                        DriveDragExporter.cleanupStaleExports()
+                    }
+                }
+                let runLiveStores = !isFixtureMode && !isTesting
+                let accountStore = self.accountStore
+                let controller = self.finderController
+                let backupStore = self.backupStore
+                let transferQueue = self.transferQueue
+                let recentRepositoryStore = self.recentRepositoryStore
+                if runLiveStores {
                     accountStore.onAccountRemoved = { [weak controller] did in
                         await controller?.handleAccountRemoved(did: did)
                     }
                     accountStore.onAccountAuthenticated = { [weak controller] did in
                         await controller?.handleAccountReconnected(did: did)
                     }
-                    await accountStore.restore()
-                    await finderController.syncAccountsManifest(accountStore.accounts)
-                    await finderController.refresh()
-                    await backupStore.reload()
                 }
-                await recentRepositoryStore.restore()
+                await Self.runStartupTasks(
+                    runLiveStores: runLiveStores,
+                    restoreAccountsAndFinder: {
+                        await accountStore.restore()
+                        await controller.syncAccountsManifest(
+                            accountStore.accounts,
+                            disconnectedAccounts: accountStore.disconnectedAccounts
+                        )
+                        await controller.refresh()
+                    },
+                    restoreTransfers: {
+                        await transferQueue.restore()
+                    },
+                    reloadBackups: {
+                        await backupStore.reload()
+                    },
+                    restoreRecentRepositories: {
+                        await recentRepositoryStore.restore()
+                    }
+                )
                 appCoordinator.hasCompletedInitialRestore = true
             }
         }
@@ -715,6 +740,25 @@ struct ATProtoDriveApp: App {
                 .environment(appCoordinator)
         }
         .menuBarExtraStyle(.window)
+    }
+
+    @MainActor
+    static func runStartupTasks(
+        runLiveStores: Bool,
+        restoreAccountsAndFinder: @escaping @MainActor @Sendable () async -> Void,
+        restoreTransfers: @escaping @MainActor @Sendable () async -> Void = {},
+        reloadBackups: @escaping @MainActor @Sendable () async -> Void,
+        restoreRecentRepositories: @escaping @MainActor @Sendable () async -> Void
+    ) async {
+        if runLiveStores {
+            async let accountsAndFinder: Void = restoreAccountsAndFinder()
+            async let transfers: Void = restoreTransfers()
+            async let backups: Void = reloadBackups()
+            async let recents: Void = restoreRecentRepositories()
+            _ = await (accountsAndFinder, transfers, backups, recents)
+        } else {
+            await restoreRecentRepositories()
+        }
     }
 }
 
@@ -760,7 +804,7 @@ struct DriveSettingsView: View {
 private struct DriveGeneralSettingsTab: View {
     @Environment(DriveFinderController.self) private var finderController
     @AppStorage("ATProtoDrive.showGrid") private var showGrid = false
-    @AppStorage("ATProtoDrive.inspectorWidth") private var inspectorWidth: Double = Double(DriveInspectorLayout.inspectorWidth)
+    @AppStorage("ATProtoDrive.inspectorWidth") private var inspectorWidth = Double(DriveInspectorLayout.inspectorWidth)
     @AppStorage("ATProtoDrive.showRepresentedURL") private var showRepresentedURL = true
 
     var body: some View {

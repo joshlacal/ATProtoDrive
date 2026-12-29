@@ -1094,6 +1094,55 @@ struct TransferQueueTests {
         #expect(try store.load(normalizeInFlight: false).isEmpty)
     }
 
+    @Test("out-of-order immediate write flushes newer pending debounced snapshot immediately without waiting for timer")
+    func immediateWriteNotDelayedByNewerDebouncedRevision() async throws {
+        let (root, fileURL) = try Self.makeTempStoreURL(prefix: "transfer-actor-hop-race")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let probe = TransferStoreIOProbe()
+        let store = TransferStore(
+            fileURL: fileURL,
+            readData: { url in
+                probe.recordRead(onMainThread: Thread.isMainThread)
+                return try TransferStore.defaultReadData(from: url)
+            },
+            writeData: { data, url in
+                probe.recordWrite(onMainThread: Thread.isMainThread)
+                try TransferStore.defaultWriteData(data, to: url)
+            }
+        )
+        let persistence = TransferPersistenceActor(store: store, coalesceInterval: .seconds(10))
+
+        let completedJob = TransferJobRecord(kind: .blobDownload, title: "terminal.bin", state: .completed)
+        let runningJob = TransferJobRecord(kind: .blobDownload, title: "running.bin", state: .running)
+
+        // Newer non-terminal debounced revision 2 arrives on the actor before older immediate revision 1.
+        let debouncedOutcome = await persistence.enqueueWrite(
+            jobs: [completedJob, runningJob],
+            revision: 2,
+            immediate: false,
+            onDebouncedWrite: { _ in }
+        )
+        #expect(debouncedOutcome == nil)
+        #expect(probe.snapshot.writeCount == 0)
+
+        // Earlier immediate write (revision 1) arrives next: must immediately flush pending revision 2
+        // instead of dropping the immediate flag and sleeping 10 seconds.
+        let immediateOutcome = await persistence.enqueueWrite(
+            jobs: [completedJob],
+            revision: 1,
+            immediate: true,
+            onDebouncedWrite: { _ in }
+        )
+        #expect(immediateOutcome?.writtenRevision == 2)
+        #expect(immediateOutcome?.errorMessage == nil)
+        #expect(probe.snapshot.writeCount == 1)
+        #expect(!probe.snapshot.writeOnMainThread)
+
+        let persisted = try TransferStore(fileURL: fileURL).load(normalizeInFlight: false)
+        #expect(Set(persisted.map(\.id)) == Set([completedJob.id, runningJob.id]))
+    }
+
     @Test("TransferTelemetry formats throughput and ETA cleanly")
     func transferTelemetryFormatting() {
         let telemetry = TransferTelemetry(bytesPerSecond: 18_400_000, estimatedSecondsRemaining: 14)
