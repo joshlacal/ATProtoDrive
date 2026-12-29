@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -1329,6 +1330,93 @@ private struct DriveGridTileView<ContextMenuContent: View>: View {
     }
 }
 
+@MainActor
+final class DriveGridTileFrameStore {
+    private(set) var frames: [UUID: CGRect] = [:]
+
+    var isEmpty: Bool {
+        frames.isEmpty
+    }
+
+    func setFrame(_ frame: CGRect, for id: UUID) {
+        frames[id] = frame
+    }
+
+    func removeFrame(for id: UUID) {
+        frames.removeValue(forKey: id)
+    }
+
+    func removeAll() {
+        frames.removeAll()
+    }
+
+    func prune(keeping validIDs: Set<UUID>) {
+        guard !frames.isEmpty else { return }
+        frames = frames.filter { validIDs.contains($0.key) }
+    }
+
+    func intersectingIDs(in rect: CGRect, validIDs: Set<UUID>? = nil) -> Set<UUID> {
+        var intersecting = Set<UUID>()
+        for (id, frame) in frames where frame.intersects(rect) {
+            if let validIDs, !validIDs.contains(id) {
+                continue
+            }
+            intersecting.insert(id)
+        }
+        return intersecting
+    }
+}
+
+@MainActor @Observable
+final class DriveGridMarqueeState {
+    var rect: CGRect?
+    @ObservationIgnored var startPoint: CGPoint?
+    @ObservationIgnored var initialSelection: Set<UUID> = []
+    @ObservationIgnored var didChangeSelection = false
+
+    func beginIfNeeded(at startLocation: CGPoint, initialSelection: Set<UUID>) -> Bool {
+        guard startPoint == nil else { return false }
+        startPoint = startLocation
+        self.initialSelection = initialSelection
+        didChangeSelection = false
+        return true
+    }
+
+    func update(to location: CGPoint) -> CGRect {
+        let origin = startPoint ?? location
+        let normalized = DriveMarqueeSelection.rect(from: origin, to: location)
+        rect = normalized
+        return normalized
+    }
+
+    func reset() {
+        if rect != nil {
+            rect = nil
+        }
+        startPoint = nil
+        initialSelection = []
+        didChangeSelection = false
+    }
+}
+
+private struct DriveGridMarqueeOverlayView: View {
+    let marqueeState: DriveGridMarqueeState
+
+    var body: some View {
+        if let rect = marqueeState.rect {
+            Rectangle()
+                .fill(DriveTheme.marqueeFill)
+                .overlay(
+                    Rectangle()
+                        .strokeBorder(DriveTheme.systemAccent, lineWidth: 1)
+                )
+                .frame(width: rect.width, height: rect.height)
+                .offset(x: rect.minX, y: rect.minY)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
 private struct DriveGridCanvasView<ContextMenuContent: View>: View {
     let model: DriveBrowser
     let items: [DriveItem]
@@ -1344,15 +1432,8 @@ private struct DriveGridCanvasView<ContextMenuContent: View>: View {
     let scrollToSearchResult: (ScrollViewProxy) -> Void
     @ViewBuilder let contextActions: (Set<UUID>) -> ContextMenuContent
 
-    @State private var tileFrames: [UUID: CGRect] = [:]
-    @State private var marqueeStart: CGPoint?
-    @State private var marqueeCurrent: CGPoint?
-    @State private var marqueeInitialSelection: Set<UUID> = []
-
-    private var marqueeRect: CGRect? {
-        guard let start = marqueeStart, let current = marqueeCurrent else { return nil }
-        return DriveMarqueeSelection.rect(from: start, to: current)
-    }
+    @State private var frameStore = DriveGridTileFrameStore()
+    @State private var marqueeState = DriveGridMarqueeState()
 
     var body: some View {
         GeometryReader { bounds in
@@ -1398,68 +1479,64 @@ private struct DriveGridCanvasView<ContextMenuContent: View>: View {
                                 .onGeometryChange(for: CGRect.self) { proxy in
                                     proxy.frame(in: .named("driveGridCanvas"))
                                 } action: { frame in
-                                    tileFrames[item.id] = frame
+                                    frameStore.setFrame(frame, for: item.id)
+                                }
+                                .onDisappear {
+                                    frameStore.removeFrame(for: item.id)
                                 }
                                 .id(item.id)
                             }
                         }
                         .padding(16)
 
-                        if let rect = marqueeRect {
-                            Rectangle()
-                                .fill(DriveTheme.marqueeFill)
-                                .overlay(
-                                    Rectangle()
-                                        .strokeBorder(DriveTheme.systemAccent, lineWidth: 1)
-                                )
-                                .frame(width: rect.width, height: rect.height)
-                                .offset(x: rect.minX, y: rect.minY)
-                                .allowsHitTesting(false)
-                        }
+                        DriveGridMarqueeOverlayView(marqueeState: marqueeState)
                     }
                     .coordinateSpace(name: "driveGridCanvas")
                     .gesture(
                         DragGesture(minimumDistance: 4, coordinateSpace: .named("driveGridCanvas"))
                             .onChanged { value in
-                                guard model.inlineRename == nil else { return }
-                                if marqueeStart == nil {
-                                    marqueeStart = value.startLocation
-                                    marqueeInitialSelection = model.selection
+                                guard model.inlineRename == nil else {
+                                    marqueeState.reset()
+                                    return
+                                }
+                                if marqueeState.beginIfNeeded(at: value.startLocation, initialSelection: model.selection) {
                                     filesFocused.wrappedValue = true
                                 }
-                                marqueeCurrent = value.location
-                                let rect = DriveMarqueeSelection.rect(from: value.startLocation, to: value.location)
-                                var intersecting = Set<UUID>()
-                                for item in items {
-                                    if let frame = tileFrames[item.id], frame.intersects(rect) {
-                                        intersecting.insert(item.id)
-                                    }
-                                }
+                                let rect = marqueeState.update(to: value.location)
+                                let intersecting = frameStore.intersectingIDs(in: rect)
                                 let modifiers = NSEvent.modifierFlags
                                 let updated = DriveMarqueeSelection.updatedSelection(
-                                    initial: marqueeInitialSelection,
+                                    initial: marqueeState.initialSelection,
                                     intersecting: intersecting,
                                     command: modifiers.contains(.command),
                                     shift: modifiers.contains(.shift)
                                 )
                                 if model.selection != updated {
                                     model.selection = updated
-                                    selectionAnchor = DriveGridRange.anchor(selectionAnchor, selected: updated, in: items)
-                                    lastSelection = selectionAnchor
+                                    marqueeState.didChangeSelection = true
                                 }
                             }
                             .onEnded { _ in
-                                marqueeStart = nil
-                                marqueeCurrent = nil
-                                marqueeInitialSelection = []
+                                let shouldUpdateAnchor = marqueeState.didChangeSelection
+                                marqueeState.reset()
+                                guard shouldUpdateAnchor else { return }
+                                selectionAnchor = DriveGridRange.anchor(selectionAnchor, selected: model.selection, in: items)
+                                lastSelection = selectionAnchor
                             }
                     )
                 }
                 .onChange(of: model.query) {
-                    tileFrames.removeAll()
-                    marqueeStart = nil
-                    marqueeCurrent = nil
-                    marqueeInitialSelection = []
+                    frameStore.removeAll()
+                    marqueeState.reset()
+                }
+                .onChange(of: items) { _, updatedItems in
+                    guard !frameStore.isEmpty else { return }
+                    frameStore.prune(keeping: Set(updatedItems.map(\.id)))
+                }
+                .onChange(of: model.inlineRename) { _, rename in
+                    if rename != nil {
+                        marqueeState.reset()
+                    }
                 }
                 .onChange(of: revealID, initial: true) { _, id in
                     if let id {

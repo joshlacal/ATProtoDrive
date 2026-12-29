@@ -1522,6 +1522,70 @@ extension DriveExperienceTests {
         #expect(DriveMarqueeSelection.updatedSelection(initial: [a, b], intersecting: [b, c], command: true, shift: false) == [a, c])
     }
 
+    @MainActor @Test func gridTileFrameStorePrunesStaleTilesAndHitTestsOnlyRealizedFrames() {
+        let store = DriveGridTileFrameStore()
+        let first = UUID()
+        let second = UUID()
+        let third = UUID()
+        let deleted = UUID()
+
+        #expect(store.isEmpty)
+        store.setFrame(CGRect(x: 0, y: 0, width: 100, height: 100), for: first)
+        store.setFrame(CGRect(x: 120, y: 0, width: 100, height: 100), for: second)
+        store.setFrame(CGRect(x: 240, y: 0, width: 100, height: 100), for: third)
+        store.setFrame(CGRect(x: 40, y: 40, width: 100, height: 100), for: deleted)
+        #expect(!store.isEmpty)
+
+        // Hit-testing with an explicit validIDs filter excludes deleted IDs even before pruning.
+        let marquee = CGRect(x: 10, y: 10, width: 150, height: 80)
+        #expect(store.intersectingIDs(in: marquee, validIDs: [first, second, third]) == [first, second])
+
+        // Pruning removes IDs that are no longer in the visible item set.
+        store.prune(keeping: [first, second, third])
+        #expect(store.frames[deleted] == nil)
+        #expect(store.intersectingIDs(in: marquee) == [first, second])
+
+        // Simulating .onDisappear removes recycled offscreen tiles from hit-testing.
+        store.removeFrame(for: second)
+        #expect(store.frames[second] == nil)
+        #expect(store.intersectingIDs(in: marquee) == [first])
+
+        // Updating a realized tile frame reflects its new geometry without affecting others.
+        store.setFrame(CGRect(x: 500, y: 500, width: 100, height: 100), for: first)
+        #expect(store.intersectingIDs(in: marquee).isEmpty)
+
+        // Clearing on query change empties all cached frames.
+        store.removeAll()
+        #expect(store.isEmpty)
+        #expect(store.frames.isEmpty)
+    }
+
+    @MainActor @Test func gridMarqueeStateTracksOverlayRectAndResetsBookkeeping() {
+        let state = DriveGridMarqueeState()
+        let initial: Set<UUID> = [UUID()]
+
+        #expect(state.rect == nil)
+        #expect(state.startPoint == nil)
+        #expect(state.initialSelection.isEmpty)
+        #expect(!state.didChangeSelection)
+
+        #expect(state.beginIfNeeded(at: CGPoint(x: 100, y: 80), initialSelection: initial))
+        #expect(!state.beginIfNeeded(at: CGPoint(x: 10, y: 10), initialSelection: []))
+        #expect(state.startPoint == CGPoint(x: 100, y: 80))
+        #expect(state.initialSelection == initial)
+
+        let rect = state.update(to: CGPoint(x: 40, y: 20))
+        #expect(rect == CGRect(x: 40, y: 20, width: 60, height: 60))
+        #expect(state.rect == rect)
+
+        state.didChangeSelection = true
+        state.reset()
+        #expect(state.rect == nil)
+        #expect(state.startPoint == nil)
+        #expect(state.initialSelection.isEmpty)
+        #expect(!state.didChangeSelection)
+    }
+
     @Test func bannerRecoveryResolvesContextualActions() {
         #expect(DriveBannerRecovery.resolve(
             message: "Synced unaffected files. 2 conflicts need your review.",
