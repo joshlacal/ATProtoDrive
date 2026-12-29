@@ -141,6 +141,8 @@ public struct BlobBrowserView: View {
     ]
     @State private var actionError: String?
     @State private var activeActionCID: String?
+    @State private var copiedCID: String?
+    @State private var hoveredTileID: String?
     private var preview: PublicFileQuickLook { session.publicFilePreview }
 
     public init(
@@ -199,6 +201,7 @@ public struct BlobBrowserView: View {
                 }
             }
         }
+        .background(DriveTheme.workspaceCanvas)
         .onGeometryChange(for: Bool.self) { $0.size.width < 820 } action: { isCompact = $0 }
         .onAppear { restoredID = session.restorePublicFileSelection(from: store) }
         .quickLookPreview(Binding(get: { preview.url }, set: { if $0 == nil { preview.dismiss() } }))
@@ -443,7 +446,7 @@ public struct BlobBrowserView: View {
                             }
                         }
                         .help(item.suggestedFilename)
-                        .frame(minHeight: isCompact ? 56 : 36)
+                        .frame(minHeight: isCompact ? 56 : 38)
                     } icon: {
                         Image(systemName: item.blob.fileSymbolName).foregroundStyle(.secondary)
                     }
@@ -481,17 +484,17 @@ public struct BlobBrowserView: View {
                 .width(min: 108, ideal: 120)
                 TableColumn("Verification", value: \.verification) { item in
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(item.verification)
+                        verificationColumnBadge(for: item)
                         if let size = item.verifiedSizeLabel(store.verifiedSize(for: item.blob.locator)) {
                             Text(size)
                                 .font(.caption)
                                 .monospacedDigit()
+                                .foregroundStyle(.secondary)
                                 .accessibilityLabel("Verified size: \(size)")
                         }
                     }
-                    .foregroundStyle(.secondary)
                 }
-                .width(min: 110, ideal: 126)
+                .width(min: 120, ideal: 136)
             }
         }
         .tableStyle(.inset(alternatesRowBackgrounds: false))
@@ -508,27 +511,27 @@ public struct BlobBrowserView: View {
                 let isPublic = isPublicBlob(item.blob)
                 let isDownloadOnly = BlobPayloadService.isKnownDownloadOnlyFormat(mimeType: item.blob.mimeType)
 
-                Button("Quick Look") {
+                Button("Quick Look", systemImage: "eye") {
                     previewBlob(item.blob)
                 }
                 .disabled(!isPublic || isDownloadOnly || preview.pending == item.blob.locator || activeActionCID == item.blob.locator.cid)
 
-                Button("Download…") {
+                Button("Download…", systemImage: "arrow.down.circle") {
                     downloadBlob(item.blob)
                 }
                 .disabled(!isPublic)
 
                 Divider()
 
-                Button("Copy CID") { copyCID(item.cid) }
-                Button("Inspect") { inspect(selection, in: rows) }
+                Button("Copy CID", systemImage: "doc.on.doc") { copyCID(item.cid) }
+                Button("Inspect", systemImage: "info.circle") { inspect(selection, in: rows) }
             } else if selection.count > 1 {
                 if transferQueue != nil {
                     Button("Download \(selection.count) Files…", systemImage: "arrow.down.circle") {
                         downloadSelection(selection)
                     }
                 }
-                Button("Inspect \(selection.count) Files") { inspect(selection, in: rows) }
+                Button("Inspect \(selection.count) Files", systemImage: "info.circle") { inspect(selection, in: rows) }
             }
         } primaryAction: { selection in
             inspect(selection, in: rows)
@@ -549,6 +552,8 @@ public struct BlobBrowserView: View {
                     }
                     .padding(16)
                 }
+                .scrollContentBackground(.hidden)
+                .background(DriveTheme.workspaceCanvas)
                 .onChange(of: restoredID, initial: true) { _, id in
                     if let id, session.selectedItemIDs.contains(id) {
                         scroll.scrollTo(id)
@@ -586,18 +591,37 @@ public struct BlobBrowserView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(DriveTheme.workspaceCanvas)
+    }
+
+    @ViewBuilder
+    private func verificationColumnBadge(for item: BlobTableItem) -> some View {
+        switch item.blob.verification {
+        case .hashVerified:
+            Label("Verified", systemImage: "checkmark.shield.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(DriveTheme.encryptedGreen)
+        case .failed:
+            Label("Failed", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(DriveTheme.destructiveRed)
+        case .notVerified:
+            Text(item.verification)
+                .foregroundStyle(.secondary)
+        }
     }
 
     private func contactSheetTile(_ item: BlobTableItem, in sorted: [BlobTableItem]) -> some View {
         let selected = session.selectedItemIDs.contains(item.id)
+        let hovered = hoveredTileID == item.id
         let verifiedSize = store.verifiedSize(for: item.blob.locator)
         let displaySize = item.verifiedSizeLabel(verifiedSize) ?? item.declaredSizeLabel
 
         return draggableBlob(item.blob) {
             VStack(alignment: .leading, spacing: 8) {
                 ZStack(alignment: .topTrailing) {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(.quaternary.opacity(0.65))
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                        .fill(DriveTheme.elevatedControlFill)
                         .frame(maxWidth: .infinity)
                         .frame(height: 80)
                         .overlay {
@@ -611,13 +635,13 @@ public struct BlobBrowserView: View {
                     if case .hashVerified = item.blob.verification {
                         Image(systemName: "checkmark.shield.fill")
                             .font(.caption)
-                            .foregroundStyle(.green)
+                            .foregroundStyle(DriveTheme.encryptedGreen)
                             .padding(5)
                             .accessibilityLabel("Hash verified")
                     } else if case .failed = item.blob.verification {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.caption)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(DriveTheme.destructiveRed)
                             .padding(5)
                             .accessibilityLabel("Verification failed")
                     }
@@ -644,16 +668,22 @@ public struct BlobBrowserView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .padding(12)
+            .padding(DriveTheme.Spacing.md)
             .background(
-                selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.06),
-                in: .rect(cornerRadius: 12)
+                selected ? DriveTheme.selectionFill : (hovered ? DriveTheme.hoverFill : DriveTheme.subtleSurfaceFill),
+                in: RoundedRectangle(cornerRadius: DriveTheme.Radius.tile, style: .continuous)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(selected ? Color.accentColor : Color.clear, lineWidth: 1)
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.tile, style: .continuous)
+                    .strokeBorder(
+                        selected ? DriveTheme.systemAccent : (hovered ? DriveTheme.hairlineDivider : DriveTheme.hairlineDivider.opacity(0.6)),
+                        lineWidth: 1
+                    )
             )
-            .contentShape(.rect)
+            .contentShape(RoundedRectangle(cornerRadius: DriveTheme.Radius.tile, style: .continuous))
+            .onHover { isHovering in
+                hoveredTileID = isHovering ? item.id : (hoveredTileID == item.id ? nil : hoveredTileID)
+            }
             .onTapGesture(count: 2) {
                 inspect([item.id], in: sorted)
             }
@@ -676,24 +706,24 @@ public struct BlobBrowserView: View {
                             downloadSelection(session.selectedItemIDs)
                         }
                     }
-                    Button("Inspect \(session.selectedItemIDs.count) Files") {
+                    Button("Inspect \(session.selectedItemIDs.count) Files", systemImage: "info.circle") {
                         inspect(session.selectedItemIDs, in: sorted)
                     }
                 } else {
-                    Button("Quick Look") {
+                    Button("Quick Look", systemImage: "eye") {
                         previewBlob(item.blob)
                     }
                     .disabled(!isPublic || isDownloadOnly || preview.pending == item.blob.locator || activeActionCID == item.blob.locator.cid)
 
-                    Button("Download…") {
+                    Button("Download…", systemImage: "arrow.down.circle") {
                         downloadBlob(item.blob)
                     }
                     .disabled(!isPublic)
 
                     Divider()
 
-                    Button("Copy CID") { copyCID(item.cid) }
-                    Button("Inspect") { inspect([item.id], in: sorted) }
+                    Button("Copy CID", systemImage: "doc.on.doc") { copyCID(item.cid) }
+                    Button("Inspect", systemImage: "info.circle") { inspect([item.id], in: sorted) }
                 }
             }
             .accessibilityElement(children: .combine)
@@ -771,14 +801,39 @@ public struct BlobBrowserView: View {
             if let failure = store.referenceFailure {
                 InlineErrorBanner(message: failure.localizedDescription)
             }
-            Divider()
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 10) {
                     let total = store.snapshot.blobs.count
-                    Text(visibleCount == total ? (total == 1 ? "1 file listed" : "\(total) files listed") : "\(visibleCount) of \(total) shown")
+                    Text(visibleCount == total ? (total == 1 ? "1 file" : "\(total) files") : "\(visibleCount) of \(total) shown")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                         .monospacedDigit()
-                    if !isCompact && selectedIDs.count < 2 && store.snapshot.blobs.allSatisfy({ $0.verification == .notVerified }) {
-                        Text("Metadata only").foregroundStyle(.secondary)
+                    if !selectedIDs.isEmpty {
+                        Text("· \(selectedIDs.count) selected")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    if copiedCID != nil {
+                        Rectangle()
+                            .fill(DriveTheme.hairlineDivider)
+                            .frame(width: 1, height: 14)
+                            .accessibilityHidden(true)
+                        Label("CID Copied", systemImage: "checkmark")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(DriveTheme.encryptedGreen)
+                    } else if !isCompact && selectedIDs.count < 2 && store.snapshot.blobs.allSatisfy({ $0.verification == .notVerified }) {
+                        Rectangle()
+                            .fill(DriveTheme.hairlineDivider)
+                            .frame(width: 1, height: 14)
+                            .accessibilityHidden(true)
+                        Text("Metadata only")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
                     if !isCompact {
@@ -813,9 +868,9 @@ public struct BlobBrowserView: View {
                 }
                 BlobReferenceProgressText(store: store, visibleCount: visibleCount)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
             .padding(.vertical, 10)
-            .background(.bar)
+            .background(DriveTheme.workspaceCanvas)
         }
     }
 
@@ -851,7 +906,9 @@ public struct BlobBrowserView: View {
             Button {
                 copyCID(blob.locator.cid)
             } label: {
-                Label("Copy CID", systemImage: "doc.on.doc")
+                let isCopied = copiedCID == blob.locator.cid
+                Label(isCopied ? "Copied" : "Copy CID", systemImage: isCopied ? "checkmark" : "doc.on.doc")
+                    .foregroundStyle(isCopied ? DriveTheme.encryptedGreen : .primary)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -1058,6 +1115,13 @@ public struct BlobBrowserView: View {
     private func copyCID(_ cid: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(cid, forType: .string)
+        copiedCID = cid
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            if copiedCID == cid {
+                copiedCID = nil
+            }
+        }
     }
 }
 

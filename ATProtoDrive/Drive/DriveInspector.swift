@@ -71,6 +71,47 @@ extension DriveInspectorLayout {
     var excerptLineLimit: Int { stacked ? 3 : 6 }
 }
 
+/// Semantic encryption/storage presentation for the `Sharing & Privacy` inspector block.
+enum DriveInspectorPrivacyStatus: Equatable, Sendable {
+    case localOnly
+    case encrypted
+    case serverReadable
+
+    var label: String {
+        switch self {
+        case .localOnly: "Stored locally on this Mac"
+        case .encrypted: "Labyrinth E2EE"
+        case .serverReadable: "Server-readable (unencrypted)"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .localOnly: "internaldrive"
+        case .encrypted: "lock.shield.fill"
+        case .serverReadable: "exclamationmark.triangle.fill"
+        }
+    }
+
+    static func resolve(
+        isLocalLibrary: Bool,
+        isReadOnlyLegacyShare: Bool,
+        sharedMountEncrypted: Bool?,
+        driveIsEncrypted: Bool
+    ) -> DriveInspectorPrivacyStatus {
+        if let sharedMountEncrypted {
+            return sharedMountEncrypted ? .encrypted : .serverReadable
+        }
+        if isLocalLibrary {
+            return .localOnly
+        }
+        if !isReadOnlyLegacyShare && driveIsEncrypted {
+            return .encrypted
+        }
+        return .serverReadable
+    }
+}
+
 struct DriveInspector: View {
     let model: DriveBrowser
     let title: String
@@ -79,6 +120,12 @@ struct DriveInspector: View {
     let reveal: (DriveItem) -> Void
     var openAncestor: ((UUID?) -> Void)?
     var saveToFinder: (() -> Void)?
+    var isMountedInFinder: Bool = false
+    var finderSyncState: DriveSyncHealthState?
+    var finderPendingCount: Int = 0
+    var revealInFinder: ((DriveItem) -> Void)?
+    var openWithDefaultApp: ((DriveItem) -> Void)?
+    var copyPath: ((DriveItem) -> Void)?
     @State private var showMovePopover = false
 
     init(
@@ -88,7 +135,13 @@ struct DriveInspector: View {
         openFolder: @escaping (DriveItem) -> Void,
         reveal: @escaping (DriveItem) -> Void,
         openAncestor: ((UUID?) -> Void)? = nil,
-        saveToFinder: (() -> Void)? = nil
+        saveToFinder: (() -> Void)? = nil,
+        isMountedInFinder: Bool = false,
+        finderSyncState: DriveSyncHealthState? = nil,
+        finderPendingCount: Int = 0,
+        revealInFinder: ((DriveItem) -> Void)? = nil,
+        openWithDefaultApp: ((DriveItem) -> Void)? = nil,
+        copyPath: ((DriveItem) -> Void)? = nil
     ) {
         self.model = model
         self.title = title
@@ -97,6 +150,12 @@ struct DriveInspector: View {
         self.reveal = reveal
         self.openAncestor = openAncestor
         self.saveToFinder = saveToFinder
+        self.isMountedInFinder = isMountedInFinder
+        self.finderSyncState = finderSyncState
+        self.finderPendingCount = finderPendingCount
+        self.revealInFinder = revealInFinder
+        self.openWithDefaultApp = openWithDefaultApp
+        self.copyPath = copyPath
     }
 
     var body: some View {
@@ -110,7 +169,13 @@ struct DriveInspector: View {
                         layout: layout,
                         openFolder: openFolder,
                         reveal: reveal,
-                        openAncestor: openAncestor
+                        openAncestor: openAncestor,
+                        isMountedInFinder: isMountedInFinder,
+                        finderSyncState: finderSyncState,
+                        finderPendingCount: finderPendingCount,
+                        revealInFinder: revealInFinder,
+                        openWithDefaultApp: openWithDefaultApp,
+                        copyPath: copyPath
                     )
                     .id(DriveInspectorDocumentID(item))
                 } else {
@@ -274,6 +339,12 @@ struct DriveItemDetails: View {
     let openFolder: (DriveItem) -> Void
     let reveal: (DriveItem) -> Void
     var openAncestor: ((UUID?) -> Void)?
+    var isMountedInFinder: Bool = false
+    var finderSyncState: DriveSyncHealthState?
+    var finderPendingCount: Int = 0
+    var revealInFinder: ((DriveItem) -> Void)?
+    var openWithDefaultApp: ((DriveItem) -> Void)?
+    var copyPath: ((DriveItem) -> Void)?
     @State var showingPrevious: Bool
     @State private var isTitleHovered = false
 
@@ -285,7 +356,13 @@ struct DriveItemDetails: View {
         openFolder: @escaping (DriveItem) -> Void,
         reveal: @escaping (DriveItem) -> Void,
         openAncestor: ((UUID?) -> Void)? = nil,
-        showingPrevious: Bool = false
+        showingPrevious: Bool = false,
+        isMountedInFinder: Bool = false,
+        finderSyncState: DriveSyncHealthState? = nil,
+        finderPendingCount: Int = 0,
+        revealInFinder: ((DriveItem) -> Void)? = nil,
+        openWithDefaultApp: ((DriveItem) -> Void)? = nil,
+        copyPath: ((DriveItem) -> Void)? = nil
     ) {
         self.model = model
         self.item = item
@@ -294,6 +371,12 @@ struct DriveItemDetails: View {
         self.openFolder = openFolder
         self.reveal = reveal
         self.openAncestor = openAncestor
+        self.isMountedInFinder = isMountedInFinder
+        self.finderSyncState = finderSyncState
+        self.finderPendingCount = finderPendingCount
+        self.revealInFinder = revealInFinder
+        self.openWithDefaultApp = openWithDefaultApp
+        self.copyPath = copyPath
         _showingPrevious = State(initialValue: showingPrevious)
     }
 
@@ -426,11 +509,62 @@ struct DriveItemDetails: View {
         sharingAndEncryptionSection
         Divider()
         VStack(alignment: .leading, spacing: 6) {
-            Text("Location").foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Text("Location").foregroundStyle(.secondary)
+                Spacer(minLength: 0)
+                if let copyPath {
+                    Button {
+                        copyPath(item)
+                    } label: {
+                        Image(systemName: "doc.on.doc")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Copy Path (⌥⌘C)")
+                    .accessibilityLabel("Copy Path")
+                }
+            }
             ancestorBreadcrumbs
+            if isMountedInFinder {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Finder").foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Text(finderStatusSummary)
+                        .font(.callout)
+                        .monospacedDigit()
+                        .foregroundStyle(finderStatusColor)
+                }
+                .padding(.top, 2)
+            }
             if !trash && model.query.showsLocation {
                 Button("Show in Folder", systemImage: "folder") { reveal(item) }.buttonStyle(.link)
             }
+        }
+    }
+
+    private var finderStatusSummary: String {
+        switch finderSyncState {
+        case .conflict: "Conflict"
+        case .vaultLocked: "Unlock needed"
+        case .authRequired: "Sign in needed"
+        case .syncing: finderPendingCount > 0 ? "Syncing · \(finderPendingCount)" : "Syncing"
+        case .pendingUpload: finderPendingCount > 0 ? "Pending · \(finderPendingCount)" : "Pending"
+        case .paused: "Sync paused"
+        case .offline: "Offline"
+        case .limited: "Waiting for server"
+        case .error: "Sync error"
+        case .upToDate, .none: "Mounted"
+        }
+    }
+
+    private var finderStatusColor: Color {
+        switch finderSyncState {
+        case .conflict, .vaultLocked, .authRequired: DriveTheme.conflictAmber
+        case .error: DriveTheme.destructiveRed
+        case .syncing, .pendingUpload: DriveTheme.systemAccent
+        case .upToDate: DriveTheme.encryptedGreen
+        case .paused, .offline, .limited, .none: .secondary
         }
     }
 
@@ -438,11 +572,13 @@ struct DriveItemDetails: View {
     private var sharingAndEncryptionSection: some View {
         let mount = item.sharedMount
         let isServerReadableLegacyShare = model.readOnly && model.teamDrive == nil && mount == nil
-        let isItemEncrypted = if let mount {
-            mount.isEncrypted
-        } else {
-            !isServerReadableLegacyShare && model.isEncrypted
-        }
+        let isLocalLibrary = model.account == nil && model.teamDrive == nil
+        let privacyStatus = DriveInspectorPrivacyStatus.resolve(
+            isLocalLibrary: isLocalLibrary,
+            isReadOnlyLegacyShare: isServerReadableLegacyShare,
+            sharedMountEncrypted: mount?.isEncrypted,
+            driveIsEncrypted: model.isEncrypted
+        )
 
         VStack(alignment: .leading, spacing: 8) {
             Text("Sharing & Privacy").foregroundStyle(.secondary)
@@ -456,12 +592,9 @@ struct DriveItemDetails: View {
             }
 
             HStack(spacing: 6) {
-                Label(
-                    isItemEncrypted ? "Labyrinth E2EE" : "Server-readable (unencrypted)",
-                    systemImage: isItemEncrypted ? "lock.shield.fill" : "exclamationmark.triangle.fill"
-                )
-                .font(.callout)
-                .foregroundStyle(isItemEncrypted ? Color.green : Color.orange)
+                Label(privacyStatus.label, systemImage: privacyStatus.symbolName)
+                    .font(.callout)
+                    .foregroundStyle(privacyColor(for: privacyStatus))
                 Spacer(minLength: 0)
             }
 
@@ -483,34 +616,51 @@ struct DriveItemDetails: View {
 
     @ViewBuilder
     private var previewStage: some View {
-        let supportsThumbnail = DriveThumbnails.supports(item) && (model.storage is DiskDriveStorage || model.offlineStatus != nil)
-        Button {
-            if item.isFolder {
-                openFolder(item)
-            } else if item.fileExtension == DriveArchive.fileExtension {
-                model.dialog = .openBackup(item)
-            } else {
-                model.requestQuickLook(item)
-            }
-        } label: {
-            Group {
-                if supportsThumbnail {
-                    DriveThumbnail(model: model, item: item, size: 112)
+        let canRenderThumbnail = model.allowsAutomaticThumbnails && DriveThumbnails.supports(item)
+        let canOptIntoRemotePreviews = !model.vaultLocked && model.isRemoteOnlyStorage
+            && !model.fetchRemoteThumbnails && DriveThumbnails.supports(item)
+        VStack(spacing: 8) {
+            Button {
+                if item.isFolder {
+                    openFolder(item)
+                } else if item.fileExtension == DriveArchive.fileExtension {
+                    model.dialog = .openBackup(item)
                 } else {
-                    DriveIcon(item: item, size: 56)
+                    model.requestQuickLook(item)
                 }
+            } label: {
+                Group {
+                    if canRenderThumbnail {
+                        DriveAdaptiveThumbnail(model: model, item: item, size: 112)
+                    } else {
+                        DriveIcon(item: item, size: 56)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: canRenderThumbnail ? 124 : 88)
+                .padding(12)
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(.separator.opacity(0.6), lineWidth: 1)
+                )
             }
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: supportsThumbnail ? 124 : 88)
-            .padding(12)
-            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(.separator.opacity(0.6), lineWidth: 1)
+            .buttonStyle(.plain)
+            .help(
+                item.isFolder
+                    ? "Open folder"
+                    : (item.fileExtension == DriveArchive.fileExtension ? "Verify or restore backup" : "Open inline preview")
             )
+
+            if canOptIntoRemotePreviews {
+                Button("Load Previews", systemImage: "photo") {
+                    model.fetchRemoteThumbnails = true
+                }
+                .buttonStyle(.link)
+                .font(.callout)
+                .help("Fetch thumbnails for files in this remote drive")
+            }
         }
-        .buttonStyle(.plain)
-        .help(item.isFolder ? "Open folder" : "Open inline preview")
     }
 
     @ViewBuilder
@@ -543,6 +693,14 @@ struct DriveItemDetails: View {
         }
     }
 
+    private func privacyColor(for status: DriveInspectorPrivacyStatus) -> Color {
+        switch status {
+        case .localOnly: .secondary
+        case .encrypted: DriveTheme.encryptedGreen
+        case .serverReadable: DriveTheme.conflictAmber
+        }
+    }
+
     private var currentActions: some View {
         HStack(spacing: 8) {
             Button("Quick Look", systemImage: "eye") { model.requestQuickLook(item) }
@@ -552,15 +710,50 @@ struct DriveItemDetails: View {
         }
     }
 
+    @ViewBuilder
+    private var finderInteropLinks: some View {
+        HStack(spacing: 12) {
+            if !item.isFolder, item.fileExtension != DriveArchive.fileExtension, let openWithDefaultApp {
+                Button("Open With…", systemImage: "arrow.up.forward.app") {
+                    openWithDefaultApp(item)
+                }
+                .buttonStyle(.link)
+                .help("Open in default macOS app (⌘O)")
+            }
+            if let revealInFinder {
+                Button(
+                    isMountedInFinder ? "Reveal in Finder" : "Save to Finder…",
+                    systemImage: isMountedInFinder ? "folder" : "square.and.arrow.down"
+                ) {
+                    revealInFinder(item)
+                }
+                .buttonStyle(.link)
+                .help(isMountedInFinder ? "Reveal in Finder (⇧⌘R)" : "Save a copy to Finder (⇧⌘R)")
+            }
+        }
+    }
+
     @ViewBuilder private func actions(showCurrent: Bool) -> some View {
         if item.isFolder {
-            Button("Open Folder", systemImage: "folder") { openFolder(item) }
+            VStack(alignment: .leading, spacing: 8) {
+                Button("Open Folder", systemImage: "folder") { openFolder(item) }
+                if isMountedInFinder, let revealInFinder {
+                    Button("Reveal in Finder", systemImage: "arrow.up.forward.square") {
+                        revealInFinder(item)
+                    }
+                    .buttonStyle(.link)
+                    .help("Reveal in Finder (⇧⌘R)")
+                }
+            }
         } else {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
                 if item.fileExtension == DriveArchive.fileExtension {
                     Button("Verify or Restore…", systemImage: "lock.open") { model.dialog = .openBackup(item) }
                 } else if showCurrent {
                     currentActions
+                }
+                if openWithDefaultApp != nil || revealInFinder != nil {
+                    finderInteropLinks
                 }
                 if !model.readOnly {
                     Button("Version History…", systemImage: "clock.arrow.circlepath") { model.openVersionHistory(item) }

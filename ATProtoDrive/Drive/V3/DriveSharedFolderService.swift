@@ -58,7 +58,47 @@ struct DriveSharedWriteResult: Equatable, Sendable {
 
 /// Coordinates Mode 1 Labyrinth-encrypted live shared folders across PDSes.
 struct DriveSharedFolderService: Sendable {
+    typealias FolderKeyOpener = @Sendable (
+        DriveFolderKeyRecord,
+        String,
+        DriveSharingIdentity,
+        DriveSharingPublicKey,
+        String
+    ) throws -> DriveFolderKeyRecord.Opened
+
+    private struct NormalizedRecipient: Sendable {
+        let did: String
+        let handle: String?
+        let role: DriveSharedRole
+    }
+
+    private struct FetchedSharingKey: Sendable {
+        let did: String
+        let publicKey: DriveSharingPublicKey?
+    }
+
+    private struct CopiedBlob: Sendable {
+        let cid: String
+        let blob: Blob
+    }
+
     let host: any DriveSharedSpaceHost
+    private let openFolderKey: FolderKeyOpener
+
+    init(
+        host: any DriveSharedSpaceHost,
+        openFolderKey: @escaping FolderKeyOpener = { record, recipientDID, identity, ownerPublicKey, spaceURI in
+            try record.open(
+                for: recipientDID,
+                identity: identity,
+                ownerPublicKey: ownerPublicKey,
+                spaceURI: spaceURI
+            )
+        }
+    ) {
+        self.host = host
+        self.openFolderKey = openFolderKey
+    }
 
     // MARK: 1. Sharing Identity Enrollment
 
@@ -98,10 +138,37 @@ struct DriveSharedFolderService: Sendable {
         var recipientKeys: [String: DriveSharingPublicKey] = [ownerDID: ownerIdentity.publicKey]
         var sealedPins: [DriveV3Sealed] = []
 
+        var normalizedRecipients: [NormalizedRecipient] = []
+        var seenRecipientDIDs: Set<String> = [ownerDID]
         for recipient in recipients {
             let did = recipient.did.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard did != ownerDID else { continue }
-            guard let pubKey = try await fetchSharingKey(for: did) else {
+            guard seenRecipientDIDs.insert(did).inserted else { continue }
+            normalizedRecipients.append(NormalizedRecipient(
+                did: did,
+                handle: recipient.handle,
+                role: recipient.role
+            ))
+        }
+
+        let service = self
+        var fetchedKeys: [String: DriveSharingPublicKey] = [:]
+        try await DriveBlockRunner.run(
+            normalizedRecipients.map(\.did),
+            maxConcurrency: DriveBlockRunner.defaultMaxConcurrency,
+            operation: { did in
+                let pubKey = try await service.fetchSharingKey(for: did)
+                return FetchedSharingKey(did: did, publicKey: pubKey)
+            },
+            onComplete: { fetched in
+                if let pubKey = fetched.publicKey {
+                    fetchedKeys[fetched.did] = pubKey
+                }
+            }
+        )
+
+        for recipient in normalizedRecipients {
+            let did = recipient.did
+            guard let pubKey = fetchedKeys[did] else {
                 throw DriveError.recipientSharingNotEnabled(did: did)
             }
             let (verification, sealedPin) = try pinStore.evaluate(did: did, observedKey: pubKey, keys: driveKeys, now: now)
@@ -238,12 +305,20 @@ struct DriveSharedFolderService: Sendable {
         var copiedBlobMap: [String: Blob] = [:]
 
         if mode == .copyBeforeRemoval {
-            for entry in uniqueBlobs {
-                let bytes = try await host.downloadBlob(cid: entry.cid, in: space, repo: removedDID)
-                let uploaded = try await host.uploadBlob(bytes)
-                copiedBlobMap[entry.cid] = uploaded
-                copiedCIDs.append(entry.cid)
-            }
+            let host = self.host
+            try await DriveBlockRunner.run(
+                uniqueBlobs.map(\.cid),
+                maxConcurrency: DriveBlockRunner.defaultMaxConcurrency,
+                operation: { cid in
+                    let bytes = try await host.downloadBlob(cid: cid, in: space, repo: removedDID)
+                    let uploaded = try await host.uploadBlob(bytes)
+                    return CopiedBlob(cid: cid, blob: uploaded)
+                },
+                onComplete: { copied in
+                    copiedBlobMap[copied.cid] = copied.blob
+                }
+            )
+            copiedCIDs = uniqueBlobs.map(\.cid)
         } else {
             atRiskItems = Array(Set(uniqueBlobs.map(\.itemName))).sorted()
         }
@@ -348,45 +423,61 @@ struct DriveSharedFolderService: Sendable {
         ownerPublicKey: DriveSharingPublicKey,
         maxRetries: Int = 2
     ) async throws -> DriveSharedWriteResult {
+        let spaceURI = space.uriString()
+        var currentRecord = try await fetchLatestFolderKeyRecord(in: space, ownerDID: ownerDID)
+        let initialOpened = try openFolderKey(
+            currentRecord,
+            authorDID,
+            authorIdentity,
+            ownerPublicKey,
+            spaceURI
+        )
+        var currentVersion = initialOpened.keyVersion
+        var currentKey = initialOpened.folderKey
         var resealed = false
-        for attempt in 0...maxRetries {
-            let (beforeVersion, beforeKey) = try await fetchLatestFolderKey(
-                in: space,
-                ownerDID: ownerDID,
-                recipientDID: authorDID,
-                identity: authorIdentity,
-                ownerPublicKey: ownerPublicKey
-            )
-            let folderKeys = try DriveV3Keys(drive: beforeKey, space: space.uriString())
+        let retryLimit = max(0, maxRetries)
+
+        for attempt in 0...retryLimit {
+            let folderKeys = try DriveV3Keys(drive: currentKey, space: spaceURI)
             let sealedItems = try items.map { try DriveV3Codec.seal(.item($0), folderKeys) }
             let writes: [DriveV3Write] = sealedItems.map { .create(.item, key: $0.key, $0.record) }
             try await host.applyWrites(writes, in: space, repo: authorDID)
 
-            // Re-check after commit to catch a removal that raced this write.
-            let (afterVersion, _) = try await fetchLatestFolderKey(
-                in: space,
-                ownerDID: ownerDID,
-                recipientDID: authorDID,
-                identity: authorIdentity,
-                ownerPublicKey: ownerPublicKey
-            )
-            if afterVersion == beforeVersion {
+            // Re-check after commit to catch a removal that raced this write without re-unwrapping when unchanged.
+            let afterRecord = try await fetchLatestFolderKeyRecord(in: space, ownerDID: ownerDID)
+            if afterRecord.keyVersion == currentVersion {
+                guard afterRecord == currentRecord else {
+                    throw DriveError.invalidData
+                }
                 return DriveSharedWriteResult(
-                    committedKeyVersion: beforeVersion,
+                    committedKeyVersion: currentVersion,
                     resealedAfterRotation: resealed,
                     sealedRecords: sealedItems
                 )
             }
-            resealed = true
-            if attempt == maxRetries {
+            if afterRecord.keyVersion < currentVersion {
+                throw DriveError.folderKeyOmitted
+            }
+            if attempt == retryLimit {
                 throw DriveError.conflict
             }
+            let nextOpened = try openFolderKey(
+                afterRecord,
+                authorDID,
+                authorIdentity,
+                ownerPublicKey,
+                spaceURI
+            )
+            currentRecord = afterRecord
+            currentVersion = nextOpened.keyVersion
+            currentKey = nextOpened.folderKey
+            resealed = true
         }
         throw DriveError.conflict
     }
 
     /// Fetches all `folderKey` records from the owner's repo, verifies the owner's signature,
-    /// and unwraps the newest folder key for `recipientDID`.
+    /// and unwraps only the newest folder key for `recipientDID`.
     func fetchLatestFolderKey(
         in space: SpaceRef,
         ownerDID: String,
@@ -394,23 +485,37 @@ struct DriveSharedFolderService: Sendable {
         identity: DriveSharingIdentity,
         ownerPublicKey: DriveSharingPublicKey
     ) async throws -> (version: Int, folderKey: Data) {
+        let latestRecord = try await fetchLatestFolderKeyRecord(in: space, ownerDID: ownerDID)
+        let opened = try openFolderKey(
+            latestRecord,
+            recipientDID,
+            identity,
+            ownerPublicKey,
+            space.uriString()
+        )
+        return (opened.keyVersion, opened.folderKey)
+    }
+
+    private func fetchLatestFolderKeyRecord(
+        in space: SpaceRef,
+        ownerDID: String
+    ) async throws -> DriveFolderKeyRecord {
         let listed = try await host.listRecords(in: space, repo: ownerDID, kind: .folderKey)
-        var records: [Int: DriveFolderKeyRecord] = [:]
+        var latestRecord: DriveFolderKeyRecord?
         for entry in listed {
             guard let raw = entry.record else { continue }
             let (parsed, _) = try DriveFolderKeyRecord.fromRecord(raw, key: entry.key)
-            records[parsed.keyVersion] = parsed
+            if let existing = latestRecord {
+                if parsed.keyVersion >= existing.keyVersion {
+                    latestRecord = parsed
+                }
+            } else {
+                latestRecord = parsed
+            }
         }
-        let chain = try DriveFolderKeyRecord.unwrapKeyChain(
-            records: records,
-            for: recipientDID,
-            identity: identity,
-            ownerPublicKey: ownerPublicKey,
-            spaceURI: space.uriString()
-        )
-        guard let latestKey = chain.keysByVersion[chain.latestVersion] else {
-            throw DriveError.invalidData
+        guard let latestRecord else {
+            throw DriveError.notConfigured
         }
-        return (chain.latestVersion, latestKey)
+        return latestRecord
     }
 }
