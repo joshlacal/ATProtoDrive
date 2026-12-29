@@ -43,6 +43,7 @@ struct DriveComparisonTextCache: Sendable {
     private(set) var totalBytes: Int = 0
 
     var count: Int { entries.count }
+    var isEmpty: Bool { entries.isEmpty }
 
     init(maxBytes: Int = 16 * 1024 * 1024) {
         self.maxBytes = max(0, maxBytes)
@@ -120,6 +121,7 @@ struct DriveComparisonDiffCache: Sendable {
     private var order: [Key] = []
 
     var count: Int { entries.count }
+    var isEmpty: Bool { entries.isEmpty }
 
     init(maxEntries: Int = 8) {
         self.maxEntries = max(0, maxEntries)

@@ -122,7 +122,7 @@ struct DriveComparisonSessionTests {
         #expect(cache.totalBytes == 8)
 
         cache.clear()
-        #expect(cache.count == 0)
+        #expect(cache.isEmpty)
         #expect(cache.totalBytes == 0)
     }
 
@@ -150,7 +150,7 @@ struct DriveComparisonSessionTests {
         #expect(cache.value(forKey: k3)?.rows == d3.rows)
 
         cache.clear()
-        #expect(cache.count == 0)
+        #expect(cache.isEmpty)
     }
 
     // MARK: - Manifest Indexing Tests
