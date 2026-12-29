@@ -15,13 +15,11 @@ Verifies:
 """
 
 import os
-from pathlib import Path
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
-
+from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_SCRIPT = REPO_ROOT / "script" / "build_labyrinth.sh"
@@ -46,7 +44,7 @@ def unescape_dep(token):
 def parse_generated_depfile(path):
     content = path.read_text(encoding="utf-8")
     lines = [line for line in content.splitlines() if line.strip()]
-    assert len(lines) == 1, "Expected single depfile rule line, got: {}".format(lines)
+    assert len(lines) == 1, f"Expected single depfile rule line, got: {lines}"
     line = lines[0]
 
     colon = -1
@@ -59,7 +57,7 @@ def parse_generated_depfile(path):
         elif ch == ":":
             colon = i
             break
-    assert colon > 0, "Missing target separator in depfile: {}".format(line)
+    assert colon > 0, f"Missing target separator in depfile: {line}"
 
     target = unescape_dep(line[:colon])
     rhs = line[colon + 1 :]
@@ -131,7 +129,9 @@ def create_fixture_workspace(base):
         encoding="utf-8",
     )
     spaces_rs = spaces / "src" / "lib.rs"
-    spaces_rs.write_text("pub fn spaces() -> u32 { petrel_core::petrel() }\n", encoding="utf-8")
+    spaces_rs.write_text(
+        "pub fn spaces() -> u32 { petrel_core::petrel() }\n", encoding="utf-8"
+    )
 
     # labyrinth-protocol sibling crate
     lab_proto = ws / "labyrinth" / "crates" / "labyrinth-protocol"
@@ -150,7 +150,7 @@ def create_fixture_workspace(base):
     lab_manifest = lab / "Cargo.toml"
     lab_manifest.write_text(
         '[package]\nname = "labyrinth"\nversion = "0.1.0"\nedition = "2021"\n\n'
-        '[dependencies]\n'
+        "[dependencies]\n"
         'labyrinth-protocol = { path = "crates/labyrinth-protocol" }\n'
         'atproto-spaces = { path = "../catbird-atproto/atproto-spaces" }\n',
         encoding="utf-8",
@@ -178,7 +178,9 @@ def create_fixture_workspace(base):
         '[package]\nname = "inactive-dev"\nversion = "0.1.0"\nedition = "2021"\n',
         encoding="utf-8",
     )
-    (dev_crate / "src" / "lib.rs").write_text("pub fn dev_only() {}\n", encoding="utf-8")
+    (dev_crate / "src" / "lib.rs").write_text(
+        "pub fn dev_only() {}\n", encoding="utf-8"
+    )
 
     # ATProtoDrive/DriveLabyrinth
     srcroot = ws / "ATProtoDrive"
@@ -188,12 +190,12 @@ def create_fixture_workspace(base):
     dl_manifest.write_text(
         '[package]\nname = "drive-labyrinth"\nversion = "0.1.0"\nedition = "2021"\n\n'
         '[lib]\ncrate-type = ["staticlib", "rlib"]\n\n'
-        '[dependencies]\n'
+        "[dependencies]\n"
         'labyrinth = { path = "../../labyrinth" }\n'
         'inactive-optional = { path = "../../inactive-optional", optional = true }\n\n'
-        '[dev-dependencies]\n'
+        "[dev-dependencies]\n"
         'inactive-dev = { path = "../../inactive-dev" }\n\n'
-        '[features]\n'
+        "[features]\n"
         'recovery-cli = ["dep:inactive-optional"]\n',
         encoding="utf-8",
     )
@@ -205,7 +207,9 @@ def create_fixture_workspace(base):
 
     real_cargo = shutil.which("cargo")
     assert real_cargo, "cargo must be installed to run script/test_build_labyrinth.py"
-    subprocess.run([real_cargo, "generate-lockfile"], cwd=dl, check=True, capture_output=True)
+    subprocess.run(
+        [real_cargo, "generate-lockfile"], cwd=dl, check=True, capture_output=True
+    )
 
     return {
         "real_cargo": real_cargo,
@@ -302,9 +306,18 @@ output.write_bytes(b"".join(chunks))
     xcrun_shim.chmod(xcrun_shim.stat().st_mode | stat.S_IXUSR)
 
 
-def run_build(fixture, bin_dir, built_dir, derived_dir, archs="arm64 x86_64",
-              config="Debug", payload="v1", depfile_mode="normal",
-              lipo_fail=False, include_derived=True):
+def run_build(
+    fixture,
+    bin_dir,
+    built_dir,
+    derived_dir,
+    archs="arm64 x86_64",
+    config="Debug",
+    payload="v1",
+    depfile_mode="normal",
+    lipo_fail=False,
+    include_derived=True,
+):
     rs_sources = [
         str(fixture["dl_rs"]),
         str(fixture["lab_rs"]),
@@ -347,7 +360,7 @@ def assert_no_temp_files(*dirs):
         if not directory.exists():
             continue
         leftovers = [p.name for p in directory.iterdir() if ".tmp." in p.name]
-        assert not leftovers, "Leftover temporary files in {}: {}".format(directory, leftovers)
+        assert not leftovers, f"Leftover temporary files in {directory}: {leftovers}"
 
 
 def main():
@@ -365,7 +378,9 @@ def main():
         input_paths = [BUILD_SCRIPT, fixture["dl_manifest"], fixture["dl_lock"]]
 
         # 1. Initial universal Debug build tracks all .rs files and active local sibling manifests.
-        res = run_build(fixture, bin_dir, built_dir, derived_dir, archs="arm64 x86_64", payload="v1")
+        res = run_build(
+            fixture, bin_dir, built_dir, derived_dir, archs="arm64 x86_64", payload="v1"
+        )
         assert res.returncode == 0, res.stderr
         assert output_lib.is_file()
         assert depfile.is_file()
@@ -392,13 +407,17 @@ def main():
             str(fixture["petrel_ws_manifest"]),
         }
         assert expected_sources.issubset(prereq_set), (
-            "Missing Rust sources: {}".format(expected_sources - prereq_set)
+            f"Missing Rust sources: {expected_sources - prereq_set}"
         )
         assert expected_manifests.issubset(prereq_set), (
-            "Missing local manifests: {}".format(expected_manifests - prereq_set)
+            f"Missing local manifests: {expected_manifests - prereq_set}"
         )
-        assert str(fixture["opt_manifest"]) not in prereq_set, "Inactive optional crate should not be tracked"
-        assert str(fixture["dev_manifest"]) not in prereq_set, "Inactive dev-dependency should not be tracked"
+        assert str(fixture["opt_manifest"]) not in prereq_set, (
+            "Inactive optional crate should not be tracked"
+        )
+        assert str(fixture["dev_manifest"]) not in prereq_set, (
+            "Inactive dev-dependency should not be tracked"
+        )
 
         # Anchor output_lib mtime slightly in the future so clean check sees up-to-date.
         base_mtime = output_lib.stat().st_mtime_ns + 1_000_000_000
@@ -417,23 +436,27 @@ def main():
             cur_mtime = output_lib.stat().st_mtime_ns
             # Edit only the sibling Cargo.toml (no .rs file, no DriveLabyrinth/Cargo.toml or Cargo.lock)
             manifest.write_text(
-                manifest.read_text(encoding="utf-8") + "# manifest-only edit {}\n".format(idx),
+                manifest.read_text(encoding="utf-8") + f"# manifest-only edit {idx}\n",
                 encoding="utf-8",
             )
             newer_mtime = cur_mtime + 2_000_000_000
             os.utime(manifest, ns=(newer_mtime, newer_mtime))
 
             assert is_out_of_date(output_lib, input_paths, depfile), (
-                "Manifest-only change in {} did not invalidate build".format(label)
+                f"Manifest-only change in {label} did not invalidate build"
             )
 
             # Rebuild with changed bytes -> libdrive_labyrinth.a must update content and mtime.
             res = run_build(
-                fixture, bin_dir, built_dir, derived_dir,
-                archs="arm64 x86_64", payload="v{}".format(idx),
+                fixture,
+                bin_dir,
+                built_dir,
+                derived_dir,
+                archs="arm64 x86_64",
+                payload=f"v{idx}",
             )
             assert res.returncode == 0, res.stderr
-            assert "v{}".format(idx) in output_lib.read_text(encoding="utf-8")
+            assert f"v{idx}" in output_lib.read_text(encoding="utf-8")
             updated_mtime = newer_mtime + 1_000_000_000
             os.utime(output_lib, ns=(updated_mtime, updated_mtime))
             assert not is_out_of_date(output_lib, input_paths, depfile)
@@ -441,10 +464,14 @@ def main():
         # 3. No-relink path: byte-identical rebuild preserves libdrive_labyrinth.a mtime.
         stable_mtime = output_lib.stat().st_mtime_ns - 5_000_000_000
         os.utime(output_lib, ns=(stable_mtime, stable_mtime))
-        stable_payload = "v{}".format(len(sibling_manifests) + 1)
+        stable_payload = f"v{len(sibling_manifests) + 1}"
         res = run_build(
-            fixture, bin_dir, built_dir, derived_dir,
-            archs="arm64 x86_64", payload=stable_payload,
+            fixture,
+            bin_dir,
+            built_dir,
+            derived_dir,
+            archs="arm64 x86_64",
+            payload=stable_payload,
         )
         assert res.returncode == 0, res.stderr
         assert output_lib.stat().st_mtime_ns == stable_mtime, (
@@ -457,11 +484,18 @@ def main():
         saved_lib = output_lib.read_bytes()
         for mode in ("missing", "missing-x86_64", "empty"):
             res = run_build(
-                fixture, bin_dir, built_dir, derived_dir,
-                archs="arm64 x86_64", payload="should-not-commit", depfile_mode=mode,
+                fixture,
+                bin_dir,
+                built_dir,
+                derived_dir,
+                archs="arm64 x86_64",
+                payload="should-not-commit",
+                depfile_mode=mode,
             )
-            assert res.returncode != 0, "Expected non-zero exit for depfile mode {}".format(mode)
-            assert "error:" in res.stderr, "Expected clear error message for {}".format(mode)
+            assert res.returncode != 0, (
+                f"Expected non-zero exit for depfile mode {mode}"
+            )
+            assert "error:" in res.stderr, f"Expected clear error message for {mode}"
             assert depfile.read_text(encoding="utf-8") == saved_depfile
             assert output_lib.read_bytes() == saved_lib
             assert output_lib.stat().st_mtime_ns == stable_mtime
@@ -469,8 +503,13 @@ def main():
 
         # 5. xcrun lipo failure cleans up staged files and preserves existing outputs.
         res = run_build(
-            fixture, bin_dir, built_dir, derived_dir,
-            archs="arm64", payload="lipo-fail", lipo_fail=True,
+            fixture,
+            bin_dir,
+            built_dir,
+            derived_dir,
+            archs="arm64",
+            payload="lipo-fail",
+            lipo_fail=True,
         )
         assert res.returncode != 0
         assert depfile.read_text(encoding="utf-8") == saved_depfile
@@ -479,14 +518,24 @@ def main():
 
         # 6. Single-arch Release build and unset DERIVED_FILE_DIR.
         res = run_build(
-            fixture, bin_dir, built_dir, derived_dir,
-            archs="arm64", config="Release", payload="release-v1", include_derived=False,
+            fixture,
+            bin_dir,
+            built_dir,
+            derived_dir,
+            archs="arm64",
+            config="Release",
+            payload="release-v1",
+            include_derived=False,
         )
         assert res.returncode == 0, res.stderr
-        assert "aarch64-apple-darwin:release:release-v1" in output_lib.read_text(encoding="utf-8")
+        assert "aarch64-apple-darwin:release:release-v1" in output_lib.read_text(
+            encoding="utf-8"
+        )
         assert_no_temp_files(built_dir, derived_dir)
 
-    print("PASS: build_labyrinth.sh tracks active sibling manifests, fails safely on missing depfiles, and preserves no-relink on identical output.")
+    print(
+        "PASS: build_labyrinth.sh tracks active sibling manifests, fails safely on missing depfiles, and preserves no-relink on identical output."
+    )
 
 
 if __name__ == "__main__":
