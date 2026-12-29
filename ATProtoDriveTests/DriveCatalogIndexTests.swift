@@ -327,4 +327,46 @@ struct DriveCatalogIndexTests {
         #expect(browser.query.search.isEmpty)
         #expect(browser.visible.map(\.name) == ["Work", "Notes.txt", "Project brief gamma.txt"])
     }
+
+    @Test func catalogIndexComputesSubtreeCountsTotalActiveBytesAndHandlesFolderCyclesSafely() throws {
+        let fixture = try makeFixtureCatalog()
+        let index = DriveCatalogIndex(catalog: fixture.catalog)
+
+        #expect(!index.hasMalformedHierarchy)
+        let projectsSubtree = index.subtreeCounts(of: fixture.projects)
+        // Projects contains: Specs (folder) -> Nested (folder) -> Diagram.png, Spec.txt, Snapshot.atdlock, README
+        #expect(projectsSubtree.folders == 2)
+        #expect(projectsSubtree.files == 4)
+        #expect(projectsSubtree.total == 6)
+
+        let expectedActiveBytes = index.activeFiles.reduce(Int64(0)) { $0 + ($1.current?.size ?? 0) }
+        #expect(index.totalActiveBytes == expectedActiveBytes)
+        #expect(index.totalActiveBytes > 0)
+
+        // Malformed cyclic catalog: A <-> B where A is trashed and B contains a child file.
+        let idA = UUID()
+        let idB = UUID()
+        var folderA = DriveItem(id: idA, parent: idB, name: "CycleA", kind: .folder)
+        folderA.trashedAt = Date()
+        let folderB = DriveItem(id: idB, parent: idA, name: "CycleB", kind: .folder)
+        let childInB = DriveItem(parent: idB, name: "Leaked.txt", kind: .file, versions: [version("secret")])
+
+        let malformed = DriveCatalog(
+            revision: 1,
+            items: [
+                idA: folderA,
+                idB: folderB,
+                childInB.id: childInB,
+            ]
+        )
+
+        let cyclicIndex = DriveCatalogIndex(catalog: malformed)
+        #expect(cyclicIndex.hasMalformedHierarchy)
+        #expect(cyclicIndex.isTrashed(folderA))
+        #expect(cyclicIndex.isTrashed(folderB))
+        #expect(cyclicIndex.isTrashed(childInB))
+        #expect(cyclicIndex.activeItems.isEmpty)
+        #expect(cyclicIndex.activeFiles.isEmpty)
+        #expect(cyclicIndex.topLevelTrashed.contains { $0.id == idA })
+    }
 }

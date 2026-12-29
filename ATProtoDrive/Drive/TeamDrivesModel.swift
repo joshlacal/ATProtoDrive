@@ -24,6 +24,27 @@ struct TeamDriveRoleGrantDraft: Identifiable, Hashable, Sendable {
         ]
     }
 
+    /// Returns a specific plain-English validation reason when role grants are invalid, or `nil` when valid.
+    static func validationError(for drafts: [TeamDriveRoleGrantDraft]) -> String? {
+        guard !drafts.isEmpty else {
+            return "Add at least one role grant. Empty role lists are rejected."
+        }
+        var seen: Set<String> = []
+        for draft in drafts {
+            let trimmed = draft.role.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                return "Every role row needs a role name (for example: admin, editor, or viewer)."
+            }
+            if !seen.insert(trimmed).inserted {
+                return "Duplicate role “\(trimmed)”. Each role can only appear once."
+            }
+            if !draft.read && !draft.write {
+                return "Role “\(trimmed)” must allow Read, Write, or both."
+            }
+        }
+        return nil
+    }
+
     /// Validates and converts editable drafts into `SpaceGroupRoleGrant` entries.
     /// Rejects empty lists, blank/duplicate role names, and grants with neither read nor write access.
     static func validatedGrants(from drafts: [TeamDriveRoleGrantDraft]) throws -> [SpaceGroupRoleGrant] {
@@ -91,6 +112,17 @@ struct DiscoveredTeamDriveSpace: Identifiable, Hashable, Sendable {
 /// Parses `PetrelGroups` `ActorGroupsResponse` and `GroupDetailsResponse` JSON payloads
 /// without coupling to internal struct field naming across Petrel versions.
 enum TeamDriveDiscoveryParser {
+    /// Produces a readable default Team Drive title for a Space key (`skey`), preserving short human slugs
+    /// like `design-docs` while compacting generated UUID keys to an 8-character prefix.
+    static func defaultDriveName(forSkey skey: String) -> String {
+        let trimmed = skey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Team Drive" }
+        if UUID(uuidString: trimmed) != nil || trimmed.count > 24 {
+            return "Team Drive · \(trimmed.prefix(8))"
+        }
+        return "Team Drive · \(trimmed)"
+    }
+
     static func parseActorGroups(from data: Data) -> [DiscoveredAtmosphereGroup] {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return []
@@ -263,6 +295,21 @@ final class TeamDrivesModel {
     static let defaultGroupHostOrigin = "https://groups.tidder.online"
     private static let hostOriginDefaultsKey = "ATProtoDrive.TeamDrives.groupHostOrigin"
 
+    /// Validates and normalizes an Atmosphere Group Host origin string, requiring HTTPS and a host.
+    nonisolated static func normalizedGroupHostURL(from raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let candidate = trimmed.contains("://") ? trimmed : "https://\(trimmed)"
+        guard let components = URLComponents(string: candidate),
+              components.scheme?.lowercased() == "https",
+              let host = components.host,
+              !host.isEmpty,
+              host.contains(".") || host == "localhost",
+              let url = components.url
+        else { return nil }
+        return url
+    }
+
     var groupHostOrigin: String {
         didSet {
             let trimmed = groupHostOrigin.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -295,7 +342,7 @@ final class TeamDrivesModel {
         var discoveredGroups: [DiscoveredAtmosphereGroup] = []
         var discoveryError: String?
 
-        if let originURL = URL(string: groupHostOrigin.trimmingCharacters(in: .whitespacesAndNewlines)),
+        if let originURL = Self.normalizedGroupHostURL(from: groupHostOrigin),
            let hostConfig = try? GroupHostConfiguration(origin: originURL) {
             do {
                 let actorResponse = try await bridge.listActorGroups(actor: account.id, host: hostConfig)
@@ -318,6 +365,8 @@ final class TeamDrivesModel {
             } catch {
                 discoveryError = DriveBrowser.describe(error)
             }
+        } else {
+            discoveryError = "Group Host URL must be a valid https:// address (for example, \(Self.defaultGroupHostOrigin))."
         }
 
         // Collect all candidate blue.catbird.drive.team SpaceRefs from discovered groups and SpaceListModel.
@@ -441,7 +490,7 @@ final class TeamDrivesModel {
             groupDID: groupDID,
             groupHandle: groupHandle,
             groupDisplayName: groupDisplayName,
-            driveName: cleanName.isEmpty ? "Team Drive · \(ref.skey.prefix(8))" : cleanName,
+            driveName: cleanName.isEmpty ? TeamDriveDiscoveryParser.defaultDriveName(forSkey: ref.skey) : cleanName,
             roleGrants: grants,
             publicRead: false,
             unlisted: unlisted,
@@ -471,7 +520,7 @@ final class TeamDrivesModel {
         calls: DriveV3ClientCalls
     ) async -> DiscoveredTeamDriveSpace {
         let fallbackName = group?.displayName ?? ref.spaceDID
-        let driveLabel = "Team Drive · \(ref.skey.prefix(8))"
+        let driveLabel = TeamDriveDiscoveryParser.defaultDriveName(forSkey: ref.skey)
         do {
             let found = try await calls.getSpace(.init(space: ref))
             let summary = SpacePolicyHelper.summarizePolicy(found.policy)
