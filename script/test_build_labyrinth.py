@@ -365,7 +365,7 @@ def assert_no_temp_files(*dirs):
 
 def main():
     with tempfile.TemporaryDirectory(prefix="test-build-labyrinth-") as tmp:
-        base = Path(tmp)
+        base = Path(tmp).resolve()
         fixture = create_fixture_workspace(base)
         bin_dir = base / "bin"
         bin_dir.mkdir()
