@@ -24,6 +24,58 @@ public enum ActivityFilter: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+enum ActivitySortOrder: String, CaseIterable, Identifiable, Sendable {
+    case queueOrder = "Queue Order"
+    case newestFirst = "Newest First"
+    case status = "Status"
+    case largestFirst = "Largest First"
+
+    var id: String { rawValue }
+
+    func sort(_ jobs: [TransferJobRecord]) -> [TransferJobRecord] {
+        switch self {
+        case .queueOrder:
+            return jobs
+        case .newestFirst:
+            return jobs.sorted { lhs, rhs in
+                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+        case .status:
+            return jobs.sorted { lhs, rhs in
+                let leftRank = Self.statusRank(lhs.state)
+                let rightRank = Self.statusRank(rhs.state)
+                if leftRank != rightRank { return leftRank < rightRank }
+                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+        case .largestFirst:
+            return jobs.sorted { lhs, rhs in
+                let leftSize = max(lhs.totalBytes ?? 0, lhs.bytesCompleted)
+                let rightSize = max(rhs.totalBytes ?? 0, rhs.bytesCompleted)
+                if leftSize != rightSize { return leftSize > rightSize }
+                if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
+                return lhs.id.uuidString < rhs.id.uuidString
+            }
+        }
+    }
+
+    private static func statusRank(_ state: TransferState) -> Int {
+        switch state {
+        case .running: 0
+        case .verifying: 1
+        case .discovering: 2
+        case .queued: 3
+        case .waitingForPermission: 4
+        case .paused: 5
+        case .failed: 6
+        case .interrupted: 7
+        case .completed: 8
+        case .cancelled: 9
+        }
+    }
+}
+
 /// Counts in the picker reflect the query. The queue summary always covers every transfer.
 struct ActivityResults {
     let jobs: [TransferJobRecord]
@@ -31,29 +83,52 @@ struct ActivityResults {
     let counts: [ActivityFilter: Int]
     let active: Int
     let attention: Int
+    let completed: Int
+    let relaunchInterrupted: Int
 
-    init(_ jobs: [TransferJobRecord], search: String, filter: ActivityFilter) {
+    init(
+        _ jobs: [TransferJobRecord],
+        search: String,
+        filter: ActivityFilter,
+        sortOrder: ActivitySortOrder = .queueOrder
+    ) {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)
         var counts = Dictionary(uniqueKeysWithValues: ActivityFilter.allCases.map { ($0, 0) })
         var visible: [TransferJobRecord] = []
-        var active = 0, attention = 0
+        var active = 0
+        var attention = 0
+        var completed = 0
+        var relaunchInterrupted = 0
+
         for job in jobs {
             let status = ActivityFilter(state: job.state)
             if status == .active { active += 1 }
             if status == .attention { attention += 1 }
-            guard query.isEmpty || job.title.localizedStandardContains(query)
+            if status == .completed { completed += 1 }
+            if job.isRelaunchInterrupted { relaunchInterrupted += 1 }
+
+            guard query.isEmpty
+                || job.title.localizedStandardContains(query)
                 || job.subtitle?.localizedStandardContains(query) == true
+                || job.phaseDescription?.localizedStandardContains(query) == true
                 || job.errorMessage?.localizedStandardContains(query) == true
-                || job.kind.displayLabel.localizedStandardContains(query) else { continue }
+                || job.kind.displayLabel.localizedStandardContains(query) else {
+                continue
+            }
             counts[.all, default: 0] += 1
             counts[status, default: 0] += 1
-            if filter == .all || filter == status { visible.append(job) }
+            if filter == .all || filter == status {
+                visible.append(job)
+            }
         }
+
         self.query = query
-        self.jobs = visible
+        self.jobs = sortOrder.sort(visible)
         self.counts = counts
         self.active = active
         self.attention = attention
+        self.completed = completed
+        self.relaunchInterrupted = relaunchInterrupted
     }
 }
 
@@ -113,9 +188,12 @@ public struct ActivityView: View {
     private let explicitQueue: TransferQueue?
 
     @State private var selectedFilter: ActivityFilter = .all
+    @State private var sortOrder: ActivitySortOrder = .queueOrder
     @State private var find = ActivityFind()
     @State private var search = ""
     @State private var confirmingClear = false
+    @State private var transientNotice: String?
+    @State private var transientNoticeTask: Task<Void, Never>?
     @FocusState private var searching: Bool
 
     public init(transferQueue: TransferQueue? = nil) {
@@ -139,56 +217,73 @@ public struct ActivityView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(NSColor.windowBackgroundColor))
+        .background(DriveTheme.workspaceCanvas)
         .navigationTitle("Activity")
+        .onDisappear {
+            transientNoticeTask?.cancel()
+            transientNoticeTask = nil
+        }
     }
 
     private func activityContent(queue: TransferQueue) -> some View {
-        let results = ActivityResults(queue.jobs, search: search, filter: selectedFilter)
+        let results = ActivityResults(
+            queue.jobs,
+            search: search,
+            filter: selectedFilter,
+            sortOrder: sortOrder
+        )
         let connected = accountStore.map { Set($0.accounts.map(\.id)) }
         let visibleIDs = results.jobs.map(\.id)
+        let hasRelaunchNotice = results.relaunchInterrupted > 0
+            && (selectedFilter == .all || selectedFilter == .attention)
+            && results.jobs.contains(where: \.isRelaunchInterrupted)
 
         return VStack(spacing: 0) {
             toolbarBar(queue: queue, results: results)
             Divider()
+
             if let persistenceError = queue.lastPersistenceError {
                 InlineErrorBanner(
                     message: "Transfer history could not be saved: \(persistenceError)"
                 )
+                Divider()
             }
+
+            if let transientNotice {
+                HStack(spacing: 8) {
+                    Image(systemName: "info.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(DriveTheme.systemAccent)
+                    Text(transientNotice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Dismiss") {
+                        self.transientNotice = nil
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                }
+                .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+                .padding(.vertical, 6)
+                .background(DriveTheme.subtleSurfaceFill)
+                Divider()
+            }
+
+            if hasRelaunchNotice {
+                relaunchNoticeBanner(count: results.relaunchInterrupted)
+                Divider()
+            }
+
             if queue.jobs.isEmpty {
                 ContentUnavailableView(
                     "No Transfers",
                     systemImage: "arrow.down.circle",
-                    description: Text("File downloads, previews, and verified backups appear here with live progress and recovery status.")
+                    description: Text("File downloads, previews, and verified backups appear here with live progress, throughput, and recovery status.")
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if results.jobs.isEmpty {
-                ContentUnavailableView {
-                    Label("No Matching Transfers", systemImage: "line.3.horizontal.decrease.circle")
-                } description: {
-                    if results.query.isEmpty {
-                        Text("There are no transfers in “\(selectedFilter.rawValue)”.")
-                    } else if results.counts[.all] == 0 {
-                        Text("Try a different name, transfer type or error message.")
-                    } else {
-                        Text("Other statuses have results for “\(results.query)”.")
-                    }
-                } actions: {
-                    if selectedFilter != .all && results.counts[.all] != 0 {
-                        Button("Show All Statuses") { selectedFilter = .all }
-                    }
-                    if !results.query.isEmpty {
-                        Button("Clear Search") { clearSearch() }
-                    }
-                    if selectedFilter != .all && results.counts[.all] == 0 {
-                        Button("Show All Transfers") {
-                            selectedFilter = .all
-                            search = ""
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                emptyFilterState(results: results)
             } else {
                 columnHeaderBar
                 Divider()
@@ -202,6 +297,7 @@ public struct ActivityView: View {
                             job: job,
                             telemetry: queue.telemetry(for: job.id),
                             isPublishing: queue.isPublishing(jobID: job.id),
+                            allowsReorder: sortOrder == .queueOrder,
                             canPause: canPause,
                             canResume: canResume,
                             canRetry: canRetry,
@@ -210,48 +306,235 @@ public struct ActivityView: View {
                             onResume: { queue.resume(jobID: job.id) },
                             onCancel: { queue.cancel(jobID: job.id) },
                             onRetry: { queue.retry(jobID: job.id) },
-                            onRevealInFinder: revealInFinder
+                            onDismiss: { queue.dismiss(jobID: job.id) },
+                            onRevealInFinder: revealInFinder,
+                            onCopyText: copyToPasteboard
                         )
                         .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
                         .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                        .listRowBackground(Color.clear)
                     }
-                    .onMove { source, destination in
+                    .onMove(perform: sortOrder == .queueOrder ? { source, destination in
                         queue.reorder(visibleJobIDs: visibleIDs, fromOffsets: source, toOffset: destination)
-                    }
+                    } : nil)
                 }
                 .listStyle(.plain)
+                .scrollContentBackground(.hidden)
             }
+
+            Divider()
+            statusBar(queue: queue, results: results)
+        }
+    }
+
+    private func relaunchNoticeBanner(count: Int) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "clock.badge.exclamationmark")
+                .font(.callout)
+                .foregroundStyle(DriveTheme.conflictAmber)
+            Text(
+                count == 1
+                    ? "1 transfer was in progress when ATProtoDrive closed. Unfinished staged files were discarded safely — restart from the original source or dismiss the entry."
+                    : "\(count) transfers were in progress when ATProtoDrive closed. Unfinished staged files were discarded safely — restart from their original source or dismiss each entry."
+            )
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+        }
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+        .padding(.vertical, 8)
+        .background(DriveTheme.conflictAmber.opacity(0.08))
+    }
+
+    @ViewBuilder
+    private func emptyFilterState(results: ActivityResults) -> some View {
+        if results.query.isEmpty && selectedFilter == .attention {
+            ContentUnavailableView {
+                Label("Everything Looks Good", systemImage: "checkmark.circle")
+                    .foregroundStyle(DriveTheme.encryptedGreen)
+            } description: {
+                Text("No failed or interrupted transfers need attention.")
+            } actions: {
+                Button("Show All Transfers") { selectedFilter = .all }
+                    .buttonStyle(.bordered)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if results.query.isEmpty && selectedFilter == .active {
+            ContentUnavailableView {
+                Label("No Active Transfers", systemImage: "checkmark.circle")
+            } description: {
+                Text("All queued transfers have finished.")
+            } actions: {
+                Button("Show All Transfers") { selectedFilter = .all }
+                    .buttonStyle(.bordered)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            ContentUnavailableView {
+                Label("No Matching Transfers", systemImage: "line.3.horizontal.decrease.circle")
+            } description: {
+                if results.query.isEmpty {
+                    Text("There are no transfers in “\(selectedFilter.rawValue)”.")
+                } else if results.counts[.all] == 0 {
+                    Text("Try a different filename, transfer type, phase, or error message.")
+                } else {
+                    Text("Other statuses have results for “\(results.query)”.")
+                }
+            } actions: {
+                HStack(spacing: 8) {
+                    if selectedFilter != .all && results.counts[.all] != 0 {
+                        Button("Show All Statuses") { selectedFilter = .all }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    if !results.query.isEmpty {
+                        Button("Clear Search") { clearSearch() }
+                            .buttonStyle(.bordered)
+                    }
+                    if selectedFilter != .all && results.counts[.all] == 0 {
+                        Button("Show All Transfers") {
+                            selectedFilter = .all
+                            search = ""
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
     private func toolbarBar(queue: TransferQueue, results: ActivityResults) -> some View {
-        HStack(spacing: 12) {
+        let nonActiveCount = queue.finishedCount
+        let hasOtherFinished = nonActiveCount > queue.completedCount
+
+        return HStack(spacing: 10) {
             ViewThatFits(in: .horizontal) {
-                statusPicker(results).pickerStyle(.segmented).fixedSize()
-                statusPicker(results).pickerStyle(.menu)
+                filterPillStrip(results)
+                statusPicker(results).pickerStyle(.menu).fixedSize()
             }
 
             Spacer(minLength: 8)
 
             searchField
 
-            Button("Clear Finished…") { confirmingClear = true }
-                .buttonStyle(.borderless)
-                .foregroundStyle(queue.jobs.count == results.active ? Color.secondary : Color.accentColor)
-                .disabled(queue.jobs.count == results.active)
-                .fixedSize()
-                .confirmationDialog("Clear finished transfer history?", isPresented: $confirmingClear) {
-                    Button("Clear Finished", role: .destructive) { queue.clearFinished() }
-                    Button("Cancel", role: .cancel) {}
-                } message: {
-                    Text("This removes all finished transfers, including failed, interrupted and cancelled ones outside this view. You’ll lose their retry options. Files stay on disk.")
+            Menu {
+                Picker("Sort By", selection: $sortOrder) {
+                    ForEach(ActivitySortOrder.allCases) { order in
+                        Text(order.rawValue).tag(order)
+                    }
                 }
+            } label: {
+                Label("Sort", systemImage: "arrow.up.arrow.down")
+                    .labelStyle(.iconOnly)
+                    .font(.callout)
+                    .foregroundStyle(sortOrder == .queueOrder ? Color.secondary : DriveTheme.systemAccent)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Sort transfers (\(sortOrder.rawValue))")
+            .accessibilityLabel("Sort transfers")
+
+            if queue.completedCount > 0 {
+                Button("Clear Completed") {
+                    let count = queue.completedCount
+                    queue.clearCompleted()
+                    showTransientNotice("Cleared \(count) completed \(count == 1 ? "transfer" : "transfers")")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .fixedSize()
+                .help("Remove completed transfers from history. Files stay on disk.")
+            }
+
+            if queue.retryableCount > 0 || hasOtherFinished {
+                Menu {
+                    if queue.retryableCount > 0 {
+                        Button("Retry All (\(queue.retryableCount))", systemImage: "arrow.clockwise") {
+                            queue.retryAllRetryable()
+                        }
+                    }
+                    if queue.completedCount > 0 {
+                        Button("Clear Completed (\(queue.completedCount))", systemImage: "checkmark.circle") {
+                            queue.clearCompleted()
+                        }
+                    }
+                    if nonActiveCount > 0 {
+                        if queue.retryableCount > 0 || queue.completedCount > 0 {
+                            Divider()
+                        }
+                        Button("Clear All Finished…", systemImage: "trash", role: .destructive) {
+                            confirmingClear = true
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Transfer queue actions")
+                .accessibilityLabel("More transfer actions")
+            }
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
         .padding(.vertical, 10)
         .background(.bar)
         .focusedSceneValue(\.browserFocusSearchAction, find.action)
         .onChange(of: find.request) { searching = true }
+        .confirmationDialog("Clear finished transfer history?", isPresented: $confirmingClear) {
+            Button("Clear All Finished", role: .destructive) { queue.clearFinished() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This removes all finished transfers, including failed, interrupted, and cancelled ones. You’ll lose their retry options. Files stay on disk.")
+        }
+    }
+
+    private func filterPillStrip(_ results: ActivityResults) -> some View {
+        HStack(spacing: 2) {
+            ForEach(ActivityFilter.allCases) { filter in
+                let count = results.counts[filter, default: 0]
+                let isSelected = selectedFilter == filter
+                let showAttentionDot = filter == .attention && count > 0
+
+                Button {
+                    selectedFilter = filter
+                } label: {
+                    HStack(spacing: 5) {
+                        if showAttentionDot {
+                            Circle()
+                                .fill(DriveTheme.conflictAmber)
+                                .frame(width: 6, height: 6)
+                        }
+                        Text(filter.rawValue)
+                        Text("\(count)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(isSelected ? .primary : .tertiary)
+                    }
+                    .font(.callout.weight(isSelected ? .medium : .regular))
+                    .foregroundStyle(isSelected ? .primary : .secondary)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        isSelected ? DriveTheme.selectionFill : Color.clear,
+                        in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                            .strokeBorder(isSelected ? DriveTheme.systemAccent.opacity(0.45) : .clear, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            }
+        }
+        .padding(2)
+        .background(DriveTheme.elevatedControlFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("activity.status")
     }
 
     private var columnHeaderBar: some View {
@@ -262,15 +545,65 @@ public struct ActivityView: View {
                 .frame(width: 82, alignment: .trailing)
             Text("ETA")
                 .frame(width: 58, alignment: .trailing)
-            Text("Bytes")
-                .frame(width: 132, alignment: .trailing)
+            Text("Progress")
+                .frame(width: 142, alignment: .trailing)
             Text("Actions")
-                .frame(width: 140, alignment: .trailing)
+                .frame(width: 158, alignment: .trailing)
         }
         .font(.caption.weight(.medium))
         .foregroundStyle(.secondary)
-        .padding(.horizontal, 18)
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
         .padding(.vertical, 6)
+        .background(DriveTheme.subtleSurfaceFill)
+    }
+
+    private func statusBar(queue: TransferQueue, results: ActivityResults) -> some View {
+        let rate = queue.aggregateBytesPerSecond
+        let rateLabel = rate > 0
+            ? TransferTelemetry(bytesPerSecond: rate).formattedThroughput
+            : nil
+
+        return HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Text("\(queue.jobs.count) \(queue.jobs.count == 1 ? "transfer" : "transfers")")
+                if results.active > 0 {
+                    Text("·").foregroundStyle(.tertiary)
+                    Text("\(results.active) active")
+                        .foregroundStyle(DriveTheme.systemAccent)
+                }
+                if let rateLabel {
+                    Text("·").foregroundStyle(.tertiary)
+                    Text(rateLabel)
+                        .font(.system(.caption, design: .monospaced))
+                }
+                if results.attention > 0 {
+                    Text("·").foregroundStyle(.tertiary)
+                    Text("\(results.attention) need attention")
+                        .foregroundStyle(DriveTheme.conflictAmber)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+
+            Spacer()
+
+            if sortOrder != .queueOrder {
+                Button("Reset Sort") {
+                    sortOrder = .queueOrder
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .foregroundStyle(DriveTheme.systemAccent)
+            } else if results.active > 1 {
+                Text("Drag active rows to adjust order")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+        .frame(height: 28)
+        .background(DriveTheme.subtleSurfaceFill)
     }
 
     private func statusPicker(_ results: ActivityResults) -> some View {
@@ -306,9 +639,9 @@ public struct ActivityView: View {
         }
         .padding(.vertical, 5)
         .padding(.horizontal, 9)
-        .frame(minWidth: 110, idealWidth: 200, maxWidth: 240)
-        .background(.quaternary.opacity(0.65), in: .capsule)
-        .overlay(Capsule().strokeBorder(searching ? Color.accentColor : .clear, lineWidth: 2))
+        .frame(minWidth: 120, idealWidth: 200, maxWidth: 240)
+        .background(DriveTheme.elevatedControlFill, in: .capsule)
+        .overlay(Capsule().strokeBorder(searching ? DriveTheme.systemAccent : .clear, lineWidth: 2))
     }
 
     private func clearSearch() {
@@ -318,8 +651,34 @@ public struct ActivityView: View {
 
     private func revealInFinder(path: String) {
         let url = URL(fileURLWithPath: path)
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        NSWorkspace.shared.activateFileViewerSelecting([url])
+        Task {
+            let exists = await Task.detached(priority: .utility) {
+                FileManager.default.fileExists(atPath: url.path)
+            }.value
+            if exists {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } else {
+                showTransientNotice("“\(url.lastPathComponent)” was moved or removed from disk.")
+            }
+        }
+    }
+
+    private func copyToPasteboard(_ value: String, notice: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        showTransientNotice(notice)
+    }
+
+    private func showTransientNotice(_ message: String) {
+        transientNoticeTask?.cancel()
+        transientNotice = message
+        transientNoticeTask = Task {
+            try? await Task.sleep(for: .seconds(3.0))
+            guard !Task.isCancelled else { return }
+            if transientNotice == message {
+                transientNotice = nil
+            }
+        }
     }
 }
 
@@ -327,6 +686,7 @@ private struct ActivityJobRow: View {
     let job: TransferJobRecord
     let telemetry: TransferTelemetry?
     let isPublishing: Bool
+    let allowsReorder: Bool
     let canPause: Bool
     let canResume: Bool
     let canRetry: Bool
@@ -335,7 +695,11 @@ private struct ActivityJobRow: View {
     let onResume: () -> Void
     let onCancel: () -> Void
     let onRetry: () -> Void
+    let onDismiss: () -> Void
     let onRevealInFinder: (String) -> Void
+    let onCopyText: (String, String) -> Void
+
+    @State private var destinationExists = true
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -343,7 +707,7 @@ private struct ActivityJobRow: View {
                 HStack(spacing: 8) {
                     Image(systemName: "line.3.horizontal")
                         .font(.caption2)
-                        .foregroundStyle(job.state.isActive ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.clear))
+                        .foregroundStyle((allowsReorder && job.state.isActive) ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.clear))
                         .frame(width: 12)
                         .help("Drag to reorder priority")
                         .accessibilityHidden(true)
@@ -355,28 +719,30 @@ private struct ActivityJobRow: View {
                         .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
+                        HStack(spacing: 6) {
                             Text(job.title)
                                 .font(.body.weight(.medium))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                                 .help(job.title)
 
-                            Text(isPublishing ? "Finishing" : job.state.displayLabel)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(stateTint)
-                                .fixedSize()
+                            statusBadge
                         }
 
                         HStack(spacing: 6) {
                             Text(job.kind.displayLabel)
                             if let subtitle = job.subtitle, !subtitle.isEmpty {
-                                Text("·")
+                                Text("·").foregroundStyle(.tertiary)
                                 Text(subtitle)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                             }
-                            Text("·")
+                            if let itemProgress = job.itemProgressLabel {
+                                Text("·").foregroundStyle(.tertiary)
+                                Text(itemProgress)
+                                    .monospacedDigit()
+                            }
+                            Text("·").foregroundStyle(.tertiary)
                             Text(job.updatedAt, format: .relative(presentation: .named))
                         }
                         .font(.caption)
@@ -401,10 +767,10 @@ private struct ActivityJobRow: View {
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
-                    .frame(width: 132, alignment: .trailing)
+                    .frame(width: 142, alignment: .trailing)
 
                 actionButtons
-                    .frame(width: 140, alignment: .trailing)
+                    .frame(width: 158, alignment: .trailing)
             }
             .frame(minHeight: 38)
 
@@ -412,7 +778,7 @@ private struct ActivityJobRow: View {
                 HStack(spacing: 8) {
                     ProgressView(value: progressFraction)
                         .progressViewStyle(.linear)
-                        .tint(job.state == .paused ? Color.orange : Color.accentColor)
+                        .tint(job.state == .paused ? DriveTheme.conflictAmber : DriveTheme.systemAccent)
                         .accessibilityLabel("Progress for \(job.title)")
 
                     if let fraction = progressFraction {
@@ -421,29 +787,137 @@ private struct ActivityJobRow: View {
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
                             .frame(width: 38, alignment: .trailing)
+                    } else if isPublishing {
+                        Text("Finishing…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
                 .padding(.leading, 38)
             }
 
-            if let error = job.errorMessage, !error.isEmpty {
-                Text(error)
-                    .font(.caption)
-                    .foregroundStyle(job.state == .failed ? Color.red : Color.orange)
-                    .fixedSize(horizontal: false, vertical: true)
+            if job.isRelaunchInterrupted {
+                relaunchDetailBox
                     .padding(.leading, 38)
-            }
+            } else {
+                if let error = job.errorMessage, !error.isEmpty {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: job.state == .failed ? "exclamationmark.triangle.fill" : "exclamationmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(job.state == .failed ? DriveTheme.destructiveRed : DriveTheme.conflictAmber)
+                            .padding(.top, 1)
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(job.state == .failed ? DriveTheme.destructiveRed : DriveTheme.conflictAmber)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.leading, 38)
+                }
 
-            if let hint = recoveryHint {
-                Text(hint)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .padding(.leading, 38)
+                if let hint = recoveryHint {
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 38)
+                }
             }
         }
         .padding(.vertical, 4)
         .accessibilityElement(children: .contain)
+        .task(id: job.activityDestinationPath) {
+            guard let path = job.activityDestinationPath else {
+                destinationExists = false
+                return
+            }
+            let exists = await Task.detached(priority: .utility) {
+                FileManager.default.fileExists(atPath: path)
+            }.value
+            guard !Task.isCancelled else { return }
+            destinationExists = exists
+        }
+        .contextMenu {
+            if canPause {
+                Button("Pause", systemImage: "pause.circle", action: onPause)
+            }
+            if canResume {
+                Button("Resume", systemImage: "play.circle", action: onResume)
+            }
+            if job.state.isActive && !isPublishing {
+                Button("Cancel", systemImage: "xmark.circle", action: onCancel)
+            }
+            if canRetry {
+                Button("Retry", systemImage: "arrow.clockwise", action: onRetry)
+            }
+            if let path = job.activityDestinationPath {
+                Button("Reveal in Finder", systemImage: "folder") {
+                    onRevealInFinder(path)
+                }
+                .disabled(!destinationExists)
+
+                Button("Copy Destination Path", systemImage: "doc.on.doc") {
+                    onCopyText(path, "Copied destination path")
+                }
+            }
+            if let error = job.errorMessage, !error.isEmpty {
+                Button("Copy Error Details", systemImage: "doc.on.doc") {
+                    onCopyText(error, "Copied error message")
+                }
+            }
+            if job.state.isFinished {
+                Divider()
+                Button("Remove from History", systemImage: "trash", role: .destructive, action: onDismiss)
+            }
+        }
+    }
+
+    private var statusBadge: some View {
+        let labelText: String = {
+            if isPublishing { return "Finishing" }
+            if job.isRelaunchInterrupted { return "Interrupted on Relaunch" }
+            return job.effectivePhaseLabel
+        }()
+
+        return HStack(spacing: 4) {
+            Image(systemName: job.state.symbolName)
+                .font(.caption2)
+            Text(labelText)
+                .font(.caption.weight(.medium))
+        }
+        .foregroundStyle(stateTint)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(stateTint.opacity(0.12), in: Capsule())
+        .fixedSize()
+    }
+
+    private var relaunchDetailBox: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "arrow.trianglehead.2.counterclockwise.rotate.90")
+                .font(.caption)
+                .foregroundStyle(DriveTheme.conflictAmber)
+                .padding(.top, 1)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Stopped when ATProtoDrive closed before finishing. No partial file was committed.")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let hint = recoveryHint {
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 4)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(DriveTheme.conflictAmber.opacity(0.08), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control))
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                .strokeBorder(DriveTheme.conflictAmber.opacity(0.28), lineWidth: 1)
+        )
     }
 
     private var progressFraction: Double? {
@@ -470,7 +944,7 @@ private struct ActivityJobRow: View {
                 .accessibilityLabel("Pause \(job.title)")
                 .buttonStyle(.borderless)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(DriveTheme.systemAccent)
             }
             if canResume {
                 Button("Resume") {
@@ -479,7 +953,7 @@ private struct ActivityJobRow: View {
                 .accessibilityLabel("Resume \(job.title)")
                 .buttonStyle(.borderless)
                 .font(.caption.weight(.medium))
-                .foregroundStyle(Color.accentColor)
+                .foregroundStyle(DriveTheme.systemAccent)
             }
             if job.state.isActive && !isPublishing {
                 Button("Cancel") {
@@ -495,18 +969,38 @@ private struct ActivityJobRow: View {
                     onRetry()
                 }
                 .accessibilityLabel("Retry \(job.title)")
-                .buttonStyle(.borderless)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(Color.accentColor)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
             }
-            if let destinationPath = job.activityDestinationPath, FileManager.default.fileExists(atPath: destinationPath) {
-                Button("Reveal") {
-                    onRevealInFinder(destinationPath)
+            if let destinationPath = job.activityDestinationPath {
+                if destinationExists {
+                    Button {
+                        onRevealInFinder(destinationPath)
+                    } label: {
+                        Label("Reveal in Finder", systemImage: "folder")
+                            .font(.caption.weight(.medium))
+                    }
+                    .accessibilityLabel("Reveal \(job.title) in Finder")
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(DriveTheme.systemAccent)
+                } else {
+                    Text("Moved")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .help("This file is no longer at \(destinationPath)")
                 }
-                .accessibilityLabel("Reveal \(job.title) in Finder")
-                .buttonStyle(.borderless)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(Color.accentColor)
+            }
+            if job.state.isFinished {
+                Button {
+                    onDismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .buttonStyle(.plain)
+                .help("Remove from history")
+                .accessibilityLabel("Remove \(job.title) from history")
             }
         }
     }
@@ -531,15 +1025,15 @@ private struct ActivityJobRow: View {
         case .queued, .discovering:
             .secondary
         case .paused, .waitingForPermission, .interrupted:
-            .orange
+            DriveTheme.conflictAmber
         case .running, .verifying:
-            .accentColor
+            DriveTheme.systemAccent
         case .completed:
-            .green
+            DriveTheme.encryptedGreen
         case .cancelled:
             .secondary
         case .failed:
-            .red
+            DriveTheme.destructiveRed
         }
     }
 }

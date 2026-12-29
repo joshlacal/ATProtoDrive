@@ -6,25 +6,100 @@ import UniformTypeIdentifiers
 struct LabyrinthVaultEmblem: View {
     var systemImage: String = "lock.shield.fill"
     var accent: Color = .indigo
+    var size: CGFloat = 56
+
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     var body: some View {
         ZStack {
+            if !reduceTransparency {
+                Circle()
+                    .fill(accent.opacity(0.20))
+                    .frame(width: size + 10, height: size + 10)
+                    .blur(radius: size * 0.24)
+            }
             Circle()
-                .fill(accent.opacity(0.22))
-                .frame(width: 64, height: 64)
-                .blur(radius: 14)
-            Circle()
-                .fill(.quaternary.opacity(0.55))
-                .frame(width: 56, height: 56)
+                .fill(reduceTransparency ? AnyShapeStyle(DriveTheme.inputSurface) : AnyShapeStyle(.quaternary.opacity(0.55)))
+                .frame(width: size, height: size)
                 .overlay(
                     Circle()
-                        .strokeBorder(.separator, lineWidth: 1)
+                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
                 )
             Image(systemName: systemImage)
-                .font(.system(size: 26, weight: .semibold))
+                .font(.system(size: size * 0.46, weight: .semibold))
                 .foregroundStyle(accent.gradient)
         }
         .accessibilityHidden(true)
+    }
+}
+
+/// Calm cryptographic boundary summary explaining what stays private on this Mac vs. what the Space host can observe.
+struct LabyrinthTrustSummaryCard: View {
+    var isTeamDrive: Bool = false
+    var compact: Bool = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: compact ? 8 : 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "shield.lefthalf.filled")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(DriveTheme.vaultIndigoGradient)
+                Text("Privacy Boundary")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 0)
+                Text("End-to-End Encrypted")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(DriveTheme.encryptedGreen)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(DriveTheme.encryptedGreen.opacity(0.12), in: Capsule())
+            }
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: compact ? 7 : 9) {
+                boundaryRow(
+                    icon: "lock.fill",
+                    tint: DriveTheme.encryptedGreen,
+                    title: "Host cannot see",
+                    detail: "File contents, filenames, folder names, folder tree, and version history are encrypted on this Mac before upload."
+                )
+                boundaryRow(
+                    icon: "eye",
+                    tint: .secondary,
+                    title: "Host can see",
+                    detail: isTeamDrive
+                        ? "Ciphertext byte sizes, opaque record keys, sync timestamps, and the Atmosphere Group access policy."
+                        : "Ciphertext byte sizes, opaque record keys, sync timestamps, and Space membership permissions."
+                )
+            }
+        }
+        .padding(compact ? 11 : 13)
+        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+        )
+    }
+
+    private func boundaryRow(icon: String, tint: Color, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: icon)
+                .font(.caption)
+                .foregroundStyle(tint)
+                .frame(width: 14, alignment: .center)
+                .padding(.top, 2)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 }
 
@@ -49,36 +124,118 @@ struct LabyrinthRecoveryCodeField: View {
                     segmentBox(at: index)
                 }
             }
-            .padding(14)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+            .padding(12)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.tile))
             .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(.separator, lineWidth: 1)
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.tile)
+                    .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
             )
 
-            Text("\(code.enteredCharacterCount) of \(LabyrinthRecoveryCode.totalCharacterCount) characters entered")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
+            HStack(spacing: 10) {
+                HStack(spacing: 5) {
+                    if code.isValid {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(DriveTheme.encryptedGreen)
+                    }
+                    Text(
+                        code.isValid
+                            ? "\(LabyrinthRecoveryCode.totalCharacterCount) of \(LabyrinthRecoveryCode.totalCharacterCount) characters · Ready"
+                            : "\(code.enteredCharacterCount) of \(LabyrinthRecoveryCode.totalCharacterCount) characters entered"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(code.isValid ? DriveTheme.encryptedGreen : .secondary)
+                    .monospacedDigit()
+                }
                 .accessibilityLabel("\(code.enteredCharacterCount) of \(LabyrinthRecoveryCode.totalCharacterCount) characters entered")
 
+                Spacer(minLength: 4)
+
+                Button("Paste", systemImage: "doc.on.clipboard") {
+                    pasteFromClipboard()
+                }
+                .buttonStyle(.borderless)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(Color.accentColor)
+                .disabled(disabled)
+                .help("Paste a 40-character recovery code from the clipboard")
+
+                if !code.isEmpty {
+                    Button("Clear") {
+                        code.clear()
+                        validationMessage = nil
+                        invalidSegment = nil
+                        if !disabled {
+                            focusedSegment = 0
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .disabled(disabled)
+                    .help("Clear all entered recovery code groups")
+                }
+            }
+            .padding(.horizontal, 2)
+
             if let validationMessage {
-                Text(validationMessage)
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .padding(.top, 1)
+                    Text(validationMessage)
+                        .font(.callout)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(DriveTheme.destructiveRed.opacity(0.09), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                        .strokeBorder(DriveTheme.destructiveRed.opacity(0.28), lineWidth: 1)
+                )
             }
         }
         .onAppear {
-            if autoFocus && !disabled {
-                focusedSegment = firstIncompleteSegment
-            }
+            requestInitialFocusIfNeeded()
+        }
+        .task(id: autoFocus) {
+            await Task.yield()
+            requestInitialFocusIfNeeded()
         }
         .onChange(of: code) { _, updated in
             if updated.isEmpty {
                 invalidSegment = nil
             }
+        }
+    }
+
+    private func requestInitialFocusIfNeeded() {
+        guard autoFocus, !disabled, focusedSegment == nil else { return }
+        focusedSegment = firstIncompleteSegment
+    }
+
+    private func pasteFromClipboard() {
+        guard !disabled else { return }
+        guard let raw = NSPasteboard.general.string(forType: .string),
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else {
+            validationMessage = "Your clipboard is empty. Copy your 40-character recovery code, then click Paste."
+            return
+        }
+        let targetIndex = focusedSegment ?? firstIncompleteSegment
+        let result = code.applyEdit(raw, at: targetIndex)
+        validationMessage = result.issue?.message
+        if case .invalidCharacters(let segment, _) = result.issue {
+            invalidSegment = segment
+        } else {
+            invalidSegment = nil
+        }
+        if let next = result.nextFocusSegment {
+            focusedSegment = next
         }
     }
 
@@ -98,13 +255,13 @@ struct LabyrinthRecoveryCodeField: View {
         let isEmpty = code.segment(at: index).isEmpty
 
         let borderColor: Color = if isInvalid {
-            .red
+            DriveTheme.destructiveRed
         } else if isFocused {
-            .accentColor
+            DriveTheme.systemAccent
         } else if isComplete {
-            .secondary.opacity(0.45)
+            DriveTheme.encryptedGreen.opacity(0.55)
         } else {
-            .secondary.opacity(0.22)
+            DriveTheme.hairlineDivider
         }
 
         let binding = Binding<String>(
@@ -124,45 +281,53 @@ struct LabyrinthRecoveryCodeField: View {
             }
         )
 
-        return TextField("", text: binding)
-            .textFieldStyle(.plain)
-            .font(.system(.body, design: .monospaced).weight(.medium))
-            .monospacedDigit()
-            .multilineTextAlignment(.center)
-            .autocorrectionDisabled(true)
-            .disabled(disabled)
-            .focused($focusedSegment, equals: index)
-            .padding(.vertical, 9)
-            .padding(.horizontal, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color(nsColor: .textBackgroundColor).opacity(isEmpty && !isFocused ? 0.55 : 0.92))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                    .strokeBorder(borderColor, lineWidth: isFocused || isInvalid ? 2 : 1)
-            )
-            .onKeyPress(.delete) {
-                guard !disabled, code.segment(at: index).isEmpty, index > 0 else {
+        return VStack(spacing: 2) {
+            Text("\(index + 1)")
+                .font(.system(size: 9, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(isFocused ? Color.accentColor : Color.secondary.opacity(0.75))
+                .accessibilityHidden(true)
+
+            TextField("•••••", text: binding)
+                .textFieldStyle(.plain)
+                .font(.system(.body, design: .monospaced).weight(.medium))
+                .monospacedDigit()
+                .multilineTextAlignment(.center)
+                .autocorrectionDisabled(true)
+                .disabled(disabled)
+                .focused($focusedSegment, equals: index)
+                .onKeyPress(.delete) {
+                    guard !disabled, code.segment(at: index).isEmpty, index > 0 else {
+                        return .ignored
+                    }
+                    if let previous = code.handleBackwardDeleteFromEmptySegment(at: index) {
+                        focusedSegment = previous
+                        validationMessage = nil
+                        invalidSegment = nil
+                        return .handled
+                    }
                     return .ignored
                 }
-                if let previous = code.handleBackwardDeleteFromEmptySegment(at: index) {
-                    focusedSegment = previous
-                    validationMessage = nil
-                    invalidSegment = nil
-                    return .handled
+                .onSubmit {
+                    if code.isValid {
+                        onSubmitComplete?()
+                    } else if index + 1 < LabyrinthRecoveryCode.segmentCount {
+                        focusedSegment = index + 1
+                    }
                 }
-                return .ignored
-            }
-            .onSubmit {
-                if code.isValid {
-                    onSubmitComplete?()
-                } else if index + 1 < LabyrinthRecoveryCode.segmentCount {
-                    focusedSegment = index + 1
-                }
-            }
-            .accessibilityLabel("Recovery code group \(index + 1) of \(LabyrinthRecoveryCode.segmentCount)")
-            .privacySensitive()
+                .accessibilityLabel("Recovery code group \(index + 1) of \(LabyrinthRecoveryCode.segmentCount)")
+                .privacySensitive()
+        }
+        .padding(.vertical, 6)
+        .padding(.horizontal, 6)
+        .background(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .fill(DriveTheme.inputSurface.opacity(isEmpty && !isFocused ? 0.65 : 0.96))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .strokeBorder(borderColor, lineWidth: isFocused || isInvalid ? 2 : 1)
+        )
     }
 }
 
@@ -313,6 +478,157 @@ enum LabyrinthRecoveryCardExporter {
     }
 }
 
+/// Recessed revealed-code card shared across `DriveEncryptionSheet`, `DriveWorkspaceLensViews`,
+/// and `CreateTeamDriveSheet` with live Copy confirmation, 60-second clipboard auto-clear reminder,
+/// and Save/Print card export actions.
+struct LabyrinthRevealedCodeCard: View {
+    let rawCode: String
+    let accountHandle: String?
+    let spaceURI: String?
+    var title: String = "Recovery code (store somewhere separate and safe):"
+    var compact: Bool = false
+    var onCopied: (() -> Void)? = nil
+    var onHide: (() -> Void)? = nil
+
+    @State private var copyFeedback = DriveCodeCopyFeedback()
+    @State private var statusMessage: String?
+
+    private var parsedCode: LabyrinthRecoveryCode? {
+        LabyrinthRecoveryCode.parse(rawCode)
+    }
+
+    private var displayCode: String {
+        parsedCode?.groupedHyphenated ?? rawCode
+    }
+
+    private var gridColumns: [GridItem] {
+        Array(repeating: GridItem(.flexible(), spacing: 6), count: compact ? 2 : 4)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title)
+                .font(.callout.weight(.medium))
+
+            if let parsedCode {
+                LazyVGrid(columns: gridColumns, spacing: 6) {
+                    ForEach(0..<LabyrinthRecoveryCode.segmentCount, id: \.self) { index in
+                        VStack(spacing: 1) {
+                            Text("Group \(index + 1)")
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Text(parsedCode.segment(at: index))
+                                .font(.system(compact ? .caption : .callout, design: .monospaced).weight(.semibold))
+                                .monospacedDigit()
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .padding(.horizontal, 4)
+                        .background(DriveTheme.inputSurface.opacity(0.9), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                        )
+                    }
+                }
+                .privacySensitive()
+            } else {
+                Text(displayCode)
+                    .font(.system(compact ? .caption : .body, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(DriveTheme.inputSurface, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                            .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                    )
+                    .textSelection(.enabled)
+                    .privacySensitive()
+            }
+
+            HStack(spacing: 8) {
+                Button(
+                    copyFeedback.generation == nil ? "Copy Code" : "Copied",
+                    systemImage: copyFeedback.generation == nil ? "doc.on.doc" : "checkmark"
+                ) {
+                    let generation = LabyrinthRecoveryCardView.copyRecoveryCode(displayCode)
+                    copyFeedback.record(generation)
+                    if generation != nil {
+                        statusMessage = "Copied — clipboard clears automatically after \(DriveCodeCopyFeedback.lifetime)s."
+                        onCopied?()
+                    }
+                }
+                .task(id: copyFeedback.generation) {
+                    guard let generation = copyFeedback.generation else { return }
+                    while copyFeedback.generation == generation {
+                        do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                        copyFeedback.refresh(observing: generation, current: NSPasteboard.general.changeCount)
+                    }
+                }
+
+                if let parsedCode, !compact {
+                    Button("Save Card…", systemImage: "square.and.arrow.down") {
+                        if LabyrinthRecoveryCardExporter.saveCard(
+                            code: parsedCode,
+                            accountHandle: accountHandle,
+                            spaceURI: spaceURI
+                        ) {
+                            statusMessage = "Recovery card saved with private permissions."
+                            onCopied?()
+                        }
+                    }
+
+                    Button("Print…", systemImage: "printer") {
+                        if LabyrinthRecoveryCardExporter.printCard(
+                            code: parsedCode,
+                            accountHandle: accountHandle,
+                            spaceURI: spaceURI
+                        ) {
+                            statusMessage = "Recovery card sent to printer."
+                            onCopied?()
+                        }
+                    }
+                }
+
+                Spacer(minLength: 0)
+
+                if let onHide {
+                    Button("Hide Code") {
+                        onHide()
+                    }
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            if let statusMessage {
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(DriveTheme.encryptedGreen)
+                    Text(statusMessage)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Text("Copied codes clear from the clipboard automatically after \(DriveCodeCopyFeedback.lifetime) seconds.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+        }
+        .padding(12)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.tile))
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.tile)
+                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+        )
+    }
+}
+
 /// Tactile recessed recovery card used during My Drive Labyrinth setup and
 /// plaintext-to-Labyrinth upgrades, pairing Copy / Save / Print actions with
 /// a compact two-segment verification step.
@@ -328,6 +644,7 @@ struct LabyrinthRecoveryCardView: View {
 
     @State private var copyFeedback = DriveCodeCopyFeedback()
     @State private var savedConfirmation: String?
+    @FocusState private var focusedChallengeField: Int?
 
     private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
 
@@ -369,13 +686,13 @@ struct LabyrinthRecoveryCardView: View {
                         .padding(.vertical, 7)
                         .padding(.horizontal, 4)
                         .background(
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(Color(nsColor: .textBackgroundColor).opacity(0.85))
+                            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                                .fill(DriveTheme.inputSurface.opacity(0.90))
                         )
                         .overlay(
-                            RoundedRectangle(cornerRadius: 8)
+                            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
                                 .strokeBorder(
-                                    highlighted ? Color.accentColor.opacity(0.75) : Color.secondary.opacity(0.25),
+                                    highlighted ? Color.accentColor.opacity(0.75) : DriveTheme.hairlineDivider,
                                     lineWidth: highlighted ? 1.5 : 1
                                 )
                         )
@@ -392,7 +709,10 @@ struct LabyrinthRecoveryCardView: View {
                         copyFeedback.record(generation)
                         if generation != nil {
                             hasRecordedCard = true
-                            savedConfirmation = "Copied to clipboard"
+                            savedConfirmation = "Copied — clipboard clears automatically after \(DriveCodeCopyFeedback.lifetime)s."
+                            if firstAnswer.isEmpty {
+                                focusedChallengeField = 0
+                            }
                         }
                     }
                     .task(id: copyFeedback.generation) {
@@ -410,7 +730,10 @@ struct LabyrinthRecoveryCardView: View {
                             spaceURI: spaceURI
                         ) {
                             hasRecordedCard = true
-                            savedConfirmation = "Recovery card saved"
+                            savedConfirmation = "Recovery card saved with private permissions."
+                            if firstAnswer.isEmpty {
+                                focusedChallengeField = 0
+                            }
                         }
                     }
 
@@ -421,31 +744,49 @@ struct LabyrinthRecoveryCardView: View {
                             spaceURI: spaceURI
                         ) {
                             hasRecordedCard = true
-                            savedConfirmation = "Recovery card printed"
+                            savedConfirmation = "Recovery card sent to printer."
+                            if firstAnswer.isEmpty {
+                                focusedChallengeField = 0
+                            }
                         }
                     }
 
                     Spacer(minLength: 0)
                 }
+                .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(disabled)
 
                 if let savedConfirmation {
                     HStack(spacing: 5) {
                         Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
+                            .font(.caption)
+                            .foregroundStyle(DriveTheme.encryptedGreen)
                         Text(savedConfirmation)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                } else {
+                    HStack(spacing: 5) {
+                        Image(systemName: "clock")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                        Text("Copied codes auto-clear from the clipboard after \(DriveCodeCopyFeedback.lifetime) seconds.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
                         Spacer(minLength: 0)
                     }
                 }
             }
             .padding(12)
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 12))
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.tile))
             .overlay(
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(.separator, lineWidth: 1)
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.tile)
+                    .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
             )
 
             VStack(alignment: .leading, spacing: 8) {
@@ -459,11 +800,13 @@ struct LabyrinthRecoveryCardView: View {
 
                 HStack(spacing: 12) {
                     verificationField(
+                        slot: 0,
                         groupNumber: challenge.firstIndex + 1,
                         text: $firstAnswer,
                         matches: challenge.matchesFirst(firstAnswer)
                     )
                     verificationField(
+                        slot: 1,
                         groupNumber: challenge.secondIndex + 1,
                         text: $secondAnswer,
                         matches: challenge.matchesSecond(secondAnswer)
@@ -473,14 +816,35 @@ struct LabyrinthRecoveryCardView: View {
         }
     }
 
-    private func verificationField(groupNumber: Int, text: Binding<String>, matches: Bool) -> some View {
+    private func verificationField(slot: Int, groupNumber: Int, text: Binding<String>, matches: Bool) -> some View {
         let normalized = LabyrinthRecoveryVerificationChallenge.normalizeAnswer(text.wrappedValue)
         let showsMismatch = normalized.count == LabyrinthRecoveryCode.segmentLength && !matches
+        let isFocused = focusedChallengeField == slot
 
         let sanitizedBinding = Binding<String>(
             get: { text.wrappedValue },
-            set: { text.wrappedValue = LabyrinthRecoveryVerificationChallenge.normalizeAnswer($0) }
+            set: { newValue in
+                let cleaned = LabyrinthRecoveryVerificationChallenge.normalizeAnswer(newValue)
+                let previous = text.wrappedValue
+                text.wrappedValue = cleaned
+                if slot == 0,
+                   cleaned.count == LabyrinthRecoveryCode.segmentLength,
+                   cleaned != previous
+                {
+                    focusedChallengeField = 1
+                }
+            }
         )
+
+        let borderColor: Color = if matches {
+            DriveTheme.encryptedGreen.opacity(0.85)
+        } else if showsMismatch {
+            DriveTheme.destructiveRed
+        } else if isFocused {
+            DriveTheme.systemAccent
+        } else {
+            DriveTheme.hairlineDivider
+        }
 
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
@@ -490,11 +854,11 @@ struct LabyrinthRecoveryCardView: View {
                 if matches {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.caption)
-                        .foregroundStyle(.green)
+                        .foregroundStyle(DriveTheme.encryptedGreen)
                 } else if showsMismatch {
                     Image(systemName: "xmark.circle.fill")
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(DriveTheme.destructiveRed)
                 }
             }
             TextField("XXXXX", text: sanitizedBinding)
@@ -504,17 +868,23 @@ struct LabyrinthRecoveryCardView: View {
                 .multilineTextAlignment(.center)
                 .autocorrectionDisabled(true)
                 .disabled(disabled)
+                .focused($focusedChallengeField, equals: slot)
+                .onSubmit {
+                    if slot == 0 {
+                        focusedChallengeField = 1
+                    }
+                }
                 .padding(.vertical, 7)
                 .padding(.horizontal, 8)
                 .background(
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Color(nsColor: .textBackgroundColor).opacity(0.9))
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                        .fill(DriveTheme.inputSurface.opacity(0.95))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8)
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
                         .strokeBorder(
-                            matches ? Color.green.opacity(0.8) : (showsMismatch ? Color.red : Color.secondary.opacity(0.35)),
-                            lineWidth: (matches || showsMismatch) ? 1.5 : 1
+                            borderColor,
+                            lineWidth: (isFocused || matches || showsMismatch) ? 1.5 : 1
                         )
                 )
                 .accessibilityLabel("Confirm recovery code group \(groupNumber)")
