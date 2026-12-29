@@ -229,7 +229,7 @@ actor DriveThumbnails {
         activeFetches = max(0, activeFetches - 1)
     }
 
-    private nonisolated static func renderThumbnail(
+    nonisolated private static func renderThumbnail(
         version: DriveVersion,
         fileExtension: String,
         kind: FormatKind,
@@ -328,7 +328,7 @@ actor DriveThumbnails {
         return context.makeImage()
     }
 
-    private nonisolated static func renderVideoFrameThumbnail(from fileURL: URL, maxPixelSize: Int) async throws -> CGImage? {
+    nonisolated private static func renderVideoFrameThumbnail(from fileURL: URL, maxPixelSize: Int) async throws -> CGImage? {
         let asset = AVURLAsset(url: fileURL)
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
@@ -343,7 +343,7 @@ actor DriveThumbnails {
         return nil
     }
 
-    private nonisolated static func renderQuickLookThumbnail(from fileURL: URL, maxPixelSize: Int) async throws -> CGImage? {
+    nonisolated private static func renderQuickLookThumbnail(from fileURL: URL, maxPixelSize: Int) async throws -> CGImage? {
         try Task.checkCancellation()
         let request = QLThumbnailGenerator.Request(
             fileAt: fileURL,
@@ -357,7 +357,7 @@ actor DriveThumbnails {
 
     /// Writes a local/offline version into an isolated `0o700` temporary directory for
     /// AppKit/AVFoundation/QuickLookThumbnailing renderers and deletes it immediately after use.
-    private nonisolated static func withPrivateScratchFile<T>(
+    nonisolated private static func withPrivateScratchFile<T>(
         version: DriveVersion,
         fileExtension: String,
         maxBytes: Int,
