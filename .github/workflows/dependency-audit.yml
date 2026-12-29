@@ -16,6 +16,32 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  manifest-compat:
+    name: Drive / Swan SwiftPM Manifest Compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare workspace with sibling Swift repositories
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/atprotodrive-compat.XXXXXX")"
+          cp -a . "${ws}/ATProtoDrive"
+          git clone --depth 1 https://github.com/joshlacal/Swan.git "${ws}/Swan"
+          git clone --depth 1 https://github.com/joshlacal/Petrel.git "${ws}/Petrel"
+          echo "COMPAT_REPO=${ws}/ATProtoDrive" >> "${GITHUB_ENV}"
+
+      - name: Run manifest compatibility unit tests
+        working-directory: ${{ env.COMPAT_REPO }}
+        run: python3 -m unittest discover -s script -p 'test_swan_manifest_compat.py' -v
+
+      - name: Verify Drive and Swan SwiftPM manifests are resolvable together
+        working-directory: ${{ env.COMPAT_REPO }}
+        run: python3 script/verify_swan_manifest_compat.py
+
   audit:
     name: cargo-deny & OSV-Scanner
     runs-on: ubuntu-24.04
@@ -60,7 +86,6 @@ jobs:
         run: >
           osv-scanner scan source
           --lockfile=DriveLabyrinth/Cargo.lock
-          --config=DriveLabyrinth/osv-scanner.toml
 
       - name: Run OSV-Scanner on SwiftPM Package.resolved
         working-directory: ${{ env.CI_REPO }}

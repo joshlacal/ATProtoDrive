@@ -1,4 +1,4 @@
-// swift-tools-version: 6.2
+// swift-tools-version: 6.1
 // Staged by script/test_swan.sh under .build/DriveSwan to keep server dependencies out of the app.
 import PackageDescription
 
@@ -8,11 +8,11 @@ let package = Package(
     dependencies: [
         .package(url: "https://github.com/joshlacal/Petrel.git", revision: "d3d352a96c2f6111bd3cbd3166e54ac0105b5dca"),
         .package(path: "../../../Swan"),
-        .package(url: "https://github.com/hummingbird-project/hummingbird.git", from: "2.30.0"),
-        .package(url: "https://github.com/apple/swift-http-types.git", from: "1.8.0"),
-        .package(url: "https://github.com/apple/swift-crypto.git", from: "5.1.2"),
+        .package(url: "https://github.com/hummingbird-project/hummingbird.git", from: "2.25.1"),
+        .package(url: "https://github.com/apple/swift-http-types.git", from: "1.6.0"),
+        .package(url: "https://github.com/apple/swift-crypto.git", "3.15.1" ..< "6.0.0"),
         .package(url: "https://github.com/apple/swift-log.git", from: "1.6.0"),
-        .package(url: "https://github.com/apple/swift-nio.git", from: "2.106.0")
+        .package(url: "https://github.com/apple/swift-nio.git", from: "2.101.3")
     ],
     targets: [
         .testTarget(

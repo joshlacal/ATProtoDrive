@@ -2,11 +2,7 @@
 db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "warn"
-ignore = [
-    # Remove once sibling joshlacal/labyrinth drops `p256-013-compat` from
-    # `labyrinth-protocol`'s default features.
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is pulled transitively by sibling labyrinth -> labyrinth-protocol default feature p256-013-compat (p256 0.13.2 -> elliptic-curve 0.13.8); no fixed 0.5.x release exists (0.7.11 is already used on the 0.14 curve line)." },
-]
+ignore = []
 
 [bans]
 multiple-versions = "warn"
