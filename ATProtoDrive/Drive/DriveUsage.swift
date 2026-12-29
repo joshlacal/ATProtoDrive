@@ -264,8 +264,8 @@ struct DriveStorageLensView: View {
     var showLensSwitcher: Bool = false
     let close: () -> Void
     let reveal: (DriveItem) -> Void
-    var openDiagnostics: (() -> Void)? = nil
-    var exportSupportBundle: (() -> Void)? = nil
+    var openDiagnostics: (() -> Void)?
+    var exportSupportBundle: (() -> Void)?
 
     @State private var selectedCategory: DriveUsageCategory = .current
     @State private var confirmEmptyTrash = false

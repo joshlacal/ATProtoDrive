@@ -1,3 +1,4 @@
+import FileProvider
 import Foundation
 import Petrel
 import Testing
@@ -99,6 +100,43 @@ struct BrowserDomainTests {
         #expect(described.contains("UpstreamTimeout"))
         #expect(described != DriveError.unsupportedServer.localizedDescription)
         #expect(!described.contains("supersecret"))
+    }
+
+    @MainActor
+    @Test("unrelated local errors return their description or neutral fallback while preserving status and quota handling")
+    func unrelatedLocalErrorsUseNeutralFallback() {
+        struct LocalFailure: LocalizedError {
+            let errorDescription: String?
+        }
+        struct OpaqueFailure: Error {}
+
+        let localMessage = DriveBrowser.describe(
+            LocalFailure(errorDescription: "  Local cache index could not be opened.  ")
+        )
+        #expect(localMessage == "Local cache index could not be opened.")
+        #expect(localMessage != DriveError.unsupportedServer.localizedDescription)
+        #expect(!localMessage.contains("#atproto_space_host"))
+
+        let nilLocalized = DriveBrowser.describe(LocalFailure(errorDescription: nil))
+        #expect(nilLocalized == DriveBrowser.genericFallbackDescription)
+        #expect(!nilLocalized.contains("#atproto_space_host"))
+
+        let blankLocalized = DriveBrowser.describe(LocalFailure(errorDescription: "  \n\t "))
+        #expect(blankLocalized == DriveBrowser.genericFallbackDescription)
+        #expect(!blankLocalized.contains("#atproto_space_host"))
+
+        let opaqueMessage = DriveBrowser.describe(OpaqueFailure())
+        #expect(opaqueMessage == DriveBrowser.genericFallbackDescription)
+        #expect(!opaqueMessage.contains("#atproto_space_host"))
+
+        let posixError = POSIXError(.EACCES)
+        #expect(DriveBrowser.describe(posixError) == posixError.localizedDescription)
+
+        let finderError = NSFileProviderError(.notAuthenticated)
+        #expect(DriveBrowser.describe(finderError) == finderError.localizedDescription)
+
+        #expect(DriveBrowser.describe(DriveSyncAuthError.authenticationRequired) == DriveSyncAuthError.authenticationRequired.localizedDescription)
+        #expect(DriveBrowser.describe(DriveError.storageFull) == DriveError.storageFull.localizedDescription)
     }
 
     @MainActor
