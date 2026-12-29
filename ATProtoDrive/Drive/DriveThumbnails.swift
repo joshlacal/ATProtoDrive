@@ -9,8 +9,12 @@ import SwiftUI
 
 /// Bounded, memory-only thumbnails belong to a single Drive window.
 /// Concurrency is capped and identical in-flight requests are deduplicated by content blocks.
+/// Remote folders never fetch file payloads automatically unless the user explicitly enables
+/// remote previews via `DriveBrowser.fetchRemoteThumbnails`.
 actor DriveThumbnails {
     static let defaultMaxConcurrentFetches = 4
+    static let cacheTotalCostLimit = 24 * 1024 * 1024
+    static let cacheCountLimit = 160
     private static let maximumBytes = 16 * 1024 * 1024
     private static let maximumSide = 320
     private static let imageFormats: Set<String> = [
@@ -40,9 +44,12 @@ actor DriveThumbnails {
 
     init(maxConcurrentFetches: Int = DriveThumbnails.defaultMaxConcurrentFetches) {
         self.maxConcurrentFetches = max(1, maxConcurrentFetches)
-        cache.totalCostLimit = 24 * 1024 * 1024
-        cache.countLimit = 160
+        cache.totalCostLimit = Self.cacheTotalCostLimit
+        cache.countLimit = Self.cacheCountLimit
     }
+
+    var memoryCostLimit: Int { cache.totalCostLimit }
+    var entryCountLimit: Int { cache.countLimit }
 
     func clear() {
         cache.removeAllObjects()
@@ -217,7 +224,7 @@ actor DriveThumbnails {
         activeFetches = max(0, activeFetches - 1)
     }
 
-    private nonisolated static func renderThumbnail(data: Data, fileExtension: String, maxPixel: Int) async throws -> CGImage? {
+    nonisolated private static func renderThumbnail(data: Data, fileExtension: String, maxPixel: Int) async throws -> CGImage? {
         try Task.checkCancellation()
         if imageFormats.contains(fileExtension) {
             return renderImageThumbnail(data: data, maxPixel: maxPixel)
@@ -234,7 +241,7 @@ actor DriveThumbnails {
         return nil
     }
 
-    private nonisolated static func renderImageThumbnail(data: Data, maxPixel: Int) -> CGImage? {
+    nonisolated private static func renderImageThumbnail(data: Data, maxPixel: Int) -> CGImage? {
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, options) else { return nil }
         let parameters = [
@@ -247,7 +254,7 @@ actor DriveThumbnails {
         return preview
     }
 
-    private nonisolated static func renderPDFThumbnail(data: Data, maxPixel: Int) -> CGImage? {
+    nonisolated private static func renderPDFThumbnail(data: Data, maxPixel: Int) -> CGImage? {
         guard let document = PDFDocument(data: data), !document.isLocked,
               let page = document.page(at: 0) else { return nil }
         let pageRect = page.bounds(for: .mediaBox)
@@ -272,7 +279,7 @@ actor DriveThumbnails {
         return context.makeImage()
     }
 
-    private nonisolated static func withTemporaryFile<T>(
+    nonisolated private static func withTemporaryFile<T>(
         data: Data,
         fileExtension: String,
         body: (URL) async throws -> T
@@ -286,7 +293,7 @@ actor DriveThumbnails {
         return try await body(fileURL)
     }
 
-    private nonisolated static func renderVideoThumbnail(data: Data, fileExtension: String, maxPixel: Int) async throws -> CGImage? {
+    nonisolated private static func renderVideoThumbnail(data: Data, fileExtension: String, maxPixel: Int) async throws -> CGImage? {
         try await withTemporaryFile(data: data, fileExtension: fileExtension) { fileURL in
             try Task.checkCancellation()
             let asset = AVURLAsset(url: fileURL)
@@ -320,7 +327,7 @@ actor DriveThumbnails {
         }
     }
 
-    private nonisolated static func renderQuickLookThumbnail(data: Data, fileExtension: String, maxPixel: Int) async throws -> CGImage? {
+    nonisolated private static func renderQuickLookThumbnail(data: Data, fileExtension: String, maxPixel: Int) async throws -> CGImage? {
         try await withTemporaryFile(data: data, fileExtension: fileExtension) { fileURL in
             try Task.checkCancellation()
             let request = QLThumbnailGenerator.Request(
@@ -347,7 +354,7 @@ struct DriveThumbnail: View {
     @State private var rendered: CGImage?
 
     var body: some View {
-        let available = !model.vaultLocked
+        let available = model.allowsAutomaticThumbnails
         let version = available && DriveThumbnails.supports(item) ? item.current : nil
         Group {
             if let rendered, version != nil {
@@ -360,7 +367,7 @@ struct DriveThumbnail: View {
         .task(id: version) {
             rendered = nil
             guard version != nil else { return }
-            let thumbnail = try? await model.thumbnails.image(item, from: model.storage)
+            let thumbnail = try? await model.thumbnailImage(for: item)
             guard !Task.isCancelled else { return }
             rendered = thumbnail
         }

@@ -285,6 +285,15 @@ enum PendingStageTransition: Equatable {
 final class DriveBrowser {
     let windowID = UUID()
     let thumbnails = DriveThumbnails()
+    /// Remote folders do not download full file payloads for thumbnails until
+    /// the user explicitly chooses to fetch previews.
+    var fetchRemoteThumbnails = false {
+        didSet {
+            if !fetchRemoteThumbnails && oldValue {
+                Task { await thumbnails.clear() }
+            }
+        }
+    }
     private let source: any DriveStorage
     private let replica: DriveReplica?
     private(set) var offlineStatus: DriveReplica.Status?
@@ -298,6 +307,17 @@ final class DriveBrowser {
     var storage: any DriveStorage {
         if let replica, offlineStatus != nil { return replica }
         return source
+    }
+    var isRemoteOnlyStorage: Bool {
+        !(storage is DiskDriveStorage) && offlineStatus == nil
+    }
+    var allowsAutomaticThumbnails: Bool {
+        !vaultLocked && (!isRemoteOnlyStorage || fetchRemoteThumbnails)
+    }
+
+    func thumbnailImage(for item: DriveItem) async throws -> CGImage? {
+        guard allowsAutomaticThumbnails, DriveThumbnails.supports(item) else { return nil }
+        return try await thumbnails.image(item, from: storage)
     }
     let library: DriveLibrary
     let account: AccountStore.Account?

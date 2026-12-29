@@ -1107,6 +1107,21 @@ struct DriveWorkspace: View {
                 }
                 .menuStyle(.borderlessButton).fixedSize()
                 .help("Sort and filter files")
+                if model.isRemoteOnlyStorage && !model.vaultLocked {
+                    Button {
+                        model.fetchRemoteThumbnails.toggle()
+                    } label: {
+                        toolbarLabel(
+                            model.fetchRemoteThumbnails ? "Previews On" : "Load Previews",
+                            symbol: model.fetchRemoteThumbnails ? "photo.fill" : "photo"
+                        )
+                    }
+                    .help(
+                        model.fetchRemoteThumbnails
+                            ? "Stop fetching cloud thumbnails automatically"
+                            : "Fetch thumbnails for files in this remote drive"
+                    )
+                }
                 Picker("Layout", selection: $grid) {
                     Image(systemName: "list.bullet").tag(false).accessibilityLabel("List")
                     Image(systemName: "square.grid.2x2").tag(true).accessibilityLabel("Grid")

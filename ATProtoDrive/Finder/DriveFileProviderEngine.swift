@@ -1321,7 +1321,7 @@ actor DriveFileProviderEngine {
         return officeThumbnailExtensions.contains(ext)
     }
 
-    private nonisolated static func thumbnailCacheKey(
+    nonisolated private static func thumbnailCacheKey(
         for version: DriveVersion,
         fileExtension: String,
         maxPixel: Int
@@ -1411,7 +1411,7 @@ actor DriveFileProviderEngine {
         return rendered
     }
 
-    private nonisolated static func renderThumbnail(
+    nonisolated private static func renderThumbnail(
         data: Data,
         contentType: UTType,
         fileExtension: String,
@@ -1440,7 +1440,7 @@ actor DriveFileProviderEngine {
         return encodePNG(image)
     }
 
-    private nonisolated static func renderThumbnail(
+    nonisolated private static func renderThumbnail(
         from url: URL,
         contentType: UTType,
         fileExtension: String,
@@ -1465,7 +1465,7 @@ actor DriveFileProviderEngine {
         return encodePNG(image)
     }
 
-    private nonisolated static func encodePNG(_ image: CGImage) -> Data? {
+    nonisolated private static func encodePNG(_ image: CGImage) -> Data? {
         let output = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else {
             return nil
@@ -1475,21 +1475,21 @@ actor DriveFileProviderEngine {
         return output as Data
     }
 
-    private nonisolated static func renderRasterThumbnail(data: Data, maxPixel: Int) -> CGImage? {
+    nonisolated private static func renderRasterThumbnail(data: Data, maxPixel: Int) -> CGImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             return nil
         }
         return rasterThumbnail(from: source, maxPixel: maxPixel)
     }
 
-    private nonisolated static func renderRasterThumbnail(from url: URL, maxPixel: Int) -> CGImage? {
+    nonisolated private static func renderRasterThumbnail(from url: URL, maxPixel: Int) -> CGImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             return nil
         }
         return rasterThumbnail(from: source, maxPixel: maxPixel)
     }
 
-    private nonisolated static func rasterThumbnail(from source: CGImageSource, maxPixel: Int) -> CGImage? {
+    nonisolated private static func rasterThumbnail(from source: CGImageSource, maxPixel: Int) -> CGImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -1499,17 +1499,17 @@ actor DriveFileProviderEngine {
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
-    private nonisolated static func renderPDFThumbnail(data: Data, maxPixel: Int) -> CGImage? {
+    nonisolated private static func renderPDFThumbnail(data: Data, maxPixel: Int) -> CGImage? {
         guard let document = PDFDocument(data: data) else { return nil }
         return renderPDFThumbnail(document: document, maxPixel: maxPixel)
     }
 
-    private nonisolated static func renderPDFThumbnail(from url: URL, maxPixel: Int) -> CGImage? {
+    nonisolated private static func renderPDFThumbnail(from url: URL, maxPixel: Int) -> CGImage? {
         guard let document = PDFDocument(url: url) else { return nil }
         return renderPDFThumbnail(document: document, maxPixel: maxPixel)
     }
 
-    private nonisolated static func renderPDFThumbnail(document: PDFDocument, maxPixel: Int) -> CGImage? {
+    nonisolated private static func renderPDFThumbnail(document: PDFDocument, maxPixel: Int) -> CGImage? {
         guard !document.isLocked, let page = document.page(at: 0) else { return nil }
         let pageRect = page.bounds(for: .mediaBox)
         guard pageRect.width > 0, pageRect.height > 0 else { return nil }
@@ -1533,7 +1533,7 @@ actor DriveFileProviderEngine {
         return context.makeImage()
     }
 
-    private nonisolated static func withTemporaryFile<T>(
+    nonisolated private static func withTemporaryFile<T>(
         data: Data,
         fileExtension: String,
         body: (URL) async throws -> T
@@ -1547,7 +1547,7 @@ actor DriveFileProviderEngine {
         return try await body(fileURL)
     }
 
-    private nonisolated static func renderVideoThumbnail(from url: URL, maxPixel: Int) async throws -> CGImage? {
+    nonisolated private static func renderVideoThumbnail(from url: URL, maxPixel: Int) async throws -> CGImage? {
         try Task.checkCancellation()
         let asset = AVURLAsset(url: url)
         let videoTracks = (try? await asset.loadTracks(withMediaType: .video)) ?? []
@@ -1579,7 +1579,7 @@ actor DriveFileProviderEngine {
         }
     }
 
-    private nonisolated static func renderQuickLookThumbnail(from url: URL, maxPixel: Int) async throws -> CGImage? {
+    nonisolated private static func renderQuickLookThumbnail(from url: URL, maxPixel: Int) async throws -> CGImage? {
         try Task.checkCancellation()
         let request = QLThumbnailGenerator.Request(
             fileAt: url,

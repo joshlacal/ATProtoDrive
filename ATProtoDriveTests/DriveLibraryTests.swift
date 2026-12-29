@@ -483,6 +483,72 @@ struct DriveLibraryTests {
         #expect(recovered != nil)
     }
 
+    @MainActor @Test func browsingRemoteFolderDoesNotDownloadPayloadsUntilUserOptsIntoPreviews() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: false)
+
+        let storage = OnlineOnlyThumbnailStorage()
+        let pdfData = try Self.makeTestPDFData(width: 320, height: 240)
+        let pdfKey = DriveFormat.digest(pdfData)
+        await storage.seed(key: pdfKey, data: pdfData)
+
+        var catalog = DriveCatalog()
+        let folderID = try catalog.createFolder(named: "Remote Photos", parent: nil)
+        let version = DriveVersion(size: Int64(pdfData.count), blocks: [pdfKey])
+        let remoteFile = DriveItem(parent: folderID, name: "brochure.pdf", kind: .file, versions: [version])
+        catalog.items[remoteFile.id] = remoteFile
+        await storage.setCatalog(catalog)
+
+        let browser = DriveBrowser(storage: storage, library: library, queue: .inMemory())
+        await browser.load()
+        browser.navigate(to: folderID, section: .files)
+
+        // Browsing a remote folder defaults to not downloading file payloads for thumbnails.
+        #expect(browser.isRemoteOnlyStorage)
+        #expect(!browser.fetchRemoteThumbnails)
+        #expect(!browser.allowsAutomaticThumbnails)
+        #expect(browser.visible.map(\.id) == [remoteFile.id])
+        #expect(await browser.thumbnails.memoryCostLimit == DriveThumbnails.cacheTotalCostLimit)
+        #expect(await browser.thumbnails.entryCountLimit == DriveThumbnails.cacheCountLimit)
+
+        for item in browser.visible {
+            let preview = try await browser.thumbnailImage(for: item)
+            #expect(preview == nil)
+        }
+        #expect(await storage.readCount == 0)
+
+        // Explicitly choosing to fetch previews allows bounded, cached thumbnail loading.
+        browser.fetchRemoteThumbnails = true
+        #expect(browser.allowsAutomaticThumbnails)
+        let rendered = try await browser.thumbnailImage(for: remoteFile)
+        #expect(rendered != nil)
+        #expect(await storage.readCount == 1)
+
+        // Subsequent thumbnail request hits the in-memory cache without re-downloading.
+        let cached = try await browser.thumbnailImage(for: remoteFile)
+        #expect(cached != nil)
+        #expect(await storage.readCount == 1)
+
+        // Locked vaults never fetch thumbnails even when remote previews are enabled.
+        browser.vaultLocked = true
+        #expect(!browser.allowsAutomaticThumbnails)
+        #expect(try await browser.thumbnailImage(for: remoteFile) == nil)
+        #expect(await storage.readCount == 1)
+        browser.vaultLocked = false
+
+        // Opting back out stops remote thumbnail fetches again.
+        browser.fetchRemoteThumbnails = false
+        #expect(!browser.allowsAutomaticThumbnails)
+        #expect(try await browser.thumbnailImage(for: remoteFile) == nil)
+        #expect(await storage.readCount == 1)
+
+        // Local disk storage continues to allow automatic thumbnails without remote opt-in.
+        let localBrowser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        #expect(!localBrowser.isRemoteOnlyStorage)
+        #expect(localBrowser.allowsAutomaticThumbnails)
+    }
+
     private static func makeTestPDFData(width: CGFloat = 400, height: CGFloat = 200) throws -> Data {
         let data = NSMutableData()
         var mediaBox = CGRect(x: 0, y: 0, width: width, height: height)
@@ -557,6 +623,7 @@ struct DriveLibraryTests {
 
 private actor OnlineOnlyThumbnailStorage: DriveStorage {
     private var blocksByKey: [String: Data] = [:]
+    private var storedCatalog = DriveCatalog()
     private let delay: Duration
     private(set) var readCount = 0
     private var activeReads = 0
@@ -568,6 +635,10 @@ private actor OnlineOnlyThumbnailStorage: DriveStorage {
 
     func seed(key: String, data: Data) {
         blocksByKey[key] = data
+    }
+
+    func setCatalog(_ catalog: DriveCatalog) {
+        storedCatalog = catalog
     }
 
     func resetMetrics() {
@@ -590,7 +661,7 @@ private actor OnlineOnlyThumbnailStorage: DriveStorage {
         return data
     }
 
-    func load() async throws -> DriveCatalog { DriveCatalog() }
+    func load() async throws -> DriveCatalog { storedCatalog }
 
     func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
                 progress: @escaping DriveProgress) async throws -> DriveCatalog {

@@ -483,34 +483,47 @@ struct DriveItemDetails: View {
 
     @ViewBuilder
     private var previewStage: some View {
-        let supportsThumbnail = !model.vaultLocked && DriveThumbnails.supports(item)
-        Button {
-            if item.isFolder {
-                openFolder(item)
-            } else if item.fileExtension == DriveArchive.fileExtension {
-                model.dialog = .openBackup(item)
-            } else {
-                model.requestQuickLook(item)
-            }
-        } label: {
-            Group {
-                if supportsThumbnail {
-                    DriveThumbnail(model: model, item: item, size: 112)
+        let canRenderThumbnail = model.allowsAutomaticThumbnails && DriveThumbnails.supports(item)
+        let canOptIntoRemotePreviews = !model.vaultLocked && model.isRemoteOnlyStorage
+            && !model.fetchRemoteThumbnails && DriveThumbnails.supports(item)
+        VStack(spacing: 8) {
+            Button {
+                if item.isFolder {
+                    openFolder(item)
+                } else if item.fileExtension == DriveArchive.fileExtension {
+                    model.dialog = .openBackup(item)
                 } else {
-                    DriveIcon(item: item, size: 56)
+                    model.requestQuickLook(item)
                 }
+            } label: {
+                Group {
+                    if canRenderThumbnail {
+                        DriveThumbnail(model: model, item: item, size: 112)
+                    } else {
+                        DriveIcon(item: item, size: 56)
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(minHeight: canRenderThumbnail ? 124 : 88)
+                .padding(12)
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(.separator.opacity(0.6), lineWidth: 1)
+                )
             }
-            .frame(maxWidth: .infinity)
-            .frame(minHeight: supportsThumbnail ? 124 : 88)
-            .padding(12)
-            .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(.separator.opacity(0.6), lineWidth: 1)
-            )
+            .buttonStyle(.plain)
+            .help(item.isFolder ? "Open folder" : "Open inline preview")
+
+            if canOptIntoRemotePreviews {
+                Button("Load Previews", systemImage: "photo") {
+                    model.fetchRemoteThumbnails = true
+                }
+                .buttonStyle(.link)
+                .font(.callout)
+                .help("Fetch thumbnails for files in this remote drive")
+            }
         }
-        .buttonStyle(.plain)
-        .help(item.isFolder ? "Open folder" : "Open inline preview")
     }
 
     @ViewBuilder
