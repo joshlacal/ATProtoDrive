@@ -8,3 +8,6 @@ build/
 default.profraw
 
 DriveLabyrinth/target/
+.ruff_cache/
+__pycache__/
+*.py[cod]

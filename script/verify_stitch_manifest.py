@@ -22,13 +22,24 @@ def read_png_size(path: Path) -> tuple[int, int]:
     return width, height
 
 
-def validate_dimension_obj(obj: object, label: str, errors: list[str]) -> tuple[int, int] | None:
+def validate_dimension_obj(
+    obj: object, label: str, errors: list[str]
+) -> tuple[int, int] | None:
     if not isinstance(obj, dict):
         errors.append(f"{label}: expected object with integer width and height")
         return None
     w, h = obj.get("width"), obj.get("height")
-    if not (isinstance(w, int) and not isinstance(w, bool) and w > 0 and isinstance(h, int) and not isinstance(h, bool) and h > 0):
-        errors.append(f"{label}: width and height must be positive integers (got {obj!r})")
+    if not (
+        isinstance(w, int)
+        and not isinstance(w, bool)
+        and w > 0
+        and isinstance(h, int)
+        and not isinstance(h, bool)
+        and h > 0
+    ):
+        errors.append(
+            f"{label}: width and height must be positive integers (got {obj!r})"
+        )
         return None
     return w, h
 
@@ -49,7 +60,9 @@ def validate_manifest(repo_root: Path, manifest_path: Path) -> list[str]:
         errors.append(f"designSystem file not found: {design_system!r}")
 
     validate_dimension_obj(manifest.get("designDimensions"), "designDimensions", errors)
-    rendered_default = validate_dimension_obj(manifest.get("renderedImageSize"), "renderedImageSize", errors)
+    rendered_default = validate_dimension_obj(
+        manifest.get("renderedImageSize"), "renderedImageSize", errors
+    )
 
     screens = manifest.get("screens")
     if not isinstance(screens, list) or not screens:
@@ -99,7 +112,9 @@ def validate_manifest(repo_root: Path, manifest_path: Path) -> list[str]:
                 errors.append(f"{prefix}: html file missing or empty: {html_rel}")
 
         png_rel = entry.get("png")
-        expected_size = validate_dimension_obj(entry.get("imageSize"), f"{prefix}.imageSize", errors)
+        expected_size = validate_dimension_obj(
+            entry.get("imageSize"), f"{prefix}.imageSize", errors
+        )
         if expected_size is None:
             expected_size = rendered_default
 
