@@ -22,7 +22,7 @@ public actor PublicBlobService: PublicBlobServing {
         }
 
         public static let live = Self { pdsURL, parameters in
-            let client = await ATProtoClient(baseURL: pdsURL)
+            let client = await PublicATProtoClientPool.shared.client(for: pdsURL)
             return try await client.com.atproto.sync.listBlobs(input: parameters)
         }
     }

@@ -133,32 +133,60 @@ final class SpaceVaultLockRegistry: @unchecked Sendable {
 
 private final class ActiveSecretBox: @unchecked Sendable {
     private let lock = NSLock()
+    private var session: DriveSpaceCipher.Session?
     private var secret: ZeroizableSecretBuffer?
 
-    func replace(with next: ZeroizableSecretBuffer?) {
-        let previous: ZeroizableSecretBuffer? = lock.withLock {
-            let old = secret
-            secret = next
-            return old
+    func replace(session nextSession: DriveSpaceCipher.Session?, secret nextSecret: ZeroizableSecretBuffer?) {
+        let (previousSession, previousSecret): (DriveSpaceCipher.Session?, ZeroizableSecretBuffer?) = lock.withLock {
+            let oldSession = session
+            let oldSecret = secret
+            session = nextSession
+            secret = nextSecret
+            return (oldSession, oldSecret)
         }
-        if let previous, previous !== next {
-            previous.clear()
+        if let previousSession, previousSession !== nextSession {
+            previousSession.clear()
+        }
+        if let previousSecret, previousSecret !== nextSecret {
+            previousSecret.clear()
         }
     }
 
     func clearAndTake() {
-        let previous: ZeroizableSecretBuffer? = lock.withLock {
-            let old = secret
+        let (previousSession, previousSecret): (DriveSpaceCipher.Session?, ZeroizableSecretBuffer?) = lock.withLock {
+            let oldSession = session
+            let oldSecret = secret
+            session = nil
             secret = nil
-            return old
+            return (oldSession, oldSecret)
         }
-        previous?.clear()
+        previousSession?.clear()
+        previousSecret?.clear()
     }
 }
 
 actor SpaceVaultCache {
+    private struct UnlockedEntry {
+        let descriptor: DriveSpaceVaultDescriptor
+        let session: DriveSpaceCipher.Session?
+        let secret: ZeroizableSecretBuffer?
+        let localEpoch: UInt64
+        let registryEpoch: UInt64
+
+        var isCleared: Bool {
+            if let session, session.isCleared { return true }
+            if let secret, secret.isCleared { return true }
+            return session == nil && secret == nil
+        }
+
+        func clear() {
+            session?.clear()
+            secret?.clear()
+        }
+    }
+
     private var cached: (descriptor: DriveSpaceVaultDescriptor, epoch: UInt64)?
-    private var unlocked: (descriptor: DriveSpaceVaultDescriptor, secret: ZeroizableSecretBuffer, localEpoch: UInt64, registryEpoch: UInt64)?
+    private var unlocked: UnlockedEntry?
     private let spaceURI: String
     private let lockRegistry: SpaceVaultLockRegistry
     private let descriptorEpoch = AtomicEpoch()
@@ -188,57 +216,97 @@ actor SpaceVaultCache {
         cached = (descriptor, descriptorEpoch.current())
     }
 
+    func setUnlocked(_ session: DriveSpaceCipher.Session, for descriptor: DriveSpaceVaultDescriptor, spaceURI: String) {
+        let localEpoch = unlockedEpoch.current()
+        let registryEpoch = lockRegistry.currentEpoch(for: spaceURI)
+        activeSecretBox.replace(session: session, secret: nil)
+        if let previous = unlocked {
+            if previous.session !== session { previous.session?.clear() }
+            previous.secret?.clear()
+        }
+        unlocked = UnlockedEntry(
+            descriptor: descriptor,
+            session: session,
+            secret: nil,
+            localEpoch: localEpoch,
+            registryEpoch: registryEpoch
+        )
+    }
+
     func setUnlocked(_ secret: ZeroizableSecretBuffer, for descriptor: DriveSpaceVaultDescriptor, spaceURI: String) {
         let localEpoch = unlockedEpoch.current()
         let registryEpoch = lockRegistry.currentEpoch(for: spaceURI)
-        activeSecretBox.replace(with: secret)
-        if let previous = unlocked, previous.secret !== secret {
-            previous.secret.clear()
+        let session = try? DriveSpaceCipher.Session(recoveryCode: secret, descriptor: descriptor, spaceURI: spaceURI)
+        activeSecretBox.replace(session: session, secret: secret)
+        if let previous = unlocked {
+            if previous.session !== session { previous.session?.clear() }
+            if previous.secret !== secret { previous.secret?.clear() }
         }
-        unlocked = (descriptor, secret, localEpoch, registryEpoch)
+        unlocked = UnlockedEntry(
+            descriptor: descriptor,
+            session: session,
+            secret: secret,
+            localEpoch: localEpoch,
+            registryEpoch: registryEpoch
+        )
     }
 
     func requireUnlocked(
         _ descriptor: DriveSpaceVaultDescriptor,
         spaceURI: String,
         vaultStore: any DriveVaultKeyStore
-    ) throws -> ZeroizableSecretBuffer {
+    ) throws -> DriveSpaceCipher.Session {
         let localEpoch = unlockedEpoch.current()
         let registryEpoch = lockRegistry.currentEpoch(for: spaceURI)
         if let unlocked,
+           let session = unlocked.session,
            unlocked.localEpoch == localEpoch,
            unlocked.registryEpoch == registryEpoch,
            unlocked.descriptor == descriptor,
-           !unlocked.secret.isCleared {
-            return unlocked.secret
+           !unlocked.isCleared {
+            return session
         }
         clearUnlockedEntry()
         guard !spaceURI.isEmpty,
               let code = try vaultStore.recoveryCode(for: spaceURI)
         else { throw DriveError.vaultLocked }
         let secret = ZeroizableSecretBuffer(normalizing: code)
+        defer { secret.clear() }
+        var createdSession: DriveSpaceCipher.Session?
         do {
-            try DriveSpaceCipher.verify(descriptor: descriptor, spaceURI: spaceURI, recoveryCode: secret)
+            let session = try DriveSpaceCipher.Session(
+                recoveryCode: secret,
+                descriptor: descriptor,
+                spaceURI: spaceURI
+            )
+            createdSession = session
+            try session.verify()
             guard unlockedEpoch.current() == localEpoch,
                   lockRegistry.currentEpoch(for: spaceURI) == registryEpoch else {
-                secret.clear()
+                session.clear()
                 throw DriveError.vaultLocked
             }
-            activeSecretBox.replace(with: secret)
-            self.unlocked = (descriptor, secret, localEpoch, registryEpoch)
-            return secret
+            activeSecretBox.replace(session: session, secret: nil)
+            self.unlocked = UnlockedEntry(
+                descriptor: descriptor,
+                session: session,
+                secret: nil,
+                localEpoch: localEpoch,
+                registryEpoch: registryEpoch
+            )
+            return session
         } catch let error as DriveError where error == .vaultLocked {
-            secret.clear()
+            createdSession?.clear()
             throw error
         } catch {
-            secret.clear()
+            createdSession?.clear()
             throw DriveError.vaultLocked
         }
     }
 
     private func clearUnlockedEntry() {
         if let unlocked {
-            unlocked.secret.clear()
+            unlocked.clear()
             self.unlocked = nil
         }
         activeSecretBox.clearAndTake()
@@ -248,8 +316,8 @@ actor SpaceVaultCache {
         if let unlocked,
            unlocked.localEpoch != unlockedEpoch.current()
             || unlocked.registryEpoch != lockRegistry.currentEpoch(for: spaceURI)
-            || unlocked.secret.isCleared {
-            unlocked.secret.clear()
+            || unlocked.isCleared {
+            unlocked.clear()
             self.unlocked = nil
         }
     }
@@ -638,7 +706,7 @@ struct SpaceDriveStorage: DriveBlockStorage {
         return try vaultStore.recoveryCode(for: spaceURI)
     }
 
-    private func requireUnlocked(_ descriptor: DriveSpaceVaultDescriptor) async throws -> ZeroizableSecretBuffer {
+    private func requireUnlocked(_ descriptor: DriveSpaceVaultDescriptor) async throws -> DriveSpaceCipher.Session {
         try await vaultCache.requireUnlocked(descriptor, spaceURI: spaceURI, vaultStore: vaultStore)
     }
 
@@ -657,12 +725,16 @@ struct SpaceDriveStorage: DriveBlockStorage {
             throw DriveError.invalidData
         }
         let secret = ZeroizableSecretBuffer(normalizing: recoveryCode)
+        defer { secret.clear() }
+        var createdSession: DriveSpaceCipher.Session?
         do {
-            try DriveSpaceCipher.verify(descriptor: descriptor, spaceURI: spaceURI, recoveryCode: secret)
+            let session = try DriveSpaceCipher.Session(recoveryCode: secret, descriptor: descriptor, spaceURI: spaceURI)
+            createdSession = session
+            try session.verify()
             try vaultStore.setRecoveryCode(recoveryCode, for: spaceURI)
-            await vaultCache.setUnlocked(secret, for: descriptor, spaceURI: spaceURI)
+            await vaultCache.setUnlocked(session, for: descriptor, spaceURI: spaceURI)
         } catch {
-            secret.clear()
+            createdSession?.clear()
             throw error
         }
     }
@@ -691,8 +763,14 @@ struct SpaceDriveStorage: DriveBlockStorage {
         let descriptor = try DriveSpaceCipher.makeDescriptor(spaceURI: spaceURI, recoveryCode: recoveryCode)
         let upgradeSecret = ZeroizableSecretBuffer(normalizing: recoveryCode)
         defer { upgradeSecret.clear() }
-        try await encryptBlocks(of: current, descriptor: descriptor, recoveryCode: upgradeSecret, progress: progress)
-        try await publishVault(descriptor, recoveryCode: recoveryCode)
+        let session = try DriveSpaceCipher.Session(recoveryCode: upgradeSecret, descriptor: descriptor, spaceURI: spaceURI)
+        do {
+            try await encryptBlocks(of: current, session: session, progress: progress)
+            try await publishVault(descriptor, recoveryCode: recoveryCode, session: session)
+        } catch {
+            session.clear()
+            throw error
+        }
         return try await publishEncrypted(current)
     }
 
@@ -701,8 +779,8 @@ struct SpaceDriveStorage: DriveBlockStorage {
         let range: Range<Int>
     }
 
-    private func encryptBlocks(of catalog: DriveCatalog, descriptor: DriveSpaceVaultDescriptor,
-                               recoveryCode: ZeroizableSecretBuffer, progress: DriveProgress = { _, _ in }) async throws {
+    private func encryptBlocks(of catalog: DriveCatalog, session: DriveSpaceCipher.Session,
+                               progress: DriveProgress = { _, _ in }) async throws {
         let blocks = try catalog.blocks()
         let entries = blocks.sorted(by: { $0.key < $1.key }).map { DriveBlockEntry(key: $0.key, size: $0.value.size) }
         let total = blocks.values.reduce(Int64(0)) { $0 + Int64($1.size) }
@@ -713,7 +791,7 @@ struct SpaceDriveStorage: DriveBlockStorage {
             operation: { entry in
                 let plain = try await self.getPlainBlock(entry.key)
                 guard plain.count == entry.size else { throw DriveError.invalidBlock }
-                try await self.putEncrypted(plain, key: entry.key, descriptor: descriptor, recoveryCode: recoveryCode)
+                try await self.putEncrypted(plain, key: entry.key, session: session)
                 return Int64(entry.size)
             },
             onComplete: { size in
@@ -732,7 +810,7 @@ struct SpaceDriveStorage: DriveBlockStorage {
 
     /// Complete an upgrade that this Mac started. Without the local marker a
     /// plaintext revision beside a vault is a downgrade, and `load()` rejects it.
-    private func resumeUpgrade(_ descriptor: DriveSpaceVaultDescriptor, recoveryCode: ZeroizableSecretBuffer) async throws -> DriveCatalog? {
+    private func resumeUpgrade(_ descriptor: DriveSpaceVaultDescriptor, session: DriveSpaceCipher.Session) async throws -> DriveCatalog? {
         guard access == .personal, try vaultStore.vaultState(for: spaceURI) == .upgrading else { return nil }
         guard let record = try await wire.latest(),
               case .object(let fields) = try record.value.toData(), fields["format"]?.intValue == 1,
@@ -744,28 +822,45 @@ struct SpaceDriveStorage: DriveBlockStorage {
             try vaultStore.setVaultState(.encrypted, for: spaceURI)
             return nil
         }
-        let current = try await catalog(at: base, descriptor: nil, recoveryCode: nil)
+        let current = try await catalog(at: base, session: nil)
         // Another Mac may have added plaintext blocks since the interrupted pass.
-        try await encryptBlocks(of: current, descriptor: descriptor, recoveryCode: recoveryCode)
+        try await encryptBlocks(of: current, session: session)
         return try await publishEncrypted(current)
     }
 
     /// Save the code first: a vault on the server whose code was lost is unrecoverable.
     /// After an ambiguous failure keep both, because the record may have been stored.
-    private func publishVault(_ descriptor: DriveSpaceVaultDescriptor, recoveryCode: String) async throws {
+    private func publishVault(_ descriptor: DriveSpaceVaultDescriptor, recoveryCode: String,
+                              session existingSession: DriveSpaceCipher.Session? = nil) async throws {
+        let session: DriveSpaceCipher.Session
+        if let existingSession {
+            session = existingSession
+        } else {
+            let secret = ZeroizableSecretBuffer(normalizing: recoveryCode)
+            defer { secret.clear() }
+            session = try DriveSpaceCipher.Session(
+                recoveryCode: secret,
+                descriptor: descriptor,
+                spaceURI: spaceURI
+            )
+        }
         let previous = try vaultStore.vaultState(for: spaceURI)
-        try vaultStore.setRecoveryCode(recoveryCode, for: spaceURI)
-        try vaultStore.setVaultState(.upgrading, for: spaceURI)
         do {
+            try vaultStore.setRecoveryCode(recoveryCode, for: spaceURI)
+            try vaultStore.setVaultState(.upgrading, for: spaceURI)
             try await writeVaultRecord(descriptor)
         } catch DriveError.conflict {
             // Another device's vault is there, so this code can never open it.
+            if existingSession == nil { session.clear() }
             try? vaultStore.removeRecoveryCode(for: spaceURI)
             try? vaultStore.setVaultState(previous, for: spaceURI)
             throw DriveError.conflict
+        } catch {
+            if existingSession == nil { session.clear() }
+            throw error
         }
         await vaultCache.setDescriptor(descriptor)
-        await vaultCache.setUnlocked(ZeroizableSecretBuffer(normalizing: recoveryCode), for: descriptor, spaceURI: spaceURI)
+        await vaultCache.setUnlocked(session, for: descriptor, spaceURI: spaceURI)
     }
 
     private func writeVaultRecord(_ descriptor: DriveSpaceVaultDescriptor) async throws {
@@ -935,36 +1030,35 @@ struct SpaceDriveStorage: DriveBlockStorage {
         try requireLocallyUnlocked()
         try await checkPolicy()
         let descriptor = try await encryptionDescriptor()
-        let secret: ZeroizableSecretBuffer?
+        let session: DriveSpaceCipher.Session?
         if let descriptor {
-            secret = try await requireUnlocked(descriptor)
+            session = try await requireUnlocked(descriptor)
         } else {
-            secret = nil
+            session = nil
         }
-        if let descriptor, let secret, let finished = try await resumeUpgrade(descriptor, recoveryCode: secret) {
+        if let descriptor, let session, let finished = try await resumeUpgrade(descriptor, session: session) {
             return finished
         }
         guard let latest = try await head(descriptor: descriptor) else {
             guard access != .reader else { throw DriveError.missing }
             return DriveCatalog()
         }
-        return try await catalog(at: latest, descriptor: descriptor, recoveryCode: secret)
+        return try await catalog(at: latest, session: session)
     }
 
-    private func catalog(at latest: (revision: Int, blocks: [String]), descriptor: DriveSpaceVaultDescriptor?,
-                         recoveryCode secret: ZeroizableSecretBuffer?) async throws -> DriveCatalog {
+    private func catalog(at latest: (revision: Int, blocks: [String]),
+                         session: DriveSpaceCipher.Session?) async throws -> DriveCatalog {
         var index = Data()
         try await DriveBlockRunner.forEachOrdered(
             latest.blocks,
             maxConcurrency: maxConcurrency,
             operation: { chunkIndex, key in
-                if let descriptor, let secret {
+                if let session {
                     return try await self.getEncryptedIndexChunk(
                         remoteKey: key,
                         revision: latest.revision,
                         chunkIndex: chunkIndex,
-                        descriptor: descriptor,
-                        recoveryCode: secret
+                        session: session
                     )
                 } else {
                     return try await self.getPlainBlock(key)
@@ -998,11 +1092,11 @@ struct SpaceDriveStorage: DriveBlockStorage {
         try requireLocallyUnlocked()
         try await checkPolicy(forceRefresh: true)
         let descriptor = try await encryptionDescriptor()
-        let secret: ZeroizableSecretBuffer?
+        let session: DriveSpaceCipher.Session?
         if let descriptor {
-            secret = try await requireUnlocked(descriptor)
+            session = try await requireUnlocked(descriptor)
         } else {
-            secret = nil
+            session = nil
         }
         let baseDescriptor = allowPlaintextBase ? nil : descriptor
         guard catalog.revision == revision + 1, try await head(descriptor: baseDescriptor)?.revision ?? 0 == revision else {
@@ -1019,13 +1113,12 @@ struct SpaceDriveStorage: DriveBlockStorage {
             maxConcurrency: maxConcurrency,
             operation: { _, item in
                 let chunk = index.subdata(in: item.range)
-                if let descriptor, let secret {
+                if let session {
                     return try await self.putEncryptedIndexChunk(
                         chunk,
                         revision: catalog.revision,
                         chunkIndex: item.index,
-                        descriptor: descriptor,
-                        recoveryCode: secret
+                        session: session
                     )
                 } else {
                     return try await self.storePlainBlock(chunk)
@@ -1075,8 +1168,8 @@ struct SpaceDriveStorage: DriveBlockStorage {
         }
         let descriptor = try await encryptionDescriptor()
         if let descriptor {
-            let code = try await requireUnlocked(descriptor)
-            try await putEncrypted(data, key: key, descriptor: descriptor, recoveryCode: code)
+            let session = try await requireUnlocked(descriptor)
+            try await putEncrypted(data, key: key, session: session)
             return
         }
         try await putPlainBlock(data, key: key)
@@ -1089,8 +1182,8 @@ struct SpaceDriveStorage: DriveBlockStorage {
         try Task.checkCancellation()
         guard DriveFormat.isDigest(key) else { throw DriveError.invalidBlock }
         if let descriptor = try await encryptionDescriptor() {
-            let code = try await requireUnlocked(descriptor)
-            return try await getEncryptedBlock(plainDigest: key, descriptor: descriptor, recoveryCode: code)
+            let session = try await requireUnlocked(descriptor)
+            return try await getEncryptedBlock(plainDigest: key, session: session)
         }
         return try await getPlainBlock(key)
     }
@@ -1131,22 +1224,10 @@ struct SpaceDriveStorage: DriveBlockStorage {
     private func putEncrypted(
         _ data: Data,
         key: String,
-        descriptor: DriveSpaceVaultDescriptor,
-        recoveryCode: ZeroizableSecretBuffer
+        session: DriveSpaceCipher.Session
     ) async throws {
-        let remoteKey = try DriveSpaceCipher.remoteBlockKey(
-            plainDigest: key,
-            descriptor: descriptor,
-            spaceURI: spaceURI,
-            recoveryCode: recoveryCode
-        )
-        let sealed = try DriveSpaceCipher.sealBlock(
-            data,
-            remoteKey: remoteKey,
-            descriptor: descriptor,
-            spaceURI: spaceURI,
-            recoveryCode: recoveryCode
-        )
+        let remoteKey = try session.remoteBlockKey(plainDigest: key)
+        let sealed = try session.sealBlock(data, remoteKey: remoteKey)
         let record = ATProtocolUnknown(data: .object([
             "$type": .string(Self.blockCollection),
             "format": .integer(DriveSpaceVaultDescriptor.formatVersion),
@@ -1157,35 +1238,23 @@ struct SpaceDriveStorage: DriveBlockStorage {
             try await wire.create(Self.blockCollection, remoteKey, record)
         } catch {
             try Task.checkCancellation()
-            guard let previous = try? await getEncryptedBlock(plainDigest: key, descriptor: descriptor, recoveryCode: recoveryCode),
+            guard let previous = try? await getEncryptedBlock(plainDigest: key, session: session),
                   previous == data else { throw error }
         }
     }
 
     private func getEncryptedBlock(
         plainDigest: String,
-        descriptor: DriveSpaceVaultDescriptor,
-        recoveryCode: ZeroizableSecretBuffer
+        session: DriveSpaceCipher.Session
     ) async throws -> Data {
-        let remoteKey = try DriveSpaceCipher.remoteBlockKey(
-            plainDigest: plainDigest,
-            descriptor: descriptor,
-            spaceURI: spaceURI,
-            recoveryCode: recoveryCode
-        )
+        let remoteKey = try session.remoteBlockKey(plainDigest: plainDigest)
         let record = try await wire.read(Self.blockCollection, remoteKey)
         guard case .object(let fields) = try record.toData(),
               fields["$type"]?.stringValue == Self.blockCollection,
               fields["format"]?.intValue == DriveSpaceVaultDescriptor.formatVersion,
               case .bytes(let bytes) = fields["data"]
         else { throw DriveError.invalidBlock }
-        let opened = try DriveSpaceCipher.openBlock(
-            bytes.data,
-            remoteKey: remoteKey,
-            descriptor: descriptor,
-            spaceURI: spaceURI,
-            recoveryCode: recoveryCode
-        )
+        let opened = try session.openBlock(bytes.data, remoteKey: remoteKey)
         guard (1...DriveFormat.blockSize).contains(opened.count),
               DriveFormat.digest(opened) == plainDigest
         else { throw DriveError.invalidBlock }
@@ -1196,26 +1265,19 @@ struct SpaceDriveStorage: DriveBlockStorage {
         _ plain: Data,
         revision: Int,
         chunkIndex: Int,
-        descriptor: DriveSpaceVaultDescriptor,
-        recoveryCode: ZeroizableSecretBuffer
+        session: DriveSpaceCipher.Session
     ) async throws -> String {
         let plainDigest = DriveFormat.digest(plain)
-        let remoteKey = try DriveSpaceCipher.remoteIndexKey(
+        let remoteKey = try session.remoteIndexKey(
             revision: revision,
             chunkIndex: chunkIndex,
-            plainChunkDigest: plainDigest,
-            descriptor: descriptor,
-            spaceURI: spaceURI,
-            recoveryCode: recoveryCode
+            plainChunkDigest: plainDigest
         )
-        let sealed = try DriveSpaceCipher.sealIndexChunk(
+        let sealed = try session.sealIndexChunk(
             plain,
             revision: revision,
             chunkIndex: chunkIndex,
-            remoteKey: remoteKey,
-            descriptor: descriptor,
-            spaceURI: spaceURI,
-            recoveryCode: recoveryCode
+            remoteKey: remoteKey
         )
         let record = ATProtocolUnknown(data: .object([
             "$type": .string(Self.blockCollection),
@@ -1231,8 +1293,7 @@ struct SpaceDriveStorage: DriveBlockStorage {
                 remoteKey: remoteKey,
                 revision: revision,
                 chunkIndex: chunkIndex,
-                descriptor: descriptor,
-                recoveryCode: recoveryCode
+                session: session
             )
             guard existing == plain else { throw error }
         }
@@ -1243,8 +1304,7 @@ struct SpaceDriveStorage: DriveBlockStorage {
         remoteKey: String,
         revision: Int,
         chunkIndex: Int,
-        descriptor: DriveSpaceVaultDescriptor,
-        recoveryCode: ZeroizableSecretBuffer
+        session: DriveSpaceCipher.Session
     ) async throws -> Data {
         guard DriveFormat.isDigest(remoteKey) else { throw DriveError.invalidData }
         let record = try await wire.read(Self.blockCollection, remoteKey)
@@ -1253,24 +1313,18 @@ struct SpaceDriveStorage: DriveBlockStorage {
               fields["format"]?.intValue == DriveSpaceVaultDescriptor.formatVersion,
               case .bytes(let bytes) = fields["data"]
         else { throw DriveError.invalidData }
-        let opened = try DriveSpaceCipher.openIndexChunk(
+        let opened = try session.openIndexChunk(
             bytes.data,
             revision: revision,
             chunkIndex: chunkIndex,
-            remoteKey: remoteKey,
-            descriptor: descriptor,
-            spaceURI: spaceURI,
-            recoveryCode: recoveryCode
+            remoteKey: remoteKey
         )
         guard (1...DriveFormat.blockSize).contains(opened.count) else { throw DriveError.invalidData }
         let plainDigest = DriveFormat.digest(opened)
-        let expectedKey = try DriveSpaceCipher.remoteIndexKey(
+        let expectedKey = try session.remoteIndexKey(
             revision: revision,
             chunkIndex: chunkIndex,
-            plainChunkDigest: plainDigest,
-            descriptor: descriptor,
-            spaceURI: spaceURI,
-            recoveryCode: recoveryCode
+            plainChunkDigest: plainDigest
         )
         guard expectedKey == remoteKey else { throw DriveError.invalidData }
         return opened
@@ -1617,21 +1671,39 @@ struct DriveReaders: Equatable, Sendable {
         self.people = people
     }
 
+    private struct Entry: Sendable {
+        let entered: String
+        let identifier: String
+    }
+
     static func resolve(_ input: String, owner: String,
-                        using lookup: @Sendable (String) async throws -> String) async throws -> Self {
+                        maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
+                        using lookup: @escaping @Sendable (String) async throws -> String) async throws -> Self {
         let names = input.split { $0 == "," || $0.isWhitespace }
         guard (1...100).contains(names.count) else { throw DriveError.invalidReaders }
-        var people: [Person] = []
-        var seen = Set([owner])
+        var entries: [Entry] = []
+        entries.reserveCapacity(names.count)
         for name in names {
             try Task.checkCancellation()
             let entered = String(name)
             let identifier = entered.hasPrefix("@") ? String(entered.dropFirst()) : entered
             guard !identifier.isEmpty else { throw DriveError.invalidReaders }
-            let did = identifier.hasPrefix("did:") ? identifier : try await lookup(identifier)
-            guard DID.isValidDID(did), seen.insert(did).inserted else { throw DriveError.invalidReaders }
-            people.append(Person(entered: entered, did: did))
+            entries.append(Entry(entered: entered, identifier: identifier))
         }
+        var people: [Person] = []
+        people.reserveCapacity(entries.count)
+        var seen = Set([owner])
+        try await DriveBlockRunner.forEachOrdered(
+            entries,
+            maxConcurrency: maxConcurrency,
+            operation: { _, entry in
+                entry.identifier.hasPrefix("did:") ? entry.identifier : try await lookup(entry.identifier)
+            },
+            consume: { index, did in
+                guard DID.isValidDID(did), seen.insert(did).inserted else { throw DriveError.invalidReaders }
+                people.append(Person(entered: entries[index].entered, did: did))
+            }
+        )
         return Self(owner: owner, people: people)
     }
 }

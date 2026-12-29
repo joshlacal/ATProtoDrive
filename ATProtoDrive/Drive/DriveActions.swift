@@ -53,19 +53,18 @@ extension DriveWorkspace {
     }
 
     func open(_ item: DriveItem) {
-        guard model.query.section != .trash, model.busy == nil else { return }
-        model.selection = [item.id]
-        if item.isFolder { navigate(item.id) }
-        else if item.fileExtension == DriveArchive.fileExtension { model.dialog = .openBackup(item) }
-        else if item.canEditText { model.edit(item) }
-        else { model.openInlinePreview(for: item) }
+        model.requestRailOpen(item)
     }
 
     @ViewBuilder var addActions: some View {
         if model.canAdd {
             Button("New Folder…", systemImage: "folder.badge.plus") { model.dialog = .newFolder }
-            Button("New Text Document…", systemImage: "doc.badge.plus") { model.newTextDocument() }
+            Button("New Text Document…", systemImage: "doc.badge.plus") { model.requestNewTextDocument() }
             Button(model.account == nil ? "Import…" : "Upload…", systemImage: "arrow.up.doc") { chooseFiles() }
+            if model.canPasteFromPasteboard() {
+                Divider()
+                Button("Paste", systemImage: "doc.on.clipboard") { model.pasteFromPasteboard() }
+            }
         }
     }
 
@@ -92,10 +91,10 @@ extension DriveWorkspace {
                             model.dialog = .openBackup(single)
                         }
                     } else {
-                        Button("Quick Look", systemImage: "eye") { model.selection = ids; model.quickLook(single) }
+                        Button("Quick Look", systemImage: "eye") { model.requestQuickLook(single) }
                     }
                     if single.canEditText && !model.readOnly {
-                        Button("Edit Text…", systemImage: "square.and.pencil") { model.selection = ids; model.edit(single) }
+                        Button("Edit Text…", systemImage: "square.and.pencil") { model.requestEdit(single) }
                     }
                     if !model.readOnly {
                         Button("Add Version…", systemImage: "arrow.up.doc") { model.selection = ids; chooseFiles(replacing: single.id) }
@@ -119,6 +118,19 @@ extension DriveWorkspace {
                 }
             }
             if !model.readOnly && !accounts.accounts.isEmpty {
+                if let single, single.isFolder, model.account != nil {
+                    if single.isSharedFolder {
+                        Button("Manage Shared Folder…", systemImage: "person.2") {
+                            model.selection = ids
+                            model.dialog = .manageSharedFolder(single)
+                        }
+                    } else {
+                        Button("Share Folder…", systemImage: "folder.badge.person.crop") {
+                            model.selection = ids
+                            model.dialog = .shareFolder(single)
+                        }
+                    }
+                }
                 Button("Share a Copy…", systemImage: "person.badge.plus") { model.selection = ids; model.dialog = .share }
             }
             Divider()
@@ -143,6 +155,10 @@ extension DriveWorkspace {
                     Button("New Folder with Selection…", systemImage: "folder.badge.plus") { model.prepareGroup(ids) }
                 }
                 Button("Move to…", systemImage: "folder") { model.selection = ids; model.movePopoverPresented = true }
+                Button("Copy", systemImage: "doc.on.doc") { model.selection = ids; model.copySelectionToPasteboard() }
+                if model.canAdd && model.canPasteFromPasteboard() {
+                    Button("Paste", systemImage: "doc.on.clipboard") { model.pasteFromPasteboard() }
+                }
                 Button("Duplicate", systemImage: "plus.square.on.square") { model.selection = ids; model.duplicate() }
                 Divider()
                 Button("Move to Trash", systemImage: "trash", role: .destructive) {
