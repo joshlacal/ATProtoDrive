@@ -1,0 +1,69 @@
+name: Dependency Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-audit-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    name: cargo-deny & OSV-Scanner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      OSV_SCANNER_VERSION: "v2.8.1"
+      OSV_SCANNER_SHA256: "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare workspace with sibling Rust repositories
+        run: |
+          set -euo pipefail
+          ws="$(mktemp -d "${RUNNER_TEMP}/atprotodrive-audit.XXXXXX")"
+          cp -a . "${ws}/ATProtoDrive"
+          git clone --depth 1 https://github.com/joshlacal/labyrinth.git "${ws}/labyrinth"
+          git clone --depth 1 https://github.com/joshlacal/Petrel.git "${ws}/Petrel"
+          echo "CI_REPO=${ws}/ATProtoDrive" >> "${GITHUB_ENV}"
+
+      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo-deny advisory check
+        working-directory: ${{ env.CI_REPO }}/DriveLabyrinth
+        run: cargo-deny check advisories
+
+      - name: Install verified osv-scanner
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 5 -o "${RUNNER_TEMP}/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  ${RUNNER_TEMP}/osv-scanner" | sha256sum -c -
+          chmod +x "${RUNNER_TEMP}/osv-scanner"
+          "${RUNNER_TEMP}/osv-scanner" --version
+          echo "${RUNNER_TEMP}" >> "${GITHUB_PATH}"
+
+      - name: Run OSV-Scanner on DriveLabyrinth/Cargo.lock
+        working-directory: ${{ env.CI_REPO }}
+        run: >
+          osv-scanner scan source
+          --lockfile=DriveLabyrinth/Cargo.lock
+          --config=DriveLabyrinth/osv-scanner.toml
+
+      - name: Run OSV-Scanner on SwiftPM Package.resolved
+        working-directory: ${{ env.CI_REPO }}
+        run: >
+          osv-scanner scan source
+          --lockfile=ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
