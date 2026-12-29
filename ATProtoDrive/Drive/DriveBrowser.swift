@@ -311,6 +311,21 @@ final class DriveBrowser {
     var spaceStorage: SpaceDriveStorage? { source as? SpaceDriveStorage }
     var teamStorage: TeamDriveStorage? { source as? TeamDriveStorage }
     var libraryKey: String? { teamDrive.map { TeamDriveMetadata.replicaKey(for: $0.spaceURI) } ?? account?.id }
+
+    /// Origin-trust classification for exports, drag promises, and Quick Look previews in this browser.
+    var trustOrigin: DriveTrustOrigin {
+        if teamDrive != nil { return .teamSharedDrive }
+        if readOnly { return .sharedCopy }
+        if account != nil || cloud != nil { return .personalCloud }
+        return .localPersonal
+    }
+
+    /// Trust classification for a conflict version preview or export.
+    func conflictTrustOrigin(isLocal: Bool) -> DriveTrustOrigin {
+        if teamDrive != nil { return .teamSharedDrive }
+        if readOnly { return .sharedCopy }
+        return isLocal ? .localPersonal : .remoteConflict
+    }
     private var newerItems = 0
     /// The server has an older copy than this Mac has seen.
     private(set) var rolledBack = false
@@ -463,6 +478,8 @@ final class DriveBrowser {
     var movePopoverPresented = false
     var preview: URL?
     private(set) var previewDirectory: URL?
+    private(set) var blockedPreviewNotice: DrivePreviewTrustPolicy.PreviewBlockedNotice?
+    @ObservationIgnored var quarantineApplier: DriveQuarantine.Applier = DriveQuarantine.applyAttribute(to:)
 
     // Track A: Non-blocking read tasks (previews, Document Studio reads, backup selection prep)
     private(set) var isPreparingPreview = false
@@ -1489,6 +1506,7 @@ final class DriveBrowser {
         previewTask?.cancel()
         previewTask = nil
         isPreparingPreview = false
+        blockedPreviewNotice = nil
     }
 
     /// A storage v3 drive saves in steps, so work that failed or was cancelled may be partly done.
@@ -1966,6 +1984,13 @@ final class DriveBrowser {
         if version.size > DriveFormat.maximumQuickLookBytes {
             throw DriveError.previewTooLarge
         }
+        let origin = conflictTrustOrigin(isLocal: isLocal)
+        let quarantine = quarantineApplier
+        try DrivePreviewTrustPolicy.validatePreview(
+            fileName: item.name,
+            contentType: item.contentType,
+            origin: origin
+        )
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-conflict-preview-\(UUID().uuidString)")
         do {
             try DiskDriveStorage.makePrivateDirectory(directory)
@@ -1985,12 +2010,51 @@ final class DriveBrowser {
                 single,
                 from: readable,
                 to: directory,
+                trustOrigin: origin,
+                applyQuarantine: quarantine,
                 maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
+            )
+            try DrivePreviewTrustPolicy.validatePreview(
+                fileName: item.name,
+                contentType: item.contentType,
+                origin: origin,
+                fileURL: file
             )
             return (file, directory)
         } catch {
             try? FileManager.default.removeItem(at: directory)
             throw error
+        }
+    }
+
+    func exportConflictItem(_ item: DriveItem, isLocal: Bool, to directory: URL) {
+        guard !item.isFolder, let version = item.current else { return }
+        let origin = conflictTrustOrigin(isLocal: isLocal)
+        let quarantine = quarantineApplier
+        let remoteSource = source
+        let localReplica = replica
+        let title = "Exporting \(item.name)"
+        runTransfer(title) { trackJob in
+            let url = try await self.queue.driveOperation(title, accounts: self.accounts,
+                                                          kind: .blobDownload, recordDestination: true, onStart: trackJob) { report in
+                var single = DriveCatalog()
+                try single.insert(DriveItem(parent: nil, name: item.name, kind: .file, date: version.date, versions: [version]))
+                let readable: any DriveReadable
+                if isLocal, let localReplica {
+                    readable = await localReplica.hybridReadable(remote: remoteSource)
+                } else {
+                    readable = remoteSource
+                }
+                return try await DriveFiles.export(
+                    single,
+                    from: readable,
+                    to: directory,
+                    trustOrigin: origin,
+                    applyQuarantine: quarantine,
+                    progress: report
+                )
+            }
+            self.notice = "Saved \(url.lastPathComponent) to \(directory.lastPathComponent)"
         }
     }
     func stopKeepingOffline() {
@@ -2504,7 +2568,11 @@ final class DriveBrowser {
     }
 
     func export(to directory: URL) {
-        let ids = selection, snapshot = catalog, source = storage
+        export(ids: selection, to: directory)
+    }
+
+    func export(ids: Set<UUID>, to directory: URL) {
+        let snapshot = catalog, source = storage, origin = trustOrigin, quarantine = quarantineApplier
         guard !ids.isEmpty else { return }
         let title: String
         if ids.count == 1, let single = ids.first.flatMap({ snapshot.items[$0] }) {
@@ -2515,7 +2583,14 @@ final class DriveBrowser {
         runTransfer(title) { trackJob in
             let url = try await self.queue.driveOperation(title, accounts: self.accounts,
                                                           kind: .blobDownload, recordDestination: true, onStart: trackJob) { report in
-                try await DriveFiles.export(snapshot.projection(of: ids), from: source, to: directory, progress: report)
+                try await DriveFiles.export(
+                    snapshot.projection(of: ids),
+                    from: source,
+                    to: directory,
+                    trustOrigin: origin,
+                    applyQuarantine: quarantine,
+                    progress: report
+                )
             }
             self.notice = "Saved \(url.lastPathComponent) to \(directory.lastPathComponent)"
         }
@@ -2523,13 +2598,20 @@ final class DriveBrowser {
 
     func exportVersion(_ version: DriveVersion, of item: DriveItem, to directory: URL) {
         guard !readOnly, item.versions.contains(version), catalog.items[item.id] == item else { return }
-        let source = storage
+        let source = storage, origin = trustOrigin, quarantine = quarantineApplier
         runTransfer("Saving version") { trackJob in
             let url = try await self.queue.driveOperation("Save version to Finder", accounts: self.accounts,
                                                           kind: .blobDownload, recordDestination: true, onStart: trackJob) { report in
                 var snapshot = DriveCatalog()
                 try snapshot.insert(DriveItem(parent: nil, name: item.name, kind: .file, date: version.date, versions: [version]))
-                return try await DriveFiles.export(snapshot, from: source, to: directory, progress: report)
+                return try await DriveFiles.export(
+                    snapshot,
+                    from: source,
+                    to: directory,
+                    trustOrigin: origin,
+                    applyQuarantine: quarantine,
+                    progress: report
+                )
             }
             self.dialog = nil
             self.notice = "Saved \(url.lastPathComponent) to \(directory.lastPathComponent). The current version is unchanged."
@@ -2741,7 +2823,7 @@ final class DriveBrowser {
         }
         guard !item.isFolder, selected == item, query.section != .trash, dialog == nil,
               !hasModalOperation else { return false }
-        if preview != nil || pendingPreview != nil {
+        if preview != nil || pendingPreview != nil || blockedPreviewNotice != nil {
             invalidateQuickLook()
             if stage?.isQuickPreview == true { stage = nil }
             return true
@@ -2756,6 +2838,20 @@ final class DriveBrowser {
         guard !item.isFolder, !catalogIndex.isTrashed(item), dialog == nil, !hasModalOperation else { return false }
         if let version = item.current, version.size > DriveFormat.maximumQuickLookBytes {
             problem = DriveError.previewTooLarge.localizedDescription
+            return false
+        }
+        let origin = trustOrigin
+        let quarantine = quarantineApplier
+        do {
+            try DrivePreviewTrustPolicy.validatePreview(
+                fileName: item.name,
+                contentType: item.contentType,
+                origin: origin
+            )
+        } catch {
+            clearPopOutPreview()
+            cancelPreview()
+            problem = Self.describe(error)
             return false
         }
         clearPopOutPreview()
@@ -2784,12 +2880,21 @@ final class DriveBrowser {
                     }
                     _ = try subset.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
                     try DiskDriveStorage.makePrivateDirectory(directory)
-                    return try await DriveFiles.export(
+                    let exported = try await DriveFiles.export(
                         subset,
                         from: source,
                         to: directory,
+                        trustOrigin: origin,
+                        applyQuarantine: quarantine,
                         maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
                     )
+                    try DrivePreviewTrustPolicy.validatePreview(
+                        fileName: item.name,
+                        contentType: item.contentType,
+                        origin: origin,
+                        fileURL: exported
+                    )
+                    return exported
                 }
                 self.previewRead = read
                 let result = await read.result
@@ -2839,7 +2944,23 @@ final class DriveBrowser {
             problem = DriveError.previewTooLarge.localizedDescription
             return false
         }
+        let origin = trustOrigin
+        let quarantine = quarantineApplier
+        if origin.enforcesPassivePreviewAllowlist,
+           !DrivePreviewTrustPolicy.isSafePreviewFileName(item.name, contentType: item.contentType) {
+            cancelPreview()
+            clearPreview()
+            stage = .quickPreview(item)
+            problem = nil
+            blockedPreviewNotice = DrivePreviewTrustPolicy.blockedNotice(
+                for: item.name,
+                contentType: item.contentType,
+                origin: origin
+            )
+            return false
+        }
         stage = .quickPreview(item)
+        blockedPreviewNotice = nil
         if previewDirectory != nil { clearPreview() }
         let hasActiveInlinePreview = isPreparingPreview && pendingPreview != nil
         if !hasActiveInlinePreview, isPreparingPreview {
@@ -2865,6 +2986,18 @@ final class DriveBrowser {
                 while let next = self.pendingPreview {
                     try Task.checkCancellation()
                     guard self.previewGeneration == generation else { return }
+                    let currentOrigin = self.trustOrigin
+                    if currentOrigin.enforcesPassivePreviewAllowlist,
+                       !DrivePreviewTrustPolicy.isSafePreviewFileName(next.item.name, contentType: next.item.contentType) {
+                        guard self.pendingPreview?.request == next.request else { continue }
+                        guard self.selected == next.item, self.dialog == nil else { return }
+                        self.blockedPreviewNotice = DrivePreviewTrustPolicy.blockedNotice(
+                            for: next.item.name,
+                            contentType: next.item.contentType,
+                            origin: currentOrigin
+                        )
+                        return
+                    }
                     let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-preview-\(UUID().uuidString)")
                     let snapshot = self.catalog, source = self.storage
                     let read = Task {
@@ -2875,12 +3008,21 @@ final class DriveBrowser {
                         }
                         _ = try subset.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
                         try DiskDriveStorage.makePrivateDirectory(directory)
-                        return try await DriveFiles.export(
+                        let exported = try await DriveFiles.export(
                             subset,
                             from: source,
                             to: directory,
+                            trustOrigin: currentOrigin,
+                            applyQuarantine: quarantine,
                             maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
                         )
+                        try DrivePreviewTrustPolicy.validatePreview(
+                            fileName: next.item.name,
+                            contentType: next.item.contentType,
+                            origin: currentOrigin,
+                            fileURL: exported
+                        )
+                        return exported
                     }
                     self.previewRead = read
                     let result = await read.result
@@ -2896,11 +3038,22 @@ final class DriveBrowser {
                     // Even A → B → A must discard the first A, including its errors.
                     guard self.pendingPreview?.request == next.request else { continue }
                     guard self.selected == next.item, self.dialog == nil else { return }
-                    let file = try result.get()
-                    guard !self.vaultLocked else { throw DriveError.vaultLocked }
-                    self.previewDirectory = directory
-                    self.preview = file
-                    return
+                    do {
+                        let file = try result.get()
+                        guard !self.vaultLocked else { throw DriveError.vaultLocked }
+                        self.blockedPreviewNotice = nil
+                        self.previewDirectory = directory
+                        self.preview = file
+                        return
+                    } catch DriveError.previewFormatNotAllowed {
+                        self.blockedPreviewNotice = DrivePreviewTrustPolicy.blockedNotice(
+                            for: next.item.name,
+                            contentType: next.item.contentType,
+                            origin: currentOrigin
+                        )
+                        self.problem = nil
+                        return
+                    }
                 }
             } catch is CancellationError {
                 return
@@ -2932,11 +3085,33 @@ final class DriveBrowser {
             return
         }
         cancelPreview()
-        if previewDirectory != nil || preview != nil { clearPreview() }
+        if previewDirectory != nil || preview != nil || blockedPreviewNotice != nil { clearPreview() }
     }
 
-    func quickLookVersion(_ version: DriveVersion, named name: String, from readable: any DriveReadable) {
+    func quickLookVersion(
+        _ version: DriveVersion,
+        named name: String,
+        from readable: any DriveReadable,
+        trustOrigin overrideOrigin: DriveTrustOrigin? = nil
+    ) {
         guard !hasModalOperation else { return }
+        if version.size > DriveFormat.maximumQuickLookBytes {
+            problem = DriveError.previewTooLarge.localizedDescription
+            return
+        }
+        let origin = overrideOrigin ?? self.trustOrigin
+        let quarantine = quarantineApplier
+        do {
+            try DrivePreviewTrustPolicy.validatePreview(
+                fileName: name,
+                origin: origin
+            )
+        } catch {
+            if previewDirectory != nil { clearPreview() }
+            cancelPreview()
+            problem = Self.describe(error)
+            return
+        }
         if previewDirectory != nil { clearPreview() }
         cancelPreview()
         previewGeneration &+= 1
@@ -2960,7 +3135,23 @@ final class DriveBrowser {
                 }
                 var snapshot = DriveCatalog()
                 try snapshot.insert(DriveItem(parent: nil, name: name, kind: .file, date: version.date, versions: [version]))
-                let file = try await DriveFiles.export(snapshot, from: readable, to: directory)
+                if snapshot.byteCount > DriveFormat.maximumQuickLookBytes {
+                    throw DriveError.previewTooLarge
+                }
+                _ = try snapshot.validateExpansion(maximumExpandedBytes: DriveFormat.maximumQuickLookBytes)
+                let file = try await DriveFiles.export(
+                    snapshot,
+                    from: readable,
+                    to: directory,
+                    trustOrigin: origin,
+                    applyQuarantine: quarantine,
+                    maximumExpandedBytes: DriveFormat.maximumQuickLookBytes
+                )
+                try DrivePreviewTrustPolicy.validatePreview(
+                    fileName: name,
+                    origin: origin,
+                    fileURL: file
+                )
                 try Task.checkCancellation()
                 guard self.previewGeneration == generation else { return }
                 guard !self.vaultLocked else { throw DriveError.vaultLocked }
@@ -2990,6 +3181,7 @@ final class DriveBrowser {
 
     func clearPreview() {
         preview = nil
+        blockedPreviewNotice = nil
         clearPopOutPreview()
         if let previewDirectory { try? FileManager.default.removeItem(at: previewDirectory) }
         previewDirectory = nil

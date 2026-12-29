@@ -19,6 +19,8 @@ enum DriveError: LocalizedError, Equatable {
     case tooManyEditors
     case folderKeyOmitted
     case memberRemovalIncomplete
+    case quarantineFailed(path: String, reason: String)
+    case previewFormatNotAllowed(fileName: String, format: String)
 
     var errorDescription: String? {
         switch self {
@@ -71,6 +73,10 @@ enum DriveError: LocalizedError, Equatable {
             "Another editor has seen a newer folder key than the host returned. Drive stopped writing to protect your files."
         case .memberRemovalIncomplete:
             "Some files from the removed editor could not be copied yet. Drive will retry automatically."
+        case .quarantineFailed(let path, let reason):
+            "Could not apply macOS quarantine protection to \(URL(fileURLWithPath: path).lastPathComponent): \(reason)."
+        case .previewFormatNotAllowed(let fileName, let format):
+            "“\(fileName)” (\(format)) cannot be previewed inline. Save a quarantined copy to Finder to open it safely."
         }
     }
 

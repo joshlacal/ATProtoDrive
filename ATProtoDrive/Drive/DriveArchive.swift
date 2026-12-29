@@ -360,7 +360,9 @@ enum DriveArchive {
     /// pass. Blocks are staged in a private 0o700 directory and published atomically only
     /// after every frame, content hash, and the end marker authenticate.
     static func extract(_ url: URL, code: String, verified: Summary, selection: Set<UUID>? = nil,
-                        to directory: URL, phase: PhaseHandler = { _ in },
+                        to directory: URL,
+                        applyQuarantine: DriveQuarantine.Applier = DriveQuarantine.applyAttribute(to:),
+                        phase: PhaseHandler = { _ in },
                         progress: DriveProgress = { _, _ in }) async throws -> URL {
         guard verified.kind == .drive else { throw DriveError.invalidArchive }
         let scoped = url.startAccessingSecurityScopedResource()
@@ -456,6 +458,9 @@ enum DriveArchive {
             try Task.checkCancellation()
             guard let outputURL = paths[item.id] else { throw DriveError.invalidLocation }
             try manager.setAttributes([.modificationDate: item.current?.date ?? item.modified], ofItemAtPath: outputURL.path)
+            if !item.isFolder {
+                try DriveQuarantine.applyIfRequired(for: .archive, to: outputURL, applier: applyQuarantine)
+            }
         }
         let rootItems = current.items.values.filter { $0.parent == nil }
         let name = rootItems.count == 1 ? rootItems[0].name : "Drive files"
@@ -467,8 +472,10 @@ enum DriveArchive {
     }
 
     /// Decrypts a single verified archive file's current version into a private `0o700`
-    /// scratch directory for Quick Look preview in one streaming pass. The caller owns cleanup of `directory`.
+    /// scratch directory for Quick Look preview in one streaming pass. Enforces the passive-format
+    /// allowlist and fail-closed `com.apple.quarantine` tagging. The caller owns cleanup of `directory`.
     static func extractPreviewFile(_ url: URL, code: String, verified: Summary, itemID: UUID,
+                                   applyQuarantine: DriveQuarantine.Applier = DriveQuarantine.applyAttribute(to:),
                                    progress: DriveProgress = { _, _ in }) async throws -> (directory: URL, file: URL) {
         guard verified.kind == .drive else { throw DriveError.invalidArchive }
         let scoped = url.startAccessingSecurityScopedResource()
@@ -482,6 +489,11 @@ enum DriveArchive {
             throw DriveError.missing
         }
         guard version.size <= DriveFormat.maximumQuickLookBytes else { throw DriveError.previewTooLarge }
+        try DrivePreviewTrustPolicy.validatePreview(
+            fileName: item.name,
+            contentType: item.contentType,
+            origin: .archive
+        )
         try version.validate()
         let blockKeys = version.blocks ?? []
         try version.validate(list: blockKeys)
@@ -518,6 +530,13 @@ enum DriveArchive {
             close(fd)
             fdOpen = false
             try? FileManager.default.setAttributes([.modificationDate: version.date], ofItemAtPath: outputURL.path)
+            try DrivePreviewTrustPolicy.validatePreview(
+                fileName: item.name,
+                contentType: item.contentType,
+                origin: .archive,
+                fileURL: outputURL
+            )
+            try DriveQuarantine.applyIfRequired(for: .archive, to: outputURL, applier: applyQuarantine)
             return (directory: directory, file: outputURL)
         } catch {
             try? FileManager.default.removeItem(at: directory)

@@ -43,6 +43,7 @@ private final class DriveFilePromiseDelegate: NSObject, NSFilePromiseProviderDel
     let item: DriveItem
     let subset: DriveCatalog
     let storage: any DriveReadable
+    let trustOrigin: DriveTrustOrigin
     let queue: TransferQueue
     let accountIDs: Set<String>
     weak var browser: DriveBrowser?
@@ -51,6 +52,7 @@ private final class DriveFilePromiseDelegate: NSObject, NSFilePromiseProviderDel
         item: DriveItem,
         subset: DriveCatalog,
         storage: any DriveReadable,
+        trustOrigin: DriveTrustOrigin,
         queue: TransferQueue,
         accountIDs: Set<String>,
         browser: DriveBrowser?
@@ -58,6 +60,7 @@ private final class DriveFilePromiseDelegate: NSObject, NSFilePromiseProviderDel
         self.item = item
         self.subset = subset
         self.storage = storage
+        self.trustOrigin = trustOrigin
         self.queue = queue
         self.accountIDs = accountIDs
         self.browser = browser
@@ -82,6 +85,7 @@ private final class DriveFilePromiseDelegate: NSObject, NSFilePromiseProviderDel
         let title = "Exporting \(item.name)"
         let subset = self.subset
         let storage = self.storage
+        let trustOrigin = self.trustOrigin
         let queue = self.queue
         let accountIDs = self.accountIDs
         let browser = self.browser
@@ -105,6 +109,7 @@ private final class DriveFilePromiseDelegate: NSObject, NSFilePromiseProviderDel
                             subset,
                             from: storage,
                             to: url,
+                            trustOrigin: trustOrigin,
                             progress: progress
                         )
                     }
@@ -302,6 +307,7 @@ private final class DriveFilePromiseDragHostView: NSView, NSDraggingSource {
                 item: dragItem,
                 subset: subset,
                 storage: model.storage,
+                trustOrigin: model.trustOrigin,
                 queue: model.queue,
                 accountIDs: accountIDs,
                 browser: model

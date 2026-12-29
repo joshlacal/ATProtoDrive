@@ -354,6 +354,8 @@ struct DriveArchiveSheet: View {
     @State private var previewDirectory: URL?
     @State private var loadingPreviewID: UUID?
     @State private var previewTask: Task<Void, Never>?
+    @State private var blockedPreviewNotice: DrivePreviewTrustPolicy.PreviewBlockedNotice?
+    @State private var blockedPreviewItem: DriveItem?
     @State private var success: String?
     @State private var output: URL?
     @State private var restoredFiles = false
@@ -414,6 +416,33 @@ struct DriveArchiveSheet: View {
                     .padding(.horizontal, 4).padding(.vertical, 3)
                 }
                 .scrollBounceBehavior(.basedOnSize)
+            }
+
+            if let blocked = blockedPreviewNotice {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "shield.lefthalf.filled")
+                        .foregroundStyle(.secondary)
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(blocked.title)
+                            .font(.callout.weight(.medium))
+                        Text(blocked.message)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    if let blockedItem = blockedPreviewItem,
+                       let catalog = summary?.catalog,
+                       !catalog.isTrashed(blockedItem) {
+                        Button("Save to Finder…") {
+                            extract(selectionOverride: [blockedItem.id])
+                        }
+                        .controlSize(.small)
+                        .disabled(busy)
+                    }
+                }
+                .padding(10)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
             }
 
             if let problem {
@@ -955,8 +984,20 @@ struct DriveArchiveSheet: View {
 
     private func previewFile(_ item: DriveItem) {
         guard !item.isFolder, item.current != nil, let input, let summary, loadingPreviewID == nil else { return }
-        let secret = recoveryCode
         problem = nil
+        blockedPreviewNotice = nil
+        blockedPreviewItem = nil
+        if !DrivePreviewTrustPolicy.isSafePreviewFileName(item.name, contentType: item.contentType) {
+            cleanUpPreview()
+            blockedPreviewItem = item
+            blockedPreviewNotice = DrivePreviewTrustPolicy.blockedNotice(
+                for: item.name,
+                contentType: item.contentType,
+                origin: .archive
+            )
+            return
+        }
+        let secret = recoveryCode
         loadingPreviewID = item.id
         previewTask?.cancel()
         previewTask = Task {
@@ -974,6 +1015,14 @@ struct DriveArchiveSheet: View {
                 previewURL = prepared.file
             } catch is CancellationError {
                 cleanUpPreview()
+            } catch DriveError.previewFormatNotAllowed {
+                cleanUpPreview()
+                blockedPreviewItem = item
+                blockedPreviewNotice = DrivePreviewTrustPolicy.blockedNotice(
+                    for: item.name,
+                    contentType: item.contentType,
+                    origin: .archive
+                )
             } catch {
                 cleanUpPreview()
                 problem = DriveBrowser.describe(error)
@@ -1001,6 +1050,8 @@ struct DriveArchiveSheet: View {
     private func clearVerification() {
         previewTask?.cancel()
         cleanUpPreview()
+        blockedPreviewNotice = nil
+        blockedPreviewItem = nil
         summary = nil
         archiveTree = nil
         expandedFolders = []
@@ -1107,9 +1158,9 @@ struct DriveArchiveSheet: View {
         }
     }
 
-    private func extract() {
+    private func extract(selectionOverride: Set<UUID>? = nil) {
         guard let input, let summary, let directory = DrivePanels.directory("Save Current Files") else { return }
-        let chosen = isSelective ? selection : nil
+        let chosen = selectionOverride ?? (isSelective ? selection : nil)
         let secret = recoveryCode, step = reportPhase
         run {
             let url = try await queue.driveOperation("Recovering current files", accounts: accounts, kind: .backupExport,

@@ -80,6 +80,7 @@ actor DriveFileProviderEngine {
     let stateStore: DriveDomainStateStore
     let configStore: DriveSharedConfigStore
     let vaultStore: any DriveVaultKeyStore
+    let applyQuarantine: DriveQuarantine.Applier
     let onNotifyChange: @Sendable (_ domainID: String, _ signalWorkingSet: Bool) -> Void
 
     private var lastRemoteCheckAt: Date?
@@ -109,6 +110,7 @@ actor DriveFileProviderEngine {
         stateStore: DriveDomainStateStore,
         configStore: DriveSharedConfigStore,
         vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
+        applyQuarantine: @escaping DriveQuarantine.Applier = DriveQuarantine.applyAttribute(to:),
         onNotifyChange: @escaping @Sendable (_ domainID: String, _ signalWorkingSet: Bool) -> Void = { _, _ in }
     ) {
         self.domainID = domainID
@@ -117,12 +119,22 @@ actor DriveFileProviderEngine {
         self.stateStore = stateStore
         self.configStore = configStore
         self.vaultStore = vaultStore
+        self.applyQuarantine = applyQuarantine
         self.onNotifyChange = onNotifyChange
     }
 
     var accountDID: String? {
         if case .cloud(let did, _, _, _) = backend { return did }
         return nil
+    }
+
+    nonisolated var trustOrigin: DriveTrustOrigin {
+        switch backend {
+        case .local:
+            return .localPersonal
+        case .cloud(_, let replica, _, _):
+            return replica.ownerKey.hasPrefix("team|") ? .teamSharedDrive : .cloudFileProvider
+        }
     }
 
     // MARK: - Initialization & Storage Access
@@ -780,6 +792,7 @@ actor DriveFileProviderEngine {
 
         try handle.close()
         try? FileManager.default.setAttributes([.modificationDate: version.date], ofItemAtPath: tempURL.path)
+        try DriveQuarantine.applyIfRequired(for: trustOrigin, to: tempURL, applier: applyQuarantine)
         progress.completedUnitCount = progress.totalUnitCount
         succeeded = true
 

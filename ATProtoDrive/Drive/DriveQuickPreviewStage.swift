@@ -5,15 +5,24 @@ import SwiftUI
 /// AppKit QLPreviewView wrapper hosted inside the inline Quick-Preview Stage.
 struct DriveQLPreviewRepresentable: NSViewRepresentable {
     let url: URL?
+    let autostarts: Bool
+
+    init(url: URL?, autostarts: Bool = false) {
+        self.url = url
+        self.autostarts = autostarts
+    }
 
     func makeNSView(context: Context) -> QLPreviewView {
         let view = QLPreviewView(frame: .zero, style: .normal) ?? QLPreviewView()
-        view.autostarts = true
+        view.autostarts = autostarts
         view.previewItem = url as NSURL?
         return view
     }
 
     func updateNSView(_ nsView: QLPreviewView, context: Context) {
+        if nsView.autostarts != autostarts {
+            nsView.autostarts = autostarts
+        }
         let current = nsView.previewItem?.previewItemURL
         if current != url {
             nsView.previewItem = url as NSURL?
@@ -89,7 +98,7 @@ struct DriveQuickPreviewStage: View {
                     }
                 }
                 .controlSize(.small)
-                .disabled(model.preview == nil)
+                .disabled(model.preview == nil || model.blockedPreviewNotice != nil)
                 .help("Open in system Quick Look")
             }
 
@@ -130,8 +139,25 @@ struct DriveQuickPreviewStage: View {
                 Button("Open Folder") { onOpenFolder(item) }
                     .buttonStyle(.borderedProminent)
             }
+        } else if let blocked = model.blockedPreviewNotice {
+            ContentUnavailableView {
+                Label(blocked.title, systemImage: "shield.lefthalf.filled")
+            } description: {
+                Text(blocked.message)
+                    .frame(maxWidth: 420)
+            } actions: {
+                Button("Save to Finder…", systemImage: "arrow.down.doc") {
+                    if let directory = DrivePanels.directory("Save Here") {
+                        model.export(ids: [item.id], to: directory)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
         } else if let url = model.preview {
-            DriveQLPreviewRepresentable(url: url)
+            DriveQLPreviewRepresentable(
+                url: url,
+                autostarts: model.trustOrigin.allowsPreviewAutostart
+            )
                 .id(url)
                 .padding(8)
         } else if model.isPreparingPreview {

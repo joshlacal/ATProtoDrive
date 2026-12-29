@@ -1424,7 +1424,18 @@ private struct SideBySideDiffPane: View {
 
                 if let readable {
                     Button("Quick Look", systemImage: "eye") {
-                        model.quickLookVersion(version, named: target.fileName, from: readable)
+                        let overrideOrigin: DriveTrustOrigin?
+                        if case .offlineConflicts = model.comparison, title == target.rightTitle {
+                            overrideOrigin = model.conflictTrustOrigin(isLocal: false)
+                        } else {
+                            overrideOrigin = nil
+                        }
+                        model.quickLookVersion(
+                            version,
+                            named: target.fileName,
+                            from: readable,
+                            trustOrigin: overrideOrigin
+                        )
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
