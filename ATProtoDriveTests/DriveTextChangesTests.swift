@@ -192,4 +192,33 @@ struct DriveTextChangesTests {
         #expect(identical.changedRows.isEmpty)
         #expect(identical.rows.count == 2)
     }
+
+    @Test func scrubberLabelThinningAlwaysIncludesSelectedAndPreventsOverlap() {
+        #expect(DriveComparisonHelpers.visibleScrubberLabelIndices(count: 0, selectedIndex: 0, usableWidth: 500, minimumSpacing: 100).isEmpty)
+        #expect(DriveComparisonHelpers.visibleScrubberLabelIndices(count: 1, selectedIndex: 0, usableWidth: 500, minimumSpacing: 100) == [0])
+        #expect(DriveComparisonHelpers.visibleScrubberLabelIndices(count: 4, selectedIndex: 2, usableWidth: 600, minimumSpacing: 100) == [0, 1, 2, 3])
+
+        let dense = DriveComparisonHelpers.visibleScrubberLabelIndices(
+            count: 20,
+            selectedIndex: 7,
+            usableWidth: 600,
+            minimumSpacing: 120
+        )
+        #expect(dense.contains(7))
+        let sorted = dense.sorted()
+        let step = 600.0 / 19.0
+        for pair in zip(sorted, sorted.dropFirst()) {
+            #expect(Double(pair.1 - pair.0) * step >= 119.9)
+        }
+    }
+
+    @Test func hunkSteppingWrapsCleanlyInBothDirections() {
+        #expect(DriveComparisonHelpers.stepHunk(from: nil, count: 0, backwards: false) == nil)
+        #expect(DriveComparisonHelpers.stepHunk(from: nil, count: 3, backwards: false) == 0)
+        #expect(DriveComparisonHelpers.stepHunk(from: 0, count: 3, backwards: false) == 1)
+        #expect(DriveComparisonHelpers.stepHunk(from: 2, count: 3, backwards: false) == 0)
+        #expect(DriveComparisonHelpers.stepHunk(from: nil, count: 3, backwards: true) == 2)
+        #expect(DriveComparisonHelpers.stepHunk(from: 0, count: 3, backwards: true) == 2)
+        #expect(DriveComparisonHelpers.stepHunk(from: 2, count: 3, backwards: true) == 1)
+    }
 }

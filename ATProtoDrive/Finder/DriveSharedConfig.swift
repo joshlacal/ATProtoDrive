@@ -370,6 +370,109 @@ enum DriveDomainDescriptor: Equatable, Hashable, Sendable {
     #endif
 }
 
+/// Pure-Foundation canonical deep-link URL builders shared by the File Provider
+/// extension, background sync agent, and main app.
+enum DriveDeepLink: Sendable {
+    static let scheme = "atprotodrive"
+    static let fallbackScheme = "blue.catbird.atprotodrive"
+
+    static func openURL() -> URL {
+        buildURL(host: "open", path: nil, queryItems: [])
+    }
+
+    static func revealURL(
+        domainID: String,
+        accountDID: String? = nil,
+        teamSpaceURI: String? = nil,
+        folderID: UUID? = nil,
+        itemID: UUID? = nil,
+        section: String? = nil
+    ) -> URL {
+        var items: [URLQueryItem] = []
+        appendNonEmpty("domain", domainID, to: &items)
+        appendNonEmpty("account", accountDID, to: &items)
+        appendNonEmpty("team", teamSpaceURI, to: &items)
+        if let folderID {
+            items.append(URLQueryItem(name: "folder", value: folderID.uuidString.lowercased()))
+        }
+        if let itemID {
+            items.append(URLQueryItem(name: "item", value: itemID.uuidString.lowercased()))
+        }
+        appendNonEmpty("section", section, to: &items)
+        return buildURL(host: "reveal", path: nil, queryItems: items)
+    }
+
+    static func conflictsURL(
+        domainID: String,
+        accountDID: String? = nil,
+        teamSpaceURI: String? = nil,
+        itemID: UUID? = nil
+    ) -> URL {
+        var items: [URLQueryItem] = []
+        appendNonEmpty("domain", domainID, to: &items)
+        appendNonEmpty("account", accountDID, to: &items)
+        appendNonEmpty("team", teamSpaceURI, to: &items)
+        if let itemID {
+            items.append(URLQueryItem(name: "item", value: itemID.uuidString.lowercased()))
+        }
+        return buildURL(host: "conflicts", path: nil, queryItems: items)
+    }
+
+    static func unlockURL(
+        domainID: String,
+        accountDID: String? = nil,
+        teamSpaceURI: String? = nil
+    ) -> URL {
+        var items: [URLQueryItem] = []
+        appendNonEmpty("domain", domainID, to: &items)
+        appendNonEmpty("account", accountDID, to: &items)
+        appendNonEmpty("team", teamSpaceURI, to: &items)
+        return buildURL(host: "unlock", path: nil, queryItems: items)
+    }
+
+    static func syncURL(
+        domainID: String,
+        accountDID: String? = nil,
+        teamSpaceURI: String? = nil
+    ) -> URL {
+        var items: [URLQueryItem] = []
+        appendNonEmpty("domain", domainID, to: &items)
+        appendNonEmpty("account", accountDID, to: &items)
+        appendNonEmpty("team", teamSpaceURI, to: &items)
+        return buildURL(host: "sync", path: nil, queryItems: items)
+    }
+
+    static func reconnectURL(accountDID: String) -> URL {
+        var items: [URLQueryItem] = []
+        appendNonEmpty("account", accountDID, to: &items)
+        return buildURL(host: "reconnect", path: nil, queryItems: items)
+    }
+
+    static func settingsURL(tab: String? = nil) -> URL {
+        let trimmed = tab?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let path = trimmed.isEmpty ? nil : "/\(trimmed)"
+        return buildURL(host: "settings", path: path, queryItems: [])
+    }
+
+    private static func appendNonEmpty(_ name: String, _ value: String?, to items: inout [URLQueryItem]) {
+        guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return }
+        items.append(URLQueryItem(name: name, value: value))
+    }
+
+    private static func buildURL(host: String, path: String?, queryItems: [URLQueryItem]) -> URL {
+        var components = URLComponents()
+        components.scheme = scheme
+        components.host = host
+        if let path, !path.isEmpty {
+            components.path = path
+        }
+        if !queryItems.isEmpty {
+            components.queryItems = queryItems
+        }
+        return components.url ?? URL(string: "\(scheme)://\(host)")!
+    }
+}
+
 struct DriveSharedConfigStore: Sendable {
     let root: URL
     private static let maxFileBytes = 1024 * 1024
@@ -388,6 +491,10 @@ struct DriveSharedConfigStore: Sendable {
         return statusDirectory.appendingPathComponent("\(safe).json")
     }
 
+    private func statusLockURL(for domainID: String) -> URL {
+        DriveCrossProcessLock.domainStatusLockURL(forDomainID: domainID, root: root)
+    }
+
     func loadAccounts() -> [DrivePersistedAccountRecord] {
         guard let data = try? DiskDriveStorage.readBounded(accountsURL, maximum: Self.maxFileBytes),
               let records = try? JSONDecoder().decode([DrivePersistedAccountRecord].self, from: data)
@@ -397,13 +504,11 @@ struct DriveSharedConfigStore: Sendable {
 
     func saveAccounts(_ accounts: [DrivePersistedAccountRecord]) async throws {
         try await DriveCrossProcessLock.withLock(at: lockURL) {
-            try DiskDriveStorage.makePrivateDirectory(root)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
             let data = try encoder.encode(accounts)
             guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
-            try data.write(to: accountsURL, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: accountsURL.path)
+            try PrivateFileStorage.writePrivateFile(data, to: accountsURL)
         }
     }
 
@@ -419,19 +524,16 @@ struct DriveSharedConfigStore: Sendable {
         var sanitized = config
         sanitized.sanitize()
         try await DriveCrossProcessLock.withLock(at: lockURL) {
-            try DiskDriveStorage.makePrivateDirectory(root)
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
             let data = try encoder.encode(sanitized)
             guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
-            try data.write(to: configURL, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+            try PrivateFileStorage.writePrivateFile(data, to: configURL)
         }
     }
 
     func updateConfig(_ mutate: @Sendable (inout DriveFinderConfig) -> Void) async throws -> DriveFinderConfig {
         try await DriveCrossProcessLock.withLock(at: lockURL) {
-            try DiskDriveStorage.makePrivateDirectory(root)
             var current = loadConfig()
             mutate(&current)
             current.sanitize()
@@ -439,8 +541,7 @@ struct DriveSharedConfigStore: Sendable {
             encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
             let data = try encoder.encode(current)
             guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
-            try data.write(to: configURL, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configURL.path)
+            try PrivateFileStorage.writePrivateFile(data, to: configURL)
             return current
         }
     }
@@ -468,20 +569,48 @@ struct DriveSharedConfigStore: Sendable {
     }
 
     func saveStatus(_ status: DriveDomainSyncStatus) throws {
-        try DiskDriveStorage.makePrivateDirectory(statusDirectory)
         var sanitized = status
         sanitized.boundTransferItems()
         let url = statusURL(for: sanitized.domainID)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let data = try encoder.encode(sanitized)
-        guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
-        try data.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let lock = statusLockURL(for: sanitized.domainID)
+        try DriveCrossProcessLock.withSyncLock(at: lock) {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            let data = try encoder.encode(sanitized)
+            guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
+            try PrivateFileStorage.writePrivateFile(data, to: url)
+        }
+    }
+
+    /// Atomically reads, mutates, and persists the sync status for `domainID` under a
+    /// per-domain advisory `flock(2)` so concurrent writers across the main app,
+    /// File Provider extension, and SyncAgent never clobber one another.
+    @discardableResult
+    func updateStatus(
+        for domainID: String,
+        _ build: (DriveDomainSyncStatus?) -> DriveDomainSyncStatus
+    ) throws -> DriveDomainSyncStatus {
+        let url = statusURL(for: domainID)
+        let lock = statusLockURL(for: domainID)
+        return try DriveCrossProcessLock.withSyncLock(at: lock) {
+            let existing = loadStatus(for: domainID)
+            var next = build(existing)
+            next.boundTransferItems()
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            let data = try encoder.encode(next)
+            guard data.count <= Self.maxFileBytes else { throw DriveError.tooLarge }
+            try PrivateFileStorage.writePrivateFile(data, to: url)
+            return next
+        }
     }
 
     func removeStatus(for domainID: String) {
-        try? FileManager.default.removeItem(at: statusURL(for: domainID))
+        let url = statusURL(for: domainID)
+        let lock = statusLockURL(for: domainID)
+        try? DriveCrossProcessLock.withSyncLock(at: lock) {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 }
 
@@ -689,6 +818,8 @@ final class DriveSignalObserverToken: @unchecked Sendable {
                 self?.scheduleCheck()
             }
         }
+        // Catch any signal recorded between baseline capture and observer registration.
+        scheduleCheck()
     }
 
     deinit {
@@ -906,8 +1037,7 @@ struct DriveSignalLedger: Sendable {
                     throw DriveError.tooLarge
                 }
             }
-            try data.write(to: ledgerURL, options: .atomic)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: ledgerURL.path)
+            try PrivateFileStorage.writePrivateFile(data, to: ledgerURL)
             return entry
         }
 

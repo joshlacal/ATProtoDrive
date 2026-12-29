@@ -2,8 +2,62 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Unified inline desktop comparison surface operating in three modes:
-/// Version History, Finder Update Review, and Offline Conflict Resolution.
+// MARK: - Pure Testable Comparison Layout & Navigation Helpers
+
+enum DriveComparisonHelpers {
+    /// Computes which scrubber indices should render full labels so dense histories never overlap.
+    static func visibleScrubberLabelIndices(
+        count: Int,
+        selectedIndex: Int,
+        usableWidth: CGFloat,
+        minimumSpacing: CGFloat
+    ) -> Set<Int> {
+        guard count > 0 else { return [] }
+        if count == 1 { return [0] }
+        let clampedSelected = min(max(0, selectedIndex), count - 1)
+        let stepX = usableWidth / CGFloat(count - 1)
+        if stepX >= minimumSpacing {
+            return Set(0..<count)
+        }
+        let strideCount = max(1, Int(ceil(minimumSpacing / max(1, stepX))))
+        var visible: Set<Int> = [clampedSelected]
+        let selectedX = CGFloat(clampedSelected) * stepX
+
+        func canPlace(_ index: Int) -> Bool {
+            let x = CGFloat(index) * stepX
+            return visible.allSatisfy { other in
+                abs(CGFloat(other) * stepX - x) >= minimumSpacing
+            }
+        }
+
+        if abs(0 - selectedX) >= minimumSpacing {
+            visible.insert(0)
+        }
+        let lastX = CGFloat(count - 1) * stepX
+        if abs(lastX - selectedX) >= minimumSpacing {
+            visible.insert(count - 1)
+        }
+        var candidate = strideCount
+        while candidate < count - 1 {
+            if canPlace(candidate) {
+                visible.insert(candidate)
+            }
+            candidate += strideCount
+        }
+        return visible
+    }
+
+    static func stepHunk(from active: Int?, count: Int, backwards: Bool) -> Int? {
+        guard count > 0 else { return nil }
+        if backwards {
+            return ((active ?? 0) + count - 1) % count
+        }
+        return ((active ?? -1) + 1) % count
+    }
+}
+
+/// Unified inline desktop comparison surface operating in four modes:
+/// Version History, Finder Update Review, Offline Conflict Resolution, and Server Rollback Repair.
 struct DriveComparisonCanvas: View {
     let mode: DriveComparisonMode
     let location: String
@@ -11,8 +65,25 @@ struct DriveComparisonCanvas: View {
     var onClose: () -> Void
 
     @State private var session = DriveComparisonSession()
+    @State private var pendingRestore: PendingVersionRestore?
     @FocusState private var scrubberFocused: Bool
 
+    // View-local hover state
+    @State private var hoveredFinderRowID: UUID?
+    @State private var hoveredConflictID: UUID?
+    @State private var hoveredRollbackID: UUID?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private struct PendingVersionRestore: Identifiable {
+        let item: DriveItem
+        let version: DriveVersion
+        let versionNumber: Int
+        var id: UUID { version.id }
+    }
     private enum ModeTab: String, CaseIterable, Identifiable {
         case versionHistory = "Version History"
         case finderUpdate = "Finder Update"
@@ -33,10 +104,10 @@ struct DriveComparisonCanvas: View {
     var body: some View {
         VStack(spacing: 0) {
             headerBar
-            hairlineHorizontal
+            DriveHairline(.horizontal)
             if let problem = model.problem {
-                inlineBanner(problem, tint: .red, symbol: "exclamationmark.triangle.fill")
-                hairlineHorizontal
+                inlineBanner(problem, tint: DriveTheme.destructiveRed, symbol: "exclamationmark.triangle.fill")
+                DriveHairline(.horizontal)
             }
             if let busy = model.busy {
                 HStack(spacing: 10) {
@@ -51,8 +122,8 @@ struct DriveComparisonCanvas: View {
                 }
                 .padding(.horizontal, 18)
                 .padding(.vertical, 8)
-                .background(.quaternary.opacity(0.4))
-                hairlineHorizontal
+                .background(DriveTheme.chromeFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
+                DriveHairline(.horizontal)
             }
 
             switch mode {
@@ -66,23 +137,47 @@ struct DriveComparisonCanvas: View {
                 serverRollbackBody(plan)
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DriveTheme.workspaceCanvas)
         .onAppear {
+            pendingRestore = nil
             session.configureIfNeeded(for: mode)
             if case .versionHistory = mode {
                 scrubberFocused = true
             }
         }
         .onChange(of: mode.id) {
+            pendingRestore = nil
             session.configure(for: mode)
             if case .versionHistory = mode {
                 scrubberFocused = true
             }
         }
         .onDisappear {
+            pendingRestore = nil
             session.reset()
         }
         .onExitCommand { onClose() }
+        .alert(
+            pendingRestore.map { "Restore Revision v\($0.versionNumber)?" } ?? "Restore Revision?",
+            isPresented: Binding(
+                get: { pendingRestore != nil },
+                set: { if !$0 { pendingRestore = nil } }
+            ),
+            presenting: pendingRestore
+        ) { pending in
+            Button("Cancel", role: .cancel) {
+                pendingRestore = nil
+            }
+            Button("Restore Version") {
+                pendingRestore = nil
+                restoreSelectedVersion(pending.version, of: pending.item)
+            }
+            .keyboardShortcut(.defaultAction)
+        } message: { pending in
+            let date = pending.version.date.formatted(date: .abbreviated, time: .shortened)
+            let size = ByteCountFormatter.string(fromByteCount: pending.version.size, countStyle: .file)
+            Text("This appends revision v\(pending.versionNumber) (\(date), \(size)) as the new current version (v\(pending.item.versions.count + 1)). All earlier revisions remain preserved.")
+        }
     }
 
     // MARK: - Top Breadcrumb & Mode Bar
@@ -111,7 +206,7 @@ struct DriveComparisonCanvas: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 10)
-        .background(.quaternary.opacity(0.25))
+        .background(DriveTheme.chromeFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
     }
 
     private var breadcrumbTrail: some View {
@@ -175,8 +270,8 @@ struct DriveComparisonCanvas: View {
                         .padding(.horizontal, 10)
                         .padding(.vertical, 4)
                         .background(
-                            RoundedRectangle(cornerRadius: 6)
-                                .fill(isActive ? Color.secondary.opacity(0.22) : Color.clear)
+                            RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                                .fill(isActive ? DriveTheme.inactiveSelectionFill(colorScheme: colorScheme) : Color.clear)
                         )
                         .foregroundStyle(isActive ? .primary : (isEnabled ? .secondary : .tertiary))
                 }
@@ -185,8 +280,14 @@ struct DriveComparisonCanvas: View {
             }
         }
         .padding(3)
-        .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
-        .overlay(RoundedRectangle(cornerRadius: 8).stroke(.separator, lineWidth: 1))
+        .background(
+            DriveTheme.recessedFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency),
+            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
+        )
     }
 
     private func isTabAvailable(_ tab: ModeTab) -> Bool {
@@ -237,15 +338,15 @@ struct DriveComparisonCanvas: View {
                         model.exportVersion(selectedVersion, of: item, to: url)
                     }
                 } label: {
-                    Label("Save to Finder", systemImage: "square.and.arrow.down")
+                    Label("Save to Finder…", systemImage: "square.and.arrow.down")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(model.busy != nil)
                 .help("Save this revision to Finder without changing the current version")
 
-                Button("Restore") {
-                    restoreSelectedVersion(selectedVersion, of: item)
+                Button("Restore…") {
+                    requestRestore(selectedVersion, number: clamped + 1, of: item)
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -305,6 +406,11 @@ struct DriveComparisonCanvas: View {
         }
     }
 
+    private func requestRestore(_ version: DriveVersion, number: Int, of item: DriveItem) {
+        guard !model.readOnly, version.id != item.current?.id, model.busy == nil else { return }
+        pendingRestore = PendingVersionRestore(item: item, version: version, versionNumber: number)
+    }
+
     private func restoreSelectedVersion(_ version: DriveVersion, of item: DriveItem) {
         guard !model.readOnly, version.id != item.current?.id, model.busy == nil else { return }
         model.update("Restoring version") { catalog in
@@ -334,20 +440,24 @@ struct DriveComparisonCanvas: View {
             .focusable()
             .focused($scrubberFocused)
             .onKeyPress(.leftArrow) {
-                session.stepVersion(by: -1, count: versions.count) ? .handled : .ignored
+                withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+                    session.stepVersion(by: -1, count: versions.count) ? .handled : .ignored
+                }
             }
             .onKeyPress(.rightArrow) {
-                session.stepVersion(by: 1, count: versions.count) ? .handled : .ignored
+                withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+                    session.stepVersion(by: 1, count: versions.count) ? .handled : .ignored
+                }
             }
             .onKeyPress(.return) {
                 if selected.id != current.id && !model.readOnly && model.busy == nil {
-                    restoreSelectedVersion(selected, of: item)
+                    requestRestore(selected, number: clamped + 1, of: item)
                     return .handled
                 }
                 return .ignored
             }
 
-            hairlineHorizontal
+            DriveHairline(.horizontal)
 
             let leftLabel = selected.id == current.id
                 ? "Current (v\(clamped + 1))"
@@ -376,20 +486,22 @@ struct DriveComparisonCanvas: View {
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            hairlineHorizontal
+            DriveHairline(.horizontal)
 
             HStack(spacing: 12) {
                 Text("Restoring appends a new current version and preserves all earlier history.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("Use ← → arrow keys to scrub revisions · Return to restore")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
+                DriveKeycapHint("← →", label: "Scrub")
+                DriveKeycapHint("⌥⌘↑↓", label: "Changes")
+                if !model.readOnly {
+                    DriveKeycapHint("↩", label: "Restore")
+                }
             }
             .padding(.horizontal, 18)
-            .padding(.vertical, 8)
-            .background(.quaternary.opacity(0.2))
+            .padding(.vertical, 7)
+            .background(DriveTheme.footerFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
         }
     }
 
@@ -424,7 +536,7 @@ struct DriveComparisonCanvas: View {
                         if plan.skipped > 0 {
                             Label("\(plan.skipped) skipped due to name/type collision", systemImage: "exclamationmark.triangle")
                                 .font(.caption)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(DriveTheme.conflictAmber)
                         }
                         TextField("Filter by path", text: $session.finderFilter)
                             .textFieldStyle(.roundedBorder)
@@ -442,15 +554,15 @@ struct DriveComparisonCanvas: View {
                         .controlSize(.small)
                     }
                     .padding(12)
-                    .background(.quaternary.opacity(0.25))
+                    .background(DriveTheme.chromeFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
 
-                    hairlineHorizontal
+                    DriveHairline(.horizontal)
 
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(visible) { row in
                                 finderManifestRow(row, path: session.finderPath(for: row.id), isFocused: row.id == activeRowID)
-                                hairlineHorizontal
+                                DriveHairline(.horizontal)
                             }
                         }
                     }
@@ -463,7 +575,7 @@ struct DriveComparisonCanvas: View {
                 .frame(width: 304)
                 .disabled(model.busy != nil)
 
-                hairlineVertical
+                DriveHairline(.vertical)
 
                 // Right comparison stage
                 if let row = activeRow {
@@ -503,6 +615,7 @@ struct DriveComparisonCanvas: View {
     }
 
     private func finderManifestRow(_ row: DriveFinderUpdate.Row, path: String, isFocused: Bool) -> some View {
+        let isHovered = hoveredFinderRowID == row.id
         let delta: Int64? = {
             guard let incoming = row.item.current?.size else { return nil }
             if let prev = row.previous?.size { return incoming - prev }
@@ -512,7 +625,7 @@ struct DriveComparisonCanvas: View {
         return HStack(alignment: .top, spacing: 8) {
             if row.action == .blocked {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(DriveTheme.conflictAmber)
                     .frame(width: 16, height: 18)
             } else {
                 Toggle(path, isOn: Binding(
@@ -527,7 +640,7 @@ struct DriveComparisonCanvas: View {
 
             if row.item.isFolder {
                 Image(systemName: "folder.fill")
-                    .foregroundStyle(.cyan.gradient)
+                    .foregroundStyle(DriveTheme.folderCyanGradient)
                     .frame(width: 18, height: 18)
             } else {
                 DriveIcon(item: row.item, size: 18)
@@ -543,9 +656,13 @@ struct DriveComparisonCanvas: View {
                     Spacer(minLength: 4)
                     if let delta {
                         Text(DriveByteDelta.format(delta))
-                            .font(.system(.caption, design: .monospaced))
+                            .font(DriveTheme.Typography.monoCaption)
                             .monospacedDigit()
-                            .foregroundStyle(delta > 0 ? Color.green : (delta < 0 ? Color.red : Color.secondary))
+                            .foregroundStyle(
+                                delta > 0
+                                    ? DriveTheme.Diff.addedInk(colorScheme: colorScheme)
+                                    : (delta < 0 ? DriveTheme.Diff.removedInk(colorScheme: colorScheme) : Color.secondary)
+                            )
                     }
                 }
 
@@ -553,7 +670,7 @@ struct DriveComparisonCanvas: View {
                     if row.action == .blocked {
                         Text("File/folder type mismatch")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                     } else if let file = row.item.current {
                         Text("\(ByteCountFormatter.string(fromByteCount: file.size, countStyle: .file)) · \(file.date.formatted(date: .abbreviated, time: .shortened))")
                             .font(.caption)
@@ -571,8 +688,15 @@ struct DriveComparisonCanvas: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(isFocused ? Color.accentColor.opacity(0.16) : Color.clear)
+        .background(isFocused ? DriveTheme.selectionFill : (isHovered ? DriveTheme.hoverFill : Color.clear))
         .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering {
+                hoveredFinderRowID = row.id
+            } else if hoveredFinderRowID == row.id {
+                hoveredFinderRowID = nil
+            }
+        }
         .onTapGesture {
             session.activeFinderRowID = row.id
         }
@@ -584,22 +708,22 @@ struct DriveComparisonCanvas: View {
         case .add:
             Text("New")
                 .font(.caption2.weight(.medium))
-                .foregroundStyle(.green)
+                .foregroundStyle(DriveTheme.Diff.addedInk(colorScheme: colorScheme))
         case .version:
             if let previous = row.previous, let file = row.item.current, file.date < previous.date {
                 Text("Older copy")
                     .font(.caption2.weight(.medium))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(DriveTheme.conflictAmber)
                     .help("Choosing this file makes the older Finder copy the current version.")
             } else {
                 Text("New version")
                     .font(.caption2.weight(.medium))
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(DriveTheme.systemAccent)
             }
         case .blocked:
             Text("Skipped")
                 .font(.caption2.weight(.medium))
-                .foregroundStyle(.orange)
+                .foregroundStyle(DriveTheme.conflictAmber)
         }
     }
 
@@ -610,7 +734,7 @@ struct DriveComparisonCanvas: View {
         if conflicts.isEmpty && model.catalogLevelOfflineConflict {
             ContentUnavailableView {
                 Label("Incompatible catalog changes", systemImage: "exclamationmark.icloud")
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(DriveTheme.conflictAmber)
             } description: {
                 Text("The server and this Mac have incompatible changes. Sync has paused to keep both copies intact. Save this Mac’s offline library to a new folder in On My Mac, then refresh \(location) from the server.")
             } actions: {
@@ -635,23 +759,20 @@ struct DriveComparisonCanvas: View {
                     HStack {
                         Label("Conflicts", systemImage: "exclamationmark.triangle.fill")
                             .font(.headline)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                         Spacer()
-                        Text("\(conflicts.count) \(conflicts.count == 1 ? "item" : "items")")
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
+                        DriveStatusPill("\(conflicts.count) \(conflicts.count == 1 ? "item" : "items")")
                     }
                     .padding(12)
-                    .background(.quaternary.opacity(0.25))
+                    .background(DriveTheme.chromeFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
 
-                    hairlineHorizontal
+                    DriveHairline(.horizontal)
 
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(conflicts) { record in
                                 conflictManifestRow(record, isFocused: record.id == activeRecordID)
-                                hairlineHorizontal
+                                DriveHairline(.horizontal)
                             }
                         }
                     }
@@ -659,7 +780,7 @@ struct DriveComparisonCanvas: View {
                 .frame(width: 312)
                 .disabled(model.busy != nil)
 
-                hairlineVertical
+                DriveHairline(.vertical)
 
                 if let record = activeRecord {
                     let display = record.displayItem
@@ -699,6 +820,7 @@ struct DriveComparisonCanvas: View {
     }
 
     private func conflictManifestRow(_ record: DriveConflictItem, isFocused: Bool) -> some View {
+        let isHovered = hoveredConflictID == record.id
         let displayPath = record.relativePath.isEmpty ? record.displayName : record.relativePath
         let choiceBinding = Binding<DriveConflictResolution>(
             get: { session.resolutions[record.id] ?? .keepBoth },
@@ -709,7 +831,7 @@ struct DriveComparisonCanvas: View {
             HStack(alignment: .center, spacing: 8) {
                 if record.isFolder {
                     Image(systemName: "folder.fill")
-                        .foregroundStyle(.cyan.gradient)
+                        .foregroundStyle(DriveTheme.folderCyanGradient)
                         .frame(width: 18, height: 18)
                 } else if let display = record.displayItem {
                     DriveIcon(item: display, size: 18)
@@ -728,10 +850,10 @@ struct DriveComparisonCanvas: View {
                     HStack(spacing: 6) {
                         Text(record.reason.label)
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                         if let localSize = record.localVersion?.size, let remoteSize = record.remoteVersion?.size {
                             Text("· \(DriveByteDelta.format(localSize - remoteSize))")
-                                .font(.system(.caption, design: .monospaced))
+                                .font(DriveTheme.Typography.monoCaption)
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
                         }
@@ -751,8 +873,15 @@ struct DriveComparisonCanvas: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
-        .background(isFocused ? Color.accentColor.opacity(0.16) : Color.clear)
+        .background(isFocused ? DriveTheme.selectionFill : (isHovered ? DriveTheme.hoverFill : Color.clear))
         .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering {
+                hoveredConflictID = record.id
+            } else if hoveredConflictID == record.id {
+                hoveredConflictID = nil
+            }
+        }
         .onTapGesture {
             session.activeConflictID = record.id
         }
@@ -801,7 +930,7 @@ struct DriveComparisonCanvas: View {
                         HStack {
                             Label("Server Rollback", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90")
                                 .font(.headline)
-                                .foregroundStyle(.orange)
+                                .foregroundStyle(DriveTheme.conflictAmber)
                             Spacer()
                             Text("\(plan.missing.count) missing · \(plan.outdated.count) outdated")
                                 .font(.caption)
@@ -832,14 +961,15 @@ struct DriveComparisonCanvas: View {
                         .controlSize(.small)
                     }
                     .padding(12)
+                    .background(DriveTheme.chromeFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
 
-                    hairlineHorizontal
+                    DriveHairline(.horizontal)
 
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 0) {
                             ForEach(visible) { row in
                                 rollbackManifestRow(row, isFocused: row.id == activeRowID)
-                                hairlineHorizontal
+                                DriveHairline(.horizontal)
                             }
                         }
                     }
@@ -850,7 +980,7 @@ struct DriveComparisonCanvas: View {
                     }
 
                     if !plan.lost.isEmpty || !plan.outdated.isEmpty {
-                        hairlineHorizontal
+                        DriveHairline(.horizontal)
                         Text("If another Mac keeps this drive offline, open Drive on that Mac too. It puts back what only it still has.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -860,13 +990,13 @@ struct DriveComparisonCanvas: View {
                 .frame(width: 312)
                 .disabled(model.busy != nil)
 
-                hairlineVertical
+                DriveHairline(.vertical)
 
                 if let row = activeRow {
                     if row.kind == .lost {
                         ContentUnavailableView {
                             Label("Cannot be recovered", systemImage: "exclamationmark.triangle")
-                                .foregroundStyle(.red)
+                                .foregroundStyle(DriveTheme.destructiveRed)
                         } description: {
                             Text("Neither the server nor this Mac holds a readable copy of “\(row.item.name)”. If another Mac keeps this drive offline, open Drive there to recover it.")
                         }
@@ -911,10 +1041,11 @@ struct DriveComparisonCanvas: View {
     }
 
     private func rollbackManifestRow(_ row: DriveComparisonSession.RollbackRow, isFocused: Bool) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        let isHovered = hoveredRollbackID == row.id
+        return HStack(alignment: .top, spacing: 8) {
             if row.kind == .lost {
                 Image(systemName: "xmark.circle")
-                    .foregroundStyle(.red)
+                    .foregroundStyle(DriveTheme.destructiveRed)
                     .frame(width: 16, height: 18)
                     .help("This item cannot be recovered from this Mac")
             } else {
@@ -930,7 +1061,7 @@ struct DriveComparisonCanvas: View {
 
             if row.item.isFolder {
                 Image(systemName: "folder.fill")
-                    .foregroundStyle(.cyan.gradient)
+                    .foregroundStyle(DriveTheme.folderCyanGradient)
                     .frame(width: 18, height: 18)
             } else {
                 DriveIcon(item: row.item, size: 18)
@@ -947,7 +1078,7 @@ struct DriveComparisonCanvas: View {
                     Spacer(minLength: 4)
                     if !row.item.isFolder, let size = row.item.current?.size {
                         Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
-                            .font(.system(.caption, design: .monospaced))
+                            .font(DriveTheme.Typography.monoCaption)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
@@ -958,15 +1089,15 @@ struct DriveComparisonCanvas: View {
                     case .missing:
                         Text("Will restore from this Mac")
                             .font(.caption)
-                            .foregroundStyle(.green)
+                            .foregroundStyle(DriveTheme.Diff.addedInk(colorScheme: colorScheme))
                     case .outdated:
                         Text("Earlier version available")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                     case .lost:
                         Text("Can't be recovered")
                             .font(.caption)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(DriveTheme.destructiveRed)
                     }
                     Spacer(minLength: 0)
                 }
@@ -974,28 +1105,21 @@ struct DriveComparisonCanvas: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 9)
-        .background(isFocused ? Color.accentColor.opacity(0.16) : Color.clear)
+        .background(isFocused ? DriveTheme.selectionFill : (isHovered ? DriveTheme.hoverFill : Color.clear))
         .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering {
+                hoveredRollbackID = row.id
+            } else if hoveredRollbackID == row.id {
+                hoveredRollbackID = nil
+            }
+        }
         .onTapGesture {
             session.activeRollbackID = row.id
         }
     }
 
     // MARK: - Structural Helpers
-
-    private var hairlineHorizontal: some View {
-        Rectangle()
-            .fill(.separator)
-            .frame(height: 1)
-            .accessibilityHidden(true)
-    }
-
-    private var hairlineVertical: some View {
-        Rectangle()
-            .fill(.separator)
-            .frame(width: 1)
-            .accessibilityHidden(true)
-    }
 
     private func inlineBanner(_ message: String, tint: Color, symbol: String) -> some View {
         HStack(spacing: 8) {
@@ -1008,7 +1132,14 @@ struct DriveComparisonCanvas: View {
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 8)
-        .background(tint.opacity(0.10))
+        .background(
+            DriveTheme.bannerFill(
+                for: tint,
+                colorScheme: colorScheme,
+                contrast: contrast,
+                reduceTransparency: reduceTransparency
+            )
+        )
     }
 }
 
@@ -1018,6 +1149,11 @@ private struct RevisionScrubberBar: View {
     let versions: [DriveVersion]
     let session: DriveComparisonSession
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     private func delta(at index: Int) -> Int64 {
         if index == 0 { return versions[0].size }
         return versions[index].size - versions[index - 1].size
@@ -1025,13 +1161,56 @@ private struct RevisionScrubberBar: View {
 
     var body: some View {
         let displayIndex = session.displayedVersionIndex(count: versions.count)
+        let activeVersion = versions[displayIndex]
+        let activeDelta = delta(at: displayIndex)
 
-        VStack(spacing: 6) {
+        VStack(spacing: 4) {
+            HStack(spacing: 8) {
+                DriveStatusPill(
+                    displayIndex == versions.count - 1
+                        ? "Current · v\(displayIndex + 1)"
+                        : "Revision v\(displayIndex + 1) of \(versions.count)",
+                    tint: displayIndex == versions.count - 1 ? DriveTheme.encryptedGreen : DriveTheme.systemAccent
+                )
+                Text(activeVersion.date.formatted(date: .abbreviated, time: .shortened))
+                    .font(.caption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                Text("·").foregroundStyle(.tertiary)
+                Text(ByteCountFormatter.string(fromByteCount: activeVersion.size, countStyle: .file))
+                    .font(DriveTheme.Typography.monoCaption)
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                if displayIndex > 0 {
+                    Text(DriveByteDelta.format(activeDelta))
+                        .font(DriveTheme.Typography.monoCaption.weight(.medium))
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            activeDelta > 0
+                                ? DriveTheme.Diff.addedInk(colorScheme: colorScheme)
+                                : (activeDelta < 0 ? DriveTheme.Diff.removedInk(colorScheme: colorScheme) : .secondary)
+                        )
+                }
+                Spacer(minLength: 0)
+            }
+
             GeometryReader { geo in
                 let width = max(1, geo.size.width)
                 let count = versions.count
-                let horizontalInset: CGFloat = 44
+                let horizontalInset: CGFloat = 68
                 let usableWidth = max(1, width - horizontalInset * 2)
+                let visibleDateIndices = DriveComparisonHelpers.visibleScrubberLabelIndices(
+                    count: count,
+                    selectedIndex: displayIndex,
+                    usableWidth: usableWidth,
+                    minimumSpacing: 118
+                )
+                let visibleDeltaIndices = DriveComparisonHelpers.visibleScrubberLabelIndices(
+                    count: count,
+                    selectedIndex: displayIndex,
+                    usableWidth: usableWidth,
+                    minimumSpacing: 64
+                )
 
                 let xForIndex: (Int) -> CGFloat = { idx in
                     guard count > 1 else { return width / 2 }
@@ -1045,51 +1224,61 @@ private struct RevisionScrubberBar: View {
                 }
 
                 ZStack(alignment: .leading) {
-                    // Recessed scrubber track (#2d2d30 in Dark Mode)
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(.quaternary.opacity(0.65))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator, lineWidth: 1))
-                        .frame(height: 24)
-                        .position(x: width / 2, y: 34)
+                    // Recessed scrubber track
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                        .fill(DriveTheme.recessedFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                                .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
+                        )
+                        .frame(height: 22)
+                        .position(x: width / 2, y: 31)
 
-                    // Tick marks, floating signed byte deltas, and tabular timestamps
+                    // Tick marks, collision-free signed byte deltas, and tabular timestamps
                     ForEach(Array(versions.enumerated()), id: \.element.id) { idx, version in
                         let x = xForIndex(idx)
                         let isSelected = idx == displayIndex
                         let byteDelta = delta(at: idx)
-                        let deltaColor: Color = idx == 0 ? .secondary : (byteDelta > 0 ? .green : (byteDelta < 0 ? .red : .secondary))
+                        let deltaColor: Color = idx == 0
+                            ? .secondary
+                            : (byteDelta > 0
+                                ? DriveTheme.Diff.addedInk(colorScheme: colorScheme)
+                                : (byteDelta < 0 ? DriveTheme.Diff.removedInk(colorScheme: colorScheme) : .secondary))
 
-                        // Signed delta label floating above track
-                        Text(idx == 0 ? ByteCountFormatter.string(fromByteCount: version.size, countStyle: .file) : DriveByteDelta.format(byteDelta))
-                            .font(.system(.caption2, design: .monospaced).weight(isSelected ? .semibold : .regular))
-                            .monospacedDigit()
-                            .foregroundStyle(isSelected ? deltaColor : deltaColor.opacity(0.8))
-                            .position(x: x, y: 11)
+                        if visibleDeltaIndices.contains(idx) {
+                            Text(idx == 0 ? ByteCountFormatter.string(fromByteCount: version.size, countStyle: .file) : DriveByteDelta.format(byteDelta))
+                                .font(DriveTheme.Typography.monoCaption2.weight(isSelected ? .semibold : .regular))
+                                .monospacedDigit()
+                                .foregroundStyle(isSelected ? deltaColor : deltaColor.opacity(0.8))
+                                .position(x: x, y: 9)
+                        }
 
-                        // Tick mark on track
                         Rectangle()
-                            .fill(isSelected ? Color.accentColor : Color.secondary.opacity(0.55))
-                            .frame(width: isSelected ? 2 : 1, height: isSelected ? 14 : 10)
-                            .position(x: x, y: 34)
+                            .fill(isSelected ? DriveTheme.systemAccent : Color.secondary.opacity(0.5))
+                            .frame(width: isSelected ? 2 : 1, height: isSelected ? 14 : 9)
+                            .position(x: x, y: 31)
 
-                        // Tabular timestamp below track
-                        Text(idx == count - 1 ? "Current · \(version.date.formatted(date: .omitted, time: .shortened))" : version.date.formatted(date: .abbreviated, time: .shortened))
-                            .font(.caption2)
-                            .monospacedDigit()
-                            .foregroundStyle(isSelected ? .primary : .secondary)
-                            .lineLimit(1)
-                            .position(x: x, y: 56)
+                        if visibleDateIndices.contains(idx) {
+                            let labelX = min(max(72, x), max(72, width - 72))
+                            Text(idx == count - 1 ? "Current" : version.date.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption2.weight(isSelected ? .medium : .regular))
+                                .monospacedDigit()
+                                .foregroundStyle(isSelected ? .primary : .secondary)
+                                .lineLimit(1)
+                                .position(x: labelX, y: 52)
+                        }
                     }
 
                     // System Accent Blue draggable playhead
                     RoundedRectangle(cornerRadius: 3)
                         .fill(DriveTheme.systemAccent)
-                        .frame(width: 10, height: 22)
+                        .frame(width: 10, height: 20)
                         .overlay(
                             RoundedRectangle(cornerRadius: 3)
-                                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                                .strokeBorder(DriveTheme.onAccentForeground.opacity(0.35), lineWidth: 1)
                         )
-                        .position(x: xForIndex(displayIndex), y: 34)
+                        .position(x: xForIndex(displayIndex), y: 31)
+                        .animation(DriveTheme.Motion.quick(reduceMotion: reduceMotion), value: displayIndex)
                 }
                 .contentShape(Rectangle())
                 .gesture(
@@ -1104,14 +1293,24 @@ private struct RevisionScrubberBar: View {
                         }
                 )
             }
-            .frame(height: 68)
+            .frame(height: 62)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 8)
-        .background(.quaternary.opacity(0.18))
+        .background(DriveTheme.footerFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Revision timeline scrubber")
         .accessibilityValue("Revision \(displayIndex + 1) of \(versions.count)")
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment:
+                session.stepVersion(by: 1, count: versions.count)
+            case .decrement:
+                session.stepVersion(by: -1, count: versions.count)
+            @unknown default:
+                break
+            }
+        }
     }
 }
 
@@ -1123,6 +1322,12 @@ private struct SideBySideDiffPane: View {
     let target: DriveComparisonTarget
 
     @State private var changesOnly = false
+    @State private var activeHunkIndex: Int?
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var sizeDelta: Int64? {
         guard let left = target.leftVersion?.size, let right = target.rightVersion?.size else { return nil }
@@ -1132,7 +1337,7 @@ private struct SideBySideDiffPane: View {
     var body: some View {
         VStack(spacing: 0) {
             paneHeader
-            Rectangle().fill(.separator).frame(height: 1)
+            DriveHairline(.horizontal)
 
             Group {
                 switch session.contentState {
@@ -1168,6 +1373,7 @@ private struct SideBySideDiffPane: View {
             }
         }
         .task(id: target.id) {
+            activeHunkIndex = nil
             await session.loadComparison(for: target, thumbnails: model.thumbnails)
         }
     }
@@ -1175,17 +1381,18 @@ private struct SideBySideDiffPane: View {
     private var paneHeader: some View {
         HStack(spacing: 0) {
             sideHeader(title: target.leftTitle, version: target.leftVersion, delta: nil)
-            Rectangle().fill(.separator).frame(width: 1)
+            DriveHairline(.vertical)
             sideHeader(title: target.rightTitle, version: target.rightVersion, delta: sizeDelta)
         }
         .frame(height: 36)
-        .background(.quaternary.opacity(0.45))
+        .background(DriveTheme.chromeFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
     }
 
     private func sideHeader(title: String, version: DriveVersion?, delta: Int64?) -> some View {
         HStack(spacing: 8) {
             Text(title)
                 .font(.headline)
+                .lineLimit(1)
             Spacer(minLength: 4)
             if let version {
                 Text(version.date.formatted(date: .abbreviated, time: .shortened))
@@ -1193,7 +1400,7 @@ private struct SideBySideDiffPane: View {
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                 Text(ByteCountFormatter.string(fromByteCount: version.size, countStyle: .file))
-                    .font(.system(.caption, design: .monospaced))
+                    .font(DriveTheme.Typography.monoCaption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             } else {
@@ -1202,16 +1409,12 @@ private struct SideBySideDiffPane: View {
                     .foregroundStyle(.tertiary)
             }
             if let delta {
-                Text(DriveByteDelta.format(delta))
-                    .font(.system(.caption, design: .monospaced).weight(.medium))
-                    .monospacedDigit()
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill((delta > 0 ? Color.green : (delta < 0 ? Color.red : Color.secondary)).opacity(0.14))
-                    )
-                    .foregroundStyle(delta > 0 ? Color.green : (delta < 0 ? Color.red : Color.secondary))
+                DriveStatusPill(
+                    DriveByteDelta.format(delta),
+                    tint: delta > 0
+                        ? DriveTheme.Diff.addedInk(colorScheme: colorScheme)
+                        : (delta < 0 ? DriveTheme.Diff.removedInk(colorScheme: colorScheme) : .secondary)
+                )
             }
         }
         .padding(.horizontal, 14)
@@ -1222,74 +1425,184 @@ private struct SideBySideDiffPane: View {
 
     @ViewBuilder
     private func textDiffView(_ diff: DriveSideBySideDiff) -> some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Label("\(diff.insertions) added", systemImage: "plus.circle.fill")
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.green)
-                Label("\(diff.removals) removed", systemImage: "minus.circle.fill")
-                    .font(.caption)
-                    .monospacedDigit()
-                    .foregroundStyle(.red)
-                Spacer()
-                Toggle("Changes only", isOn: $changesOnly)
-                    .toggleStyle(.checkbox)
-                    .controlSize(.small)
-                    .font(.caption)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 6)
-            .background(.quaternary.opacity(0.2))
-
-            Rectangle().fill(.separator).frame(height: 1)
-
-            let rows = changesOnly ? diff.changedRows : diff.rows
-            if rows.isEmpty {
-                ContentUnavailableView("No text differences", systemImage: "equal.circle",
-                                       description: Text("Both copies contain identical UTF-8 text."))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView([.vertical, .horizontal]) {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(rows) { row in
-                            HStack(spacing: 0) {
-                                diffCell(line: row.leftLine, text: row.leftText, marker: row.leftRemoved ? "−" : " ", tint: row.leftRemoved ? .red : nil)
-                                Rectangle().fill(.separator).frame(width: 1)
-                                diffCell(line: row.rightLine, text: row.rightText, marker: row.rightAdded ? "+" : " ", tint: row.rightAdded ? .green : nil)
-                            }
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                HStack(spacing: 10) {
+                    DriveStatusPill(
+                        "+\(diff.insertions.formatted()) added",
+                        tint: DriveTheme.Diff.addedInk(colorScheme: colorScheme)
+                    )
+                    DriveStatusPill(
+                        "−\(diff.removals.formatted()) removed",
+                        tint: DriveTheme.Diff.removedInk(colorScheme: colorScheme)
+                    )
+                    Spacer(minLength: 0)
+                    Toggle("Changes only", isOn: $changesOnly)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                        .font(.caption)
+                    if !diff.changedRowIDs.isEmpty {
+                        if let activeHunkIndex, activeHunkIndex < diff.changedRowIDs.count {
+                            Text("\(activeHunkIndex + 1) of \(diff.changedRowIDs.count)")
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
                         }
+                        ControlGroup {
+                            Button("Previous change", systemImage: "chevron.up") {
+                                jump(to: DriveComparisonHelpers.stepHunk(from: activeHunkIndex, count: diff.changedRowIDs.count, backwards: true), in: diff, proxy: proxy)
+                            }
+                            .keyboardShortcut(.upArrow, modifiers: [.option, .command])
+                            .help("Previous change (⌥⌘↑)")
+                            Button("Next change", systemImage: "chevron.down") {
+                                jump(to: DriveComparisonHelpers.stepHunk(from: activeHunkIndex, count: diff.changedRowIDs.count, backwards: false), in: diff, proxy: proxy)
+                            }
+                            .keyboardShortcut(.downArrow, modifiers: [.option, .command])
+                            .help("Next change (⌥⌘↓)")
+                        }
+                        .labelStyle(.iconOnly)
+                        .controlSize(.small)
+                        .fixedSize()
                     }
-                    .frame(minWidth: 640)
-                    .padding(.vertical, 6)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(DriveTheme.footerFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
+
+                DriveHairline(.horizontal)
+
+                let rows = changesOnly ? diff.changedRows : diff.rows
+                let activeRowID = activeHunkIndex.flatMap { idx in
+                    idx < diff.changedRowIDs.count ? diff.changedRowIDs[idx] : nil
+                }
+
+                if rows.isEmpty {
+                    ContentUnavailableView("No text differences", systemImage: "equal.circle",
+                                           description: Text("Both copies contain identical UTF-8 text."))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    GeometryReader { geo in
+                        let halfWidth = max(320, (geo.size.width - 1) / 2)
+                        ScrollView([.vertical, .horizontal]) {
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(rows) { row in
+                                    let isActiveHunk = activeRowID == row.id
+                                    HStack(alignment: .top, spacing: 0) {
+                                        diffCell(
+                                            line: row.leftLine,
+                                            text: row.leftText,
+                                            marker: row.leftRemoved ? "−" : " ",
+                                            kind: row.leftRemoved ? .removed : (row.leftText == nil ? .empty : .unchanged),
+                                            isActiveHunk: isActiveHunk
+                                        )
+                                        .frame(minWidth: halfWidth, maxWidth: halfWidth, maxHeight: .infinity, alignment: .topLeading)
+
+                                        DriveHairline(.vertical)
+
+                                        diffCell(
+                                            line: row.rightLine,
+                                            text: row.rightText,
+                                            marker: row.rightAdded ? "+" : " ",
+                                            kind: row.rightAdded ? .added : (row.rightText == nil ? .empty : .unchanged),
+                                            isActiveHunk: false
+                                        )
+                                        .frame(minWidth: halfWidth, maxWidth: halfWidth, maxHeight: .infinity, alignment: .topLeading)
+                                    }
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .id(row.id)
+                                }
+                            }
+                            .padding(.vertical, 6)
+                        }
+                        .background(DriveTheme.inputSurface)
+                    }
+                    .onChange(of: changesOnly) { activeHunkIndex = nil }
                 }
             }
         }
     }
 
-    private func diffCell(line: Int?, text: String?, marker: String, tint: Color?) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text(line.map(String.init) ?? "")
-                .font(.system(.caption, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(.tertiary)
-                .frame(width: 36, alignment: .trailing)
-
-            Text(marker)
-                .font(.system(.callout, design: .monospaced).weight(.semibold))
-                .foregroundStyle(tint ?? .clear)
-                .frame(width: 12)
-
-            Text(verbatim: text ?? "")
-                .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(text == nil ? .tertiary : .primary)
-                .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+    private func jump(to index: Int?, in diff: DriveSideBySideDiff, proxy: ScrollViewProxy) {
+        guard let index, index < diff.changedRowIDs.count else { return }
+        activeHunkIndex = index
+        withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
+            proxy.scrollTo(diff.changedRowIDs[index], anchor: .top)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 3)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background((tint ?? .clear).opacity(tint == nil ? 0 : 0.11))
+    }
+
+    private enum DiffCellKind {
+        case unchanged
+        case added
+        case removed
+        case empty
+    }
+
+    private func diffCell(
+        line: Int?,
+        text: String?,
+        marker: String,
+        kind: DiffCellKind,
+        isActiveHunk: Bool
+    ) -> some View {
+        let accentInk: Color = switch kind {
+        case .added: DriveTheme.Diff.addedInk(colorScheme: colorScheme)
+        case .removed: DriveTheme.Diff.removedInk(colorScheme: colorScheme)
+        case .unchanged, .empty: .secondary
+        }
+        let bodyFill: Color = switch kind {
+        case .added: DriveTheme.Diff.addedFill(colorScheme: colorScheme, contrast: contrast)
+        case .removed: DriveTheme.Diff.removedFill(colorScheme: colorScheme, contrast: contrast)
+        case .empty: DriveTheme.Diff.emptySlotFill(colorScheme: colorScheme)
+        case .unchanged: .clear
+        }
+        let gutterFill: Color = switch kind {
+        case .added: DriveTheme.Diff.addedGutterFill(colorScheme: colorScheme, contrast: contrast)
+        case .removed: DriveTheme.Diff.removedGutterFill(colorScheme: colorScheme, contrast: contrast)
+        case .empty: DriveTheme.Diff.emptySlotFill(colorScheme: colorScheme)
+        case .unchanged: DriveTheme.Diff.gutterSurface(colorScheme: colorScheme, reduceTransparency: reduceTransparency)
+        }
+
+        let displayText: String = {
+            guard let text, !text.isEmpty else { return " " }
+            return text
+        }()
+
+        return HStack(alignment: .top, spacing: 0) {
+            Text(line.map(String.init) ?? "")
+                .font(DriveTheme.Typography.monoCaption)
+                .monospacedDigit()
+                .foregroundStyle(kind == .added || kind == .removed ? accentInk : Color(nsColor: .tertiaryLabelColor))
+                .frame(width: 40, alignment: .trailing)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .frame(maxHeight: .infinity, alignment: .topTrailing)
+                .background(gutterFill)
+
+            DriveHairline(.vertical)
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(marker)
+                    .font(DriveTheme.Typography.monoCallout.weight(.semibold))
+                    .foregroundStyle(kind == .added || kind == .removed ? accentInk : .clear)
+                    .frame(width: 12)
+
+                Text(verbatim: displayText)
+                    .font(DriveTheme.Typography.monoCallout)
+                    .foregroundStyle(text == nil ? .tertiary : .primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(bodyFill)
+        .overlay(alignment: .leading) {
+            if isActiveHunk {
+                Rectangle().fill(DriveTheme.systemAccent).frame(width: 3)
+            }
+        }
     }
 
     // MARK: - Binary / Large File Paired Preview Stage
@@ -1302,7 +1615,7 @@ private struct SideBySideDiffPane: View {
                 readable: target.leftReadable,
                 image: leftImage
             )
-            Rectangle().fill(.separator).frame(width: 1)
+            DriveHairline(.vertical)
             binaryStage(
                 title: target.rightTitle,
                 version: target.rightVersion,
@@ -1321,8 +1634,11 @@ private struct SideBySideDiffPane: View {
                     .resizable()
                     .scaledToFit()
                     .frame(maxWidth: 280, maxHeight: 220)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(.separator, lineWidth: 1))
+                    .clipShape(RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                            .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
+                    )
             } else {
                 Image(nsImage: NSWorkspace.shared.icon(for: target.contentType))
                     .resizable()
@@ -1340,7 +1656,16 @@ private struct SideBySideDiffPane: View {
                         metadataRow("Digest", String(first.prefix(16)) + "…")
                     }
                 }
-                .frame(maxWidth: 260)
+                .padding(12)
+                .frame(maxWidth: 276)
+                .background(
+                    DriveTheme.recessedFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency),
+                    in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                        .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
+                )
 
                 if let readable {
                     Button("Quick Look", systemImage: "eye") {
@@ -1364,7 +1689,7 @@ private struct SideBySideDiffPane: View {
     private var folderComparisonView: some View {
         HStack(spacing: 0) {
             folderStage(present: target.leftVersion != nil || target.leftTitle != "Not in Drive", title: target.leftTitle)
-            Rectangle().fill(.separator).frame(width: 1)
+            DriveHairline(.vertical)
             folderStage(present: true, title: target.rightTitle)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1375,7 +1700,7 @@ private struct SideBySideDiffPane: View {
             Image(systemName: "folder.fill")
                 .resizable()
                 .scaledToFit()
-                .foregroundStyle(.cyan.gradient)
+                .foregroundStyle(DriveTheme.folderCyanGradient)
                 .frame(width: 72, height: 72)
                 .opacity(present ? 1 : 0.35)
             Text(target.fileName)
@@ -1394,7 +1719,7 @@ private struct SideBySideDiffPane: View {
                 .foregroundStyle(.secondary)
             Spacer()
             Text(value)
-                .font(.system(.caption, design: .monospaced))
+                .font(DriveTheme.Typography.monoCaption)
                 .monospacedDigit()
                 .foregroundStyle(.primary)
         }
