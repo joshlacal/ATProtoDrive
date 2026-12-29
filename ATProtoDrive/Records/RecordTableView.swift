@@ -3,6 +3,7 @@
 //  ATProtoDrive
 //
 
+import AppKit
 import SwiftUI
 import Petrel
 
@@ -97,16 +98,21 @@ public struct RecordTableView: View {
             } else {
                 VStack(spacing: 0) {
                     recordHeaderBar
-                    Divider()
+                    Rectangle()
+                        .fill(DriveTheme.hairlineDivider)
+                        .frame(height: 1)
+                        .accessibilityHidden(true)
 
                     // Main Records Table (single pane; inspector is hosted by MainWindowView)
                     VStack(spacing: 0) {
                         if model.isLoading && model.rows.isEmpty {
                             ProgressView("Loading records…")
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(DriveTheme.workspaceCanvas)
                         } else if let errorState = model.errorState {
                             errorView(errorState)
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .background(DriveTheme.workspaceCanvas)
                         } else if model.rows.isEmpty {
                             ContentUnavailableView {
                                 Label("No Records", systemImage: "tablecells")
@@ -123,17 +129,23 @@ public struct RecordTableView: View {
                                 }
                             }
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .background(DriveTheme.workspaceCanvas)
                         } else {
                             Table(model.rows, selection: $selectedRecordID, sortOrder: $model.sortOrder) {
                                 TableColumn("Collection", value: \.collection) { row in
                                     Text(row.collection)
                                         .font(.system(.body, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                        .frame(minHeight: 34)
                                 }
                                 .width(min: 150, ideal: 220)
 
                                 TableColumn("Record Key", value: \.rkey) { row in
                                     Text(row.rkey)
                                         .font(.system(.body, design: .monospaced))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
                                 }
                                 .width(min: 120, ideal: 160)
 
@@ -143,6 +155,7 @@ public struct RecordTableView: View {
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
+                                        .help(row.cid)
                                 }
                                 .width(min: 180, ideal: 260)
                             }
@@ -159,6 +172,8 @@ public struct RecordTableView: View {
                                     }
                                 }
                             }
+
+                            spaceRecordsStatusBar
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -265,9 +280,9 @@ public struct RecordTableView: View {
                 Button {
                     activateStudioSession(.forCreating())
                 } label: {
-                    Label("New", systemImage: "plus")
+                    Label("New Record", systemImage: "plus")
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(account == nil)
                 .help("Create record in your repository")
@@ -311,9 +326,40 @@ public struct RecordTableView: View {
                 .help("Reload Records")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.bar)
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+        .padding(.vertical, 10)
+        .background(DriveTheme.workspaceCanvas)
+    }
+
+    private var spaceRecordsStatusBar: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
+            HStack(spacing: 10) {
+                Text(model.rows.count == 1 ? "1 record" : "\(model.rows.count) records")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                if selectedRecord != nil {
+                    Text("· 1 selected")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 0)
+                if let commit = model.commit {
+                    Text("rev \(commit.rev)")
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .monospacedDigit()
+                }
+            }
+            .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+            .padding(.vertical, 8)
+            .background(DriveTheme.workspaceCanvas)
+        }
     }
 
     @ViewBuilder

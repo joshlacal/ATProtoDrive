@@ -30,7 +30,7 @@ final class PublicFilePublication {
 /// retry closures, and atomic metadata persistence.
 @MainActor @Observable
 public final class TransferQueue {
-    public static let accountRemovalInterruptionMessage =
+    public nonisolated static let accountRemovalInterruptionMessage =
         "Interrupted because account access was removed."
 
     public private(set) var jobs: [TransferJobRecord] = []
@@ -43,6 +43,29 @@ public final class TransferQueue {
 
     public var finishedCount: Int {
         jobs.filter(\.state.isFinished).count
+    }
+
+    public var completedCount: Int {
+        jobs.filter { $0.state == .completed }.count
+    }
+
+    public var attentionCount: Int {
+        jobs.filter { $0.state == .failed || $0.state == .interrupted }.count
+    }
+
+    public var retryableCount: Int {
+        jobs.filter { canRetry(jobID: $0.id) }.count
+    }
+
+    public var aggregateBytesPerSecond: Double {
+        jobs.reduce(0.0) { total, job in
+            guard job.state == .running || job.state == .verifying,
+                  let rate = telemetryByJobID[job.id]?.bytesPerSecond,
+                  rate.isFinite, rate > 0 else {
+                return total
+            }
+            return total + rate
+        }
     }
 
     public func telemetry(for jobID: UUID) -> TransferTelemetry? {
@@ -186,6 +209,7 @@ public final class TransferQueue {
 
         executionGenerations[jobID] = (executionGenerations[jobID] ?? 0) &+ 1
         jobs[index].state = .cancelled
+        jobs[index].phaseDescription = nil
         jobs[index].errorMessage = nil
         jobs[index].updatedAt = now()
         resumableOperations.removeValue(forKey: jobID)
@@ -309,6 +333,8 @@ public final class TransferQueue {
         activeTasks[jobID]?.task.cancel()
         jobs[index].state = .queued
         jobs[index].bytesCompleted = 0
+        jobs[index].phaseDescription = nil
+        jobs[index].itemsCompleted = nil
         jobs[index].errorMessage = nil
         jobs[index].updatedAt = now()
         resumableOperations[jobID] = operation
@@ -317,6 +343,64 @@ public final class TransferQueue {
         persistCurrentJobs()
 
         startTask(for: jobID, requiredAccountDIDs: requiredDIDs, operation: operation)
+    }
+
+    /// Updates live phase text and optional item progress counters for an active transfer job.
+    public func updatePhase(
+        _ phaseDescription: String?,
+        for jobID: UUID,
+        itemsCompleted: Int? = nil,
+        totalItems: Int? = nil
+    ) {
+        guard let index = jobs.firstIndex(where: { $0.id == jobID }),
+              jobs[index].state.isActive else { return }
+        let trimmed = phaseDescription?.trimmingCharacters(in: .whitespacesAndNewlines)
+        jobs[index].phaseDescription = (trimmed?.isEmpty == false) ? trimmed : nil
+        if let itemsCompleted {
+            jobs[index].itemsCompleted = max(0, itemsCompleted)
+        }
+        if let totalItems {
+            jobs[index].totalItems = max(0, totalItems)
+        }
+        jobs[index].updatedAt = now()
+    }
+
+    /// Retries every job that currently has an in-memory retry closure.
+    public func retryAllRetryable() {
+        let retryIDs = jobs.filter { canRetry(jobID: $0.id) }.map(\.id)
+        for id in retryIDs {
+            retry(jobID: id)
+        }
+    }
+
+    /// Removes only completed jobs from the queue, preserving active, failed, interrupted, and cancelled records.
+    public func clearCompleted() {
+        let completedIDs = Set(jobs.filter { $0.state == .completed }.map(\.id))
+        guard !completedIDs.isEmpty else { return }
+        jobs.removeAll { completedIDs.contains($0.id) }
+        for id in completedIDs {
+            retryOperations.removeValue(forKey: id)
+            resumableOperations.removeValue(forKey: id)
+            clearTelemetry(for: id)
+            if activeTasks[id] == nil {
+                executionGenerations.removeValue(forKey: id)
+            }
+        }
+        persistCurrentJobs()
+    }
+
+    /// Removes a single finished job from history while leaving active jobs untouched.
+    public func dismiss(jobID: UUID) {
+        guard let index = jobs.firstIndex(where: { $0.id == jobID }),
+              jobs[index].state.isFinished else { return }
+        jobs.remove(at: index)
+        retryOperations.removeValue(forKey: jobID)
+        resumableOperations.removeValue(forKey: jobID)
+        clearTelemetry(for: jobID)
+        if activeTasks[jobID] == nil {
+            executionGenerations.removeValue(forKey: jobID)
+        }
+        persistCurrentJobs()
     }
 
     /// Removes all finished (non-active) jobs from the queue and persists the remaining jobs.
@@ -371,6 +455,7 @@ public final class TransferQueue {
             if jobs[index].state.isActive {
                 executionGenerations[jobID] = (executionGenerations[jobID] ?? 0) &+ 1
                 jobs[index].state = .interrupted
+                jobs[index].phaseDescription = nil
                 jobs[index].errorMessage = Self.accountRemovalInterruptionMessage
                 jobs[index].updatedAt = timestamp
                 parkedIDs.append(jobID)
@@ -563,16 +648,21 @@ public final class TransferQueue {
         switch outcome {
         case .success(let destinationURL):
             jobs[index].state = .completed
+            jobs[index].phaseDescription = nil
             if let destinationURL {
                 jobs[index].destinationPath = destinationURL.path
             }
             if let total = jobs[index].totalBytes {
                 jobs[index].bytesCompleted = max(jobs[index].bytesCompleted, total)
             }
+            if let totalItems = jobs[index].totalItems {
+                jobs[index].itemsCompleted = max(jobs[index].itemsCompleted ?? 0, totalItems)
+            }
             jobs[index].errorMessage = nil
             jobs[index].updatedAt = now()
 
         case .failure(let error):
+            jobs[index].phaseDescription = nil
             if error is CancellationError {
                 jobs[index].state = .cancelled
                 jobs[index].errorMessage = nil
@@ -622,13 +712,18 @@ extension TransferQueue {
         let backup = TransferJobRecord(
             kind: .backupExport,
             title: "December backup",
+            subtitle: "ATProtoDrive 2026-12-29.atdlock",
             state: .running,
             bytesCompleted: 144_000_000,
-            totalBytes: 240_000_000
+            totalBytes: 240_000_000,
+            phaseDescription: "Encrypting backup",
+            itemsCompleted: 5,
+            totalItems: 8
         )
         let queued = TransferJobRecord(
             kind: .blobDownload,
             title: "Project archive.tar.zst",
+            subtitle: "bafkreihdwd…xquvyku",
             state: .queued,
             bytesCompleted: 0,
             totalBytes: 64_000_000
@@ -642,10 +737,13 @@ extension TransferQueue {
             queued,
             failed,
             TransferJobRecord(kind: .blobDownload, title: "Field recordings.aiff", state: .interrupted,
+                              bytesCompleted: 18_400_000, totalBytes: 42_000_000,
                               errorMessage: TransferStore.relaunchInterruptionMessage,
                               updatedAt: Date.now.addingTimeInterval(-600)),
-            TransferJobRecord(kind: .blobPreview, title: "Harbour.pdf", state: .completed,
-                              bytesCompleted: 960_000, totalBytes: 960_000, updatedAt: Date.now.addingTimeInterval(-3600)),
+            TransferJobRecord(kind: .backupExport, title: "Harbour.pdf", subtitle: "Saved to Backups",
+                              state: .completed, bytesCompleted: 960_000, totalBytes: 960_000,
+                              destinationPath: FileManager.default.temporaryDirectory.path,
+                              updatedAt: Date.now.addingTimeInterval(-3600)),
             TransferJobRecord(kind: .blobDownload, title: "Field notes.pdf", state: .cancelled,
                               updatedAt: Date.now.addingTimeInterval(-7200))
         ]
