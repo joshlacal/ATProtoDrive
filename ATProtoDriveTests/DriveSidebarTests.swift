@@ -237,4 +237,42 @@ extension DriveSidebarTests {
         let matched = DriveSidebarProjection.matching(rows, query: "bob")
         #expect(matched.map(\.source) == [.account(did: disconnected.did, destination: .serverAndAccount)])
     }
+
+    @Test("Sidebar Finder badge maps mounted, approval, syncing, conflict, and error states cleanly")
+    func sidebarFinderBadgeStates() {
+        #expect(DriveSidebarFinderBadge.resolve(
+            mounted: false, needsEnablement: false, paused: false, state: .upToDate, pendingCount: 0
+        ) == nil)
+
+        let approval = DriveSidebarFinderBadge.resolve(
+            mounted: true, needsEnablement: true, paused: false, state: .upToDate, pendingCount: 0
+        )
+        #expect(approval?.tone == .warning)
+
+        let syncing = DriveSidebarFinderBadge.resolve(
+            mounted: true, needsEnablement: false, paused: false, state: .pendingUpload, pendingCount: 3
+        )
+        #expect(syncing?.tone == .active)
+        #expect(syncing?.helpText.contains("3 pending") == true)
+
+        let conflict = DriveSidebarFinderBadge.resolve(
+            mounted: true, needsEnablement: false, paused: false, state: .conflict, pendingCount: 0
+        )
+        #expect(conflict?.tone == .warning)
+
+        let err = DriveSidebarFinderBadge.resolve(
+            mounted: true, needsEnablement: false, paused: false, state: .error, pendingCount: 0
+        )
+        #expect(err?.tone == .error)
+
+        let paused = DriveSidebarFinderBadge.resolve(
+            mounted: true, needsEnablement: false, paused: true, state: .syncing, pendingCount: 2
+        )
+        #expect(paused?.tone == .subtle)
+
+        let mounted = DriveSidebarFinderBadge.resolve(
+            mounted: true, needsEnablement: false, paused: false, state: .upToDate, pendingCount: 0
+        )
+        #expect(mounted?.tone == .subtle)
+    }
 }

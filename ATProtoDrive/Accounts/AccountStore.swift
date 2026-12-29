@@ -149,6 +149,7 @@ public final class AccountStore {
             self.customReconnectReason = customReconnectReason
         }
     }
+
     struct PersistedAccount: Codable, Equatable, Sendable {
         let id: String
         let handle: String
@@ -216,11 +217,14 @@ public final class AccountStore {
     nonisolated public static let redirectUri = DriveOAuthConfiguration.redirectUri
     nonisolated public static let scope = DriveOAuthConfiguration.scope
     nonisolated public static let pendingLoginTTL: TimeInterval = DriveOAuthConfiguration.pendingLoginTTL
+    nonisolated public static let defaultMaxConcurrentRestores = DriveBackgroundSyncRunner.defaultMaxConcurrentAccounts
 
     private static let userDefaultsKey = "blue.catbird.atprotodrive.accounts"
     private let userDefaults: UserDefaults
     private let now: @Sendable () -> Date
     private let vaultStore: (any DriveVaultKeyStore)?
+    private let lockRegistry: SpaceVaultLockRegistry
+    private let invalidateCachedStorage: @Sendable (String?) async -> Void
     private let sharedConfigStore: DriveSharedConfigStore?
     private let sessionLoader: SessionLoader?
     private let oauthFlowStarter: OAuthFlowStarter?
@@ -233,6 +237,7 @@ public final class AccountStore {
     public private(set) var accounts: [Account] = []
     public private(set) var disconnectedAccounts: [DisconnectedAccount] = []
     public private(set) var oauthAttemptState: OAuthAttemptState = .idle
+    public private(set) var spaceModels: [String: SpaceListModel] = [:]
 
     public var reconnectRequiredAccounts: [ReconnectRequiredAccount] {
         disconnectedAccounts.map { disconnected in
@@ -244,7 +249,6 @@ public final class AccountStore {
             )
         }
     }
-    public private(set) var spaceModels: [String: SpaceListModel] = [:]
 
     public func spaceModel(for accountID: String) -> SpaceListModel {
         if let existing = spaceModels[accountID] {
@@ -349,6 +353,14 @@ public final class AccountStore {
     private var pendingLogins: [String: PendingLogin] = [:]
 
 
+    private static let defaultInvalidateCachedStorage: @Sendable (String?) async -> Void = { did in
+        if let did {
+            await DriveSharedAuthClient.invalidateCachedStorage(for: did)
+        } else {
+            await DriveSharedAuthClient.invalidateAllCachedStorage()
+        }
+    }
+
     public init(
         userDefaults: UserDefaults = .standard,
         now: @escaping @Sendable () -> Date = { Date() }
@@ -356,6 +368,8 @@ public final class AccountStore {
         self.userDefaults = userDefaults
         self.now = now
         self.vaultStore = nil
+        self.lockRegistry = .shared
+        self.invalidateCachedStorage = Self.defaultInvalidateCachedStorage
         self.sharedConfigStore = nil
         self.sessionLoader = nil
         self.oauthFlowStarter = nil
@@ -364,12 +378,16 @@ public final class AccountStore {
 
     init(
         userDefaults: UserDefaults = .standard,
-        vaultStore: any DriveVaultKeyStore,
+        vaultStore: (any DriveVaultKeyStore)?,
+        lockRegistry: SpaceVaultLockRegistry = .shared,
+        invalidateCachedStorage: @escaping @Sendable (String?) async -> Void = AccountStore.defaultInvalidateCachedStorage,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.userDefaults = userDefaults
         self.now = now
         self.vaultStore = vaultStore
+        self.lockRegistry = lockRegistry
+        self.invalidateCachedStorage = invalidateCachedStorage
         self.sharedConfigStore = nil
         self.sessionLoader = nil
         self.oauthFlowStarter = nil
@@ -379,6 +397,8 @@ public final class AccountStore {
     private init(
         userDefaults: UserDefaults,
         vaultStore: (any DriveVaultKeyStore)?,
+        lockRegistry: SpaceVaultLockRegistry,
+        invalidateCachedStorage: @escaping @Sendable (String?) async -> Void,
         sharedConfigStore: DriveSharedConfigStore?,
         sessionLoader: SessionLoader?,
         oauthFlowStarter: OAuthFlowStarter?,
@@ -388,6 +408,8 @@ public final class AccountStore {
         self.userDefaults = userDefaults
         self.now = now
         self.vaultStore = vaultStore
+        self.lockRegistry = lockRegistry
+        self.invalidateCachedStorage = invalidateCachedStorage
         self.sharedConfigStore = sharedConfigStore
         self.sessionLoader = sessionLoader
         self.oauthFlowStarter = oauthFlowStarter
@@ -397,6 +419,8 @@ public final class AccountStore {
     static func makeForTesting(
         userDefaults: UserDefaults = .standard,
         vaultStore: (any DriveVaultKeyStore)? = nil,
+        lockRegistry: SpaceVaultLockRegistry = SpaceVaultLockRegistry(notificationCenter: NotificationCenter()),
+        invalidateCachedStorage: @escaping @Sendable (String?) async -> Void = { _ in },
         sharedConfigStore: DriveSharedConfigStore? = nil,
         sessionLoader: SessionLoader? = nil,
         oauthFlowStarter: OAuthFlowStarter? = nil,
@@ -406,6 +430,8 @@ public final class AccountStore {
         AccountStore(
             userDefaults: userDefaults,
             vaultStore: vaultStore,
+            lockRegistry: lockRegistry,
+            invalidateCachedStorage: invalidateCachedStorage,
             sharedConfigStore: sharedConfigStore,
             sessionLoader: sessionLoader,
             oauthFlowStarter: oauthFlowStarter,
@@ -793,13 +819,27 @@ public final class AccountStore {
         case reconnectRequired(reason: String)
     }
 
-    private enum RestoreAttemptResult {
+    private enum RestoreAttemptResult: Sendable {
         case connected(Account)
         case disconnected(DisconnectedAccount)
+        case cancelled
     }
 
-    private func attemptRestore(_ item: PersistedAccount) async -> RestoreAttemptResult {
-        let accessGroup = sharedAccessGroup
+    private struct RestoreTaskResult: Sendable {
+        let index: Int
+        let item: PersistedAccount
+        let outcome: RestoreAttemptResult
+    }
+
+    nonisolated private static func attemptRestore(
+        _ item: PersistedAccount,
+        accessGroup: String?,
+        sessionLoader: SessionLoader?,
+        now: @escaping @Sendable () -> Date
+    ) async -> RestoreAttemptResult {
+        if Task.isCancelled {
+            return .cancelled
+        }
         do {
             let session: RestoredSession
             if let sessionLoader {
@@ -822,6 +862,10 @@ public final class AccountStore {
                 )
                 let (storedDID, storedHandle, _) = await client.getActiveAccountInfo()
                 session = RestoredSession(client: client, storedDID: storedDID, storedHandle: storedHandle)
+            }
+
+            if Task.isCancelled {
+                return .cancelled
             }
 
             guard let activeDID = session.storedDID else {
@@ -855,7 +899,12 @@ public final class AccountStore {
                 authMode: item.authMode
             )
             return .connected(account)
+        } catch is CancellationError {
+            return .cancelled
         } catch {
+            if Task.isCancelled {
+                return .cancelled
+            }
             return .disconnected(DisconnectedAccount(
                 id: item.id,
                 handle: item.handle,
@@ -880,13 +929,17 @@ public final class AccountStore {
             }
             #endif
         }
+        let accessGroup = sharedAccessGroup
+        let loader = sessionLoader
+        let clock = now
         await restorePersistedAccounts { item in
-            await self.attemptRestore(item)
+            await Self.attemptRestore(item, accessGroup: accessGroup, sessionLoader: loader, now: clock)
         }
     }
 
     private func restorePersistedAccounts(
-        using restorer: (PersistedAccount) async -> RestoreAttemptResult
+        maxConcurrentRestores: Int = AccountStore.defaultMaxConcurrentRestores,
+        using restorer: @escaping @Sendable (PersistedAccount) async -> RestoreAttemptResult
     ) async {
         guard let data = userDefaults.data(forKey: Self.userDefaultsKey),
               let persistedList = try? JSONDecoder().decode([PersistedAccount].self, from: data) else {
@@ -901,35 +954,33 @@ public final class AccountStore {
         let snapshotStartVersion = mutationSequence
         pendingRestoreAccounts = uniquePersistedList
 
-        for item in uniquePersistedList {
-            let outcome = await restorer(item)
+        let limit = max(1, maxConcurrentRestores)
+        var collectedResults: [RestoreTaskResult] = []
+        collectedResults.reserveCapacity(uniquePersistedList.count)
 
-            guard activeRestoreGeneration == restoreGeneration else {
-                return
-            }
+        if !uniquePersistedList.isEmpty {
+            await withTaskGroup(of: RestoreTaskResult.self) { group in
+                var nextIndex = 0
 
-            pendingRestoreAccounts.removeAll { $0.id == item.id }
-
-            if (accountMutationVersion[item.id] ?? 0) > snapshotStartVersion {
-                continue
-            }
-
-            switch outcome {
-            case .connected(let account):
-                if (accountMutationVersion[account.id] ?? 0) > snapshotStartVersion {
-                    continue
+                func enqueueNext(into group: inout TaskGroup<RestoreTaskResult>) {
+                    guard nextIndex < uniquePersistedList.count, !Task.isCancelled else { return }
+                    let index = nextIndex
+                    let item = uniquePersistedList[index]
+                    nextIndex += 1
+                    group.addTask {
+                        let outcome = await restorer(item)
+                        return RestoreTaskResult(index: index, item: item, outcome: outcome)
+                    }
                 }
-                disconnectedAccounts.removeAll { $0.id == item.id || $0.id == account.id }
-                accounts.removeAll { $0.id == item.id || $0.id == account.id }
-                accounts.append(account)
-            case .disconnected(let failed):
-                accounts.removeAll { $0.id == item.id }
-                disconnectedAccounts.removeAll { $0.id == item.id }
-                disconnectedAccounts.append(failed)
-            }
 
-            if activeAccountID == nil || !accounts.contains(where: { $0.id == activeAccountID }) {
-                activeAccountID = accounts.first?.id
+                for _ in 0..<min(limit, uniquePersistedList.count) {
+                    enqueueNext(into: &group)
+                }
+
+                while let result = await group.next() {
+                    collectedResults.append(result)
+                    enqueueNext(into: &group)
+                }
             }
         }
 
@@ -937,7 +988,39 @@ public final class AccountStore {
             return
         }
 
-        pendingRestoreAccounts.removeAll()
+        for result in collectedResults.sorted(by: { $0.index < $1.index }) {
+            if case .cancelled = result.outcome {
+                continue
+            }
+
+            let item = result.item
+            pendingRestoreAccounts.removeAll { $0.id == item.id }
+
+            if (accountMutationVersion[item.id] ?? 0) > snapshotStartVersion {
+                continue
+            }
+
+            switch result.outcome {
+            case .connected(let account):
+                if (accountMutationVersion[account.id] ?? 0) > snapshotStartVersion {
+                    continue
+                }
+                pendingRestoreAccounts.removeAll { $0.id == account.id }
+                disconnectedAccounts.removeAll { $0.id == item.id || $0.id == account.id }
+                accounts.removeAll { $0.id == item.id || $0.id == account.id }
+                accounts.append(account)
+            case .disconnected(let failed):
+                accounts.removeAll { $0.id == item.id }
+                disconnectedAccounts.removeAll { $0.id == item.id }
+                disconnectedAccounts.append(failed)
+            case .cancelled:
+                break
+            }
+        }
+
+        // Preserve unprocessed accounts that were never enqueued due to cancellation,
+        // while dropping entries explicitly removed or otherwise mutated since restore began.
+        pendingRestoreAccounts.removeAll { (accountMutationVersion[$0.id] ?? 0) > snapshotStartVersion }
         if activeAccountID == nil || !accounts.contains(where: { $0.id == activeAccountID }) {
             activeAccountID = accounts.first?.id
         }
@@ -954,12 +1037,22 @@ public final class AccountStore {
         guard let disconnected = disconnectedAccount(for: did) else {
             return false
         }
+        let startVersion = accountMutationVersion[did] ?? 0
         let item = PersistedAccount(
             id: disconnected.id,
             handle: disconnected.handle,
             authMode: disconnected.authMode
         )
-        switch await attemptRestore(item) {
+        let outcome = await Self.attemptRestore(
+            item,
+            accessGroup: sharedAccessGroup,
+            sessionLoader: sessionLoader,
+            now: now
+        )
+        guard (accountMutationVersion[did] ?? 0) == startVersion else {
+            return account(for: did) != nil
+        }
+        switch outcome {
         case .connected(let restoredAccount):
             applyAuthenticatedAccount(restoredAccount, persistSynchronously: false)
             await savePersistedAccounts()
@@ -973,6 +1066,8 @@ public final class AccountStore {
                 disconnectedAccounts.append(updatedFailure)
             }
             await savePersistedAccounts()
+            return false
+        case .cancelled:
             return false
         }
     }
@@ -1011,25 +1106,45 @@ public final class AccountStore {
             activeAccountID = accounts.first?.id
         }
         userDefaults.removeObject(forKey: SpaceListModel.customSpacesKey(for: id))
+        let noRemainingAccounts = accounts.isEmpty && disconnectedAccounts.isEmpty && pendingRestoreAccounts.isEmpty
+        let exclusiveSpaceURIs: Set<String>
+        if noRemainingAccounts {
+            exclusiveSpaceURIs = removedSpaceURIs
+        } else {
+            var remainingSpaceURIs = Set<String>()
+            for remaining in accounts {
+                remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
+            }
+            for remaining in disconnectedAccounts {
+                remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
+            }
+            for remaining in pendingRestoreAccounts {
+                remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
+            }
+            exclusiveSpaceURIs = removedSpaceURIs.subtracting(remainingSpaceURIs)
+        }
         if let resolvedVaultStore = resolvedVaultStoreForRemoval() {
-            if accounts.isEmpty && disconnectedAccounts.isEmpty && pendingRestoreAccounts.isEmpty {
+            if noRemainingAccounts {
                 try? resolvedVaultStore.removeAllRecoveryCodes()
             } else {
-                var remainingSpaceURIs = Set<String>()
-                for remaining in accounts {
-                    remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
-                }
-                for remaining in disconnectedAccounts {
-                    remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
-                }
-                for remaining in pendingRestoreAccounts {
-                    remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
-                }
-                let exclusiveSpaceURIs = removedSpaceURIs.subtracting(remainingSpaceURIs)
                 for uri in exclusiveSpaceURIs {
                     try? resolvedVaultStore.removeRecoveryCode(for: uri)
                 }
             }
+        }
+        let spaceURIsToLock: Set<String>
+        if noRemainingAccounts {
+            spaceURIsToLock = removedSpaceURIs.union(lockRegistry.registeredSpaceURIs())
+        } else {
+            spaceURIsToLock = exclusiveSpaceURIs
+        }
+        for uri in spaceURIsToLock {
+            lockRegistry.lockSpace(uri, invalidateDescriptors: true)
+        }
+        if noRemainingAccounts {
+            await invalidateCachedStorage(nil)
+        } else {
+            await invalidateCachedStorage(id)
         }
         await savePersistedAccounts()
         await onAccountRemoved?(id)
@@ -1107,7 +1222,10 @@ public final class AccountStore {
                     authMode: $0.authMode == .cab ? "cab" : "publicOAuth"
                 )
             }
-            try? await targetConfigStore.saveAccounts(mirrored)
+            // Isolate manifest write from caller cancellation so accounts.json stays in sync with UserDefaults.
+            await Task {
+                try? await targetConfigStore.saveAccounts(mirrored)
+            }.value
         }
     }
 
@@ -1215,9 +1333,11 @@ public final class AccountStore {
     }
 
     func restoreForTesting(
-        using restorer: (PersistedAccount) async -> RestoreAccountOutcome
+        maxConcurrentRestores: Int = AccountStore.defaultMaxConcurrentRestores,
+        using restorer: @escaping @Sendable (PersistedAccount) async -> RestoreAccountOutcome
     ) async {
-        await restorePersistedAccounts { item in
+        let clock = now
+        await restorePersistedAccounts(maxConcurrentRestores: maxConcurrentRestores) { item in
             switch await restorer(item) {
             case .restored(let account):
                 return .connected(account)
@@ -1227,7 +1347,7 @@ public final class AccountStore {
                     handle: item.handle,
                     authMode: item.authMode,
                     reason: .initializationFailed(reason),
-                    failedAt: now(),
+                    failedAt: clock(),
                     customReconnectReason: reason
                 ))
             }

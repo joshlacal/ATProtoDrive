@@ -45,11 +45,13 @@
 		A1000000000000000000004A /* RecordListModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002C /* RecordListModel.swift */; };
 		A1000000000000000000004B /* RecordTableView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002D /* RecordTableView.swift */; };
 		A1000000000000000000004C /* RecordInspectorView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002E /* RecordInspectorView.swift */; };
+		F70000000000000000000011 /* RecordStudioModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = F70000000000000000000001 /* RecordStudioModel.swift */; };
+		F70000000000000000000012 /* RecordDocumentStudio.swift in Sources */ = {isa = PBXBuildFile; fileRef = F70000000000000000000002 /* RecordDocumentStudio.swift */; };
+		F70000000000000000000013 /* RecordStudioTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F70000000000000000000003 /* RecordStudioTests.swift */; };
 		A1000000000000000000004D /* RecordListModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000002F /* RecordListModelTests.swift */; };
 		A1000000000000000000004E /* RecordListModelPipelineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000003E /* RecordListModelPipelineTests.swift */; };
 		A100000000000000000000A4 /* CreateSpaceSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000A0 /* CreateSpaceSheet.swift */; };
 		A100000000000000000000A5 /* MemberEditor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000A1 /* MemberEditor.swift */; };
-		A100000000000000000000A6 /* RecordEditorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000A2 /* RecordEditorSheet.swift */; };
 		A100000000000000000000A7 /* WritePipelineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000A3 /* WritePipelineTests.swift */; };
 		A100000000000000000000C1 /* OpenSpaceSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000C0 /* OpenSpaceSheet.swift */; };
 		A100000000000000000000B0 /* RepoVerifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B1 /* RepoVerifier.swift */; };
@@ -73,6 +75,8 @@
 		B1000000000000000000002D /* OpenPublicRepositorySheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001D /* OpenPublicRepositorySheet.swift */; };
 		B1000000000000000000002E /* LoadState.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001E /* LoadState.swift */; };
 		B1000000000000000000002F /* BrowserFailure.swift in Sources */ = {isa = PBXBuildFile; fileRef = B1000000000000000000001F /* BrowserFailure.swift */; };
+		F80000000000000000000011 /* LogRedaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = F80000000000000000000001 /* LogRedaction.swift */; };
+		F80000000000000000000012 /* LogRedactionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F80000000000000000000002 /* LogRedactionTests.swift */; };
 		B10000000000000000000041 /* DIDDocumentPDSResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000031 /* DIDDocumentPDSResolver.swift */; };
 		E90000000000000000000021 /* ATProtoIdentifierResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000011 /* ATProtoIdentifierResolver.swift */; };
 		E90000000000000000000022 /* OmniPaletteModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E90000000000000000000012 /* OmniPaletteModel.swift */; };
@@ -129,7 +133,6 @@
 		D10000000000000000000059 /* BlobPayloadService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D10000000000000000000019 /* BlobPayloadService.swift */; };
 		D1000000000000000000005A /* PrivateAppStateService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000001A /* PrivateAppStateService.swift */; };
 		D1000000000000000000005B /* PrivateAppStateView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000001B /* PrivateAppStateView.swift */; };
-		D1000000000000000000005C /* PublicRecordEditorSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000001C /* PublicRecordEditorSheet.swift */; };
 		D1000000000000000000005D /* PublicRecordMutationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000001D /* PublicRecordMutationService.swift */; };
 		D1000000000000000000005E /* ActivityView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000001E /* ActivityView.swift */; };
 		D1000000000000000000005F /* TransferQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = D1000000000000000000001F /* TransferQueue.swift */; };
@@ -162,6 +165,7 @@
 		A1B2C3D4E5F60718293A4C02 /* DriveCatalogIndex.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4C01 /* DriveCatalogIndex.swift */; };
 		0D62D6B90B554796545793CA /* DriveDialogs.swift in Sources */ = {isa = PBXBuildFile; fileRef = FD15CEF246447BD78FAD1F5F /* DriveDialogs.swift */; };
 		649B3823650B6B4CCB900896 /* DriveItemsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B721BD7729DDA947E10BA496 /* DriveItemsView.swift */; };
+		D51000000000000000000003 /* DriveTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = D51000000000000000000002 /* DriveTheme.swift */; };
 		F384A3D4282BA0C43FE25F83 /* DriveLibrary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5202B631DDF752C44E99671E /* DriveLibrary.swift */; };
 		EDED6647DCB779AD0F7FC294 /* DriveRecoveryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 610F2DB14F96E4031EFBA089 /* DriveRecoveryView.swift */; };
 		C3690EEC52095361AC7E6ECD /* DriveSample.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D5FDCCD4E106775E8DB7D9A /* DriveSample.swift */; };
@@ -436,11 +440,13 @@
 		A1000000000000000000002C /* RecordListModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordListModel.swift; sourceTree = "<group>"; };
 		A1000000000000000000002D /* RecordTableView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordTableView.swift; sourceTree = "<group>"; };
 		A1000000000000000000002E /* RecordInspectorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordInspectorView.swift; sourceTree = "<group>"; };
+		F70000000000000000000001 /* RecordStudioModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordStudioModel.swift; sourceTree = "<group>"; };
+		F70000000000000000000002 /* RecordDocumentStudio.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordDocumentStudio.swift; sourceTree = "<group>"; };
+		F70000000000000000000003 /* RecordStudioTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordStudioTests.swift; sourceTree = "<group>"; };
 		A1000000000000000000002F /* RecordListModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordListModelTests.swift; sourceTree = "<group>"; };
 		A1000000000000000000003E /* RecordListModelPipelineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordListModelPipelineTests.swift; sourceTree = "<group>"; };
 		A100000000000000000000A0 /* CreateSpaceSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CreateSpaceSheet.swift; sourceTree = "<group>"; };
 		A100000000000000000000A1 /* MemberEditor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemberEditor.swift; sourceTree = "<group>"; };
-		A100000000000000000000A2 /* RecordEditorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RecordEditorSheet.swift; sourceTree = "<group>"; };
 		A100000000000000000000A3 /* WritePipelineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WritePipelineTests.swift; sourceTree = "<group>"; };
 		A100000000000000000000B1 /* RepoVerifier.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepoVerifier.swift; sourceTree = "<group>"; };
 		A100000000000000000000C0 /* OpenSpaceSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenSpaceSheet.swift; sourceTree = "<group>"; };
@@ -461,6 +467,8 @@
 		B1000000000000000000001D /* OpenPublicRepositorySheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenPublicRepositorySheet.swift; sourceTree = "<group>"; };
 		B1000000000000000000001E /* LoadState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoadState.swift; sourceTree = "<group>"; };
 		B1000000000000000000001F /* BrowserFailure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserFailure.swift; sourceTree = "<group>"; };
+		F80000000000000000000001 /* LogRedaction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogRedaction.swift; sourceTree = "<group>"; };
+		F80000000000000000000002 /* LogRedactionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogRedactionTests.swift; sourceTree = "<group>"; };
 		B10000000000000000000031 /* DIDDocumentPDSResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DIDDocumentPDSResolver.swift; sourceTree = "<group>"; };
 		E90000000000000000000011 /* ATProtoIdentifierResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ATProtoIdentifierResolver.swift; sourceTree = "<group>"; };
 		E90000000000000000000012 /* OmniPaletteModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OmniPaletteModel.swift; sourceTree = "<group>"; };
@@ -517,7 +525,6 @@
 		D10000000000000000000019 /* BlobPayloadService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BlobPayloadService.swift; sourceTree = "<group>"; };
 		D1000000000000000000001A /* PrivateAppStateService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivateAppStateService.swift; sourceTree = "<group>"; };
 		D1000000000000000000001B /* PrivateAppStateView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PrivateAppStateView.swift; sourceTree = "<group>"; };
-		D1000000000000000000001C /* PublicRecordEditorSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRecordEditorSheet.swift; sourceTree = "<group>"; };
 		D1000000000000000000001D /* PublicRecordMutationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublicRecordMutationService.swift; sourceTree = "<group>"; };
 		D1000000000000000000001E /* ActivityView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActivityView.swift; sourceTree = "<group>"; };
 		D1000000000000000000001F /* TransferQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransferQueue.swift; sourceTree = "<group>"; };
@@ -550,6 +557,7 @@
 		A1B2C3D4E5F60718293A4C01 /* DriveCatalogIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveCatalogIndex.swift; sourceTree = "<group>"; };
 		FD15CEF246447BD78FAD1F5F /* DriveDialogs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveDialogs.swift; sourceTree = "<group>"; };
 		B721BD7729DDA947E10BA496 /* DriveItemsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveItemsView.swift; sourceTree = "<group>"; };
+		D51000000000000000000002 /* DriveTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveTheme.swift; sourceTree = "<group>"; };
 		5202B631DDF752C44E99671E /* DriveLibrary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveLibrary.swift; sourceTree = "<group>"; };
 		610F2DB14F96E4031EFBA089 /* DriveRecoveryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveRecoveryView.swift; sourceTree = "<group>"; };
 		9D5FDCCD4E106775E8DB7D9A /* DriveSample.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DriveSample.swift; sourceTree = "<group>"; };
@@ -714,6 +722,7 @@
 			isa = PBXGroup;
 			children = (
 				F10000000000000000000001 /* Drive */,
+				D51000000000000000000001 /* Design */,
 				E70000000000000000000601 /* Finder */,
 				A10000000000000000000006 /* Accounts */,
 				D10000000000000000000001 /* AccountViews */,
@@ -739,12 +748,22 @@
 			path = ATProtoDrive;
 			sourceTree = "<group>";
 		};
+		D51000000000000000000001 /* Design */ = {
+			isa = PBXGroup;
+			children = (
+				D51000000000000000000002 /* DriveTheme.swift */,
+			);
+			path = Design;
+			sourceTree = "<group>";
+		};
 		A10000000000000000000009 /* Records */ = {
 			isa = PBXGroup;
 			children = (
 				A1000000000000000000002C /* RecordListModel.swift */,
 				A1000000000000000000002D /* RecordTableView.swift */,
 				A1000000000000000000002E /* RecordInspectorView.swift */,
+				F70000000000000000000001 /* RecordStudioModel.swift */,
+				F70000000000000000000002 /* RecordDocumentStudio.swift */,
 			);
 			path = Records;
 			sourceTree = "<group>";
@@ -810,6 +829,7 @@
 				73AE91ACDEA45C0079897CB1 /* DriveReplicaTests.swift */,
 				7AD9180ED7EE7FE7D8974480 /* DriveExperienceTests.swift */,
 				A1B2C3D4E5F60718293A4B09 /* DriveStudioTests.swift */,
+				F70000000000000000000003 /* RecordStudioTests.swift */,
 				270477D52BF949818C9FA2FF /* DriveTextChangesTests.swift */,
 				9D8B0C36D20E4FFE4D1D48DC /* DriveSpaceTests.swift */,
 				4B6480DAFBF0E973F87FCC87 /* DriveLibraryTests.swift */,
@@ -824,6 +844,7 @@
 				A10000000000000000000028 /* SpaceListModelTests.swift */,
 				A100000000000000000000E2 /* SpacesBrowserTests.swift */,
 				A1000000000000000000002B /* SpaceDetailModelTests.swift */,
+				F80000000000000000000002 /* LogRedactionTests.swift */,
 				A1000000000000000000002F /* RecordListModelTests.swift */,
 				A1000000000000000000003E /* RecordListModelPipelineTests.swift */,
 				A100000000000000000000A3 /* WritePipelineTests.swift */,
@@ -855,7 +876,6 @@
 			children = (
 				A100000000000000000000A0 /* CreateSpaceSheet.swift */,
 				A100000000000000000000A1 /* MemberEditor.swift */,
-				A100000000000000000000A2 /* RecordEditorSheet.swift */,
 				A100000000000000000000C0 /* OpenSpaceSheet.swift */,
 				D10000000000000000000022 /* SpacePolicyEditorSheet.swift */,
 			);
@@ -905,6 +925,7 @@
 			children = (
 				B1000000000000000000001E /* LoadState.swift */,
 				B1000000000000000000001F /* BrowserFailure.swift */,
+				F80000000000000000000001 /* LogRedaction.swift */,
 				F1000000000000000000000A /* Recovery */,
 			);
 			path = Support;
@@ -931,7 +952,6 @@
 				B10000000000000000000036 /* PublicRepositoryView.swift */,
 				E51000000000000000000002 /* PublicRepositoryToolbar.swift */,
 				B10000000000000000000037 /* PublicRecordTable.swift */,
-				D1000000000000000000001C /* PublicRecordEditorSheet.swift */,
 				D1000000000000000000001D /* PublicRecordMutationService.swift */,
 			);
 			path = PublicRepo;
@@ -1337,12 +1357,18 @@
 /* Begin PBXShellScriptBuildPhase section */
 		F10000000000000000000002 /* Build Labyrinth */ = {
 			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
+			dependencyFile = "$(DERIVED_FILE_DIR)/drive_labyrinth.d";
 			files = ();
-			inputPaths = ();
+			inputPaths = (
+				"$(SRCROOT)/script/build_labyrinth.sh",
+				"$(SRCROOT)/DriveLabyrinth/Cargo.toml",
+				"$(SRCROOT)/DriveLabyrinth/Cargo.lock",
+			);
 			name = "Build Labyrinth";
-			outputPaths = ("$(BUILT_PRODUCTS_DIR)/libdrive_labyrinth.a",);
+			outputPaths = (
+				"$(BUILT_PRODUCTS_DIR)/libdrive_labyrinth.a",
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/bash;
 			shellScript = "\"$SRCROOT/script/build_labyrinth.sh\"";
@@ -1407,6 +1433,7 @@
 				EDED6647DCB779AD0F7FC294 /* DriveRecoveryView.swift in Sources */,
 				F384A3D4282BA0C43FE25F83 /* DriveLibrary.swift in Sources */,
 				649B3823650B6B4CCB900896 /* DriveItemsView.swift in Sources */,
+				D51000000000000000000003 /* DriveTheme.swift in Sources */,
 				0D62D6B90B554796545793CA /* DriveDialogs.swift in Sources */,
 				A78000000000000000000015 /* DriveSharedFolderSheets.swift in Sources */,
 				66F29A5B49BEE8714E821B5C /* DriveBrowser.swift in Sources */,
@@ -1452,9 +1479,10 @@
 				A1000000000000000000004A /* RecordListModel.swift in Sources */,
 				A1000000000000000000004B /* RecordTableView.swift in Sources */,
 				A1000000000000000000004C /* RecordInspectorView.swift in Sources */,
+				F70000000000000000000011 /* RecordStudioModel.swift in Sources */,
+				F70000000000000000000012 /* RecordDocumentStudio.swift in Sources */,
 				A100000000000000000000A4 /* CreateSpaceSheet.swift in Sources */,
 				A100000000000000000000A5 /* MemberEditor.swift in Sources */,
-				A100000000000000000000A6 /* RecordEditorSheet.swift in Sources */,
 				A100000000000000000000B0 /* RepoVerifier.swift in Sources */,
 				A100000000000000000000C1 /* OpenSpaceSheet.swift in Sources */,
 				B10000000000000000000021 /* AccessClassification.swift in Sources */,
@@ -1472,6 +1500,7 @@
 				B1000000000000000000002D /* OpenPublicRepositorySheet.swift in Sources */,
 				B1000000000000000000002E /* LoadState.swift in Sources */,
 				B1000000000000000000002F /* BrowserFailure.swift in Sources */,
+				F80000000000000000000011 /* LogRedaction.swift in Sources */,
 				B10000000000000000000041 /* DIDDocumentPDSResolver.swift in Sources */,
 				E90000000000000000000021 /* ATProtoIdentifierResolver.swift in Sources */,
 				E90000000000000000000022 /* OmniPaletteModel.swift in Sources */,
@@ -1500,7 +1529,6 @@
 				D10000000000000000000059 /* BlobPayloadService.swift in Sources */,
 				D1000000000000000000005A /* PrivateAppStateService.swift in Sources */,
 				D1000000000000000000005B /* PrivateAppStateView.swift in Sources */,
-				D1000000000000000000005C /* PublicRecordEditorSheet.swift in Sources */,
 				D1000000000000000000005D /* PublicRecordMutationService.swift in Sources */,
 				D1000000000000000000005E /* ActivityView.swift in Sources */,
 				D1000000000000000000005F /* TransferQueue.swift in Sources */,
@@ -1550,6 +1578,7 @@
 				1652ABC2E2FCBB5DA6E2731C /* DriveReplicaTests.swift in Sources */,
 				0133D956587B270E462C01C0 /* DriveExperienceTests.swift in Sources */,
 				A1B2C3D4E5F60718293A4B0A /* DriveStudioTests.swift in Sources */,
+				F70000000000000000000013 /* RecordStudioTests.swift in Sources */,
 				33767092C0C34D35A0784280 /* DriveTextChangesTests.swift in Sources */,
 				43D577DC07BD4A20BD37DA26 /* DriveSpaceTests.swift in Sources */,
 				B358F207CE7C1253311DB496 /* DriveLibraryTests.swift in Sources */,
@@ -1564,6 +1593,7 @@
 				A10000000000000000000046 /* SpaceListModelTests.swift in Sources */,
 				A100000000000000000000E3 /* SpacesBrowserTests.swift in Sources */,
 				A10000000000000000000049 /* SpaceDetailModelTests.swift in Sources */,
+				F80000000000000000000012 /* LogRedactionTests.swift in Sources */,
 				A1000000000000000000004D /* RecordListModelTests.swift in Sources */,
 				A1000000000000000000004E /* RecordListModelPipelineTests.swift in Sources */,
 				A100000000000000000000A7 /* WritePipelineTests.swift in Sources */,

@@ -141,15 +141,19 @@ struct DriveWorkspace: View {
     let refreshToken: Int
     @State var model: DriveBrowser
     @Environment(AccountStore.self) var accounts
-    @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
+    @Environment(DriveFinderController.self) var finderController: DriveFinderController?
+    @Environment(\.undoManager) private var undoManager
     @AppStorage("ATProtoDrive.showGrid") var grid = false
     @AppStorage("ATProtoDrive.inspectorWidth") private var inspectorWidth: Double = Double(DriveInspectorLayout.inspectorWidth)
+    @AppStorage("ATProtoDrive.showRepresentedURL") private var showRepresentedURL = true
     @FocusState var searching: Bool
     @FocusState var filesFocused: Bool
     @State var dropTarget = false
     @State var compactControls = false
     @State var lastSelection: UUID?
     @State var selectionAnchor: UUID?
+    @State var showTransfersPopover = false
+    @State private var representedFinderURL: URL?
     @State private var setupRecoveryCode: LabyrinthRecoveryCode?
     @State private var setupChallenge: LabyrinthRecoveryVerificationChallenge?
     @State private var setupFirstAnswer = ""
@@ -159,13 +163,6 @@ struct DriveWorkspace: View {
     @State private var unlockValidationMessage: String?
     @State private var stageRailWidth: CGFloat = 256
     @State private var stageExpanded = false
-    @State private var pendingStageAction: PendingStageAction?
-
-    private enum PendingStageAction {
-        case close
-        case select(DriveItem)
-        case open(DriveItem)
-    }
 
     @discardableResult
     nonisolated static func copyRecoveryCode(
@@ -195,11 +192,46 @@ struct DriveWorkspace: View {
         _model = State(initialValue: model)
     }
 
-    private var location: String {
+    var location: String {
         if let team = model.teamDrive { return team.displayTitle }
         if model.readOnly { return "Shared with Me" }
         if model.account != nil { return "My Drive" }
         return model.library.isSample ? "On My Mac · Sample" : "On My Mac"
+    }
+
+    private var baseWindowSubtitle: String {
+        model.teamDrive.map { $0.groupHandle ?? $0.groupDID }
+            ?? model.account?.handle
+            ?? (model.library.isSample ? "Temporary library" : "Local files")
+    }
+
+    private var windowChromeTitle: DriveWindowChromeTitle {
+        let folder = model.query.section == .files ? model.query.folder.flatMap { model.catalog.items[$0] } : nil
+        let ancestors = folder.map { model.catalogIndex.ancestors(of: $0).map(\.name) } ?? []
+        let sectionTitle = model.query.section == .files ? nil : model.query.section.rawValue
+        return DriveWindowChromeTitle.resolve(
+            location: location,
+            baseSubtitle: baseWindowSubtitle,
+            sectionTitle: sectionTitle,
+            folderName: folder?.name,
+            ancestorNames: ancestors
+        )
+    }
+
+    private struct RepresentedURLKey: Hashable {
+        let domainID: String?
+        let folderID: UUID?
+        let enabled: Bool
+        let inFiles: Bool
+    }
+
+    private var representedURLKey: RepresentedURLKey {
+        RepresentedURLKey(
+            domainID: activeFinderDomainID,
+            folderID: model.query.folder,
+            enabled: showRepresentedURL && isMountedInFinder && isFinderDomainUserEnabled,
+            inFiles: model.loaded && model.query.section == .files
+        )
     }
 
     private var rootSection: DriveSection {
@@ -211,10 +243,10 @@ struct DriveWorkspace: View {
         return rootSection
     }
 
-    private var discardStageAlertPresented: Binding<Bool> {
+    private var pendingTransitionAlertPresented: Binding<Bool> {
         Binding(
-            get: { pendingStageAction != nil },
-            set: { if !$0 { pendingStageAction = nil } }
+            get: { model.pendingStageTransition != nil },
+            set: { if !$0 { model.cancelPendingStageTransition() } }
         )
     }
 
@@ -243,11 +275,18 @@ struct DriveWorkspace: View {
                 if loaded {
                     clearTransientVaultBuffers()
                     applyRequestedDriveLens()
+                    applyPendingDriveAction()
                 }
                 syncSidebarDropTarget()
             }
+            .onChange(of: model.vaultLocked) { _, _ in
+                applyPendingDriveAction()
+            }
             .onChange(of: session.requestedDriveLensToken) {
                 applyRequestedDriveLens()
+            }
+            .onChange(of: session.pendingDriveActionToken) {
+                applyPendingDriveAction()
             }
             .onChange(of: model.activeLens, initial: true) { _, lens in
                 session.activeDriveLens = lens
@@ -255,23 +294,41 @@ struct DriveWorkspace: View {
             .onChange(of: model.query.section) { _, _ in
                 syncSidebarDropTarget()
             }
+            .onChange(of: model.busy) { _, _ in
+                syncSidebarDropTarget()
+            }
+            .onChange(of: model.canMutateActiveItems) { _, _ in
+                syncSidebarDropTarget()
+            }
             .onChange(of: session.selectedSource) { _, _ in
                 syncSidebarDropTarget()
             }
             .onAppear {
+                model.undoManager = undoManager
                 syncSidebarDropTarget()
+                registerStageHooks()
                 applyRequestedDriveLens()
+                applyPendingDriveAction()
+            }
+            .onChange(of: undoManager) { _, manager in
+                model.undoManager = manager
             }
             .onDisappear {
                 if session.activeDriveDropTarget?.windowID == model.windowID {
                     session.activeDriveDropTarget = nil
                 }
+                if session.navigationGuard?.ownerID == model.windowID {
+                    session.navigationGuard = nil
+                }
+                model.onOpenFolder = nil
+                model.onConfirmNavigate = nil
+                model.onSessionNavigation = nil
                 if session.activeDriveLens != nil {
                     session.activeDriveLens = nil
                 }
                 clearTransientVaultBuffers()
                 model.clearPreview()
-                if model.busy == "Preparing preview" { model.cancel() }
+                model.cancelPreview()
             }
             .confirmsDeletion(model, active: model.dialog == nil && !model.isShowingStorageLens)
             .sheet(item: $model.dialog) { dialog in
@@ -289,43 +346,80 @@ struct DriveWorkspace: View {
     @ViewBuilder
     private var workspaceWithStageHandlers: some View {
         @Bindable var model = model
+        let chrome = windowChromeTitle
         splitContent
-            .navigationTitle(location)
-            .navigationSubtitle(
-                model.teamDrive.map { $0.groupHandle ?? $0.groupDID }
-                    ?? model.account?.handle
-                    ?? (model.library.isSample ? "Temporary library" : "Local files")
-            )
+            .navigationTitle(chrome.title)
+            .navigationSubtitle(chrome.subtitle)
+            .background {
+                DriveWindowRepresentedURLBridge(url: representedFinderURL)
+            }
+            .task(id: representedURLKey) {
+                guard representedURLKey.enabled,
+                      representedURLKey.inFiles,
+                      let domainID = representedURLKey.domainID
+                else {
+                    representedFinderURL = nil
+                    return
+                }
+                let resolved = await DriveFinderURLBridge.userVisibleURL(
+                    using: finderController,
+                    domainID: domainID,
+                    itemID: representedURLKey.folderID
+                )
+                guard !Task.isCancelled else { return }
+                representedFinderURL = resolved
+            }
             .focusedSceneValue(\.browserFocusSearchAction, session.driveFindAction)
-            .focusedSceneValue(\.folderBrowser, model.loaded && model.busy == nil && model.dialog == nil && model.comparison == nil && model.activeLens == nil && model.preview == nil ? model : nil)
+            .focusedSceneValue(\.folderBrowser, model.loaded && !model.hasModalOperation && model.dialog == nil && model.comparison == nil && model.activeLens == nil && model.preview == nil ? model : nil)
             .onChange(of: session.driveFindToken) { searching = true }
             .focusedSceneValue(\.enclosingFolderSession, canGoUp && model.activeLens == nil ? session : nil)
             .onChange(of: session.enclosingFolderToken) {
                 guard canGoUp, let child = model.enclosingFolderChild else { return }
                 navigate(child.parent, selecting: child.id)
             }
-            .quickLookPreview($model.popOutPreview)
+            .quickLookPreview($model.popOutPreview, in: model.popOutPreviewItems)
             .onChange(of: model.selection) { _, _ in
-                guard case .quickPreview(let current) = model.stage,
+                guard model.activeLens == nil,
+                      case .quickPreview(let current) = model.stage,
                       let selected = model.selected,
                       selected.id != current.id else { return }
-                model.openInlinePreview(for: selected)
+                if selected.isFolder || selected.fileExtension == DriveArchive.fileExtension || model.canQuickLook(selected) {
+                    model.openInlinePreview(for: selected)
+                }
             }
             .onChange(of: model.hasActiveEditorStage) { _, active in
                 if !active { Task { await model.refreshIfNeeded() } }
             }
-            .alert("Discard unsaved changes?", isPresented: discardStageAlertPresented) {
-                Button("Keep Editing", role: .cancel) { pendingStageAction = nil }
+            .alert(
+                model.pendingStageTransition == .revertDraft ? "Revert unsaved changes?" : "Discard unsaved changes?",
+                isPresented: pendingTransitionAlertPresented
+            ) {
+                if model.pendingStageTransition != .revertDraft,
+                   let draft = model.stage?.draft, draft.canSave, !model.readOnly {
+                    Button("Save & Continue") {
+                        model.saveAndContinuePendingStageTransition()
+                    }
                     .keyboardShortcut(.defaultAction)
-                Button("Discard Changes", role: .destructive) {
-                    let action = pendingStageAction
-                    pendingStageAction = nil
-                    performStageAction(action)
+                }
+                Button("Keep Editing", role: .cancel) {
+                    model.cancelPendingStageTransition()
+                }
+                Button(
+                    model.pendingStageTransition == .revertDraft ? "Revert Changes" : "Discard Changes",
+                    role: .destructive
+                ) {
+                    model.discardAndContinuePendingStageTransition()
                 }
             } message: {
-                Text(model.stage?.draft?.item == nil
-                     ? "This new document hasn’t been saved."
-                     : "The last saved version will stay unchanged.")
+                if model.pendingStageTransition == .revertDraft {
+                    Text("Your unsaved edits will be replaced with the last saved version.")
+                } else if let draft = model.stage?.draft {
+                    Text(draft.item == nil
+                         ? "This new document hasn’t been saved."
+                         : "You have unsaved edits in \(draft.filename).")
+                } else {
+                    Text("The last saved version will stay unchanged.")
+                }
             }
     }
 
@@ -371,7 +465,17 @@ struct DriveWorkspace: View {
                         openAncestor: { folder in
                             navigate(folder)
                         },
-                        saveToFinder: saveToFinder
+                        saveToFinder: saveToFinder,
+                        isMountedInFinder: isMountedInFinder,
+                        finderSyncState: currentFinderIsPaused ? .paused : currentFinderSyncStatus?.state,
+                        finderPendingCount: currentFinderSyncStatus?.pendingChangesCount ?? 0,
+                        revealInFinder: { item in
+                            revealInFinderOrSave([item.id])
+                        },
+                        openWithDefaultApp: openWithDefaultApp,
+                        copyPath: { item in
+                            copyPath(for: [item.id])
+                        }
                     )
                     .frame(width: layout.stacked ? nil : layout.width, height: layout.height)
                 }
@@ -389,7 +493,7 @@ struct DriveWorkspace: View {
                         filesFocused = true
                     }
                 } else if let activeLens = model.activeLens {
-                    if let problem = model.problem { banner(problem, failed: true) { model.problem = nil } }
+                    if let problem = model.workspaceProblem { banner(problem, failed: true) { model.clearError(for: .workspace) } }
                     if let notice = model.notice { banner(notice, failed: false) { model.notice = nil } }
                     switch activeLens {
                     case .offlineSync:
@@ -418,8 +522,8 @@ struct DriveWorkspace: View {
                     case .storage:
                         DriveStorageLensView(
                             model: model,
-                            location: model.readOnly ? "Shared copy" : location,
-                            showLensSwitcher: model.supportsSyncAndVaultLenses,
+                            location: (model.readOnly && model.teamDrive == nil) ? "Shared copy" : location,
+                            showLensSwitcher: model.supportsSyncAndVaultLenses || model.supportsVaultLens,
                             close: {
                                 model.closeLens()
                                 filesFocused = true
@@ -436,7 +540,7 @@ struct DriveWorkspace: View {
                 } else {
                     fileToolbar
                     Divider()
-                    if let problem = model.problem { banner(problem, failed: true) { model.problem = nil } }
+                    if let problem = model.workspaceProblem { banner(problem, failed: true) { model.clearError(for: .workspace) } }
                     if model.rolledBack { repairBanner }
                     if let result = model.hiddenResult {
                         banner(result.title(in: model.catalogIndex, root: location), failed: false, result: result.target) {
@@ -457,7 +561,7 @@ struct DriveWorkspace: View {
                 setup
             } else if model.rolledBack {
                 unloadedRollbackRepairView
-            } else if let error = model.problem {
+            } else if let error = model.workspaceProblem {
                 DriveUnavailableView(
                     title: "Drive unavailable",
                     error: error,
@@ -478,7 +582,7 @@ struct DriveWorkspace: View {
                 DriveComparisonCanvas(mode: .serverRollback(plan), location: location, model: model) {
                     Task { await model.load() }
                 }
-            } else if let error = model.problem {
+            } else if let error = model.workspaceProblem {
                 ContentUnavailableView {
                     Label("Server Rollback Detected", systemImage: "exclamationmark.triangle")
                 } description: {
@@ -502,13 +606,88 @@ struct DriveWorkspace: View {
     private func applyRequestedDriveLens() {
         guard model.loaded, let lens = session.requestedDriveLens else { return }
         session.requestedDriveLens = nil
-        if lens == .storage || model.supportsSyncAndVaultLenses {
+        if lens == .storage
+            || (lens == .offlineSync && model.supportsSyncAndVaultLenses)
+            || (lens == .vault && model.supportsVaultLens) {
             model.openLens(lens)
+        }
+    }
+
+    private func applyPendingDriveAction() {
+        guard let pending = session.pendingDriveAction,
+              pending.matchesWorkspace(
+                  accountDID: model.account?.id,
+                  readOnly: model.readOnly,
+                  teamSpaceURI: model.teamDrive?.spaceURI
+              )
+        else { return }
+        switch pending.kind {
+        case .revealItem(let itemID, let preferredSection):
+            guard model.loaded else { return }
+            _ = session.consumePendingDriveAction(
+                matchingAccountDID: model.account?.id,
+                readOnly: model.readOnly,
+                teamSpaceURI: model.teamDrive?.spaceURI
+            )
+            if let item = model.catalog.items[itemID] {
+                if preferredSection != .files {
+                    navigate(nil, section: preferredSection, selecting: item.id)
+                } else if model.catalog.isTrashed(item) {
+                    navigate(nil, section: .trash, selecting: item.id)
+                } else {
+                    navigate(item.parent, section: .files, selecting: item.id)
+                }
+            }
+        case .openConflicts:
+            guard model.loaded else { return }
+            _ = session.consumePendingDriveAction(
+                matchingAccountDID: model.account?.id,
+                readOnly: model.readOnly,
+                teamSpaceURI: model.teamDrive?.spaceURI
+            )
+            model.openOfflineConflicts()
+        case .focusUnlock:
+            if model.vaultLocked {
+                _ = session.consumePendingDriveAction(
+                    matchingAccountDID: model.account?.id,
+                    readOnly: model.readOnly,
+                    teamSpaceURI: model.teamDrive?.spaceURI
+                )
+            } else if model.loaded {
+                _ = session.consumePendingDriveAction(
+                    matchingAccountDID: model.account?.id,
+                    readOnly: model.readOnly,
+                    teamSpaceURI: model.teamDrive?.spaceURI
+                )
+                if model.supportsVaultLens {
+                    model.openLens(.vault)
+                }
+            }
         }
     }
 
     private func runInitialLoadTask() async {
         if let finderController {
+            let account = model.account
+            let teamDrive = model.teamDrive
+            model.isFinderMounted = { [weak finderController] in
+                guard let finderController, !finderController.isDisabled else { return false }
+                if let teamDrive {
+                    return finderController.isTeamDriveMountedInFinder(teamDrive.spaceURI)
+                }
+                if let account {
+                    return finderController.isAccountMountedInFinder(account.id)
+                }
+                return false
+            }
+            model.onUnmountFromFinder = { [weak finderController] in
+                guard let finderController, !finderController.isDisabled else { return }
+                if let teamDrive {
+                    try await finderController.unmountTeamDriveForOfflineRemoval(drive: teamDrive)
+                } else if let account {
+                    try await finderController.unmountAccountForOfflineRemoval(account: account)
+                }
+            }
             model.onLocalChange = { [weak finderController] accountID in
                 finderController?.notifyLocalChange(accountID: accountID)
             }
@@ -583,7 +762,7 @@ struct DriveWorkspace: View {
             guard let parsed = LabyrinthRecoveryCode.parse(raw),
                   let challenge = LabyrinthRecoveryVerificationChallenge(code: parsed)
             else {
-                model.problem = DriveBrowser.describe(DriveError.invalidCode)
+                model.recordError(DriveBrowser.describe(DriveError.invalidCode), in: .workspace)
                 return
             }
             setupRecoveryCode = parsed
@@ -592,7 +771,7 @@ struct DriveWorkspace: View {
             setupSecondAnswer = ""
             setupHasRecordedCard = false
         } catch {
-            model.problem = DriveBrowser.describe(error)
+            model.recordError(DriveBrowser.describe(error), in: .workspace)
         }
     }
 
@@ -614,7 +793,7 @@ struct DriveWorkspace: View {
         case .success(let parsed):
             unlockCode = parsed
             unlockValidationMessage = nil
-            model.problem = nil
+            model.clearError(for: .workspace)
         case .failure(let error):
             unlockValidationMessage = error.message
         }
@@ -657,7 +836,7 @@ struct DriveWorkspace: View {
                         onSubmitComplete: submitUnlock
                     )
 
-                    if let error = model.problem {
+                    if let error = model.workspaceProblem {
                         Text(error)
                             .font(.callout)
                             .foregroundStyle(.red)
@@ -756,7 +935,7 @@ struct DriveWorkspace: View {
                             .foregroundStyle(.secondary)
                     }
 
-                    if let error = model.problem {
+                    if let error = model.workspaceProblem {
                         Text(error)
                             .font(.callout)
                             .foregroundStyle(.red)
@@ -946,14 +1125,12 @@ struct DriveWorkspace: View {
                 if !model.readOnly {
                     Menu {
                         Button("New Folder…", systemImage: "folder.badge.plus") { model.dialog = .newFolder }
-                            .keyboardShortcut("n", modifiers: [.command, .shift])
                         if !model.selection.isEmpty {
                             Button("New Folder with Selection…", systemImage: "folder.badge.plus") {
                                 model.prepareGroup(model.selection)
                             }
-                            .keyboardShortcut("n", modifiers: [.command, .control])
                         }
-                        Button("Text Document…", systemImage: "doc.badge.plus") { model.newTextDocument() }
+                        Button("Text Document…", systemImage: "doc.badge.plus") { model.requestNewTextDocument() }
                     } label: {
                         toolbarLabel("New", symbol: "plus")
                     }
@@ -985,7 +1162,7 @@ struct DriveWorkspace: View {
                     toolbarLabel("Backups", symbol: "lock.shield")
                 }
                 .menuStyle(.button).fixedSize().help("Create, verify or restore an encrypted backup")
-                .disabled(model.busy != nil)
+                .disabled(model.hasModalOperation || model.isPreparingBackup)
                 if model.supportsSyncAndVaultLenses {
                     Button {
                         model.openLens(.offlineSync)
@@ -993,8 +1170,17 @@ struct DriveWorkspace: View {
                         toolbarLabel("Sync & Vault", symbol: model.isEncrypted ? "lock.icloud" : "icloud")
                     }
                     .fixedSize()
-                    .disabled(model.busy != nil)
+                    .disabled(model.hasModalOperation)
                     .help("Open inline Offline Sync and Labyrinth Vault workspace")
+                } else if model.supportsVaultLens {
+                    Button {
+                        model.openLens(.vault)
+                    } label: {
+                        toolbarLabel("Vault", symbol: "lock.shield.fill")
+                    }
+                    .fixedSize()
+                    .disabled(model.hasModalOperation)
+                    .help("Open Labyrinth Vault status and local lock controls")
                 }
                 Spacer(minLength: 0)
                 if model.account != nil, !model.readOnly {
@@ -1068,7 +1254,7 @@ struct DriveWorkspace: View {
                 }
                 if model.query.section == .trash, model.canDelete {
                     Button("Empty Trash…", systemImage: "trash") { model.deletion = model.trashDeletion }
-                        .disabled(model.trashCount == 0 || model.busy != nil)
+                        .disabled(model.trashCount == 0 || model.hasModalOperation)
                 }
                 Menu {
                     Picker("Type", selection: $model.query.filter) {
@@ -1094,6 +1280,21 @@ struct DriveWorkspace: View {
                 }
                 .menuStyle(.borderlessButton).fixedSize()
                 .help("Sort and filter files")
+                if model.isRemoteOnlyStorage && !model.vaultLocked {
+                    Button {
+                        model.fetchRemoteThumbnails.toggle()
+                    } label: {
+                        toolbarLabel(
+                            model.fetchRemoteThumbnails ? "Previews On" : "Load Previews",
+                            symbol: model.fetchRemoteThumbnails ? "photo.fill" : "photo"
+                        )
+                    }
+                    .help(
+                        model.fetchRemoteThumbnails
+                            ? "Stop fetching cloud thumbnails automatically"
+                            : "Fetch thumbnails for files in this remote drive"
+                    )
+                }
                 Picker("Layout", selection: $grid) {
                     Image(systemName: "list.bullet").tag(false).accessibilityLabel("List")
                     Image(systemName: "square.grid.2x2").tag(true).accessibilityLabel("Grid")
@@ -1154,13 +1355,17 @@ struct DriveWorkspace: View {
     }
 
     private var breadcrumbs: some View {
-        let canDropOnAncestors = !model.readOnly && model.query.section == .files
+        let dropState = model.dropState
         return HStack(spacing: 6) {
             DriveBreadcrumbDropSegment(
-                title: model.readOnly ? "Shared copy" : location,
+                title: (model.readOnly && model.teamDrive == nil) ? "Shared copy" : location,
                 targetFolder: nil,
                 font: .headline,
-                isDropEnabled: canDropOnAncestors && (model.query.folder != nil || !model.query.term.isEmpty),
+                isDropEnabled: DriveDropPolicy.canDropOnBreadcrumb(
+                    dropState,
+                    targetFolder: nil,
+                    currentFolder: model.query.folder
+                ),
                 model: model
             ) {
                 followBreadcrumb(nil)
@@ -1184,7 +1389,11 @@ struct DriveWorkspace: View {
                         title: parent.name,
                         targetFolder: parent.id,
                         font: .body,
-                        isDropEnabled: canDropOnAncestors,
+                        isDropEnabled: DriveDropPolicy.canDropOnBreadcrumb(
+                            dropState,
+                            targetFolder: parent.id,
+                            currentFolder: model.query.folder
+                        ),
                         model: model
                     ) {
                         followBreadcrumb(parent.id)
@@ -1212,9 +1421,9 @@ struct DriveWorkspace: View {
                         DriveCompactFileRail(
                             model: model,
                             items: model.visible,
-                            onSelect: handleRailSelect,
-                            onOpen: handleRailOpen,
-                            onSpace: handleRailSpace,
+                            onSelect: model.requestRailSelect,
+                            onOpen: model.requestRailOpen,
+                            onSpace: model.requestRailSpace,
                             contextActions: actions
                         )
                         .frame(width: clampedRail)
@@ -1245,7 +1454,7 @@ struct DriveWorkspace: View {
                 model: model,
                 draft: draft,
                 isExpanded: $stageExpanded,
-                onClose: requestCloseStage
+                onClose: model.requestCloseStage
             )
             .id(ObjectIdentifier(draft))
         case .quickPreview(let item):
@@ -1264,80 +1473,44 @@ struct DriveWorkspace: View {
         }
     }
 
-    private func requestCloseStage() {
-        if model.stage?.isDirty == true {
-            pendingStageAction = .close
-        } else {
-            model.closeStage()
+    private func registerStageHooks() {
+        let session = self.session
+        let model = self.model
+        model.onOpenFolder = { folder in
+            navigate(folder.id)
         }
-    }
-
-    private func handleRailSelect(_ item: DriveItem) {
-        if model.stage?.isDirty == true && model.stage?.itemID != item.id {
-            pendingStageAction = .select(item)
-            return
+        model.onConfirmNavigate = { [weak model, weak session] folder, section, id in
+            guard let model, let session else { return }
+            Self.applyWorkspaceNavigate(folder, section: section, selecting: id, model: model, session: session)
         }
-        applyRailSelect(item)
-    }
-
-    private func handleRailOpen(_ item: DriveItem) {
-        if model.stage?.isDirty == true && model.stage?.itemID != item.id {
-            pendingStageAction = .open(item)
-            return
+        model.onSessionNavigation = { [weak session] transition in
+            session?.performNavigation(transition)
         }
-        applyRailOpen(item)
-    }
-
-    private func handleRailSpace(_ item: DriveItem) {
-        if model.stage?.isDirty == true && model.stage?.itemID != item.id {
-            pendingStageAction = .select(item)
-            return
-        }
-        model.selection = [item.id]
-        model.quickLook(item)
-    }
-
-    private func performStageAction(_ action: PendingStageAction?) {
-        guard let action else { return }
-        switch action {
-        case .close:
-            model.closeStage()
-        case .select(let item):
-            applyRailSelect(item)
-        case .open(let item):
-            applyRailOpen(item)
-        }
-    }
-
-    private func applyRailSelect(_ item: DriveItem) {
-        model.selection = [item.id]
-        if case .quickPreview = model.stage {
-            model.openInlinePreview(for: item)
-        } else if case .document = model.stage {
-            guard !item.isFolder else { return }
-            if item.fileExtension == DriveArchive.fileExtension { return }
-            if item.canEditText {
-                model.edit(item)
-            } else {
-                model.openInlinePreview(for: item)
-            }
-        }
-    }
-
-    private func applyRailOpen(_ item: DriveItem) {
-        if item.isFolder {
-            model.closeStage()
-            navigate(item.id)
-        } else {
-            open(item)
+        session.navigationGuard = BrowserSession.NavigationGuard(ownerID: model.windowID) { [weak model] transition in
+            guard let model else { return true }
+            return model.requestSessionNavigation(transition)
         }
     }
 
     func navigate(_ folder: UUID?, section: DriveSection = .files, selecting id: UUID? = nil) {
-        guard var source = session.selectedSource else { return }
+        if model.stage?.isDirty == true {
+            model.navigate(to: folder, section: section, selecting: id)
+            return
+        }
         // Both Enclosing Folder and Show in Folder replace the search table.
         // Release focus so the new row can receive subsequent arrow keys.
         if id != nil && section == .files && !grid && model.query.showsLocation { filesFocused = false }
+        Self.applyWorkspaceNavigate(folder, section: section, selecting: id, model: model, session: session)
+    }
+
+    static func applyWorkspaceNavigate(
+        _ folder: UUID?,
+        section: DriveSection = .files,
+        selecting id: UUID? = nil,
+        model: DriveBrowser,
+        session: BrowserSession
+    ) {
+        guard var source = session.selectedSource else { return }
         if model.account == nil { source = section.localSource }
         var path = BrowserPath(source: source)
         if model.readOnly { path.driveShareURI = session.path?.driveShareURI }
@@ -1375,28 +1548,25 @@ private struct DriveBreadcrumbDropSegment: View {
             .padding(.horizontal, isHighlighted ? 6 : 2)
             .padding(.vertical, 2)
             .background(
-                isHighlighted ? Color.driveAccentBlue.opacity(0.14) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 6)
+                isHighlighted ? DriveTheme.selectionFill : Color.clear,
+                in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(isHighlighted ? Color.driveAccentBlue : Color.clear, lineWidth: 1.5)
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                    .strokeBorder(isHighlighted ? DriveTheme.systemAccent : Color.clear, lineWidth: 1.5)
             )
             .dropDestination(for: DriveDrag.self) { payloads, _ in
-                guard isDropEnabled, let payload = payloads.first,
-                      payload.windowID == model.windowID else { return false }
-                if let targetFolder, payload.ids.contains(targetFolder) { return false }
-                model.moveItems(payload.ids, into: targetFolder)
-                return true
+                guard isDropEnabled, let payload = payloads.first else { return false }
+                return DriveDragCoordinator.shared.resolveInternalDrop(payload, into: targetFolder, on: model)
             } isTargeted: { targeted in
-                isInternalTargeted = targeted && isDropEnabled
+                isInternalTargeted = targeted && isDropEnabled && model.canMutateActiveItems
             }
             .dropDestination(for: URL.self) { urls, _ in
-                guard isDropEnabled, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
+                guard isDropEnabled, model.canMutateActiveItems, !urls.isEmpty, urls.allSatisfy(\.isFileURL) else { return false }
                 model.importFiles(urls, intoFolder: targetFolder, allowFromAnySection: true)
                 return true
             } isTargeted: { targeted in
-                isURLTargeted = targeted && isDropEnabled
+                isURLTargeted = targeted && isDropEnabled && model.canMutateActiveItems
             }
     }
 }
@@ -1438,6 +1608,77 @@ private struct DriveInspectorDivider: View {
                 )
         }
         .frame(width: 1)
+    }
+}
+
+/// Updates `NSWindow.representedURL` for mounted Finder domains without interfering
+/// with SwiftUI toolbar or titlebar management, and always clears on teardown.
+private struct DriveWindowRepresentedURLBridge: NSViewRepresentable {
+    let url: URL?
+
+    func makeNSView(context: Context) -> DriveWindowAnchorNSView {
+        let view = DriveWindowAnchorNSView()
+        view.desiredURL = url
+        return view
+    }
+
+    func updateNSView(_ nsView: DriveWindowAnchorNSView, context: Context) {
+        nsView.desiredURL = url
+        nsView.applyToWindow()
+    }
+
+    static func dismantleNSView(_ nsView: DriveWindowAnchorNSView, coordinator: ()) {
+        nsView.clearFromWindow()
+    }
+}
+
+final class DriveWindowAnchorNSView: NSView {
+    var desiredURL: URL?
+    private weak var lastWindow: NSWindow?
+    private var lastAppliedURL: URL?
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        // AppKit detaches the view before SwiftUI's dismantleNSView runs; clear our
+        // previously applied representedURL before detachment without clobbering a new drive's URL.
+        if newWindow == nil, let currentWindow = window, let applied = lastAppliedURL,
+           currentWindow.representedURL == applied {
+            currentWindow.representedURL = nil
+            lastAppliedURL = nil
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let window {
+            lastWindow = window
+            applyToWindow()
+        }
+    }
+
+    func applyToWindow() {
+        guard let window else { return }
+        lastWindow = window
+        if let desiredURL {
+            if window.representedURL != desiredURL {
+                window.representedURL = desiredURL
+            }
+            lastAppliedURL = desiredURL
+        } else if let applied = lastAppliedURL {
+            if window.representedURL == applied {
+                window.representedURL = nil
+            }
+            lastAppliedURL = nil
+        }
+    }
+
+    func clearFromWindow() {
+        let targetWindow = window ?? lastWindow
+        if let targetWindow, let applied = lastAppliedURL, targetWindow.representedURL == applied {
+            targetWindow.representedURL = nil
+        }
+        lastAppliedURL = nil
+        lastWindow = nil
     }
 }
 

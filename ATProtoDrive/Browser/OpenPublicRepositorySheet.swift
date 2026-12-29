@@ -9,6 +9,7 @@ public struct OpenPublicRepositorySheet: View {
     @State private var identifier: String = ""
     @State private var errorMessage: String?
     @State private var isLoading: Bool = false
+    @FocusState private var isFieldFocused: Bool
 
     public init(
         session: BrowserSession,
@@ -20,52 +21,195 @@ public struct OpenPublicRepositorySheet: View {
         self.recentRepositoryStore = recentRepositoryStore
     }
 
-    public var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    TextField("Handle or DID", text: $identifier, prompt: Text("alice.bsky.social or did:plc:..."))
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-                        #if os(macOS)
-                        .textContentType(.username)
-                        #endif
+    private var normalizedInput: (normalized: String, note: String?) {
+        OmniPaletteModel.normalizedIdentifierInput(from: identifier)
+    }
 
-                    if let errorMessage {
-                        Text(errorMessage)
-                            .foregroundStyle(.red)
-                            .font(.callout)
-                    }
-                } footer: {
-                    Text("Enter a handle (e.g. alice.bsky.social) or a DID (e.g. did:plc:... or did:web:...) to open the public repository.")
-                        .foregroundStyle(.secondary)
-                        .font(.caption)
-                }
+    private var detectedKind: ATProtoIdentifierKind? {
+        ATProtoIdentifierClassification.classify(normalizedInput.normalized)
+    }
+
+    private var canSubmit: Bool {
+        guard !isLoading else { return false }
+        switch detectedKind {
+        case .handle, .did:
+            return true
+        case .spaceURI, .invalidSpaceURI, nil:
+            return false
+        }
+    }
+
+    nonisolated static func validationHint(for input: String) -> String? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = OmniPaletteModel.normalizedIdentifierInput(from: trimmed).normalized
+        switch ATProtoIdentifierClassification.classify(normalized) {
+        case .handle, .did:
+            return nil
+        case .spaceURI, .invalidSpaceURI:
+            return "That looks like a Space URI. Use Open Space by URI instead."
+        case nil:
+            if trimmed.contains(where: \.isWhitespace) {
+                return "Identifiers cannot contain spaces."
             }
-            .formStyle(.grouped)
-            .navigationTitle("Open Public Repository")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        dismiss()
-                    }
+            return "Enter a valid ATProto handle (e.g. alice.bsky.social), DID, or Bluesky profile URL."
+        }
+    }
+
+    private var inlineValidationHint: String? {
+        Self.validationHint(for: identifier)
+    }
+
+    public var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "globe")
+                    .font(.title3)
+                    .foregroundStyle(DriveTheme.systemAccent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Open Public Repository")
+                        .font(.headline)
+                    Text("Browse public records and files anonymously without credentials.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Open") {
-                        Task {
-                            await openRepository()
+                Spacer()
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 16)
+
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Handle, DID, or Bluesky URL")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    TextField(
+                        "Handle or DID",
+                        text: $identifier,
+                        prompt: Text("alice.bsky.social, did:plc:…, or bsky.app/profile/…")
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(.body, design: .monospaced))
+                    .autocorrectionDisabled()
+                    .focused($isFieldFocused)
+                    .disabled(isLoading)
+                    #if os(macOS)
+                    .textContentType(.username)
+                    #endif
+                    .onChange(of: identifier) { _, _ in
+                        if errorMessage != nil { errorMessage = nil }
+                    }
+                    .onSubmit {
+                        if canSubmit {
+                            Task { await openRepository() }
                         }
                     }
-                    .disabled(identifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isLoading)
                 }
+
+                if case .handle(let handle) = detectedKind {
+                    detectedIdentifierBadge(label: "Handle", value: handle)
+                } else if case .did(let did) = detectedKind {
+                    detectedIdentifierBadge(label: "DID", value: did)
+                } else if let hint = inlineValidationHint {
+                    Label(hint, systemImage: "info.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let errorMessage {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(DriveTheme.destructiveRed)
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(DriveTheme.destructiveRed)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(
+                        DriveTheme.destructiveRed.opacity(0.10),
+                        in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                    )
+                }
+
+                Spacer(minLength: 0)
+            }
+            .padding(20)
+
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
+
+            HStack {
+                Button("Cancel", role: .cancel) {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+
+                Spacer()
+
+                if isLoading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .padding(.trailing, 4)
+                }
+
+                Button("Open Repository") {
+                    Task {
+                        await openRepository()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canSubmit)
+                .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
+        }
+        .frame(minWidth: 460, idealWidth: 500, minHeight: 240, idealHeight: 260)
+        .background(DriveTheme.workspaceCanvas)
+        .onAppear {
+            isFieldFocused = true
+        }
+    }
+
+    private func detectedIdentifierBadge(label: String, value: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .font(.caption)
+                .foregroundStyle(DriveTheme.encryptedGreen)
+            Text("\(label): \(value)")
+                .font(.system(.caption, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 0)
+            if let note = normalizedInput.note {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
-        .frame(minWidth: 440, minHeight: 220)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                .strokeBorder(DriveTheme.encryptedGreen.opacity(0.3), lineWidth: 1)
+        )
     }
 
     private func openRepository() async {
-        let trimmed = identifier.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        let targetIdentifier = normalizedInput.normalized
+        guard !targetIdentifier.isEmpty else { return }
 
         let previousTarget = store.target
 
@@ -73,7 +217,7 @@ public struct OpenPublicRepositorySheet: View {
         errorMessage = nil
 
         await PublicRepositoryOpenCoordinator.open(
-            .publicIdentifier(trimmed),
+            .publicIdentifier(targetIdentifier),
             store: store,
             session: session,
             recents: recentRepositoryStore
@@ -86,7 +230,7 @@ public struct OpenPublicRepositorySheet: View {
             dismiss()
         case .failed(_, let failure):
             errorMessage = failure.localizedDescription
-            if let previousTarget, previousTarget != .publicIdentifier(trimmed) {
+            if let previousTarget, previousTarget != .publicIdentifier(targetIdentifier) {
                 await PublicRepositoryOpenCoordinator.restorePreviousTarget(
                     previousTarget,
                     store: store,

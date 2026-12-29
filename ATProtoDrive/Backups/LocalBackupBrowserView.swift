@@ -8,7 +8,7 @@ import Foundation
 import SwiftUI
 
 /// Parsed node in a collapsible JSON outline tree for offline record inspection.
-public struct BackupJSONTreeNode: Identifiable, Sendable {
+public struct BackupJSONTreeNode: Identifiable, Equatable, Sendable {
     public enum ValueKind: Equatable, Sendable {
         case object(count: Int)
         case array(count: Int)
@@ -21,20 +21,58 @@ public struct BackupJSONTreeNode: Identifiable, Sendable {
     public let id: String
     public let key: String?
     public let kind: ValueKind
-    public let copyValue: String
     public let children: [BackupJSONTreeNode]
 
     public var isContainer: Bool { !children.isEmpty }
 
-    public static func parse(jsonString: String) -> [BackupJSONTreeNode] {
-        guard let data = jsonString.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
-            return []
+    /// Lazily serializes container subtrees into sorted pretty-printed JSON on demand,
+    /// avoiding eager `JSONSerialization.data` overhead during tree parsing.
+    nonisolated public var copyValue: String {
+        switch kind {
+        case .string(let text):
+            return text
+        case .number(let text):
+            return text
+        case .bool(let flag):
+            return flag ? "true" : "false"
+        case .null:
+            return "null"
+        case .object, .array:
+            let object = toJSONObject()
+            guard JSONSerialization.isValidJSONObject(object),
+                  let data = try? JSONSerialization.data(
+                      withJSONObject: object,
+                      options: [.prettyPrinted, .sortedKeys]
+                  ),
+                  let text = String(data: data, encoding: .utf8) else {
+                return collapsedSummary
+            }
+            return text
         }
-        return makeNodes(from: object, path: "$")
     }
 
-    public static func allExpandableIDs(in nodes: [BackupJSONTreeNode]) -> Set<String> {
+    nonisolated private var collapsedSummary: String {
+        switch kind {
+        case .object(let count):
+            return "{\(count) \(count == 1 ? "key" : "keys")}"
+        case .array(let count):
+            return "[\(count) \(count == 1 ? "item" : "items")]"
+        case .string(let text):
+            return text
+        case .number(let text):
+            return text
+        case .bool(let flag):
+            return flag ? "true" : "false"
+        case .null:
+            return "null"
+        }
+    }
+
+    nonisolated public static func parse(jsonString: String) -> [BackupJSONTreeNode] {
+        PreparedBackupJSONTree.parse(jsonString: jsonString).nodes
+    }
+
+    nonisolated public static func allExpandableIDs(in nodes: [BackupJSONTreeNode]) -> Set<String> {
         var ids = Set<String>()
         func visit(_ node: BackupJSONTreeNode) {
             if node.isContainer {
@@ -46,66 +84,260 @@ public struct BackupJSONTreeNode: Identifiable, Sendable {
         return ids
     }
 
-    private static func makeNodes(from value: Any, path: String) -> [BackupJSONTreeNode] {
-        if let dict = value as? [String: Any] {
-            return dict.keys.sorted().map { key in
-                makeNode(key: key, value: dict[key] ?? NSNull(), path: "\(path).\(key)")
+    nonisolated internal func toJSONObject() -> Any {
+        switch kind {
+        case .object:
+            var dict: [String: Any] = [:]
+            dict.reserveCapacity(children.count)
+            for child in children {
+                if let key = child.key {
+                    dict[key] = child.toJSONObject()
+                }
             }
-        }
-        if let array = value as? [Any] {
-            return array.enumerated().map { index, element in
-                makeNode(key: "[\(index)]", value: element, path: "\(path)[\(index)]")
+            return dict
+        case .array:
+            return children.map { $0.toJSONObject() }
+        case .string(let text):
+            return text
+        case .number(let text):
+            if let intVal = Int64(text) {
+                return NSNumber(value: intVal)
             }
+            if let uintVal = UInt64(text) {
+                return NSNumber(value: uintVal)
+            }
+            if let decimal = Decimal(string: text), !decimal.isNaN {
+                return NSDecimalNumber(decimal: decimal)
+            }
+            if let doubleVal = Double(text), doubleVal.isFinite {
+                return NSNumber(value: doubleVal)
+            }
+            return text
+        case .bool(let flag):
+            return NSNumber(value: flag)
+        case .null:
+            return NSNull()
         }
-        return [makeNode(key: nil, value: value, path: path)]
+    }
+}
+
+/// Flattened visible row projection for rendering `BackupJSONTreeNode` inside a `LazyVStack`.
+struct BackupJSONVisibleRow: Identifiable, Equatable, Sendable {
+    let node: BackupJSONTreeNode
+    let depth: Int
+    let isExpandable: Bool
+    let isExpanded: Bool
+
+    var id: String { node.id }
+}
+
+/// Pre-parsed, immutable `Sendable` JSON tree with single-pass expandable-container indexes.
+struct PreparedBackupJSONTree: Equatable, Sendable {
+    let nodes: [BackupJSONTreeNode]
+    let allExpandableIDs: Set<String>
+    let defaultExpandedIDs: Set<String>
+
+    nonisolated static func parse(jsonString: String) -> PreparedBackupJSONTree {
+        guard let data = jsonString.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+            return PreparedBackupJSONTree(nodes: [], allExpandableIDs: [], defaultExpandedIDs: [])
+        }
+        var allExpandableIDs = Set<String>()
+        var defaultExpandedIDs = Set<String>()
+        let nodes = makeNodes(
+            from: object,
+            path: "$",
+            allExpandableIDs: &allExpandableIDs,
+            defaultExpandedIDs: &defaultExpandedIDs
+        )
+        return PreparedBackupJSONTree(
+            nodes: nodes,
+            allExpandableIDs: allExpandableIDs,
+            defaultExpandedIDs: defaultExpandedIDs
+        )
     }
 
-    private static func makeNode(key: String?, value: Any, path: String) -> BackupJSONTreeNode {
+    nonisolated static func prepare(jsonString: String) async -> PreparedBackupJSONTree {
+        guard !Task.isCancelled else {
+            return PreparedBackupJSONTree(nodes: [], allExpandableIDs: [], defaultExpandedIDs: [])
+        }
+        let task = Task.detached(priority: .userInitiated) { () -> PreparedBackupJSONTree in
+            guard !Task.isCancelled else {
+                return PreparedBackupJSONTree(nodes: [], allExpandableIDs: [], defaultExpandedIDs: [])
+            }
+            return PreparedBackupJSONTree.parse(jsonString: jsonString)
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    nonisolated func flattenedVisibleRows(expanded: Set<String>) -> [BackupJSONVisibleRow] {
+        var rows: [BackupJSONVisibleRow] = []
+        rows.reserveCapacity(nodes.count)
+
+        func visit(_ node: BackupJSONTreeNode, depth: Int) {
+            let isExpandable = node.isContainer
+            let isExpanded = isExpandable && expanded.contains(node.id)
+            rows.append(
+                BackupJSONVisibleRow(
+                    node: node,
+                    depth: depth,
+                    isExpandable: isExpandable,
+                    isExpanded: isExpanded
+                )
+            )
+            if isExpanded {
+                for child in node.children {
+                    visit(child, depth: depth + 1)
+                }
+            }
+        }
+
+        for node in nodes {
+            visit(node, depth: 0)
+        }
+        return rows
+    }
+
+    nonisolated private static func makeNodes(
+        from value: Any,
+        path: String,
+        allExpandableIDs: inout Set<String>,
+        defaultExpandedIDs: inout Set<String>
+    ) -> [BackupJSONTreeNode] {
         if let dict = value as? [String: Any] {
-            let children = dict.keys.sorted().map { childKey in
-                makeNode(key: childKey, value: dict[childKey] ?? NSNull(), path: "\(path).\(childKey)")
+            let sortedKeys = dict.keys.sorted()
+            var nodes: [BackupJSONTreeNode] = []
+            nodes.reserveCapacity(sortedKeys.count)
+            for key in sortedKeys {
+                nodes.append(
+                    makeNode(
+                        key: key,
+                        value: dict[key] ?? NSNull(),
+                        path: "\(path).\(key)",
+                        depth: 0,
+                        allExpandableIDs: &allExpandableIDs,
+                        defaultExpandedIDs: &defaultExpandedIDs
+                    )
+                )
+            }
+            return nodes
+        }
+        if let array = value as? [Any] {
+            var nodes: [BackupJSONTreeNode] = []
+            nodes.reserveCapacity(array.count)
+            for (index, element) in array.enumerated() {
+                nodes.append(
+                    makeNode(
+                        key: "[\(index)]",
+                        value: element,
+                        path: "\(path)[\(index)]",
+                        depth: 0,
+                        allExpandableIDs: &allExpandableIDs,
+                        defaultExpandedIDs: &defaultExpandedIDs
+                    )
+                )
+            }
+            return nodes
+        }
+        return [
+            makeNode(
+                key: nil,
+                value: value,
+                path: path,
+                depth: 0,
+                allExpandableIDs: &allExpandableIDs,
+                defaultExpandedIDs: &defaultExpandedIDs
+            )
+        ]
+    }
+
+    nonisolated private static func makeNode(
+        key: String?,
+        value: Any,
+        path: String,
+        depth: Int,
+        allExpandableIDs: inout Set<String>,
+        defaultExpandedIDs: inout Set<String>
+    ) -> BackupJSONTreeNode {
+        if let dict = value as? [String: Any] {
+            let sortedKeys = dict.keys.sorted()
+            var children: [BackupJSONTreeNode] = []
+            children.reserveCapacity(sortedKeys.count)
+            for childKey in sortedKeys {
+                children.append(
+                    makeNode(
+                        key: childKey,
+                        value: dict[childKey] ?? NSNull(),
+                        path: "\(path).\(childKey)",
+                        depth: depth + 1,
+                        allExpandableIDs: &allExpandableIDs,
+                        defaultExpandedIDs: &defaultExpandedIDs
+                    )
+                )
+            }
+            if !children.isEmpty {
+                allExpandableIDs.insert(path)
+                if depth == 0 {
+                    defaultExpandedIDs.insert(path)
+                }
             }
             return BackupJSONTreeNode(
                 id: path,
                 key: key,
                 kind: .object(count: dict.count),
-                copyValue: serializedCopy(value),
                 children: children
             )
         }
         if let array = value as? [Any] {
-            let children = array.enumerated().map { index, element in
-                makeNode(key: "[\(index)]", value: element, path: "\(path)[\(index)]")
+            var children: [BackupJSONTreeNode] = []
+            children.reserveCapacity(array.count)
+            for (index, element) in array.enumerated() {
+                children.append(
+                    makeNode(
+                        key: "[\(index)]",
+                        value: element,
+                        path: "\(path)[\(index)]",
+                        depth: depth + 1,
+                        allExpandableIDs: &allExpandableIDs,
+                        defaultExpandedIDs: &defaultExpandedIDs
+                    )
+                )
+            }
+            if !children.isEmpty {
+                allExpandableIDs.insert(path)
+                if depth == 0 {
+                    defaultExpandedIDs.insert(path)
+                }
             }
             return BackupJSONTreeNode(
                 id: path,
                 key: key,
                 kind: .array(count: array.count),
-                copyValue: serializedCopy(value),
                 children: children
             )
         }
         if let string = value as? String {
-            return BackupJSONTreeNode(id: path, key: key, kind: .string(string), copyValue: string, children: [])
+            return BackupJSONTreeNode(id: path, key: key, kind: .string(string), children: [])
         }
         if let number = value as? NSNumber {
             if CFGetTypeID(number) == CFBooleanGetTypeID() {
-                let flag = number.boolValue
-                return BackupJSONTreeNode(id: path, key: key, kind: .bool(flag), copyValue: flag ? "true" : "false", children: [])
+                return BackupJSONTreeNode(id: path, key: key, kind: .bool(number.boolValue), children: [])
             }
-            let text = number.stringValue
-            return BackupJSONTreeNode(id: path, key: key, kind: .number(text), copyValue: text, children: [])
+            return BackupJSONTreeNode(id: path, key: key, kind: .number(number.stringValue), children: [])
         }
-        return BackupJSONTreeNode(id: path, key: key, kind: .null, copyValue: "null", children: [])
+        return BackupJSONTreeNode(id: path, key: key, kind: .null, children: [])
     }
+}
 
-    private static func serializedCopy(_ value: Any) -> String {
-        guard JSONSerialization.isValidJSONObject(value),
-              let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]),
-              let text = String(data: data, encoding: .utf8) else {
-            return String(describing: value)
-        }
-        return text
+@MainActor @Observable
+private final class BackupBrowserFind {
+    private(set) var request = 0
+    @ObservationIgnored lazy var action = BrowserFocusSearchAction { [weak self] in
+        self?.request &+= 1
     }
 }
 
@@ -113,6 +345,7 @@ public struct LocalBackupBrowserView: View {
     public let package: BackupPackageSummary
     public let backupStore: BackupStore?
     public let service: BackupService
+    public let initialCompareMode: Bool?
     public let onBack: (() -> Void)?
 
     @Environment(AccountStore.self) private var accountStore: AccountStore?
@@ -150,19 +383,119 @@ public struct LocalBackupBrowserView: View {
         let attempt: Int
     }
 
+    private struct TreeTaskKey: Equatable, Sendable {
+        let recordID: BackupRecordEntry.ID
+        let prettyJSON: String
+    }
+
+    private struct DiffTaskKey: Equatable, Sendable {
+        let recordID: BackupRecordEntry.ID
+        let baselineJSON: String?
+        let targetJSON: String?
+    }
+
     private struct CollectionGroup: Identifiable, Sendable {
         let nsid: String
         let entries: [BackupRecordDiffEntry]
-        let blobCount: Int
+        let memberIDs: [BackupRecordEntry.ID]
+        let displayRecords: [BackupRecordEntry]
+        let summary: BackupCollectionDeltaSummary
 
         var id: String { nsid }
+        var blobCount: Int { summary.blobCount }
     }
 
     private struct DerivedDiffSnapshot: Sendable {
         let diff: BackupSnapshotDiff
+        let allEntryIDs: [BackupRecordEntry.ID]
         let entriesByID: [BackupRecordEntry.ID: BackupRecordDiffEntry]
         let collectionGroups: [CollectionGroup]
         let filtered: [BackupRecordDiffEntry]
+        let visibleEntryIDs: [BackupRecordEntry.ID]
+    }
+
+    private struct FilteredEntriesResult: Sendable {
+        let filtered: [BackupRecordDiffEntry]
+        let visibleIDs: [BackupRecordEntry.ID]
+    }
+
+    private struct SelectionSnapshot: Equatable, Sendable {
+        let checkedEntries: [BackupRecordDiffEntry]
+        let checkedDisplayRecords: [BackupRecordEntry]
+        let checkedByteSize: Int64
+        let checkedBlobCount: Int
+        let allCollectionsState: BackupSelectionState
+        let visibleHeaderState: BackupSelectionState
+        let collectionStates: [String: BackupSelectionState]
+
+        static let empty = SelectionSnapshot(
+            checkedEntries: [],
+            checkedDisplayRecords: [],
+            checkedByteSize: 0,
+            checkedBlobCount: 0,
+            allCollectionsState: .off,
+            visibleHeaderState: .off,
+            collectionStates: [:]
+        )
+
+        static func compute(
+            diff: BackupSnapshotDiff,
+            collectionGroups: [CollectionGroup],
+            visibleEntryIDs: [BackupRecordEntry.ID],
+            checkedIDs: Set<BackupRecordEntry.ID>
+        ) -> SelectionSnapshot {
+            guard !checkedIDs.isEmpty else {
+                return .empty
+            }
+
+            var checkedEntries: [BackupRecordDiffEntry] = []
+            var checkedDisplayRecords: [BackupRecordEntry] = []
+            let capacity = min(checkedIDs.count, diff.entries.count)
+            checkedEntries.reserveCapacity(capacity)
+            checkedDisplayRecords.reserveCapacity(capacity)
+            var byteSize: Int64 = 0
+            var blobCount = 0
+
+            for entry in diff.entries where checkedIDs.contains(entry.id) {
+                checkedEntries.append(entry)
+                checkedDisplayRecords.append(entry.displayRecord)
+                byteSize += entry.estimatedExportBytes
+                blobCount += entry.referencedBlobs.count
+            }
+
+            let allState: BackupSelectionState
+            if diff.entries.isEmpty || checkedEntries.isEmpty {
+                allState = .off
+            } else if checkedEntries.count == diff.entries.count {
+                allState = .on
+            } else {
+                allState = .mixed
+            }
+
+            let visibleState = BackupSelectionCoordinator.selectionState(
+                for: visibleEntryIDs,
+                checkedIDs: checkedIDs
+            )
+
+            var collectionStates: [String: BackupSelectionState] = [:]
+            collectionStates.reserveCapacity(collectionGroups.count)
+            for group in collectionGroups {
+                collectionStates[group.nsid] = BackupSelectionCoordinator.selectionState(
+                    for: group.memberIDs,
+                    checkedIDs: checkedIDs
+                )
+            }
+
+            return SelectionSnapshot(
+                checkedEntries: checkedEntries,
+                checkedDisplayRecords: checkedDisplayRecords,
+                checkedByteSize: byteSize,
+                checkedBlobCount: blobCount,
+                allCollectionsState: allState,
+                visibleHeaderState: visibleState,
+                collectionStates: collectionStates
+            )
+        }
     }
 
     private enum CollectionFilter: Hashable {
@@ -203,55 +536,137 @@ public struct LocalBackupBrowserView: View {
     // Core snapshot state
     @State private var activePackage: BackupPackageSummary
     @State private var targetRecords: [BackupRecordEntry] = []
-    @State private var baselineRecords: [BackupRecordEntry]? = nil
-    @State private var liveRecords: [BackupRecordEntry]? = nil
+    @State private var baselineRecords: [BackupRecordEntry]?
+    @State private var liveRecords: [BackupRecordEntry]?
     @State private var comparisonState: ComparisonState = .singleSnapshot
     @State private var activeSnapshotDiff: BackupSnapshotDiff = .singleSnapshot([])
+    @State private var allEntryIDs: [BackupRecordEntry.ID] = []
     @State private var entriesByID: [BackupRecordEntry.ID: BackupRecordDiffEntry] = [:]
     @State private var collectionGroups: [CollectionGroup] = []
     @State private var filteredEntries: [BackupRecordDiffEntry] = []
-    @State private var isLoadingRecords: Bool = false
-    @State private var isLoadingLive: Bool = false
-    @State private var liveComparisonError: String? = nil
-    @State private var loadError: String? = nil
-    @State private var reloadAttempt: Int = 0
-    @State private var filterTask: Task<Void, Never>? = nil
+    @State private var visibleEntryIDs: [BackupRecordEntry.ID] = []
+    @State private var selectionSnapshot: SelectionSnapshot = .empty
+    @State private var blobMetadataCache = BackupBlobMetadataCache()
+    @State private var isLoadingRecords = false
+    @State private var isLoadingLive = false
+    @State private var liveComparisonError: String?
+    @State private var loadError: String?
+    @State private var reloadAttempt = 0
+    @State private var filterTask: Task<Void, Never>?
     @State private var filterGeneration: UInt64 = 0
-    @State private var baselineLoadTask: Task<Void, Never>? = nil
-    @State private var liveLoadTask: Task<Void, Never>? = nil
+    @State private var baselineLoadTask: Task<Void, Never>?
+    @State private var liveLoadTask: Task<Void, Never>?
 
     // Filtering, sorting & selection state
     @State private var selectedCollectionFilter: CollectionFilter = .all
     @State private var diffFilter: BackupDiffFilter = .all
-    @State private var searchText: String = ""
+    @State private var searchText = ""
+    @State private var find = BackupBrowserFind()
+    @FocusState private var isSearchFocused: Bool
     @State private var sortColumn: SortColumn = .collection
-    @State private var sortAscending: Bool = true
+    @State private var sortAscending = true
     @State private var checkedRecordIDs: Set<BackupRecordEntry.ID> = []
-    @State private var focusedRecordID: BackupRecordEntry.ID? = nil
-    @State private var hoveredRecordID: BackupRecordEntry.ID? = nil
+    @State private var focusedRecordID: BackupRecordEntry.ID?
 
     // Inspector & chrome state
     @State private var inspectorMode: InspectorMode = .tree
     @State private var expandedJSONNodes = Set<String>()
-    @State private var showingMetadataPopover: Bool = false
-    @State private var verificationReport: BackupVerificationReport? = nil
-    @State private var isVerifying: Bool = false
-    @State private var verificationError: String? = nil
-    @State private var transientStatusText: String? = nil
-    @State private var exportError: String? = nil
+    @State private var preparedJSONTree: PreparedBackupJSONTree?
+    @State private var preparedTreeKey: TreeTaskKey?
+    @State private var isPreparingJSONTree = false
+    @State private var preparedDiffLines: [BackupJSONDiffLine] = []
+    @State private var preparedDiffCounts = BackupJSONDiffCounts(added: 0, modified: 0, removed: 0, context: 0)
+    @State private var preparedDiffKey: DiffTaskKey?
+    @State private var isPreparingDiff = false
+    @State private var showingMetadataPopover = false
+    @State private var verificationReport: BackupVerificationReport?
+    @State private var isVerifying = false
+    @State private var verificationError: String?
+    @State private var transientStatusText: String?
+    @State private var transientStatusTask: Task<Void, Never>?
+    @State private var exportError: String?
+
+    #if DEBUG
+    private let previewTimelineOverride: [BackupPackageSummary]?
+    private let skipInitialLoadForPreview: Bool
+    #endif
 
     public init(
         package: BackupPackageSummary,
         backupStore: BackupStore? = nil,
         service: BackupService = BackupService(),
+        initialCompareMode: Bool? = nil,
         onBack: (() -> Void)? = nil
     ) {
         self.package = package
         self.backupStore = backupStore
         self.service = service
+        self.initialCompareMode = initialCompareMode
         self.onBack = onBack
         self._activePackage = State(initialValue: package)
+        #if DEBUG
+        self.previewTimelineOverride = nil
+        self.skipInitialLoadForPreview = false
+        #endif
     }
+
+    #if DEBUG
+    init(
+        previewTargetPackage: BackupPackageSummary,
+        previewBaselinePackage: BackupPackageSummary,
+        baselineRecords: [BackupRecordEntry],
+        targetRecords: [BackupRecordEntry],
+        focusedID: BackupRecordEntry.ID? = nil
+    ) {
+        self.package = previewTargetPackage
+        self.backupStore = nil
+        self.service = BackupService()
+        self.initialCompareMode = true
+        self.onBack = {}
+        self.previewTimelineOverride = [previewBaselinePackage, previewTargetPackage]
+        self.skipInitialLoadForPreview = true
+
+        let diff = BackupSnapshotDiff.compute(baseline: baselineRecords, target: targetRecords)
+        let derived = Self.buildDerivedDiffSnapshot(
+            diff: diff,
+            collection: nil,
+            deltaFilter: .changed,
+            query: "",
+            sortColumn: .collection,
+            sortAscending: true
+        )
+        let initialFocusID = focusedID ?? derived.filtered.first?.id
+        _activePackage = State(initialValue: previewTargetPackage)
+        _targetRecords = State(initialValue: targetRecords)
+        _baselineRecords = State(initialValue: baselineRecords)
+        _comparisonState = State(initialValue: .localSnapshot(baselineID: previewBaselinePackage.id))
+        _diffFilter = State(initialValue: .changed)
+        _inspectorMode = State(initialValue: .diff)
+        _activeSnapshotDiff = State(initialValue: derived.diff)
+        _allEntryIDs = State(initialValue: derived.allEntryIDs)
+        _entriesByID = State(initialValue: derived.entriesByID)
+        _collectionGroups = State(initialValue: derived.collectionGroups)
+        _filteredEntries = State(initialValue: derived.filtered)
+        _visibleEntryIDs = State(initialValue: derived.visibleEntryIDs)
+        _selectionSnapshot = State(initialValue: .empty)
+        _focusedRecordID = State(initialValue: initialFocusID)
+        if let initialFocusID, let entry = derived.entriesByID[initialFocusID] {
+            let lines = BackupJSONDiffEngine.unifiedDiff(
+                baselineJSON: entry.baselineRecord?.prettyJSON,
+                targetJSON: entry.targetRecord?.prettyJSON
+            )
+            let counts = BackupJSONDiffEngine.counts(in: lines)
+            let diffKey = DiffTaskKey(
+                recordID: entry.id,
+                baselineJSON: entry.baselineRecord?.prettyJSON,
+                targetJSON: entry.targetRecord?.prettyJSON
+            )
+            _preparedDiffLines = State(initialValue: lines)
+            _preparedDiffCounts = State(initialValue: counts)
+            _preparedDiffKey = State(initialValue: diffKey)
+        }
+    }
+    #endif
 
     nonisolated public static func filterRecords(
         _ records: [BackupRecordEntry],
@@ -354,10 +769,23 @@ public struct LocalBackupBrowserView: View {
         from diff: BackupSnapshotDiff
     ) -> [CollectionGroup] {
         let grouped = Dictionary(grouping: diff.entries, by: \.collection)
-        return grouped.keys.sorted().map { nsid in
-            let entries = grouped[nsid] ?? []
-            let blobCount = entries.reduce(0) { $0 + $1.referencedBlobs.count }
-            return CollectionGroup(nsid: nsid, entries: entries, blobCount: blobCount)
+        return diff.collectionSummaries.map { summary in
+            let entries = grouped[summary.nsid] ?? []
+            var memberIDs: [BackupRecordEntry.ID] = []
+            memberIDs.reserveCapacity(entries.count)
+            var displayRecords: [BackupRecordEntry] = []
+            displayRecords.reserveCapacity(entries.count)
+            for entry in entries {
+                memberIDs.append(entry.id)
+                displayRecords.append(entry.displayRecord)
+            }
+            return CollectionGroup(
+                nsid: summary.nsid,
+                entries: entries,
+                memberIDs: memberIDs,
+                displayRecords: displayRecords,
+                summary: summary
+            )
         }
     }
 
@@ -413,28 +841,52 @@ public struct LocalBackupBrowserView: View {
         sortColumn: SortColumn,
         sortAscending: Bool
     ) -> DerivedDiffSnapshot {
-        DerivedDiffSnapshot(
+        let filtered = filterAndSortDiffEntries(
+            diff,
+            collection: collection,
+            deltaFilter: deltaFilter,
+            query: query,
+            sortColumn: sortColumn,
+            sortAscending: sortAscending
+        )
+        return DerivedDiffSnapshot(
             diff: diff,
+            allEntryIDs: diff.entries.map(\.id),
             entriesByID: buildEntriesByID(from: diff),
             collectionGroups: buildCollectionGroups(from: diff),
-            filtered: filterAndSortDiffEntries(
-                diff,
-                collection: collection,
-                deltaFilter: deltaFilter,
-                query: query,
-                sortColumn: sortColumn,
-                sortAscending: sortAscending
-            )
+            filtered: filtered,
+            visibleEntryIDs: filtered.map(\.id)
         )
     }
 
     // MARK: - Derived Data
 
     private var timelinePackages: [BackupPackageSummary] {
+        #if DEBUG
+        if let previewTimelineOverride {
+            return previewTimelineOverride
+        }
+        #endif
         if let backupStore {
             return backupStore.timelinePackages(matching: activePackage)
         }
         return [activePackage]
+    }
+
+    private var comparisonPairLabel: String {
+        let targetDate = activePackage.manifest.createdAt.formatted(.dateTime.month(.abbreviated).day())
+        switch comparisonState {
+        case .singleSnapshot:
+            return "\(targetDate) Snapshot"
+        case .localSnapshot(let baselineID):
+            if let baseline = timelinePackages.first(where: { $0.id == baselineID }) {
+                let baseDate = baseline.manifest.createdAt.formatted(.dateTime.month(.abbreviated).day())
+                return "\(baseDate) (A) → \(targetDate) (B)"
+            }
+            return "Baseline (A) → \(targetDate) (B)"
+        case .liveRemote:
+            return "\(targetDate) (A) → \(liveAnchorTitle) (B)"
+        }
     }
 
     private var isComparing: Bool {
@@ -446,16 +898,27 @@ public struct LocalBackupBrowserView: View {
         return entriesByID[focusedRecordID]
     }
 
-    private var checkedEntries: [BackupRecordDiffEntry] {
-        activeSnapshotDiff.entries.filter { checkedRecordIDs.contains($0.id) }
+    private func refreshSelectionSnapshot() {
+        selectionSnapshot = SelectionSnapshot.compute(
+            diff: activeSnapshotDiff,
+            collectionGroups: collectionGroups,
+            visibleEntryIDs: visibleEntryIDs,
+            checkedIDs: checkedRecordIDs
+        )
     }
 
-    private var checkedByteSize: Int64 {
-        checkedEntries.reduce(0) { $0 + $1.estimatedExportBytes }
+    private var activeTreeTaskKey: TreeTaskKey? {
+        guard inspectorMode == .tree, let entry = focusedEntry else { return nil }
+        return TreeTaskKey(recordID: entry.id, prettyJSON: entry.prettyJSON)
     }
 
-    private var checkedBlobCount: Int {
-        checkedEntries.reduce(0) { $0 + $1.referencedBlobs.count }
+    private var activeDiffTaskKey: DiffTaskKey? {
+        guard inspectorMode == .diff, isComparing, let entry = focusedEntry else { return nil }
+        return DiffTaskKey(
+            recordID: entry.id,
+            baselineJSON: entry.baselineRecord?.prettyJSON,
+            targetJSON: entry.targetRecord?.prettyJSON
+        )
     }
 
     private var activeVerificationReport: BackupVerificationReport? {
@@ -487,6 +950,10 @@ public struct LocalBackupBrowserView: View {
             metadataHeaderStrip
             Divider()
             timelineScrubberBar
+            if isComparing {
+                Divider()
+                diffSummaryStrip
+            }
             Divider()
 
             if let loadError {
@@ -502,13 +969,13 @@ public struct LocalBackupBrowserView: View {
             } else {
                 HSplitView {
                     collectionsSidebar
-                        .frame(minWidth: 185, idealWidth: 210, maxWidth: 280, maxHeight: .infinity)
+                        .frame(minWidth: 195, idealWidth: 230, maxWidth: 280, maxHeight: .infinity)
 
                     recordsTablePane
-                        .frame(minWidth: 320, maxWidth: .infinity, maxHeight: .infinity)
+                        .frame(minWidth: 420, idealWidth: 590, maxWidth: .infinity, maxHeight: .infinity)
 
                     inspectorPane
-                        .frame(minWidth: 300, idealWidth: 350, maxWidth: 500, maxHeight: .infinity)
+                        .frame(minWidth: 290, idealWidth: 345, maxWidth: 500, maxHeight: .infinity)
                 }
             }
 
@@ -516,7 +983,13 @@ public struct LocalBackupBrowserView: View {
             bottomStatusBar
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(DriveTheme.workspaceCanvas)
+        .focusedSceneValue(\.browserFocusSearchAction, find.action)
+        .onChange(of: find.request) { isSearchFocused = true }
         .task(id: LoadRequest(packageID: package.id, attempt: reloadAttempt)) {
+            #if DEBUG
+            if skipInitialLoadForPreview { return }
+            #endif
             await initializeSnapshotView(for: package)
         }
         .onChange(of: selectedCollectionFilter) { _, _ in
@@ -534,13 +1007,52 @@ public struct LocalBackupBrowserView: View {
         .onChange(of: sortAscending) { _, _ in
             scheduleFilterUpdate(debounced: false)
         }
-        .onChange(of: focusedRecordID) { _, newID in
-            if let newID, let entry = entriesByID[newID] {
-                let parsed = BackupJSONTreeNode.parse(jsonString: entry.prettyJSON)
-                expandedJSONNodes = Set(parsed.filter(\.isContainer).map(\.id))
+        .onChange(of: checkedRecordIDs) { _, _ in
+            refreshSelectionSnapshot()
+        }
+        .task(id: activeTreeTaskKey) {
+            guard let key = activeTreeTaskKey else {
+                isPreparingJSONTree = false
+                return
             }
+            if preparedTreeKey == key {
+                isPreparingJSONTree = false
+                return
+            }
+            isPreparingJSONTree = true
+            let prepared = await PreparedBackupJSONTree.prepare(jsonString: key.prettyJSON)
+            guard !Task.isCancelled, activeTreeTaskKey == key else { return }
+            preparedJSONTree = prepared
+            preparedTreeKey = key
+            expandedJSONNodes = prepared.defaultExpandedIDs
+            isPreparingJSONTree = false
+        }
+        .task(id: activeDiffTaskKey) {
+            guard let key = activeDiffTaskKey else {
+                isPreparingDiff = false
+                return
+            }
+            if preparedDiffKey == key {
+                isPreparingDiff = false
+                return
+            }
+            isPreparingDiff = true
+            let result = (try? await Self.runOffMainActor { () -> ([BackupJSONDiffLine], BackupJSONDiffCounts) in
+                let lines = BackupJSONDiffEngine.unifiedDiff(
+                    baselineJSON: key.baselineJSON,
+                    targetJSON: key.targetJSON
+                )
+                return (lines, BackupJSONDiffEngine.counts(in: lines))
+            }) ?? ([], BackupJSONDiffCounts(added: 0, modified: 0, removed: 0, context: 0))
+            guard !Task.isCancelled, activeDiffTaskKey == key else { return }
+            preparedDiffLines = result.0
+            preparedDiffCounts = result.1
+            preparedDiffKey = key
+            isPreparingDiff = false
         }
         .onDisappear {
+            transientStatusTask?.cancel()
+            transientStatusTask = nil
             filterTask?.cancel()
             filterTask = nil
             baselineLoadTask?.cancel()
@@ -615,23 +1127,29 @@ public struct LocalBackupBrowserView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
                 TextField("Search records, CIDs…", text: $searchText)
                     .textFieldStyle(.plain)
                     .font(.callout)
-                if !searchText.isEmpty {
-                    Button {
+                    .focused($isSearchFocused)
+                    .onExitCommand {
                         searchText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
+                        isSearchFocused = false
                     }
+                if !searchText.isEmpty {
+                    Button("Clear Search", systemImage: "xmark.circle.fill") {
+                        searchText = ""
+                    }
+                    .labelStyle(.iconOnly)
                     .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
             .frame(minWidth: 160, idealWidth: 215, maxWidth: 260)
-            .background(.quaternary.opacity(0.65), in: Capsule())
+            .background(DriveTheme.elevatedControlFill, in: Capsule())
+            .overlay(Capsule().strokeBorder(isSearchFocused ? DriveTheme.systemAccent : .clear, lineWidth: 2))
 
             // Primary selective export button
             Button {
@@ -707,10 +1225,21 @@ public struct LocalBackupBrowserView: View {
     // MARK: - Hairline Metadata Header Strip (Replaces GroupBox)
 
     private var metadataHeaderStrip: some View {
-        HStack(spacing: 12) {
-            Text(activePackage.manifest.originLabel)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.secondary)
+        let formatBadge = activePackage.manifest.isSpaceBackup ? "STAR" : "CAR"
+        let shortSHA = String(activePackage.manifest.carSHA256.prefix(10))
+
+        return HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Text(formatBadge)
+                    .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 4))
+                Text(activePackage.manifest.originLabel)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+            }
 
             verticalHairline
 
@@ -728,8 +1257,26 @@ public struct LocalBackupBrowserView: View {
                 Text("Archive")
                     .foregroundStyle(.secondary)
                 Text(ByteCountFormatter.string(fromByteCount: activePackage.manifest.carByteCount, countStyle: .file))
+                    .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.primary)
                     .monospacedDigit()
+            }
+
+            if !shortSHA.isEmpty {
+                verticalHairline
+                Button {
+                    copyToPasteboard(activePackage.manifest.carSHA256, label: "Copied SHA-256")
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("SHA-256")
+                            .foregroundStyle(.secondary)
+                        Text("\(shortSHA)…")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("Click to copy full SHA-256: \(activePackage.manifest.carSHA256)")
             }
 
             if let handle = activePackage.manifest.handle, !handle.isEmpty {
@@ -755,7 +1302,57 @@ public struct LocalBackupBrowserView: View {
         .font(.caption)
         .padding(.horizontal, 16)
         .frame(height: 30)
-        .background(Color.secondary.opacity(0.05))
+        .background(DriveTheme.subtleSurfaceFill)
+    }
+
+    private var diffSummaryStrip: some View {
+        let diff = activeSnapshotDiff
+        let changedCols = diff.changedCollectionCount
+        return HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.left.arrow.right")
+                    .font(.caption2)
+                    .foregroundStyle(DriveTheme.systemAccent)
+                Text(comparisonPairLabel)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+            }
+
+            verticalHairline
+
+            HStack(spacing: 8) {
+                diffCountPill(prefix: "+", count: diff.addedCount, label: "added", tint: DriveTheme.encryptedGreen)
+                diffCountPill(prefix: "~", count: diff.modifiedCount, label: "modified", tint: DriveTheme.conflictAmber)
+                diffCountPill(prefix: "-", count: diff.removedCount, label: "removed", tint: DriveTheme.destructiveRed)
+            }
+
+            verticalHairline
+
+            Text("\(changedCols) \(changedCols == 1 ? "collection" : "collections") changed")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+
+            Spacer(minLength: 8)
+
+            Button("Single Snapshot") {
+                resetToSingleSnapshot()
+            }
+            .buttonStyle(.borderless)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(DriveTheme.systemAccent)
+            .help("Exit snapshot comparison and inspect this snapshot alone")
+        }
+        .padding(.horizontal, 16)
+        .frame(height: 30)
+        .background(DriveTheme.selectionFill.opacity(0.45))
+    }
+
+    private func diffCountPill(prefix: String, count: Int, label: String, tint: Color) -> some View {
+        Text("\(prefix)\(count) \(label)")
+            .font(.system(.caption, design: .monospaced).weight(count > 0 ? .semibold : .regular))
+            .foregroundStyle(count > 0 ? tint : .secondary)
+            .monospacedDigit()
     }
 
     private var verticalHairline: some View {
@@ -928,6 +1525,7 @@ public struct LocalBackupBrowserView: View {
                     .frame(maxWidth: .infinity)
 
                 deltaFilterControl
+                    .fixedSize()
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
@@ -1162,13 +1760,12 @@ public struct LocalBackupBrowserView: View {
     }
 
     private var allCollectionsSidebarRow: some View {
-        let allIDs = activeSnapshotDiff.entries.map(\.id)
-        let state = BackupSelectionCoordinator.selectionState(for: allIDs, checkedIDs: checkedRecordIDs)
+        let state = selectionSnapshot.allCollectionsState
         let isSelected = selectedCollectionFilter == .all
 
         return HStack(spacing: 7) {
             Button {
-                BackupSelectionCoordinator.toggleGroup(memberIDs: allIDs, in: &checkedRecordIDs)
+                BackupSelectionCoordinator.toggleGroup(memberIDs: allEntryIDs, in: &checkedRecordIDs)
             } label: {
                 Image(systemName: state.systemImageName)
                     .foregroundStyle(state == .off ? Color.secondary : Color.accentColor)
@@ -1207,14 +1804,12 @@ public struct LocalBackupBrowserView: View {
     private func collectionSidebarRow(
         _ group: CollectionGroup
     ) -> some View {
-        let memberIDs = group.entries.map(\.id)
-        let state = BackupSelectionCoordinator.selectionState(for: memberIDs, checkedIDs: checkedRecordIDs)
+        let state = selectionSnapshot.collectionStates[group.nsid] ?? .off
         let isSelected = selectedCollectionFilter == .collection(group.nsid)
-        let dragRecords = group.entries.map(\.displayRecord)
 
         return HStack(spacing: 7) {
             Button {
-                BackupSelectionCoordinator.toggleGroup(memberIDs: memberIDs, in: &checkedRecordIDs)
+                BackupSelectionCoordinator.toggleGroup(memberIDs: group.memberIDs, in: &checkedRecordIDs)
             } label: {
                 Image(systemName: state.systemImageName)
                     .foregroundStyle(state == .off ? Color.secondary : Color.accentColor)
@@ -1235,7 +1830,24 @@ public struct LocalBackupBrowserView: View {
 
             Spacer(minLength: 4)
 
-            if group.blobCount > 0 {
+            if isComparing && group.summary.hasChanges {
+                HStack(spacing: 3) {
+                    if group.summary.addedCount > 0 {
+                        Text("+\(group.summary.addedCount)")
+                            .foregroundStyle(DriveTheme.encryptedGreen)
+                    }
+                    if group.summary.modifiedCount > 0 {
+                        Text("~\(group.summary.modifiedCount)")
+                            .foregroundStyle(DriveTheme.conflictAmber)
+                    }
+                    if group.summary.removedCount > 0 {
+                        Text("-\(group.summary.removedCount)")
+                            .foregroundStyle(DriveTheme.destructiveRed)
+                    }
+                }
+                .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                .monospacedDigit()
+            } else if group.blobCount > 0 {
                 HStack(spacing: 2) {
                     Image(systemName: "paperclip")
                         .font(.caption2)
@@ -1264,8 +1876,8 @@ public struct LocalBackupBrowserView: View {
                 ? .all
                 : .collection(group.nsid)
         }
-        .draggable(BackupRecordDragItem(records: dragRecords, suggestedName: group.nsid)) {
-            Label("\(group.nsid) (\(dragRecords.count))", systemImage: "folder.fill")
+        .draggable(BackupRecordDragItem(records: group.displayRecords, suggestedName: group.nsid)) {
+            Label("\(group.nsid) (\(group.displayRecords.count))", systemImage: "folder.fill")
                 .font(.caption)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
@@ -1305,9 +1917,35 @@ public struct LocalBackupBrowserView: View {
                     recordsTableHeader
                     Divider()
                     ScrollView {
+                        let checkedDisplayRecords = selectionSnapshot.checkedDisplayRecords
                         LazyVStack(spacing: 0) {
                             ForEach(filteredEntries) { entry in
-                                recordRow(entry)
+                                let isChecked = checkedRecordIDs.contains(entry.id)
+                                BackupRecordRowView(
+                                    entry: entry,
+                                    isChecked: isChecked,
+                                    isFocused: focusedRecordID == entry.id,
+                                    isComparing: isComparing,
+                                    checkedRecordCount: checkedDisplayRecords.count,
+                                    makeDragItem: {
+                                        let dragRecords: [BackupRecordEntry] = isChecked && checkedDisplayRecords.count > 1
+                                            ? checkedDisplayRecords
+                                            : [entry.displayRecord]
+                                        return BackupRecordDragItem(records: dragRecords)
+                                    },
+                                    onToggleCheck: {
+                                        BackupSelectionCoordinator.toggleRecord(entry.id, in: &checkedRecordIDs)
+                                    },
+                                    onFocus: {
+                                        focusedRecordID = entry.id
+                                    },
+                                    onExportSingle: {
+                                        exportRecords([entry.displayRecord])
+                                    },
+                                    onCopy: { value, label in
+                                        copyToPasteboard(value, label: label)
+                                    }
+                                )
                                 Divider()
                                     .opacity(0.45)
                             }
@@ -1319,39 +1957,38 @@ public struct LocalBackupBrowserView: View {
     }
 
     private var recordsTableHeader: some View {
-        let visibleIDs = filteredEntries.map(\.id)
-        let headerState = BackupSelectionCoordinator.selectionState(for: visibleIDs, checkedIDs: checkedRecordIDs)
+        let headerState = selectionSnapshot.visibleHeaderState
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: 6) {
             Button {
-                BackupSelectionCoordinator.toggleGroup(memberIDs: visibleIDs, in: &checkedRecordIDs)
+                BackupSelectionCoordinator.toggleGroup(memberIDs: visibleEntryIDs, in: &checkedRecordIDs)
             } label: {
                 Image(systemName: headerState.systemImageName)
                     .foregroundStyle(headerState == .off ? Color.secondary : Color.accentColor)
                     .font(.callout)
             }
             .buttonStyle(.plain)
-            .frame(width: 20)
+            .frame(width: 18)
             .help(headerState == .on ? "Deselect visible records" : "Select all visible records")
 
             // Spacer for hover drag handle column
-            Color.clear.frame(width: 14, height: 1)
+            Color.clear.frame(width: 10, height: 1)
 
             sortableHeaderButton("Collection", column: .collection)
-                .frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
+                .frame(minWidth: 110, maxWidth: .infinity, alignment: .leading)
 
             sortableHeaderButton("Record Key", column: .rkey)
-                .frame(width: 128, alignment: .leading)
+                .frame(minWidth: 74, idealWidth: 96, maxWidth: 112, alignment: .leading)
 
             sortableHeaderButton("CID", column: .cid)
-                .frame(minWidth: 110, maxWidth: 155, alignment: .leading)
+                .frame(minWidth: 88, idealWidth: 108, maxWidth: 132, alignment: .leading)
 
             if isComparing {
                 sortableHeaderButton("Delta", column: .delta, alignment: .trailing)
-                    .frame(width: 72, alignment: .trailing)
+                    .frame(width: 68, alignment: .trailing)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(Color.secondary.opacity(0.05))
     }
@@ -1382,124 +2019,6 @@ public struct LocalBackupBrowserView: View {
             }
         }
         .buttonStyle(.plain)
-    }
-
-    private func recordRow(_ entry: BackupRecordDiffEntry) -> some View {
-        let isChecked = checkedRecordIDs.contains(entry.id)
-        let isFocused = focusedRecordID == entry.id
-        let isHovered = hoveredRecordID == entry.id
-        let dragRecords: [BackupRecordEntry] = isChecked && checkedEntries.count > 1
-            ? checkedEntries.map(\.displayRecord)
-            : [entry.displayRecord]
-
-        return HStack(spacing: 8) {
-            Button {
-                BackupSelectionCoordinator.toggleRecord(entry.id, in: &checkedRecordIDs)
-            } label: {
-                Image(systemName: isChecked ? "checkmark.square.fill" : "square")
-                    .foregroundStyle(isChecked ? Color.accentColor : Color.secondary)
-                    .font(.callout)
-            }
-            .buttonStyle(.plain)
-            .frame(width: 20)
-
-            Image(systemName: "line.3.horizontal")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .opacity(isHovered || isFocused ? 0.9 : 0.0)
-                .frame(width: 14)
-
-            HStack(spacing: 5) {
-                Text(entry.collection)
-                    .font(.system(.callout, design: .monospaced))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                if !entry.referencedBlobs.isEmpty {
-                    HStack(spacing: 2) {
-                        Image(systemName: "paperclip")
-                            .font(.caption2)
-                        Text("\(entry.referencedBlobs.count)")
-                            .font(.caption2)
-                            .monospacedDigit()
-                    }
-                    .foregroundStyle(.secondary)
-                    .help("\(entry.referencedBlobs.count) referenced \(entry.referencedBlobs.count == 1 ? "blob" : "blobs")")
-                }
-            }
-            .frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
-
-            Text(entry.rkey)
-                .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(width: 128, alignment: .leading)
-
-            Text(truncatedCID(entry.cid))
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .frame(minWidth: 110, maxWidth: 155, alignment: .leading)
-
-            if isComparing {
-                Text(entry.status.rawValue)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(deltaColor(for: entry.status))
-                    .frame(width: 72, alignment: .trailing)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(
-            isFocused
-                ? Color.accentColor.opacity(0.18)
-                : (isHovered ? Color.secondary.opacity(0.08) : Color.clear)
-        )
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            if hovering {
-                hoveredRecordID = entry.id
-            } else if hoveredRecordID == entry.id {
-                hoveredRecordID = nil
-            }
-        }
-        .onTapGesture {
-            focusedRecordID = entry.id
-        }
-        .draggable(BackupRecordDragItem(records: dragRecords)) {
-            Label(
-                dragRecords.count == 1 ? "\(entry.rkey).json" : "\(dragRecords.count) records",
-                systemImage: dragRecords.count == 1 ? "doc.text" : "folder.fill"
-            )
-            .font(.caption)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-        }
-        .contextMenu {
-            Button(isChecked ? "Deselect Record" : "Select Record for Export") {
-                BackupSelectionCoordinator.toggleRecord(entry.id, in: &checkedRecordIDs)
-            }
-
-            Button("Export Record…") {
-                exportRecords([entry.displayRecord])
-            }
-
-            Divider()
-
-            Button("Copy Record Path") {
-                copyToPasteboard(entry.id, label: "Copied path")
-            }
-
-            Button("Copy CID") {
-                copyToPasteboard(entry.cid, label: "Copied CID")
-            }
-
-            Button("Copy JSON") {
-                copyToPasteboard(entry.prettyJSON, label: "Copied JSON")
-            }
-        }
     }
 
     // MARK: - Right Inspector Pane
@@ -1583,30 +2102,101 @@ public struct LocalBackupBrowserView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            let lines = BackupJSONDiffEngine.unifiedDiff(
+            let expectedKey = DiffTaskKey(
+                recordID: entry.id,
                 baselineJSON: entry.baselineRecord?.prettyJSON,
                 targetJSON: entry.targetRecord?.prettyJSON
             )
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 1) {
-                    ForEach(lines) { line in
-                        Text(line.text)
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(diffLineForeground(line.kind))
-                            .textSelection(.enabled)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 2)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(diffLineBackground(line.kind))
+            let isMatch = preparedDiffKey == expectedKey
+            let lines = isMatch ? preparedDiffLines : []
+            let lineCounts = isMatch
+                ? preparedDiffCounts
+                : BackupJSONDiffCounts(added: 0, modified: 0, removed: 0, context: 0)
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(spacing: 8) {
+                    Text(entry.status.rawValue)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(deltaColor(for: entry.status))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(deltaColor(for: entry.status).opacity(0.14), in: Capsule())
+
+                    if !isMatch && isPreparingDiff {
+                        Text("Computing diff…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if lineCounts.totalChanges > 0 {
+                        HStack(spacing: 6) {
+                            if lineCounts.added > 0 {
+                                Text("+\(lineCounts.added)").foregroundStyle(DriveTheme.encryptedGreen)
+                            }
+                            if lineCounts.modified > 0 {
+                                Text("~\(lineCounts.modified)").foregroundStyle(DriveTheme.conflictAmber)
+                            }
+                            if lineCounts.removed > 0 {
+                                Text("-\(lineCounts.removed)").foregroundStyle(DriveTheme.destructiveRed)
+                            }
+                        }
+                        .font(.system(.caption2, design: .monospaced).weight(.semibold))
+                        .monospacedDigit()
+                    } else if isMatch {
+                        Text("No field changes")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer()
+
+                    Button {
+                        let diffText = lines.map(\.text).joined(separator: "\n")
+                        copyToPasteboard(diffText, label: "Copied diff")
+                    } label: {
+                        Label("Copy Diff", systemImage: "doc.on.doc")
+                            .font(.caption2)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(lines.isEmpty)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+
+                Divider()
+
+                if !isMatch && isPreparingDiff {
+                    VStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Computing diff…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 1) {
+                            ForEach(lines) { line in
+                                Text(line.text)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(diffLineForeground(line.kind))
+                                    .textSelection(.enabled)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(diffLineBackground(line.kind))
+                            }
+                        }
+                        .padding(.vertical, 8)
                     }
                 }
-                .padding(.vertical, 8)
             }
         }
     }
 
     private func treeInspectorContent(_ entry: BackupRecordDiffEntry) -> some View {
-        let parsedNodes = BackupJSONTreeNode.parse(jsonString: entry.prettyJSON)
+        let expectedKey = TreeTaskKey(recordID: entry.id, prettyJSON: entry.prettyJSON)
+        let activeTree = preparedTreeKey == expectedKey ? preparedJSONTree : nil
+        let visibleRows = activeTree?.flattenedVisibleRows(expanded: expandedJSONNodes) ?? []
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -1618,9 +2208,9 @@ public struct LocalBackupBrowserView: View {
 
                 Spacer()
 
-                if !parsedNodes.isEmpty {
+                if let activeTree, !activeTree.allExpandableIDs.isEmpty {
                     Button("Expand All") {
-                        expandedJSONNodes = BackupJSONTreeNode.allExpandableIDs(in: parsedNodes)
+                        expandedJSONNodes = activeTree.allExpandableIDs
                     }
                     .buttonStyle(.borderless)
                     .font(.caption2)
@@ -1646,14 +2236,37 @@ public struct LocalBackupBrowserView: View {
 
             Divider()
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(parsedNodes) { node in
-                        jsonTreeNodeView(node, depth: 0)
-                    }
+            if preparedTreeKey != expectedKey && isPreparingJSONTree {
+                VStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Parsing JSON…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(visibleRows) { row in
+                            BackupJSONTreeRowView(
+                                row: row,
+                                onToggle: {
+                                    if expandedJSONNodes.contains(row.id) {
+                                        expandedJSONNodes.remove(row.id)
+                                    } else {
+                                        expandedJSONNodes.insert(row.id)
+                                    }
+                                },
+                                onCopy: {
+                                    copyToPasteboard(row.node.copyValue, label: "Copied value")
+                                }
+                            )
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
     }
@@ -1726,9 +2339,8 @@ public struct LocalBackupBrowserView: View {
     }
 
     private func inspectorDragFooter(for entry: BackupRecordDiffEntry) -> some View {
-        let dragRecords: [BackupRecordEntry] = checkedEntries.isEmpty
-            ? [entry.displayRecord]
-            : checkedEntries.map(\.displayRecord)
+        let checkedDisplayRecords = selectionSnapshot.checkedDisplayRecords
+        let dragCount = checkedDisplayRecords.isEmpty ? 1 : checkedDisplayRecords.count
 
         return HStack {
             HStack(spacing: 6) {
@@ -1738,17 +2350,21 @@ public struct LocalBackupBrowserView: View {
                     .font(.caption)
             }
             .foregroundStyle(.secondary)
-            .draggable(BackupRecordDragItem(records: dragRecords)) {
+            .draggable(
+                BackupRecordDragItem(
+                    records: checkedDisplayRecords.isEmpty ? [entry.displayRecord] : checkedDisplayRecords
+                )
+            ) {
                 Label(
-                    dragRecords.count == 1 ? "\(entry.rkey).json" : "\(dragRecords.count) records",
-                    systemImage: dragRecords.count == 1 ? "doc.text" : "folder.fill"
+                    dragCount == 1 ? "\(entry.rkey).json" : "\(dragCount) records",
+                    systemImage: dragCount == 1 ? "doc.text" : "folder.fill"
                 )
                 .font(.caption)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
             }
             .onTapGesture {
-                exportRecords(dragRecords)
+                exportRecords(checkedDisplayRecords.isEmpty ? [entry.displayRecord] : checkedDisplayRecords)
             }
 
             Spacer()
@@ -1762,107 +2378,12 @@ public struct LocalBackupBrowserView: View {
         .padding(.vertical, 8)
     }
 
-    // MARK: - JSON Tree Node Rendering
-
-    private func jsonTreeNodeView(_ node: BackupJSONTreeNode, depth: Int) -> AnyView {
-        let isExpanded = expandedJSONNodes.contains(node.id)
-
-        return AnyView(
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if depth > 0 {
-                        Color.clear.frame(width: CGFloat(depth) * 14, height: 1)
-                    }
-
-                    if node.isContainer {
-                        Button {
-                            if isExpanded {
-                                expandedJSONNodes.remove(node.id)
-                            } else {
-                                expandedJSONNodes.insert(node.id)
-                            }
-                        } label: {
-                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 10)
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        Color.clear.frame(width: 10, height: 1)
-                    }
-
-                    if let key = node.key {
-                        Text(key)
-                            .font(.system(.caption, design: .monospaced).weight(.medium))
-                            .foregroundStyle(.cyan)
-                        Text(":")
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                    }
-
-                    jsonValueLabel(node.kind)
-                        .textSelection(.enabled)
-
-                    Spacer(minLength: 4)
-
-                    Button {
-                        copyToPasteboard(node.copyValue, label: "Copied value")
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Copy node value")
-                }
-                .padding(.vertical, 2)
-
-                if node.isContainer && isExpanded {
-                    ForEach(node.children) { child in
-                        jsonTreeNodeView(child, depth: depth + 1)
-                    }
-                }
-            }
-        )
-    }
-
-    @ViewBuilder
-    private func jsonValueLabel(_ kind: BackupJSONTreeNode.ValueKind) -> some View {
-        switch kind {
-        case .object(let count):
-            Text("{\(count) \(count == 1 ? "key" : "keys")}")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-        case .array(let count):
-            Text("[\(count) \(count == 1 ? "item" : "items")]")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-        case .string(let text):
-            Text("\"\(text)\"")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.primary)
-                .lineLimit(3)
-        case .number(let num):
-            Text(num)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.indigo)
-        case .bool(let flag):
-            Text(flag ? "true" : "false")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.orange)
-        case .null:
-            Text("null")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.tertiary)
-        }
-    }
-
     // MARK: - Pinned Bottom Hairline Status Bar
 
     private var bottomStatusBar: some View {
         let diff = activeSnapshotDiff
-        let sizeText = ByteCountFormatter.string(fromByteCount: checkedByteSize, countStyle: .file)
+        let sizeText = ByteCountFormatter.string(fromByteCount: selectionSnapshot.checkedByteSize, countStyle: .file)
+        let blobCount = selectionSnapshot.checkedBlobCount
 
         return HStack(spacing: 12) {
             HStack(spacing: 6) {
@@ -1875,8 +2396,8 @@ public struct LocalBackupBrowserView: View {
                     .foregroundStyle(.tertiary)
                 if checkedRecordIDs.isEmpty {
                     Text("0 selected")
-                } else if checkedBlobCount > 0 {
-                    Text("\(checkedRecordIDs.count) selected (\(sizeText) · \(checkedBlobCount) \(checkedBlobCount == 1 ? "blob" : "blobs"))")
+                } else if blobCount > 0 {
+                    Text("\(checkedRecordIDs.count) selected (\(sizeText) · \(blobCount) \(blobCount == 1 ? "blob" : "blobs"))")
                 } else {
                     Text("\(checkedRecordIDs.count) selected (\(sizeText))")
                 }
@@ -1978,6 +2499,28 @@ public struct LocalBackupBrowserView: View {
 
     // MARK: - Actions & Data Loading
 
+    nonisolated static func defaultComparisonPair(
+        for package: BackupPackageSummary,
+        in timeline: [BackupPackageSummary],
+        compareMode: Bool?
+    ) -> (baseline: BackupPackageSummary, target: BackupPackageSummary)? {
+        if compareMode == false {
+            return nil
+        }
+        guard let idx = timeline.firstIndex(where: { $0.id == package.id }) else {
+            return nil
+        }
+        if idx > 0 {
+            return (baseline: timeline[idx - 1], target: package)
+        }
+        // When explicitly comparing from the oldest snapshot, compare forward against
+        // the next chronological snapshot (oldest as A, newer as B).
+        if compareMode == true, idx + 1 < timeline.count {
+            return (baseline: package, target: timeline[idx + 1])
+        }
+        return nil
+    }
+
     private func initializeSnapshotView(for initialPackage: BackupPackageSummary) async {
         filterTask?.cancel()
         filterTask = nil
@@ -1992,6 +2535,13 @@ public struct LocalBackupBrowserView: View {
         checkedRecordIDs = []
         focusedRecordID = nil
         expandedJSONNodes = []
+        preparedJSONTree = nil
+        preparedTreeKey = nil
+        isPreparingJSONTree = false
+        preparedDiffLines = []
+        preparedDiffCounts = BackupJSONDiffCounts(added: 0, modified: 0, removed: 0, context: 0)
+        preparedDiffKey = nil
+        isPreparingDiff = false
         searchText = ""
         verificationReport = nil
         verificationError = nil
@@ -2000,51 +2550,94 @@ public struct LocalBackupBrowserView: View {
         liveRecords = nil
         comparisonState = .singleSnapshot
         activeSnapshotDiff = .singleSnapshot([])
+        allEntryIDs = []
         entriesByID = [:]
         collectionGroups = []
         filteredEntries = []
+        visibleEntryIDs = []
+        selectionSnapshot = .empty
         liveComparisonError = nil
         loadError = nil
         isLoadingRecords = true
 
         let initialSortColumn = sortColumn
         let initialSortAscending = sortAscending
+        let cache = blobMetadataCache
 
         do {
-            let loadedTarget = try await loadRecords(for: initialPackage)
-            try Task.checkCancellation()
+            let comparisonPair = Self.defaultComparisonPair(
+                for: initialPackage,
+                in: timelinePackages,
+                compareMode: initialCompareMode
+            )
+            let resolvedTargetPackage: BackupPackageSummary
+            let resolvedBaselinePackage: BackupPackageSummary?
+            let loadedTarget: [BackupRecordEntry]
+            var loadedBaseline: [BackupRecordEntry]?
 
-            // Automatically activate comparison with the previous chronological snapshot when available.
-            let previous = previousTimelineSnapshot(before: initialPackage)
-            var loadedBaseline: [BackupRecordEntry]? = nil
-            if let previous {
-                loadedBaseline = try? await loadRecords(for: previous)
+            if let pair = comparisonPair {
+                if pair.target.id == initialPackage.id {
+                    async let targetTask = loadRecords(for: initialPackage)
+                    async let baselineTask = loadOptionalRecords(for: pair.baseline)
+                    loadedTarget = try await targetTask
+                    let base = await baselineTask
+                    try Task.checkCancellation()
+                    if let base {
+                        resolvedTargetPackage = initialPackage
+                        resolvedBaselinePackage = pair.baseline
+                        loadedBaseline = base
+                    } else {
+                        resolvedTargetPackage = initialPackage
+                        resolvedBaselinePackage = nil
+                    }
+                } else {
+                    async let baseTask = loadRecords(for: initialPackage)
+                    async let newerTask = loadOptionalRecords(for: pair.target)
+                    let base = try await baseTask
+                    let newer = await newerTask
+                    try Task.checkCancellation()
+                    if let newer {
+                        resolvedTargetPackage = pair.target
+                        resolvedBaselinePackage = initialPackage
+                        loadedTarget = newer
+                        loadedBaseline = base
+                    } else {
+                        resolvedTargetPackage = initialPackage
+                        resolvedBaselinePackage = nil
+                        loadedTarget = base
+                    }
+                }
+            } else {
+                resolvedTargetPackage = initialPackage
+                resolvedBaselinePackage = nil
+                loadedTarget = try await loadRecords(for: initialPackage)
                 try Task.checkCancellation()
             }
 
             let nextComparisonState: ComparisonState
-            let nextDiffFilter: BackupDiffFilter
             let nextInspectorMode: InspectorMode
-            if let previous, loadedBaseline != nil {
-                nextComparisonState = .localSnapshot(baselineID: previous.id)
-                nextDiffFilter = .changed
+            if let baselinePkg = resolvedBaselinePackage, loadedBaseline != nil {
+                nextComparisonState = .localSnapshot(baselineID: baselinePkg.id)
                 nextInspectorMode = .diff
             } else {
                 nextComparisonState = .singleSnapshot
-                nextDiffFilter = .all
                 nextInspectorMode = .tree
             }
 
             let capturedBaseline = loadedBaseline
-            let derived = try await Self.runOffMainActor {
+            let computed = try await Self.runOffMainActor { () -> (DerivedDiffSnapshot, BackupDiffFilter) in
                 let diff: BackupSnapshotDiff
                 if let capturedBaseline {
-                    diff = BackupSnapshotDiff.compute(baseline: capturedBaseline, target: loadedTarget)
+                    diff = BackupSnapshotDiff.compute(
+                        baseline: capturedBaseline,
+                        target: loadedTarget,
+                        blobCache: cache
+                    )
                 } else {
-                    diff = BackupSnapshotDiff.singleSnapshot(loadedTarget)
+                    diff = BackupSnapshotDiff.singleSnapshot(loadedTarget, blobCache: cache)
                 }
-                let effectiveDeltaFilter: BackupDiffFilter = (capturedBaseline != nil) ? nextDiffFilter : .all
-                return Self.buildDerivedDiffSnapshot(
+                let effectiveDeltaFilter: BackupDiffFilter = (capturedBaseline != nil && diff.changedCount > 0) ? .changed : .all
+                let derived = Self.buildDerivedDiffSnapshot(
                     diff: diff,
                     collection: nil,
                     deltaFilter: effectiveDeltaFilter,
@@ -2052,22 +2645,28 @@ public struct LocalBackupBrowserView: View {
                     sortColumn: initialSortColumn,
                     sortAscending: initialSortAscending
                 )
+                return (derived, effectiveDeltaFilter)
             }
             guard !Task.isCancelled else { return }
+            let (derived, nextDiffFilter) = computed
 
             filterTask?.cancel()
             filterTask = nil
             filterGeneration &+= 1
 
+            activePackage = resolvedTargetPackage
             targetRecords = loadedTarget
             baselineRecords = loadedBaseline
             comparisonState = nextComparisonState
             diffFilter = nextDiffFilter
             inspectorMode = nextInspectorMode
             activeSnapshotDiff = derived.diff
+            allEntryIDs = derived.allEntryIDs
             entriesByID = derived.entriesByID
             collectionGroups = derived.collectionGroups
             filteredEntries = derived.filtered
+            visibleEntryIDs = derived.visibleEntryIDs
+            refreshSelectionSnapshot()
             loadError = nil
             isLoadingRecords = false
 
@@ -2090,12 +2689,19 @@ public struct LocalBackupBrowserView: View {
             baselineRecords = nil
             comparisonState = .singleSnapshot
             activeSnapshotDiff = .singleSnapshot([])
+            allEntryIDs = []
             entriesByID = [:]
             collectionGroups = []
             filteredEntries = []
+            visibleEntryIDs = []
+            selectionSnapshot = .empty
             loadError = error.localizedDescription
             isLoadingRecords = false
         }
+    }
+
+    private func loadOptionalRecords(for pkg: BackupPackageSummary) async -> [BackupRecordEntry]? {
+        try? await loadRecords(for: pkg)
     }
 
     private func scheduleFilterUpdate(debounced: Bool) {
@@ -2106,6 +2712,8 @@ public struct LocalBackupBrowserView: View {
         let currentDiff = activeSnapshotDiff
         guard !currentDiff.entries.isEmpty else {
             filteredEntries = []
+            visibleEntryIDs = []
+            refreshSelectionSnapshot()
             return
         }
 
@@ -2122,8 +2730,8 @@ public struct LocalBackupBrowserView: View {
             guard !Task.isCancelled else { return }
 
             do {
-                let filtered = try await Self.runOffMainActor {
-                    Self.filterAndSortDiffEntries(
+                let result = try await Self.runOffMainActor {
+                    let filtered = Self.filterAndSortDiffEntries(
                         currentDiff,
                         collection: collection,
                         deltaFilter: effectiveDeltaFilter,
@@ -2131,9 +2739,12 @@ public struct LocalBackupBrowserView: View {
                         sortColumn: currentSortColumn,
                         sortAscending: currentSortAscending
                     )
+                    return FilteredEntriesResult(filtered: filtered, visibleIDs: filtered.map(\.id))
                 }
                 guard !Task.isCancelled, generation == filterGeneration else { return }
-                filteredEntries = filtered
+                filteredEntries = result.filtered
+                visibleEntryIDs = result.visibleIDs
+                refreshSelectionSnapshot()
             } catch is CancellationError {
                 return
             } catch {
@@ -2161,11 +2772,12 @@ public struct LocalBackupBrowserView: View {
         let query = searchText
         let currentSortColumn = sortColumn
         let currentSortAscending = sortAscending
+        let cache = blobMetadataCache
 
         baselineLoadTask = Task {
             do {
                 let derived = try await Self.runOffMainActor {
-                    let diff = BackupSnapshotDiff.singleSnapshot(currentTarget)
+                    let diff = BackupSnapshotDiff.singleSnapshot(currentTarget, blobCache: cache)
                     return Self.buildDerivedDiffSnapshot(
                         diff: diff,
                         collection: collection,
@@ -2177,9 +2789,12 @@ public struct LocalBackupBrowserView: View {
                 }
                 guard !Task.isCancelled else { return }
                 activeSnapshotDiff = derived.diff
+                allEntryIDs = derived.allEntryIDs
                 entriesByID = derived.entriesByID
                 collectionGroups = derived.collectionGroups
                 filteredEntries = derived.filtered
+                visibleEntryIDs = derived.visibleEntryIDs
+                refreshSelectionSnapshot()
             } catch is CancellationError {
                 return
             } catch {
@@ -2227,6 +2842,7 @@ public struct LocalBackupBrowserView: View {
         let currentQuery = searchText
         let currentSortColumn = sortColumn
         let currentSortAscending = sortAscending
+        let cache = blobMetadataCache
 
         baselineLoadTask = Task {
             do {
@@ -2234,7 +2850,11 @@ public struct LocalBackupBrowserView: View {
                 try Task.checkCancellation()
 
                 let computedDiff = try await Self.runOffMainActor {
-                    BackupSnapshotDiff.compute(baseline: loadedBaseline, target: currentTarget)
+                    BackupSnapshotDiff.compute(
+                        baseline: loadedBaseline,
+                        target: currentTarget,
+                        blobCache: cache
+                    )
                 }
                 try Task.checkCancellation()
 
@@ -2259,9 +2879,12 @@ public struct LocalBackupBrowserView: View {
                 diffFilter = nextDiffFilter
                 inspectorMode = .diff
                 activeSnapshotDiff = derived.diff
+                allEntryIDs = derived.allEntryIDs
                 entriesByID = derived.entriesByID
                 collectionGroups = derived.collectionGroups
                 filteredEntries = derived.filtered
+                visibleEntryIDs = derived.visibleEntryIDs
+                refreshSelectionSnapshot()
                 if let first = derived.filtered.first ?? derived.diff.entries.first {
                     focusedRecordID = first.id
                 }
@@ -2298,6 +2921,7 @@ public struct LocalBackupBrowserView: View {
         let currentQuery = searchText
         let currentSortColumn = sortColumn
         let currentSortAscending = sortAscending
+        let cache = blobMetadataCache
 
         liveLoadTask = Task {
             defer { isLoadingLive = false }
@@ -2311,7 +2935,11 @@ public struct LocalBackupBrowserView: View {
                 try Task.checkCancellation()
 
                 let computedDiff = try await Self.runOffMainActor {
-                    BackupSnapshotDiff.compute(baseline: currentTarget, target: fetched)
+                    BackupSnapshotDiff.compute(
+                        baseline: currentTarget,
+                        target: fetched,
+                        blobCache: cache
+                    )
                 }
                 try Task.checkCancellation()
 
@@ -2333,9 +2961,12 @@ public struct LocalBackupBrowserView: View {
                 diffFilter = nextDiffFilter
                 inspectorMode = .diff
                 activeSnapshotDiff = derived.diff
+                allEntryIDs = derived.allEntryIDs
                 entriesByID = derived.entriesByID
                 collectionGroups = derived.collectionGroups
                 filteredEntries = derived.filtered
+                visibleEntryIDs = derived.visibleEntryIDs
+                refreshSelectionSnapshot()
                 if let first = derived.filtered.first ?? derived.diff.entries.first {
                     focusedRecordID = first.id
                 }
@@ -2360,37 +2991,38 @@ public struct LocalBackupBrowserView: View {
     }
 
     private func exportCheckedRecords() {
-        let recordsToExport = checkedEntries.map(\.displayRecord)
+        let recordsToExport = selectionSnapshot.checkedDisplayRecords
         exportRecords(recordsToExport)
     }
 
     private func exportRecords(_ recordsToExport: [BackupRecordEntry]) {
         guard !recordsToExport.isEmpty else { return }
         let targetPkg = activePackage
-        let store = backupStore
-        let localService = service
+        let exportService = backupStore?.service ?? service
+        var precomputedBlobsByCID: [String: [BackupReferencedBlob]] = [:]
+        precomputedBlobsByCID.reserveCapacity(recordsToExport.count)
+        for record in recordsToExport where !record.cid.isEmpty {
+            if let cached = blobMetadataCache.cachedBlobs(forCID: record.cid) {
+                precomputedBlobsByCID[record.cid] = cached
+            }
+        }
+        let capturedBlobsByCID = precomputedBlobsByCID
         Task {
             do {
-                let summary: BackupSelectiveExportSummary?
-                if let store {
-                    summary = try await store.exportSelectedRecordsToFolder(recordsToExport, from: targetPkg)
-                } else {
-                    let savePanel = NSSavePanel()
-                    savePanel.title = "Export Selected Records"
-                    savePanel.nameFieldStringValue = "selected-records-\(recordsToExport.count)"
-                    savePanel.canCreateDirectories = true
-                    guard savePanel.runModal() == .OK, let targetURL = savePanel.url else { return }
-                    summary = try await Self.runOffMainActor {
-                        try localService.exportSelectedRecords(
-                            recordsToExport,
-                            from: targetPkg.packageURL,
-                            to: targetURL
-                        )
-                    }
+                let savePanel = NSSavePanel()
+                savePanel.title = "Export Selected Records"
+                savePanel.nameFieldStringValue = "selected-records-\(recordsToExport.count)"
+                savePanel.canCreateDirectories = true
+                guard savePanel.runModal() == .OK, let targetURL = savePanel.url else { return }
+                let summary = try await Self.runOffMainActor {
+                    try exportService.exportSelectedRecords(
+                        recordsToExport,
+                        from: targetPkg.packageURL,
+                        to: targetURL,
+                        precomputedBlobsByCID: capturedBlobsByCID
+                    )
                 }
-                if let summary {
-                    showTransientStatus("Exported \(summary.exportedRecordCount) \(summary.exportedRecordCount == 1 ? "record" : "records")")
-                }
+                showTransientStatus("Exported \(summary.exportedRecordCount) \(summary.exportedRecordCount == 1 ? "record" : "records")")
             } catch is CancellationError {
                 return
             } catch {
@@ -2450,12 +3082,237 @@ public struct LocalBackupBrowserView: View {
     }
 
     private func showTransientStatus(_ label: String) {
+        transientStatusTask?.cancel()
         transientStatusText = label
-        Task {
+        transientStatusTask = Task {
             try? await Task.sleep(for: .seconds(2.0))
+            guard !Task.isCancelled else { return }
             if transientStatusText == label {
                 transientStatusText = nil
             }
+        }
+    }
+}
+
+/// Isolated table row view that keeps pointer hover state local so hovering rows never
+/// invalidates `LocalBackupBrowserView` or its right-hand inspector pane.
+private struct BackupRecordRowView: View {
+    let entry: BackupRecordDiffEntry
+    let isChecked: Bool
+    let isFocused: Bool
+    let isComparing: Bool
+    let checkedRecordCount: Int
+    let makeDragItem: () -> BackupRecordDragItem
+    let onToggleCheck: () -> Void
+    let onFocus: () -> Void
+    let onExportSingle: () -> Void
+    let onCopy: (String, String) -> Void
+
+    @State private var isHovered = false
+
+    private var dragRecordCount: Int {
+        isChecked && checkedRecordCount > 1 ? checkedRecordCount : 1
+    }
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Button(action: onToggleCheck) {
+                Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(isChecked ? Color.accentColor : Color.secondary)
+                    .font(.callout)
+            }
+            .buttonStyle(.plain)
+            .frame(width: 18)
+
+            Image(systemName: "line.3.horizontal")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .opacity(isHovered || isFocused ? 0.9 : 0.0)
+                .frame(width: 10)
+
+            HStack(spacing: 5) {
+                Text(entry.collection)
+                    .font(.system(.callout, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if !entry.referencedBlobs.isEmpty {
+                    HStack(spacing: 2) {
+                        Image(systemName: "paperclip")
+                            .font(.caption2)
+                        Text("\(entry.referencedBlobs.count)")
+                            .font(.caption2)
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(.secondary)
+                    .help("\(entry.referencedBlobs.count) referenced \(entry.referencedBlobs.count == 1 ? "blob" : "blobs")")
+                }
+            }
+            .frame(minWidth: 110, maxWidth: .infinity, alignment: .leading)
+
+            Text(entry.rkey)
+                .font(.system(.callout, design: .monospaced))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(minWidth: 74, idealWidth: 96, maxWidth: 112, alignment: .leading)
+
+            Text(Self.truncatedCID(entry.cid))
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(minWidth: 88, idealWidth: 108, maxWidth: 132, alignment: .leading)
+
+            if isComparing {
+                Text(entry.status.rawValue)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Self.deltaColor(for: entry.status))
+                    .lineLimit(1)
+                    .frame(width: 68, alignment: .trailing)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            isFocused
+                ? Color.accentColor.opacity(0.18)
+                : (isHovered ? Color.secondary.opacity(0.08) : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .onTapGesture(perform: onFocus)
+        .draggable(makeDragItem()) {
+            Label(
+                dragRecordCount == 1 ? "\(entry.rkey).json" : "\(dragRecordCount) records",
+                systemImage: dragRecordCount == 1 ? "doc.text" : "folder.fill"
+            )
+            .font(.caption)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+        .contextMenu {
+            Button(isChecked ? "Deselect Record" : "Select Record for Export", action: onToggleCheck)
+
+            Button("Export Record…", action: onExportSingle)
+
+            Divider()
+
+            Button("Copy Record Path") {
+                onCopy(entry.id, "Copied path")
+            }
+
+            Button("Copy CID") {
+                onCopy(entry.cid, "Copied CID")
+            }
+
+            Button("Copy JSON") {
+                onCopy(entry.prettyJSON, "Copied JSON")
+            }
+        }
+    }
+
+    private static func truncatedCID(_ cid: String) -> String {
+        guard cid.count > 16 else { return cid }
+        return "\(cid.prefix(8))…\(cid.suffix(5))"
+    }
+
+    private static func deltaColor(for status: BackupRecordDeltaStatus) -> Color {
+        switch status {
+        case .added:
+            return .green
+        case .modified:
+            return .orange
+        case .removed:
+            return .red
+        case .unchanged:
+            return .secondary
+        }
+    }
+}
+
+/// Concrete flattened JSON tree row for `LocalBackupBrowserView` (replaces recursive `AnyView`).
+private struct BackupJSONTreeRowView: View {
+    let row: BackupJSONVisibleRow
+    let onToggle: () -> Void
+    let onCopy: () -> Void
+
+    private var node: BackupJSONTreeNode { row.node }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            if row.depth > 0 {
+                Color.clear.frame(width: CGFloat(row.depth) * 14, height: 1)
+            }
+
+            if row.isExpandable {
+                Button(action: onToggle) {
+                    Image(systemName: row.isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 10)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Color.clear.frame(width: 10, height: 1)
+            }
+
+            if let key = node.key {
+                Text(key)
+                    .font(.system(.caption, design: .monospaced).weight(.medium))
+                    .foregroundStyle(DriveTheme.systemAccent)
+                Text(":")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+
+            valueLabel
+                .textSelection(.enabled)
+
+            Spacer(minLength: 4)
+
+            Button(action: onCopy) {
+                Image(systemName: "doc.on.doc")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .buttonStyle(.plain)
+            .help("Copy node value")
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private var valueLabel: some View {
+        switch node.kind {
+        case .object(let count):
+            Text("{\(count) \(count == 1 ? "key" : "keys")}")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+        case .array(let count):
+            Text("[\(count) \(count == 1 ? "item" : "items")]")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+        case .string(let text):
+            Text("\"\(text)\"")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+        case .number(let num):
+            Text(num)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.indigo)
+        case .bool(let flag):
+            Text(flag ? "true" : "false")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.orange)
+        case .null:
+            Text("null")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.tertiary)
         }
     }
 }
