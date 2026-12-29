@@ -2710,4 +2710,166 @@ struct BackupServiceTests {
             }
         }
     }
+
+    @Test("BackupSnapshotDiff collectionSummaries and modified filter report per-collection deltas")
+    func snapshotDiffCollectionSummariesAndModifiedFilter() throws {
+        let baseline: [BackupRecordEntry] = [
+            BackupRecordEntry(
+                collection: "app.bsky.actor.profile",
+                rkey: "self",
+                cid: "bafyreip1",
+                prettyJSON: #"{"displayName":"Alice"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "edit1",
+                cid: "bafyreie1",
+                prettyJSON: #"{"text":"Before"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.graph.block",
+                rkey: "gone1",
+                cid: "bafyreib1",
+                prettyJSON: #"{"subject":"did:plc:old"}"#
+            ),
+        ]
+        let target: [BackupRecordEntry] = [
+            BackupRecordEntry(
+                collection: "app.bsky.actor.profile",
+                rkey: "self",
+                cid: "bafyreip1",
+                prettyJSON: #"{"displayName":"Alice"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "edit1",
+                cid: "bafyreie2",
+                prettyJSON: #"{"text":"After"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.feed.post",
+                rkey: "new1",
+                cid: "bafyrein1",
+                prettyJSON: #"{"text":"Added"}"#
+            ),
+            BackupRecordEntry(
+                collection: "app.bsky.graph.follow",
+                rkey: "f1",
+                cid: "bafyreif1",
+                prettyJSON: #"{"subject":"did:plc:bob"}"#
+            ),
+        ]
+
+        let diff = BackupSnapshotDiff.compute(baseline: baseline, target: target)
+        #expect(diff.count(for: .modified) == 1)
+        #expect(diff.filtered(collection: nil, deltaFilter: .modified, query: "").map(\.rkey) == ["edit1"])
+        #expect(diff.changedCollectionCount == 3)
+        #expect(diff.addedCollectionCount == 1)
+        #expect(diff.removedCollectionCount == 1)
+
+        let byNSID = Dictionary(uniqueKeysWithValues: diff.collectionSummaries.map { ($0.nsid, $0) })
+        #expect(byNSID["app.bsky.actor.profile"]?.hasChanges == false)
+        #expect(byNSID["app.bsky.feed.post"]?.addedCount == 1)
+        #expect(byNSID["app.bsky.feed.post"]?.modifiedCount == 1)
+        #expect(byNSID["app.bsky.graph.block"]?.removedCount == 1)
+        #expect(byNSID["app.bsky.graph.follow"]?.addedCount == 1)
+    }
+
+    @Test("BackupJSONDiffEngine recurses into nested objects, shows old/new values, and tallies line counts")
+    func jsonUnifiedDiffDeepNestedAndCounts() {
+        let oldJSON = """
+        {
+          "meta": {
+            "nested": {
+              "keep": 1,
+              "change": "old"
+            }
+          }
+        }
+        """
+        let newJSON = """
+        {
+          "meta": {
+            "nested": {
+              "keep": 1,
+              "change": "new",
+              "extra": true
+            }
+          }
+        }
+        """
+
+        let lines = BackupJSONDiffEngine.unifiedDiff(baselineJSON: oldJSON, targetJSON: newJSON)
+        #expect(lines.contains(where: { $0.kind == .context && $0.text.contains("\"keep\": 1") }))
+        #expect(lines.contains(where: { $0.kind == .removed && $0.text.contains("\"change\": \"old\"") }))
+        #expect(lines.contains(where: { $0.kind == .modified && $0.text.contains("\"change\": \"new\"") }))
+        #expect(lines.contains(where: { $0.kind == .added && $0.text.contains("\"extra\": true") }))
+
+        let counts = BackupJSONDiffEngine.counts(in: lines)
+        #expect(counts.added == 1)
+        #expect(counts.modified == 1)
+        #expect(counts.removed == 1)
+        #expect(counts.totalChanges == 3)
+    }
+
+    @Test("LocalBackupBrowserView defaultComparisonPair handles oldest snapshot compare, single-snapshot inspect, and auto-compare")
+    func defaultComparisonPairHandlesOldestAndExplicitModes() throws {
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let baseDate = Date(timeIntervalSince1970: 1_760_000_000)
+        func makePkg(_ offset: TimeInterval, rev: String) -> BackupPackageSummary {
+            let manifest = BackupManifest(
+                createdAt: baseDate.addingTimeInterval(offset),
+                accessClassification: .publicRepository(did: Self.aliceDID),
+                did: Self.aliceDID,
+                handle: "alice.bsky.social",
+                pdsURL: pdsURL,
+                commitRev: rev,
+                carSHA256: String(repeating: "a", count: 64),
+                carByteCount: 128,
+                recordCount: 1,
+                collectionCounts: ["app.bsky.feed.post": 1],
+                verified: true,
+                verificationSummary: "Verified",
+                verificationTier: .cryptographicallyVerified
+            )
+            return BackupPackageSummary(
+                packageURL: URL(fileURLWithPath: "/tmp/\(rev).atprotodrivebackup"),
+                manifest: manifest
+            )
+        }
+
+        let oldest = makePkg(0, rev: "rev1")
+        let middle = makePkg(3_600, rev: "rev2")
+        let newest = makePkg(7_200, rev: "rev3")
+        let timeline = [oldest, middle, newest]
+
+        // Explicit Inspect (compareMode: false) always opens single snapshot
+        #expect(LocalBackupBrowserView.defaultComparisonPair(for: newest, in: timeline, compareMode: false) == nil)
+        #expect(LocalBackupBrowserView.defaultComparisonPair(for: oldest, in: timeline, compareMode: false) == nil)
+
+        // Explicit Compare (compareMode: true) on oldest compares forward against next chronological snapshot
+        let fromOldest = try #require(
+            LocalBackupBrowserView.defaultComparisonPair(for: oldest, in: timeline, compareMode: true)
+        )
+        #expect(fromOldest.baseline.id == oldest.id)
+        #expect(fromOldest.target.id == middle.id)
+
+        // Explicit Compare on newer snapshot compares against immediate predecessor
+        let fromNewest = try #require(
+            LocalBackupBrowserView.defaultComparisonPair(for: newest, in: timeline, compareMode: true)
+        )
+        #expect(fromNewest.baseline.id == middle.id)
+        #expect(fromNewest.target.id == newest.id)
+
+        // Single-item timeline returns nil even in compareMode: true
+        #expect(LocalBackupBrowserView.defaultComparisonPair(for: oldest, in: [oldest], compareMode: true) == nil)
+
+        // Default auto-compare (compareMode: nil) compares against previous if available, nil on oldest
+        #expect(LocalBackupBrowserView.defaultComparisonPair(for: oldest, in: timeline, compareMode: nil) == nil)
+        let autoMiddle = try #require(
+            LocalBackupBrowserView.defaultComparisonPair(for: middle, in: timeline, compareMode: nil)
+        )
+        #expect(autoMiddle.baseline.id == oldest.id)
+        #expect(autoMiddle.target.id == middle.id)
+    }
 }

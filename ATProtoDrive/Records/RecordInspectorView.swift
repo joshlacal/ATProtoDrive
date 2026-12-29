@@ -289,7 +289,14 @@ public struct RecordInspectorView: View {
     let model: RecordListModel?
     private let injectedPayloadService: BlobPayloadService?
 
-    @State private var showRawJSON = false
+    private enum InspectorFormat: String, CaseIterable, Identifiable {
+        case fields = "Fields"
+        case tree = "Tree"
+        case raw = "Raw"
+        var id: Self { self }
+    }
+
+    @State private var format: InspectorFormat = .fields
     @State private var fieldCache = RecordInspectorFieldCache()
     @State private var copiedTarget: String?
     @State private var quickLookURL: URL?
@@ -306,7 +313,7 @@ public struct RecordInspectorView: View {
         FieldParseTaskID(
             recordID: record?.id,
             json: record?.json,
-            showRawJSON: showRawJSON
+            showRawJSON: format != .fields
         )
     }
 
@@ -334,16 +341,25 @@ public struct RecordInspectorView: View {
                 VStack(alignment: .leading, spacing: 0) {
                 // Header with copyable CID and URI
                 VStack(alignment: .leading, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(record.rkey)
-                            .font(.headline)
+                            .font(.system(.headline, design: .monospaced))
                             .lineLimit(1)
                             .truncationMode(.middle)
+                            .textSelection(.enabled)
                         Text(record.collection)
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                        if space != nil {
+                            Label("Permissioned Space", systemImage: "lock.shield.fill")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.indigo)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.indigo.opacity(0.14), in: Capsule())
+                        }
                     }
 
                     copyableMetadataRow(
@@ -466,16 +482,17 @@ public struct RecordInspectorView: View {
                     Divider()
                 }
 
-                // Fields / Raw JSON mode bar
+                // Fields / Tree / Raw JSON mode bar
                 HStack(spacing: 8) {
-                    Picker("Inspector Format", selection: $showRawJSON) {
-                        Text("Fields").tag(false)
-                        Text("Raw JSON").tag(true)
+                    Picker("Inspector Format", selection: $format) {
+                        ForEach(InspectorFormat.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .controlSize(.small)
-                    .frame(maxWidth: 164)
+                    .frame(maxWidth: 196)
 
                     Spacer()
 
@@ -483,9 +500,15 @@ public struct RecordInspectorView: View {
                         RecordCopyAction.copyRecordJSON(record)
                         flashCopied("json")
                     } label: {
-                        Image(systemName: copiedTarget == "json" ? "checkmark" : "doc.on.doc")
-                            .font(.caption)
-                            .foregroundStyle(copiedTarget == "json" ? .green : .secondary)
+                        HStack(spacing: 3) {
+                            Image(systemName: copiedTarget == "json" ? "checkmark" : "doc.on.doc")
+                                .font(.caption)
+                            if copiedTarget == "json" {
+                                Text("Copied")
+                                    .font(.caption2.weight(.medium))
+                            }
+                        }
+                        .foregroundStyle(copiedTarget == "json" ? DriveTheme.encryptedGreen : .secondary)
                     }
                     .buttonStyle(.borderless)
                     .help("Copy JSON")
@@ -493,44 +516,56 @@ public struct RecordInspectorView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
 
-                Divider()
+                Rectangle()
+                    .fill(DriveTheme.hairlineDivider)
+                    .frame(height: 1)
+                    .accessibilityHidden(true)
 
-                // Structured Fields or Raw JSON View
+                // Structured Fields, JSON Tree, or Raw JSON View
                 ScrollView {
-                    let expectedKey = RecordInspectorFieldCache.Key(recordID: record.id, json: record.json)
-                    if showRawJSON {
+                    switch format {
+                    case .tree:
+                        JSONTreeView(rawJSON: record.json)
+                            .padding(16)
+                    case .raw:
                         Text(record.json)
                             .font(.system(.caption, design: .monospaced))
                             .textSelection(.enabled)
                             .padding(16)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                    } else if fieldCache.cachedKey != expectedKey {
-                        HStack(spacing: 6) {
-                            ProgressView()
-                                .controlSize(.small)
-                            Text("Parsing fields…")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    } else if fieldCache.fields.isEmpty {
-                        Text(record.json)
-                            .font(.system(.caption, design: .monospaced))
-                            .textSelection(.enabled)
+                    case .fields:
+                        let expectedKey = RecordInspectorFieldCache.Key(recordID: record.id, json: record.json)
+                        if fieldCache.cachedKey != expectedKey {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Parsing fields…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                             .padding(16)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        let structuredFields = fieldCache.fields
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(structuredFields.enumerated()), id: \.element.id) { index, field in
-                                structuredFieldRow(field)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 7)
+                        } else if fieldCache.fields.isEmpty {
+                            Text(record.json)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .padding(16)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            let structuredFields = fieldCache.fields
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(structuredFields.enumerated()), id: \.element.id) { index, field in
+                                    structuredFieldRow(field)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 7)
 
-                                if index < structuredFields.count - 1 {
-                                    Divider()
-                                        .padding(.leading, 16 + CGFloat(field.depth) * 12)
+                                    if index < structuredFields.count - 1 {
+                                        Rectangle()
+                                            .fill(DriveTheme.hairlineDivider)
+                                            .frame(height: 1)
+                                            .padding(.leading, 16 + CGFloat(field.depth) * 12)
+                                            .accessibilityHidden(true)
+                                    }
                                 }
                             }
                         }
@@ -561,7 +596,7 @@ public struct RecordInspectorView: View {
                 }
             }
             .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(NSColor.windowBackgroundColor))
+            .background(DriveTheme.workspaceCanvas)
             .quickLookPreview($quickLookURL)
             .onChange(of: quickLookURL) { _, newValue in
                 previewLifecycle.handleQuickLookURLChange(newValue)
@@ -591,7 +626,7 @@ public struct RecordInspectorView: View {
                 description: Text("Select a record to inspect its fields, blobs, and metadata.")
             )
             .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(NSColor.windowBackgroundColor))
+            .background(DriveTheme.workspaceCanvas)
         }
         }
         .task(id: fieldParseTaskID) {
@@ -629,9 +664,15 @@ public struct RecordInspectorView: View {
                 onCopy()
                 flashCopied(copyID)
             } label: {
-                Image(systemName: copiedTarget == copyID ? "checkmark" : "doc.on.doc")
-                    .font(.caption2)
-                    .foregroundStyle(copiedTarget == copyID ? .green : .secondary)
+                HStack(spacing: 3) {
+                    Image(systemName: copiedTarget == copyID ? "checkmark" : "doc.on.doc")
+                        .font(.caption2)
+                    if copiedTarget == copyID {
+                        Text("Copied")
+                            .font(.caption2.weight(.medium))
+                    }
+                }
+                .foregroundStyle(copiedTarget == copyID ? DriveTheme.encryptedGreen : .secondary)
             }
             .buttonStyle(.borderless)
             .help(helpText)
@@ -677,36 +718,34 @@ public struct RecordInspectorView: View {
 
     private func downloadBlob(_ entry: BlobRefEntry) {
         guard let space = space, let repo = repo, let account = account else { return }
-        let savePanel = NSSavePanel()
-        savePanel.title = "Save Blob"
-        savePanel.nameFieldStringValue = BlobFileHelper.suggestedFilename(cid: entry.cid, mimeType: entry.mimeType)
-        if let ext = BlobFileHelper.fileExtension(forMimeType: entry.mimeType),
-           let utType = UTType(filenameExtension: ext) {
-            savePanel.allowedContentTypes = [utType]
-        }
-        savePanel.canCreateDirectories = true
+        let suggestedFilename = BlobFileHelper.suggestedFilename(cid: entry.cid, mimeType: entry.mimeType)
+        let modelToUse = model ?? RecordListModel()
+        let service = activePayloadService
 
-        if savePanel.runModal() == .OK, let targetURL = savePanel.url {
-            let modelToUse = model ?? RecordListModel()
-            let service = activePayloadService
+        Task {
+            guard let targetURL = await BlobSavePanelHelper.presentSavePanel(
+                suggestedFilename: suggestedFilename,
+                mimeType: entry.mimeType
+            ) else {
+                return
+            }
+
             activeBlobCID = entry.cid
             isLoadingBlob = true
-            Task {
-                defer {
-                    isLoadingBlob = false
-                    activeBlobCID = nil
-                }
-                do {
-                    let result = try await modelToUse.getBlobWithMetadata(
-                        space: space,
-                        repo: repo,
-                        cid: entry.cid,
-                        account: account
-                    )
-                    try await service.writeQuarantinedDownload(result.data, to: targetURL)
-                } catch {
-                    blobError = error.localizedDescription
-                }
+            defer {
+                isLoadingBlob = false
+                activeBlobCID = nil
+            }
+            do {
+                let result = try await modelToUse.getBlobWithMetadata(
+                    space: space,
+                    repo: repo,
+                    cid: entry.cid,
+                    account: account
+                )
+                try await service.writeQuarantinedDownload(result.data, to: targetURL)
+            } catch {
+                blobError = error.localizedDescription
             }
         }
     }
