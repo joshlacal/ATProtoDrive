@@ -173,7 +173,9 @@ actor DriveFileProviderEngine {
     private var backgroundSyncTask: Task<Void, Never>?
     private var backgroundSyncNeedsAnotherPass = false
     private var backgroundSyncForcePending = false
-    private var activeUploadingItemIDs: Set<UUID> = []
+    private(set) var activeUploadingItemIDs: Set<UUID> = []
+    private var coalescedWorkingSetSignalTask: Task<Void, Never>?
+    private let workingSetSignalCoalesceDelay: Duration
     private let thumbnailCache = DriveThumbnailCache()
     private static let supportedImageTypes: Set<String> = [
         UTType.png.identifier,
@@ -206,6 +208,7 @@ actor DriveFileProviderEngine {
         configStore: DriveSharedConfigStore,
         vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
         applyQuarantine: @escaping DriveQuarantine.Applier = DriveQuarantine.applyAttribute(to:),
+        workingSetSignalCoalesceDelay: Duration = .milliseconds(150),
         onNotifyChange: @escaping @Sendable (_ domainID: String, _ signalWorkingSet: Bool) -> Void = { _, _ in },
         onOpenURL: @escaping @Sendable (URL) async -> Bool = { _ in false },
         onCopyString: @escaping @Sendable (String) async -> Bool = { _ in false }
@@ -217,6 +220,7 @@ actor DriveFileProviderEngine {
         self.configStore = configStore
         self.vaultStore = vaultStore
         self.applyQuarantine = applyQuarantine
+        self.workingSetSignalCoalesceDelay = workingSetSignalCoalesceDelay
         self.onNotifyChange = onNotifyChange
         self.onOpenURL = onOpenURL
         self.onCopyString = onCopyString
@@ -1743,7 +1747,7 @@ actor DriveFileProviderEngine {
         return rendered
     }
 
-    private nonisolated static func encodePNG(_ image: CGImage) -> Data? {
+    nonisolated private static func encodePNG(_ image: CGImage) -> Data? {
         let output = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil) else {
             return nil
@@ -1753,7 +1757,7 @@ actor DriveFileProviderEngine {
         return output as Data
     }
 
-    private nonisolated static func renderImageThumbnail(from url: URL, maxPixel: Int) -> Data? {
+    nonisolated private static func renderImageThumbnail(from url: URL, maxPixel: Int) -> Data? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
             return nil
         }
@@ -1769,7 +1773,7 @@ actor DriveFileProviderEngine {
         return encodePNG(image)
     }
 
-    private nonisolated static func renderPDFThumbnail(from url: URL, maxPixel: Int) -> Data? {
+    nonisolated private static func renderPDFThumbnail(from url: URL, maxPixel: Int) -> Data? {
         guard let document = CGPDFDocument(url as CFURL),
               let page = document.page(at: 1)
         else { return nil }
@@ -1815,7 +1819,7 @@ actor DriveFileProviderEngine {
         return encodePNG(image)
     }
 
-    private nonisolated static func renderQuickLookThumbnail(from url: URL, maxPixel: Int) async -> Data? {
+    nonisolated private static func renderQuickLookThumbnail(from url: URL, maxPixel: Int) async -> Data? {
         #if canImport(QuickLookThumbnailing)
         if Task.isCancelled { return nil }
         let requestBox = SendableRefBox(value: QLThumbnailGenerator.Request(
@@ -2105,11 +2109,67 @@ actor DriveFileProviderEngine {
         backgroundSyncTask = nil
         backgroundSyncNeedsAnotherPass = false
         backgroundSyncForcePending = false
+        coalescedWorkingSetSignalTask?.cancel()
+        coalescedWorkingSetSignalTask = nil
+        activeUploadingItemIDs.removeAll()
     }
 
     func waitForBackgroundSync() async {
         while let task = backgroundSyncTask {
             await task.value
+        }
+        while let signalTask = coalescedWorkingSetSignalTask {
+            await signalTask.value
+        }
+    }
+
+    private func scheduleCoalescedWorkingSetSignal() {
+        guard coalescedWorkingSetSignalTask == nil else { return }
+        let delay = workingSetSignalCoalesceDelay
+        coalescedWorkingSetSignalTask = Task { [weak self] in
+            if delay > .zero {
+                do {
+                    try await Task.sleep(for: delay)
+                } catch {
+                    return
+                }
+            }
+            await self?.flushCoalescedWorkingSetSignal()
+        }
+    }
+
+    private func flushCoalescedWorkingSetSignal() {
+        coalescedWorkingSetSignalTask = nil
+        guard !Task.isCancelled else { return }
+        onNotifyChange(domainID, true)
+    }
+
+    private func beginUploading(_ itemIDs: Set<UUID>) async {
+        guard !itemIDs.isEmpty else { return }
+        let previous = activeUploadingItemIDs
+        activeUploadingItemIDs.formUnion(itemIDs)
+        guard activeUploadingItemIDs != previous else { return }
+        try? await stateStore.bumpStateVersion()
+        scheduleCoalescedWorkingSetSignal()
+    }
+
+    private func endUploading(
+        _ itemIDs: Set<UUID>,
+        alreadyBumpedState: Bool,
+        willSignalWorkingSet: Bool
+    ) async {
+        guard !itemIDs.isEmpty else { return }
+        let previous = activeUploadingItemIDs
+        activeUploadingItemIDs.subtract(itemIDs)
+        guard activeUploadingItemIDs != previous else { return }
+        if !alreadyBumpedState {
+            try? await stateStore.bumpStateVersion()
+        }
+        if willSignalWorkingSet {
+            coalescedWorkingSetSignalTask?.cancel()
+            coalescedWorkingSetSignalTask = nil
+        } else {
+            scheduleCoalescedWorkingSetSignal()
         }
     }
 
@@ -2355,8 +2415,9 @@ actor DriveFileProviderEngine {
                 transferItems: activeItems
             )
 
-            activeUploadingItemIDs = pendingBefore
-            defer { activeUploadingItemIDs.removeAll() }
+            if !pendingBefore.isEmpty {
+                await beginUploading(pendingBefore)
+            }
 
             let existingMode = beforeState?.syncMode ?? .onDemand
             do {
@@ -2370,13 +2431,17 @@ actor DriveFileProviderEngine {
                 lastRemoteCheckAt = Date()
                 let conflictIDs = result.status.catalogConflictIDs(in: result.catalog)
                 let conflictsChanged = (try? await stateStore.setConflictItemIDs(conflictIDs)) ?? false
-                let catalogChanged = beforeSnap?.catalog.revision != result.catalog.revision
+                let revisionChanged = beforeSnap?.catalog.revision != result.catalog.revision
+                let catalogChanged = revisionChanged
                     || beforeSnap?.catalog.items != result.catalog.items
                 let afterState = try? await replica.readState()
                 let pendingAfter = afterState?.pendingItemIDs ?? []
                 let pendingCleared = !pendingBefore.isEmpty && pendingAfter.isEmpty
-                if pendingCleared && !catalogChanged && !conflictsChanged {
+                let anchorChanged = revisionChanged || conflictsChanged
+                var bumpedStateVersion = false
+                if (catalogChanged || pendingCleared) && !anchorChanged {
                     try? await stateStore.bumpStateVersion()
+                    bumpedStateVersion = true
                 }
                 if result.status.hasConflicts {
                     let conflictItems = Self.makeTransferItems(
@@ -2414,11 +2479,25 @@ actor DriveFileProviderEngine {
                     )
                 }
                 let shouldNotify = catalogChanged || conflictsChanged || pendingCleared
+                if !pendingBefore.isEmpty {
+                    await endUploading(
+                        pendingBefore,
+                        alreadyBumpedState: anchorChanged || bumpedStateVersion,
+                        willSignalWorkingSet: shouldNotify
+                    )
+                }
                 if shouldNotify {
                     onNotifyChange(domainID, true)
                 }
                 return shouldNotify
             } catch DriveError.offlineConflict {
+                if !pendingBefore.isEmpty {
+                    await endUploading(
+                        pendingBefore,
+                        alreadyBumpedState: false,
+                        willSignalWorkingSet: false
+                    )
+                }
                 lastRemoteCheckAt = Date()
                 let conflictItems = Self.makeTransferItems(
                     from: beforeSnap?.catalog,
@@ -2436,6 +2515,15 @@ actor DriveFileProviderEngine {
                     transferItems: conflictItems
                 )
                 throw DriveError.offlineConflict
+            } catch {
+                if !pendingBefore.isEmpty {
+                    await endUploading(
+                        pendingBefore,
+                        alreadyBumpedState: false,
+                        willSignalWorkingSet: false
+                    )
+                }
+                throw error
             }
         }
 

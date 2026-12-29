@@ -2,6 +2,7 @@ import CoreServices
 import CryptoKit
 import Darwin
 import Foundation
+import os
 import UniformTypeIdentifiers
 
 public enum BlobPayloadError: Error, LocalizedError, Equatable, Sendable {
@@ -141,9 +142,54 @@ public typealias BlobPayloadTransport = @Sendable (
 ///
 /// Security invariant: Always uses unauthenticated `com.atproto.sync.getBlob` on the
 /// resolved target PDS and rejects `.permissionedSpace` locators before any transport call.
-public actor BlobPayloadService {
+public struct BlobPayloadService: Sendable {
     /// Default maximum blob payload size (50 MiB) enforced during streaming fetches.
     public static let defaultMaxBlobBytes: Int = 50 * 1024 * 1024
+
+    /// Dedicated concurrent background queue for blocking disk I/O, quarantine checks/writes,
+    /// and SHA-256 verification so callers never block `@MainActor` or the Swift cooperative pool.
+    private static let ioQueue = DispatchQueue(
+        label: "blue.catbird.atprotodrive.blob-payload-io",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
+    private static let streamingReadChunkBytes = 64 * 1024
+
+    private static func runCancellableBlockingIO<T: Sendable>(
+        _ operation: @escaping @Sendable (_ checkCancellation: @Sendable () throws -> Void) throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let cancelled = OSAllocatedUnfairLock(initialState: false)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                ioQueue.async {
+                    let checkCancellation: @Sendable () throws -> Void = {
+                        if cancelled.withLock({ $0 }) || Task.isCancelled {
+                            throw CancellationError()
+                        }
+                    }
+                    do {
+                        try checkCancellation()
+                        continuation.resume(returning: try operation(checkCancellation))
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+    }
+
+    private static func runBlockingIO<T: Sendable>(
+        _ operation: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await runCancellableBlockingIO { checkCancellation in
+            try checkCancellation()
+            return try operation()
+        }
+    }
 
     public static var defaultPreviewRootDirectory: URL {
         FileManager.default.temporaryDirectory
@@ -325,7 +371,9 @@ public actor BlobPayloadService {
 
         let byteCount = Int64(response.data.count)
         onProgress?(.verifying, byteCount, byteCount)
-        let verification = try Self.verify(data: response.data, expectedCID: locator.cid)
+        let verification = try await Self.runBlockingIO {
+            try Self.verify(data: response.data, expectedCID: locator.cid)
+        }
 
         return VerifiedBlobPayload(
             locator: locator,
@@ -419,13 +467,16 @@ public actor BlobPayloadService {
         }
 
         let effectiveMaxBytes = maxBytes ?? maxBlobBytes
-        if let cached = try reusablePreviewFromDisk(
-            for: locator,
-            requestedMIME: requestedMIME,
-            allowActiveFormats: allowActiveFormats,
-            effectiveMaxBytes: effectiveMaxBytes,
-            onProgress: onProgress
-        ) {
+        if let cached = try await Self.runCancellableBlockingIO({ checkCancellation in
+            try self.reusablePreviewFromDisk(
+                for: locator,
+                requestedMIME: requestedMIME,
+                allowActiveFormats: allowActiveFormats,
+                effectiveMaxBytes: effectiveMaxBytes,
+                onProgress: onProgress,
+                checkCancellation: checkCancellation
+            )
+        }) {
             return cached
         }
 
@@ -444,7 +495,9 @@ public actor BlobPayloadService {
         }
 
         let targetURL = try previewFileURL(for: locator, mimeType: effectiveMIME)
-        try writeQuarantinedPreviewFile(verified.data, to: targetURL, removeEmptyParentOnFailure: false)
+        try await Self.runBlockingIO {
+            try self.writeQuarantinedPreviewFile(verified.data, to: targetURL, removeEmptyParentOnFailure: false)
+        }
 
         return BlobPreviewResult(
             locator: locator,
@@ -459,7 +512,8 @@ public actor BlobPayloadService {
         requestedMIME: String?,
         allowActiveFormats: Bool,
         effectiveMaxBytes: Int,
-        onProgress: (@Sendable (TransferState, Int64, Int64?) -> Void)?
+        onProgress: (@Sendable (TransferState, Int64, Int64?) -> Void)?,
+        checkCancellation: @Sendable () throws -> Void
     ) throws -> BlobPreviewResult? {
         guard let candidate = try existingPreviewCandidate(
             for: locator,
@@ -470,37 +524,16 @@ public actor BlobPayloadService {
         }
 
         let candidateURL = candidate.fileURL
-        let resourceValues = try? candidateURL.resourceValues(
-            forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
-        )
-        guard resourceValues?.isRegularFile == true,
-              resourceValues?.isSymbolicLink != true
-        else {
-            try? FileManager.default.removeItem(at: candidateURL)
-            return nil
-        }
-
-        if let fileSize = resourceValues?.fileSize, fileSize > effectiveMaxBytes {
-            try? FileManager.default.removeItem(at: candidateURL)
-            return nil
-        }
-
-        let data: Data
-        do {
-            data = try Data(contentsOf: candidateURL)
-        } catch {
-            try? FileManager.default.removeItem(at: candidateURL)
-            return nil
-        }
-
-        guard data.count <= effectiveMaxBytes else {
-            try? FileManager.default.removeItem(at: candidateURL)
-            return nil
-        }
-
         let verification: BlobVerificationResult
         do {
-            verification = try Self.verify(data: data, expectedCID: locator.cid)
+            verification = try Self.verifyFile(
+                at: candidateURL,
+                expectedCID: locator.cid,
+                maxBytes: effectiveMaxBytes,
+                checkCancellation: checkCancellation
+            )
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             try? FileManager.default.removeItem(at: candidateURL)
             return nil
@@ -515,7 +548,7 @@ public actor BlobPayloadService {
             }
         }
 
-        try Task.checkCancellation()
+        try checkCancellation()
         onProgress?(.verifying, verification.byteCount, verification.byteCount)
         return BlobPreviewResult(
             locator: locator,
@@ -536,7 +569,7 @@ public actor BlobPayloadService {
 
         if let requestedMIME {
             let expectedURL = try previewFileURL(for: locator, mimeType: requestedMIME)
-            guard FileManager.default.fileExists(atPath: expectedURL.path) else {
+            guard Self.pathEntryExists(at: expectedURL) else {
                 return nil
             }
             return (expectedURL, Self.canonicalPreviewMIMEType(requestedMIME))
@@ -546,26 +579,35 @@ public actor BlobPayloadService {
             Self.sanitizedPathComponent(did),
             isDirectory: true
         )
-        guard let entries = try? FileManager.default.contentsOfDirectory(
-            at: didDirectory,
-            includingPropertiesForKeys: nil
-        ) else {
+        guard Self.pathEntryExists(at: didDirectory) else {
             return nil
         }
 
         let sanitizedCID = Self.sanitizedPathComponent(locator.cid)
-        for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-            let ext = entry.pathExtension.lowercased()
-            if !ext.isEmpty,
-               entry.deletingPathExtension().lastPathComponent == sanitizedCID,
-               let inferredMIME = Self.safePreviewMIMETypeByExtension[ext] {
-                return (entry, inferredMIME)
+        for entry in Self.sortedSafePreviewExtensions {
+            let candidateURL = didDirectory.appendingPathComponent(
+                "\(sanitizedCID).\(entry.extension)",
+                isDirectory: false
+            )
+            if Self.pathEntryExists(at: candidateURL) {
+                return (candidateURL, entry.mimeType)
             }
-            if allowActiveFormats, entry.lastPathComponent == sanitizedCID {
-                return (entry, nil)
+        }
+        if allowActiveFormats {
+            let bareURL = didDirectory.appendingPathComponent(sanitizedCID, isDirectory: false)
+            if Self.pathEntryExists(at: bareURL) {
+                return (bareURL, nil)
             }
         }
         return nil
+    }
+
+    private static func pathEntryExists(at url: URL) -> Bool {
+        var st = stat()
+        return url.withUnsafeFileSystemRepresentation { path in
+            guard let path else { return false }
+            return lstat(path, &st) == 0
+        }
     }
 
     /// Validates, CID-verifies, quarantines, and atomically materializes an already-fetched blob payload
@@ -581,49 +623,51 @@ public actor BlobPayloadService {
         declaredMIMEType: String? = nil,
         verifiedContentType: String? = nil,
         requireVerifiedContentType: Bool = true
-    ) throws -> BlobPreviewResult {
-        let verification = try Self.verify(data: data, expectedCID: locator.cid)
-        let effectiveMIME = try Self.resolveSafePreviewMIMEType(
-            declaredMIMEType: declaredMIMEType,
-            verifiedContentType: verifiedContentType,
-            requireVerifiedContentType: requireVerifiedContentType
-        )
+    ) async throws -> BlobPreviewResult {
+        try await Self.runBlockingIO {
+            let verification = try Self.verify(data: data, expectedCID: locator.cid)
+            let effectiveMIME = try Self.resolveSafePreviewMIMEType(
+                declaredMIMEType: declaredMIMEType,
+                verifiedContentType: verifiedContentType,
+                requireVerifiedContentType: requireVerifiedContentType
+            )
 
-        let targetURL: URL
-        let isIsolatedRecordPreview: Bool
-        switch locator.scope {
-        case .publicRepository:
-            targetURL = try previewFileURL(for: locator, mimeType: effectiveMIME)
-            isIsolatedRecordPreview = false
-        case .permissionedSpace(_, let writerDID, _):
-            let sanitizedWriter = Self.sanitizedPathComponent(writerDID)
-            let sanitizedCID = Self.sanitizedPathComponent(locator.cid)
-            let filename: String
-            if let ext = Self.safePreviewFileExtension(forMIMEType: effectiveMIME), !ext.isEmpty {
-                filename = "\(sanitizedCID).\(ext)"
-            } else {
-                filename = sanitizedCID
+            let targetURL: URL
+            let isIsolatedRecordPreview: Bool
+            switch locator.scope {
+            case .publicRepository:
+                targetURL = try self.previewFileURL(for: locator, mimeType: effectiveMIME)
+                isIsolatedRecordPreview = false
+            case .permissionedSpace(_, let writerDID, _):
+                let sanitizedWriter = Self.sanitizedPathComponent(writerDID)
+                let sanitizedCID = Self.sanitizedPathComponent(locator.cid)
+                let filename: String
+                if let ext = Self.safePreviewFileExtension(forMIMEType: effectiveMIME), !ext.isEmpty {
+                    filename = "\(sanitizedCID).\(ext)"
+                } else {
+                    filename = sanitizedCID
+                }
+                targetURL = self.previewRootDirectory
+                    .appendingPathComponent("Records", isDirectory: true)
+                    .appendingPathComponent(sanitizedWriter, isDirectory: true)
+                    .appendingPathComponent(UUID().uuidString, isDirectory: true)
+                    .appendingPathComponent(filename, isDirectory: false)
+                isIsolatedRecordPreview = true
             }
-            targetURL = previewRootDirectory
-                .appendingPathComponent("Records", isDirectory: true)
-                .appendingPathComponent(sanitizedWriter, isDirectory: true)
-                .appendingPathComponent(UUID().uuidString, isDirectory: true)
-                .appendingPathComponent(filename, isDirectory: false)
-            isIsolatedRecordPreview = true
+
+            try self.writeQuarantinedPreviewFile(
+                data,
+                to: targetURL,
+                removeEmptyParentOnFailure: isIsolatedRecordPreview
+            )
+
+            return BlobPreviewResult(
+                locator: locator,
+                fileURL: targetURL,
+                contentType: effectiveMIME,
+                verification: verification
+            )
         }
-
-        try writeQuarantinedPreviewFile(
-            data,
-            to: targetURL,
-            removeEmptyParentOnFailure: isIsolatedRecordPreview
-        )
-
-        return BlobPreviewResult(
-            locator: locator,
-            fileURL: targetURL,
-            contentType: effectiveMIME,
-            verification: verification
-        )
     }
 
     private func writeQuarantinedPreviewFile(
@@ -634,18 +678,40 @@ public actor BlobPayloadService {
         let parentDirectory = targetURL.deletingLastPathComponent()
         try PrivateFileStorage.createPrivateDirectory(at: previewRootDirectory, withIntermediateDirectories: true)
         try PrivateFileStorage.createPrivateDirectory(at: parentDirectory, withIntermediateDirectories: true)
-        try data.write(to: targetURL, options: [.atomic])
-        try FileManager.default.setAttributes(
-            [.posixPermissions: PrivateFileStorage.filePermissions],
-            ofItemAtPath: targetURL.path
+
+        let stageURL = parentDirectory.appendingPathComponent(
+            ".\(targetURL.lastPathComponent).\(UUID().uuidString).tmp",
+            isDirectory: false
         )
-        try? PrivateFileStorage.excludeFromBackup(targetURL)
         do {
-            try applyQuarantine(targetURL)
+            try data.write(to: stageURL, options: [.withoutOverwriting])
+            try FileManager.default.setAttributes(
+                [.posixPermissions: PrivateFileStorage.filePermissions],
+                ofItemAtPath: stageURL.path
+            )
+            try? PrivateFileStorage.excludeFromBackup(stageURL)
+            try applyQuarantine(stageURL)
+
+            let renameResult = stageURL.withUnsafeFileSystemRepresentation { src in
+                targetURL.withUnsafeFileSystemRepresentation { dst in
+                    guard let src, let dst else {
+                        errno = EINVAL
+                        return Int32(-1)
+                    }
+                    return rename(src, dst)
+                }
+            }
+            guard renameResult == 0 else {
+                let err = errno
+                throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+            }
         } catch {
-            try? FileManager.default.removeItem(at: targetURL)
+            try? FileManager.default.removeItem(at: stageURL)
             if removeEmptyParentOnFailure {
                 try? FileManager.default.removeItem(at: parentDirectory)
+            }
+            if case BlobPayloadError.quarantineFailed(_, let reason) = error {
+                throw BlobPayloadError.quarantineFailed(path: targetURL.path, reason: reason)
             }
             throw error
         }
@@ -728,7 +794,7 @@ public actor BlobPayloadService {
         let verified = try await fetchVerifiedBlob(locator, maxBytes: maxBytes, onProgress: onProgress)
         try Task.checkCancellation()
         try await publication?.begin()
-        try writeQuarantinedDownload(verified.data, to: destinationURL)
+        try await writeQuarantinedDownload(verified.data, to: destinationURL)
         return BlobDownloadResult(
             locator: locator,
             destinationURL: destinationURL,
@@ -742,12 +808,14 @@ public actor BlobPayloadService {
     public func writeQuarantinedDownload(
         _ data: Data,
         to destinationURL: URL
-    ) throws {
-        try Self.writeVerifiedDataAtomically(
-            data,
-            to: destinationURL,
-            applyQuarantine: applyQuarantine
-        )
+    ) async throws {
+        try await Self.runBlockingIO {
+            try Self.writeVerifiedDataAtomically(
+                data,
+                to: destinationURL,
+                applyQuarantine: self.applyQuarantine
+            )
+        }
     }
 
     /// Writes a verified blob into an already-opened private batch staging directory (`openat` with
@@ -760,27 +828,29 @@ public actor BlobPayloadService {
         parentFD parent: Int32,
         stageName stage: String,
         stageDirectoryURL: URL
-    ) throws {
-        let fd = openat(folder, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard fd >= 0 else { throw DriveError.cannotWrite }
-        do {
-            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            try handle.write(contentsOf: data)
-            try handle.close()
+    ) async throws {
+        try await Self.runBlockingIO {
+            let fd = openat(folder, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw DriveError.cannotWrite }
+            do {
+                let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+                try handle.write(contentsOf: data)
+                try handle.close()
 
-            var opened = stat(), current = stat()
-            guard fstat(folder, &opened) == 0,
-                  fstatat(parent, stage, &current, AT_SYMLINK_NOFOLLOW) == 0,
-                  opened.st_dev == current.st_dev,
-                  opened.st_ino == current.st_ino else {
-                throw DriveError.cannotWrite
+                var opened = stat(), current = stat()
+                guard fstat(folder, &opened) == 0,
+                      fstatat(parent, stage, &current, AT_SYMLINK_NOFOLLOW) == 0,
+                      opened.st_dev == current.st_dev,
+                      opened.st_ino == current.st_ino else {
+                    throw DriveError.cannotWrite
+                }
+
+                let stagedFileURL = stageDirectoryURL.appendingPathComponent(name, isDirectory: false)
+                try self.applyQuarantine(stagedFileURL)
+            } catch {
+                unlinkat(folder, name, 0)
+                throw error
             }
-
-            let stagedFileURL = stageDirectoryURL.appendingPathComponent(name, isDirectory: false)
-            try applyQuarantine(stagedFileURL)
-        } catch {
-            unlinkat(folder, name, 0)
-            throw error
         }
     }
 
@@ -998,6 +1068,97 @@ public actor BlobPayloadService {
         )
     }
 
+    /// Streams a regular file from disk in fixed 64 KiB chunks without loading it into memory,
+    /// rejecting symlinks (`O_NOFOLLOW`), non-regular files (`fstat`), and files exceeding `maxBytes`,
+    /// while checking cancellation and incrementally verifying its canonical CIDv1 raw SHA-256 digest.
+    static func verifyFile(
+        at fileURL: URL,
+        expectedCID: String,
+        maxBytes: Int,
+        checkCancellation: @Sendable () throws -> Void = { try Task.checkCancellation() }
+    ) throws -> BlobVerificationResult {
+        let expectedDigest = try extractRawSHA256Digest(from: expectedCID)
+        let fd: Int32 = fileURL.withUnsafeFileSystemRepresentation { path in
+            guard let path else {
+                errno = EINVAL
+                return -1
+            }
+            return open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        }
+        guard fd >= 0 else {
+            let err = errno
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        defer { close(fd) }
+
+        var fileStat = stat()
+        guard fstat(fd, &fileStat) == 0 else {
+            let err = errno
+            throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+        }
+        guard (fileStat.st_mode & S_IFMT) == S_IFREG else {
+            throw POSIXError(.EINVAL)
+        }
+        guard maxBytes >= 0, fileStat.st_size >= 0, fileStat.st_size <= Int64(maxBytes) else {
+            throw BlobPayloadError.payloadTooLarge(maxBytes: maxBytes)
+        }
+
+        let chunkSize = streamingReadChunkBytes
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+        var hasher = CryptoKit.SHA256()
+        var totalBytes: Int64 = 0
+        let maxBytes64 = Int64(maxBytes)
+
+        while true {
+            try checkCancellation()
+            let bytesRead: Int = buffer.withUnsafeMutableBytes { rawBuffer in
+                guard let baseAddress = rawBuffer.baseAddress else {
+                    errno = EINVAL
+                    return -1
+                }
+                return Darwin.read(fd, baseAddress, chunkSize)
+            }
+            if bytesRead < 0 {
+                let err = errno
+                if err == EINTR {
+                    continue
+                }
+                throw POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO)
+            }
+            if bytesRead == 0 {
+                break
+            }
+
+            let nextTotal = totalBytes + Int64(bytesRead)
+            guard nextTotal <= maxBytes64 else {
+                throw BlobPayloadError.payloadTooLarge(maxBytes: maxBytes)
+            }
+            totalBytes = nextTotal
+
+            buffer.withUnsafeBytes { rawBuffer in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(rebasing: rawBuffer.prefix(bytesRead)))
+            }
+        }
+
+        let actualDigest = Data(hasher.finalize())
+        let expectedHex = hexString(expectedDigest)
+        let actualHex = hexString(actualDigest)
+
+        guard actualDigest == expectedDigest else {
+            throw BlobPayloadError.cidDigestMismatch(
+                cid: expectedCID,
+                expectedSHA256: expectedHex,
+                actualSHA256: actualHex
+            )
+        }
+
+        return BlobVerificationResult(
+            cid: expectedCID,
+            sha256Hex: actualHex,
+            byteCount: totalBytes
+        )
+    }
+
     /// Extracts the 32-byte SHA-256 digest from a canonical base32 CIDv1 (`b...`) raw blob CID.
     public static func extractRawSHA256Digest(from cidString: String) throws -> Data {
         guard !cidString.isEmpty else {
@@ -1118,6 +1279,11 @@ public actor BlobPayloadService {
         "mov": "video/quicktime",
         "webm": "video/webm"
     ]
+
+    private static let sortedSafePreviewExtensions: [(extension: String, mimeType: String)] =
+        safePreviewMIMETypeByExtension
+            .sorted { $0.key < $1.key }
+            .map { (extension: $0.key, mimeType: $0.value) }
 
     public static func isSafePreviewFormat(mimeType: String?) -> Bool {
         DrivePreviewTrustPolicy.isSafePreviewFormat(mimeType: mimeType)

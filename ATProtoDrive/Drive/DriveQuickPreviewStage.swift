@@ -504,11 +504,9 @@ struct DriveQuickPreviewStage: View {
                 }
             }
 
-            if !item.isFolder {
+            if !item.isFolder && item.fileExtension != DriveArchive.fileExtension {
                 Button("Pop Out", systemImage: "arrow.up.forward.square") {
-                    if let url = model.preview {
-                        model.popOutPreview = url
-                    }
+                    Task { await model.preparePopOutPreview() }
                 }
                 .controlSize(.small)
                 .disabled(model.preview == nil || model.blockedPreviewNotice != nil)
@@ -644,6 +642,8 @@ struct DriveQuickPreviewStage: View {
     private var content: some View {
         if item.isFolder {
             folderPreview
+        } else if item.fileExtension == DriveArchive.fileExtension {
+            archivePreview
         } else if let blocked = model.blockedPreviewNotice {
             ContentUnavailableView {
                 Label(blocked.title, systemImage: "shield.lefthalf.filled")
@@ -658,47 +658,89 @@ struct DriveQuickPreviewStage: View {
                 }
                 .buttonStyle(.borderedProminent)
             }
-        } else if let url = model.preview {
-            ZStack {
-                switch prepared {
-                case .loading:
-                    loadingPreview
-                case .image(let decoded):
-                    imagePreview(decoded)
-                        .transition(reduceMotion ? .identity : .opacity)
-                case .pdf(let document):
-                    DrivePDFPreviewRepresentable(
-                        document: document,
-                        currentPageIndex: $pdfPageIndex,
-                        zoom: $zoom,
-                        navigationRequest: pdfNavigationRequest,
-                        requestedPageIndex: pdfRequestedPage
-                    )
-                    .padding(10)
-                    .transition(reduceMotion ? .identity : .opacity)
-                case .text(let decoded):
-                    textPreview(decoded)
-                        .transition(reduceMotion ? .identity : .opacity)
-                case .quickLook(let qlURL):
-                    DriveQLPreviewRepresentable(
-                        url: qlURL,
-                        autostarts: model.trustOrigin.allowsPreviewAutostart
-                    )
-                        .id(qlURL)
-                        .clipShape(RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
-                                .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
-                        )
-                        .padding(12)
-                        .transition(reduceMotion ? .identity : .opacity)
+        } else {
+            switch model.previewState {
+            case .ready(let url):
+                readyPreview(url: url)
+            case .loading(_, let bytesCompleted, let totalBytes):
+                loadingPreview(bytesCompleted: bytesCompleted, totalBytes: totalBytes)
+            case .failed(let message):
+                unavailablePreview(message: message)
+            case .idle:
+                if let url = model.preview {
+                    readyPreview(url: url)
+                } else if isOversizedForInlinePreview || model.previewProblem != nil {
+                    unavailablePreview(message: model.previewProblem)
+                } else {
+                    cancelledPreview
                 }
             }
-            .animation(DriveTheme.Motion.quick(reduceMotion: reduceMotion), value: contentTransitionTag(url: url))
-        } else if model.isPreparingPreview {
-            loadingPreview
-        } else {
-            unavailablePreview
+        }
+    }
+
+    private func readyPreview(url: URL) -> some View {
+        ZStack {
+            switch prepared {
+            case .loading:
+                loadingPreview(bytesCompleted: 0, totalBytes: nil)
+            case .image(let decoded):
+                imagePreview(decoded)
+                    .transition(reduceMotion ? .identity : .opacity)
+            case .pdf(let document):
+                DrivePDFPreviewRepresentable(
+                    document: document,
+                    currentPageIndex: $pdfPageIndex,
+                    zoom: $zoom,
+                    navigationRequest: pdfNavigationRequest,
+                    requestedPageIndex: pdfRequestedPage
+                )
+                .padding(10)
+                .transition(reduceMotion ? .identity : .opacity)
+            case .text(let decoded):
+                textPreview(decoded)
+                    .transition(reduceMotion ? .identity : .opacity)
+            case .quickLook(let qlURL):
+                DriveQLPreviewRepresentable(
+                    url: qlURL,
+                    autostarts: model.trustOrigin.allowsPreviewAutostart
+                )
+                    .id(qlURL)
+                    .clipShape(RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                            .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
+                    )
+                    .padding(12)
+                    .transition(reduceMotion ? .identity : .opacity)
+            }
+        }
+        .animation(DriveTheme.Motion.quick(reduceMotion: reduceMotion), value: contentTransitionTag(url: url))
+    }
+
+    private var archivePreview: some View {
+        ContentUnavailableView {
+            Label(item.name, systemImage: "lock.doc.fill")
+                .foregroundStyle(.indigo.gradient)
+        } description: {
+            Text("Encrypted ATProtoDrive backups cannot be previewed in Quick Look. Verify or restore this archive to inspect its contents.")
+        } actions: {
+            Button("Verify or Restore Backup…") {
+                model.dialog = .openBackup(item)
+            }
+            .buttonStyle(.borderedProminent)
+        }
+    }
+
+    private var cancelledPreview: some View {
+        ContentUnavailableView {
+            Label("Preview Cancelled", systemImage: "eye.slash")
+        } description: {
+            Text("Load this file to preview it inline.")
+        } actions: {
+            Button("Load Preview") {
+                model.openInlinePreview(for: item)
+            }
+            .buttonStyle(.borderedProminent)
         }
     }
 
@@ -726,7 +768,7 @@ struct DriveQuickPreviewStage: View {
         }
     }
 
-    private var loadingPreview: some View {
+    private func loadingPreview(bytesCompleted: Int64, totalBytes: Int64?) -> some View {
         VStack(spacing: 12) {
             DriveIcon(item: item, size: 48)
                 .opacity(0.85)
@@ -735,32 +777,50 @@ struct DriveQuickPreviewStage: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .frame(maxWidth: 320)
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                Text("Preparing preview…")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                if !item.isFolder {
-                    Text("·")
-                        .foregroundStyle(.tertiary)
-                    Text(item.displaySize)
+            if let total = totalBytes, total > 0 {
+                ProgressView(value: Double(min(bytesCompleted, total)), total: Double(total))
+                    .frame(maxWidth: 260)
+                Text(
+                    "\(ByteCountFormatter.string(fromByteCount: bytesCompleted, countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))"
+                )
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .monospacedDigit()
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Preparing preview…")
                         .font(.callout)
-                        .monospacedDigit()
                         .foregroundStyle(.secondary)
+                    if !item.isFolder {
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        Text(item.displaySize)
+                            .font(.callout)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
+            if model.isPreparingPreview {
+                Button("Cancel") {
+                    model.cancelPreview()
+                }
+                .controlSize(.small)
+            }
         }
+        .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var unavailablePreview: some View {
+    private func unavailablePreview(message: String?) -> some View {
         VStack(spacing: 14) {
             DriveIcon(item: item, size: 54)
             VStack(spacing: 6) {
                 Text(isOversizedForInlinePreview ? "File Too Large for Inline Preview" : "Preview Unavailable")
                     .font(.headline)
-                Text(fallbackDescription)
+                Text(fallbackDescription(message: message))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -795,12 +855,12 @@ struct DriveQuickPreviewStage: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private var fallbackDescription: String {
+    private func fallbackDescription(message: String?) -> String {
         if isOversizedForInlinePreview {
             let ceiling = ByteCountFormatter.string(fromByteCount: DriveFormat.maximumQuickLookBytes, countStyle: .file)
             return "Inline Quick Preview supports files up to \(ceiling). Save a copy to Finder to open “\(item.name)” in its native app."
         }
-        return model.problem ?? "This file format could not be rendered inline. Save a copy to Finder to inspect it externally."
+        return message ?? model.previewProblem ?? "This file format could not be rendered inline. Save a copy to Finder to inspect it externally."
     }
 
     // MARK: - Image Preview Stage
@@ -1131,7 +1191,7 @@ struct DriveQuickPreviewStage: View {
         }
     }
 
-    private nonisolated static func decodeImage(at url: URL) -> DecodedImagePreview? {
+    nonisolated private static func decodeImage(at url: URL) -> DecodedImagePreview? {
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithURL(url as CFURL, options) else { return nil }
         // Let Quick Look animate multi-frame GIF/APNG/WebP files smoothly.
@@ -1163,7 +1223,7 @@ struct DriveQuickPreviewStage: View {
         )
     }
 
-    private nonisolated static func decodeText(at url: URL, isMarkdown: Bool, isJSON: Bool) -> DecodedTextPreview? {
+    nonisolated private static func decodeText(at url: URL, isMarkdown: Bool, isJSON: Bool) -> DecodedTextPreview? {
         guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? handle.close() }
         guard let chunk = try? handle.read(upToCount: DriveQuickPreviewText.maxPreviewBytes + 1) else { return nil }

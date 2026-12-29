@@ -230,9 +230,9 @@ extension DriveV3Store {
             switch driveError {
             case .fileChanged, .tooLarge, .invalidData, .invalidBlock, .invalidName,
                  .invalidLocation, .readOnly, .wrongPolicy, .unsupportedServer,
-                 .notConfigured, .rolledBack, .accountChanged, .expansionLimitExceeded,
-                 .unsupportedFile, .duplicateName, .missing, .previewTooLarge,
-                 .previewFormatNotAllowed:
+                 .notConfigured, .rolledBack, .accountChanged, .groupAuthorityRequired,
+                 .expansionLimitExceeded, .unsupportedFile, .duplicateName, .missing,
+                 .previewTooLarge, .previewFormatNotAllowed:
                 return true
             case .conflict, .disconnected, .offline, .storageFull, .vaultLocked,
                  .syncInProgress, .pendingChanges, .offlineConflict, .cannotWrite,
