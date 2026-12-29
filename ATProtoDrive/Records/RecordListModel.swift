@@ -9,6 +9,7 @@ import Observation
 import Petrel
 import UniformTypeIdentifiers
 import SwiftUI
+import SwanSpaces
 
 public struct BlobRefEntry: Identifiable, Hashable, Sendable {
     public var id: String { cid }

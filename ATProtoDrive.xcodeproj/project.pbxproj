@@ -59,6 +59,7 @@
 		A100000000000000000000B5 /* TestCARFixtureHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = A100000000000000000000B6 /* TestCARFixtureHelper.swift */; };
 		A10000000000000000000070 /* Petrel in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000060 /* Petrel */; };
 		A10000000000000000000072 /* PetrelGroups in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000062 /* PetrelGroups */; };
+		A10000000000000000000071 /* SwanSpaces in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000061 /* SwanSpaces */; };
 		B10000000000000000000021 /* AccessClassification.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000011 /* AccessClassification.swift */; };
 		B10000000000000000000022 /* ResourceReference.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000012 /* ResourceReference.swift */; };
 		B10000000000000000000023 /* BrowserModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = B10000000000000000000013 /* BrowserModels.swift */; };
@@ -237,7 +238,9 @@
 		E70000000000000000000822 /* ATProtoDriveFileProvider.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = E70000000000000000000701 /* ATProtoDriveFileProvider.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		E70000000000000000000824 /* ATProtoDriveSyncAgent.app in Embed Sync Agent */ = {isa = PBXBuildFile; fileRef = E70000000000000000000702 /* ATProtoDriveSyncAgent.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		E70000000000000000000A02 /* Petrel in Frameworks */ = {isa = PBXBuildFile; productRef = E70000000000000000000A01 /* Petrel */; };
+		E70000000000000000000A04 /* SwanSpaces in Frameworks */ = {isa = PBXBuildFile; productRef = E70000000000000000000A03 /* SwanSpaces */; };
 		E70000000000000000000A12 /* Petrel in Frameworks */ = {isa = PBXBuildFile; productRef = E70000000000000000000A11 /* Petrel */; };
+		E70000000000000000000A14 /* SwanSpaces in Frameworks */ = {isa = PBXBuildFile; productRef = E70000000000000000000A13 /* SwanSpaces */; };
 		E70000000000000000000502 /* DriveFileProviderEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000501 /* DriveFileProviderEngineTests.swift */; };
 		E70000000000000000000504 /* DriveBackgroundSyncTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E70000000000000000000503 /* DriveBackgroundSyncTests.swift */; };
 		E80000000000000000000102 /* DriveSpaceVault.swift in Sources */ = {isa = PBXBuildFile; fileRef = E80000000000000000000101 /* DriveSpaceVault.swift */; };
@@ -667,6 +670,7 @@
 			files = (
 				A10000000000000000000070 /* Petrel in Frameworks */,
 				A10000000000000000000072 /* PetrelGroups in Frameworks */,
+				A10000000000000000000071 /* SwanSpaces in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -682,6 +686,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				E70000000000000000000A02 /* Petrel in Frameworks */,
+				E70000000000000000000A04 /* SwanSpaces in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -690,6 +695,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				E70000000000000000000A12 /* Petrel in Frameworks */,
+				E70000000000000000000A14 /* SwanSpaces in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1200,6 +1206,7 @@
 			packageProductDependencies = (
 				A10000000000000000000060 /* Petrel */,
 				A10000000000000000000062 /* PetrelGroups */,
+				A10000000000000000000061 /* SwanSpaces */,
 			);
 			productName = ATProtoDrive;
 			productReference = A10000000000000000000011 /* ATProtoDrive.app */;
@@ -1241,6 +1248,7 @@
 			name = ATProtoDriveFileProvider;
 			packageProductDependencies = (
 				E70000000000000000000A01 /* Petrel */,
+				E70000000000000000000A03 /* SwanSpaces */,
 			);
 			productName = ATProtoDriveFileProvider;
 			productReference = E70000000000000000000701 /* ATProtoDriveFileProvider.appex */;
@@ -1261,6 +1269,7 @@
 			name = ATProtoDriveSyncAgent;
 			packageProductDependencies = (
 				E70000000000000000000A11 /* Petrel */,
+				E70000000000000000000A13 /* SwanSpaces */,
 			);
 			productName = ATProtoDriveSyncAgent;
 			productReference = E70000000000000000000702 /* ATProtoDriveSyncAgent.app */;
@@ -1291,7 +1300,8 @@
 			);
 			mainGroup = A10000000000000000000002;
 			packageReferences = (
-				A10000000000000000000050 /* XCRemoteSwiftPackageReference "Petrel" */,
+				A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */,
+				A10000000000000000000051 /* XCLocalSwiftPackageReference "../swan" */,
 			);
 			productRefGroup = A10000000000000000000005 /* Products */;
 			projectDirPath = "";
@@ -2130,37 +2140,52 @@
 		};
 /* End XCConfigurationList section */
 
-/* Begin XCRemoteSwiftPackageReference section */
-		A10000000000000000000050 /* XCRemoteSwiftPackageReference "Petrel" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/joshlacal/Petrel.git";
-			requirement = {
-				kind = revision;
-				revision = fdfb032a8dfb4ebeda4d48d53e92161d0e4f63f3;
-			};
+/* Begin XCLocalSwiftPackageReference section */
+		A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../Petrel;
 		};
-/* End XCRemoteSwiftPackageReference section */
+		A10000000000000000000051 /* XCLocalSwiftPackageReference "../swan" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../Swan;
+		};
+/* End XCLocalSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
 		A10000000000000000000060 /* Petrel */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = A10000000000000000000050 /* XCRemoteSwiftPackageReference "Petrel" */;
+			package = A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */;
 			productName = Petrel;
 		};
 		A10000000000000000000062 /* PetrelGroups */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = A10000000000000000000050 /* XCRemoteSwiftPackageReference "Petrel" */;
+			package = A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */;
 			productName = PetrelGroups;
+		};
+		A10000000000000000000061 /* SwanSpaces */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000000000000000000051 /* XCLocalSwiftPackageReference "../swan" */;
+			productName = SwanSpaces;
 		};
 		E70000000000000000000A01 /* Petrel */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = A10000000000000000000050 /* XCRemoteSwiftPackageReference "Petrel" */;
+			package = A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */;
 			productName = Petrel;
+		};
+		E70000000000000000000A03 /* SwanSpaces */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000000000000000000051 /* XCLocalSwiftPackageReference "../swan" */;
+			productName = SwanSpaces;
 		};
 		E70000000000000000000A11 /* Petrel */ = {
 			isa = XCSwiftPackageProductDependency;
-			package = A10000000000000000000050 /* XCRemoteSwiftPackageReference "Petrel" */;
+			package = A10000000000000000000050 /* XCLocalSwiftPackageReference "../Petrel" */;
 			productName = Petrel;
+		};
+		E70000000000000000000A13 /* SwanSpaces */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000000000000000000051 /* XCLocalSwiftPackageReference "../swan" */;
+			productName = SwanSpaces;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

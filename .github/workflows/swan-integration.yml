@@ -10,6 +10,7 @@ on:
       - 'DriveLabyrinth/Cargo.toml'
       - 'DriveLabyrinth/Cargo.lock'
       - 'script/test_swan.sh'
+      - '.github/sibling-pins.json'
       - '.github/workflows/swan-integration.yml'
   push:
     branches: [main]

@@ -7,11 +7,146 @@ import CryptoKit
 import Foundation
 import Petrel
 import PetrelCrypto
+import SwanSpaces
 import Testing
 @testable import ATProtoDrive
 
 @Suite("RepoVerifier and Verification Pipeline Tests")
 struct RepoVerifierTests {
+
+    // MARK: - Step 1: Known-Good P-256 (ES256) CAR Verification
+
+    @Test("RepoVerifier verifies known-good P-256 (ES256) CAR fixture")
+    func testVerifyKnownGoodP256CAR() async throws {
+        let fixture = try await TestCARFixtureHelper.makeFixture()
+
+        // Persist fixture to disk
+        let fixtureDir = FileManager.default.temporaryDirectory.appendingPathComponent("ATProtoDriveFixtures", isDirectory: true)
+        try? FileManager.default.createDirectory(at: fixtureDir, withIntermediateDirectories: true)
+        let fixtureURL = fixtureDir.appendingPathComponent("space-repo.car")
+        try fixture.carData.write(to: fixtureURL)
+
+        let report = try await RepoVerifier.verify(
+            carData: fixture.carData,
+            authorDID: TestCARFixtureHelper.authorDID,
+            space: fixture.spaceRef,
+            authorSigningKey: fixture.publicKey.rawRepresentation
+        )
+
+        #expect(report.rev == TestCARFixtureHelper.revision)
+        guard case let .verified(recordCount) = report.outcome else {
+            Issue.record("Expected .verified outcome, got \(report.outcome)")
+            return
+        }
+        #expect(recordCount == 2)
+    }
+
+    // MARK: - Step 2: Known-Good secp256k1 (ES256K) CAR Verification
+
+    @Test("RepoVerifier verifies known-good secp256k1 (ES256K) CAR fixture from reference PDS")
+    func testVerifyKnownGoodSecp256k1CAR() async throws {
+        let fixture = try await TestCARFixtureHelper.makeSecp256k1Fixture()
+
+        let report = try await RepoVerifier.verify(
+            carData: fixture.carData,
+            authorDID: TestCARFixtureHelper.authorDID,
+            space: fixture.spaceRef,
+            authorSigningKey: fixture.publicKeyBytes
+        )
+
+        #expect(report.rev == TestCARFixtureHelper.revision)
+        guard case let .verified(recordCount) = report.outcome else {
+            Issue.record("Expected .verified outcome for secp256k1 CAR, got \(report.outcome)")
+            return
+        }
+        #expect(recordCount == 2)
+    }
+
+    // MARK: - Step 3: Genuine Commitment Mismatch Reporting (Finding 1)
+
+    @Test("RepoVerifier reports genuine expected and computed LtHash commitments on commitment mismatch")
+    func testVerifyCommitmentMismatchReportsGenuineExpectedAndComputedHashes() async throws {
+        let fixture = try await TestCARFixtureHelper.makeCommitmentMismatchFixture()
+
+        let report = try await RepoVerifier.verify(
+            carData: fixture.carData,
+            authorDID: TestCARFixtureHelper.authorDID,
+            space: fixture.spaceRef,
+            authorSigningKey: fixture.publicKey.rawRepresentation
+        )
+
+        #expect(report.rev == TestCARFixtureHelper.revision)
+        guard case let .hashMismatch(expected, computed) = report.outcome else {
+            Issue.record("Expected .hashMismatch outcome, got \(report.outcome)")
+            return
+        }
+        #expect(expected == fixture.expectedHex)
+        #expect(computed == fixture.computedHex)
+        #expect(expected != computed)
+    }
+
+    // MARK: - Step 4: Malformed archive on Corrupted Record Block
+
+    @Test("RepoVerifier returns malformedArchive after flipping one byte in a record block")
+    func testVerifyMalformedCAROnCorruptedRecordBlock() async throws {
+        let fixture = try await TestCARFixtureHelper.makeFixture()
+
+        // Corrupt one byte in the trailing record block
+        var corruptedCAR = fixture.carData
+        let lastIndex = corruptedCAR.index(before: corruptedCAR.endIndex)
+        corruptedCAR[lastIndex] ^= 0x01
+
+        let report = try await RepoVerifier.verify(
+            carData: corruptedCAR,
+            authorDID: TestCARFixtureHelper.authorDID,
+            space: fixture.spaceRef,
+            authorSigningKey: fixture.publicKey.rawRepresentation
+        )
+
+        #expect(report.rev == TestCARFixtureHelper.revision)
+        guard case .malformedArchive = report.outcome else {
+            Issue.record("Expected .malformedArchive outcome for corrupted record block, got \(report.outcome)")
+            return
+        }
+    }
+
+    // MARK: - Step 5: Signature Invalid with Wrong Key
+
+    @Test("RepoVerifier returns signatureInvalid when author signing key does not match commit signature")
+    func testVerifySignatureInvalidWithWrongKey() async throws {
+        let fixture = try await TestCARFixtureHelper.makeFixture()
+        let differentKey = P256.Signing.PrivateKey()
+
+        let report = try await RepoVerifier.verify(
+            carData: fixture.carData,
+            authorDID: TestCARFixtureHelper.authorDID,
+            space: fixture.spaceRef,
+            authorSigningKey: differentKey.publicKey.rawRepresentation
+        )
+
+        #expect(report.rev == TestCARFixtureHelper.revision)
+        #expect(report.outcome == .signatureInvalid)
+    }
+
+    // MARK: - Step 6: Malformed archive Handling on Truncated Data
+
+    @Test("RepoVerifier returns malformedArchive on truncated or invalid CAR bytes")
+    func testVerifyMalformedCAROnTruncatedData() async throws {
+        let fixture = try await TestCARFixtureHelper.makeFixture()
+        let truncated = fixture.carData.prefix(20)
+
+        let report = try await RepoVerifier.verify(
+            carData: Data(truncated),
+            authorDID: TestCARFixtureHelper.authorDID,
+            space: fixture.spaceRef,
+            authorSigningKey: fixture.publicKey.rawRepresentation
+        )
+
+        guard case .malformedArchive = report.outcome else {
+            Issue.record("Expected .malformedArchive outcome for truncated CAR data, got \(report.outcome)")
+            return
+        }
+    }
 
     // MARK: - Step 7: Malformed archive Remains Visible for Requested Repo Rev (Finding 2)
 
@@ -76,6 +211,78 @@ struct RepoVerifierTests {
 
         // Must reject verified badge because wire rev != repo rev
         #expect(model.verificationReport(for: repo) == nil)
+    }
+
+    // MARK: - Step 9: Linear-Time Recovery Index Performance (Finding 3)
+
+    @Test("InMemorySpaceRecoveryIndex performs O(1) insertions and lookups without quadratic slowdown across distinct CIDs")
+    func testLinearTimeRecoveryIndexPerformanceWithLargeEntrySet() async throws {
+        let entryCount = 3_000
+
+        // Build 3,000 index entries with 3,000 DISTINCT CIDs
+        var entries: [SpaceCARRecoveryIndexEntry] = []
+        entries.reserveCapacity(entryCount)
+        for i in 0 ..< entryCount {
+            var cborBytes = Data([0xa1, 0x61, 0x61]) // {"a": i}
+            cborBytes.append(contentsOf: withUnsafeBytes(of: UInt32(i).bigEndian) { Array($0) })
+            let cid = CID.fromDAGCBOR(cborBytes)
+            let path = String(format: "app.bsky.feed.post/%06d", i)
+            entries.append(SpaceCARRecoveryIndexEntry(path: path, cid: cid))
+        }
+
+        // Test insertion and per-CID consumption time
+        let startTime = ContinuousClock.now
+        let recoveryIndex = InMemorySpaceRecoveryIndex()
+        for entry in entries {
+            try await recoveryIndex.insert(entry)
+        }
+
+        // Sequentially inspect and consume each of the 3,000 canonical entries.
+        for expectedEntry in entries {
+            let next = try await recoveryIndex.nextUnconsumedCanonicalEntry()
+            #expect(next?.path == expectedEntry.path)
+            #expect(next?.cid == expectedEntry.cid)
+            #expect(try await recoveryIndex.hasConsumedCID(expectedEntry.cid) == false)
+            try await recoveryIndex.consumeEntry(expectedEntry)
+            #expect(try await recoveryIndex.hasConsumedCID(expectedEntry.cid) == true)
+        }
+
+        let afterConsume = try await recoveryIndex.nextUnconsumedCanonicalEntry()
+        #expect(afterConsume == nil)
+
+        let elapsedTime = ContinuousClock.now - startTime
+        // 3,000 distinct insertions + 3,000 distinct lookups + 3,000 distinct consumptions
+        // In linear time this takes about 0.3 s, or 1 s while other tests run. Quadratic would take over 10 s.
+        #expect(elapsedTime < .seconds(5))
+    }
+
+    @Test("InMemorySpaceRecoveryIndex uses DAG-CBOR path order and consumes shared-CID paths individually")
+    func testRecoveryIndexCanonicalOrderAndSharedCIDConsumption() async throws {
+        let sharedCID = CID.fromDAGCBOR(Data([0xa1, 0x61, 0x61, 0x01]))
+        let distinctCID = CID.fromDAGCBOR(Data([0xa1, 0x61, 0x62, 0x02]))
+        let recoveryIndex = InMemorySpaceRecoveryIndex()
+        let longerShared = SpaceCARRecoveryIndexEntry(path: "aa", cid: sharedCID)
+        let laterSameLength = SpaceCARRecoveryIndexEntry(path: "z", cid: distinctCID)
+        let shorterShared = SpaceCARRecoveryIndexEntry(path: "b", cid: sharedCID)
+
+        try await recoveryIndex.insert(longerShared)
+        try await recoveryIndex.insert(laterSameLength)
+        try await recoveryIndex.insert(shorterShared)
+
+        #expect(try await recoveryIndex.nextUnconsumedCanonicalEntry() == shorterShared)
+        #expect(try await recoveryIndex.hasConsumedCID(sharedCID) == false)
+        try await recoveryIndex.consumeEntry(shorterShared)
+        #expect(try await recoveryIndex.hasConsumedCID(sharedCID) == true)
+
+        #expect(try await recoveryIndex.nextUnconsumedCanonicalEntry() == laterSameLength)
+        await #expect(throws: SpaceCARStreamingError.invalidRecordOrder) {
+            try await recoveryIndex.consumeEntry(longerShared)
+        }
+        try await recoveryIndex.consumeEntry(laterSameLength)
+
+        #expect(try await recoveryIndex.nextUnconsumedCanonicalEntry() == longerShared)
+        try await recoveryIndex.consumeEntry(longerShared)
+        #expect(try await recoveryIndex.nextUnconsumedCanonicalEntry() == nil)
     }
 
     // MARK: - Public Key Format Support (P-256 and secp256k1)

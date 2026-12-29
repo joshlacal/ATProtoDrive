@@ -5,6 +5,7 @@
 
 import SwiftUI
 import Petrel
+import SwanSpaces
 
 @MainActor
 private struct BrowserSceneRoot: View {

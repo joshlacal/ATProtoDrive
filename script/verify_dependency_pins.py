@@ -1,25 +1,33 @@
 #!/usr/bin/env python3
-"""Verify that ATProtoDrive manifests pin all dependencies to immutable revisions or exact versions.
+"""Verify that ATProtoDrive manifests and sibling pins enforce immutable revisions.
 
 Checks:
-1. ATProtoDrive.xcodeproj/project.pbxproj has zero XCLocalSwiftPackageReference or
-   relative parent sibling paths, every XCRemoteSwiftPackageReference pins an
-   immutable 40-char lowercase hex commit revision (or exact version), and the app
-   graph does not mix Swan into Xcode alongside a conflicting Petrel revision.
-2. ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
-   is valid JSON and records matching 40-char revisions for every remote package
-   referenced by ATProtoDrive.xcodeproj/project.pbxproj.
-3. Integration/Swan/Package.swift and Integration/Swan/Client/Package.swift have
+1. ATProtoDrive.xcodeproj/project.pbxproj: every XCLocalSwiftPackageReference must
+   point to a direct sibling directory (../<Repo>) that is pinned to a 40-char
+   lowercase hex commit SHA in .github/sibling-pins.json; any
+   XCRemoteSwiftPackageReference must pin a 40-char lowercase hex revision or
+   exactVersion.
+2. .github/sibling-pins.json: valid JSON object mapping sibling repository names
+   to 40-char lowercase hex SHAs, matching every Xcode sibling reference and
+   staying consistent with Integration/Swan/**/Package.swift and
+   DriveLabyrinth/Cargo.toml.
+3. .github/workflows/*.yml: no hardcoded sibling revision env vars, no inline
+   joshlacal/<sibling> checkouts/clones, and every repo passed to
+   .github/scripts/checkout-siblings.sh is declared in .github/sibling-pins.json.
+4. ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+   is valid JSON and records 40-char lowercase hex revisions for every pin.
+5. Integration/Swan/Package.swift and Integration/Swan/Client/Package.swift have
    zero .package(path: ...) entries and zero floating version ranges (from:,
    .upToNextMajor, .upToNextMinor, branch:, ..<, ...).
-4. DriveLabyrinth/Cargo.toml has zero relative path dependencies, zero wildcard
+6. DriveLabyrinth/Cargo.toml has zero relative path dependencies, zero wildcard
    versions ("*") in dependency/patch tables, and every git dependency/patch
    specifies a 40-char lowercase hex rev (no branch/tag).
-5. DriveLabyrinth/Cargo.lock records explicit source URLs for every package other
+7. DriveLabyrinth/Cargo.lock records explicit source URLs for every package other
    than drive-labyrinth itself, including git+https://...#<40-hex> sources for all
    9 external sibling crates.
-6. DriveLabyrinth/deny.toml sets wildcards = "deny".
-7. Opt-in local developer override files (DriveLabyrinth/.cargo/config.toml,
+8. DriveLabyrinth/deny.toml sets wildcards = "deny", unknown-git = "deny", and
+   unknown-registry = "deny".
+9. Opt-in local developer override files (DriveLabyrinth/.cargo/config.toml,
    *.local.xcworkspace) are not tracked in git.
 """
 
@@ -28,13 +36,36 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
 from pathlib import Path
 
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+REPO_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+DIRECT_SIBLING_RE = re.compile(r"^\.\./([A-Za-z0-9._-]+)$")
 GIT_LOCK_SOURCE_RE = re.compile(r"^git\+https://[^#]+#[0-9a-f]{40}$")
+
+REV_ENV_RE = re.compile(
+    r"^\s*([A-Z0-9_]+_REV)\s*:\s*[\"']?([0-9a-fA-F]{7,40})[\"']?\s*(?:#.*)?$",
+    re.MULTILINE,
+)
+CHECKOUT_SIBLING_REPO_RE = re.compile(
+    r"^\s*repository\s*:\s*[\"']?joshlacal/([A-Za-z0-9._-]+)[\"']?\s*(?:#.*)?$",
+    re.MULTILINE,
+)
+INLINE_REF_SHA_RE = re.compile(
+    r"^\s*ref\s*:\s*[\"']?([0-9a-fA-F]{40})[\"']?\s*(?:#.*)?$",
+    re.MULTILINE,
+)
+DIRECT_GIT_CLONE_OR_FETCH_RE = re.compile(
+    r"\bgit\b[^\n]*https://github\.com/joshlacal/([A-Za-z0-9._-]+?)(?:\.git)?(?:\s|[\"']|$)",
+)
+HELPER_CALL_RE = re.compile(
+    r"(?:^|[;&|]\s*|\s)(?:\./(?:[A-Za-z0-9._-]+/)?)?\.github/scripts/checkout-siblings\.sh\b([^\n#]*)",
+    re.MULTILINE,
+)
 
 EXPECTED_EXTERNAL_SIBLING_CRATES = (
     "atproto-spaces",
@@ -62,38 +93,75 @@ FLOATING_SWIFTPM_PATTERNS = (
 )
 
 
-def check_pbxproj(root: Path) -> tuple[dict[str, str], list[str]]:
+def load_sibling_pins(root: Path) -> tuple[dict[str, str], list[str]]:
+    errors: list[str] = []
+    manifest_path = root / ".github" / "sibling-pins.json"
+    if not manifest_path.is_file():
+        return {}, [f"Missing sibling pin manifest: {manifest_path}"]
+
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return {}, [f".github/sibling-pins.json: invalid JSON: {exc}"]
+
+    if not isinstance(data, dict) or not data:
+        return {}, [".github/sibling-pins.json: must be a non-empty JSON object"]
+
+    pins: dict[str, str] = {}
+    for repo, sha in data.items():
+        if not isinstance(repo, str) or not REPO_NAME_RE.fullmatch(repo):
+            errors.append(
+                f".github/sibling-pins.json: invalid sibling repository name {repo!r}"
+            )
+            continue
+        if not isinstance(sha, str) or not SHA40_RE.fullmatch(sha):
+            errors.append(
+                f".github/sibling-pins.json: sibling {repo!r} must map to a 40-char lowercase hex SHA, got {sha!r}"
+            )
+            continue
+        pins[repo] = sha
+
+    return pins, errors
+
+
+def check_pbxproj(
+    root: Path, sibling_pins: dict[str, str]
+) -> tuple[dict[str, str], set[str], list[str]]:
     errors: list[str] = []
     remote_revs: dict[str, str] = {}
+    local_siblings: set[str] = set()
     pbx = root / "ATProtoDrive.xcodeproj" / "project.pbxproj"
     if not pbx.is_file():
-        return remote_revs, [f"Missing Xcode project file: {pbx}"]
+        return remote_revs, local_siblings, [f"Missing Xcode project file: {pbx}"]
 
     text = pbx.read_text(encoding="utf-8")
 
-    if "XCLocalSwiftPackageReference" in text:
-        errors.append(
-            "ATProtoDrive.xcodeproj/project.pbxproj: contains forbidden XCLocalSwiftPackageReference"
-        )
-
-    for match in re.finditer(r"relativePath\s*=\s*([^;\n]+);", text):
-        rel_val = match.group(1).strip().strip('"')
-        if ".." in rel_val:
+    local_block_re = re.compile(
+        r"isa\s*=\s*XCLocalSwiftPackageReference\s*;(.*?)\n\t\t\};",
+        re.DOTALL,
+    )
+    for block in local_block_re.finditer(text):
+        body = block.group(1)
+        rel_match = re.search(r"relativePath\s*=\s*([^;\n]+);", body)
+        rel_val = rel_match.group(1).strip().strip('"') if rel_match else ""
+        sibling_match = DIRECT_SIBLING_RE.fullmatch(rel_val)
+        if not sibling_match:
             errors.append(
-                f"ATProtoDrive.xcodeproj/project.pbxproj: relative sibling path {rel_val!r} is forbidden"
+                f"ATProtoDrive.xcodeproj/project.pbxproj: XCLocalSwiftPackageReference path {rel_val!r} must be a direct sibling '../<Repo>'"
+            )
+            continue
+        repo_name = sibling_match.group(1)
+        local_siblings.add(repo_name)
+        if repo_name not in sibling_pins:
+            errors.append(
+                f"ATProtoDrive.xcodeproj/project.pbxproj: local sibling {rel_val!r} is not pinned in .github/sibling-pins.json"
             )
 
     remote_block_re = re.compile(
         r"isa\s*=\s*XCRemoteSwiftPackageReference\s*;(.*?)\n\t\t\};",
         re.DOTALL,
     )
-    blocks = list(remote_block_re.finditer(text))
-    if not blocks:
-        errors.append(
-            "ATProtoDrive.xcodeproj/project.pbxproj: no XCRemoteSwiftPackageReference entries found"
-        )
-
-    for block in blocks:
+    for block in remote_block_re.finditer(text):
         body = block.group(1)
         url_match = re.search(r'repositoryURL\s*=\s*"([^"]+)"\s*;', body)
         kind_match = re.search(r"kind\s*=\s*([A-Za-z0-9_]+)\s*;", body)
@@ -115,13 +183,94 @@ def check_pbxproj(root: Path) -> tuple[dict[str, str], list[str]]:
                 f"ATProtoDrive.xcodeproj/project.pbxproj: {url} uses disallowed requirement kind {kind!r} (expected 'revision' or 'exactVersion')"
             )
 
-    has_swan = any(url.rstrip("/").endswith("/Swan.git") for url in remote_revs)
-    if has_swan:
+    if not local_siblings and not remote_revs:
         errors.append(
-            "ATProtoDrive.xcodeproj/project.pbxproj: must not depend on Swan in the app graph (Swan pins a conflicting Petrel revision; keep Swan in the separate Integration/Swan graph)"
+            "ATProtoDrive.xcodeproj/project.pbxproj: no Swift package references found"
         )
 
-    return remote_revs, errors
+    return remote_revs, local_siblings, errors
+
+
+def _extract_helper_repos(arg_string: str) -> list[str]:
+    try:
+        tokens = shlex.split(arg_string)
+    except ValueError:
+        tokens = arg_string.split()
+
+    repos: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("&&", "||", ";", "|"):
+            break
+        if tok == "--dest":
+            i += 2
+            continue
+        if tok.startswith("--dest=") or tok in ("--all", "--") or tok.startswith("-"):
+            i += 1
+            continue
+        if "$" in tok:
+            i += 1
+            continue
+        repos.append(tok)
+        i += 1
+    return repos
+
+
+def check_workflows(root: Path, sibling_pins: dict[str, str]) -> list[str]:
+    errors: list[str] = []
+    workflows_dir = root / ".github" / "workflows"
+    files: list[Path] = []
+    if workflows_dir.is_dir():
+        files.extend(sorted(workflows_dir.glob("*.yml")))
+        files.extend(sorted(workflows_dir.glob("*.yaml")))
+    actions_dir = root / ".github" / "actions"
+    if actions_dir.is_dir():
+        files.extend(sorted(actions_dir.glob("**/action.yml")))
+        files.extend(sorted(actions_dir.glob("**/action.yaml")))
+
+    if not files:
+        return [f"No workflow files found under {workflows_dir}"]
+
+    for path in files:
+        rel = path.relative_to(root)
+        text = path.read_text(encoding="utf-8")
+
+        for match in REV_ENV_RE.finditer(text):
+            errors.append(
+                f"{rel}: hardcoded sibling revision env var {match.group(1)}={match.group(2)}; "
+                "use .github/sibling-pins.json instead"
+            )
+
+        for match in CHECKOUT_SIBLING_REPO_RE.finditer(text):
+            errors.append(
+                f"{rel}: inline checkout of joshlacal/{match.group(1)}; "
+                "use .github/scripts/checkout-siblings.sh instead"
+            )
+
+        for match in INLINE_REF_SHA_RE.finditer(text):
+            errors.append(
+                f"{rel}: inline hardcoded commit ref {match.group(1)}; "
+                "use .github/sibling-pins.json instead"
+            )
+
+        for match in DIRECT_GIT_CLONE_OR_FETCH_RE.finditer(text):
+            repo_name = match.group(1)
+            errors.append(
+                f"{rel}: direct git clone/fetch of joshlacal/{repo_name}; "
+                "use .github/scripts/checkout-siblings.sh instead"
+            )
+
+        for match in HELPER_CALL_RE.finditer(text):
+            requested = _extract_helper_repos(match.group(1))
+            for repo_name in requested:
+                if repo_name not in sibling_pins:
+                    errors.append(
+                        f"{rel}: checkout-siblings.sh requests {repo_name!r}, "
+                        "which is absent from .github/sibling-pins.json"
+                    )
+
+    return errors
 
 
 def check_package_resolved(root: Path, expected_remote_revs: dict[str, str]) -> list[str]:
@@ -172,7 +321,9 @@ def check_package_resolved(root: Path, expected_remote_revs: dict[str, str]) -> 
     return errors
 
 
-def check_swift_manifests(root: Path) -> list[str]:
+def check_swift_manifests(
+    root: Path, sibling_pins: dict[str, str]
+) -> list[str]:
     errors: list[str] = []
     pkg_call_re = re.compile(r"\.package\s*\(([^)]*)\)", re.DOTALL)
 
@@ -203,13 +354,35 @@ def check_swift_manifests(root: Path) -> list[str]:
                     errors.append(
                         f"{rel_path}: {desc} is forbidden: .package({args.strip()})"
                     )
+            url_match = re.search(r'\burl\s*:\s*"([^"]+)"', args)
             rev_match = re.search(r'\brevision\s*:\s*"([^"]+)"', args)
             exact_match = re.search(r'\bexact\s*:\s*"([^"]+)"', args)
             if rev_match:
-                if not SHA40_RE.fullmatch(rev_match.group(1)):
+                rev = rev_match.group(1)
+                if not SHA40_RE.fullmatch(rev):
                     errors.append(
-                        f"{rel_path}: revision must be 40-char lowercase hex, got {rev_match.group(1)!r}"
+                        f"{rel_path}: revision must be 40-char lowercase hex, got {rev!r}"
                     )
+                elif url_match:
+                    url = url_match.group(1)
+                    if (
+                        rel_path == Path("Integration/Swan/Client/Package.swift")
+                        and url == "https://github.com/joshlacal/Petrel.git"
+                        and "Petrel" in sibling_pins
+                        and rev != sibling_pins["Petrel"]
+                    ):
+                        errors.append(
+                            f"{rel_path}: Petrel revision {rev} does not match .github/sibling-pins.json ({sibling_pins['Petrel']})"
+                        )
+                    if (
+                        rel_path == Path("Integration/Swan/Package.swift")
+                        and url == "https://github.com/joshlacal/Swan.git"
+                        and "Swan" in sibling_pins
+                        and rev != sibling_pins["Swan"]
+                    ):
+                        errors.append(
+                            f"{rel_path}: Swan revision {rev} does not match .github/sibling-pins.json ({sibling_pins['Swan']})"
+                        )
             elif not exact_match:
                 errors.append(
                     f"{rel_path}: .package({args.strip()}) must specify either 'revision:' or 'exact:'"
@@ -219,7 +392,10 @@ def check_swift_manifests(root: Path) -> list[str]:
 
 
 def _validate_cargo_dep_table(
-    table: dict, section_label: str, errors: list[str]
+    table: dict,
+    section_label: str,
+    sibling_pins: dict[str, str],
+    errors: list[str],
 ) -> None:
     for dep_name, spec in table.items():
         if isinstance(spec, str):
@@ -245,6 +421,14 @@ def _validate_cargo_dep_table(
                 errors.append(
                     f"DriveLabyrinth/Cargo.toml: [{section_label}] git dependency {dep_name!r} must pin a 40-char lowercase hex rev, got {rev!r}"
                 )
+            elif (
+                spec["git"] == "https://github.com/joshlacal/Petrel.git"
+                and "Petrel" in sibling_pins
+                and rev != sibling_pins["Petrel"]
+            ):
+                errors.append(
+                    f"DriveLabyrinth/Cargo.toml: [{section_label}] {dep_name!r} Petrel rev {rev} does not match .github/sibling-pins.json ({sibling_pins['Petrel']})"
+                )
             for forbidden_key in ("branch", "tag"):
                 if forbidden_key in spec:
                     errors.append(
@@ -252,7 +436,7 @@ def _validate_cargo_dep_table(
                     )
 
 
-def check_cargo_toml(root: Path) -> list[str]:
+def check_cargo_toml(root: Path, sibling_pins: dict[str, str]) -> list[str]:
     errors: list[str] = []
     cargo_toml = root / "DriveLabyrinth" / "Cargo.toml"
     if not cargo_toml.is_file():
@@ -265,7 +449,7 @@ def check_cargo_toml(root: Path) -> list[str]:
 
     for key in ("dependencies", "dev-dependencies", "build-dependencies"):
         if isinstance(data.get(key), dict):
-            _validate_cargo_dep_table(data[key], key, errors)
+            _validate_cargo_dep_table(data[key], key, sibling_pins, errors)
 
     targets = data.get("target")
     if isinstance(targets, dict):
@@ -275,14 +459,19 @@ def check_cargo_toml(root: Path) -> list[str]:
             for key in ("dependencies", "dev-dependencies", "build-dependencies"):
                 if isinstance(target_table.get(key), dict):
                     _validate_cargo_dep_table(
-                        target_table[key], f"target.{target_cfg}.{key}", errors
+                        target_table[key],
+                        f"target.{target_cfg}.{key}",
+                        sibling_pins,
+                        errors,
                     )
 
     patches = data.get("patch")
     if isinstance(patches, dict):
         for source_name, patch_table in patches.items():
             if isinstance(patch_table, dict):
-                _validate_cargo_dep_table(patch_table, f"patch.{source_name}", errors)
+                _validate_cargo_dep_table(
+                    patch_table, f"patch.{source_name}", sibling_pins, errors
+                )
 
     return errors
 
@@ -403,11 +592,14 @@ def check_no_committed_local_overrides(root: Path) -> list[str]:
 
 def check_repo(root: Path) -> list[str]:
     errors: list[str] = []
-    remote_revs, pbx_errors = check_pbxproj(root)
+    sibling_pins, sibling_errors = load_sibling_pins(root)
+    errors.extend(sibling_errors)
+    remote_revs, _local_siblings, pbx_errors = check_pbxproj(root, sibling_pins)
     errors.extend(pbx_errors)
+    errors.extend(check_workflows(root, sibling_pins))
     errors.extend(check_package_resolved(root, remote_revs))
-    errors.extend(check_swift_manifests(root))
-    errors.extend(check_cargo_toml(root))
+    errors.extend(check_swift_manifests(root, sibling_pins))
+    errors.extend(check_cargo_toml(root, sibling_pins))
     errors.extend(check_cargo_lock(root))
     errors.extend(check_deny_toml(root))
     errors.extend(check_no_committed_local_overrides(root))
@@ -432,7 +624,7 @@ def main() -> int:
         return 1
 
     print(
-        "PASS: All Xcode, SwiftPM, Cargo, Cargo.lock, and deny.toml dependency pins and provenance checks succeeded."
+        "PASS: All sibling pins, Xcode, SwiftPM, Cargo, Cargo.lock, workflow, and deny.toml provenance checks succeeded."
     )
     return 0
 

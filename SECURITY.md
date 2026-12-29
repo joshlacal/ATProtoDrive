@@ -33,23 +33,22 @@ If you cannot access GitHub Security Advisories, contact the repository maintain
 
 ## Cryptographic & Supply-Chain Dependency Updates
 
-ATProtoDrive builds by default against commit-pinned remote GitHub revisions of its core AT Protocol, Spaces, OAuth, and Labyrinth encryption repositories alongside locked transitive manifests (`Package.resolved` and `DriveLabyrinth/Cargo.lock`), so clean standalone checkouts resolve deterministically without sibling directories on disk:
+ATProtoDrive pins its core AT Protocol, Spaces, OAuth, and Labyrinth encryption dependencies to immutable 40-character Git commit SHAs alongside locked transitive manifests (`Package.resolved` and `DriveLabyrinth/Cargo.lock`):
 
-- **SwiftPM (`ATProtoDrive.xcodeproj/project.pbxproj`, `Package.resolved`, `Integration/Swan/**/Package.swift`):** `ATProtoDrive.xcodeproj` pins `joshlacal/Petrel` by 40-character Git commit revision (standalone without `Swan`), while `Integration/Swan/Package.swift` preserves the separate `joshlacal/Swan` integration graph with exact version pins for transitive dependencies such as `apple/swift-log`.
-- **Cargo (`DriveLabyrinth/Cargo.toml`, `DriveLabyrinth/Cargo.lock`, `DriveLabyrinth/deny.toml`):** `joshlacal/labyrinth`, `joshlacal/catbird-atproto`, and `joshlacal/Petrel` pinned by 40-character Git commit revision, with `wildcards = "deny"` and explicit `allow-git` source allowlisting in `DriveLabyrinth/deny.toml`.
+- **Xcode SwiftPM siblings (`.github/sibling-pins.json`, `ATProtoDrive.xcodeproj/project.pbxproj`, `Package.resolved`):** `ATProtoDrive.xcodeproj` retains the tested local sibling references (`../Petrel` and `../Swan`) while `.github/sibling-pins.json` pins their exact 40-character commit SHAs for reproducible checkouts via `.github/scripts/checkout-siblings.sh` (used by macOS CI).
+- **Swan integration SwiftPM (`Integration/Swan/**/Package.swift`):** `Integration/Swan/Package.swift` and `Integration/Swan/Client/Package.swift` pin `joshlacal/Swan` and `joshlacal/Petrel` by 40-character Git commit revision with exact version pins for transitive dependencies such as `apple/swift-log`.
+- **Cargo (`DriveLabyrinth/Cargo.toml`, `DriveLabyrinth/Cargo.lock`, `DriveLabyrinth/deny.toml`):** `joshlacal/labyrinth`, `joshlacal/catbird-atproto`, and `joshlacal/Petrel` are pinned by 40-character Git commit revision so Linux and macOS Rust builds resolve standalone without sibling directories, with `wildcards = "deny"` and explicit `allow-git` source allowlisting in `DriveLabyrinth/deny.toml`.
 
 ### Opt-In Local Multi-Repository Overrides
 
-For simultaneous local development across sibling checkouts (`../Petrel`, `../Swan`, `../labyrinth`, `../catbird-atproto`), use untracked, gitignored local overrides rather than editing committed manifests:
-
-- **Cargo:** copy `DriveLabyrinth/.cargo/config.toml.local.example` to `DriveLabyrinth/.cargo/config.toml` (gitignored) and uncomment the `[patch]` entries for the local sibling repositories you are editing. Remove `DriveLabyrinth/.cargo/config.toml` before opening a pull request; CI rejects committed local override files.
-- **Xcode / SwiftPM:** use a local untracked `*.local.xcworkspace` or temporary Xcode package override during iteration, and revert before committing so `project.pbxproj` and `Package.resolved` stay pinned to upstream Git revisions.
+- **Cargo:** copy `DriveLabyrinth/.cargo/config.toml.local.example` to `DriveLabyrinth/.cargo/config.toml` (gitignored) and uncomment the `[patch]` entries for the local sibling repositories (`../labyrinth`, `../catbird-atproto`, `../Petrel`) you are editing. Remove `DriveLabyrinth/.cargo/config.toml` before opening a pull request; CI rejects committed local override files.
+- **Xcode / SwiftPM:** edit local `../Petrel` or `../Swan` checkouts directly during iteration, then push reviewed commits and update `.github/sibling-pins.json` (and `Package.resolved` / `Integration/Swan/**/Package.swift` as applicable) on the pull request.
 
 ### Automated CI Security Gates
 
 GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request targeting `main`, on every push to `main`, and on a daily schedule (for newly published RustSec advisories) with least-privilege `contents: read` permissions and commit-SHA-pinned actions:
 
-- **Dependency provenance & manifest pin check (`script/verify_dependency_pins.py`):** rejects relative sibling path dependencies, floating SwiftPM version ranges, wildcard Cargo dependencies, unpinned Git references, missing `source` entries in `DriveLabyrinth/Cargo.lock`, weakened `deny.toml` policies, conflicting `Swan` references in the app's Xcode graph, and tracked local override files.
+- **Dependency provenance & sibling pin check (`script/verify_dependency_pins.py`):** validates `.github/sibling-pins.json` against every `XCLocalSwiftPackageReference` in `ATProtoDrive.xcodeproj/project.pbxproj`, checks cross-manifest SHA consistency, rejects hardcoded sibling SHAs or inline sibling checkouts in workflows, rejects relative path dependencies and wildcard versions in `DriveLabyrinth/Cargo.toml`, rejects floating SwiftPM ranges in `Integration/Swan/**/Package.swift`, requires explicit `source` entries in `DriveLabyrinth/Cargo.lock`, verifies `deny.toml` policies, and rejects tracked local override files.
 - **Rust policy & advisory checks:** enforces `cargo deny --manifest-path DriveLabyrinth/Cargo.toml check bans sources` (with `wildcards = "deny"`) and reports RustSec advisories via `cargo audit --file DriveLabyrinth/Cargo.lock` and `cargo deny check advisories` without committed advisory suppressions.
 - **Locked Rust verification:** runs `cargo fmt --check`, `cargo clippy --locked --all-targets --all-features -- -D warnings`, `cargo test --locked --all-features`, and verifies `atd-recover` against `Practice.atdlock`.
 - **Release `XCTest` safety gate (`script/verify_release_no_xctest.sh`):** verifies production Swift sources on every PR and verifies compiled Release binaries (`ATProtoDrive`, `ATProtoDriveFileProvider`, `ATProtoDriveSyncAgent`) on macOS CI builds.
@@ -59,7 +58,7 @@ GitHub Actions (`.github/workflows/ci.yml`) runs on every pull request targeting
 When updating any cryptographic or protocol dependency:
 
 1. **Review upstream changes:** Inspect the exact diff in `Petrel`, `Swan`, `labyrinth`, or `catbird-atproto`, paying particular attention to key derivation, AEAD/DNDK-GCM framing, OAuth/DPoP token handling, and `.atdlock` recovery parsing.
-2. **Update pinned revisions and lockfiles:** Push the reviewed upstream commit, update the 40-character commit SHA in `DriveLabyrinth/Cargo.toml`, `ATProtoDrive.xcodeproj/project.pbxproj`, and `Integration/Swan/**/Package.swift` as applicable, and regenerate `DriveLabyrinth/Cargo.lock` / `Package.resolved`.
+2. **Update pinned revisions and lockfiles:** Push the reviewed upstream commit, update the 40-character commit SHA in `.github/sibling-pins.json`, `DriveLabyrinth/Cargo.toml`, and `Integration/Swan/**/Package.swift` as applicable, and regenerate `DriveLabyrinth/Cargo.lock` / `Package.resolved`.
 3. **Run provenance, advisory, and policy checks:**
    ```bash
    python3 script/verify_dependency_pins.py

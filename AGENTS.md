@@ -8,13 +8,10 @@ Canonical instructions for coding agents working in `ATProtoDrive` (`CLAUDE.md` 
 
 ## Dependencies & Local Overrides
 
-Clean checkouts resolve all Swift and Rust dependencies from commit-pinned GitHub revisions without sibling directories:
-- `Petrel` (`https://github.com/joshlacal/Petrel.git`, Swift ATProto SDK + `PetrelGroups` for the app, plus `rust/` crates used by the Rust bridge)
-- `Swan` (`https://github.com/joshlacal/Swan.git`, used in the separate `Integration/Swan` server integration graph)
-- `labyrinth` (`https://github.com/joshlacal/labyrinth.git`, Rust Partridge/Labyrinth encryption engine, built via `script/build_labyrinth.sh` with `--locked`)
-- `catbird-atproto` (`https://github.com/joshlacal/catbird-atproto.git`, `atproto-spaces`)
+- **Xcode Swift packages (`../Petrel`, `../Swan`):** `ATProtoDrive.xcodeproj` uses adjacent sibling checkouts (`../Petrel` for Swift ATProto SDK + `PetrelGroups`, `../Swan` for `SwanSpaces`), pinned to exact 40-character commit SHAs in `.github/sibling-pins.json` (run `./.github/scripts/checkout-siblings.sh --all` from a clean clone).
+- **Rust bridge & Swan integration:** `DriveLabyrinth/Cargo.toml` (`labyrinth`, `catbird-atproto`, `Petrel` Rust crates, built via `script/build_labyrinth.sh` with `--locked`) and `Integration/Swan/**/Package.swift` pin exact 40-character Git commit revisions directly without requiring local Rust sibling directories.
 
-For simultaneous multi-repository edits, use opt-in untracked local overrides (`DriveLabyrinth/.cargo/config.toml` copied from `DriveLabyrinth/.cargo/config.toml.local.example`, or a local untracked `*.local.xcworkspace` / Xcode package override) as documented in `README.md` and `SECURITY.md`.
+For simultaneous multi-repository Rust edits, copy `DriveLabyrinth/.cargo/config.toml.local.example` to `DriveLabyrinth/.cargo/config.toml` (gitignored) as documented in `README.md` and `SECURITY.md`.
 
 ## Build, Verify & Test Commands
 
