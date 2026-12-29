@@ -3,17 +3,29 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
-from pathlib import Path
 import sys
 import tempfile
 import unittest
+from pathlib import Path
+from types import ModuleType
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
 
-import verify_swan_manifest_compat as compat
+def _load_verifier() -> ModuleType:
+    module_path = Path(__file__).resolve().with_name("verify_swan_manifest_compat.py")
+    spec = importlib.util.spec_from_file_location(
+        "verify_swan_manifest_compat", module_path
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Could not load verifier module from {module_path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+compat = _load_verifier()
 
 
 SWAN_MANIFEST_FIXTURE = """\
@@ -156,7 +168,9 @@ class VerifySwanManifestCompatTests(unittest.TestCase):
             self.assertIn("swift-log", joined)
             self.assertIn("hummingbird", joined)
 
-    def test_comment_stripping_preserves_urls_and_ignores_commented_packages(self) -> None:
+    def test_comment_stripping_preserves_urls_and_ignores_commented_packages(
+        self,
+    ) -> None:
         raw = """\
 // swift-tools-version: 6.1
 // .package(url: "https://github.com/apple/swift-nio.git", exact: "9.9.9")
@@ -174,7 +188,11 @@ let package = Package(
 
     def test_version_range_boundary_intersections(self) -> None:
         r_half_open = compat.VersionRange(
-            compat.SemVer(3, 15, 1), True, compat.SemVer(6, 0, 0), False, "3.15.1..<6.0.0"
+            compat.SemVer(3, 15, 1),
+            True,
+            compat.SemVer(6, 0, 0),
+            False,
+            "3.15.1..<6.0.0",
         )
         r_exact_6 = compat.VersionRange(
             compat.SemVer(6, 0, 0), True, compat.SemVer(6, 0, 0), True, "exact 6.0.0"

@@ -16,14 +16,16 @@ Verifies that:
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import json
-from pathlib import Path
 import re
 import sys
+from dataclasses import dataclass
+from pathlib import Path
 
 SEMVER_RE = re.compile(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?$")
-TOOLS_VERSION_RE = re.compile(r"^\s*//\s*swift-tools-version\s*:\s*(\d+(?:\.\d+){1,2})\b")
+TOOLS_VERSION_RE = re.compile(
+    r"^\s*//\s*swift-tools-version\s*:\s*(\d+(?:\.\d+){1,2})\b"
+)
 
 
 @dataclass(frozen=True, order=True)
@@ -33,7 +35,7 @@ class SemVer:
     patch: int
 
     @classmethod
-    def parse(cls, raw: str) -> "SemVer":
+    def parse(cls, raw: str) -> SemVer:
         match = SEMVER_RE.match(raw.strip())
         if not match:
             raise ValueError(f"unsupported semantic version: {raw!r}")
@@ -70,7 +72,7 @@ class VersionRange:
                     return False
         return True
 
-    def intersects(self, other: "VersionRange") -> bool:
+    def intersects(self, other: VersionRange) -> bool:
         # Greatest lower bound
         if self.lower > other.lower:
             lo, lo_inc = self.lower, self.lower_inclusive
@@ -225,7 +227,9 @@ def extract_package_calls(text: str) -> list[str]:
     return calls
 
 
-def parse_version_requirement(args: str) -> tuple[VersionRange | None, str | None, str | None]:
+def parse_version_requirement(
+    args: str,
+) -> tuple[VersionRange | None, str | None, str | None]:
     m = re.search(r'\bexact\s*:\s*"([^"]+)"', args)
     if m:
         ver = SemVer.parse(m.group(1))
@@ -241,7 +245,11 @@ def parse_version_requirement(args: str) -> tuple[VersionRange | None, str | Non
     if m:
         lo = SemVer.parse(m.group(1))
         hi = SemVer(lo.major, lo.minor + 1, 0)
-        return VersionRange(lo, True, hi, False, f"upToNextMinor {lo} ({lo}..<{hi})"), None, None
+        return (
+            VersionRange(lo, True, hi, False, f"upToNextMinor {lo} ({lo}..<{hi})"),
+            None,
+            None,
+        )
 
     m = re.search(r'\bfrom\s*:\s*"([^"]+)"', args)
     if m:
@@ -305,10 +313,16 @@ def parse_manifest(path: Path, label: str | None = None) -> ManifestSummary:
     )
 
 
-def compare_manifests(left: ManifestSummary, right: ManifestSummary, check_tools_version: bool = False) -> list[str]:
+def compare_manifests(
+    left: ManifestSummary, right: ManifestSummary, check_tools_version: bool = False
+) -> list[str]:
     errors: list[str] = []
 
-    if check_tools_version and left.tools_version is not None and right.tools_version is not None:
+    if (
+        check_tools_version
+        and left.tools_version is not None
+        and right.tools_version is not None
+    ):
         if left.tools_version > right.tools_version:
             errors.append(
                 f"swift-tools-version conflict: {left.name} requires {left.tools_version} "
@@ -337,7 +351,9 @@ def compare_manifests(left: ManifestSummary, right: ManifestSummary, check_tools
     return errors
 
 
-def check_package_resolved(resolved_path: Path, manifests: list[ManifestSummary]) -> list[str]:
+def check_package_resolved(
+    resolved_path: Path, manifests: list[ManifestSummary]
+) -> list[str]:
     errors: list[str] = []
     data = json.loads(resolved_path.read_text(encoding="utf-8"))
     pins = data.get("pins", [])
@@ -385,7 +401,10 @@ def verify_compatibility(
     petrel_manifest: Path | None = None,
 ) -> tuple[list[str], dict[str, int]]:
     errors: list[str] = []
-    for required, label in ((drive_swan_manifest, "Drive/Swan integration manifest"), (swan_manifest, "Swan manifest")):
+    for required, label in (
+        (drive_swan_manifest, "Drive/Swan integration manifest"),
+        (swan_manifest, "Swan manifest"),
+    ):
         if not required.is_file():
             errors.append(f"{label} not found: {required}")
     if package_resolved is not None and not package_resolved.is_file():
@@ -442,7 +461,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--package-resolved",
         type=Path,
-        default=repo_root / "ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
+        default=repo_root
+        / "ATProtoDrive.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
         help="Path to ATProtoDrive Package.resolved",
     )
     args = parser.parse_args(argv)
@@ -451,7 +471,9 @@ def main(argv: list[str] | None = None) -> int:
     errors, stats = verify_compatibility(
         drive_swan_manifest=args.drive_swan_manifest.resolve(),
         swan_manifest=args.swan_manifest.resolve(),
-        package_resolved=args.package_resolved.resolve() if args.package_resolved else None,
+        package_resolved=args.package_resolved.resolve()
+        if args.package_resolved
+        else None,
         petrel_manifest=petrel_path.resolve() if petrel_path else None,
     )
     if errors:
