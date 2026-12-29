@@ -153,6 +153,8 @@ public struct LocalBackupBrowserView: View {
     private struct CollectionGroup: Identifiable, Sendable {
         let nsid: String
         let entries: [BackupRecordDiffEntry]
+        let memberIDs: [BackupRecordEntry.ID]
+        let displayRecords: [BackupRecordEntry]
         let blobCount: Int
 
         var id: String { nsid }
@@ -160,9 +162,95 @@ public struct LocalBackupBrowserView: View {
 
     private struct DerivedDiffSnapshot: Sendable {
         let diff: BackupSnapshotDiff
+        let allEntryIDs: [BackupRecordEntry.ID]
         let entriesByID: [BackupRecordEntry.ID: BackupRecordDiffEntry]
         let collectionGroups: [CollectionGroup]
         let filtered: [BackupRecordDiffEntry]
+        let visibleEntryIDs: [BackupRecordEntry.ID]
+    }
+
+    private struct FilteredEntriesResult: Sendable {
+        let filtered: [BackupRecordDiffEntry]
+        let visibleIDs: [BackupRecordEntry.ID]
+    }
+
+    private struct SelectionSnapshot: Equatable, Sendable {
+        let checkedEntries: [BackupRecordDiffEntry]
+        let checkedDisplayRecords: [BackupRecordEntry]
+        let checkedByteSize: Int64
+        let checkedBlobCount: Int
+        let allCollectionsState: BackupSelectionState
+        let visibleHeaderState: BackupSelectionState
+        let collectionStates: [String: BackupSelectionState]
+
+        static let empty = SelectionSnapshot(
+            checkedEntries: [],
+            checkedDisplayRecords: [],
+            checkedByteSize: 0,
+            checkedBlobCount: 0,
+            allCollectionsState: .off,
+            visibleHeaderState: .off,
+            collectionStates: [:]
+        )
+
+        static func compute(
+            diff: BackupSnapshotDiff,
+            collectionGroups: [CollectionGroup],
+            visibleEntryIDs: [BackupRecordEntry.ID],
+            checkedIDs: Set<BackupRecordEntry.ID>
+        ) -> SelectionSnapshot {
+            guard !checkedIDs.isEmpty else {
+                return .empty
+            }
+
+            var checkedEntries: [BackupRecordDiffEntry] = []
+            var checkedDisplayRecords: [BackupRecordEntry] = []
+            let capacity = min(checkedIDs.count, diff.entries.count)
+            checkedEntries.reserveCapacity(capacity)
+            checkedDisplayRecords.reserveCapacity(capacity)
+            var byteSize: Int64 = 0
+            var blobCount = 0
+
+            for entry in diff.entries where checkedIDs.contains(entry.id) {
+                checkedEntries.append(entry)
+                checkedDisplayRecords.append(entry.displayRecord)
+                byteSize += entry.estimatedExportBytes
+                blobCount += entry.referencedBlobs.count
+            }
+
+            let allState: BackupSelectionState
+            if diff.entries.isEmpty || checkedEntries.isEmpty {
+                allState = .off
+            } else if checkedEntries.count == diff.entries.count {
+                allState = .on
+            } else {
+                allState = .mixed
+            }
+
+            let visibleState = BackupSelectionCoordinator.selectionState(
+                for: visibleEntryIDs,
+                checkedIDs: checkedIDs
+            )
+
+            var collectionStates: [String: BackupSelectionState] = [:]
+            collectionStates.reserveCapacity(collectionGroups.count)
+            for group in collectionGroups {
+                collectionStates[group.nsid] = BackupSelectionCoordinator.selectionState(
+                    for: group.memberIDs,
+                    checkedIDs: checkedIDs
+                )
+            }
+
+            return SelectionSnapshot(
+                checkedEntries: checkedEntries,
+                checkedDisplayRecords: checkedDisplayRecords,
+                checkedByteSize: byteSize,
+                checkedBlobCount: blobCount,
+                allCollectionsState: allState,
+                visibleHeaderState: visibleState,
+                collectionStates: collectionStates
+            )
+        }
     }
 
     private enum CollectionFilter: Hashable {
@@ -207,9 +295,13 @@ public struct LocalBackupBrowserView: View {
     @State private var liveRecords: [BackupRecordEntry]? = nil
     @State private var comparisonState: ComparisonState = .singleSnapshot
     @State private var activeSnapshotDiff: BackupSnapshotDiff = .singleSnapshot([])
+    @State private var allEntryIDs: [BackupRecordEntry.ID] = []
     @State private var entriesByID: [BackupRecordEntry.ID: BackupRecordDiffEntry] = [:]
     @State private var collectionGroups: [CollectionGroup] = []
     @State private var filteredEntries: [BackupRecordDiffEntry] = []
+    @State private var visibleEntryIDs: [BackupRecordEntry.ID] = []
+    @State private var selectionSnapshot: SelectionSnapshot = .empty
+    @State private var blobMetadataCache = BackupBlobMetadataCache()
     @State private var isLoadingRecords: Bool = false
     @State private var isLoadingLive: Bool = false
     @State private var liveComparisonError: String? = nil
@@ -228,7 +320,6 @@ public struct LocalBackupBrowserView: View {
     @State private var sortAscending: Bool = true
     @State private var checkedRecordIDs: Set<BackupRecordEntry.ID> = []
     @State private var focusedRecordID: BackupRecordEntry.ID? = nil
-    @State private var hoveredRecordID: BackupRecordEntry.ID? = nil
 
     // Inspector & chrome state
     @State private var inspectorMode: InspectorMode = .tree
@@ -356,8 +447,23 @@ public struct LocalBackupBrowserView: View {
         let grouped = Dictionary(grouping: diff.entries, by: \.collection)
         return grouped.keys.sorted().map { nsid in
             let entries = grouped[nsid] ?? []
-            let blobCount = entries.reduce(0) { $0 + $1.referencedBlobs.count }
-            return CollectionGroup(nsid: nsid, entries: entries, blobCount: blobCount)
+            var memberIDs: [BackupRecordEntry.ID] = []
+            memberIDs.reserveCapacity(entries.count)
+            var displayRecords: [BackupRecordEntry] = []
+            displayRecords.reserveCapacity(entries.count)
+            var blobCount = 0
+            for entry in entries {
+                memberIDs.append(entry.id)
+                displayRecords.append(entry.displayRecord)
+                blobCount += entry.referencedBlobs.count
+            }
+            return CollectionGroup(
+                nsid: nsid,
+                entries: entries,
+                memberIDs: memberIDs,
+                displayRecords: displayRecords,
+                blobCount: blobCount
+            )
         }
     }
 
@@ -413,18 +519,21 @@ public struct LocalBackupBrowserView: View {
         sortColumn: SortColumn,
         sortAscending: Bool
     ) -> DerivedDiffSnapshot {
-        DerivedDiffSnapshot(
+        let filtered = filterAndSortDiffEntries(
+            diff,
+            collection: collection,
+            deltaFilter: deltaFilter,
+            query: query,
+            sortColumn: sortColumn,
+            sortAscending: sortAscending
+        )
+        return DerivedDiffSnapshot(
             diff: diff,
+            allEntryIDs: diff.entries.map(\.id),
             entriesByID: buildEntriesByID(from: diff),
             collectionGroups: buildCollectionGroups(from: diff),
-            filtered: filterAndSortDiffEntries(
-                diff,
-                collection: collection,
-                deltaFilter: deltaFilter,
-                query: query,
-                sortColumn: sortColumn,
-                sortAscending: sortAscending
-            )
+            filtered: filtered,
+            visibleEntryIDs: filtered.map(\.id)
         )
     }
 
@@ -446,16 +555,13 @@ public struct LocalBackupBrowserView: View {
         return entriesByID[focusedRecordID]
     }
 
-    private var checkedEntries: [BackupRecordDiffEntry] {
-        activeSnapshotDiff.entries.filter { checkedRecordIDs.contains($0.id) }
-    }
-
-    private var checkedByteSize: Int64 {
-        checkedEntries.reduce(0) { $0 + $1.estimatedExportBytes }
-    }
-
-    private var checkedBlobCount: Int {
-        checkedEntries.reduce(0) { $0 + $1.referencedBlobs.count }
+    private func refreshSelectionSnapshot() {
+        selectionSnapshot = SelectionSnapshot.compute(
+            diff: activeSnapshotDiff,
+            collectionGroups: collectionGroups,
+            visibleEntryIDs: visibleEntryIDs,
+            checkedIDs: checkedRecordIDs
+        )
     }
 
     private var activeVerificationReport: BackupVerificationReport? {
@@ -533,6 +639,9 @@ public struct LocalBackupBrowserView: View {
         }
         .onChange(of: sortAscending) { _, _ in
             scheduleFilterUpdate(debounced: false)
+        }
+        .onChange(of: checkedRecordIDs) { _, _ in
+            refreshSelectionSnapshot()
         }
         .onChange(of: focusedRecordID) { _, newID in
             if let newID, let entry = entriesByID[newID] {
@@ -1162,13 +1271,12 @@ public struct LocalBackupBrowserView: View {
     }
 
     private var allCollectionsSidebarRow: some View {
-        let allIDs = activeSnapshotDiff.entries.map(\.id)
-        let state = BackupSelectionCoordinator.selectionState(for: allIDs, checkedIDs: checkedRecordIDs)
+        let state = selectionSnapshot.allCollectionsState
         let isSelected = selectedCollectionFilter == .all
 
         return HStack(spacing: 7) {
             Button {
-                BackupSelectionCoordinator.toggleGroup(memberIDs: allIDs, in: &checkedRecordIDs)
+                BackupSelectionCoordinator.toggleGroup(memberIDs: allEntryIDs, in: &checkedRecordIDs)
             } label: {
                 Image(systemName: state.systemImageName)
                     .foregroundStyle(state == .off ? Color.secondary : Color.accentColor)
@@ -1207,14 +1315,12 @@ public struct LocalBackupBrowserView: View {
     private func collectionSidebarRow(
         _ group: CollectionGroup
     ) -> some View {
-        let memberIDs = group.entries.map(\.id)
-        let state = BackupSelectionCoordinator.selectionState(for: memberIDs, checkedIDs: checkedRecordIDs)
+        let state = selectionSnapshot.collectionStates[group.nsid] ?? .off
         let isSelected = selectedCollectionFilter == .collection(group.nsid)
-        let dragRecords = group.entries.map(\.displayRecord)
 
         return HStack(spacing: 7) {
             Button {
-                BackupSelectionCoordinator.toggleGroup(memberIDs: memberIDs, in: &checkedRecordIDs)
+                BackupSelectionCoordinator.toggleGroup(memberIDs: group.memberIDs, in: &checkedRecordIDs)
             } label: {
                 Image(systemName: state.systemImageName)
                     .foregroundStyle(state == .off ? Color.secondary : Color.accentColor)
@@ -1264,8 +1370,8 @@ public struct LocalBackupBrowserView: View {
                 ? .all
                 : .collection(group.nsid)
         }
-        .draggable(BackupRecordDragItem(records: dragRecords, suggestedName: group.nsid)) {
-            Label("\(group.nsid) (\(dragRecords.count))", systemImage: "folder.fill")
+        .draggable(BackupRecordDragItem(records: group.displayRecords, suggestedName: group.nsid)) {
+            Label("\(group.nsid) (\(group.displayRecords.count))", systemImage: "folder.fill")
                 .font(.caption)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
@@ -1305,9 +1411,35 @@ public struct LocalBackupBrowserView: View {
                     recordsTableHeader
                     Divider()
                     ScrollView {
+                        let checkedDisplayRecords = selectionSnapshot.checkedDisplayRecords
                         LazyVStack(spacing: 0) {
                             ForEach(filteredEntries) { entry in
-                                recordRow(entry)
+                                let isChecked = checkedRecordIDs.contains(entry.id)
+                                BackupRecordRowView(
+                                    entry: entry,
+                                    isChecked: isChecked,
+                                    isFocused: focusedRecordID == entry.id,
+                                    isComparing: isComparing,
+                                    checkedRecordCount: checkedDisplayRecords.count,
+                                    makeDragItem: {
+                                        let dragRecords: [BackupRecordEntry] = isChecked && checkedDisplayRecords.count > 1
+                                            ? checkedDisplayRecords
+                                            : [entry.displayRecord]
+                                        return BackupRecordDragItem(records: dragRecords)
+                                    },
+                                    onToggleCheck: {
+                                        BackupSelectionCoordinator.toggleRecord(entry.id, in: &checkedRecordIDs)
+                                    },
+                                    onFocus: {
+                                        focusedRecordID = entry.id
+                                    },
+                                    onExportSingle: {
+                                        exportRecords([entry.displayRecord])
+                                    },
+                                    onCopy: { value, label in
+                                        copyToPasteboard(value, label: label)
+                                    }
+                                )
                                 Divider()
                                     .opacity(0.45)
                             }
@@ -1319,12 +1451,11 @@ public struct LocalBackupBrowserView: View {
     }
 
     private var recordsTableHeader: some View {
-        let visibleIDs = filteredEntries.map(\.id)
-        let headerState = BackupSelectionCoordinator.selectionState(for: visibleIDs, checkedIDs: checkedRecordIDs)
+        let headerState = selectionSnapshot.visibleHeaderState
 
         return HStack(spacing: 8) {
             Button {
-                BackupSelectionCoordinator.toggleGroup(memberIDs: visibleIDs, in: &checkedRecordIDs)
+                BackupSelectionCoordinator.toggleGroup(memberIDs: visibleEntryIDs, in: &checkedRecordIDs)
             } label: {
                 Image(systemName: headerState.systemImageName)
                     .foregroundStyle(headerState == .off ? Color.secondary : Color.accentColor)
@@ -1382,124 +1513,6 @@ public struct LocalBackupBrowserView: View {
             }
         }
         .buttonStyle(.plain)
-    }
-
-    private func recordRow(_ entry: BackupRecordDiffEntry) -> some View {
-        let isChecked = checkedRecordIDs.contains(entry.id)
-        let isFocused = focusedRecordID == entry.id
-        let isHovered = hoveredRecordID == entry.id
-        let dragRecords: [BackupRecordEntry] = isChecked && checkedEntries.count > 1
-            ? checkedEntries.map(\.displayRecord)
-            : [entry.displayRecord]
-
-        return HStack(spacing: 8) {
-            Button {
-                BackupSelectionCoordinator.toggleRecord(entry.id, in: &checkedRecordIDs)
-            } label: {
-                Image(systemName: isChecked ? "checkmark.square.fill" : "square")
-                    .foregroundStyle(isChecked ? Color.accentColor : Color.secondary)
-                    .font(.callout)
-            }
-            .buttonStyle(.plain)
-            .frame(width: 20)
-
-            Image(systemName: "line.3.horizontal")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
-                .opacity(isHovered || isFocused ? 0.9 : 0.0)
-                .frame(width: 14)
-
-            HStack(spacing: 5) {
-                Text(entry.collection)
-                    .font(.system(.callout, design: .monospaced))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-
-                if !entry.referencedBlobs.isEmpty {
-                    HStack(spacing: 2) {
-                        Image(systemName: "paperclip")
-                            .font(.caption2)
-                        Text("\(entry.referencedBlobs.count)")
-                            .font(.caption2)
-                            .monospacedDigit()
-                    }
-                    .foregroundStyle(.secondary)
-                    .help("\(entry.referencedBlobs.count) referenced \(entry.referencedBlobs.count == 1 ? "blob" : "blobs")")
-                }
-            }
-            .frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
-
-            Text(entry.rkey)
-                .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(width: 128, alignment: .leading)
-
-            Text(truncatedCID(entry.cid))
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .frame(minWidth: 110, maxWidth: 155, alignment: .leading)
-
-            if isComparing {
-                Text(entry.status.rawValue)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(deltaColor(for: entry.status))
-                    .frame(width: 72, alignment: .trailing)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(
-            isFocused
-                ? Color.accentColor.opacity(0.18)
-                : (isHovered ? Color.secondary.opacity(0.08) : Color.clear)
-        )
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            if hovering {
-                hoveredRecordID = entry.id
-            } else if hoveredRecordID == entry.id {
-                hoveredRecordID = nil
-            }
-        }
-        .onTapGesture {
-            focusedRecordID = entry.id
-        }
-        .draggable(BackupRecordDragItem(records: dragRecords)) {
-            Label(
-                dragRecords.count == 1 ? "\(entry.rkey).json" : "\(dragRecords.count) records",
-                systemImage: dragRecords.count == 1 ? "doc.text" : "folder.fill"
-            )
-            .font(.caption)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-        }
-        .contextMenu {
-            Button(isChecked ? "Deselect Record" : "Select Record for Export") {
-                BackupSelectionCoordinator.toggleRecord(entry.id, in: &checkedRecordIDs)
-            }
-
-            Button("Export Record…") {
-                exportRecords([entry.displayRecord])
-            }
-
-            Divider()
-
-            Button("Copy Record Path") {
-                copyToPasteboard(entry.id, label: "Copied path")
-            }
-
-            Button("Copy CID") {
-                copyToPasteboard(entry.cid, label: "Copied CID")
-            }
-
-            Button("Copy JSON") {
-                copyToPasteboard(entry.prettyJSON, label: "Copied JSON")
-            }
-        }
     }
 
     // MARK: - Right Inspector Pane
@@ -1726,9 +1739,8 @@ public struct LocalBackupBrowserView: View {
     }
 
     private func inspectorDragFooter(for entry: BackupRecordDiffEntry) -> some View {
-        let dragRecords: [BackupRecordEntry] = checkedEntries.isEmpty
-            ? [entry.displayRecord]
-            : checkedEntries.map(\.displayRecord)
+        let checkedDisplayRecords = selectionSnapshot.checkedDisplayRecords
+        let dragCount = checkedDisplayRecords.isEmpty ? 1 : checkedDisplayRecords.count
 
         return HStack {
             HStack(spacing: 6) {
@@ -1738,17 +1750,21 @@ public struct LocalBackupBrowserView: View {
                     .font(.caption)
             }
             .foregroundStyle(.secondary)
-            .draggable(BackupRecordDragItem(records: dragRecords)) {
+            .draggable(
+                BackupRecordDragItem(
+                    records: checkedDisplayRecords.isEmpty ? [entry.displayRecord] : checkedDisplayRecords
+                )
+            ) {
                 Label(
-                    dragRecords.count == 1 ? "\(entry.rkey).json" : "\(dragRecords.count) records",
-                    systemImage: dragRecords.count == 1 ? "doc.text" : "folder.fill"
+                    dragCount == 1 ? "\(entry.rkey).json" : "\(dragCount) records",
+                    systemImage: dragCount == 1 ? "doc.text" : "folder.fill"
                 )
                 .font(.caption)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
             }
             .onTapGesture {
-                exportRecords(dragRecords)
+                exportRecords(checkedDisplayRecords.isEmpty ? [entry.displayRecord] : checkedDisplayRecords)
             }
 
             Spacer()
@@ -1862,7 +1878,8 @@ public struct LocalBackupBrowserView: View {
 
     private var bottomStatusBar: some View {
         let diff = activeSnapshotDiff
-        let sizeText = ByteCountFormatter.string(fromByteCount: checkedByteSize, countStyle: .file)
+        let sizeText = ByteCountFormatter.string(fromByteCount: selectionSnapshot.checkedByteSize, countStyle: .file)
+        let blobCount = selectionSnapshot.checkedBlobCount
 
         return HStack(spacing: 12) {
             HStack(spacing: 6) {
@@ -1875,8 +1892,8 @@ public struct LocalBackupBrowserView: View {
                     .foregroundStyle(.tertiary)
                 if checkedRecordIDs.isEmpty {
                     Text("0 selected")
-                } else if checkedBlobCount > 0 {
-                    Text("\(checkedRecordIDs.count) selected (\(sizeText) · \(checkedBlobCount) \(checkedBlobCount == 1 ? "blob" : "blobs"))")
+                } else if blobCount > 0 {
+                    Text("\(checkedRecordIDs.count) selected (\(sizeText) · \(blobCount) \(blobCount == 1 ? "blob" : "blobs"))")
                 } else {
                     Text("\(checkedRecordIDs.count) selected (\(sizeText))")
                 }
@@ -1909,19 +1926,6 @@ public struct LocalBackupBrowserView: View {
     }
 
     // MARK: - Styling Helpers
-
-    private func deltaColor(for status: BackupRecordDeltaStatus) -> Color {
-        switch status {
-        case .added:
-            return .green
-        case .modified:
-            return .orange
-        case .removed:
-            return .red
-        case .unchanged:
-            return .secondary
-        }
-    }
 
     nonisolated private static func deltaSortRank(_ status: BackupRecordDeltaStatus) -> Int {
         switch status {
@@ -2000,27 +2004,29 @@ public struct LocalBackupBrowserView: View {
         liveRecords = nil
         comparisonState = .singleSnapshot
         activeSnapshotDiff = .singleSnapshot([])
+        allEntryIDs = []
         entriesByID = [:]
         collectionGroups = []
         filteredEntries = []
+        visibleEntryIDs = []
+        selectionSnapshot = .empty
         liveComparisonError = nil
         loadError = nil
         isLoadingRecords = true
 
         let initialSortColumn = sortColumn
         let initialSortAscending = sortAscending
+        // Resolve the previous chronological snapshot before awaiting I/O so both packages load concurrently.
+        let previous = previousTimelineSnapshot(before: initialPackage)
+        let cache = blobMetadataCache
 
         do {
-            let loadedTarget = try await loadRecords(for: initialPackage)
-            try Task.checkCancellation()
+            async let targetRecordsTask = loadRecords(for: initialPackage)
+            async let baselineRecordsTask = loadBaselineRecordsIfAvailable(for: previous)
 
-            // Automatically activate comparison with the previous chronological snapshot when available.
-            let previous = previousTimelineSnapshot(before: initialPackage)
-            var loadedBaseline: [BackupRecordEntry]? = nil
-            if let previous {
-                loadedBaseline = try? await loadRecords(for: previous)
-                try Task.checkCancellation()
-            }
+            let loadedTarget = try await targetRecordsTask
+            let loadedBaseline = await baselineRecordsTask
+            try Task.checkCancellation()
 
             let nextComparisonState: ComparisonState
             let nextDiffFilter: BackupDiffFilter
@@ -2039,9 +2045,13 @@ public struct LocalBackupBrowserView: View {
             let derived = try await Self.runOffMainActor {
                 let diff: BackupSnapshotDiff
                 if let capturedBaseline {
-                    diff = BackupSnapshotDiff.compute(baseline: capturedBaseline, target: loadedTarget)
+                    diff = BackupSnapshotDiff.compute(
+                        baseline: capturedBaseline,
+                        target: loadedTarget,
+                        blobCache: cache
+                    )
                 } else {
-                    diff = BackupSnapshotDiff.singleSnapshot(loadedTarget)
+                    diff = BackupSnapshotDiff.singleSnapshot(loadedTarget, blobCache: cache)
                 }
                 let effectiveDeltaFilter: BackupDiffFilter = (capturedBaseline != nil) ? nextDiffFilter : .all
                 return Self.buildDerivedDiffSnapshot(
@@ -2065,9 +2075,12 @@ public struct LocalBackupBrowserView: View {
             diffFilter = nextDiffFilter
             inspectorMode = nextInspectorMode
             activeSnapshotDiff = derived.diff
+            allEntryIDs = derived.allEntryIDs
             entriesByID = derived.entriesByID
             collectionGroups = derived.collectionGroups
             filteredEntries = derived.filtered
+            visibleEntryIDs = derived.visibleEntryIDs
+            refreshSelectionSnapshot()
             loadError = nil
             isLoadingRecords = false
 
@@ -2090,12 +2103,22 @@ public struct LocalBackupBrowserView: View {
             baselineRecords = nil
             comparisonState = .singleSnapshot
             activeSnapshotDiff = .singleSnapshot([])
+            allEntryIDs = []
             entriesByID = [:]
             collectionGroups = []
             filteredEntries = []
+            visibleEntryIDs = []
+            selectionSnapshot = .empty
             loadError = error.localizedDescription
             isLoadingRecords = false
         }
+    }
+
+    private func loadBaselineRecordsIfAvailable(
+        for previous: BackupPackageSummary?
+    ) async -> [BackupRecordEntry]? {
+        guard let previous else { return nil }
+        return try? await loadRecords(for: previous)
     }
 
     private func scheduleFilterUpdate(debounced: Bool) {
@@ -2106,6 +2129,8 @@ public struct LocalBackupBrowserView: View {
         let currentDiff = activeSnapshotDiff
         guard !currentDiff.entries.isEmpty else {
             filteredEntries = []
+            visibleEntryIDs = []
+            refreshSelectionSnapshot()
             return
         }
 
@@ -2122,8 +2147,8 @@ public struct LocalBackupBrowserView: View {
             guard !Task.isCancelled else { return }
 
             do {
-                let filtered = try await Self.runOffMainActor {
-                    Self.filterAndSortDiffEntries(
+                let result = try await Self.runOffMainActor {
+                    let filtered = Self.filterAndSortDiffEntries(
                         currentDiff,
                         collection: collection,
                         deltaFilter: effectiveDeltaFilter,
@@ -2131,9 +2156,12 @@ public struct LocalBackupBrowserView: View {
                         sortColumn: currentSortColumn,
                         sortAscending: currentSortAscending
                     )
+                    return FilteredEntriesResult(filtered: filtered, visibleIDs: filtered.map(\.id))
                 }
                 guard !Task.isCancelled, generation == filterGeneration else { return }
-                filteredEntries = filtered
+                filteredEntries = result.filtered
+                visibleEntryIDs = result.visibleIDs
+                refreshSelectionSnapshot()
             } catch is CancellationError {
                 return
             } catch {
@@ -2161,11 +2189,12 @@ public struct LocalBackupBrowserView: View {
         let query = searchText
         let currentSortColumn = sortColumn
         let currentSortAscending = sortAscending
+        let cache = blobMetadataCache
 
         baselineLoadTask = Task {
             do {
                 let derived = try await Self.runOffMainActor {
-                    let diff = BackupSnapshotDiff.singleSnapshot(currentTarget)
+                    let diff = BackupSnapshotDiff.singleSnapshot(currentTarget, blobCache: cache)
                     return Self.buildDerivedDiffSnapshot(
                         diff: diff,
                         collection: collection,
@@ -2177,9 +2206,12 @@ public struct LocalBackupBrowserView: View {
                 }
                 guard !Task.isCancelled else { return }
                 activeSnapshotDiff = derived.diff
+                allEntryIDs = derived.allEntryIDs
                 entriesByID = derived.entriesByID
                 collectionGroups = derived.collectionGroups
                 filteredEntries = derived.filtered
+                visibleEntryIDs = derived.visibleEntryIDs
+                refreshSelectionSnapshot()
             } catch is CancellationError {
                 return
             } catch {
@@ -2227,6 +2259,7 @@ public struct LocalBackupBrowserView: View {
         let currentQuery = searchText
         let currentSortColumn = sortColumn
         let currentSortAscending = sortAscending
+        let cache = blobMetadataCache
 
         baselineLoadTask = Task {
             do {
@@ -2234,7 +2267,11 @@ public struct LocalBackupBrowserView: View {
                 try Task.checkCancellation()
 
                 let computedDiff = try await Self.runOffMainActor {
-                    BackupSnapshotDiff.compute(baseline: loadedBaseline, target: currentTarget)
+                    BackupSnapshotDiff.compute(
+                        baseline: loadedBaseline,
+                        target: currentTarget,
+                        blobCache: cache
+                    )
                 }
                 try Task.checkCancellation()
 
@@ -2259,9 +2296,12 @@ public struct LocalBackupBrowserView: View {
                 diffFilter = nextDiffFilter
                 inspectorMode = .diff
                 activeSnapshotDiff = derived.diff
+                allEntryIDs = derived.allEntryIDs
                 entriesByID = derived.entriesByID
                 collectionGroups = derived.collectionGroups
                 filteredEntries = derived.filtered
+                visibleEntryIDs = derived.visibleEntryIDs
+                refreshSelectionSnapshot()
                 if let first = derived.filtered.first ?? derived.diff.entries.first {
                     focusedRecordID = first.id
                 }
@@ -2298,6 +2338,7 @@ public struct LocalBackupBrowserView: View {
         let currentQuery = searchText
         let currentSortColumn = sortColumn
         let currentSortAscending = sortAscending
+        let cache = blobMetadataCache
 
         liveLoadTask = Task {
             defer { isLoadingLive = false }
@@ -2311,7 +2352,11 @@ public struct LocalBackupBrowserView: View {
                 try Task.checkCancellation()
 
                 let computedDiff = try await Self.runOffMainActor {
-                    BackupSnapshotDiff.compute(baseline: currentTarget, target: fetched)
+                    BackupSnapshotDiff.compute(
+                        baseline: currentTarget,
+                        target: fetched,
+                        blobCache: cache
+                    )
                 }
                 try Task.checkCancellation()
 
@@ -2333,9 +2378,12 @@ public struct LocalBackupBrowserView: View {
                 diffFilter = nextDiffFilter
                 inspectorMode = .diff
                 activeSnapshotDiff = derived.diff
+                allEntryIDs = derived.allEntryIDs
                 entriesByID = derived.entriesByID
                 collectionGroups = derived.collectionGroups
                 filteredEntries = derived.filtered
+                visibleEntryIDs = derived.visibleEntryIDs
+                refreshSelectionSnapshot()
                 if let first = derived.filtered.first ?? derived.diff.entries.first {
                     focusedRecordID = first.id
                 }
@@ -2360,7 +2408,7 @@ public struct LocalBackupBrowserView: View {
     }
 
     private func exportCheckedRecords() {
-        let recordsToExport = checkedEntries.map(\.displayRecord)
+        let recordsToExport = selectionSnapshot.checkedDisplayRecords
         exportRecords(recordsToExport)
     }
 
@@ -2369,11 +2417,23 @@ public struct LocalBackupBrowserView: View {
         let targetPkg = activePackage
         let store = backupStore
         let localService = service
+        var precomputedBlobsByCID: [String: [BackupReferencedBlob]] = [:]
+        precomputedBlobsByCID.reserveCapacity(recordsToExport.count)
+        for record in recordsToExport where !record.cid.isEmpty {
+            if let cached = blobMetadataCache.cachedBlobs(forCID: record.cid) {
+                precomputedBlobsByCID[record.cid] = cached
+            }
+        }
+        let capturedBlobsByCID = precomputedBlobsByCID
         Task {
             do {
                 let summary: BackupSelectiveExportSummary?
                 if let store {
-                    summary = try await store.exportSelectedRecordsToFolder(recordsToExport, from: targetPkg)
+                    summary = try await store.exportSelectedRecordsToFolder(
+                        recordsToExport,
+                        from: targetPkg,
+                        precomputedBlobsByCID: capturedBlobsByCID
+                    )
                 } else {
                     let savePanel = NSSavePanel()
                     savePanel.title = "Export Selected Records"
@@ -2384,7 +2444,8 @@ public struct LocalBackupBrowserView: View {
                         try localService.exportSelectedRecords(
                             recordsToExport,
                             from: targetPkg.packageURL,
-                            to: targetURL
+                            to: targetURL,
+                            precomputedBlobsByCID: capturedBlobsByCID
                         )
                     }
                 }
@@ -2456,6 +2517,146 @@ public struct LocalBackupBrowserView: View {
             if transientStatusText == label {
                 transientStatusText = nil
             }
+        }
+    }
+}
+
+private struct BackupRecordRowView: View {
+    let entry: BackupRecordDiffEntry
+    let isChecked: Bool
+    let isFocused: Bool
+    let isComparing: Bool
+    let checkedRecordCount: Int
+    let makeDragItem: () -> BackupRecordDragItem
+    let onToggleCheck: () -> Void
+    let onFocus: () -> Void
+    let onExportSingle: () -> Void
+    let onCopy: (String, String) -> Void
+
+    @State private var isHovered: Bool = false
+
+    private var dragRecordCount: Int {
+        isChecked && checkedRecordCount > 1 ? checkedRecordCount : 1
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Button(action: onToggleCheck) {
+                Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                    .foregroundStyle(isChecked ? Color.accentColor : Color.secondary)
+                    .font(.callout)
+            }
+            .buttonStyle(.plain)
+            .frame(width: 20)
+
+            Image(systemName: "line.3.horizontal")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .opacity(isHovered || isFocused ? 0.9 : 0.0)
+                .frame(width: 14)
+
+            HStack(spacing: 5) {
+                Text(entry.collection)
+                    .font(.system(.callout, design: .monospaced))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                if !entry.referencedBlobs.isEmpty {
+                    HStack(spacing: 2) {
+                        Image(systemName: "paperclip")
+                            .font(.caption2)
+                        Text("\(entry.referencedBlobs.count)")
+                            .font(.caption2)
+                            .monospacedDigit()
+                    }
+                    .foregroundStyle(.secondary)
+                    .help("\(entry.referencedBlobs.count) referenced \(entry.referencedBlobs.count == 1 ? "blob" : "blobs")")
+                }
+            }
+            .frame(minWidth: 140, maxWidth: .infinity, alignment: .leading)
+
+            Text(entry.rkey)
+                .font(.system(.callout, design: .monospaced))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(width: 128, alignment: .leading)
+
+            Text(Self.truncatedCID(entry.cid))
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(minWidth: 110, maxWidth: 155, alignment: .leading)
+
+            if isComparing {
+                Text(entry.status.rawValue)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Self.deltaColor(for: entry.status))
+                    .frame(width: 72, alignment: .trailing)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            isFocused
+                ? Color.accentColor.opacity(0.18)
+                : (isHovered ? Color.secondary.opacity(0.08) : Color.clear)
+        )
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovered = hovering
+        }
+        .onTapGesture(perform: onFocus)
+        .draggable(makeDragItem()) {
+            Label(
+                dragRecordCount == 1 ? "\(entry.rkey).json" : "\(dragRecordCount) records",
+                systemImage: dragRecordCount == 1 ? "doc.text" : "folder.fill"
+            )
+            .font(.caption)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+        }
+        .contextMenu {
+            Button(isChecked ? "Deselect Record" : "Select Record for Export") {
+                onToggleCheck()
+            }
+
+            Button("Export Record…") {
+                onExportSingle()
+            }
+
+            Divider()
+
+            Button("Copy Record Path") {
+                onCopy(entry.id, "Copied path")
+            }
+
+            Button("Copy CID") {
+                onCopy(entry.cid, "Copied CID")
+            }
+
+            Button("Copy JSON") {
+                onCopy(entry.prettyJSON, "Copied JSON")
+            }
+        }
+    }
+
+    private static func truncatedCID(_ cid: String) -> String {
+        guard cid.count > 16 else { return cid }
+        return "\(cid.prefix(8))…\(cid.suffix(5))"
+    }
+
+    private static func deltaColor(for status: BackupRecordDeltaStatus) -> Color {
+        switch status {
+        case .added:
+            return .green
+        case .modified:
+            return .orange
+        case .removed:
+            return .red
+        case .unchanged:
+            return .secondary
         }
     }
 }

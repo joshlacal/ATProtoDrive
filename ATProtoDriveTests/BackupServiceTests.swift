@@ -2680,4 +2680,331 @@ struct BackupServiceTests {
             }
         }
     }
+
+    @Test("BackupBlobReferenceExtractor fast-paths non-blob records and preserves nested, legacy, whitespace, and escaped blobs")
+    func testBlobReferenceExtractorPreFilterAndEdgeCases() {
+        let plainPost = """
+        {
+          "$type": "app.bsky.feed.post",
+          "text": "Talking about a blob without any actual blob reference"
+        }
+        """
+        #expect(BackupBlobReferenceExtractor.mightContainBlobReference(plainPost) == false)
+        #expect(BackupBlobReferenceExtractor.extract(from: plainPost).isEmpty)
+
+        let blobWordWithoutType = """
+        {
+          "kind": "blob",
+          "cid": "bafkreinotablob"
+        }
+        """
+        #expect(BackupBlobReferenceExtractor.mightContainBlobReference(blobWordWithoutType) == false)
+        #expect(BackupBlobReferenceExtractor.extract(from: blobWordWithoutType).isEmpty)
+
+        let nestedAndLegacyJSON = """
+        {
+          "$type": "app.bsky.feed.post",
+          "embed": {
+            "images": [
+              {
+                "image": {
+                  "$type"   :   "blob",
+                  "ref": { "$link": "bafkreinestedblobcid1" },
+                  "mimeType": "image/jpeg",
+                  "size": 12345
+                }
+              }
+            ],
+            "legacyAvatar": {
+              "$type": "blob",
+              "cid": "bafkreilegacyblobcid2",
+              "mimeType": "image/webp",
+              "size": 2048
+            }
+          }
+        }
+        """
+        #expect(BackupBlobReferenceExtractor.mightContainBlobReference(nestedAndLegacyJSON) == true)
+        let extracted = BackupBlobReferenceExtractor.extract(from: nestedAndLegacyJSON)
+        #expect(extracted == [
+            BackupReferencedBlob(
+                cid: "bafkreinestedblobcid1",
+                mimeType: "image/jpeg",
+                declaredSize: 12345,
+                jsonPointer: "/embed/images/0/image"
+            ),
+            BackupReferencedBlob(
+                cid: "bafkreilegacyblobcid2",
+                mimeType: "image/webp",
+                declaredSize: 2048,
+                jsonPointer: "/embed/legacyAvatar"
+            ),
+        ])
+
+        let unicodeEscapedBlobJSON = #"{"avatar":{"\u0024type":"\u0062lob","ref":{"$link":"bafkreiescapedcid3"},"mimeType":"image/png","size":512}}"#
+        #expect(BackupBlobReferenceExtractor.mightContainBlobReference(unicodeEscapedBlobJSON) == true)
+        let escapedBlobs = BackupBlobReferenceExtractor.extract(from: unicodeEscapedBlobJSON)
+        #expect(escapedBlobs == [
+            BackupReferencedBlob(
+                cid: "bafkreiescapedcid3",
+                mimeType: "image/png",
+                declaredSize: 512,
+                jsonPointer: "/avatar"
+            ),
+        ])
+    }
+
+    @Test("BackupSnapshotDiff populates and reuses BackupBlobMetadataCache across repeated diffs and bounds memory")
+    func testBackupBlobMetadataCacheReusesUnchangedCIDsAcrossDiffs() {
+        let unchangedBlobRecord = BackupRecordEntry(
+            collection: "app.bsky.feed.post",
+            rkey: "3kunchangedblob",
+            cid: "bafyreiunchangedblob1",
+            prettyJSON: """
+            {
+              "$type": "app.bsky.feed.post",
+              "embed": {
+                "image": {
+                  "$type": "blob",
+                  "ref": { "$link": "bafkreicacheblob1" },
+                  "mimeType": "image/jpeg",
+                  "size": 4096
+                }
+              }
+            }
+            """
+        )
+        let unchangedPlainRecord = BackupRecordEntry(
+            collection: "app.bsky.feed.post",
+            rkey: "3kunchangedplain",
+            cid: "bafyreiunchangedplain1",
+            prettyJSON: #"{"$type":"app.bsky.feed.post","text":"Plain record"}"#
+        )
+        let modifiedOldRecord = BackupRecordEntry(
+            collection: "app.bsky.feed.post",
+            rkey: "3kmodified",
+            cid: "bafyreimodifiedold1",
+            prettyJSON: #"{"$type":"app.bsky.feed.post","text":"Old version"}"#
+        )
+        let modifiedNewRecord = BackupRecordEntry(
+            collection: "app.bsky.feed.post",
+            rkey: "3kmodified",
+            cid: "bafyreimodifiednew2",
+            prettyJSON: """
+            {
+              "$type": "app.bsky.feed.post",
+              "embed": {
+                "image": {
+                  "$type": "blob",
+                  "ref": { "$link": "bafkreicacheblob2" },
+                  "mimeType": "image/png",
+                  "size": 8192
+                }
+              }
+            }
+            """
+        )
+        let removedRecord = BackupRecordEntry(
+            collection: "app.bsky.actor.profile",
+            rkey: "self",
+            cid: "bafyreiremoved1",
+            prettyJSON: #"{"displayName":"Removed"}"#
+        )
+        let addedRecord = BackupRecordEntry(
+            collection: "app.bsky.graph.follow",
+            rkey: "3kadded",
+            cid: "bafyreiadded1",
+            prettyJSON: #"{"subject":"did:plc:bob"}"#
+        )
+
+        let baseline = [unchangedBlobRecord, unchangedPlainRecord, modifiedOldRecord, removedRecord]
+        let target = [unchangedBlobRecord, unchangedPlainRecord, modifiedNewRecord, addedRecord]
+
+        let cache = BackupBlobMetadataCache()
+
+        // 1. Single snapshot populates cache for all baseline CIDs
+        let singleCached = BackupSnapshotDiff.singleSnapshot(baseline, blobCache: cache)
+        let singleUncached = BackupSnapshotDiff.singleSnapshot(baseline)
+        #expect(singleCached == singleUncached)
+        #expect(cache.count == baseline.count)
+        #expect(cache.metrics.misses == baseline.count)
+        #expect(cache.metrics.hits == 0)
+
+        // 2. Diff against target reuses unchanged and removed CIDs, only parsing added + modified new CIDs
+        let diffCached = BackupSnapshotDiff.compute(baseline: baseline, target: target, blobCache: cache)
+        let diffUncached = BackupSnapshotDiff.compute(baseline: baseline, target: target)
+        #expect(diffCached == diffUncached)
+        #expect(cache.metrics.hits == 3) // unchangedBlobRecord, unchangedPlainRecord, removedRecord
+        #expect(cache.metrics.misses == baseline.count + 2) // modifiedNewRecord, addedRecord
+
+        // 3. Recomputing the same diff hits cache for every single entry with zero new misses
+        let missesBeforeRepeat = cache.metrics.misses
+        let hitsBeforeRepeat = cache.metrics.hits
+        let repeatedDiff = BackupSnapshotDiff.compute(baseline: baseline, target: target, blobCache: cache)
+        #expect(repeatedDiff == diffUncached)
+        #expect(cache.metrics.misses == missesBeforeRepeat)
+        #expect(cache.metrics.hits == hitsBeforeRepeat + repeatedDiff.entries.count)
+
+        // 4. Bounded cache evicts older entries when capacity is exceeded
+        let bounded = BackupBlobMetadataCache(maxEntries: 4)
+        for index in 0..<6 {
+            _ = bounded.blobs(forCID: "bafyreibounded\(index)", prettyJSON: #"{"text":"item"}"#)
+        }
+        #expect(bounded.count <= 4)
+    }
+
+    @Test("BackupService.exportSelectedRecords produces identical manifests with precomputed blobs and creates each collection directory once")
+    func testSelectiveExportReusesPrecomputedBlobsAndCreatesCollectionDirectoriesOnce() async throws {
+        let rootDir = try makeIsolatedTempDirectory(prefix: "ATProtoDrivePrecomputedExportRoot")
+        let exportDir = try makeIsolatedTempDirectory(prefix: "ATProtoDrivePrecomputedExportOut")
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: exportDir)
+        }
+
+        let pdsURL = try #require(URL(string: "https://alice.pds.example"))
+        let fixture = try BackupTestPublicCARBuilder.makeSamplePublicCAR(did: Self.aliceDID)
+        let service = BackupService(operations: .init(
+            fetchPublicRepoCAR: { _, _, _ in fixture.carData },
+            resolveAtprotoSigningKey: { _ in fixture.resolvedSigningKey }
+        ))
+        let snap = try await service.createPublicBackup(
+            did: Self.aliceDID,
+            pdsURL: pdsURL,
+            rootDirectory: rootDir
+        )
+
+        let postWithBlob1 = BackupRecordEntry(
+            collection: "app.bsky.feed.post",
+            rkey: "3kpost1",
+            cid: "bafyreipostblob1",
+            prettyJSON: """
+            {
+              "$type": "app.bsky.feed.post",
+              "embed": {
+                "image": {
+                  "$type": "blob",
+                  "ref": { "$link": "bafkreiexportblob1" },
+                  "mimeType": "image/jpeg",
+                  "size": 1000
+                }
+              }
+            }
+            """
+        )
+        let postWithBlob2 = BackupRecordEntry(
+            collection: "app.bsky.feed.post",
+            rkey: "3kpost2",
+            cid: "bafyreipostblob2",
+            prettyJSON: """
+            {
+              "$type": "app.bsky.feed.post",
+              "embed": {
+                "image": {
+                  "$type": "blob",
+                  "ref": { "$link": "bafkreiexportblob2" },
+                  "mimeType": "image/png",
+                  "size": 2000
+                }
+              }
+            }
+            """
+        )
+        let postPlain = BackupRecordEntry(
+            collection: "app.bsky.feed.post",
+            rkey: "3kpost3",
+            cid: "bafyreipostplain3",
+            prettyJSON: #"{"$type":"app.bsky.feed.post","text":"No blobs here"}"#
+        )
+        let profileWithLegacyBlob = BackupRecordEntry(
+            collection: "app.bsky.actor.profile",
+            rkey: "self",
+            cid: "bafyreiprofileblob1",
+            prettyJSON: """
+            {
+              "displayName": "Alice",
+              "avatar": {
+                "$type": "blob",
+                "cid": "bafkreiexportblob3",
+                "mimeType": "image/webp",
+                "size": 3000
+              }
+            }
+            """
+        )
+        let profilePlain = BackupRecordEntry(
+            collection: "app.bsky.actor.profile",
+            rkey: "alt",
+            cid: "bafyreiprofileplain2",
+            prettyJSON: #"{"displayName":"Alice Alt"}"#
+        )
+
+        let records = [postWithBlob1, postWithBlob2, postPlain, profileWithLegacyBlob, profilePlain]
+
+        // Precompute blobs for a subset of CIDs (including a zero-blob entry) and leave postWithBlob2 as a cache miss
+        let precomputedBlobsByCID: [String: [BackupReferencedBlob]] = [
+            postWithBlob1.cid: BackupBlobReferenceExtractor.extract(from: postWithBlob1.prettyJSON),
+            postPlain.cid: [],
+            profileWithLegacyBlob.cid: BackupBlobReferenceExtractor.extract(from: profileWithLegacyBlob.prettyJSON),
+        ]
+
+        var createdCollectionDirectories: [String] = []
+        let precomputedDest = exportDir.appendingPathComponent("export-precomputed", isDirectory: true)
+        let precomputedSummary = try service.exportSelectedRecords(
+            records,
+            from: snap.packageURL,
+            to: precomputedDest,
+            precomputedBlobsByCID: precomputedBlobsByCID,
+            createCollectionDirectory: { dirURL in
+                createdCollectionDirectories.append(dirURL.lastPathComponent)
+                try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
+            },
+            moveStagedItem: { source, destination in
+                try FileManager.default.moveItem(at: source, to: destination)
+            }
+        )
+
+        // 5 records across 2 collections must invoke createDirectory only twice (once per unique collection)
+        #expect(createdCollectionDirectories.count == 2)
+        #expect(Set(createdCollectionDirectories) == ["app.bsky.feed.post", "app.bsky.actor.profile"])
+
+        let fallbackDest = exportDir.appendingPathComponent("export-fallback", isDirectory: true)
+        let fallbackSummary = try service.exportSelectedRecords(
+            records,
+            from: snap.packageURL,
+            to: fallbackDest
+        )
+
+        #expect(precomputedSummary.exportedRecordCount == fallbackSummary.exportedRecordCount)
+        #expect(precomputedSummary.exportedBlobReferenceCount == fallbackSummary.exportedBlobReferenceCount)
+        #expect(precomputedSummary.exportedBlobReferenceCount == 3)
+
+        let decoder = BackupCoding.makeDecoder()
+        let precomputedManifest = try decoder.decode(
+            BackupService.SelectiveExportManifest.self,
+            from: Data(contentsOf: precomputedDest.appendingPathComponent("export-manifest.json"))
+        )
+        let fallbackManifest = try decoder.decode(
+            BackupService.SelectiveExportManifest.self,
+            from: Data(contentsOf: fallbackDest.appendingPathComponent("export-manifest.json"))
+        )
+
+        #expect(precomputedManifest.sourceBackupID == fallbackManifest.sourceBackupID)
+        #expect(precomputedManifest.sourceDID == fallbackManifest.sourceDID)
+        #expect(precomputedManifest.sourceCommitRev == fallbackManifest.sourceCommitRev)
+        #expect(precomputedManifest.recordCount == fallbackManifest.recordCount)
+        #expect(precomputedManifest.blobReferenceCount == fallbackManifest.blobReferenceCount)
+        #expect(precomputedManifest.records.count == fallbackManifest.records.count)
+        for (lhs, rhs) in zip(precomputedManifest.records, fallbackManifest.records) {
+            #expect(lhs.collection == rhs.collection)
+            #expect(lhs.rkey == rhs.rkey)
+            #expect(lhs.cid == rhs.cid)
+            #expect(lhs.relativePath == rhs.relativePath)
+            #expect(lhs.blobCount == rhs.blobCount)
+        }
+
+        let precomputedBlobsData = try Data(contentsOf: precomputedDest.appendingPathComponent("blobs-manifest.json"))
+        let fallbackBlobsData = try Data(contentsOf: fallbackDest.appendingPathComponent("blobs-manifest.json"))
+        #expect(precomputedBlobsData == fallbackBlobsData)
+    }
 }
