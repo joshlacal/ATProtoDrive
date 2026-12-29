@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import FileProvider
 import Foundation
 import Petrel
 import Testing
@@ -347,6 +348,13 @@ struct DriveExperienceTests {
         try #require(browser.problem == nil)
     }
 
+    @MainActor private func finishPreview(_ browser: DriveBrowser) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.isPreparingPreview, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(!browser.isPreparingPreview)
+        try #require(browser.busy == nil)
+    }
+
     @MainActor @Test func quickLookLatestSpaceWinsAndRepeatedSpaceCloses() async throws {
         let folder = try DriveTestDirectory()
         defer { folder.cleanUp() }
@@ -360,19 +368,19 @@ struct DriveExperienceTests {
         browser.selection = [first.id]
         browser.quickLook(first)
         browser.quickLook(first)
-        try await finishChange(browser)
+        try await finishPreview(browser)
         #expect(browser.preview == nil && browser.previewDirectory == nil)
 
         browser.quickLook(first)
         browser.selection = [second.id]
         browser.selection = [first.id]
-        try await finishChange(browser)
+        try await finishPreview(browser)
         #expect(browser.preview == nil && browser.previewDirectory == nil)
 
         browser.quickLook(first)
         browser.selection = [second.id]
         browser.quickLook(second)
-        try await finishChange(browser)
+        try await finishPreview(browser)
         let file = try #require(browser.preview)
         let directory = try #require(browser.previewDirectory)
         #expect(file.lastPathComponent == second.name)
@@ -429,9 +437,173 @@ struct DriveExperienceTests {
         browser.selection = [second.id]
         browser.selection = [first.id]
         await source.resume()
-        try await finishChange(browser)
+        try await finishPreview(browser)
         #expect(browser.preview == nil && browser.previewDirectory == nil)
         #expect(browser.selection == [first.id])
+    }
+
+    @MainActor @Test func replacingSelectionNeverDisplaysAnOldPreviewOrMutatesSelectionOnLateThumbnail() async throws {
+        actor ControlledPreviewStorage: DriveStorage {
+            let disk: DiskDriveStorage
+            private var gatedDigests: Set<String> = []
+            private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+            private var completedReads: [String: Int] = [:]
+
+            init(_ disk: DiskDriveStorage) { self.disk = disk }
+
+            func gate(_ digest: String) {
+                gatedDigests.insert(digest)
+            }
+
+            func isWaiting(for digest: String) -> Bool {
+                !(waiters[digest]?.isEmpty ?? true)
+            }
+
+            func completedCount(for digest: String) -> Int {
+                completedReads[digest, default: 0]
+            }
+
+            func release(_ digest: String) {
+                gatedDigests.remove(digest)
+                let continuations = waiters.removeValue(forKey: digest) ?? []
+                for continuation in continuations {
+                    continuation.resume()
+                }
+            }
+
+            func load() async throws -> DriveCatalog { try await disk.load() }
+
+            func get(_ block: DriveBlock) async throws -> Data {
+                if gatedDigests.contains(block.key) {
+                    await withCheckedContinuation { continuation in
+                        waiters[block.key, default: []].append(continuation)
+                    }
+                }
+                // Deliberately ignore Task cancellation to simulate a late-completing read.
+                let data = try await disk.get(block)
+                completedReads[block.key, default: 0] += 1
+                return data
+            }
+
+            func commit(
+                _ catalog: DriveCatalog,
+                replacing before: DriveCatalog,
+                from source: any DriveReadable,
+                progress: @escaping DriveProgress
+            ) async throws -> DriveCatalog {
+                throw DriveError.cannotWrite
+            }
+        }
+
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+
+        // Add a small PNG image so we can also exercise a late-finishing thumbnail read.
+        let bitmap = try #require(NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 64,
+            pixelsHigh: 64,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ))
+        let pixels = try #require(bitmap.bitmapData)
+        pixels.update(repeating: 180, count: bitmap.bytesPerPlane)
+        let pngBytes = try #require(bitmap.representation(using: .png, properties: [:]))
+        let photoURL = try folder.file("Cover.png", bytes: pngBytes)
+        let seededCatalog = try await library.disk.load()
+        _ = try await DriveFiles.importItems([photoURL], into: nil, catalog: seededCatalog, storage: library.disk)
+
+        let source = ControlledPreviewStorage(library.disk)
+        let browser = DriveBrowser(storage: source, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+
+        let first = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let second = try #require(browser.visible.first { $0.name == "Reading list.md" })
+        let photo = try #require(browser.visible.first { $0.name == "Cover.png" })
+        let firstDigest = try #require(first.current?.blocks?.first)
+        let photoDigest = try #require(photo.current?.blocks?.first)
+
+        func waitUntilWaiting(for digest: String) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while !(await source.isWaiting(for: digest)), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let waiting = await source.isWaiting(for: digest)
+            try #require(waiting)
+        }
+
+        func waitUntilCompleted(for digest: String, count target: Int) async throws {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while (await source.completedCount(for: digest)) < target, ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            let completed = await source.completedCount(for: digest)
+            try #require(completed >= target)
+        }
+
+        // 1. Replacing selection while a preview read is in-flight must never display the old preview
+        //    even when the old read ignores cancellation and returns valid bytes late.
+        await source.gate(firstDigest)
+        browser.selection = [first.id]
+        #expect(browser.quickLook(first))
+        try await waitUntilWaiting(for: firstDigest)
+
+        browser.selection = [second.id]
+        await source.release(firstDigest)
+        try await waitUntilCompleted(for: firstDigest, count: 1)
+        await Task.yield()
+        try await finishPreview(browser)
+        #expect(browser.selection == [second.id])
+        #expect(browser.preview == nil)
+        #expect(browser.previewDirectory == nil)
+        #expect(browser.previewState == .idle)
+
+        // 2. Navigating to a new preview while an earlier preview read is in-flight must keep the
+        //    new preview active after the older read completes late.
+        await source.gate(firstDigest)
+        browser.selection = [first.id]
+        #expect(browser.quickLook(first))
+        try await waitUntilWaiting(for: firstDigest)
+
+        browser.requestRailSelect(second)
+        try await finishPreview(browser)
+        let secondPreview = try #require(browser.preview)
+        #expect(secondPreview.lastPathComponent == second.name)
+        #expect(browser.selection == [second.id])
+        #expect(browser.stage == .quickPreview(second))
+
+        await source.release(firstDigest)
+        try await waitUntilCompleted(for: firstDigest, count: 2)
+        await Task.yield()
+        try await finishPreview(browser)
+        #expect(browser.selection == [second.id])
+        #expect(browser.stage == .quickPreview(second))
+        #expect(browser.preview == secondPreview)
+        #expect(browser.preview?.lastPathComponent == second.name)
+        #expect(browser.previewState == .ready(secondPreview))
+
+        // 3. A thumbnail fetch for an earlier file finishing late must preserve the selected file
+        //    and its active preview.
+        await source.gate(photoDigest)
+        let lateThumbnail = Task {
+            try? await browser.thumbnails.image(photo, from: source)
+        }
+        try await waitUntilWaiting(for: photoDigest)
+        #expect(browser.selection == [second.id])
+        await source.release(photoDigest)
+        let rendered = await lateThumbnail.value
+        #expect(rendered != nil)
+        #expect(browser.selection == [second.id])
+        #expect(browser.selected?.id == second.id)
+        #expect(browser.preview == secondPreview)
     }
 
     @MainActor @Test func quickLookRefusesOversizedFilesWithoutCreatingPreviewDirectory() async throws {
@@ -448,17 +620,173 @@ struct DriveExperienceTests {
             kind: .file,
             versions: [DriveVersion(size: Int64(blockCount) * Int64(DriveFormat.blockSize), blocks: blocks)]
         )
+        let smallData = Data("Small previewable note".utf8)
+        let smallKey = try await library.disk.store(smallData)
+        let smallItem = DriveItem(
+            name: "Small.txt",
+            kind: .file,
+            versions: [DriveVersion(size: Int64(smallData.count), blocks: [smallKey])]
+        )
         var catalog = DriveCatalog()
+        try catalog.insert(smallItem)
         try catalog.insert(oversized)
         try await library.disk.commit(catalog.nextRevision(), replacing: 0)
         let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
         defer { browser.clearPreview() }
         await browser.load()
+        let loadedSmall = try #require(browser.visible.first { $0.id == smallItem.id })
         let loaded = try #require(browser.visible.first { $0.id == oversized.id })
+
+        // 1. When no preview stage is open, oversized Quick Look reports in workspaceProblem so the banner renders.
         browser.selection = [loaded.id]
         #expect(!browser.quickLook(loaded))
+        #expect(browser.stage == nil)
         #expect(browser.preview == nil && browser.previewDirectory == nil)
+        #expect(browser.workspaceProblem == DriveError.previewTooLarge.localizedDescription)
+        #expect(browser.previewProblem == nil)
         #expect(browser.problem == DriveError.previewTooLarge.localizedDescription)
+        browser.clearError(for: .workspace)
+
+        // 2. When switching inside an active Quick Preview stage to an oversized file, stage updates to the
+        //    oversized item and records the failure in .quickPreview without polluting workspaceProblem.
+        browser.selection = [loadedSmall.id]
+        #expect(browser.quickLook(loadedSmall))
+        try await finishPreview(browser)
+        #expect(browser.stage == .quickPreview(loadedSmall))
+        #expect(browser.preview != nil)
+
+        browser.selection = [loaded.id]
+        #expect(!browser.quickLook(loaded))
+        #expect(browser.stage == .quickPreview(loaded))
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+        #expect(browser.previewState == .failed(DriveError.previewTooLarge.localizedDescription))
+        #expect(browser.previewProblem == DriveError.previewTooLarge.localizedDescription)
+        #expect(browser.workspaceProblem == nil)
+    }
+
+    @MainActor @Test func canQuickLookExcludesFoldersTrashedItemsAndEncryptedArchives() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        var catalog = DriveCatalog()
+        let dirID = try catalog.createFolder(named: "Docs", parent: nil)
+        let file = DriveItem(name: "Notes.txt", kind: .file, versions: [DriveVersion(size: 5, blocks: [DriveFormat.digest(Data("hello".utf8))])])
+        let archive = DriveItem(name: "Vault.\(DriveArchive.fileExtension)", kind: .file, versions: [DriveVersion(size: 10, blocks: [DriveFormat.digest(Data(repeating: 1, count: 10))])])
+        let trashed = DriveItem(name: "Deleted.txt", kind: .file, versions: [DriveVersion(size: 5, blocks: [DriveFormat.digest(Data("hello".utf8))])])
+        try catalog.insert(file)
+        try catalog.insert(archive)
+        try catalog.insert(trashed)
+        try catalog.trash([trashed.id])
+        try await library.disk.commit(catalog.nextRevision(), replacing: 0)
+
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+
+        let loadedDir = try #require(browser.catalog.items[dirID])
+        let loadedFile = try #require(browser.catalog.items[file.id])
+        let loadedArchive = try #require(browser.catalog.items[archive.id])
+        let loadedTrashed = try #require(browser.catalog.items[trashed.id])
+
+        #expect(browser.canQuickLook(loadedFile))
+        #expect(!browser.canQuickLook(loadedDir))
+        #expect(!browser.canQuickLook(loadedArchive))
+        #expect(!browser.canQuickLook(loadedTrashed))
+
+        browser.selection = [loadedArchive.id]
+        #expect(!browser.quickLook(loadedArchive))
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+
+        browser.openInlinePreview(for: loadedArchive)
+        #expect(browser.stage == .quickPreview(loadedArchive))
+        #expect(!browser.isPreparingPreview)
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+    }
+
+    @MainActor @Test func nonBlockingPreviewReportsProgressKeepsDriveInteractiveAndCancelsCleanly() async throws {
+        actor GatedCloudStorage: DriveStorage {
+            let disk: DiskDriveStorage
+            private var gate: CheckedContinuation<Void, Never>?
+            var waiting: Bool { gate != nil }
+            init(_ disk: DiskDriveStorage) { self.disk = disk }
+            func load() async throws -> DriveCatalog { try await disk.load() }
+            func get(_ block: DriveBlock) async throws -> Data {
+                await withCheckedContinuation { gate = $0 }
+                try Task.checkCancellation()
+                return try await disk.get(block)
+            }
+            func resume() { gate?.resume(); gate = nil }
+            func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                        progress: @escaping DriveProgress) async throws -> DriveCatalog { throw DriveError.cannotWrite }
+        }
+
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let source = GatedCloudStorage(library.disk)
+        let browser = DriveBrowser(storage: source, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        browser.selection = [brief.id]
+        #expect(browser.quickLook(brief))
+
+        // Preview loading must not acquire the single-slot busy lock or disable canAdd.
+        #expect(browser.busy == nil)
+        #expect(browser.canAdd)
+        #expect(browser.isPreparingPreview)
+        if case .loading(let loadingID, let completed, let total) = browser.previewState {
+            #expect(loadingID == brief.id)
+            #expect(completed == 0)
+            #expect(total == brief.current?.size)
+        } else {
+            Issue.record("Expected loading previewState")
+        }
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !(await source.waiting), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await source.waiting)
+
+        // Cancel preview cleanly without leaving stale errors or directories.
+        browser.cancelPreview()
+        await source.resume()
+        try await finishPreview(browser)
+        #expect(browser.previewState == .idle)
+        #expect(browser.preview == nil && browser.previewDirectory == nil)
+        #expect(browser.problem == nil)
+    }
+
+    @MainActor @Test func popOutPreviewItemsOrdersReadyFolderItemsAndExcludesArchives() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root, isSample: true)
+        try await DriveSample.seed(library.disk)
+        let archiveBytes = Data(repeating: 0xAA, count: 64)
+        let archiveURL = try folder.file("Backup.\(DriveArchive.fileExtension)", bytes: archiveBytes)
+        let current = try await library.disk.load()
+        _ = try await DriveFiles.importItems([archiveURL], into: nil, catalog: current, storage: library.disk)
+
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        browser.selection = [brief.id]
+        #expect(browser.quickLook(brief))
+        try await finishPreview(browser)
+
+        await browser.preparePopOutPreview()
+        let active = try #require(browser.popOutPreview)
+        #expect(browser.popOutPreviewItems.contains(active))
+        #expect(browser.popOutPreviewItems.count > 1)
+        #expect(!browser.popOutPreviewItems.contains { $0.pathExtension.lowercased() == DriveArchive.fileExtension })
+        let expectedNames = browser.visible.filter { browser.canQuickLook($0) }.map(\.name)
+        let actualNames = browser.popOutPreviewItems.map(\.lastPathComponent)
+        #expect(actualNames == expectedNames)
     }
 
     @MainActor @Test func trashReceiptRevealsTheSavedNameAndFolderAfterACollision() async throws {
@@ -1522,6 +1850,70 @@ extension DriveExperienceTests {
         #expect(DriveMarqueeSelection.updatedSelection(initial: [a, b], intersecting: [b, c], command: true, shift: false) == [a, c])
     }
 
+    @MainActor @Test func gridTileFrameStorePrunesStaleTilesAndHitTestsOnlyRealizedFrames() {
+        let store = DriveGridTileFrameStore()
+        let first = UUID()
+        let second = UUID()
+        let third = UUID()
+        let deleted = UUID()
+
+        #expect(store.isEmpty)
+        store.setFrame(CGRect(x: 0, y: 0, width: 100, height: 100), for: first)
+        store.setFrame(CGRect(x: 120, y: 0, width: 100, height: 100), for: second)
+        store.setFrame(CGRect(x: 240, y: 0, width: 100, height: 100), for: third)
+        store.setFrame(CGRect(x: 40, y: 40, width: 100, height: 100), for: deleted)
+        #expect(!store.isEmpty)
+
+        // Hit-testing with an explicit validIDs filter excludes deleted IDs even before pruning.
+        let marquee = CGRect(x: 10, y: 10, width: 150, height: 80)
+        #expect(store.intersectingIDs(in: marquee, validIDs: [first, second, third]) == [first, second])
+
+        // Pruning removes IDs that are no longer in the visible item set.
+        store.prune(keeping: [first, second, third])
+        #expect(store.frames[deleted] == nil)
+        #expect(store.intersectingIDs(in: marquee) == [first, second])
+
+        // Simulating .onDisappear removes recycled offscreen tiles from hit-testing.
+        store.removeFrame(for: second)
+        #expect(store.frames[second] == nil)
+        #expect(store.intersectingIDs(in: marquee) == [first])
+
+        // Updating a realized tile frame reflects its new geometry without affecting others.
+        store.setFrame(CGRect(x: 500, y: 500, width: 100, height: 100), for: first)
+        #expect(store.intersectingIDs(in: marquee).isEmpty)
+
+        // Clearing on query change empties all cached frames.
+        store.removeAll()
+        #expect(store.isEmpty)
+        #expect(store.frames.isEmpty)
+    }
+
+    @MainActor @Test func gridMarqueeStateTracksOverlayRectAndResetsBookkeeping() {
+        let state = DriveGridMarqueeState()
+        let initial: Set<UUID> = [UUID()]
+
+        #expect(state.rect == nil)
+        #expect(state.startPoint == nil)
+        #expect(state.initialSelection.isEmpty)
+        #expect(!state.didChangeSelection)
+
+        #expect(state.beginIfNeeded(at: CGPoint(x: 100, y: 80), initialSelection: initial))
+        #expect(!state.beginIfNeeded(at: CGPoint(x: 10, y: 10), initialSelection: []))
+        #expect(state.startPoint == CGPoint(x: 100, y: 80))
+        #expect(state.initialSelection == initial)
+
+        let rect = state.update(to: CGPoint(x: 40, y: 20))
+        #expect(rect == CGRect(x: 40, y: 20, width: 60, height: 60))
+        #expect(state.rect == rect)
+
+        state.didChangeSelection = true
+        state.reset()
+        #expect(state.rect == nil)
+        #expect(state.startPoint == nil)
+        #expect(state.initialSelection.isEmpty)
+        #expect(!state.didChangeSelection)
+    }
+
     @Test func bannerRecoveryResolvesContextualActions() {
         #expect(DriveBannerRecovery.resolve(
             message: "Synced unaffected files. 2 conflicts need your review.",
@@ -1672,6 +2064,514 @@ extension DriveExperienceTests {
         let readOnlyBrowser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory(), readOnly: true)
         await readOnlyBrowser.load(synchronize: false)
         #expect(!readOnlyBrowser.canInlineRename(brief))
+    }
+
+    @Test func dropPolicyCoversSectionsSearchReadOnlyLoadedAndBusyStates() throws {
+        let folderID = UUID()
+        let childFolderID = UUID()
+        let fileID = UUID()
+        var catalog = DriveCatalog()
+        try catalog.insert(DriveItem(id: folderID, parent: nil, name: "Projects", kind: .folder))
+        try catalog.insert(DriveItem(id: childFolderID, parent: folderID, name: "Q4", kind: .folder))
+        try catalog.insert(DriveItem(id: fileID, parent: nil, name: "Notes.txt", kind: .file))
+
+        let filesReady = DriveDropState(readOnly: false, section: .files, searchTerm: "", loaded: true, isBusy: false)
+        #expect(DriveDropPolicy.canDragOut(filesReady))
+        #expect(DriveDropPolicy.canAcceptInternalDrop(filesReady, isFolder: true))
+        #expect(!DriveDropPolicy.canAcceptInternalDrop(filesReady, isFolder: false))
+        #expect(DriveDropPolicy.canHighlightFolderURLDrop(filesReady, isFolder: true))
+        #expect(!DriveDropPolicy.canHighlightFolderURLDrop(filesReady, isFolder: false))
+        #expect(DriveDropPolicy.canAcceptRowURLDrop(filesReady, isFolder: true))
+        #expect(DriveDropPolicy.canAcceptRowURLDrop(filesReady, isFolder: false))
+        #expect(DriveDropPolicy.canAcceptCanvasURLDrop(filesReady))
+        #expect(!DriveDropPolicy.canDropOnBreadcrumb(filesReady, targetFolder: nil, currentFolder: nil))
+        #expect(DriveDropPolicy.canDropOnBreadcrumb(filesReady, targetFolder: nil, currentFolder: folderID))
+        #expect(DriveDropPolicy.canDropOnBreadcrumb(filesReady, targetFolder: folderID, currentFolder: childFolderID))
+
+        for state in [
+            DriveDropState(readOnly: false, section: .starred, searchTerm: "", loaded: true, isBusy: false),
+            DriveDropState(readOnly: false, section: .recent, searchTerm: "", loaded: true, isBusy: false),
+            DriveDropState(readOnly: false, section: .files, searchTerm: "project", loaded: true, isBusy: false),
+            DriveDropState(readOnly: false, section: .starred, searchTerm: "project", loaded: true, isBusy: false),
+        ] {
+            #expect(DriveDropPolicy.canDragOut(state))
+            #expect(DriveDropPolicy.canAcceptInternalDrop(state, isFolder: true))
+            #expect(DriveDropPolicy.canHighlightFolderURLDrop(state, isFolder: true))
+            #expect(DriveDropPolicy.canAcceptFolderURLDrop(state, isFolder: true))
+            #expect(DriveDropPolicy.canAcceptRowURLDrop(state, isFolder: true))
+            #expect(!DriveDropPolicy.canAcceptRowURLDrop(state, isFolder: false))
+            #expect(!DriveDropPolicy.canAcceptCanvasURLDrop(state))
+        }
+
+        let filesSearch = DriveDropState(readOnly: false, section: .files, searchTerm: "project", loaded: true, isBusy: false)
+        #expect(DriveDropPolicy.canDropOnBreadcrumb(filesSearch, targetFolder: nil, currentFolder: nil))
+
+        let trash = DriveDropState(readOnly: false, section: .trash, searchTerm: "", loaded: true, isBusy: false)
+        #expect(!DriveDropPolicy.canDragOut(trash))
+        #expect(!DriveDropPolicy.canAcceptInternalDrop(trash, isFolder: true))
+        #expect(!DriveDropPolicy.canHighlightFolderURLDrop(trash, isFolder: true))
+        #expect(!DriveDropPolicy.canAcceptCanvasURLDrop(trash))
+        #expect(!DriveDropPolicy.canDropOnBreadcrumb(trash, targetFolder: nil, currentFolder: folderID))
+
+        let readOnly = DriveDropState(readOnly: true, section: .files, searchTerm: "", loaded: true, isBusy: false)
+        #expect(DriveDropPolicy.canDragOut(readOnly))
+        #expect(!DriveDropPolicy.canAcceptInternalDrop(readOnly, isFolder: true))
+        #expect(!DriveDropPolicy.canHighlightFolderURLDrop(readOnly, isFolder: true))
+        #expect(!DriveDropPolicy.canAcceptCanvasURLDrop(readOnly))
+        #expect(!DriveDropPolicy.canDropOnBreadcrumb(readOnly, targetFolder: nil, currentFolder: folderID))
+
+        let unloaded = DriveDropState(readOnly: false, section: .files, searchTerm: "", loaded: false, isBusy: false)
+        #expect(!DriveDropPolicy.canDragOut(unloaded))
+        #expect(!DriveDropPolicy.canAcceptInternalDrop(unloaded, isFolder: true))
+        #expect(!DriveDropPolicy.canHighlightFolderURLDrop(unloaded, isFolder: true))
+        #expect(!DriveDropPolicy.canAcceptCanvasURLDrop(unloaded))
+        #expect(!DriveDropPolicy.canDropOnBreadcrumb(unloaded, targetFolder: folderID, currentFolder: childFolderID))
+
+        let busy = DriveDropState(readOnly: false, section: .files, searchTerm: "", loaded: true, isBusy: true)
+        #expect(DriveDropPolicy.canDragOut(busy))
+        #expect(!DriveDropPolicy.canAcceptInternalDrop(busy, isFolder: true))
+        #expect(!DriveDropPolicy.canHighlightFolderURLDrop(busy, isFolder: true))
+        #expect(!DriveDropPolicy.canAcceptFolderURLDrop(busy, isFolder: true))
+        #expect(!DriveDropPolicy.canAcceptCanvasURLDrop(busy))
+        #expect(!DriveDropPolicy.canDropOnBreadcrumb(busy, targetFolder: folderID, currentFolder: childFolderID))
+
+        // Descendant and self-move validation
+        #expect(!DriveDropPolicy.canMoveItems([], into: folderID, in: catalog))
+        #expect(!DriveDropPolicy.canMoveItems([folderID], into: folderID, in: catalog))
+        #expect(!DriveDropPolicy.canMoveItems([folderID], into: childFolderID, in: catalog))
+        #expect(!DriveDropPolicy.canMoveItems([fileID], into: fileID, in: catalog))
+        #expect(DriveDropPolicy.canMoveItems([fileID], into: folderID, in: catalog))
+        #expect(DriveDropPolicy.canMoveItems([fileID], into: childFolderID, in: catalog))
+        #expect(DriveDropPolicy.canMoveItems([childFolderID], into: nil, in: catalog))
+    }
+
+    @MainActor @Test func crossWindowSameDriveDragMovesItemsAndRejectsBusyOrCycle() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+
+        let windowA = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        let windowB = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await windowA.load(synchronize: false)
+        await windowB.load(synchronize: false)
+
+        let brief = try #require(windowA.visible.first { $0.name == "Project brief.txt" })
+        let design = try #require(windowB.visible.first { $0.name == "Design" })
+
+        let coordinator = DriveDragCoordinator()
+        let initialToken = library.token(nil)
+
+        // Busy destination rejects drop without mutating
+        windowB.busy = "Syncing"
+        let busyDrag = coordinator.makeDrag(from: windowA, itemID: brief.id)
+        #expect(!coordinator.resolveInternalDrop(busyDrag, into: design.id, on: windowB))
+        windowB.busy = nil
+
+        // Valid cross-window same-drive move succeeds
+        let moveDrag = coordinator.makeDrag(from: windowA, itemID: brief.id)
+        #expect(moveDrag.windowID != windowB.windowID)
+        #expect(moveDrag.driveIdentity == windowB.driveIdentity)
+        #expect(coordinator.resolveInternalDrop(moveDrag, into: design.id, on: windowB))
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while windowB.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(windowB.catalog.items[brief.id]?.parent == design.id)
+        #expect(library.token(nil) > initialToken)
+
+        await windowA.refreshIfNeeded()
+        #expect(windowA.catalog.items[brief.id]?.parent == design.id)
+
+        // Cycle check: create subfolder under Design, then reject moving Design into its descendant
+        var updated = windowB.catalog
+        let nestedID = try updated.createFolder(named: "Nested", parent: design.id)
+        _ = try await library.disk.save(updated, replacing: windowB.catalog)
+        await windowA.load(synchronize: false)
+        await windowB.load(synchronize: false)
+
+        let cycleDrag = coordinator.makeDrag(from: windowA, itemID: design.id)
+        #expect(!coordinator.resolveInternalDrop(cycleDrag, into: nestedID, on: windowB))
+        #expect(!coordinator.resolveInternalDrop(cycleDrag, into: design.id, on: windowB))
+    }
+
+    @MainActor @Test func crossWindowDifferentDriveDragCopiesWithVersionHistoryAndTransferJob() async throws {
+        let sourceDir = try DriveTestDirectory()
+        let destDir = try DriveTestDirectory()
+        defer {
+            sourceDir.cleanUp()
+            destDir.cleanUp()
+        }
+
+        let sourceLibrary = DriveLibrary(root: sourceDir.root)
+        let destLibrary = DriveLibrary(root: destDir.root)
+        try await DriveSample.seed(sourceLibrary.disk)
+        try await DriveSample.seed(destLibrary.disk)
+
+        // Add a new version to "Project brief.txt" in source drive
+        let sourceInitial = try await sourceLibrary.disk.load()
+        let brief = try #require(sourceInitial.items.values.first { $0.name == "Project brief.txt" })
+        let expectedVersionCount = brief.versions.count + 1
+        let v2Text = "Updated version two content"
+        _ = try await DriveFiles.text(v2Text, named: brief.name, parent: brief.parent, catalog: sourceInitial, storage: sourceLibrary.disk, replacing: brief.id)
+
+        let sourceWindow = DriveBrowser(storage: sourceLibrary.disk, library: sourceLibrary, queue: .inMemory())
+        let readOnlySourceWindow = DriveBrowser(storage: sourceLibrary.disk, library: sourceLibrary, queue: .inMemory(), readOnly: true)
+        let destQueue = TransferQueue.inMemory()
+        let destWindow = DriveBrowser(storage: destLibrary.disk, library: destLibrary, queue: destQueue)
+        await sourceWindow.load(synchronize: false)
+        await readOnlySourceWindow.load(synchronize: false)
+        await destWindow.load(synchronize: false)
+
+        let destDesign = try #require(destWindow.visible.first { $0.name == "Design" })
+        let coordinator = DriveDragCoordinator()
+        let destTokenBefore = destLibrary.token(nil)
+
+        let drag = coordinator.makeDrag(from: sourceWindow, itemID: brief.id)
+        #expect(drag.driveIdentity != destWindow.driveIdentity)
+        #expect(coordinator.resolveInternalDrop(drag, into: destDesign.id, on: destWindow))
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while destWindow.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let copied = try #require(destWindow.catalog.items.values.first {
+            $0.parent == destDesign.id && $0.name == "Project brief.txt"
+        })
+        #expect(copied.versions.count == expectedVersionCount)
+        let copiedData = try await DriveFiles.read(try #require(copied.current), from: destLibrary.disk, maximum: 1024 * 1024)
+        #expect(String(data: copiedData, encoding: .utf8) == v2Text)
+        #expect(destLibrary.token(nil) > destTokenBefore)
+        #expect(!destQueue.jobs.isEmpty)
+
+        // Also verify dragging from a read-only shared drive copies into a writable drive
+        #expect(DriveDropPolicy.canDragOut(readOnlySourceWindow.dropState))
+        let readOnlyDrag = coordinator.makeDrag(from: readOnlySourceWindow, itemID: brief.id)
+        #expect(readOnlyDrag.driveIdentity != destWindow.driveIdentity)
+        #expect(coordinator.resolveInternalDrop(readOnlyDrag, into: destDesign.id, on: destWindow))
+        let deadline2 = ContinuousClock.now + .seconds(5)
+        while destWindow.busy != nil && ContinuousClock.now < deadline2 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let copiedCount = destWindow.catalog.items.values.filter {
+            $0.parent == destDesign.id && $0.name.hasPrefix("Project brief")
+        }.count
+        #expect(copiedCount == 2)
+    }
+
+    @MainActor @Test func finderFolderDropImportsInStarredRecentAndSearchViews() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+
+        // Star the "Design" folder so it appears in Starred view
+        var seeded = try await library.disk.load()
+        let design = try #require(seeded.items.values.first { $0.name == "Design" })
+        try seeded.star([design.id], value: true)
+        _ = try await library.disk.save(seeded, replacing: try await library.disk.load())
+
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        await browser.load(synchronize: false)
+
+        let stagedDir = directory.root.appendingPathComponent("FinderDrops", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagedDir, withIntermediateDirectories: true)
+
+        let scenarios: [(section: DriveSection, search: String, filename: String)] = [
+            (.starred, "", "from-starred.txt"),
+            (.recent, "", "from-recent.txt"),
+            (.files, "Design", "from-search.txt"),
+        ]
+
+        for scenario in scenarios {
+            browser.query.section = scenario.section
+            browser.query.search = scenario.search
+            let state = browser.dropState
+            #expect(DriveDropPolicy.canHighlightFolderURLDrop(state, isFolder: true))
+            #expect(DriveDropPolicy.canAcceptFolderURLDrop(state, isFolder: true))
+            #expect(!DriveDropPolicy.canAcceptRowURLDrop(state, isFolder: false))
+            #expect(!DriveDropPolicy.canAcceptCanvasURLDrop(state))
+
+            let fileURL = stagedDir.appendingPathComponent(scenario.filename)
+            try Data("hello-\(scenario.filename)".utf8).write(to: fileURL)
+
+            browser.importFiles([fileURL], intoFolder: design.id, allowFromAnySection: true)
+            let deadline = ContinuousClock.now + .seconds(5)
+            while browser.busy != nil && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            #expect(browser.catalog.items.values.contains { $0.parent == design.id && $0.name == scenario.filename })
+        }
+    }
+
+    @MainActor @Test func dragExporterMaterializesFilesFoldersMultiSelectionAndCleansUp() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+
+        let browser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory(), readOnly: true)
+        await browser.load(synchronize: false)
+
+        let brief = try #require(browser.visible.first { $0.name == "Project brief.txt" })
+        let design = try #require(browser.visible.first { $0.name == "Design" })
+
+        let exportRoot = directory.root.appendingPathComponent("DragExports", isDirectory: true)
+        let coordinator = DriveDragCoordinator()
+
+        // 1. Single file export (from read-only drive) with 0o700 permissions
+        let singleDrag = coordinator.makeDrag(from: browser, itemID: brief.id)
+        let singleURL = try await DriveDragExporter.export(
+            drag: singleDrag,
+            coordinator: coordinator,
+            rootDirectory: exportRoot,
+            cleanupDelay: nil
+        )
+        #expect(singleURL.lastPathComponent == "Project brief.txt")
+        let exportedData = try Data(contentsOf: singleURL)
+        let expectedData = try await DriveFiles.read(try #require(brief.current), from: library.disk, maximum: 1024 * 1024)
+        #expect(exportedData == expectedData)
+        let exportDirAttributes = try FileManager.default.attributesOfItem(atPath: singleURL.deletingLastPathComponent().path)
+        let permissions = (exportDirAttributes[.posixPermissions] as? NSNumber)?.intValue
+        #expect(permissions == 0o700)
+
+        // 2. Folder export
+        let folderDrag = coordinator.makeDrag(from: browser, itemID: design.id)
+        let folderURL = try await DriveDragExporter.export(
+            drag: folderDrag,
+            coordinator: coordinator,
+            rootDirectory: exportRoot,
+            cleanupDelay: nil
+        )
+        #expect(folderURL.lastPathComponent == "Design")
+        var isDir: ObjCBool = false
+        #expect(FileManager.default.fileExists(atPath: folderURL.path, isDirectory: &isDir) && isDir.boolValue)
+
+        // 3. Multi-item export ("Drive files" container)
+        browser.selection = [brief.id, design.id]
+        let multiDrag = coordinator.makeDrag(from: browser, itemID: brief.id)
+        let multiURL = try await DriveDragExporter.export(
+            drag: multiDrag,
+            coordinator: coordinator,
+            rootDirectory: exportRoot,
+            cleanupDelay: nil
+        )
+        #expect(multiURL.lastPathComponent == "Drive files")
+        #expect(FileManager.default.fileExists(atPath: multiURL.appendingPathComponent("Project brief.txt").path))
+        #expect(FileManager.default.fileExists(atPath: multiURL.appendingPathComponent("Design").path))
+
+        // 4. Expansion budget enforcement cleans up temp directory on failure
+        let beforeEntries = try FileManager.default.contentsOfDirectory(atPath: exportRoot.path).count
+        await #expect(throws: DriveError.expansionLimitExceeded) {
+            _ = try await DriveDragExporter.exportItems(
+                [brief.id],
+                from: browser.catalog,
+                storage: browser.storage,
+                rootDirectory: exportRoot,
+                maximumExpandedBytes: 1
+            )
+        }
+        let afterEntries = try FileManager.default.contentsOfDirectory(atPath: exportRoot.path).count
+        #expect(afterEntries == beforeEntries)
+
+        // 5. Launch-time stale cleanup removes all export directories
+        DriveDragExporter.cleanupStaleExports(in: exportRoot)
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: exportRoot.path)
+        #expect(remaining.isEmpty)
+
+        // 6. Post-export scheduled cleanup removes export directory after delay
+        let autoCleanDrag = coordinator.makeDrag(from: browser, itemID: brief.id)
+        let autoCleanURL = try await DriveDragExporter.export(
+            drag: autoCleanDrag,
+            coordinator: coordinator,
+            rootDirectory: exportRoot,
+            cleanupDelay: .milliseconds(50)
+        )
+        let autoCleanDir = autoCleanURL.deletingLastPathComponent()
+        #expect(FileManager.default.fileExists(atPath: autoCleanDir.path))
+        let cleanupDeadline = ContinuousClock.now + .seconds(2)
+        while FileManager.default.fileExists(atPath: autoCleanDir.path) && ContinuousClock.now < cleanupDeadline {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(!FileManager.default.fileExists(atPath: autoCleanDir.path))
+    }
+
+    @MainActor @Test func dragCoordinatorExpiresSessionsWithControlledClockIncludingFinalDrag() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let catalog = try await library.disk.load()
+        let brief = try #require(catalog.items.values.first { $0.name == "Project brief.txt" })
+
+        let clock = ControlledDragClock()
+        let coordinator = DriveDragCoordinator(clock: clock, now: { clock.date })
+
+        func waitUntilCount(_ expected: Int) async throws {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while coordinator.activeSessionCount != expected && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(5))
+            }
+        }
+
+        weak var weakFirstStorage: ProbeReadableStorage?
+        let firstDrag: DriveDrag = {
+            let storage = ProbeReadableStorage(library.disk)
+            weakFirstStorage = storage
+            return coordinator.register(
+                windowID: UUID(),
+                libraryKey: nil,
+                driveIdentity: "test:first",
+                ids: [brief.id],
+                snapshot: catalog,
+                storage: storage
+            )
+        }()
+
+        clock.advance(by: .seconds(450))
+
+        weak var weakFinalStorage: ProbeReadableStorage?
+        let finalDrag: DriveDrag = {
+            let storage = ProbeReadableStorage(library.disk)
+            weakFinalStorage = storage
+            return coordinator.register(
+                windowID: UUID(),
+                libraryKey: nil,
+                driveIdentity: "test:final",
+                ids: [brief.id],
+                snapshot: catalog,
+                storage: storage
+            )
+        }()
+
+        #expect(coordinator.activeSessionCount == 2)
+        clock.advance(by: .seconds(449))
+        #expect(coordinator.session(for: firstDrag.token) != nil)
+        #expect(coordinator.session(for: finalDrag.token) != nil)
+
+        // Reaching 900s expires the first drag independently of registering another drag.
+        clock.advance(by: .seconds(1))
+        try await waitUntilCount(1)
+        #expect(coordinator.activeSessionCount == 1)
+        #expect(weakFirstStorage == nil)
+        #expect(coordinator.session(for: firstDrag.token) == nil)
+        #expect(coordinator.session(for: finalDrag.token) != nil)
+        #expect(weakFinalStorage != nil)
+
+        // The final drag is never followed by another drag and still expires after 900s.
+        clock.advance(by: .seconds(450))
+        try await waitUntilCount(0)
+        #expect(coordinator.activeSessionCount == 0)
+        #expect(weakFinalStorage == nil)
+        #expect(coordinator.session(for: finalDrag.token) == nil)
+
+        // session(for:) and export also reject an expired entry immediately upon clock advance.
+        let directDrag = coordinator.register(
+            windowID: UUID(),
+            libraryKey: nil,
+            driveIdentity: "test:direct",
+            ids: [brief.id],
+            snapshot: catalog,
+            storage: library.disk
+        )
+        clock.advance(by: .seconds(DriveDragCoordinator.defaultSessionTTL))
+        #expect(coordinator.session(for: directDrag.token) == nil)
+        #expect(coordinator.activeSessionCount == 0)
+        await #expect(throws: DriveError.missing) {
+            _ = try await DriveDragExporter.export(
+                drag: directDrag,
+                coordinator: coordinator,
+                rootDirectory: directory.root.appendingPathComponent("ExpiredExport", isDirectory: true),
+                cleanupDelay: nil
+            )
+        }
+    }
+
+    @MainActor @Test func dragCoordinatorReleasesExportedAndCanceledSessionsWhenNoLongerNeeded() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root)
+        try await DriveSample.seed(library.disk)
+        let catalog = try await library.disk.load()
+        let brief = try #require(catalog.items.values.first { $0.name == "Project brief.txt" })
+        let exportRoot = directory.root.appendingPathComponent("ReleaseExports", isDirectory: true)
+
+        let clock = ControlledDragClock()
+        let coordinator = DriveDragCoordinator(clock: clock, now: { clock.date })
+
+        // 1. Successful Finder export releases the coordinator session and its storage object.
+        weak var weakExportStorage: ProbeReadableStorage?
+        let exportDrag: DriveDrag = {
+            let storage = ProbeReadableStorage(library.disk)
+            weakExportStorage = storage
+            return coordinator.register(
+                windowID: UUID(),
+                libraryKey: nil,
+                driveIdentity: "test:export",
+                ids: [brief.id],
+                snapshot: catalog,
+                storage: storage
+            )
+        }()
+        let exportedURL = try await DriveDragExporter.export(
+            drag: exportDrag,
+            coordinator: coordinator,
+            rootDirectory: exportRoot,
+            cleanupDelay: nil
+        )
+        #expect(FileManager.default.fileExists(atPath: exportedURL.path))
+        #expect(coordinator.activeSessionCount == 0)
+        #expect(coordinator.session(for: exportDrag.token) == nil)
+        #expect(weakExportStorage == nil)
+
+        // 2. Failed export also releases the coordinator session.
+        weak var weakFailedStorage: ProbeReadableStorage?
+        let failedDrag: DriveDrag = {
+            let storage = ProbeReadableStorage(library.disk)
+            weakFailedStorage = storage
+            return coordinator.register(
+                windowID: UUID(),
+                libraryKey: nil,
+                driveIdentity: "test:failed-export",
+                ids: [],
+                snapshot: catalog,
+                storage: storage
+            )
+        }()
+        await #expect(throws: DriveError.noSelection) {
+            _ = try await DriveDragExporter.export(
+                drag: failedDrag,
+                coordinator: coordinator,
+                rootDirectory: exportRoot,
+                cleanupDelay: nil
+            )
+        }
+        #expect(coordinator.activeSessionCount == 0)
+        #expect(coordinator.session(for: failedDrag.token) == nil)
+        #expect(weakFailedStorage == nil)
+
+        // 3. Canceled drag releases its entry immediately and cancels any pending expiry sleep.
+        weak var weakCanceledStorage: ProbeReadableStorage?
+        let canceledDrag: DriveDrag = {
+            let storage = ProbeReadableStorage(library.disk)
+            weakCanceledStorage = storage
+            return coordinator.register(
+                windowID: UUID(),
+                libraryKey: nil,
+                driveIdentity: "test:canceled",
+                ids: [brief.id],
+                snapshot: catalog,
+                storage: storage
+            )
+        }()
+        #expect(coordinator.activeSessionCount == 1)
+        #expect(weakCanceledStorage != nil)
+        coordinator.removeSession(for: canceledDrag.token)
+        #expect(coordinator.activeSessionCount == 0)
+        #expect(coordinator.session(for: canceledDrag.token) == nil)
+        #expect(weakCanceledStorage == nil)
     }
 
     @MainActor @Test func activeTransferDoesNotBlockReadsOrMutationsAndCancelsIndividually() async throws {
@@ -2536,5 +3436,435 @@ extension DriveExperienceTests {
             accountDID: accountDID
         ))
         #expect(DriveDeepLinkRoute.parse(controllerReconnect) == .reconnect(accountDID: accountDID))
+    }
+
+    @MainActor @Test func describeMapsLocalErrorsAndUsesNeutralFallback() {
+        struct CustomLocalizedError: LocalizedError {
+            let errorDescription: String?
+        }
+        struct UnknownError: Error {}
+
+        let serverMessage = DriveBrowser.describe(DriveError.unsupportedServer)
+        #expect(serverMessage == DriveError.unsupportedServer.localizedDescription)
+        #expect(serverMessage.contains("#atproto_space_host"))
+
+        let accountNotFound = DriveBrowser.describe(DriveSyncAuthError.accountNotFound)
+        #expect(accountNotFound == DriveSyncAuthError.accountNotFound.localizedDescription)
+        #expect(!accountNotFound.contains("#atproto_space_host"))
+
+        let authRequired = DriveBrowser.describe(DriveSyncAuthError.authenticationRequired)
+        #expect(authRequired == DriveSyncAuthError.authenticationRequired.localizedDescription)
+        #expect(!authRequired.contains("#atproto_space_host"))
+
+        let finderError = NSFileProviderError(.notAuthenticated)
+        let finderMessage = DriveBrowser.describe(finderError)
+        #expect(finderMessage == finderError.localizedDescription)
+        #expect(!finderMessage.contains("#atproto_space_host"))
+
+        let posixError = POSIXError(.ENOSPC)
+        let posixMessage = DriveBrowser.describe(posixError)
+        #expect(posixMessage == posixError.localizedDescription)
+        #expect(!posixMessage.contains("#atproto_space_host"))
+
+        let importLocalMessage = DriveBrowser.describe(
+            DriveImportError(saved: 2, total: 5, reason: POSIXError(.EACCES))
+        )
+        #expect(importLocalMessage == "Saved 2 of 5 items. \(POSIXError(.EACCES).localizedDescription)")
+        #expect(!importLocalMessage.contains("#atproto_space_host"))
+
+        let importUnknownMessage = DriveBrowser.describe(
+            DriveImportError(saved: 1, total: 3, reason: UnknownError())
+        )
+        #expect(importUnknownMessage == "Saved 1 of 3 items. \(DriveBrowser.genericFallbackDescription)")
+        #expect(!importUnknownMessage.contains("#atproto_space_host"))
+
+        let customMessage = DriveBrowser.describe(
+            CustomLocalizedError(errorDescription: "  Local vault index could not be opened.  ")
+        )
+        #expect(customMessage == "Local vault index could not be opened.")
+        #expect(!customMessage.contains("#atproto_space_host"))
+
+        let nilLocalizedMessage = DriveBrowser.describe(CustomLocalizedError(errorDescription: nil))
+        #expect(nilLocalizedMessage == DriveBrowser.genericFallbackDescription)
+        #expect(!nilLocalizedMessage.contains("#atproto_space_host"))
+
+        let blankLocalizedMessage = DriveBrowser.describe(CustomLocalizedError(errorDescription: "   \n\t  "))
+        #expect(blankLocalizedMessage == DriveBrowser.genericFallbackDescription)
+        #expect(!blankLocalizedMessage.contains("#atproto_space_host"))
+
+        let unknownMessage = DriveBrowser.describe(UnknownError())
+        #expect(unknownMessage == DriveBrowser.genericFallbackDescription)
+        #expect(!unknownMessage.contains("#atproto_space_host"))
+        #expect(!unknownMessage.contains("Space request"))
+    }
+
+    @Test func uploadPickerAndFinderUpdateNoticesReflectEncryptionAndTeamDriveState() {
+        let encryptedPicker = "Files are encrypted on this Mac before upload. Uploaded folders include hidden files."
+        let plaintextPicker = "The server can read these files. Uploaded folders include hidden files. Use Backups to encrypt a folder before uploading."
+
+        #expect(DrivePanels.uploadPickerMessage(hasAccount: false, isEncrypted: false, isTeamDrive: false) == nil)
+        #expect(DrivePanels.uploadPickerMessage(hasAccount: false, isEncrypted: true, isTeamDrive: true) == nil)
+        #expect(DrivePanels.uploadPickerMessage(hasAccount: true, isEncrypted: false, isTeamDrive: false) == plaintextPicker)
+        #expect(DrivePanels.uploadPickerMessage(hasAccount: true, isEncrypted: true, isTeamDrive: false) == encryptedPicker)
+        #expect(DrivePanels.uploadPickerMessage(hasAccount: true, isEncrypted: false, isTeamDrive: true) == encryptedPicker)
+        #expect(DrivePanels.uploadPickerMessage(hasAccount: true, isEncrypted: true, isTeamDrive: true) == encryptedPicker)
+
+        #expect(DriveFinderUpdateNotice.resolve(hasAccount: false, isEncrypted: false, isTeamDrive: false) == nil)
+        #expect(DriveFinderUpdateNotice.resolve(hasAccount: false, isEncrypted: true, isTeamDrive: true) == nil)
+        #expect(DriveFinderUpdateNotice.resolve(hasAccount: true, isEncrypted: false, isTeamDrive: false) == .unencrypted)
+        #expect(DriveFinderUpdateNotice.resolve(hasAccount: true, isEncrypted: true, isTeamDrive: false) == .encrypted)
+        #expect(DriveFinderUpdateNotice.resolve(hasAccount: true, isEncrypted: false, isTeamDrive: true) == .encrypted)
+        #expect(DriveFinderUpdateNotice.resolve(hasAccount: true, isEncrypted: true, isTeamDrive: true) == .encrypted)
+        #expect(!DriveFinderUpdateNotice.encrypted.message.localizedCaseInsensitiveContains("server can read"))
+    }
+
+    @MainActor @Test func browsingRemoteFolderDoesNotDownloadPayloadsUntilUserOptsIntoPreviews() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let library = DriveLibrary(root: directory.root, isSample: false)
+
+        let pdfData = NSMutableData()
+        var mediaBox = CGRect(x: 0, y: 0, width: 320, height: 240)
+        let consumer = try #require(CGDataConsumer(data: pdfData as CFMutableData))
+        let pdfContext = try #require(CGContext(consumer: consumer, mediaBox: &mediaBox, nil))
+        pdfContext.beginPDFPage(nil)
+        pdfContext.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1))
+        pdfContext.fill(CGRect(x: 20, y: 20, width: 280, height: 200))
+        pdfContext.endPDFPage()
+        pdfContext.closePDF()
+        let bytes = pdfData as Data
+
+        let storage = OnlineOnlyThumbnailStorage()
+        let pdfKey = DriveFormat.digest(bytes)
+        await storage.seed(key: pdfKey, data: bytes)
+
+        var catalog = DriveCatalog()
+        let folderID = try catalog.createFolder(named: "Remote Photos", parent: nil)
+        let version = DriveVersion(size: Int64(bytes.count), blocks: [pdfKey])
+        let remoteFile = DriveItem(parent: folderID, name: "brochure.pdf", kind: .file, versions: [version])
+        try catalog.insert(remoteFile)
+        await storage.setCatalog(catalog)
+
+        let browser = DriveBrowser(storage: storage, library: library, queue: .inMemory())
+        await browser.load()
+        browser.navigate(to: folderID, section: .files)
+
+        // Browsing a remote folder defaults to not downloading file payloads for thumbnails.
+        #expect(browser.isRemoteOnlyStorage)
+        #expect(!browser.fetchRemoteThumbnails)
+        #expect(!browser.allowsAutomaticThumbnails)
+        #expect(browser.visible.map(\.id) == [remoteFile.id])
+
+        for item in browser.visible {
+            let preview = try await browser.thumbnailImage(for: item)
+            #expect(preview == nil)
+        }
+        #expect(await storage.readCount == 0)
+
+        // Explicitly choosing to fetch previews allows bounded, cached thumbnail loading.
+        browser.fetchRemoteThumbnails = true
+        #expect(browser.allowsAutomaticThumbnails)
+        let rendered = try await browser.thumbnailImage(for: remoteFile)
+        #expect(rendered != nil)
+        #expect(await storage.readCount == 1)
+
+        // Subsequent thumbnail request hits the in-memory cache without re-downloading.
+        let cached = try await browser.thumbnailImage(for: remoteFile)
+        #expect(cached != nil)
+        #expect(await storage.readCount == 1)
+
+        // Locked vaults never fetch thumbnails even when remote previews are enabled.
+        browser.vaultLocked = true
+        #expect(!browser.allowsAutomaticThumbnails)
+        #expect(try await browser.thumbnailImage(for: remoteFile) == nil)
+        #expect(await storage.readCount == 1)
+        browser.vaultLocked = false
+
+        // Opting back out stops remote thumbnail fetches again.
+        browser.fetchRemoteThumbnails = false
+        #expect(!browser.allowsAutomaticThumbnails)
+        #expect(try await browser.thumbnailImage(for: remoteFile) == nil)
+        #expect(await storage.readCount == 1)
+
+        // Local disk storage continues to allow automatic thumbnails without remote opt-in.
+        let localBrowser = DriveBrowser(storage: library.disk, library: library, queue: .inMemory())
+        #expect(!localBrowser.isRemoteOnlyStorage)
+        #expect(localBrowser.allowsAutomaticThumbnails)
+    }
+
+    @MainActor @Test func readOnlyTeamDriveBrowserSupportsVaultUnlockAndLocalLockWhilePreventingWrites() async throws {
+        let directory = try DriveTestDirectory()
+        defer { directory.cleanUp() }
+        let spaceURI = "at:space/did:plc:groupviewer00000000000001/blue.catbird.drive.team/main"
+        let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
+        var seededCatalog = DriveCatalog()
+        _ = try seededCatalog.createFolder(named: "Quarterly Reports", parent: nil)
+
+        let vaultStore = InMemoryDriveVaultKeyStore()
+        let cloudStorage = StubReadOnlyTeamCloudStorage(
+            spaceURI: spaceURI,
+            expectedRecoveryCode: recoveryCode,
+            catalog: seededCatalog,
+            vaultStore: vaultStore
+        )
+        let teamDrive = TeamDriveMetadata(
+            spaceURI: spaceURI,
+            groupDID: "did:plc:groupviewer00000000000001",
+            groupHandle: "eng.groups.example",
+            groupDisplayName: "Engineering",
+            driveName: "Engineering Docs",
+            roleGrants: [SpaceGroupRoleGrant(role: "viewer", read: true, write: false)],
+            publicRead: false,
+            unlisted: true
+        )
+        let browser = DriveBrowser(
+            storage: cloudStorage,
+            library: DriveLibrary(root: directory.root),
+            queue: .inMemory(),
+            readOnly: true,
+            teamDrive: teamDrive,
+            vaultKeyStore: vaultStore
+        )
+
+        // Initial load detects the locked Labyrinth vault even though readOnly == true.
+        await browser.load(synchronize: false)
+        #expect(browser.readOnly)
+        #expect(browser.vaultLocked)
+        #expect(browser.isEncrypted)
+        #expect(!browser.loaded)
+        #expect(browser.problem == nil)
+
+        // initializeTeamVault remains disabled for read-only members.
+        browser.initializeTeamVault(recoveryCode: recoveryCode)
+        #expect(browser.busy == nil)
+        #expect(browser.vaultLocked)
+
+        // unlockVault succeeds for read-only Team Drive members and loads decrypted items.
+        browser.unlockVault(recoveryCode: recoveryCode)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while (browser.busy != nil || !browser.loaded) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!browser.vaultLocked)
+        #expect(browser.loaded)
+        #expect(browser.problem == nil)
+        #expect(browser.catalog.items.values.contains { $0.name == "Quarterly Reports" })
+        #expect(!browser.canAdd)
+        #expect(!browser.canMutateActiveItems)
+
+        // Read-only Team Drive exposes the inline Labyrinth Vault lens (for metadata/verification/local lock)
+        // while keeping write/sync lenses disabled.
+        #expect(!browser.supportsSyncAndVaultLenses)
+        #expect(browser.supportsVaultLens)
+        browser.openLens(.offlineSync)
+        #expect(browser.activeLens == nil)
+        browser.openLens(.vault)
+        #expect(browser.activeLens == .vault)
+        browser.closeLens()
+        #expect(browser.activeLens == nil)
+
+        // Locking locally works for read-only Team Drive members and purges decrypted catalog state.
+        let locked = await browser.lockVaultLocally()
+        #expect(locked)
+        #expect(browser.vaultLocked)
+        #expect(!browser.loaded)
+        #expect(browser.catalog.items.isEmpty)
+    }
+}
+
+private final class ProbeReadableStorage: DriveReadable, @unchecked Sendable {
+    private let underlying: any DriveReadable
+
+    init(_ underlying: any DriveReadable) {
+        self.underlying = underlying
+    }
+
+    func blocks(of version: DriveVersion) async throws -> [String] {
+        try await underlying.blocks(of: version)
+    }
+
+    func get(_ block: DriveBlock) async throws -> Data {
+        try await underlying.get(block)
+    }
+}
+
+private actor OnlineOnlyThumbnailStorage: DriveStorage {
+    private var blocksByKey: [String: Data] = [:]
+    private var storedCatalog = DriveCatalog()
+    private(set) var readCount = 0
+
+    func seed(key: String, data: Data) {
+        blocksByKey[key] = data
+    }
+
+    func setCatalog(_ catalog: DriveCatalog) {
+        storedCatalog = catalog
+    }
+
+    func get(_ block: DriveBlock) async throws -> Data {
+        try Task.checkCancellation()
+        readCount += 1
+        guard let data = blocksByKey[block.key] else { throw DriveError.invalidBlock }
+        return data
+    }
+
+    func load() async throws -> DriveCatalog { storedCatalog }
+
+    func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                progress: @escaping DriveProgress) async throws -> DriveCatalog {
+        catalog
+    }
+}
+
+private actor StubReadOnlyTeamCloudStorage: DriveCloudStorage {
+    nonisolated let spaceURI: String
+    private let expectedRecoveryCode: String
+    private let seededCatalog: DriveCatalog
+    private let vaultStore: any DriveVaultKeyStore
+    private var unlocked = false
+
+    init(spaceURI: String, expectedRecoveryCode: String, catalog: DriveCatalog, vaultStore: any DriveVaultKeyStore) {
+        self.spaceURI = spaceURI
+        self.expectedRecoveryCode = expectedRecoveryCode
+        self.seededCatalog = catalog
+        self.vaultStore = vaultStore
+        try? vaultStore.setVaultState(.encrypted, for: spaceURI)
+    }
+
+    func isEncrypted() async throws -> Bool { true }
+
+    func unlock(with recoveryCode: String) async throws {
+        guard recoveryCode == expectedRecoveryCode else { throw DriveError.invalidCode }
+        try vaultStore.setRecoveryCode(recoveryCode, for: spaceURI)
+        try vaultStore.setVaultState(.encrypted, for: spaceURI)
+        unlocked = true
+    }
+
+    func lockLocally() async throws {
+        unlocked = false
+        try vaultStore.removeRecoveryCode(for: spaceURI)
+        try vaultStore.setVaultState(.encrypted, for: spaceURI)
+    }
+
+    nonisolated func invalidateUnlockedCache() {}
+
+    func storedRecoveryCode() async throws -> String? {
+        try vaultStore.recoveryCode(for: spaceURI)
+    }
+
+    func latestRevision() async throws -> Int { seededCatalog.revision }
+
+    func load() async throws -> DriveCatalog {
+        try vaultStore.requireNotLocked(for: spaceURI)
+        guard unlocked else { throw DriveError.vaultLocked }
+        return seededCatalog
+    }
+
+    func get(_ block: DriveBlock) async throws -> Data {
+        throw DriveError.invalidBlock
+    }
+
+    func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                progress: @escaping DriveProgress) async throws -> DriveCatalog {
+        throw DriveError.readOnly
+    }
+}
+
+private final class ControlledDragClock: Clock, @unchecked Sendable {
+    struct Instant: InstantProtocol {
+        var offset: Duration = .zero
+
+        func advanced(by duration: Duration) -> Instant {
+            Instant(offset: offset + duration)
+        }
+
+        func duration(to other: Instant) -> Duration {
+            other.offset - offset
+        }
+
+        static func < (lhs: Instant, rhs: Instant) -> Bool {
+            lhs.offset < rhs.offset
+        }
+    }
+
+    private struct Waiter {
+        let id: UUID
+        let deadline: Instant
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+
+    private let start: Date
+    private let lock = NSLock()
+    private var current = Instant()
+    private var waiters: [Waiter] = []
+    private var cancelledIDs: Set<UUID> = []
+
+    init(start: Date = Date(timeIntervalSince1970: 1_798_000_000)) {
+        self.start = start
+    }
+
+    var now: Instant {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    var minimumResolution: Duration { .zero }
+
+    var date: Date {
+        start.addingTimeInterval(now.offset / .seconds(1))
+    }
+
+    func sleep(until deadline: Instant, tolerance: Duration?) async throws {
+        try Task.checkCancellation()
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                lock.lock()
+                if cancelledIDs.remove(waiterID) != nil || Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if current >= deadline {
+                    lock.unlock()
+                    continuation.resume()
+                    return
+                }
+                waiters.append(Waiter(id: waiterID, deadline: deadline, continuation: continuation))
+                lock.unlock()
+            }
+        } onCancel: {
+            let cancelled: CheckedContinuation<Void, any Error>? = {
+                lock.lock()
+                defer { lock.unlock() }
+                if let index = waiters.firstIndex(where: { $0.id == waiterID }) {
+                    return waiters.remove(at: index).continuation
+                }
+                cancelledIDs.insert(waiterID)
+                return nil
+            }()
+            cancelled?.resume(throwing: CancellationError())
+        }
+    }
+
+    func advance(by duration: Duration) {
+        let ready: [CheckedContinuation<Void, any Error>] = {
+            lock.lock()
+            defer { lock.unlock() }
+            current = current.advanced(by: duration)
+            var due: [CheckedContinuation<Void, any Error>] = []
+            waiters.removeAll { waiter in
+                if waiter.deadline <= current {
+                    due.append(waiter.continuation)
+                    return true
+                }
+                return false
+            }
+            return due
+        }()
+        for continuation in ready {
+            continuation.resume()
+        }
     }
 }

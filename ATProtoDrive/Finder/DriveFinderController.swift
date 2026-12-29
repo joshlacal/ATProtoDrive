@@ -189,6 +189,7 @@ final class DriveFinderController {
     let configStore: DriveSharedConfigStore
     let library: DriveLibrary
     let isDisabled: Bool
+    private let lockRegistry: SpaceVaultLockRegistry
 
     private(set) var config: DriveFinderConfig
     private(set) var statuses: [String: DriveDomainSyncStatus] = [:]
@@ -202,15 +203,15 @@ final class DriveFinderController {
     private(set) var lastError: String?
 
     @ObservationIgnored let signalLedger: DriveSignalLedger
+    @ObservationIgnored private let bridge: EnvironmentBridge
     @ObservationIgnored private let maxConcurrentSyncs: Int
     @ObservationIgnored private let accountSyncOperation: (@Sendable (AccountStore.Account, String, DriveReplica) async throws -> Bool)?
     @ObservationIgnored private let teamSyncOperation: (@Sendable (TeamDriveMetadata, AccountStore.Account, String, DriveReplica) async throws -> Bool)?
     @ObservationIgnored private let refreshOperation: (@MainActor () async -> Void)?
-    @ObservationIgnored private let bridge: EnvironmentBridge
     @ObservationIgnored private nonisolated(unsafe) var signalTokens: [DriveSignalObserverToken] = []
     @ObservationIgnored private nonisolated(unsafe) var driveChangeCoalescer: DriveSignalCoalescer<DriveSignalScope>?
     @ObservationIgnored private nonisolated(unsafe) var localNotificationTokens: [NSObjectProtocol] = []
-    @ObservationIgnored private nonisolated(unsafe) var workspaceNotificationTokens: [NSObjectProtocol] = []
+    @ObservationIgnored nonisolated(unsafe) private var workspaceNotificationTokens: [NSObjectProtocol] = []
     @ObservationIgnored private var agentPlistName: String { DriveSharedContainer.syncAgentPlistName }
 
     var showMenuBarExtra: Bool {
@@ -227,6 +228,7 @@ final class DriveFinderController {
         configStore: DriveSharedConfigStore = DriveSharedConfigStore(),
         signalLedger: DriveSignalLedger? = nil,
         isDisabled: Bool = DriveSharedContainer.isTestingOrFixtureEnvironment(),
+        lockRegistry: SpaceVaultLockRegistry = .shared,
         bridge: EnvironmentBridge = .live,
         maxConcurrentSyncs: Int = DriveFinderController.defaultMaxConcurrentSyncs,
         startObserversOnInit: Bool = true,
@@ -238,6 +240,7 @@ final class DriveFinderController {
         self.configStore = configStore
         self.signalLedger = signalLedger ?? DriveSignalLedger(root: configStore.root)
         self.isDisabled = isDisabled
+        self.lockRegistry = lockRegistry
         self.bridge = bridge
         self.maxConcurrentSyncs = max(1, maxConcurrentSyncs)
         self.accountSyncOperation = accountSyncOperation
@@ -382,6 +385,14 @@ final class DriveFinderController {
         let id = domainID(forTeamSpaceURI: spaceURI)
         if registeredDomainIDs.contains(id) { return true }
         return config.enabledTeamDrives.contains { $0.spaceURI == spaceURI }
+    }
+
+    func isAccountMountedInFinder(_ accountID: String) -> Bool {
+        isMounted(for: accountID)
+    }
+
+    func isTeamDriveMountedInFinder(_ spaceURI: String) -> Bool {
+        isMounted(forTeamSpaceURI: spaceURI)
     }
 
     func isUserEnabled(for accountID: String?) -> Bool {
@@ -699,22 +710,100 @@ final class DriveFinderController {
         }
     }
 
-    func syncAccountsManifest(_ accounts: [AccountStore.Account]) async {
+    func syncAccountsManifest(
+        _ accounts: [AccountStore.Account],
+        disconnectedAccounts: [AccountStore.DisconnectedAccount] = []
+    ) async {
         guard !isDisabled else { return }
-        let records = accounts.map {
-            DrivePersistedAccountRecord(
-                id: $0.id,
-                handle: $0.handle,
-                authMode: $0.authMode == .cab ? "cab" : "publicOAuth"
-            )
+        var seen = Set<String>()
+        var records: [DrivePersistedAccountRecord] = []
+        records.reserveCapacity(accounts.count + disconnectedAccounts.count)
+        for account in accounts where seen.insert(account.id).inserted {
+            records.append(DrivePersistedAccountRecord(
+                id: account.id,
+                handle: account.handle,
+                authMode: account.authMode == .cab ? "cab" : "publicOAuth"
+            ))
         }
-        try? await configStore.saveAccounts(records)
+        for disconnected in disconnectedAccounts where seen.insert(disconnected.id).inserted {
+            records.append(DrivePersistedAccountRecord(
+                id: disconnected.id,
+                handle: disconnected.handle,
+                authMode: disconnected.authMode == .cab ? "cab" : "publicOAuth"
+            ))
+        }
+        let persistedRecords = records
+        try? await configStore.saveAccounts(persistedRecords)
         _ = try? await configStore.updateConfig { cfg in
-            for account in accounts {
-                cfg.accountHandles[account.id] = account.handle
+            for record in persistedRecords where !record.handle.isEmpty {
+                cfg.accountHandles[record.id] = record.handle
             }
         }
         config = configStore.loadConfig()
+        markDisconnectedAccountsAuthRequired(disconnectedAccounts)
+    }
+
+    func markDisconnectedAccountsAuthRequired(_ disconnectedAccounts: [AccountStore.DisconnectedAccount]) {
+        guard !disconnectedAccounts.isEmpty else { return }
+        let now = Date()
+        let authMessage = DriveSyncAuthError.authenticationRequired.localizedDescription
+
+        for disconnected in disconnectedAccounts {
+            if config.enabledAccountDIDs.contains(disconnected.id) {
+                let id = DriveDomainDescriptor.domainRawID(forAccountDID: disconnected.id)
+                let existing = configStore.loadStatus(for: id) ?? statuses[id]
+                let handle = disconnected.handle.isEmpty
+                    ? (config.accountHandles[disconnected.id] ?? "")
+                    : disconnected.handle
+                let displayName = existing?.displayName ?? DriveDomainDescriptor.displayName(
+                    forAccountHandle: handle,
+                    did: disconnected.id
+                )
+                let status = DriveDomainSyncStatus(
+                    domainID: id,
+                    accountDID: disconnected.id,
+                    displayName: displayName,
+                    state: .authRequired,
+                    lastCheckedAt: now,
+                    lastSyncedAt: existing?.lastSyncedAt,
+                    pendingChangesCount: existing?.pendingChangesCount ?? 0,
+                    remoteRevision: existing?.remoteRevision,
+                    localGeneration: existing?.localGeneration,
+                    lastError: authMessage,
+                    resumesAt: nil,
+                    updatedAt: now,
+                    transferItems: existing?.transferItems ?? []
+                )
+                try? configStore.saveStatus(status)
+                statuses[id] = status
+            }
+
+            for team in config.enabledTeamDrives where team.accountDID == disconnected.id {
+                let teamDomainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
+                let existing = configStore.loadStatus(for: teamDomainID) ?? statuses[teamDomainID]
+                let displayName = existing?.displayName ?? DriveDomainDescriptor.displayName(
+                    forTeamDrive: team.displayName,
+                    groupDID: team.groupDID
+                )
+                let status = DriveDomainSyncStatus(
+                    domainID: teamDomainID,
+                    accountDID: disconnected.id,
+                    displayName: displayName,
+                    state: .authRequired,
+                    lastCheckedAt: now,
+                    lastSyncedAt: existing?.lastSyncedAt,
+                    pendingChangesCount: existing?.pendingChangesCount ?? 0,
+                    remoteRevision: existing?.remoteRevision,
+                    localGeneration: existing?.localGeneration,
+                    lastError: authMessage,
+                    resumesAt: nil,
+                    updatedAt: now,
+                    transferItems: existing?.transferItems ?? []
+                )
+                try? configStore.saveStatus(status)
+                statuses[teamDomainID] = status
+            }
+        }
     }
 
     func setLocalDriveEnabled(_ enabled: Bool) async {
@@ -915,6 +1004,51 @@ final class DriveFinderController {
             await refresh()
         } catch {
             lastError = DriveBrowser.describe(error)
+        }
+    }
+
+    /// Unmounts a personal Finder domain before removing its shared local replica.
+    /// Throws on failure so callers abort trashing without losing local state.
+    func unmountAccountForOfflineRemoval(account: AccountStore.Account) async throws {
+        guard !isDisabled else { return }
+        let id = DriveDomainDescriptor.domainRawID(forAccountDID: account.id)
+        busyDomainIDs.insert(id)
+        lastError = nil
+        defer { busyDomainIDs.remove(id) }
+
+        do {
+            try await removeDomainIfPresent(rawID: id)
+            config = try await configStore.updateConfig { cfg in
+                cfg.enabledAccountDIDs.remove(account.id)
+                cfg.pausedAccountDIDs.remove(account.id)
+            }
+            signalLedger.record(.configDidChange, scope: .domain(id))
+            await refresh()
+        } catch {
+            lastError = DriveBrowser.describe(error)
+            throw error
+        }
+    }
+
+    /// Unmounts a Team Drive Finder domain before removing its shared local replica.
+    /// Throws on failure so callers abort trashing without losing local state.
+    func unmountTeamDriveForOfflineRemoval(drive: TeamDriveMetadata) async throws {
+        guard !isDisabled else { return }
+        let id = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: drive.spaceURI)
+        busyDomainIDs.insert(id)
+        lastError = nil
+        defer { busyDomainIDs.remove(id) }
+
+        do {
+            try await removeDomainIfPresent(rawID: id)
+            config = try await configStore.updateConfig { cfg in
+                cfg.enabledTeamDrives.removeAll { $0.spaceURI == drive.spaceURI }
+            }
+            signalLedger.record(.configDidChange, scope: .domain(id))
+            await refresh()
+        } catch {
+            lastError = DriveBrowser.describe(error)
+            throw error
         }
     }
 
@@ -1252,13 +1386,13 @@ final class DriveFinderController {
         return await Self.directoryAllocatedBytes(at: root.appending(path: "Objects", directoryHint: .isDirectory))
     }
 
-    private nonisolated static func directoryAllocatedBytes(at directory: URL) async -> Int64 {
+    nonisolated private static func directoryAllocatedBytes(at directory: URL) async -> Int64 {
         await Task.detached(priority: .utility) {
             Self.syncDirectoryAllocatedBytes(at: directory)
         }.value
     }
 
-    private nonisolated static func syncDirectoryAllocatedBytes(at directory: URL) -> Int64 {
+    nonisolated private static func syncDirectoryAllocatedBytes(at directory: URL) -> Int64 {
         let fm = FileManager.default
         guard fm.fileExists(atPath: directory.path),
               let enumerator = fm.enumerator(
@@ -1307,6 +1441,20 @@ final class DriveFinderController {
         guard !isDisabled else { return }
         await performSync(account: account)
         await refresh()
+    }
+
+    func syncNow(teamRecord: DrivePersistedTeamDriveRecord, account: AccountStore.Account) async {
+        let meta = TeamDriveMetadata(
+            spaceURI: teamRecord.spaceURI,
+            groupDID: teamRecord.groupDID,
+            groupHandle: nil,
+            groupDisplayName: teamRecord.displayName,
+            driveName: teamRecord.displayName,
+            roleGrants: [],
+            publicRead: false,
+            unlisted: true
+        )
+        await syncNow(teamDrive: meta, account: account)
     }
 
     func syncNow(teamDrive: TeamDriveMetadata, account: AccountStore.Account) async {
@@ -1358,20 +1506,6 @@ final class DriveFinderController {
         } else {
             notifyLocalChange(accountID: nil)
         }
-    }
-
-    func syncNow(teamRecord: DrivePersistedTeamDriveRecord, account: AccountStore.Account) async {
-        let meta = TeamDriveMetadata(
-            spaceURI: teamRecord.spaceURI,
-            groupDID: teamRecord.groupDID,
-            groupHandle: nil,
-            groupDisplayName: teamRecord.displayName,
-            driveName: teamRecord.displayName,
-            roleGrants: [],
-            publicRead: false,
-            unlisted: true
-        )
-        await syncNow(teamDrive: meta, account: account)
     }
 
     private func performSync(teamDrive: TeamDriveMetadata, account: AccountStore.Account) async {
@@ -1508,11 +1642,26 @@ final class DriveFinderController {
     }
 
     func handleAccountRemoved(did: String) async {
+        let persistedConfig = configStore.loadConfig()
+        var seenTeamURIs = Set<String>()
+        var orphanedTeamDrives: [DrivePersistedTeamDriveRecord] = []
+        for team in config.enabledTeamDrives + persistedConfig.enabledTeamDrives where team.accountDID == did {
+            if seenTeamURIs.insert(team.spaceURI).inserted {
+                orphanedTeamDrives.append(team)
+            }
+        }
+        let remainingTeamSpaceURIs = Set(
+            (config.enabledTeamDrives + persistedConfig.enabledTeamDrives)
+                .filter { $0.accountDID != did }
+                .map(\.spaceURI)
+        )
+        for team in orphanedTeamDrives where !remainingTeamSpaceURIs.contains(team.spaceURI) {
+            lockRegistry.lockSpace(team.spaceURI, invalidateDescriptors: true)
+        }
         guard !isDisabled else { return }
         let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
         try? await removeDomainIfPresent(rawID: id)
         configStore.removeStatus(for: id)
-        let orphanedTeamDrives = config.enabledTeamDrives.filter { $0.accountDID == did }
         for team in orphanedTeamDrives {
             let teamDomainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
             try? await removeDomainIfPresent(rawID: teamDomainID)
@@ -1531,12 +1680,27 @@ final class DriveFinderController {
     func handleAccountReconnected(did: String) async {
         guard !isDisabled else { return }
         let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
+        clearAuthRequiredStatus(forDomainID: id, accountDID: did)
         await bridge.signalErrorResolved(id, NSFileProviderError(.notAuthenticated))
         signalLedger.record(.authResolved, scope: .domain(id))
         for team in config.enabledTeamDrives where team.accountDID == did {
+            let teamDomainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
+            clearAuthRequiredStatus(forDomainID: teamDomainID, accountDID: did)
             await handleVaultUnlocked(teamSpaceURI: team.spaceURI)
         }
         await refresh()
+    }
+
+    private func clearAuthRequiredStatus(forDomainID domainID: String, accountDID: String) {
+        guard var existing = configStore.loadStatus(for: domainID) ?? statuses[domainID],
+              existing.state == .authRequired else { return }
+        existing.state = config.isPaused(accountDID: accountDID)
+            ? .paused
+            : (existing.pendingChangesCount > 0 ? .pendingUpload : .upToDate)
+        existing.lastError = nil
+        existing.updatedAt = Date()
+        try? configStore.saveStatus(existing)
+        statuses[domainID] = existing
     }
 
     func handleVaultUnlocked(did: String) async {

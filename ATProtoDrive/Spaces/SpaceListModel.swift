@@ -62,6 +62,15 @@ public struct SpaceItem: Identifiable, Hashable, Sendable {
         guard let repoRev, !repoRev.isEmpty else { return nil }
         return RepoEntry(did: accountDID, rev: repoRev, hash: repoDataHash ?? "")
     }
+
+    /// True when this Space backs ATProtoDrive storage (`blue.catbird.drive.library`,
+    /// `blue.catbird.drive.share`, `blue.catbird.drive.team`, or `blue.catbird.drive.folder`).
+    public var isDriveBackingSpace: Bool {
+        spaceType == SpaceDriveStorage.personalType
+            || spaceType == SpaceDriveStorage.shareType
+            || spaceType == DriveV3GroupHost.teamDriveSpaceType
+            || spaceType == DriveSharedFolder.spaceType
+    }
 }
 /// Lenient reading of space URIs from the Spaces alpha, which used
 /// `at://{spaceDid}/space/{spaceType}/{skey}[/...]`. `SpaceRef` accepts only the
@@ -91,6 +100,17 @@ public enum LegacySpaceURI {
     /// `uri` converted when it is an alpha-form space URI, unchanged otherwise.
     public static func normalized(_ uri: String) -> String {
         fromLegacySpaceUri(uri) ?? uri
+    }
+}
+
+public enum SpaceDeletionError: LocalizedError, Equatable, Sendable {
+    case protectedDriveSpace(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .protectedDriveSpace(let spaceType):
+            return "Cannot delete protected Drive backing space (\(spaceType))."
+        }
     }
 }
 
@@ -249,7 +269,8 @@ public final class SpaceListModel {
             }
             self.spaces = merged.isEmpty ? persistedItems : merged
             self.error = error.localizedDescription
-            spacesListLogger.error("Failed to load spaces: \(error.localizedDescription, privacy: .public)")
+            let errorSummary = error.redactedLogSummary
+            spacesListLogger.error("Failed to load spaces: \(errorSummary, privacy: .public)")
         }
     }
 
@@ -299,6 +320,9 @@ public final class SpaceListModel {
         transport: (@Sendable (_ input: ComAtprotoSpaceDeleteSpace.Input) async throws -> Int)? = nil,
         listSpacesTransport: (@Sendable (_ cursor: String?) async throws -> (responseCode: Int, output: ComAtprotoSpaceListSpaces.Output?))? = nil
     ) async throws {
+        guard !space.isDriveBackingSpace else {
+            throw SpaceDeletionError.protectedDriveSpace(space.spaceType)
+        }
         let input = ComAtprotoSpaceDeleteSpace.Input(space: space.ref)
         let execute = transport ?? { input in
             try await account.client.com.atproto.space.deleteSpace(input: input)

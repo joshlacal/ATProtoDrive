@@ -138,7 +138,7 @@ struct DriveRepairView: View {
                 }
             }
 
-            if let error = model.problem {
+            if let error = isSheet ? model.sheetProblem : model.workspaceProblem {
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.callout)

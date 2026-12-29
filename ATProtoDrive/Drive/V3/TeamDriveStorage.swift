@@ -11,6 +11,46 @@ struct TeamDriveMetadata: Codable, Hashable, Identifiable, Sendable {
     let roleGrants: [SpaceGroupRoleGrant]
     let publicRead: Bool
     let unlisted: Bool
+    let canWrite: Bool
+
+    init(
+        spaceURI: String,
+        groupDID: String,
+        groupHandle: String?,
+        groupDisplayName: String,
+        driveName: String,
+        roleGrants: [SpaceGroupRoleGrant],
+        publicRead: Bool,
+        unlisted: Bool,
+        canWrite: Bool = false
+    ) {
+        self.spaceURI = spaceURI
+        self.groupDID = groupDID
+        self.groupHandle = groupHandle
+        self.groupDisplayName = groupDisplayName
+        self.driveName = driveName
+        self.roleGrants = roleGrants
+        self.publicRead = publicRead
+        self.unlisted = unlisted
+        self.canWrite = canWrite
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case spaceURI, groupDID, groupHandle, groupDisplayName, driveName, roleGrants, publicRead, unlisted, canWrite
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.spaceURI = try container.decode(String.self, forKey: .spaceURI)
+        self.groupDID = try container.decode(String.self, forKey: .groupDID)
+        self.groupHandle = try container.decodeIfPresent(String.self, forKey: .groupHandle)
+        self.groupDisplayName = try container.decode(String.self, forKey: .groupDisplayName)
+        self.driveName = try container.decode(String.self, forKey: .driveName)
+        self.roleGrants = try container.decode([SpaceGroupRoleGrant].self, forKey: .roleGrants)
+        self.publicRead = try container.decode(Bool.self, forKey: .publicRead)
+        self.unlisted = try container.decode(Bool.self, forKey: .unlisted)
+        self.canWrite = try container.decodeIfPresent(Bool.self, forKey: .canWrite) ?? false
+    }
 
     var id: String { spaceURI }
 
@@ -50,7 +90,8 @@ actor TeamDriveStorage: DriveCloudStorage {
         store: DriveV3Store,
         vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
         journal: DriveV3Journal? = nil,
-        known: DriveV3StateFile? = nil
+        known: DriveV3StateFile? = nil,
+        lockRegistry: SpaceVaultLockRegistry? = nil
     ) throws {
         let resolvedJournal = try journal ?? DriveV3Journal(file: Self.defaultJournalURL(for: spaceURI))
         self.spaceURI = spaceURI
@@ -60,7 +101,8 @@ actor TeamDriveStorage: DriveCloudStorage {
             store: store,
             vaultStore: vaultStore,
             journal: resolvedJournal,
-            known: known
+            known: known,
+            lockRegistry: lockRegistry
         )
     }
 
@@ -73,11 +115,18 @@ actor TeamDriveStorage: DriveCloudStorage {
         marks: any DriveV3MarkStore = KeychainDriveV3MarkStore(),
         replica: DriveReplica? = nil,
         journal: DriveV3Journal? = nil,
-        known: DriveV3StateFile? = nil
+        known: DriveV3StateFile? = nil,
+        lockRegistry: SpaceVaultLockRegistry = .shared
     ) throws {
         let host = try DriveV3GroupHost(calls: calls, groupDID: groupDID, space: space)
         let uri = space.uriString()
-        let store = DriveV3Store(space: uri, host: host, vaultStore: vaultStore, marks: marks)
+        let store = DriveV3Store(
+            space: uri,
+            host: host,
+            vaultStore: vaultStore,
+            marks: marks,
+            lockRegistry: lockRegistry
+        )
         let resolvedJournal: DriveV3Journal
         if let journal {
             resolvedJournal = journal
@@ -94,7 +143,8 @@ actor TeamDriveStorage: DriveCloudStorage {
             store: store,
             vaultStore: vaultStore,
             journal: resolvedJournal,
-            known: resolvedKnown
+            known: resolvedKnown,
+            lockRegistry: lockRegistry
         )
     }
 
