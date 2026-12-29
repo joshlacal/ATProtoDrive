@@ -1,4 +1,6 @@
 import AppKit
+import CoreGraphics
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -65,10 +67,12 @@ struct DriveComparisonCanvas: View {
     var onClose: () -> Void
 
     @State private var session = DriveComparisonSession()
+
+    // Version History state
     @State private var pendingRestore: PendingVersionRestore?
     @FocusState private var scrubberFocused: Bool
 
-    // View-local hover state
+    // Hover states
     @State private var hoveredFinderRowID: UUID?
     @State private var hoveredConflictID: UUID?
     @State private var hoveredRollbackID: UUID?
@@ -84,6 +88,7 @@ struct DriveComparisonCanvas: View {
         let versionNumber: Int
         var id: UUID { version.id }
     }
+
     private enum ModeTab: String, CaseIterable, Identifiable {
         case versionHistory = "Version History"
         case finderUpdate = "Finder Update"
@@ -105,7 +110,7 @@ struct DriveComparisonCanvas: View {
         VStack(spacing: 0) {
             headerBar
             DriveHairline(.horizontal)
-            if let problem = model.problem {
+            if let problem = model.sheetProblem {
                 inlineBanner(problem, tint: DriveTheme.destructiveRed, symbol: "exclamationmark.triangle.fill")
                 DriveHairline(.horizontal)
             }
@@ -355,7 +360,8 @@ struct DriveComparisonCanvas: View {
             }
 
         case .finderUpdate(let plan):
-            if session.finderSelectable.isEmpty {
+            let selectable = session.finderSelectable
+            if selectable.isEmpty {
                 Button("Done") { onClose() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
@@ -429,29 +435,41 @@ struct DriveComparisonCanvas: View {
                                    description: Text("This file has no recorded revisions yet."))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            let clamped = session.committedVersionIndex(count: versions.count)
-            let selected = versions[clamped]
+            let committedIndex = session.committedVersionIndex(count: versions.count)
+            let displayedIndex = session.displayedVersionIndex(count: versions.count)
+            let selected = versions[committedIndex]
             let current = item.current ?? selected
 
             RevisionScrubberBar(
                 versions: versions,
-                session: session
+                displayedIndex: displayedIndex,
+                onScrubChange: { index in
+                    session.updateScrubIndex(index, count: versions.count)
+                },
+                onScrubEnd: { index in
+                    session.endScrub(at: index, count: versions.count)
+                },
+                onCommitIndex: { index in
+                    session.commitVersionIndex(index, count: versions.count)
+                }
             )
             .focusable()
             .focused($scrubberFocused)
             .onKeyPress(.leftArrow) {
-                withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
-                    session.stepVersion(by: -1, count: versions.count) ? .handled : .ignored
+                if session.stepVersion(by: -1, count: versions.count) {
+                    return .handled
                 }
+                return .ignored
             }
             .onKeyPress(.rightArrow) {
-                withAnimation(DriveTheme.Motion.quick(reduceMotion: reduceMotion)) {
-                    session.stepVersion(by: 1, count: versions.count) ? .handled : .ignored
+                if session.stepVersion(by: 1, count: versions.count) {
+                    return .handled
                 }
+                return .ignored
             }
             .onKeyPress(.return) {
                 if selected.id != current.id && !model.readOnly && model.busy == nil {
-                    requestRestore(selected, number: clamped + 1, of: item)
+                    requestRestore(selected, number: committedIndex + 1, of: item)
                     return .handled
                 }
                 return .ignored
@@ -460,13 +478,13 @@ struct DriveComparisonCanvas: View {
             DriveHairline(.horizontal)
 
             let leftLabel = selected.id == current.id
-                ? "Current (v\(clamped + 1))"
-                : "Revision v\(clamped + 1)"
+                ? "Current (v\(committedIndex + 1))"
+                : "Revision v\(committedIndex + 1)"
             let rightLabel = "Current (v\(versions.count))"
 
             SideBySideDiffPane(
-                session: session,
                 model: model,
+                session: session,
                 target: DriveComparisonTarget(
                     id: "\(item.id.uuidString)-\(selected.id.uuidString)-\(current.id.uuidString)",
                     fileName: item.name,
@@ -509,6 +527,7 @@ struct DriveComparisonCanvas: View {
 
     @ViewBuilder
     private func finderUpdateBody(_ plan: DriveFinderUpdate) -> some View {
+        @Bindable var session = session
         if plan.rows.isEmpty {
             ContentUnavailableView("Up to date", systemImage: "checkmark.circle",
                                    description: Text("All selected Finder items already match this folder."))
@@ -537,6 +556,16 @@ struct DriveComparisonCanvas: View {
                             Label("\(plan.skipped) skipped due to name/type collision", systemImage: "exclamationmark.triangle")
                                 .font(.caption)
                                 .foregroundStyle(DriveTheme.conflictAmber)
+                        }
+                        if let notice = DriveFinderUpdateNotice.resolve(
+                            hasAccount: model.account != nil,
+                            isEncrypted: model.isEncrypted,
+                            isTeamDrive: model.teamDrive != nil
+                        ) {
+                            Label(notice.message, systemImage: notice.systemImage)
+                                .font(.caption)
+                                .foregroundStyle(notice == .encrypted ? DriveTheme.encryptedGreen : DriveTheme.conflictAmber)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         TextField("Filter by path", text: $session.finderFilter)
                             .textFieldStyle(.roundedBorder)
@@ -586,8 +615,8 @@ struct DriveComparisonCanvas: View {
                         (incomingVersion?.size ?? 0) <= Int64(DriveSideBySideDiff.maximumBytes)
 
                     SideBySideDiffPane(
-                        session: session,
                         model: model,
+                        session: session,
                         target: DriveComparisonTarget(
                             id: "finder-\(row.id.uuidString)-\(incomingVersion?.id.uuidString ?? "none")",
                             fileName: row.item.name,
@@ -791,8 +820,8 @@ struct DriveComparisonCanvas: View {
                         remoteSize <= Int64(DriveSideBySideDiff.maximumBytes)
 
                     SideBySideDiffPane(
-                        session: session,
                         model: model,
+                        session: session,
                         target: DriveComparisonTarget(
                             id: "conflict-\(record.id.uuidString)-\(record.localVersion?.id.uuidString ?? "none")-\(record.remoteVersion?.id.uuidString ?? "none")",
                             fileName: display?.name ?? record.displayName,
@@ -891,6 +920,7 @@ struct DriveComparisonCanvas: View {
 
     @ViewBuilder
     private func serverRollbackBody(_ plan: DriveRepair) -> some View {
+        @Bindable var session = session
         if !plan.comparesFiles {
             ContentUnavailableView {
                 Label("Your server has an older copy", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90")
@@ -1011,8 +1041,8 @@ struct DriveComparisonCanvas: View {
                             (localVersion?.size ?? 0) <= Int64(DriveSideBySideDiff.maximumBytes)
 
                         SideBySideDiffPane(
-                            session: session,
                             model: model,
+                            session: session,
                             target: DriveComparisonTarget(
                                 id: "rollback-\(row.id.uuidString)-\(serverVersion?.id.uuidString ?? "none")-\(localVersion?.id.uuidString ?? "none")",
                                 fileName: repairedItem.name,
@@ -1126,7 +1156,7 @@ struct DriveComparisonCanvas: View {
             Image(systemName: symbol).foregroundStyle(tint)
             Text(message).font(.callout).textSelection(.enabled)
             Spacer()
-            Button("Dismiss", systemImage: "xmark") { model.problem = nil }
+            Button("Dismiss", systemImage: "xmark") { model.clearError(for: .sheet) }
                 .labelStyle(.iconOnly)
                 .buttonStyle(.plain)
         }
@@ -1147,7 +1177,10 @@ struct DriveComparisonCanvas: View {
 
 private struct RevisionScrubberBar: View {
     let versions: [DriveVersion]
-    let session: DriveComparisonSession
+    let displayedIndex: Int
+    let onScrubChange: (Int) -> Void
+    let onScrubEnd: (Int) -> Void
+    let onCommitIndex: (Int) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var contrast
@@ -1160,17 +1193,17 @@ private struct RevisionScrubberBar: View {
     }
 
     var body: some View {
-        let displayIndex = session.displayedVersionIndex(count: versions.count)
-        let activeVersion = versions[displayIndex]
-        let activeDelta = delta(at: displayIndex)
+        let clampedSelected = min(max(0, displayedIndex), max(0, versions.count - 1))
+        let activeVersion = versions[clampedSelected]
+        let activeDelta = delta(at: clampedSelected)
 
         VStack(spacing: 4) {
             HStack(spacing: 8) {
                 DriveStatusPill(
-                    displayIndex == versions.count - 1
-                        ? "Current · v\(displayIndex + 1)"
-                        : "Revision v\(displayIndex + 1) of \(versions.count)",
-                    tint: displayIndex == versions.count - 1 ? DriveTheme.encryptedGreen : DriveTheme.systemAccent
+                    clampedSelected == versions.count - 1
+                        ? "Current · v\(clampedSelected + 1)"
+                        : "Revision v\(clampedSelected + 1) of \(versions.count)",
+                    tint: clampedSelected == versions.count - 1 ? DriveTheme.encryptedGreen : DriveTheme.systemAccent
                 )
                 Text(activeVersion.date.formatted(date: .abbreviated, time: .shortened))
                     .font(.caption)
@@ -1181,7 +1214,7 @@ private struct RevisionScrubberBar: View {
                     .font(DriveTheme.Typography.monoCaption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
-                if displayIndex > 0 {
+                if clampedSelected > 0 {
                     Text(DriveByteDelta.format(activeDelta))
                         .font(DriveTheme.Typography.monoCaption.weight(.medium))
                         .monospacedDigit()
@@ -1201,13 +1234,13 @@ private struct RevisionScrubberBar: View {
                 let usableWidth = max(1, width - horizontalInset * 2)
                 let visibleDateIndices = DriveComparisonHelpers.visibleScrubberLabelIndices(
                     count: count,
-                    selectedIndex: displayIndex,
+                    selectedIndex: clampedSelected,
                     usableWidth: usableWidth,
                     minimumSpacing: 118
                 )
                 let visibleDeltaIndices = DriveComparisonHelpers.visibleScrubberLabelIndices(
                     count: count,
-                    selectedIndex: displayIndex,
+                    selectedIndex: clampedSelected,
                     usableWidth: usableWidth,
                     minimumSpacing: 64
                 )
@@ -1237,7 +1270,7 @@ private struct RevisionScrubberBar: View {
                     // Tick marks, collision-free signed byte deltas, and tabular timestamps
                     ForEach(Array(versions.enumerated()), id: \.element.id) { idx, version in
                         let x = xForIndex(idx)
-                        let isSelected = idx == displayIndex
+                        let isSelected = idx == clampedSelected
                         let byteDelta = delta(at: idx)
                         let deltaColor: Color = idx == 0
                             ? .secondary
@@ -1277,19 +1310,17 @@ private struct RevisionScrubberBar: View {
                             RoundedRectangle(cornerRadius: 3)
                                 .strokeBorder(DriveTheme.onAccentForeground.opacity(0.35), lineWidth: 1)
                         )
-                        .position(x: xForIndex(displayIndex), y: 31)
-                        .animation(DriveTheme.Motion.quick(reduceMotion: reduceMotion), value: displayIndex)
+                        .position(x: xForIndex(clampedSelected), y: 31)
+                        .animation(DriveTheme.Motion.quick(reduceMotion: reduceMotion), value: clampedSelected)
                 }
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
                         .onChanged { value in
-                            let next = indexForX(value.location.x)
-                            session.updateScrubIndex(next, count: count)
+                            onScrubChange(indexForX(value.location.x))
                         }
                         .onEnded { value in
-                            let finalIndex = indexForX(value.location.x)
-                            session.endScrub(at: finalIndex, count: count)
+                            onScrubEnd(indexForX(value.location.x))
                         }
                 )
             }
@@ -1300,13 +1331,13 @@ private struct RevisionScrubberBar: View {
         .background(DriveTheme.footerFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Revision timeline scrubber")
-        .accessibilityValue("Revision \(displayIndex + 1) of \(versions.count)")
+        .accessibilityValue("Revision \(clampedSelected + 1) of \(versions.count)")
         .accessibilityAdjustableAction { direction in
             switch direction {
             case .increment:
-                session.stepVersion(by: 1, count: versions.count)
+                if clampedSelected < versions.count - 1 { onCommitIndex(clampedSelected + 1) }
             case .decrement:
-                session.stepVersion(by: -1, count: versions.count)
+                if clampedSelected > 0 { onCommitIndex(clampedSelected - 1) }
             @unknown default:
                 break
             }
@@ -1317,8 +1348,8 @@ private struct RevisionScrubberBar: View {
 // MARK: - Side-by-Side Diff Pane
 
 private struct SideBySideDiffPane: View {
-    let session: DriveComparisonSession
     let model: DriveBrowser
+    let session: DriveComparisonSession
     let target: DriveComparisonTarget
 
     @State private var changesOnly = false
@@ -1366,8 +1397,11 @@ private struct SideBySideDiffPane: View {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(.regularMaterial, in: Capsule())
-                    .overlay(Capsule().stroke(.separator, lineWidth: 1))
+                    .background(
+                        DriveTheme.chromeFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency),
+                        in: Capsule()
+                    )
+                    .overlay(Capsule().strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1))
                     .padding(10)
                 }
             }
@@ -1667,13 +1701,13 @@ private struct SideBySideDiffPane: View {
                         .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
                 )
 
-                if let readable {
+                if let readable, target.fileExtension != DriveArchive.fileExtension {
                     Button("Quick Look", systemImage: "eye") {
                         model.quickLookVersion(version, named: target.fileName, from: readable)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(model.busy != nil)
+                    .disabled(model.hasModalOperation)
                 }
             } else {
                 Text("No copy on this side")

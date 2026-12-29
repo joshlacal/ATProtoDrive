@@ -3,6 +3,7 @@ import CoreGraphics
 import Foundation
 import SwiftUI
 import Testing
+import UniformTypeIdentifiers
 @testable import ATProtoDrive
 
 struct DriveStudioTests {
@@ -1338,5 +1339,310 @@ struct DriveStudioTests {
         if let exportURL {
             try pngData.write(to: exportURL, options: .atomic)
         }
+    }
+
+    @MainActor @Test func dirtyDraftGuardsRevertQuickLookEditPreviewAndClose() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+        let first = try await DriveFiles.text("Original body", named: "README.md", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let second = try await DriveFiles.text("Second body", named: "Notes.md", parent: nil, catalog: first.catalog, storage: disk)
+        let readme = try #require(second.catalog.items.values.first(where: { $0.name == "README.md" }))
+        let notes = try #require(second.catalog.items.values.first(where: { $0.name == "Notes.md" }))
+
+        let browser = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+        browser.selection = [readme.id]
+        browser.edit(readme)
+
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        guard case .document(let draft) = browser.stage else {
+            Issue.record("Expected Document Studio stage")
+            return
+        }
+        draft.text = "Unsaved edits"
+        browser.recordError("Temporary save failure", in: .studio(saveFailure: true))
+
+        // Revert requires confirmation; canceling preserves edits.
+        browser.requestRevertDraft()
+        #expect(browser.pendingStageTransition == .revertDraft)
+        #expect(draft.text == "Unsaved edits")
+        browser.cancelPendingStageTransition()
+        #expect(browser.pendingStageTransition == nil)
+        #expect(draft.text == "Unsaved edits")
+
+        // Confirming revert restores original text and clears .studio error.
+        browser.requestRevertDraft()
+        browser.discardAndContinuePendingStageTransition()
+        #expect(browser.pendingStageTransition == nil)
+        #expect(draft.text == "Original body")
+        #expect(!draft.changed)
+        #expect(browser.studioProblem == nil)
+        #expect(!browser.studioSaveFailed)
+
+        // Dirty again: pressing Space / Quick Look on the SAME active item prompts instead of overwriting stage.
+        draft.text = "Edited again"
+        #expect(browser.quickLook(readme))
+        #expect(browser.pendingStageTransition == .quickLook(readme))
+        #expect(browser.stage == .document(draft))
+        browser.cancelPendingStageTransition()
+        #expect(draft.text == "Edited again")
+
+        // Edit, openInlinePreview, and closeStage all gate while dirty.
+        browser.edit(notes)
+        #expect(browser.pendingStageTransition == .edit(notes))
+        #expect(browser.stage == .document(draft))
+        browser.cancelPendingStageTransition()
+
+        browser.openInlinePreview(for: notes)
+        #expect(browser.pendingStageTransition == .openInlinePreview(notes))
+        #expect(browser.stage == .document(draft))
+        browser.cancelPendingStageTransition()
+
+        browser.requestCloseStage()
+        #expect(browser.pendingStageTransition == .close)
+        #expect(browser.stage == .document(draft))
+        browser.discardAndContinuePendingStageTransition()
+        #expect(browser.stage == nil)
+    }
+
+    @MainActor @Test func cleanDraftAndQuickPreviewNeverPromptOnTransitions() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+        let first = try await DriveFiles.text("Clean body", named: "Clean.md", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let second = try await DriveFiles.text("Other body", named: "Other.md", parent: nil, catalog: first.catalog, storage: disk)
+        let cleanItem = try #require(second.catalog.items.values.first(where: { $0.name == "Clean.md" }))
+        let otherItem = try #require(second.catalog.items.values.first(where: { $0.name == "Other.md" }))
+
+        let browser = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        defer { browser.clearPreview() }
+        await browser.load()
+
+        browser.edit(cleanItem)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(browser.stage?.isDirty == false)
+
+        // Clean draft transitions without confirmation and aligns selection so preview completes cleanly.
+        browser.openInlinePreview(for: otherItem)
+        #expect(browser.pendingStageTransition == nil)
+        #expect(browser.selection == [otherItem.id])
+        #expect(browser.stage?.isQuickPreview == true)
+        while browser.isPreparingPreview && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(browser.preview != nil)
+        #expect(browser.previewState.readyURL == browser.preview)
+
+        // Quick preview transitions without confirmation.
+        browser.requestCloseStage()
+        #expect(browser.pendingStageTransition == nil)
+        #expect(browser.stage == nil)
+    }
+
+    @MainActor @Test func dirtyDraftGuardsNavigateAndSidebarSourceSwitch() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+        var seeded = DriveCatalog()
+        let projectsID = try seeded.createFolder(named: "Projects", parent: nil)
+        _ = try await disk.save(seeded)
+
+        let browser = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        await browser.load()
+        browser.newTextDocument()
+        guard case .document(let draft) = browser.stage else {
+            Issue.record("Expected new document draft")
+            return
+        }
+        draft.text = "Unsaved note"
+
+        // In-drive folder navigation defers while dirty.
+        browser.navigate(to: projectsID, section: .files)
+        #expect(browser.pendingStageTransition == .navigate(folder: projectsID, section: .files, selecting: nil))
+        #expect(browser.query.folder == nil)
+        #expect(browser.stage == .document(draft))
+
+        // Confirming closes stage and completes navigation.
+        browser.discardAndContinuePendingStageTransition()
+        #expect(browser.stage == nil)
+        #expect(browser.query.folder == projectsID)
+
+        // Sidebar source switching defers via BrowserSession.navigationGuard while dirty.
+        let session = BrowserSession(selectedSource: .global(.localDrive))
+        browser.navigate(to: nil, section: .files)
+        browser.newTextDocument()
+        guard case .document(let secondDraft) = browser.stage else {
+            Issue.record("Expected second draft")
+            return
+        }
+        secondDraft.text = "Keep me safe"
+
+        browser.onSessionNavigation = { [weak session] transition in
+            session?.performNavigation(transition)
+        }
+        session.navigationGuard = BrowserSession.NavigationGuard(ownerID: browser.windowID) { [weak browser] transition in
+            guard let browser else { return true }
+            return browser.requestSessionNavigation(transition)
+        }
+
+        session.selectSource(.global(.recovery))
+        #expect(session.selectedSource == .global(.localDrive))
+        #expect(browser.pendingStageTransition == .sessionNavigation(.selectSource(.global(.recovery))))
+        #expect(browser.stage == .document(secondDraft))
+
+        browser.cancelPendingStageTransition()
+        #expect(session.selectedSource == .global(.localDrive))
+        #expect(secondDraft.text == "Keep me safe")
+
+        session.goToLocation(.global(.localTrash))
+        #expect(session.selectedSource == .global(.localDrive))
+        #expect(browser.pendingStageTransition == .sessionNavigation(.goToLocation(.global(.localTrash))))
+
+        browser.discardAndContinuePendingStageTransition()
+        #expect(browser.stage == nil)
+        #expect(session.selectedSource == .global(.localTrash))
+
+        if session.navigationGuard?.ownerID == browser.windowID {
+            session.navigationGuard = nil
+        }
+        #expect(session.navigationGuard == nil)
+    }
+
+    @MainActor @Test func newTextDraftPinsTargetFolderForSaveAndSaveCopy() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+        var catalog = DriveCatalog()
+        let alphaID = try catalog.createFolder(named: "Alpha", parent: nil)
+        let betaID = try catalog.createFolder(named: "Beta", parent: nil)
+        _ = try await disk.save(catalog)
+
+        let browser = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        await browser.load()
+
+        // Create draft inside Alpha, then change live query.folder to Beta.
+        browser.navigate(to: alphaID, section: .files)
+        browser.newTextDocument()
+        guard case .document(let alphaDraft) = browser.stage else {
+            Issue.record("Expected new document draft in Alpha")
+            return
+        }
+        #expect(alphaDraft.targetFolder == alphaID)
+        alphaDraft.name = "AlphaNote.md"
+        alphaDraft.text = "Created in Alpha"
+        browser.query.folder = betaID
+
+        browser.saveText(alphaDraft.text, name: alphaDraft.filename, id: nil)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let savedAlpha = try #require(browser.catalog.items.values.first(where: { $0.name == "AlphaNote.md" }))
+        #expect(savedAlpha.parent == alphaID)
+
+        // Save as Copy also respects pinned targetFolder rather than live query.folder.
+        browser.saveTextCopy("Copied from Alpha", name: alphaDraft.name)
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let copiedAlpha = try #require(browser.catalog.items.values.first(where: { $0.name == "AlphaNote (2).md" }))
+        #expect(copiedAlpha.parent == alphaID)
+
+        // Root-created draft (targetFolder == nil) stays at root even if query.folder changes to Beta.
+        browser.closeStage()
+        browser.navigate(to: nil, section: .files)
+        browser.newTextDocument()
+        guard case .document(let rootDraft) = browser.stage else {
+            Issue.record("Expected root draft")
+            return
+        }
+        #expect(rootDraft.targetFolder == nil)
+        rootDraft.name = "RootNote.md"
+        rootDraft.text = "Created at root"
+        browser.query.folder = betaID
+
+        browser.saveText(rootDraft.text, name: rootDraft.filename, id: nil)
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let savedRoot = try #require(browser.catalog.items.values.first(where: { $0.name == "RootNote.md" }))
+        #expect(savedRoot.parent == nil)
+    }
+
+    @MainActor @Test func scopedErrorChannelsIsolateWorkspaceStudioPreviewAndSheetErrors() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+        let seeded = try await DriveFiles.text("Initial", named: "Doc.md", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let item = try #require(seeded.catalog.items.values.first)
+
+        let browser = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        await browser.load()
+
+        // Sheet error is isolated to sheetProblem and clears when dialog changes or dismisses.
+        browser.dialog = .share
+        browser.recordError("Share lookup failed", in: .sheet)
+        #expect(browser.sheetProblem == "Share lookup failed")
+        #expect(browser.workspaceProblem == nil)
+        #expect(browser.studioProblem == nil)
+        #expect(!browser.studioSaveFailed)
+        #expect(browser.previewProblem == nil)
+
+        browser.dialog = .encryption
+        #expect(browser.sheetProblem == nil)
+
+        browser.recordError("Keychain error", in: .sheet)
+        #expect(browser.sheetProblem == "Keychain error")
+        browser.dialog = nil
+        #expect(browser.sheetProblem == nil)
+        #expect(browser.workspaceProblem == nil)
+        #expect(browser.studioProblem == nil)
+
+        // Existing-document save conflict sets studioProblem and studioSaveFailed without polluting workspaceProblem.
+        browser.edit(item)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        _ = try await DriveFiles.text("Remote edit", named: item.name, parent: nil, catalog: seeded.catalog, storage: disk, replacing: item.id)
+        browser.saveText("Local edit", name: item.name, id: item.id)
+        while browser.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(browser.studioProblem == DriveError.conflict.localizedDescription)
+        #expect(browser.studioSaveFailed)
+        #expect(browser.workspaceProblem == nil)
+
+        // Clearing studio error and recording an unrelated workspace error does not enable Save as Copy.
+        browser.clearError(for: .studio(saveFailure: false))
+        #expect(browser.studioProblem == nil)
+        #expect(!browser.studioSaveFailed)
+        browser.recordError("Background sync paused", in: .workspace)
+        #expect(browser.workspaceProblem == "Background sync paused")
+        #expect(browser.studioProblem == nil)
+        #expect(!browser.studioSaveFailed)
+
+        // Preview errors stay isolated and clear when closing stage.
+        browser.recordError("Preview failed", in: .quickPreview)
+        #expect(browser.previewProblem == "Preview failed")
+        #expect(browser.studioProblem == nil)
+        browser.closeStage()
+        #expect(browser.previewProblem == nil)
+        #expect(browser.studioProblem == nil)
+        #expect(!browser.studioSaveFailed)
     }
 }

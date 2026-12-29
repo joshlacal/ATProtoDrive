@@ -28,7 +28,7 @@ private actor DualSideConcurrencyProbe {
                         waiting = continuation
                         Task {
                             try? await Task.sleep(for: .seconds(2))
-                            await self.releaseIfWaiting()
+                            self.releaseIfWaiting()
                         }
                     }
                 }

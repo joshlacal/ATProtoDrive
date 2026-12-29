@@ -429,7 +429,6 @@ struct DriveDocumentStudio: View {
     @State private var showingDiff = false
     @State private var finding = false
     @State private var showMovePopover = false
-    @State private var confirmingRevert = false
     @State private var selection: TextSelection?
     @State private var viewport = DriveFindViewport.Target()
     @State private var names = DriveNameLookup()
@@ -510,7 +509,7 @@ struct DriveDocumentStudio: View {
                 DriveHairline(.horizontal)
             }
 
-            if let problem = draft.validation ?? model.problem {
+            if let problem = draft.validation ?? model.studioProblem {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(DriveTheme.conflictAmber)
@@ -520,13 +519,20 @@ struct DriveDocumentStudio: View {
                         .textSelection(.enabled)
                         .lineLimit(2)
                     Spacer(minLength: 0)
-                    if !model.readOnly && model.problem != nil && draft.item != nil {
+                    if !model.readOnly && model.studioSaveFailed && draft.item != nil {
                         Button("Save as Copy") {
                             model.saveTextCopy(draft.text, name: draft.name)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(draft.validation != nil || model.isMutatingDocument(draft.item?.id) || model.hasModalOperation)
+                    }
+                    if draft.validation == nil && model.studioProblem != nil {
+                        Button("Dismiss", systemImage: "xmark") {
+                            model.clearError(for: .studio(saveFailure: false))
+                        }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -589,18 +595,10 @@ struct DriveDocumentStudio: View {
                 find(backwards: action == .previous)
             }
         }
-        .alert("Revert to last saved version?", isPresented: $confirmingRevert) {
-            Button("Keep Editing", role: .cancel) {
-                if !model.readOnly && mode != .preview { focus = .body }
+        .onChange(of: model.pendingStageTransition) { previous, current in
+            if previous == .revertDraft && current == nil && !model.readOnly && mode != .preview {
+                focus = .body
             }
-            .keyboardShortcut(.defaultAction)
-            Button("Revert Changes", role: .destructive) {
-                draft.revert()
-                model.problem = nil
-                if !model.readOnly && mode != .preview { focus = .body }
-            }
-        } message: {
-            Text("All unsaved edits in “\(draft.item?.name ?? draft.filename)” will be discarded.")
         }
         .task(id: DiffTaskKey(
             draftID: ObjectIdentifier(draft),
@@ -679,7 +677,7 @@ struct DriveDocumentStudio: View {
                     .focused($focus, equals: .name)
                     .accessibilityLabel("Document name")
                     .task(id: nameInput) {
-                        await names.update(nameInput, catalog: model.catalog, folder: model.query.folder)
+                        await names.update(nameInput, catalog: model.catalog, folder: draft.targetFolder)
                     }
                     .onSubmit { focus = .body }
             }
@@ -748,7 +746,7 @@ struct DriveDocumentStudio: View {
 
             if !model.readOnly && draft.item != nil && draft.changed {
                 Button("Revert") {
-                    confirmingRevert = true
+                    model.requestRevertDraft()
                 }
                 .controlSize(.small)
                 .help("Discard unsaved edits and revert to the last saved version")

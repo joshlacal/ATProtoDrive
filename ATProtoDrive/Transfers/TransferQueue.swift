@@ -26,12 +26,139 @@ final class PublicFilePublication {
     }
 }
 
+struct TransferPersistenceWriteOutcome: Sendable {
+    let writtenRevision: UInt64
+    let errorMessage: String?
+}
+
+/// Serialized background actor executing all `TransferStore` disk reads and atomic
+/// writes off `@MainActor`, coalescing rapid non-terminal updates while preserving
+/// strict revision ordering and never delaying terminal immediate writes.
+actor TransferPersistenceActor {
+    private let store: TransferStore
+    private let coalesceInterval: Duration
+    private var latestRevision: UInt64 = 0
+    private var writtenRevision: UInt64 = 0
+    private var lastErrorMessage: String?
+    private var pendingSnapshot: (revision: UInt64, jobs: [TransferJobRecord])?
+    private var debounceTask: Task<Void, Never>?
+
+    init(store: TransferStore, coalesceInterval: Duration) {
+        self.store = store
+        self.coalesceInterval = coalesceInterval
+    }
+
+    func load(normalizeInFlight: Bool, now: Date) throws -> TransferStore.LoadResult {
+        try store.loadWithStatus(normalizeInFlight: normalizeInFlight, now: now)
+    }
+
+    func enqueueWrite(
+        jobs: [TransferJobRecord],
+        revision: UInt64,
+        immediate: Bool,
+        onDebouncedWrite: @escaping @Sendable (TransferPersistenceWriteOutcome) -> Void
+    ) -> TransferPersistenceWriteOutcome? {
+        guard revision > latestRevision else {
+            // If an earlier immediate (e.g. terminal) write arrives after a newer
+            // debounced non-terminal write due to Task scheduling order, flush the
+            // pending newer snapshot immediately so terminal state is never delayed.
+            if immediate, pendingSnapshot != nil {
+                debounceTask?.cancel()
+                debounceTask = nil
+                return drainPendingWrite()
+            }
+            return nil
+        }
+        latestRevision = revision
+        pendingSnapshot = (revision, jobs)
+
+        if immediate {
+            debounceTask?.cancel()
+            debounceTask = nil
+            return drainPendingWrite()
+        }
+
+        if debounceTask == nil {
+            let interval = coalesceInterval
+            debounceTask = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: interval)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                await self?.handleDebounceTimerFired(onDebouncedWrite: onDebouncedWrite)
+            }
+        }
+        return nil
+    }
+
+    func flush(
+        jobs: [TransferJobRecord],
+        revision: UInt64
+    ) -> TransferPersistenceWriteOutcome {
+        if revision > latestRevision {
+            latestRevision = revision
+            pendingSnapshot = (revision, jobs)
+        }
+        debounceTask?.cancel()
+        debounceTask = nil
+        if let outcome = drainPendingWrite() {
+            return outcome
+        }
+        return TransferPersistenceWriteOutcome(
+            writtenRevision: writtenRevision,
+            errorMessage: lastErrorMessage
+        )
+    }
+
+    func waitUntilIdle() -> TransferPersistenceWriteOutcome? {
+        debounceTask?.cancel()
+        debounceTask = nil
+        return drainPendingWrite()
+    }
+
+    private func handleDebounceTimerFired(
+        onDebouncedWrite: @escaping @Sendable (TransferPersistenceWriteOutcome) -> Void
+    ) {
+        guard !Task.isCancelled else { return }
+        debounceTask = nil
+        if let outcome = drainPendingWrite() {
+            onDebouncedWrite(outcome)
+        }
+    }
+
+    private func drainPendingWrite() -> TransferPersistenceWriteOutcome? {
+        guard let pending = pendingSnapshot else {
+            return nil
+        }
+        pendingSnapshot = nil
+        do {
+            try store.save(pending.jobs)
+            writtenRevision = pending.revision
+            lastErrorMessage = nil
+            return TransferPersistenceWriteOutcome(
+                writtenRevision: pending.revision,
+                errorMessage: nil
+            )
+        } catch {
+            let message = TransferQueue.redactedErrorMessage(for: error)
+            lastErrorMessage = message
+            return TransferPersistenceWriteOutcome(
+                writtenRevision: pending.revision,
+                errorMessage: message
+            )
+        }
+    }
+}
+
 /// App-scoped durable transfer queue managing execution, cancellation fencing,
 /// retry closures, and atomic metadata persistence.
 @MainActor @Observable
 public final class TransferQueue {
-    public nonisolated static let accountRemovalInterruptionMessage =
+    nonisolated public static let accountRemovalInterruptionMessage =
         "Interrupted because account access was removed."
+    nonisolated public static let defaultCoalesceInterval: Duration = .milliseconds(250)
 
     public private(set) var jobs: [TransferJobRecord] = []
     public private(set) var lastPersistenceError: String?
@@ -86,8 +213,15 @@ public final class TransferQueue {
     }
 
     @ObservationIgnored private let store: TransferStore
+    @ObservationIgnored private let persistenceActor: TransferPersistenceActor
     @ObservationIgnored private let persistChanges: Bool
     @ObservationIgnored private let now: @Sendable () -> Date
+    @ObservationIgnored private var hasCompletedInitialRestore: Bool
+    @ObservationIgnored private var hasUnpersistedChangesBeforeRestore = false
+    @ObservationIgnored private var restoreTask: Task<Void, Never>?
+    @ObservationIgnored private var persistenceRevision: UInt64 = 0
+    @ObservationIgnored private var lastWrittenRevision: UInt64 = 0
+    @ObservationIgnored private var lastReportedWriteRevision: UInt64 = 0
     @ObservationIgnored private var activeTasks: [UUID: ActiveTaskHandle] = [:]
     @ObservationIgnored private var executionGenerations: [UUID: UInt64] = [:]
     @ObservationIgnored private var progressSamples: [UUID: ProgressSample] = [:]
@@ -99,11 +233,17 @@ public final class TransferQueue {
         store: TransferStore = TransferStore(),
         restoreOnInit: Bool = true,
         persistChanges: Bool = true,
+        coalesceInterval: Duration = TransferQueue.defaultCoalesceInterval,
         now: @escaping @Sendable () -> Date = Date.init
     ) {
         self.store = store
+        self.persistenceActor = TransferPersistenceActor(
+            store: store,
+            coalesceInterval: coalesceInterval
+        )
         self.persistChanges = persistChanges
         self.now = now
+        self.hasCompletedInitialRestore = restoreOnInit || !persistChanges
         if restoreOnInit {
             reloadFromStore()
         }
@@ -125,20 +265,85 @@ public final class TransferQueue {
         )
     }
 
-    /// Reloads persisted job records from disk, normalizing any stale in-flight
-    /// records (`queued`, `discovering`, `running`, `verifying`) to `.interrupted`.
+    /// Asynchronously restores persisted transfer records from disk in a single pass
+    /// off the main actor, normalizing stale in-flight records and safely merging any
+    /// jobs enqueued before restoration completed.
+    public func restore() async {
+        if hasCompletedInitialRestore {
+            return
+        }
+        if let existingTask = restoreTask {
+            await existingTask.value
+            return
+        }
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            await self.performRestore()
+        }
+        restoreTask = task
+        await task.value
+    }
+
+    private func performRestore() async {
+        defer { restoreTask = nil }
+        guard !hasCompletedInitialRestore else { return }
+
+        let timestamp = now()
+        let actor = persistenceActor
+        do {
+            let result = try await actor.load(normalizeInFlight: true, now: timestamp)
+            mergeRestoredRecords(result.records)
+            hasCompletedInitialRestore = true
+            lastPersistenceError = nil
+            let hadEarlyChanges = hasUnpersistedChangesBeforeRestore
+            hasUnpersistedChangesBeforeRestore = false
+            if persistChanges && (result.normalizedInFlight || hadEarlyChanges) {
+                schedulePersistence(immediate: true)
+            }
+        } catch {
+            hasCompletedInitialRestore = true
+            lastPersistenceError = Self.redactedErrorMessage(for: error)
+            if persistChanges && hasUnpersistedChangesBeforeRestore {
+                hasUnpersistedChangesBeforeRestore = false
+                schedulePersistence(immediate: true)
+            }
+        }
+    }
+
+    /// Reloads persisted job records from disk in a single pass, normalizing any stale
+    /// in-flight records (`queued`, `discovering`, `running`, `paused`, `verifying`) to
+    /// `.interrupted`.
     public func reloadFromStore() {
         do {
             let timestamp = now()
-            let raw = try store.load(normalizeInFlight: false, now: timestamp)
-            let normalized = try store.load(normalizeInFlight: true, now: timestamp)
-            jobs = normalized
+            let result = try store.loadWithStatus(normalizeInFlight: true, now: timestamp)
+            jobs = result.records
+            hasCompletedInitialRestore = true
+            hasUnpersistedChangesBeforeRestore = false
             lastPersistenceError = nil
-            if persistChanges && raw != normalized {
-                persistCurrentJobs()
+            if persistChanges && result.normalizedInFlight {
+                schedulePersistence(immediate: true)
             }
         } catch {
+            hasCompletedInitialRestore = true
             lastPersistenceError = Self.redactedErrorMessage(for: error)
+        }
+    }
+
+    /// Awaits completion of any pending or coalesced background persistence writes.
+    /// Useful for deterministic tests and graceful shutdown.
+    public func flushPersistence() async {
+        if !hasCompletedInitialRestore {
+            await restore()
+        }
+        guard persistChanges else { return }
+        if persistenceRevision > lastWrittenRevision {
+            let snapshot = jobs
+            let revision = persistenceRevision
+            let outcome = await persistenceActor.flush(jobs: snapshot, revision: revision)
+            applyWriteOutcome(outcome)
+        } else if let outcome = await persistenceActor.waitUntilIdle() {
+            applyWriteOutcome(outcome)
         }
     }
 
@@ -179,7 +384,7 @@ public final class TransferQueue {
             retryOperations[record.id] = operation
             resumableOperations[record.id] = operation
         }
-        persistCurrentJobs()
+        schedulePersistence(immediate: true)
         startTask(for: record.id, requiredAccountDIDs: requiredAccountDIDs, operation: operation)
         return record.id
     }
@@ -214,7 +419,7 @@ public final class TransferQueue {
         jobs[index].updatedAt = now()
         resumableOperations.removeValue(forKey: jobID)
         clearTelemetry(for: jobID)
-        persistCurrentJobs()
+        schedulePersistence(immediate: true)
 
         activeTasks[jobID]?.task.cancel()
     }
@@ -237,7 +442,7 @@ public final class TransferQueue {
         jobs[index].state = .paused
         jobs[index].updatedAt = now()
         clearTelemetry(for: jobID)
-        persistCurrentJobs()
+        schedulePersistence(immediate: true)
 
         activeTasks[jobID]?.task.cancel()
     }
@@ -259,7 +464,7 @@ public final class TransferQueue {
         jobs[index].updatedAt = now()
         let requiredDIDs = jobs[index].requiredAccountDIDs
         clearTelemetry(for: jobID)
-        persistCurrentJobs()
+        schedulePersistence(immediate: true)
 
         startTask(for: jobID, requiredAccountDIDs: requiredDIDs, operation: operation)
     }
@@ -316,7 +521,7 @@ public final class TransferQueue {
             updated.priorityOrder = index
             return updated
         }
-        persistCurrentJobs()
+        schedulePersistence(immediate: true)
     }
 
     /// Whether the given job can be retried using an in-memory retry closure.
@@ -340,7 +545,7 @@ public final class TransferQueue {
         resumableOperations[jobID] = operation
         clearTelemetry(for: jobID)
         let requiredDIDs = jobs[index].requiredAccountDIDs
-        persistCurrentJobs()
+        schedulePersistence(immediate: true)
 
         startTask(for: jobID, requiredAccountDIDs: requiredDIDs, operation: operation)
     }
@@ -386,7 +591,7 @@ public final class TransferQueue {
                 executionGenerations.removeValue(forKey: id)
             }
         }
-        persistCurrentJobs()
+        schedulePersistence(immediate: true)
     }
 
     /// Removes a single finished job from history while leaving active jobs untouched.
@@ -400,7 +605,7 @@ public final class TransferQueue {
         if activeTasks[jobID] == nil {
             executionGenerations.removeValue(forKey: jobID)
         }
-        persistCurrentJobs()
+        schedulePersistence(immediate: true)
     }
 
     /// Removes all finished (non-active) jobs from the queue and persists the remaining jobs.
@@ -416,7 +621,7 @@ public final class TransferQueue {
                 executionGenerations.removeValue(forKey: id)
             }
         }
-        persistCurrentJobs()
+        schedulePersistence(immediate: true)
     }
 
     /// Parks and cancellation-fences every active job requiring any DID in `accountDIDs`.
@@ -474,11 +679,15 @@ public final class TransferQueue {
         }
 
         if mutated {
-            persistCurrentJobs()
+            schedulePersistence(immediate: true)
         }
 
         for handle in handlesToAwait {
             await handle.task.value
+        }
+
+        if mutated {
+            await flushPersistence()
         }
 
         return TransferAccountParkingReceipt(
@@ -488,7 +697,8 @@ public final class TransferQueue {
         )
     }
 
-    /// Awaits the currently running task for `id`, if any. Primarily useful for deterministic tests.
+    /// Awaits the currently running task for `id`, if any, and flushes pending persistence.
+    /// Primarily useful for deterministic tests.
     public func waitForJob(id: UUID) async {
         while let handle = activeTasks[id] {
             await handle.task.value
@@ -496,6 +706,7 @@ public final class TransferQueue {
                 break
             }
         }
+        await flushPersistence()
     }
 
     private func startTask(
@@ -570,7 +781,7 @@ public final class TransferQueue {
         )
 
         if previousState != state {
-            persistCurrentJobs()
+            schedulePersistence(immediate: !state.isActive)
         }
     }
 
@@ -675,20 +886,60 @@ public final class TransferQueue {
 
         resumableOperations.removeValue(forKey: jobID)
         clearTelemetry(for: jobID)
-        persistCurrentJobs()
+        schedulePersistence(immediate: true)
     }
 
-    private func persistCurrentJobs() {
+    private func mergeRestoredRecords(_ restored: [TransferJobRecord]) {
+        guard !jobs.isEmpty else {
+            jobs = restored
+            return
+        }
+        let existingIDs = Set(jobs.map(\.id))
+        var merged = jobs
+        merged.reserveCapacity(jobs.count + restored.count)
+        for record in restored where !existingIDs.contains(record.id) {
+            merged.append(record)
+        }
+        jobs = TransferStore.sortedRecords(merged)
+    }
+
+    private func schedulePersistence(immediate: Bool) {
         guard persistChanges else { return }
-        do {
-            try store.save(jobs)
-            lastPersistenceError = nil
-        } catch {
-            lastPersistenceError = Self.redactedErrorMessage(for: error)
+        guard hasCompletedInitialRestore else {
+            hasUnpersistedChangesBeforeRestore = true
+            return
+        }
+        persistenceRevision &+= 1
+        let revision = persistenceRevision
+        let snapshot = jobs
+        let actor = persistenceActor
+        let onDebouncedWrite: @Sendable (TransferPersistenceWriteOutcome) -> Void = { [weak self] outcome in
+            Task { @MainActor [weak self] in
+                self?.applyWriteOutcome(outcome)
+            }
+        }
+        Task { [weak self] in
+            if let outcome = await actor.enqueueWrite(
+                jobs: snapshot,
+                revision: revision,
+                immediate: immediate,
+                onDebouncedWrite: onDebouncedWrite
+            ) {
+                self?.applyWriteOutcome(outcome)
+            }
         }
     }
 
-    private static func redactedErrorMessage(for error: any Error) -> String {
+    private func applyWriteOutcome(_ outcome: TransferPersistenceWriteOutcome) {
+        guard outcome.writtenRevision >= lastReportedWriteRevision else { return }
+        lastReportedWriteRevision = outcome.writtenRevision
+        if outcome.errorMessage == nil {
+            lastWrittenRevision = max(lastWrittenRevision, outcome.writtenRevision)
+        }
+        lastPersistenceError = outcome.errorMessage
+    }
+
+    nonisolated static func redactedErrorMessage(for error: any Error) -> String {
         let raw = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return "Transfer failed." }
         let stripped = raw
