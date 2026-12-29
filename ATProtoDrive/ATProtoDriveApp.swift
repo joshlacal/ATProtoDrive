@@ -299,23 +299,17 @@ struct ATProtoDriveApp: App {
     @MainActor
     static func runStartupTasks(
         runLiveStores: Bool,
-        restoreAccountsAndFinder: @escaping @MainActor () async -> Void,
-        reloadBackups: @escaping @MainActor () async -> Void,
-        restoreRecentRepositories: @escaping @MainActor () async -> Void
+        restoreAccountsAndFinder: @escaping @MainActor @Sendable () async -> Void,
+        reloadBackups: @escaping @MainActor @Sendable () async -> Void,
+        restoreRecentRepositories: @escaping @MainActor @Sendable () async -> Void
     ) async {
-        await withTaskGroup(of: Void.self) { group in
-            if runLiveStores {
-                group.addTask { @MainActor in
-                    await restoreAccountsAndFinder()
-                }
-                group.addTask { @MainActor in
-                    await reloadBackups()
-                }
-            }
-            group.addTask { @MainActor in
-                await restoreRecentRepositories()
-            }
-            await group.waitForAll()
+        if runLiveStores {
+            async let accountsAndFinder: Void = restoreAccountsAndFinder()
+            async let backups: Void = reloadBackups()
+            async let recents: Void = restoreRecentRepositories()
+            _ = await (accountsAndFinder, backups, recents)
+        } else {
+            await restoreRecentRepositories()
         }
     }
 }

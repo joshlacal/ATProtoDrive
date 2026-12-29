@@ -807,6 +807,15 @@ final class DriveFinderController {
         }
     }
 
+    private func performSync(_ item: SyncWorkItem) async {
+        switch item {
+        case .account(let account):
+            await performSync(account: account)
+        case .team(let teamDrive, let account):
+            await performSync(teamDrive: teamDrive, account: account)
+        }
+    }
+
     func syncAllNow(accounts: [AccountStore.Account]) async {
         guard !isDisabled else { return }
         signalLedger.record(.syncRequested, scope: .global)
@@ -835,30 +844,26 @@ final class DriveFinderController {
             return
         }
 
+        let pendingItems = workItems
         let limit = max(1, maxConcurrentSyncs)
         await withTaskGroup(of: Void.self) { group in
             var nextIndex = 0
-
-            func enqueueNext(into group: inout TaskGroup<Void>) {
-                guard nextIndex < workItems.count, !Task.isCancelled else { return }
-                let item = workItems[nextIndex]
+            let initialCount = min(limit, pendingItems.count)
+            while nextIndex < initialCount, !Task.isCancelled {
+                let item = pendingItems[nextIndex]
                 nextIndex += 1
-                group.addTask { @MainActor [self] in
-                    switch item {
-                    case .account(let account):
-                        await self.performSync(account: account)
-                    case .team(let teamDrive, let account):
-                        await self.performSync(teamDrive: teamDrive, account: account)
-                    }
+                group.addTask {
+                    await self.performSync(item)
                 }
             }
 
-            for _ in 0..<min(limit, workItems.count) {
-                enqueueNext(into: &group)
-            }
-
             while await group.next() != nil {
-                enqueueNext(into: &group)
+                guard nextIndex < pendingItems.count, !Task.isCancelled else { continue }
+                let item = pendingItems[nextIndex]
+                nextIndex += 1
+                group.addTask {
+                    await self.performSync(item)
+                }
             }
         }
 
