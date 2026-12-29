@@ -100,8 +100,10 @@ struct AccountSpacesSection: View {
                     Text(account.handle)
                         .font(.headline)
                     Text(account.id)
-                        .font(.caption2)
+                        .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 Spacer()
                 Menu {
@@ -166,23 +168,27 @@ struct SpaceRowView: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: space.isOwnAuthority ? "externaldrive" : "externaldrive.badge.person.crop")
-                .foregroundStyle(space.isOwnAuthority ? .blue : .purple)
+            Image(systemName: space.isOwnAuthority ? "folder.fill" : "folder.fill.badge.person.crop")
+                .foregroundStyle(space.isOwnAuthority ? DriveTheme.folderCyanGradient : DriveTheme.vaultIndigoGradient)
             VStack(alignment: .leading, spacing: 2) {
                 Text(space.skey)
                     .font(.body)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                 Text(space.spaceType)
-                    .font(.caption2)
+                    .font(.system(.caption2, design: .monospaced))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
             Spacer()
             if !space.isOwnAuthority {
                 Text("Shared")
-                    .font(.caption2)
-                    .padding(.horizontal, 4)
+                    .font(.caption2.weight(.medium))
+                    .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(.quaternary, in: Capsule())
-                    .foregroundStyle(.secondary)
+                    .background(Color.indigo.opacity(0.14), in: Capsule())
+                    .foregroundStyle(.indigo)
             }
         }
         .contextMenu {

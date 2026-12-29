@@ -28,9 +28,9 @@ struct DriveWorkspaceLensHeaderBar: View {
 
             trailingActions
         }
-        .padding(.horizontal, 18)
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
         .padding(.vertical, 10)
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DriveTheme.workspaceCanvas)
     }
 
     private var lensSwitcher: some View {
@@ -43,7 +43,7 @@ struct DriveWorkspaceLensHeaderBar: View {
                     model.openLens(.vault)
                 }
                 if model.rolledBack {
-                    lensTabButton(title: "Server Repair", isSelected: false, tint: .orange) {
+                    lensTabButton(title: "Server Repair", isSelected: false, tint: DriveTheme.conflictAmber) {
                         model.openServerRollbackRepair()
                     }
                 }
@@ -53,10 +53,10 @@ struct DriveWorkspaceLensHeaderBar: View {
             }
         }
         .padding(3)
-        .background(.quaternary.opacity(0.65), in: RoundedRectangle(cornerRadius: 8))
+        .background(DriveTheme.elevatedControlFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
         .overlay(
-            RoundedRectangle(cornerRadius: 8)
-                .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
         )
     }
 
@@ -72,61 +72,79 @@ struct DriveWorkspaceLensHeaderBar: View {
                 .padding(.horizontal, 11)
                 .padding(.vertical, 4)
                 .background(
-                    RoundedRectangle(cornerRadius: 6)
-                        .fill(isSelected ? Color.secondary.opacity(0.22) : Color.clear)
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                        .fill(isSelected ? DriveTheme.inputSurface.opacity(0.95) : Color.clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                        .strokeBorder(isSelected ? DriveTheme.hairlineDivider : Color.clear, lineWidth: 1)
                 )
                 .foregroundStyle(isSelected ? Color.primary : (tint ?? Color.secondary))
         }
         .buttonStyle(.plain)
         .disabled(isSelected)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
     @ViewBuilder
     private var trailingActions: some View {
-        switch activeLens {
-        case .offlineSync:
-            if model.offlineConflict {
-                Button {
-                    model.openOfflineConflicts()
-                } label: {
-                    Label("Resolve Conflicts…", systemImage: "exclamationmark.icloud")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(model.busy != nil)
-            } else if model.offlineStatus != nil {
-                Button {
-                    model.sync()
-                } label: {
-                    Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(model.busy != nil)
-                .help("Sync \(location) with your server now")
-            } else {
-                Button {
-                    model.sync(enable: true)
-                } label: {
-                    Label("Keep Offline", systemImage: "icloud.and.arrow.down")
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(model.busy != nil)
-                .help("Keep \(location) available offline on this Mac")
+        HStack(spacing: 10) {
+            if let busy = model.busy {
+                ProgressView(busy)
+                    .controlSize(.small)
+                    .font(.caption)
             }
-        case .vault:
-            if model.isEncrypted {
-                Label("Encrypted", systemImage: "lock.shield.fill")
-                    .font(.callout.weight(.medium))
-                    .foregroundStyle(.green)
-            } else {
-                Label("Not Encrypted", systemImage: "lock.open")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+            switch activeLens {
+            case .offlineSync:
+                if model.offlineConflict {
+                    Button {
+                        model.openOfflineConflicts()
+                    } label: {
+                        Label("Resolve Conflicts…", systemImage: "exclamationmark.icloud")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.busy != nil)
+                } else if model.offlineStatus != nil {
+                    Button {
+                        model.sync()
+                    } label: {
+                        Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.busy != nil)
+                    .help("Sync \(location) with your server now")
+                } else {
+                    Button {
+                        model.sync(enable: true)
+                    } label: {
+                        Label("Keep Offline", systemImage: "icloud.and.arrow.down")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.busy != nil)
+                    .help("Keep \(location) available offline on this Mac")
+                }
+            case .vault:
+                if model.isEncrypted {
+                    Label("Encrypted", systemImage: "lock.shield.fill")
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(DriveTheme.encryptedGreen)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(DriveTheme.encryptedGreen.opacity(0.12), in: Capsule())
+                } else {
+                    Label("Not Encrypted", systemImage: "lock.open")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(DriveTheme.subtleSurfaceFill, in: Capsule())
+                }
+            case .storage:
+                EmptyView()
             }
-        case .storage:
-            EmptyView()
         }
     }
 }
@@ -134,33 +152,89 @@ struct DriveWorkspaceLensHeaderBar: View {
 // MARK: - Inline Offline Sync Lens
 
 struct DriveOfflineSyncLensView: View {
+    enum AvailabilityFilter: String, CaseIterable, Identifiable, Sendable {
+        case all = "All"
+        case pinned = "Pinned"
+        case cloudOnly = "Cloud Only"
+
+        var id: String { rawValue }
+    }
+
     @Bindable var model: DriveBrowser
     let location: String
     let close: () -> Void
     let reveal: (DriveItem) -> Void
 
     @State private var filterText = ""
+    @State private var availabilityFilter: AvailabilityFilter = .all
     @State private var confirmingRemoveOffline = false
     @State private var hoveredItemID: UUID?
 
-    private var nonTrashedItems: [DriveItem] {
-        let all = model.catalog.items.values.filter { !model.catalog.isTrashed($0) }
-        let trimmed = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filtered = trimmed.isEmpty
-            ? all
-            : all.filter { $0.name.localizedStandardContains(trimmed) }
-        return filtered.sorted { lhs, rhs in
-            if lhs.isFolder != rhs.isFolder { return lhs.isFolder }
-            let order = lhs.name.localizedStandardCompare(rhs.name)
-            return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
+    /// Precomputes recursive logical byte totals for every non-trashed folder in O(N) time.
+    nonisolated static func folderLogicalSizes(in catalog: DriveCatalog) -> [UUID: Int64] {
+        var totals: [UUID: Int64] = [:]
+        for item in catalog.items.values where !item.isFolder && !catalog.isTrashed(item) {
+            let bytes = item.current?.size ?? 0
+            guard bytes > 0 else { continue }
+            var cursor = item.parent
+            var visited: Set<UUID> = []
+            while let parentID = cursor, visited.insert(parentID).inserted {
+                totals[parentID, default: 0] += bytes
+                cursor = catalog.items[parentID]?.parent
+            }
+        }
+        return totals
+    }
+
+    /// Pure filtering helper used by `DriveOfflineSyncLensView` and unit tests so totals stay accurate under search/filter pills.
+    nonisolated static func filterItems(
+        _ items: [DriveItem],
+        pinnedIDs: Set<UUID>,
+        availability: AvailabilityFilter,
+        query: String
+    ) -> [DriveItem] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        return items.filter { item in
+            switch availability {
+            case .all: break
+            case .pinned: guard pinnedIDs.contains(item.id) else { return false }
+            case .cloudOnly: guard !pinnedIDs.contains(item.id) else { return false }
+            }
+            if trimmed.isEmpty { return true }
+            return item.name.localizedStandardContains(trimmed)
         }
     }
 
-    private var pinnedCount: Int {
-        nonTrashedItems.filter { model.pinnedOfflineItemIDs.contains($0.id) }.count
+    private var allNonTrashedItems: [DriveItem] {
+        model.catalog.items.values
+            .filter { !model.catalog.isTrashed($0) }
+            .sorted { lhs, rhs in
+                if lhs.isFolder != rhs.isFolder { return lhs.isFolder }
+                let order = lhs.name.localizedStandardCompare(rhs.name)
+                return order == .orderedSame ? lhs.id.uuidString < rhs.id.uuidString : order == .orderedAscending
+            }
+    }
+
+    private var filteredItems: [DriveItem] {
+        Self.filterItems(
+            allNonTrashedItems,
+            pinnedIDs: model.pinnedOfflineItemIDs,
+            availability: availabilityFilter,
+            query: filterText
+        )
+    }
+
+    private var isFiltered: Bool {
+        availabilityFilter != .all || !filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     var body: some View {
+        let allItems = allNonTrashedItems
+        let visibleItems = filteredItems
+        let folderSizes = Self.folderLogicalSizes(in: model.catalog)
+        let totalPinnedCount = allItems.filter { model.pinnedOfflineItemIDs.contains($0.id) }.count
+        let totalCloudOnlyCount = max(0, allItems.count - totalPinnedCount)
+
         VStack(spacing: 0) {
             DriveWorkspaceLensHeaderBar(
                 model: model,
@@ -173,8 +247,14 @@ struct DriveOfflineSyncLensView: View {
             GeometryReader { geo in
                 let showVaultInspector = model.isEncrypted && geo.size.width >= 860
                 HStack(spacing: 0) {
-                    mainOfflineSurface
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    mainOfflineSurface(
+                        allItems: allItems,
+                        visibleItems: visibleItems,
+                        totalPinnedCount: totalPinnedCount,
+                        totalCloudOnlyCount: totalCloudOnlyCount,
+                        folderSizes: folderSizes
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if showVaultInspector {
                         Divider()
@@ -185,7 +265,7 @@ struct DriveOfflineSyncLensView: View {
                 }
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DriveTheme.workspaceCanvas)
         .onAppear {
             model.refreshOfflineAvailability()
         }
@@ -197,10 +277,22 @@ struct DriveOfflineSyncLensView: View {
     }
 
     @ViewBuilder
-    private var mainOfflineSurface: some View {
+    private func mainOfflineSurface(
+        allItems: [DriveItem],
+        visibleItems: [DriveItem],
+        totalPinnedCount: Int,
+        totalCloudOnlyCount: Int,
+        folderSizes: [UUID: Int64]
+    ) -> some View {
         if let status = model.offlineStatus {
             VStack(spacing: 0) {
-                offlineSummaryBar(status: status)
+                offlineSummaryBar(
+                    status: status,
+                    totalCount: allItems.count,
+                    visibleCount: visibleItems.count,
+                    pinnedCount: totalPinnedCount,
+                    cloudOnlyCount: totalCloudOnlyCount
+                )
                 Divider()
 
                 if confirmingRemoveOffline {
@@ -216,27 +308,37 @@ struct DriveOfflineSyncLensView: View {
                 offlineTableHeader
                 Divider()
 
-                let items = nonTrashedItems
-                if items.isEmpty {
+                if visibleItems.isEmpty {
                     ContentUnavailableView {
                         Label(
-                            filterText.isEmpty ? "No files in \(location)" : "No matching files",
-                            systemImage: filterText.isEmpty ? "icloud" : "magnifyingglass"
+                            !isFiltered ? "No files in \(location)" : "No matching files",
+                            systemImage: !isFiltered ? "icloud" : "line.3.horizontal.decrease.circle"
                         )
                     } description: {
-                        Text(filterText.isEmpty
-                             ? "Files added to \(location) will appear here with per-item offline pin and evict controls."
-                             : "Try a different filename filter.")
+                        Text(
+                            !isFiltered
+                                ? "Files added to \(location) will appear here with per-item offline pin and evict controls."
+                                : "No items match the current offline filter. Clear the filter to view all \(allItems.count.formatted()) items."
+                        )
+                    } actions: {
+                        if isFiltered {
+                            Button("Show All Items") {
+                                filterText = ""
+                                availabilityFilter = .all
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ScrollView {
                         LazyVStack(spacing: 0) {
-                            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                            ForEach(Array(visibleItems.enumerated()), id: \.element.id) { index, item in
                                 if index > 0 {
                                     Divider().padding(.leading, 48)
                                 }
-                                offlineItemRow(item, status: status)
+                                offlineItemRow(item, status: status, folderSizes: folderSizes)
                             }
                         }
                     }
@@ -248,72 +350,128 @@ struct DriveOfflineSyncLensView: View {
         }
     }
 
-    private func offlineSummaryBar(status: DriveReplica.Status) -> some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text(status.pending ? "Changes pending on this Mac" : "Up to date on this Mac")
+    private func offlineSummaryBar(
+        status: DriveReplica.Status,
+        totalCount: Int,
+        visibleCount: Int,
+        pinnedCount: Int,
+        cloudOnlyCount: Int
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Label(
+                            status.pending ? "Changes pending on this Mac" : "Up to date on this Mac",
+                            systemImage: status.pending ? "arrow.triangle.2.circlepath.circle.fill" : "checkmark.circle.fill"
+                        )
                         .font(.headline)
-                    Text("·")
-                        .foregroundStyle(.tertiary)
-                    Text("Last synced \(status.lastSync.formatted(date: .abbreviated, time: .shortened))")
-                        .font(.callout)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                }
-                Text("\(pinnedCount.formatted()) of \(nonTrashedItems.count.formatted()) items pinned offline · Toggle individual items to pin or evict cached data.")
+                        .foregroundStyle(status.pending ? DriveTheme.conflictAmber : DriveTheme.encryptedGreen)
+
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        Text("Last synced \(status.lastSync.formatted(date: .abbreviated, time: .shortened))")
+                            .font(.callout)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(
+                        isFiltered
+                            ? "Showing \(visibleCount.formatted()) of \(totalCount.formatted()) items · \(pinnedCount.formatted()) pinned offline"
+                            : "\(pinnedCount.formatted()) of \(totalCount.formatted()) items pinned offline · Toggle individual items to pin or evict cached data."
+                    )
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
-            }
-
-            Spacer(minLength: 12)
-
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("Filter items", text: $filterText)
-                    .textFieldStyle(.plain)
-                    .font(.callout)
-                    .frame(width: 132)
-                if !filterText.isEmpty {
-                    Button("Clear", systemImage: "xmark.circle.fill") { filterText = "" }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
                 }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(.quaternary.opacity(0.65), in: .capsule)
 
-            Button("Check and Repair Offline Files") {
-                model.verifyOfflineFiles()
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(model.busy != nil)
-            .help("Verify offline file contents and download missing or damaged parts")
+                Spacer(minLength: 12)
 
-            Button("Move Offline Copy to Finder Trash…", role: .destructive) {
-                confirmingRemoveOffline.toggle()
+                Button("Check & Repair") {
+                    model.verifyOfflineFiles()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.busy != nil)
+                .help("Verify offline file contents and download missing or damaged parts")
+
+                Button("Remove Offline Copy…", role: .destructive) {
+                    confirmingRemoveOffline.toggle()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(status.pending || model.offlineConflict || model.busy != nil)
+                .help(status.pending
+                      ? "Sync pending local changes before removing the offline copy"
+                      : "Move this Mac’s offline copy to Finder Trash while keeping files on the server")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(status.pending || model.offlineConflict || model.busy != nil)
-            .help(status.pending
-                  ? "Sync pending local changes before removing the offline copy"
-                  : "Move this Mac’s offline copy to Finder Trash while keeping files on the server")
+
+            HStack(spacing: 8) {
+                filterPill(.all, count: totalCount)
+                filterPill(.pinned, count: pinnedCount)
+                filterPill(.cloudOnly, count: cloudOnlyCount)
+
+                Spacer(minLength: 12)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("Filter items", text: $filterText)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
+                        .frame(width: 152)
+                    if !filterText.isEmpty {
+                        Button("Clear", systemImage: "xmark.circle.fill") { filterText = "" }
+                            .labelStyle(.iconOnly)
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(DriveTheme.elevatedControlFill, in: .capsule)
+                .overlay(
+                    Capsule()
+                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                )
+            }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
     }
 
+    private func filterPill(_ filter: AvailabilityFilter, count: Int) -> some View {
+        let selected = availabilityFilter == filter
+        return Button {
+            availabilityFilter = filter
+        } label: {
+            HStack(spacing: 5) {
+                Text(filter.rawValue)
+                Text("\(count.formatted())")
+                    .monospacedDigit()
+                    .foregroundStyle(selected ? Color.accentColor : .secondary)
+            }
+            .font(.caption.weight(selected ? .semibold : .medium))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .background(
+                Capsule()
+                    .fill(selected ? DriveTheme.selectionFill : DriveTheme.subtleSurfaceFill)
+            )
+            .overlay(
+                Capsule()
+                    .strokeBorder(selected ? DriveTheme.systemAccent.opacity(0.6) : DriveTheme.hairlineDivider, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
     private var removeOfflineConfirmationStrip: some View {
         HStack(spacing: 12) {
             Image(systemName: "trash")
-                .foregroundStyle(.red)
+                .foregroundStyle(DriveTheme.destructiveRed)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Remove this offline copy?")
                     .font(.callout.weight(.semibold))
@@ -338,13 +496,13 @@ struct DriveOfflineSyncLensView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 10)
-        .background(Color.red.opacity(0.08))
+        .background(DriveTheme.destructiveRed.opacity(0.08))
     }
 
     private var offlineConflictInlineNotice: some View {
         HStack(spacing: 10) {
             Image(systemName: "exclamationmark.icloud")
-                .foregroundStyle(.orange)
+                .foregroundStyle(DriveTheme.conflictAmber)
             let count = model.offlineConflicts.count
             Text(count > 0
                  ? (count == 1 ? "1 item has conflicting changes between this Mac and the server." : "\(count) items have conflicting changes between this Mac and the server.")
@@ -359,7 +517,7 @@ struct DriveOfflineSyncLensView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 10)
-        .background(Color.orange.opacity(0.10))
+        .background(DriveTheme.conflictAmber.opacity(0.10))
     }
 
     private var offlineTableHeader: some View {
@@ -379,20 +537,24 @@ struct DriveOfflineSyncLensView: View {
         .padding(.vertical, 8)
     }
 
-    private func offlineItemRow(_ item: DriveItem, status: DriveReplica.Status) -> some View {
+    private func offlineItemRow(
+        _ item: DriveItem,
+        status: DriveReplica.Status,
+        folderSizes: [UUID: Int64]
+    ) -> some View {
         let isPinned = model.pinnedOfflineItemIDs.contains(item.id)
         let isToggling = model.togglingOfflineItemIDs.contains(item.id)
         let isHovered = hoveredItemID == item.id
         let parents = model.catalog.ancestors(of: item).map(\.name)
         let subtitlePath = parents.isEmpty ? nil : parents.joined(separator: " › ")
-        let itemSize = logicalSize(of: item)
+        let itemSize = item.isFolder ? (folderSizes[item.id] ?? 0) : (item.current?.size ?? 0)
 
         return HStack(spacing: 12) {
             HStack(spacing: 10) {
                 if item.isFolder {
                     Image(systemName: "folder.fill")
                         .font(.system(size: 16))
-                        .foregroundStyle(.cyan.gradient)
+                        .foregroundStyle(DriveTheme.folderCyanGradient)
                         .frame(width: 20, height: 20)
                 } else {
                     DriveIcon(item: item, size: 20)
@@ -416,8 +578,8 @@ struct DriveOfflineSyncLensView: View {
                         reveal(item)
                     }
                     .buttonStyle(.borderless)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Color.accentColor)
                     .help("Show \(item.name) in Files")
                 }
             }
@@ -475,20 +637,11 @@ struct DriveOfflineSyncLensView: View {
         }
         .padding(.horizontal, 20)
         .frame(minHeight: 40)
-        .background(isHovered ? Color.primary.opacity(0.04) : Color.clear)
+        .background(isHovered ? DriveTheme.hoverFill : Color.clear)
         .contentShape(Rectangle())
         .onHover { hovering in
             hoveredItemID = hovering ? item.id : (hoveredItemID == item.id ? nil : hoveredItemID)
         }
-    }
-
-    private func logicalSize(of item: DriveItem) -> Int64 {
-        if !item.isFolder {
-            return item.current?.size ?? 0
-        }
-        return model.catalog.items.values
-            .filter { !$0.isFolder && !model.catalog.isTrashed($0) && model.catalog.ancestors(of: $0).contains(where: { $0.id == item.id }) }
-            .reduce(0) { $0 + ($1.current?.size ?? 0) }
     }
 
     private var enableOfflineView: some View {
@@ -497,7 +650,7 @@ struct DriveOfflineSyncLensView: View {
                 HStack(spacing: 12) {
                     Image(systemName: "icloud.and.arrow.down")
                         .font(.system(size: 28, weight: .semibold))
-                        .foregroundStyle(.cyan.gradient)
+                        .foregroundStyle(DriveTheme.folderCyanGradient)
                     VStack(alignment: .leading, spacing: 3) {
                         Text("\(location) on this Mac")
                             .font(.title2.bold())
@@ -568,12 +721,12 @@ struct DriveLabyrinthVaultLensView: View {
                     location: location,
                     compactInspector: false
                 )
-                .frame(maxWidth: 640, alignment: .leading)
+                .frame(maxWidth: 600, alignment: .leading)
                 .padding(28)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DriveTheme.workspaceCanvas)
         .onExitCommand { close() }
     }
 }
@@ -592,7 +745,7 @@ struct LabyrinthVaultInspectorStrip: View {
             )
             .padding(16)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DriveTheme.workspaceCanvas)
     }
 }
 
@@ -621,6 +774,7 @@ private struct LabyrinthVaultInlineContent: View {
     @State private var pendingHasRecordedCard = false
     @State private var confirmingLock = false
     @State private var hasPendingEdits = false
+    @State private var copiedField: String?
 
     private var canCommitUpgrade: Bool {
         guard let challenge = pendingChallenge, pendingCode != nil else { return false }
@@ -660,23 +814,35 @@ private struct LabyrinthVaultInlineContent: View {
     }
 
     private var headerSection: some View {
-        VStack(alignment: .leading, spacing: compactInspector ? 8 : 6) {
-            HStack(spacing: 8) {
-                Image(systemName: model.isEncrypted ? "lock.shield.fill" : "lock.shield")
-                    .font(compactInspector ? .headline : .title2)
-                    .foregroundStyle(model.isEncrypted ? Color.indigo : Color.secondary)
-                Text(compactInspector ? "Labyrinth Vault" : (model.isEncrypted ? "Labyrinth Encryption Active" : "Encrypt \(location) with Labyrinth"))
-                    .font(compactInspector ? .headline : .title2.bold())
+        VStack(alignment: .leading, spacing: compactInspector ? 8 : 8) {
+            HStack(spacing: compactInspector ? 8 : 12) {
+                if compactInspector {
+                    Image(systemName: model.isEncrypted ? "lock.shield.fill" : "lock.shield")
+                        .font(.headline)
+                        .foregroundStyle(model.isEncrypted ? AnyShapeStyle(DriveTheme.vaultIndigoGradient) : AnyShapeStyle(Color.secondary))
+                    Text("Labyrinth Vault")
+                        .font(.headline)
+                } else {
+                    LabyrinthVaultEmblem(
+                        systemImage: model.isEncrypted ? "lock.shield.fill" : "lock.shield",
+                        accent: model.isEncrypted ? .indigo : .accentColor,
+                        size: 46
+                    )
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(model.isEncrypted ? "Labyrinth Encryption Active" : "Encrypt \(location) with Labyrinth")
+                            .font(.title2.bold())
+                        Text(model.teamDrive != nil ? "Team Shared Drive · Storage v3" : (model.account?.handle ?? location))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             if !compactInspector {
-                Text(model.teamDrive != nil
-                     ? "Every file, folder name, version history entry, and catalog revision stored in this Team Shared Drive is encrypted on this Mac before upload using Labyrinth Storage v3. Access policy is governed by the Atmosphere Group (`org.atgrp.policy`) while ciphertext keys stay local."
-                     : "Every file, folder name, version history entry, and catalog revision stored in your personal Space is encrypted on this Mac before upload using Labyrinth v1.1 (AES-256-DNDK-GCM) with keyed record identifiers.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                LabyrinthTrustSummaryCard(isTeamDrive: model.teamDrive != nil, compact: false)
+                    .padding(.top, 2)
+            } else {
+                Divider()
             }
-            Divider()
         }
     }
 
@@ -692,21 +858,12 @@ private struct LabyrinthVaultInlineContent: View {
                 if let team = model.teamDrive {
                     Divider()
                     vaultMetadataRow("Group Authority") {
-                        Text(team.groupDID)
-                            .font(.system(.caption, design: .monospaced))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .textSelection(.enabled)
+                        copyableMetadataText(team.groupDID, field: "groupDID")
                     }
                 }
                 Divider()
                 vaultMetadataRow("Space") {
-                    Text(space.spaceURI)
-                        .font(.system(.caption, design: .monospaced))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                        .help(space.spaceURI)
+                    copyableMetadataText(space.spaceURI, field: "spaceURI")
                 }
                 if let descriptor {
                     Divider()
@@ -722,9 +879,18 @@ private struct LabyrinthVaultInlineContent: View {
                 vaultMetadataRow("Keychain") {
                     Text(hasStoredKeychainCode ? "Unlocked on this Mac" : "Locked on this Mac")
                         .font(.callout)
-                        .foregroundStyle(hasStoredKeychainCode ? Color.green : Color.secondary)
+                        .foregroundStyle(hasStoredKeychainCode ? DriveTheme.encryptedGreen : Color.secondary)
                 }
             }
+            .padding(.horizontal, compactInspector ? 0 : 14)
+            .background(
+                compactInspector ? Color.clear : DriveTheme.subtleSurfaceFill,
+                in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                    .strokeBorder(compactInspector ? Color.clear : DriveTheme.hairlineDivider, lineWidth: 1)
+            )
         }
 
         if !compactInspector && model.teamDrive == nil {
@@ -733,37 +899,18 @@ private struct LabyrinthVaultInlineContent: View {
                 .foregroundStyle(.secondary)
         }
 
-        Divider()
+        if compactInspector {
+            Divider()
+        }
 
         if let revealedCode {
-            let displayCode = LabyrinthRecoveryCode.parse(revealedCode)?.groupedHyphenated ?? revealedCode
-            VStack(alignment: .leading, spacing: 10) {
-                Text("Recovery code (keep this somewhere separate and safe):")
-                    .font(.callout.weight(.medium))
-                Text(displayCode)
-                    .font(.system(compactInspector ? .caption : .body, design: .monospaced))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 8)
-                    .padding(.horizontal, 10)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .strokeBorder(Color(nsColor: .separatorColor), lineWidth: 1)
-                    )
-                    .textSelection(.enabled)
-                    .privacySensitive()
-                HStack(spacing: 8) {
-                    Button("Copy Code", systemImage: "doc.on.doc") {
-                        _ = DriveEncryptionSheet.copyRecoveryCode(displayCode)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    Button("Hide Code") {
-                        self.revealedCode = nil
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-            }
+            LabyrinthRevealedCodeCard(
+                rawCode: revealedCode,
+                accountHandle: model.teamDrive?.groupHandle ?? model.account?.handle,
+                spaceURI: model.spaceStorage?.spaceURI,
+                compact: compactInspector,
+                onHide: { self.revealedCode = nil }
+            )
         } else {
             vaultActionButtons
         }
@@ -776,6 +923,32 @@ private struct LabyrinthVaultInlineContent: View {
         if confirmingLock {
             Divider()
             inlineLockConfirmationSection
+        }
+    }
+
+    private func copyableMetadataText(_ value: String, field: String) -> some View {
+        HStack(spacing: 5) {
+            Text(value)
+                .font(.system(.caption, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .help(value)
+            Button {
+                guard PasteboardHelper.copyString(value) else { return }
+                copiedField = field
+                Task {
+                    try? await Task.sleep(for: .seconds(1.8))
+                    if copiedField == field { copiedField = nil }
+                }
+            } label: {
+                Image(systemName: copiedField == field ? "checkmark" : "doc.on.doc")
+                    .font(.caption2)
+                    .foregroundStyle(copiedField == field ? DriveTheme.encryptedGreen : .secondary)
+            }
+            .buttonStyle(.borderless)
+            .help(copiedField == field ? "Copied" : "Copy")
+            .accessibilityLabel(copiedField == field ? "Copied" : "Copy")
         }
     }
 
@@ -799,7 +972,7 @@ private struct LabyrinthVaultInlineContent: View {
                 .frame(maxWidth: compactInspector ? .infinity : nil)
         }
         .buttonStyle(.bordered)
-        .controlSize(compactInspector ? .regular : .regular)
+        .controlSize(.regular)
 
         let verifyButton = Button {
             showingVerify.toggle()
@@ -867,15 +1040,15 @@ private struct LabyrinthVaultInlineContent: View {
                 case .matched:
                     Label("Recovery code matches this \(location) vault.", systemImage: "checkmark.circle.fill")
                         .font(.callout)
-                        .foregroundStyle(.green)
+                        .foregroundStyle(DriveTheme.encryptedGreen)
                 case .mismatch:
                     Label("That recovery code does not match this \(location) vault.", systemImage: "xmark.circle.fill")
                         .font(.callout)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(DriveTheme.destructiveRed)
                 case .unavailable:
                     Label("Vault descriptor is not loaded yet. Try reopening this lens.", systemImage: "exclamationmark.triangle")
                         .font(.callout)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(DriveTheme.conflictAmber)
                 }
             }
 
@@ -905,7 +1078,7 @@ private struct LabyrinthVaultInlineContent: View {
                 systemImage: "exclamationmark.triangle.fill"
             )
             .font(.callout.weight(.semibold))
-            .foregroundStyle(hasPendingEdits ? .orange : .red)
+            .foregroundStyle(hasPendingEdits ? DriveTheme.conflictAmber : DriveTheme.destructiveRed)
 
             Text(lockConfirmationMessage)
                 .font(.caption)
@@ -953,6 +1126,12 @@ private struct LabyrinthVaultInlineContent: View {
                 }
             }
         }
+        .padding(12)
+        .background((hasPendingEdits ? DriveTheme.conflictAmber : DriveTheme.destructiveRed).opacity(0.08), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .strokeBorder((hasPendingEdits ? DriveTheme.conflictAmber : DriveTheme.destructiveRed).opacity(0.28), lineWidth: 1)
+        )
     }
 
     private var lockConfirmationMessage: String {
@@ -966,12 +1145,22 @@ private struct LabyrinthVaultInlineContent: View {
 
     @ViewBuilder
     private var upgradeVaultSection: some View {
-        Text("Encrypt your personal Space end-to-end using Labyrinth so your hosting server can only see ciphertext sizes and opaque record keys — never filenames, folder names, or file contents.")
-            .font(.body)
-
-        Text("Important: Upgrading encrypts the new revision and all future edits. Earlier plaintext records that were already written to your Space may still remain on the server.")
-            .font(.callout)
-            .foregroundStyle(.orange)
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.callout)
+                .foregroundStyle(DriveTheme.conflictAmber)
+                .padding(.top, 1)
+            Text("Important: Upgrading encrypts the new revision and all future edits. Earlier plaintext records that were already written to your Space may still remain on the server.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(10)
+        .background(DriveTheme.conflictAmber.opacity(0.09), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                .strokeBorder(DriveTheme.conflictAmber.opacity(0.28), lineWidth: 1)
+        )
 
         if let pendingCode, let pendingChallenge {
             VStack(alignment: .leading, spacing: 12) {
@@ -1046,6 +1235,7 @@ private struct LabyrinthVaultInlineContent: View {
         showingVerify = false
         confirmingLock = false
         hasPendingEdits = false
+        copiedField = nil
         verifyCode.clear()
         verifyValidationMessage = nil
         verificationStatus = nil

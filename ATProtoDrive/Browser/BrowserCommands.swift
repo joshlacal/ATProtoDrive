@@ -35,10 +35,125 @@ public final class BrowserSearchFocusTrigger {
 
 @MainActor
 struct DriveFileCommands: Sendable {
+    let newFolder: (@MainActor @Sendable () -> Void)?
+    let newFolderWithSelection: (@MainActor @Sendable () -> Void)?
+    let newTextDocument: (@MainActor @Sendable () -> Void)?
     let duplicate: (@MainActor @Sendable () -> Void)?
     let getInfo: (@MainActor @Sendable () -> Void)?
+    let rename: (@MainActor @Sendable () -> Void)?
+    let quickLook: (@MainActor @Sendable () -> Void)?
+    let openWithDefaultApp: (@MainActor @Sendable () -> Void)?
+    let revealInFinder: (@MainActor @Sendable () -> Void)?
+    let revealInFinderTitle: String
+    let copyPath: (@MainActor @Sendable () -> Void)?
+    let copyLink: (@MainActor @Sendable () -> Void)?
+    let moveToTrash: (@MainActor @Sendable () -> Void)?
+    let moveToTrashTitle: String
     let copy: (@MainActor @Sendable () -> Void)?
     let paste: (@MainActor @Sendable () -> Void)?
+
+    init(
+        newFolder: (@MainActor @Sendable () -> Void)? = nil,
+        newFolderWithSelection: (@MainActor @Sendable () -> Void)? = nil,
+        newTextDocument: (@MainActor @Sendable () -> Void)? = nil,
+        duplicate: (@MainActor @Sendable () -> Void)? = nil,
+        getInfo: (@MainActor @Sendable () -> Void)? = nil,
+        rename: (@MainActor @Sendable () -> Void)? = nil,
+        quickLook: (@MainActor @Sendable () -> Void)? = nil,
+        openWithDefaultApp: (@MainActor @Sendable () -> Void)? = nil,
+        revealInFinder: (@MainActor @Sendable () -> Void)? = nil,
+        revealInFinderTitle: String = "Reveal in Finder",
+        copyPath: (@MainActor @Sendable () -> Void)? = nil,
+        copyLink: (@MainActor @Sendable () -> Void)? = nil,
+        moveToTrash: (@MainActor @Sendable () -> Void)? = nil,
+        moveToTrashTitle: String = "Move to Trash",
+        copy: (@MainActor @Sendable () -> Void)? = nil,
+        paste: (@MainActor @Sendable () -> Void)? = nil
+    ) {
+        self.newFolder = newFolder
+        self.newFolderWithSelection = newFolderWithSelection
+        self.newTextDocument = newTextDocument
+        self.duplicate = duplicate
+        self.getInfo = getInfo
+        self.rename = rename
+        self.quickLook = quickLook
+        self.openWithDefaultApp = openWithDefaultApp
+        self.revealInFinder = revealInFinder
+        self.revealInFinderTitle = revealInFinderTitle
+        self.copyPath = copyPath
+        self.copyLink = copyLink
+        self.moveToTrash = moveToTrash
+        self.moveToTrashTitle = moveToTrashTitle
+        self.copy = copy
+        self.paste = paste
+    }
+}
+
+@MainActor
+struct DriveViewCommands: Sendable {
+    let isGrid: Bool
+    let showList: @MainActor @Sendable () -> Void
+    let showGrid: @MainActor @Sendable () -> Void
+    let openGoToFolder: (@MainActor @Sendable () -> Void)?
+}
+
+/// Pure eligibility matrix for Drive keyboard & menu commands so unit tests can
+/// assert Finder-idiomatic command availability without synthesizing AppKit focus.
+struct DriveCommandEligibility: Equatable, Sendable {
+    let canNewFolder: Bool
+    let canNewFolderWithSelection: Bool
+    let canNewTextDocument: Bool
+    let canDuplicate: Bool
+    let canGetInfo: Bool
+    let canRename: Bool
+    let canQuickLook: Bool
+    let canOpenWithDefaultApp: Bool
+    let canRevealInFinder: Bool
+    let revealInFinderTitle: String
+    let canCopyPath: Bool
+    let canCopyLink: Bool
+    let canMoveToTrash: Bool
+    let moveToTrashTitle: String
+    let canCopy: Bool
+    let canPaste: Bool
+
+    static func evaluate(
+        loaded: Bool,
+        readOnly: Bool,
+        inTrash: Bool,
+        canAdd: Bool,
+        canDelete: Bool,
+        hasModalOperation: Bool,
+        selectionCount: Int,
+        singleItemIsFolder: Bool,
+        singleItemIsArchive: Bool,
+        canInlineRenameSingle: Bool,
+        isMountedInFinder: Bool,
+        canPasteFromPasteboard: Bool
+    ) -> DriveCommandEligibility {
+        let activeSelection = loaded && selectionCount > 0
+        let activeNonTrashSelection = activeSelection && !inTrash
+        let writableSelection = activeNonTrashSelection && !readOnly && !hasModalOperation
+        let singleFile = activeNonTrashSelection && selectionCount == 1 && !singleItemIsFolder
+        return DriveCommandEligibility(
+            canNewFolder: canAdd,
+            canNewFolderWithSelection: canAdd && selectionCount > 0,
+            canNewTextDocument: canAdd,
+            canDuplicate: writableSelection,
+            canGetInfo: loaded,
+            canRename: writableSelection && selectionCount == 1 && canInlineRenameSingle,
+            canQuickLook: singleFile && !hasModalOperation,
+            canOpenWithDefaultApp: singleFile && !singleItemIsArchive && !hasModalOperation,
+            canRevealInFinder: loaded && (isMountedInFinder || activeNonTrashSelection),
+            revealInFinderTitle: isMountedInFinder ? "Reveal in Finder" : "Save to Finder…",
+            canCopyPath: loaded,
+            canCopyLink: loaded && !inTrash,
+            canMoveToTrash: activeSelection && !readOnly && !hasModalOperation && (!inTrash || canDelete),
+            moveToTrashTitle: inTrash ? "Delete Permanently…" : "Move to Trash",
+            canCopy: activeNonTrashSelection && !readOnly,
+            canPaste: canAdd && canPasteFromPasteboard
+        )
+    }
 }
 
 public extension FocusedValues {
@@ -50,6 +165,7 @@ public extension FocusedValues {
 extension FocusedValues {
     @Entry var driveOpen: DriveOpenAction?
     @Entry var driveFileCommands: DriveFileCommands?
+    @Entry var driveViewCommands: DriveViewCommands?
     @Entry var enclosingFolderSession: BrowserSession?
     @Entry var folderBrowser: DriveBrowser?
     @Entry var driveTextDraft: DriveTextDraft?
@@ -63,6 +179,7 @@ public struct BrowserCommands: Commands {
     @FocusedValue(\.browserSession) private var focusedSession
     @FocusedValue(\.browserFocusSearchAction) private var focusedSearchAction
     @FocusedValue(\.driveFileCommands) private var focusedFileCommands
+    @FocusedValue(\.driveViewCommands) private var focusedViewCommands
 
     @FocusedValue(\.driveComparisonPresented) private var comparing
 
@@ -72,6 +189,7 @@ public struct BrowserCommands: Commands {
     private var refreshAction: BrowserRefreshAction? { comparing == true ? nil : focusedRefreshAction }
     private var focusSearchAction: BrowserFocusSearchAction? { comparing == true ? nil : focusedSearchAction }
     private var fileCommands: DriveFileCommands? { (comparing == true || editor != nil) ? nil : focusedFileCommands }
+    private var viewCommands: DriveViewCommands? { (comparing == true || editor != nil) ? nil : focusedViewCommands }
 
     @FocusedValue(\.driveOpen) private var driveOpen
     @FocusedValue(\.enclosingFolderSession) private var enclosingFolderSession
@@ -87,6 +205,68 @@ public struct BrowserCommands: Commands {
         SidebarCommands()
         CommandGroup(after: .newItem) {
             if editor == nil {
+                Button("New Folder…") {
+                    guard !isTextResponderOrSheet else { return }
+                    fileCommands?.newFolder?()
+                }
+                .keyboardShortcut("n", modifiers: [.command, .shift])
+                .disabled(fileCommands?.newFolder == nil)
+
+                Button("New Folder with Selection…") {
+                    guard !isTextResponderOrSheet else { return }
+                    fileCommands?.newFolderWithSelection?()
+                }
+                .keyboardShortcut("n", modifiers: [.command, .control])
+                .disabled(fileCommands?.newFolderWithSelection == nil)
+
+                Button("New Text Document…") {
+                    guard !isTextResponderOrSheet else { return }
+                    fileCommands?.newTextDocument?()
+                }
+                .keyboardShortcut("n", modifiers: [.command, .option])
+                .disabled(fileCommands?.newTextDocument == nil)
+
+                Divider()
+
+                Button("Open With Default App") {
+                    guard !isTextResponderOrSheet else { return }
+                    fileCommands?.openWithDefaultApp?()
+                }
+                .keyboardShortcut("o", modifiers: .command)
+                .disabled(fileCommands?.openWithDefaultApp == nil)
+
+                Button("Quick Look") {
+                    guard !isTextResponderOrSheet else { return }
+                    fileCommands?.quickLook?()
+                }
+                .disabled(fileCommands?.quickLook == nil)
+
+                Button(fileCommands?.revealInFinderTitle ?? "Reveal in Finder") {
+                    guard !isTextResponderOrSheet else { return }
+                    fileCommands?.revealInFinder?()
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(fileCommands?.revealInFinder == nil)
+
+                Button("Get Info") {
+                    guard !isTextResponderOrSheet else { return }
+                    if let getInfo = fileCommands?.getInfo {
+                        getInfo()
+                    } else if session?.supportsInspector == true {
+                        session?.isInspectorPresented.toggle()
+                    }
+                }
+                .keyboardShortcut("i", modifiers: .command)
+                .disabled(fileCommands?.getInfo == nil && session?.supportsInspector != true)
+
+                Divider()
+
+                Button("Rename") {
+                    guard !isTextResponderOrSheet else { return }
+                    fileCommands?.rename?()
+                }
+                .disabled(fileCommands?.rename == nil)
+
                 Button("Duplicate") {
                     guard !isTextResponderOrSheet else { return }
                     fileCommands?.duplicate?()
@@ -94,26 +274,24 @@ public struct BrowserCommands: Commands {
                 .keyboardShortcut("d", modifiers: .command)
                 .disabled(fileCommands?.duplicate == nil)
 
-                Button("Get Info") {
+                Button(fileCommands?.moveToTrashTitle ?? "Move to Trash") {
                     guard !isTextResponderOrSheet else { return }
-                    fileCommands?.getInfo?()
+                    fileCommands?.moveToTrash?()
                 }
-                .keyboardShortcut("i", modifiers: .command)
-                .disabled(fileCommands?.getInfo == nil)
+                .keyboardShortcut(.delete, modifiers: .command)
+                .disabled(fileCommands?.moveToTrash == nil)
             }
         }
         CommandMenu("Go") {
             Button("Enclosing Folder") {
-                guard let window = NSApp.keyWindow, window.sheetParent == nil, window.attachedSheet == nil,
-                      !(window.firstResponder is NSTextView) else { return }
+                guard !isTextResponderOrSheet else { return }
                 enclosingFolderSession?.requestEnclosingFolder()
             }
             .keyboardShortcut(enclosingFolderSession == nil ? nil : KeyboardShortcut(.upArrow, modifiers: .command))
             .disabled(enclosingFolderSession == nil)
 
             Button("Open Selection") {
-                guard let window = NSApp.keyWindow, window.sheetParent == nil, window.attachedSheet == nil,
-                      !(window.firstResponder is NSTextView) else { return }
+                guard !isTextResponderOrSheet else { return }
                 driveOpen?.perform()
             }
             .keyboardShortcut(driveOpen == nil ? nil : KeyboardShortcut(.downArrow, modifiers: .command))
@@ -126,12 +304,18 @@ public struct BrowserCommands: Commands {
             .disabled(editor != nil || session == nil || session?.isLocationPickerPresented == true)
 
             // In an editor, ⇧⌘G is the standard Find Previous shortcut.
+            // In a Drive folder, ⇧⌘G matches Finder's Go to Folder sheet; elsewhere it opens the Omni-Palette.
             if editor == nil {
-                Button("Open Location…") {
-                    session?.presentOmniPalette()
+                Button(viewCommands?.openGoToFolder != nil ? "Go to Folder…" : "Open Location…") {
+                    guard !isTextResponderOrSheet else { return }
+                    if let openGoToFolder = viewCommands?.openGoToFolder {
+                        openGoToFolder()
+                    } else {
+                        session?.presentOmniPalette()
+                    }
                 }
                 .keyboardShortcut("g", modifiers: [.command, .shift])
-                .disabled(session == nil || session?.isLocationPickerPresented == true)
+                .disabled(viewCommands?.openGoToFolder == nil && (session == nil || session?.isLocationPickerPresented == true))
             }
 
             Divider()
@@ -161,6 +345,34 @@ public struct BrowserCommands: Commands {
         }
 
         CommandGroup(after: .sidebar) {
+            if let viewCommands {
+                Button {
+                    guard !isTextResponderOrSheet else { return }
+                    viewCommands.showList()
+                } label: {
+                    if !viewCommands.isGrid {
+                        Label("as List", systemImage: "checkmark")
+                    } else {
+                        Text("as List")
+                    }
+                }
+                .keyboardShortcut("1", modifiers: .command)
+
+                Button {
+                    guard !isTextResponderOrSheet else { return }
+                    viewCommands.showGrid()
+                } label: {
+                    if viewCommands.isGrid {
+                        Label("as Grid", systemImage: "checkmark")
+                    } else {
+                        Text("as Grid")
+                    }
+                }
+                .keyboardShortcut("2", modifiers: .command)
+
+                Divider()
+            }
+
             Button("Back") {
                 session?.goBack()
             }
@@ -211,6 +423,24 @@ public struct BrowserCommands: Commands {
         }
 
         CommandGroup(after: .pasteboard) {
+            if editor == nil {
+                Button("Copy Path") {
+                    guard !isTextResponderOrSheet else { return }
+                    fileCommands?.copyPath?()
+                }
+                .keyboardShortcut("c", modifiers: [.option, .command])
+                .disabled(fileCommands?.copyPath == nil)
+
+                Button("Copy ATProtoDrive Link") {
+                    guard !isTextResponderOrSheet else { return }
+                    fileCommands?.copyLink?()
+                }
+                .keyboardShortcut("c", modifiers: [.shift, .option, .command])
+                .disabled(fileCommands?.copyLink == nil)
+
+                Divider()
+            }
+
             Button("Refresh") {
                 Task {
                     await refreshAction?.perform()

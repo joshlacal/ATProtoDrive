@@ -80,13 +80,30 @@ public enum OmniPaletteActionKind: Equatable, Sendable {
 
 public typealias OmniPaletteActionCompletion = @MainActor () -> Void
 
+public struct OmniLocationGroup: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let symbolName: String
+    public let rows: [DriveSidebarRow]
+
+    public init(id: String, title: String, symbolName: String, rows: [DriveSidebarRow]) {
+        self.id = id
+        self.title = title
+        self.symbolName = symbolName
+        self.rows = rows
+    }
+}
+
 @MainActor
 @Observable
 public final class OmniPaletteModel {
     public var query: String = ""
     public let intent: OmniPaletteIntent
+    public private(set) var activeIntent: OmniPaletteIntent
     public private(set) var highlightedRowID: OmniPaletteRowID?
     public private(set) var detectedIdentifier: ATProtoIdentifierKind?
+    public private(set) var extractedIdentifierNote: String?
+    public private(set) var normalizedIdentifierQuery: String?
     public private(set) var resolutionState: OmniResolutionState = .idle
 
     public var selectedSpaceAccountDID: String = ""
@@ -134,6 +151,7 @@ public final class OmniPaletteModel {
     ) {
         self.navigableRows = rows.filter { $0.section != .utilities }
         self.intent = intent
+        self.activeIntent = intent
         self.resolver = resolver
         self.debounceDuration = debounceDuration
     }
@@ -142,8 +160,129 @@ public final class OmniPaletteModel {
         navigableRows = rows.filter { $0.section != .utilities }
     }
 
+    public func selectIntent(_ nextIntent: OmniPaletteIntent) {
+        activeIntent = nextIntent
+        highlightedRowID = nil
+        footerError = nil
+    }
+
+    /// Normalizes pasted Bluesky profile URLs and non-space `at://` record URIs into
+    /// their repository authority handle or DID while leaving handles, DIDs, and Space URIs intact.
+    nonisolated public static func normalizedIdentifierInput(
+        from rawInput: String
+    ) -> (normalized: String, note: String?) {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else {
+            return (trimmed, nil)
+        }
+
+        // Preserve canonical and legacy Space URIs for direct classification.
+        if trimmed.hasPrefix("at:space") {
+            return (trimmed, nil)
+        }
+        if trimmed.hasPrefix("at://") {
+            let rest = trimmed.dropFirst("at://".count)
+            if let slash = rest.firstIndex(of: "/") {
+                let path = rest[rest.index(after: slash)...]
+                if path == "space" || path.hasPrefix("space/") {
+                    return (trimmed, nil)
+                }
+                let authority = String(rest[..<slash])
+                if !authority.isEmpty {
+                    return (authority, "Repository from AT URI")
+                }
+            } else if !rest.isEmpty {
+                return (String(rest), "Repository from AT URI")
+            }
+            return (trimmed, nil)
+        }
+
+        // Extract profile handle or DID from pasted Bluesky web URLs.
+        let urlCandidate = trimmed.hasPrefix("bsky.app/") ? "https://\(trimmed)" : trimmed
+        if let components = URLComponents(string: urlCandidate),
+           let host = components.host?.lowercased(),
+           host == "bsky.app" || host == "www.bsky.app" {
+            let segments = components.path
+                .split(separator: "/", omittingEmptySubsequences: true)
+                .map(String.init)
+            if segments.count >= 2, segments[0] == "profile" {
+                let authority = segments[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !authority.isEmpty {
+                    return (authority, "Extracted from Bluesky URL")
+                }
+            }
+        }
+
+        return (trimmed, nil)
+    }
+
     public var matchingLocations: [DriveSidebarRow] {
-        DriveSidebarProjection.matching(navigableRows, query: query)
+        let direct = DriveSidebarProjection.matching(navigableRows, query: query)
+        if !direct.isEmpty {
+            return direct
+        }
+        if let normalized = normalizedIdentifierQuery, normalized != query.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return DriveSidebarProjection.matching(navigableRows, query: normalized)
+        }
+        return []
+    }
+
+    public var groupedLocationSections: [OmniLocationGroup] {
+        let matches = matchingLocations
+        guard !matches.isEmpty else { return [] }
+
+        var libraryRows: [DriveSidebarRow] = []
+        var accountOrder: [String] = []
+        var accountRows: [String: [DriveSidebarRow]] = [:]
+        var accountTitles: [String: String] = [:]
+        var recentRows: [DriveSidebarRow] = []
+
+        for row in matches {
+            switch row.section {
+            case .library:
+                libraryRows.append(row)
+            case .account(let did):
+                if accountRows[did] == nil {
+                    accountOrder.append(did)
+                    accountRows[did] = []
+                    accountTitles[did] = row.locationName
+                }
+                accountRows[did, default: []].append(row)
+            case .openedAndRecent:
+                recentRows.append(row)
+            case .utilities:
+                break
+            }
+        }
+
+        var groups: [OmniLocationGroup] = []
+        if !libraryRows.isEmpty {
+            groups.append(OmniLocationGroup(
+                id: "library",
+                title: "On My Mac",
+                symbolName: "laptopcomputer",
+                rows: libraryRows
+            ))
+        }
+        for did in accountOrder {
+            guard let rows = accountRows[did], !rows.isEmpty else { continue }
+            let label = accountTitles[did] ?? did
+            groups.append(OmniLocationGroup(
+                id: "account:\(did)",
+                title: label,
+                symbolName: "person.crop.circle",
+                rows: rows
+            ))
+        }
+        if !recentRows.isEmpty {
+            groups.append(OmniLocationGroup(
+                id: "recent",
+                title: "Recent Repositories",
+                symbolName: "clock.arrow.circlepath",
+                rows: recentRows
+            ))
+        }
+        return groups
     }
 
     public var resolutionActions: [OmniResolutionAction] {
@@ -159,7 +298,7 @@ public final class OmniPaletteModel {
                 handle: handle,
                 resolved: resolvedRepo
             )
-            return intent == .addAccount ? [signInAction, openAction] : [openAction, signInAction]
+            return activeIntent == .addAccount ? [signInAction, openAction] : [openAction, signInAction]
         case .did(let did):
             return [.openPublicRepository(identifier: did, resolved: resolvedRepo)]
         case .spaceURI(let reference):
@@ -170,7 +309,14 @@ public final class OmniPaletteModel {
     }
 
     public var orderedRowIDs: [OmniPaletteRowID] {
-        matchingLocations.map { .location($0.source) } + resolutionActions.map(\.id)
+        let locationIDs = groupedLocationSections.flatMap { group in
+            group.rows.map { OmniPaletteRowID.location($0.source) }
+        }
+        let actionIDs = resolutionActions.map(\.id)
+        if activeIntent != .general {
+            return actionIDs + locationIDs
+        }
+        return locationIDs + actionIDs
     }
 
     public var effectiveHighlightedRowID: OmniPaletteRowID? {
@@ -210,8 +356,13 @@ public final class OmniPaletteModel {
         resolutionTask?.cancel()
         resolutionTask = nil
 
-        guard let kind = ATProtoIdentifierClassification.classify(newQuery) else {
+        let extracted = Self.normalizedIdentifierInput(from: newQuery)
+        normalizedIdentifierQuery = extracted.normalized.isEmpty ? nil : extracted.normalized
+        extractedIdentifierNote = extracted.note
+
+        guard let kind = ATProtoIdentifierClassification.classify(extracted.normalized) else {
             detectedIdentifier = nil
+            extractedIdentifierNote = nil
             resolutionState = .idle
             return
         }
@@ -262,7 +413,8 @@ public final class OmniPaletteModel {
         let ids = orderedRowIDs
         guard !ids.isEmpty else { return }
         let currentIndex = effectiveHighlightedRowID.flatMap { ids.firstIndex(of: $0) } ?? 0
-        let nextIndex = min(max(currentIndex + delta, 0), ids.count - 1)
+        let count = ids.count
+        let nextIndex = ((currentIndex + delta) % count + count) % count
         highlightedRowID = ids[nextIndex]
     }
 

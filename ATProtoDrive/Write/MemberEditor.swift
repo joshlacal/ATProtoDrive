@@ -16,6 +16,7 @@ public struct MemberEditor: View {
     @State private var identifier: String = ""
     @State private var isSubmitting: Bool = false
     @State private var errorMessage: String?
+    @FocusState private var isIdentifierFocused: Bool
 
     public init(
         space: SpaceItem,
@@ -29,67 +30,136 @@ public struct MemberEditor: View {
         self.onMemberAdded = onMemberAdded
     }
 
+    private var trimmedIdentifier: String {
+        identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var detectedKind: ATProtoIdentifierKind? {
+        ATProtoIdentifierClassification.classify(trimmedIdentifier)
+    }
+
+    private var canSubmit: Bool {
+        guard !isSubmitting else { return false }
+        switch detectedKind {
+        case .handle, .did:
+            return true
+        case .spaceURI, .invalidSpaceURI, nil:
+            return false
+        }
+    }
+
+    private var inlineHint: String? {
+        guard !trimmedIdentifier.isEmpty else { return nil }
+        switch detectedKind {
+        case .handle, .did:
+            return nil
+        case .spaceURI, .invalidSpaceURI:
+            return "Enter a member's handle or DID, not a Space URI."
+        case nil:
+            if trimmedIdentifier.contains(where: \.isWhitespace) {
+                return "Handles and DIDs cannot contain spaces."
+            }
+            return "Enter a valid ATProto handle (e.g. alice.bsky.social) or DID (did:plc:…)."
+        }
+    }
+
     public var body: some View {
         VStack(spacing: 0) {
             // Header
-            HStack {
-                Text("Add Member to Space")
-                    .font(.headline)
-                Spacer()
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
+            HStack(spacing: 10) {
+                Image(systemName: "person.badge.plus")
+                    .font(.title3)
+                    .foregroundStyle(DriveTheme.systemAccent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Add Member to Space")
+                        .font(.headline)
+                    Text("\(space.spaceType) / \(space.skey)")
+                        .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
-                        .font(.title3)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close")
+                Spacer()
             }
-            .padding()
+            .padding(.horizontal, 20)
+            .padding(.vertical, 16)
 
-            Divider()
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
 
             Form {
                 Section {
-                    TextField("Member DID or Handle", text: $identifier, prompt: Text("alice.bsky.social or did:plc:..."))
+                    TextField("Member DID or Handle", text: $identifier, prompt: Text("alice.bsky.social or did:plc:…"))
                         .textFieldStyle(.roundedBorder)
+                        .font(.system(.body, design: .monospaced))
                         .autocorrectionDisabled()
+                        .focused($isIdentifierFocused)
+                        .disabled(isSubmitting)
+                        .onChange(of: identifier) { _, _ in
+                            if errorMessage != nil { errorMessage = nil }
+                        }
+                        .onSubmit {
+                            if canSubmit {
+                                Task { await submit() }
+                            }
+                        }
 
-                    Text("Handles will be resolved automatically to their DID using ATProto DID resolution.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    if case .handle(let handle) = detectedKind {
+                        Label("Handle \(handle) — will resolve to DID automatically", systemImage: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(DriveTheme.encryptedGreen)
+                    } else if case .did(let did) = detectedKind {
+                        Label("Valid DID: \(did)", systemImage: "checkmark.circle.fill")
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(DriveTheme.encryptedGreen)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    } else if let inlineHint {
+                        Label(inlineHint, systemImage: "info.circle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Handles will be resolved automatically to their DID using ATProto DID resolution.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 } header: {
                     Text("Member Identifier")
                         .font(.subheadline.bold())
                 } footer: {
-                    Text("Target space: \(space.skey) (\(space.authorityDID))")
-                        .font(.caption2)
+                    Text("Authority: \(space.authorityDID)")
+                        .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
             }
             .formStyle(.grouped)
-            .padding(.horizontal)
 
             if let error = errorMessage {
-                HStack(spacing: 8) {
+                HStack(alignment: .top, spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.red)
+                        .foregroundStyle(DriveTheme.destructiveRed)
                     Text(error)
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(DriveTheme.destructiveRed)
                         .multilineTextAlignment(.leading)
                     Spacer()
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .background(Color.red.opacity(0.1))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .padding(.horizontal)
+                .background(
+                    DriveTheme.destructiveRed.opacity(0.10),
+                    in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
+                )
+                .padding(.horizontal, 20)
+                .padding(.bottom, 8)
             }
 
-            Divider()
-                .padding(.top, 8)
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
 
             // Bottom Actions
             HStack {
@@ -112,12 +182,17 @@ public struct MemberEditor: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isSubmitting || identifier.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canSubmit)
                 .keyboardShortcut(.defaultAction)
             }
-            .padding()
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
         }
-        .frame(minWidth: 420, idealWidth: 460, minHeight: 260, idealHeight: 290)
+        .frame(minWidth: 440, idealWidth: 480, minHeight: 270, idealHeight: 300)
+        .background(DriveTheme.workspaceCanvas)
+        .onAppear {
+            isIdentifierFocused = true
+        }
     }
 
     private func submit() async {
@@ -127,7 +202,7 @@ public struct MemberEditor: View {
 
         do {
             try await model.addMember(
-                identifier: identifier,
+                identifier: trimmedIdentifier,
                 space: space,
                 account: account
             )

@@ -195,6 +195,46 @@ struct DriveSharedPetrelHost: DriveSharedSpaceHost {
     }
 }
 
+// MARK: - Shared Role Badge
+
+/// Distinct semantic role badge for encrypted shared folder collaborators.
+struct DriveSharedRoleBadge: View {
+    let role: DriveSharedRole
+
+    private var title: String {
+        switch role {
+        case .admin: "Owner"
+        case .edit: "Editor"
+        case .view: "Viewer"
+        }
+    }
+
+    private var symbolName: String {
+        switch role {
+        case .admin: "crown.fill"
+        case .edit: "pencil"
+        case .view: "eye"
+        }
+    }
+
+    private var tint: Color {
+        switch role {
+        case .admin: .indigo
+        case .edit: DriveTheme.systemAccent
+        case .view: .secondary
+        }
+    }
+
+    var body: some View {
+        Label(title, systemImage: symbolName)
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.13), in: Capsule())
+    }
+}
+
 // MARK: - Sharing Identity Setup View
 
 /// Enrolls the user's Labyrinth sharing identity (X25519 + ML-KEM-768 + Ed25519) derived from
@@ -206,24 +246,71 @@ struct DriveSharingIdentitySetupView: View {
     @State private var busy = false
     @State private var error: String?
     @State private var publishedIdentity: DriveSharingIdentity?
+    @State private var copiedFingerprint = false
+    @State private var copyResetToken = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Enable Encrypted Folder Sharing", systemImage: "key.radiowaves.forward")
-                .font(.title2.bold())
+            HStack(spacing: 12) {
+                LabyrinthVaultEmblem(
+                    systemImage: "key.radiowaves.forward",
+                    accent: .indigo,
+                    size: 42
+                )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Enable Encrypted Folder Sharing")
+                        .font(.title2.bold())
+                    Text("Labyrinth X25519 + ML-KEM-768 + Ed25519")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
 
             if let identity = publishedIdentity {
-                Label("Sharing identity published", systemImage: "checkmark.circle.fill")
-                    .foregroundStyle(.green)
-                    .font(.headline)
-                Text("Your Labyrinth sharing keys (X25519 + ML-KEM-768 and Ed25519) are derived from your drive key and published at `blue.catbird.drive.sharingKey/self`. All of your Macs share this identity automatically.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                LabeledContent("Key fingerprint") {
-                    Text(String(identity.publicKey.fingerprint.prefix(24)) + "…")
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Sharing identity published", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(DriveTheme.encryptedGreen)
+                        .font(.headline)
+                    Text("Your Labyrinth sharing keys (X25519 + ML-KEM-768 and Ed25519) are derived from your drive key and published at `blue.catbird.drive.sharingKey/self`. All of your Macs share this identity automatically.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Text("Key fingerprint")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(String(identity.publicKey.fingerprint.prefix(24)) + "…")
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                        Button {
+                            guard PasteboardHelper.copyString(identity.publicKey.fingerprint) else { return }
+                            copiedFingerprint = true
+                            copyResetToken += 1
+                        } label: {
+                            Image(systemName: copiedFingerprint ? "checkmark" : "doc.on.doc")
+                                .font(.caption)
+                                .foregroundStyle(copiedFingerprint ? DriveTheme.encryptedGreen : .secondary)
+                        }
+                        .buttonStyle(.borderless)
+                        .help(copiedFingerprint ? "Copied" : "Copy full key fingerprint")
+                        .accessibilityLabel(copiedFingerprint ? "Copied" : "Copy full key fingerprint")
+                        .task(id: copyResetToken) {
+                            guard copyResetToken > 0 else { return }
+                            try? await Task.sleep(for: .seconds(1.8))
+                            if !Task.isCancelled {
+                                copiedFingerprint = false
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(DriveTheme.inputSurface.opacity(0.75), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                    .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
                 }
+
+                Divider()
+
                 HStack {
                     Spacer()
                     Button("Done") {
@@ -233,16 +320,19 @@ struct DriveSharingIdentitySetupView: View {
                             model.dialog = nil
                         }
                     }
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                 }
             } else {
-                Text("Encrypted shared folders use a Labyrinth X25519 + ML-KEM-768 encryption key and an Ed25519 signing key derived from your personal drive key.")
+                Text("Encrypted shared folders use a Labyrinth X25519 + ML-KEM-768 encryption key and an Ed25519 signing key derived from your personal drive key. Private decryption keys never leave your devices.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "globe")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                             .font(.title3)
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Public Visibility Disclosure")
@@ -260,15 +350,21 @@ struct DriveSharingIdentitySetupView: View {
                     .disabled(busy)
                 }
                 .padding(12)
-                .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                .background(DriveTheme.conflictAmber.opacity(0.10), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10)
-                        .strokeBorder(Color.orange.opacity(0.4), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                        .strokeBorder(DriveTheme.conflictAmber.opacity(0.35), lineWidth: 1)
                 )
 
                 if let error {
-                    Text(error).foregroundStyle(.red).font(.callout).textSelection(.enabled)
+                    Text(error)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+
+                Divider()
 
                 HStack {
                     if busy { ProgressView("Publishing sharing key…").controlSize(.small) }
@@ -277,6 +373,7 @@ struct DriveSharingIdentitySetupView: View {
                         .keyboardShortcut(.cancelAction)
                         .disabled(busy)
                     Button("Enable Sharing") { Task { await publish() } }
+                        .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                         .disabled(busy || !acknowledgedPublicRecord || model.account == nil)
                 }
@@ -284,6 +381,7 @@ struct DriveSharingIdentitySetupView: View {
         }
         .padding(22)
         .frame(width: 500)
+        .background(DriveTheme.workspaceCanvas)
         .interactiveDismissDisabled(busy)
     }
 
@@ -339,7 +437,10 @@ struct DriveShareFolderSheet: View {
     @State private var busyMessage: String?
     @State private var error: String?
     @State private var createdAddress: String?
+    @State private var copiedAddress = false
+    @State private var copyResetToken = 0
     @State private var safetyNumberTarget: PendingRecipient?
+    @FocusState private var recipientFieldFocused: Bool
 
     private var editorCount: Int {
         // Owner counts as 1 editor (Admin).
@@ -371,6 +472,7 @@ struct DriveShareFolderSheet: View {
                 }
                 .padding(28)
                 .frame(width: 460)
+                .background(DriveTheme.workspaceCanvas)
             } else if localIdentity == nil {
                 DriveSharingIdentitySetupView(model: model) { identity in
                     localIdentity = identity
@@ -400,114 +502,166 @@ struct DriveShareFolderSheet: View {
 
     private var shareForm: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Share Folder", systemImage: "folder.badge.person.crop")
-                .font(.title2.bold())
+            HStack(spacing: 12) {
+                Image(systemName: "folder.badge.person.crop")
+                    .font(.system(size: 24, weight: .semibold))
+                    .foregroundStyle(DriveTheme.folderCyanGradient)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Share Encrypted Folder")
+                        .font(.title2.bold())
+                    HStack(spacing: 6) {
+                        Text(folder.name)
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                        Text("·")
+                            .foregroundStyle(.tertiary)
+                        Label("Labyrinth E2EE", systemImage: "lock.shield.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(DriveTheme.encryptedGreen)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
 
             if let createdAddress {
-                Label("Encrypted shared folder created", systemImage: "lock.shield.fill")
-                    .foregroundStyle(.green)
-                    .font(.headline)
-                Text("Send this Space address to your collaborators so they can mount “\(folder.name)” inside their My Drive and Finder. The address alone grants no access.")
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Text(createdAddress)
-                    .font(.body.monospaced())
-                    .textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 10) {
+                    Label("Encrypted shared folder created", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(DriveTheme.encryptedGreen)
+                        .font(.headline)
+                    Text("Send this Space address to your collaborators so they can mount “\(folder.name)” inside their My Drive and Finder. The address alone grants no access — only authorized members can unwrap the folder key.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(createdAddress)
+                        .font(.system(.callout, design: .monospaced))
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(DriveTheme.inputSurface, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                        )
+                        .textSelection(.enabled)
+                }
+
+                Divider()
+
                 HStack {
-                    Button("Copy Address") { _ = PasteboardHelper.copyString(createdAddress) }
+                    Button(
+                        copiedAddress ? "Copied Address" : "Copy Address",
+                        systemImage: copiedAddress ? "checkmark" : "doc.on.doc"
+                    ) {
+                        copyAddress(createdAddress)
+                    }
+                    .foregroundStyle(copiedAddress ? DriveTheme.encryptedGreen : .primary)
+                    .task(id: copyResetToken) {
+                        guard copyResetToken > 0 else { return }
+                        try? await Task.sleep(for: .seconds(1.8))
+                        if !Task.isCancelled {
+                            copiedAddress = false
+                        }
+                    }
                     Spacer()
                     Button("Done") { model.dialog = nil }
+                        .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                 }
             } else {
-                HStack(spacing: 8) {
-                    DriveIcon(item: folder, size: 28)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(folder.name).font(.headline).lineLimit(1)
-                        Label("Labyrinth E2EE · Names and contents stay private from all hosts", systemImage: "lock.shield.fill")
-                            .font(.caption)
-                            .foregroundStyle(.green)
-                    }
-                }
-
-                Text("People added to a shared folder can decrypt existing files in the folder via its key chain. Supports up to \(DriveSharedFolder.maxMembers) members and up to \(DriveSharedFolder.maxEditors) editors.")
+                Text("People added to this folder can decrypt its existing files via its key chain. Supports up to \(DriveSharedFolder.maxMembers) members and \(DriveSharedFolder.maxEditors) editors.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
 
                 HStack(spacing: 8) {
-                    TextField("Collaborator handle or DID", text: $recipientInput)
+                    TextField("Collaborator handle or DID (e.g. bob.bsky.social)", text: $recipientInput)
                         .textFieldStyle(.roundedBorder)
+                        .focused($recipientFieldFocused)
                         .disabled(busyMessage != nil)
                         .onSubmit { Task { await addRecipient() } }
                     Picker("Role", selection: $newRecipientRole) {
-                        Text("Can Edit").tag(DriveSharedRole.edit)
-                        Text("Can View").tag(DriveSharedRole.view)
+                        Text("Editor").tag(DriveSharedRole.edit)
+                        Text("Viewer").tag(DriveSharedRole.view)
                     }
                     .labelsHidden()
-                    .frame(width: 110)
+                    .frame(width: 96)
                     .disabled(busyMessage != nil)
                     Button("Add") { Task { await addRecipient() } }
                         .disabled(busyMessage != nil || recipientInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
 
-                if !recipients.isEmpty {
-                    List {
-                        ForEach($recipients) { $recipient in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(recipient.handle).fontWeight(.medium)
-                                        Text(recipient.did).font(.caption.monospaced()).foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                    Picker("Role", selection: $recipient.role) {
-                                        Text("Can Edit").tag(DriveSharedRole.edit)
-                                        Text("Can View").tag(DriveSharedRole.view)
-                                    }
-                                    .labelsHidden()
-                                    .frame(width: 105)
-                                    Button("Safety Number…") {
-                                        safetyNumberTarget = recipient
-                                    }
-                                    .buttonStyle(.link)
-                                    Button(role: .destructive) {
-                                        recipients.removeAll { $0.id == recipient.id }
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                    }
-                                    .buttonStyle(.plain)
-                                    .accessibilityLabel("Remove \(recipient.handle)")
+                if recipients.isEmpty {
+                    VStack(spacing: 6) {
+                        Image(systemName: "person.badge.plus")
+                            .font(.title3)
+                            .foregroundStyle(.tertiary)
+                        Text("Add at least one collaborator above")
+                            .font(.callout.weight(.medium))
+                        Text("Each collaborator must enable Encrypted Folder Sharing on their account first.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 22)
+                    .padding(.horizontal, 16)
+                    .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                            .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                    )
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array($recipients.enumerated()), id: \.element.id) { index, $recipient in
+                                if index > 0 {
+                                    Divider()
                                 }
-                                if recipient.keyChangedWarning {
-                                    HStack(spacing: 8) {
-                                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                                        Text("Sharing key changed since first seen.")
-                                            .font(.caption)
-                                            .foregroundStyle(.orange)
-                                        Spacer()
-                                        Toggle("Confirm new key", isOn: $recipient.confirmedKeyChange)
-                                            .toggleStyle(.checkbox)
-                                            .font(.caption)
-                                    }
-                                }
+                                recipientRow($recipient)
                             }
-                            .padding(.vertical, 4)
                         }
                     }
-                    .frame(height: 170)
+                    .frame(height: min(CGFloat(recipients.count) * 66 + 12, 192))
+                    .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                            .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                    )
 
-                    HStack {
+                    HStack(spacing: 10) {
+                        if let account = model.account {
+                            DriveSharedRoleBadge(role: .admin)
+                            Text("You (\(account.handle))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer()
                         Text("\(totalMemberCount)/\(DriveSharedFolder.maxMembers) members · \(editorCount)/\(DriveSharedFolder.maxEditors) editors")
                             .font(.caption)
-                            .foregroundStyle(editorCount > DriveSharedFolder.maxEditors ? .red : .secondary)
-                        Spacer()
+                            .monospacedDigit()
+                            .foregroundStyle(
+                                (editorCount > DriveSharedFolder.maxEditors || totalMemberCount > DriveSharedFolder.maxMembers)
+                                    ? DriveTheme.destructiveRed
+                                    : .secondary
+                            )
                     }
                 }
 
                 if let error {
-                    Text(error).foregroundStyle(.red).font(.callout).textSelection(.enabled)
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption)
+                            .foregroundStyle(DriveTheme.destructiveRed)
+                            .padding(.top, 2)
+                        Text(error)
+                            .foregroundStyle(DriveTheme.destructiveRed)
+                            .font(.callout)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
+
+                Divider()
 
                 HStack {
                     if let busyMessage { ProgressView(busyMessage).controlSize(.small) }
@@ -516,6 +670,7 @@ struct DriveShareFolderSheet: View {
                         .keyboardShortcut(.cancelAction)
                         .disabled(busyMessage != nil)
                     Button("Create Shared Folder") { Task { await createSharedFolder() } }
+                        .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                         .disabled(!canCreate)
                 }
@@ -523,7 +678,85 @@ struct DriveShareFolderSheet: View {
         }
         .padding(22)
         .frame(width: 560)
+        .background(DriveTheme.workspaceCanvas)
         .interactiveDismissDisabled(busyMessage != nil)
+        .task {
+            await Task.yield()
+            if createdAddress == nil {
+                recipientFieldFocused = true
+            }
+        }
+    }
+
+    private func recipientRow(_ recipient: Binding<PendingRecipient>) -> some View {
+        let value = recipient.wrappedValue
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(value.handle)
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                        DriveSharedRoleBadge(role: value.role)
+                    }
+                    Text(value.did)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 8)
+                Picker("Role", selection: recipient.role) {
+                    Text("Editor").tag(DriveSharedRole.edit)
+                    Text("Viewer").tag(DriveSharedRole.view)
+                }
+                .labelsHidden()
+                .frame(width: 92)
+                .controlSize(.small)
+
+                Button("Safety Number…") {
+                    safetyNumberTarget = value
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+
+                Button(role: .destructive) {
+                    recipients.removeAll { $0.id == value.id }
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Remove \(value.handle) from recipient list")
+                .accessibilityLabel("Remove \(value.handle)")
+            }
+
+            if value.keyChangedWarning {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(DriveTheme.conflictAmber)
+                    Text("Sharing key changed since first seen.")
+                        .font(.caption)
+                        .foregroundStyle(DriveTheme.conflictAmber)
+                    Spacer()
+                    Toggle("Confirm new key", isOn: recipient.confirmedKeyChange)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(DriveTheme.conflictAmber.opacity(0.10), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control))
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+    }
+
+    private func copyAddress(_ address: String) {
+        guard PasteboardHelper.copyString(address) else { return }
+        copiedAddress = true
+        copyResetToken += 1
     }
 
     @MainActor
@@ -549,7 +782,7 @@ struct DriveShareFolderSheet: View {
     @MainActor
     private func addRecipient() async {
         guard let account = model.account, let v3 = model.remoteStorage as? DriveV3Storage else { return }
-        let raw = recipientInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = AccountStore.normalizeHandle(recipientInput)
         guard !raw.isEmpty else { return }
         busyMessage = "Looking up sharing key…"
         error = nil
@@ -633,78 +866,204 @@ struct DriveManageSharedFolderSheet: View {
     let folder: DriveItem
 
     @State private var members: [DriveSharedMember] = []
+    @State private var loadedMemberList: DriveSharedMemberList?
+    @State private var loadedKeysByVersion: [Int: Data] = [:]
+    @State private var activeKeyVersion: Int?
+    @State private var loadedOwnerIdentity: DriveSharingIdentity?
     @State private var removalMode: DriveMemberRemovalMode = .copyBeforeRemoval
     @State private var pendingRemoval: DriveSharedMember?
+    @State private var isLoadingMembers = false
     @State private var busy = false
+    @State private var copiedAddress = false
+    @State private var copyResetToken = 0
+    @State private var statusNotice: String?
     @State private var error: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Manage Shared Folder", systemImage: "person.2")
-                .font(.title2.bold())
+            HStack(spacing: 12) {
+                Image(systemName: "person.2.fill")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(DriveTheme.systemAccent)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Manage Shared Folder")
+                        .font(.title2.bold())
+                    Text(folder.name)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+            }
 
             if let mount = folder.sharedMount {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(folder.name).font(.headline)
+                let displayKeyVersion = activeKeyVersion ?? mount.latestKeyVersion
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        Label(
+                            mount.isEncrypted ? "Labyrinth E2EE · Key v\(displayKeyVersion)" : "Server-readable",
+                            systemImage: mount.isEncrypted ? "lock.shield.fill" : "exclamationmark.triangle.fill"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(mount.isEncrypted ? DriveTheme.encryptedGreen : DriveTheme.conflictAmber)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(
+                            (mount.isEncrypted ? DriveTheme.encryptedGreen : DriveTheme.conflictAmber).opacity(0.13),
+                            in: Capsule()
+                        )
+
+                        DriveSharedRoleBadge(role: mount.role)
+                        Spacer()
+                        Text("\(max(members.count, mount.memberCount)) \(max(members.count, mount.memberCount) == 1 ? "member" : "members")")
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+
                     Text(mount.spaceURI)
-                        .font(.caption.monospaced())
+                        .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
                         .lineLimit(2)
                         .truncationMode(.middle)
-                    Label(
-                        mount.isEncrypted ? "Labyrinth E2EE · Key v\(mount.latestKeyVersion)" : "Server-readable",
-                        systemImage: mount.isEncrypted ? "lock.shield.fill" : "exclamationmark.triangle.fill"
+                }
+                .padding(11)
+                .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                )
+
+                if mount.role == .admin {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Picker("When removing an editor", selection: $removalMode) {
+                            Text("Copy their unique files first (Recommended)").tag(DriveMemberRemovalMode.copyBeforeRemoval)
+                            Text("Remove now (copy afterward if available)").tag(DriveMemberRemovalMode.removeNow)
+                        }
+                        .pickerStyle(.radioGroup)
+                        .disabled(busy)
+
+                        Text("Removing a member rotates to folder key v\(displayKeyVersion + 1) so they cannot decrypt future writes. Removal cannot take back files they already read or saved.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                if isLoadingMembers && members.isEmpty {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading verified member roster…")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 20)
+                } else if members.isEmpty {
+                    VStack(spacing: 4) {
+                        Text("Current membership: \(mount.memberCount) \(mount.memberCount == 1 ? "person" : "people").")
+                            .font(.callout.weight(.medium))
+                        Text("Refresh to inspect the signed folder key roster from your Space.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 18)
+                    .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                    .overlay(RoundedRectangle(cornerRadius: DriveTheme.Radius.card).strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1))
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(members.enumerated()), id: \.element.id) { index, member in
+                                if index > 0 {
+                                    Divider()
+                                }
+                                HStack(spacing: 10) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        HStack(spacing: 6) {
+                                            Text(member.handle ?? member.did)
+                                                .font(.callout.weight(.medium))
+                                                .lineLimit(1)
+                                            DriveSharedRoleBadge(role: member.role)
+                                        }
+                                        if member.handle != nil {
+                                            Text(member.did)
+                                                .font(.system(.caption, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.middle)
+                                                .textSelection(.enabled)
+                                        }
+                                    }
+                                    Spacer(minLength: 8)
+                                    if member.role != .admin && mount.role == .admin {
+                                        Button("Remove…", role: .destructive) {
+                                            pendingRemoval = member
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.small)
+                                        .disabled(busy)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 9)
+                            }
+                        }
+                    }
+                    .frame(height: min(CGFloat(members.count) * 56 + 8, 184))
+                    .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                            .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
                     )
-                    .font(.caption)
-                    .foregroundStyle(mount.isEncrypted ? .green : .orange)
+                }
+
+                if let statusNotice {
+                    Label(statusNotice, systemImage: "checkmark.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(DriveTheme.encryptedGreen)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if let error {
+                    Text(error)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .font(.callout)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Divider()
 
-                Picker("When removing an editor", selection: $removalMode) {
-                    Text("Copy their unique files first (Recommended)").tag(DriveMemberRemovalMode.copyBeforeRemoval)
-                    Text("Remove now (copy afterward if available)").tag(DriveMemberRemovalMode.removeNow)
-                }
-                .pickerStyle(.radioGroup)
-
-                Text("Removing a member rotates to folder key v\(mount.latestKeyVersion + 1) so they cannot decrypt future writes. Removal cannot take back files they already read or saved.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if members.isEmpty {
-                    Text("Current membership: \(mount.memberCount) \(mount.memberCount == 1 ? "person" : "people").")
-                        .foregroundStyle(.secondary)
-                } else {
-                    List(members) { member in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(member.handle ?? member.did).fontWeight(.medium)
-                                Text(member.role.label).font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if member.role != .admin && mount.role == .admin {
-                                Button("Remove…", role: .destructive) {
-                                    pendingRemoval = member
-                                }
-                                .buttonStyle(.bordered)
-                                .disabled(busy)
-                            }
+                HStack(spacing: 8) {
+                    Button(
+                        copiedAddress ? "Copied" : "Copy Address",
+                        systemImage: copiedAddress ? "checkmark" : "doc.on.doc"
+                    ) {
+                        guard PasteboardHelper.copyString(mount.spaceURI) else { return }
+                        copiedAddress = true
+                        copyResetToken += 1
+                    }
+                    .foregroundStyle(copiedAddress ? DriveTheme.encryptedGreen : .primary)
+                    .task(id: copyResetToken) {
+                        guard copyResetToken > 0 else { return }
+                        try? await Task.sleep(for: .seconds(1.8))
+                        if !Task.isCancelled {
+                            copiedAddress = false
                         }
                     }
-                    .frame(height: 160)
-                }
 
-                if let error {
-                    Text(error).foregroundStyle(.red).font(.callout).textSelection(.enabled)
-                }
+                    Button("Refresh", systemImage: "arrow.clockwise") {
+                        Task { await loadMembership(for: mount) }
+                    }
+                    .disabled(busy || isLoadingMembers)
 
-                HStack {
-                    Button("Copy Address") { _ = PasteboardHelper.copyString(mount.spaceURI) }
-                    if busy { ProgressView().controlSize(.small) }
+                    if busy { ProgressView("Rotating key…").controlSize(.small) }
                     Spacer()
                     Button("Done") { model.dialog = nil }
+                        .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                         .disabled(busy)
                 }
@@ -713,24 +1072,234 @@ struct DriveManageSharedFolderSheet: View {
                     .foregroundStyle(.secondary)
                 HStack {
                     Spacer()
-                    Button("Done") { model.dialog = nil }.keyboardShortcut(.defaultAction)
+                    Button("Done") { model.dialog = nil }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
                 }
             }
         }
         .padding(22)
-        .frame(width: 520)
+        .frame(width: 540)
+        .background(DriveTheme.workspaceCanvas)
+        .interactiveDismissDisabled(busy)
+        .task {
+            if let mount = folder.sharedMount {
+                await loadMembership(for: mount)
+            }
+        }
         .alert(
             "Remove member from “\(folder.name)”?",
             isPresented: Binding(get: { pendingRemoval != nil }, set: { if !$0 { pendingRemoval = nil } }),
             presenting: pendingRemoval
         ) { member in
             Button("Remove & Rotate Key", role: .destructive) {
-                members.removeAll { $0.did == member.did }
                 pendingRemoval = nil
+                if let mount = folder.sharedMount {
+                    Task { await removeMember(member, mount: mount) }
+                }
             }
             Button("Cancel", role: .cancel) {}
         } message: { member in
             Text("ATProtoDrive will \(removalMode == .copyBeforeRemoval ? "copy unique blobs from \(member.handle ?? member.did) to your account first, " : "")rotate the folder key, sign the updated member list, and revoke their Space permissions.")
+        }
+    }
+
+    @MainActor
+    private func loadMembership(for mount: DriveSharedMount) async {
+        guard let account = model.account, let v3 = model.remoteStorage as? DriveV3Storage else {
+            return
+        }
+        isLoadingMembers = true
+        error = nil
+        defer { isLoadingMembers = false }
+        do {
+            let space = try SpaceRef(uriString: mount.spaceURI)
+            let host = DriveSharedPetrelHost(account: account)
+            let service = DriveSharedFolderService(host: host)
+            let keys = try await v3.store.keys()
+            let identity = try keys.sharingIdentity()
+            let ownerPublicKey: DriveSharingPublicKey
+            if mount.ownerDID == account.id {
+                ownerPublicKey = identity.publicKey
+            } else if let fetched = try await service.fetchSharingKey(for: mount.ownerDID) {
+                ownerPublicKey = fetched
+            } else {
+                throw DriveError.notConfigured
+            }
+            let listed = try await host.listRecords(in: space, repo: mount.ownerDID, kind: .folderKey)
+            var records: [Int: DriveFolderKeyRecord] = [:]
+            for entry in listed {
+                guard let raw = entry.record else { continue }
+                let (parsed, _) = try DriveFolderKeyRecord.fromRecord(raw, key: entry.key)
+                records[parsed.keyVersion] = parsed
+            }
+            let chain = try DriveFolderKeyRecord.unwrapKeyChain(
+                records: records,
+                for: account.id,
+                identity: identity,
+                ownerPublicKey: ownerPublicKey,
+                spaceURI: space.uriString()
+            )
+            loadedKeysByVersion = chain.keysByVersion
+            loadedMemberList = chain.latestMemberList
+            activeKeyVersion = chain.latestVersion
+            loadedOwnerIdentity = identity
+            members = chain.latestMemberList.members
+        } catch is CancellationError {
+            return
+        } catch DriveError.vaultLocked {
+            model.handleVaultLocked()
+        } catch {
+            self.error = DriveBrowser.describe(error)
+        }
+    }
+
+    @MainActor
+    private func removeMember(_ member: DriveSharedMember, mount: DriveSharedMount) async {
+        guard let account = model.account,
+              mount.role == .admin,
+              mount.ownerDID == account.id,
+              let currentMemberList = loadedMemberList,
+              let currentVersion = activeKeyVersion,
+              let currentFolderKey = loadedKeysByVersion[currentVersion],
+              let ownerIdentity = loadedOwnerIdentity
+        else {
+            error = "Refresh membership while unlocked as the folder owner before removing a collaborator."
+            return
+        }
+
+        busy = true
+        error = nil
+        statusNotice = nil
+        defer { busy = false }
+
+        do {
+            let space = try SpaceRef(uriString: mount.spaceURI)
+            let host = DriveSharedPetrelHost(account: account)
+            let service = DriveSharedFolderService(host: host)
+
+            var recipientKeys: [String: DriveSharingPublicKey] = [account.id: ownerIdentity.publicKey]
+            for remaining in currentMemberList.members where remaining.did != member.did && remaining.did != account.id {
+                guard let pubKey = try await service.fetchSharingKey(for: remaining.did) else {
+                    throw DriveError.recipientSharingNotEnabled(did: remaining.handle ?? remaining.did)
+                }
+                recipientKeys[remaining.did] = pubKey
+            }
+
+            let orderedKeys = try loadedKeysByVersion
+                .sorted { $0.key > $1.key }
+                .map { try DriveV3Keys(drive: $0.value, space: space.uriString()) }
+
+            var removedLastHead: Int?
+            var removedItems: [DriveV3Item] = []
+            var removedContents: [UUID: [DriveV3Content]] = [:]
+            var ownerBlobCIDs: Set<String> = []
+
+            if member.role.canWrite {
+                let headRecords = try await host.listRecords(in: space, repo: member.did, kind: .head)
+                for listed in headRecords {
+                    guard let raw = listed.record else { continue }
+                    for keySet in orderedKeys {
+                        if let head = try? DriveV3Codec.head(raw, key: listed.key, keySet) {
+                            removedLastHead = max(removedLastHead ?? 0, head.sequence)
+                            break
+                        }
+                    }
+                }
+
+                let itemRecords = try await host.listRecords(in: space, repo: member.did, kind: .item)
+                for listed in itemRecords {
+                    guard let raw = listed.record else { continue }
+                    for keySet in orderedKeys {
+                        if let (entry, _) = try? DriveV3Codec.entry(raw, key: listed.key, keySet),
+                           case .item(let item) = entry {
+                            removedItems.append(item)
+                            break
+                        }
+                    }
+                }
+
+                let memberContentRecords = try await host.listRecords(in: space, repo: member.did, kind: .content)
+                let memberContentByKey = Dictionary(
+                    memberContentRecords.compactMap { entry in
+                        entry.record.map { (entry.key, $0) }
+                    },
+                    uniquingKeysWith: { _, latest in latest }
+                )
+                for item in removedItems {
+                    for version in item.versions {
+                        var opened: [DriveV3Content] = []
+                        for ref in version.content {
+                            guard let raw = memberContentByKey[ref.key] else { continue }
+                            for keySet in orderedKeys {
+                                if let content = try? DriveV3Codec.content(raw, ref: ref, keySet) {
+                                    opened.append(content)
+                                    break
+                                }
+                            }
+                        }
+                        if !opened.isEmpty {
+                            removedContents[version.id] = opened
+                        }
+                    }
+                }
+
+                if removalMode == .copyBeforeRemoval {
+                    let ownerContentRecords = try await host.listRecords(in: space, repo: account.id, kind: .content)
+                    for listed in ownerContentRecords {
+                        guard let raw = listed.record,
+                              case .object(let fields) = try? raw.toData(),
+                              case .array(let blobs) = fields["blobs"] else { continue }
+                        for blob in blobs {
+                            if case .object(let dict) = blob {
+                                if case .link(let refLink) = dict["ref"] {
+                                    ownerBlobCIDs.insert(refLink.cid.string)
+                                } else if case .object(let refObj) = dict["ref"],
+                                          let cid = refObj["$link"]?.stringValue {
+                                    ownerBlobCIDs.insert(cid)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let result = try await service.removeMember(
+                did: member.did,
+                from: space,
+                ownerDID: account.id,
+                ownerIdentity: ownerIdentity,
+                currentKeyVersion: currentVersion,
+                currentFolderKey: currentFolderKey,
+                currentMemberList: currentMemberList,
+                recipientKeys: recipientKeys,
+                removedEditorLastHead: removedLastHead,
+                removedEditorItems: removedItems,
+                removedEditorContents: removedContents,
+                ownerExistingBlobCIDs: ownerBlobCIDs,
+                mode: removalMode
+            )
+
+            loadedKeysByVersion[result.newKeyVersion] = result.newFolderKey
+            activeKeyVersion = result.newKeyVersion
+            let opened = try result.newFolderKeyRecord.openWithFolderKey(result.newFolderKey, spaceURI: space.uriString())
+            loadedMemberList = opened.memberList
+            members = opened.memberList.members
+
+            let label = member.handle ?? member.did
+            if !result.atRiskItemNames.isEmpty {
+                statusNotice = "Removed \(label) and rotated to key v\(result.newKeyVersion). Files still needing copies: \(result.atRiskItemNames.joined(separator: ", "))."
+            } else if !result.copiedBlobCIDs.isEmpty {
+                statusNotice = "Copied \(result.copiedBlobCIDs.count) unique blob\(result.copiedBlobCIDs.count == 1 ? "" : "s"), removed \(label), and rotated to key v\(result.newKeyVersion)."
+            } else {
+                statusNotice = "Removed \(label) and rotated folder key to v\(result.newKeyVersion)."
+            }
+        } catch is CancellationError {
+            return
+        } catch DriveError.vaultLocked {
+            model.handleVaultLocked()
+        } catch {
+            self.error = DriveBrowser.describe(error)
         }
     }
 }
@@ -746,6 +1315,10 @@ struct DriveSafetyNumberSheet: View {
     let remoteKey: DriveSharingPublicKey
     let onConfirmVerified: () -> Void
 
+    @Environment(\.dismiss) private var dismiss
+    @State private var copiedSafetyNumber = false
+    @State private var copyResetToken = 0
+
     private var safetyNumber: DriveSafetyNumber {
         DriveSafetyNumber.compute(
             localDID: localDID,
@@ -757,36 +1330,87 @@ struct DriveSafetyNumberSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Verify Safety Number", systemImage: "checkmark.shield")
-                .font(.title2.bold())
+            HStack(spacing: 12) {
+                LabyrinthVaultEmblem(
+                    systemImage: "checkmark.shield.fill",
+                    accent: .indigo,
+                    size: 42
+                )
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Verify Safety Number")
+                        .font(.title2.bold())
+                    Text(remoteHandle ?? remoteDID)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 0)
+            }
 
             Text("Compare these 60 digits with \(remoteHandle ?? remoteDID) over a separate channel (such as in person or a phone call). If every digit matches, neither hosting server substituted a sharing key.")
+                .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
 
-            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 10) {
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
                 ForEach(Array(safetyNumber.groups.enumerated()), id: \.offset) { _, group in
                     Text(group)
-                        .font(.title3.monospaced())
-                        .padding(.vertical, 6)
+                        .font(.system(.title3, design: .monospaced).weight(.medium))
+                        .monospacedDigit()
+                        .padding(.vertical, 7)
                         .frame(maxWidth: .infinity)
-                        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+                        .background(DriveTheme.inputSurface.opacity(0.9), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                        )
                 }
             }
+            .padding(10)
+            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+            .overlay(
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                    .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+            )
             .textSelection(.enabled)
 
-            HStack {
-                Button("Copy Safety Number") {
-                    _ = PasteboardHelper.copyString(safetyNumber.formatted)
+            Divider()
+
+            HStack(spacing: 8) {
+                Button(
+                    copiedSafetyNumber ? "Copied" : "Copy Safety Number",
+                    systemImage: copiedSafetyNumber ? "checkmark" : "doc.on.doc"
+                ) {
+                    guard PasteboardHelper.copyString(safetyNumber.formatted) else { return }
+                    copiedSafetyNumber = true
+                    copyResetToken += 1
                 }
+                .foregroundStyle(copiedSafetyNumber ? DriveTheme.encryptedGreen : .primary)
+                .task(id: copyResetToken) {
+                    guard copyResetToken > 0 else { return }
+                    try? await Task.sleep(for: .seconds(1.8))
+                    if !Task.isCancelled {
+                        copiedSafetyNumber = false
+                    }
+                }
+
                 Spacer()
+
+                Button("Close") {
+                    dismiss()
+                }
+                .keyboardShortcut(.cancelAction)
+
                 Button("Mark as Verified") {
                     onConfirmVerified()
                 }
+                .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
             }
         }
         .padding(22)
-        .frame(width: 480)
+        .frame(width: 490)
+        .background(DriveTheme.workspaceCanvas)
     }
 }

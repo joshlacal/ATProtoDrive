@@ -143,28 +143,34 @@ public struct SpacePolicyEditorSheet: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            HStack {
+            HStack(spacing: 10) {
+                Image(systemName: postureIndicator.symbol)
+                    .font(.title3)
+                    .foregroundStyle(postureIndicator.tint)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Edit Space Policy")
                         .font(.headline)
                     Text("\(space.spaceType) / \(space.skey)")
-                        .font(.caption)
+                        .font(.system(.caption, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 Spacer()
-                Button {
-                    dismiss()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                        .font(.title3)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Close")
+                Label(postureIndicator.title, systemImage: postureIndicator.symbol)
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(postureIndicator.tint)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(postureIndicator.tint.opacity(0.14), in: Capsule())
             }
-            .padding()
+            .padding(.horizontal, 20)
+            .padding(.vertical, 16)
 
-            Divider()
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
 
             Form {
                 if let managingApp = managedSpaceApp {
@@ -209,7 +215,7 @@ public struct SpacePolicyEditorSheet: View {
                         .font(.subheadline.bold())
                 } footer: {
                     Text("Space policies control server-enforced read and write permissions for authority \(space.authorityDID).")
-                        .font(.caption2)
+                        .font(.system(.caption2, design: .monospaced))
                         .foregroundStyle(.secondary)
                 }
 
@@ -250,11 +256,11 @@ public struct SpacePolicyEditorSheet: View {
                             .scrollContentBackground(.hidden)
                             .padding(6)
                             .background(editorBackgroundColor)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .clipShape(RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 6)
+                                RoundedRectangle(cornerRadius: DriveTheme.Radius.control, style: .continuous)
                                     .stroke(
-                                        invalidAllowedAppURI != nil ? Color.red.opacity(0.75) : Color.secondary.opacity(0.25),
+                                        invalidAllowedAppURI != nil ? DriveTheme.destructiveRed.opacity(0.75) : DriveTheme.hairlineDivider,
                                         lineWidth: 1
                                     )
                             )
@@ -263,16 +269,25 @@ public struct SpacePolicyEditorSheet: View {
                         if let invalidURI = invalidAllowedAppURI {
                             Label("Invalid URI: \(invalidURI)", systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption)
-                                .foregroundStyle(.red)
+                                .foregroundStyle(DriveTheme.destructiveRed)
                         }
 
                         if omitsATProtoDriveClient {
-                            HStack(alignment: .top, spacing: 6) {
+                            HStack(alignment: .top, spacing: 8) {
                                 Image(systemName: "info.circle.fill")
-                                    .foregroundStyle(.orange)
+                                    .foregroundStyle(DriveTheme.conflictAmber)
                                 Text("ATProtoDrive's OAuth client ID is not in Allowed Apps; reading writers via Space credentials from this app may be restricted.")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
+                                Spacer(minLength: 4)
+                                Button("Add ATProtoDrive") {
+                                    let existing = allowedAppsText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    allowedAppsText = existing.isEmpty
+                                        ? AccountStore.cabClientId
+                                        : "\(existing)\n\(AccountStore.cabClientId)"
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
                             }
                         }
                     } header: {
@@ -305,7 +320,10 @@ public struct SpacePolicyEditorSheet: View {
                 .padding(.bottom, 8)
             }
 
-            Divider()
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
 
             HStack {
                 Button("Cancel", role: .cancel) {
@@ -330,9 +348,28 @@ public struct SpacePolicyEditorSheet: View {
                 .disabled(!canSave)
                 .keyboardShortcut(.defaultAction)
             }
-            .padding()
+            .padding(.horizontal, 20)
+            .padding(.vertical, 14)
         }
         .frame(minWidth: 480, idealWidth: 540, minHeight: 460, idealHeight: 560)
+        .background(DriveTheme.workspaceCanvas)
+    }
+
+    private var postureIndicator: (title: String, symbol: String, tint: Color) {
+        switch policyKind {
+        case .personal:
+            return ("Private · Owner Only", "lock.fill", .indigo)
+        case .memberList:
+            if publicRead && publicWrite {
+                return ("Public Read & Write", "globe", DriveTheme.conflictAmber)
+            } else if publicRead {
+                return ("Public Read", "eye", DriveTheme.conflictAmber)
+            } else if publicWrite {
+                return ("Public Write", "pencil", DriveTheme.conflictAmber)
+            } else {
+                return ("Member List", "person.2.fill", DriveTheme.systemAccent)
+            }
+        }
     }
 
     private var editorBackgroundColor: Color {
