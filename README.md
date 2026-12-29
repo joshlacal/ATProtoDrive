@@ -32,7 +32,7 @@ See the [v1 plan index](docs/superpowers/plans/2026-08-23-atprotodrive-v1.md) an
 - **macOS 15.0+** (Sequoia)
 - Xcode with a Swift toolchain that supports the `swift-tools-version` in each sibling’s `Package.swift`.
 - Put `Petrel`, `Swan`, `labyrinth` and `catbird-atproto` beside `ATProtoDrive`. Xcode resolves the first two Swift packages locally. The Rust bridge uses `../labyrinth` and its sibling path dependencies in `Petrel/rust` and `catbird-atproto/atproto-spaces`.
-- Rust and Cargo supporting edition 2024 and Rust 1.88 or newer. Install the macOS targets needed by Xcode. For a universal build use `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Xcode runs [the bridge build](script/build_labyrinth.sh) with the checked-in Cargo lockfile.
+- Rust and Cargo supporting edition 2024 and Rust 1.89 or newer. Install the macOS targets needed by Xcode. For a universal build use `rustup target add aarch64-apple-darwin x86_64-apple-darwin`. Xcode runs [the bridge build](script/build_labyrinth.sh) with the checked-in Cargo lockfile.
 
 ---
 
