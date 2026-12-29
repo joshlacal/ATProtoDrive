@@ -213,7 +213,9 @@ struct DriveCompactFileRail<ContextMenuContent: View>: View {
                 return .handled
             }
             .onKeyPress(.space) {
-                guard let selected = model.selected, !selected.isFolder, model.query.section != .trash else { return .ignored }
+                guard let selected = model.selected, model.query.section != .trash else { return .ignored }
+                guard (!selected.isFolder && selected.fileExtension == DriveArchive.fileExtension)
+                    || model.canQuickLook(selected) else { return .ignored }
                 onSpace(selected)
                 return .handled
             }

@@ -721,6 +721,76 @@ struct DriveArchiveTests {
         #expect(weakSession == nil)
     }
 
+    @Test func copyFeedbackCountdownTracksElapsedSecondsAndClearsOnExpiry() {
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+        var feedback = DriveCodeCopyFeedback()
+        #expect(feedback.remainingSeconds(at: t0) == nil)
+
+        feedback.record(42, at: t0)
+        #expect(feedback.remainingSeconds(at: t0) == 60)
+        #expect(feedback.remainingSeconds(at: t0.addingTimeInterval(17.8)) == 43)
+        #expect(feedback.remainingSeconds(at: t0.addingTimeInterval(120)) == 0)
+
+        feedback.refresh(observing: 42, current: 43)
+        #expect(feedback.remainingSeconds(at: t0.addingTimeInterval(20)) == nil)
+        #expect(feedback.hasCopied)
+    }
+
+    @Test func archiveTreeSelectionSummaryAndConflictsOnlyFilterAreAccurate() async throws {
+        let archiveDir = try DriveTestDirectory()
+        let localDir = try DriveTestDirectory()
+        defer { archiveDir.cleanUp(); localDir.cleanUp() }
+
+        var archiveCat = DriveCatalog()
+        let folder = try archiveCat.createFolder(named: "Docs", parent: nil)
+        let s1 = try await DriveFiles.text(String(repeating: "a", count: 120), named: "Guide.txt", parent: folder, catalog: archiveCat, storage: archiveDir.disk)
+        let guideID = try #require(s1.selection.first)
+        let s2 = try await DriveFiles.text(String(repeating: "b", count: 80), named: "Notes.txt", parent: folder, catalog: s1.catalog, storage: archiveDir.disk)
+        let notesID = try #require(s2.selection.first)
+        let s3 = try await DriveFiles.text(String(repeating: "c", count: 50), named: "Old.txt", parent: nil, catalog: s2.catalog, storage: archiveDir.disk)
+        let oldID = try #require(s3.selection.first)
+        var finalArchive = s3.catalog
+        try finalArchive.trash([oldID])
+
+        // Local copy has a newer Notes.txt to trigger a collision
+        var localCat = DriveCatalog()
+        let localFolder = try localCat.createFolder(named: "Docs", parent: nil)
+        try await Task.sleep(nanoseconds: 20_000_000)
+        let localSaved = try await DriveFiles.text("newer local notes", named: "Notes.txt", parent: localFolder, catalog: localCat, storage: localDir.disk)
+
+        let tree = DriveArchiveTree.build(archive: finalArchive, local: localSaved.catalog)
+
+        // Full archive summary (empty selection)
+        let full = tree.selectionSummary(for: [], in: finalArchive)
+        #expect(full.isFullArchive)
+        #expect(full.fileCount == 3)
+        #expect(full.folderCount == 1)
+        #expect(full.trashedCount == 1)
+        #expect(full.totalBytes == 250)
+        #expect(full.canExtractToFinder)
+
+        // Selecting a folder cascades its child files into byte total
+        let folderOnly = tree.selectionSummary(for: [folder], in: finalArchive)
+        #expect(!folderOnly.isFullArchive)
+        #expect(folderOnly.fileCount == 2)
+        #expect(folderOnly.folderCount == 1)
+        #expect(folderOnly.trashedCount == 0)
+        #expect(folderOnly.totalBytes == 200)
+        #expect(folderOnly.canExtractToFinder)
+
+        // Selecting a trashed item disables Save to Finder while reporting exact trashed count
+        let withTrash = tree.selectionSummary(for: [guideID, oldID], in: finalArchive)
+        #expect(withTrash.fileCount == 2)
+        #expect(withTrash.trashedCount == 1)
+        #expect(withTrash.totalBytes == 170)
+        #expect(!withTrash.canExtractToFinder)
+
+        // conflictsOnly keeps only the ancestor folder and conflicting Notes.txt
+        let conflictRows = tree.flattenedRows(section: .files, expanded: [], filter: "", conflictsOnly: true)
+        #expect(conflictRows.map(\.id) == [folder, notesID])
+        #expect(conflictRows.first?.isExpanded == true)
+    }
+
     @Test func deeplyNestedArchiveTreeMatchesPathsCollisionsFilteringAndSelection() async throws {
         let archiveDir = try DriveTestDirectory()
         let localDir = try DriveTestDirectory()
@@ -796,7 +866,8 @@ struct DriveArchiveTests {
         // Filtered rows auto-expand every ancestor in pre-order.
         let filteredFiles = tree.flattenedRows(section: .files, expanded: [], filter: "DeepMatch")
         #expect(filteredFiles.map(\.id) == [rootFolder, level1, level2, level3, deepMatchID])
-        #expect(filteredFiles.dropLast().allSatisfy(\.isExpanded))
+        let allAncestorsExpanded = filteredFiles.dropLast().allSatisfy(\.isExpanded)
+        #expect(allAncestorsExpanded)
         #expect(filteredFiles.last?.isExpanded == false)
 
         let filteredTrash = tree.flattenedRows(section: .trash, expanded: [], filter: "ArchivedOld")
@@ -905,98 +976,38 @@ struct DriveArchiveTests {
         #expect(state.selectionState(for: twoID) == .all)
         #expect(state.selectionState(for: rootFolder) == .partial)
 
-        // Search and expansion changes DO re-flatten rows.
+        // Search, conflictsOnly, resetFilters, and expansion changes DO re-flatten rows cleanly.
         state.search = "Three"
         #expect(state.flattenCount == baselineFlattens + 1)
         #expect(state.filesRows.map(\.id) == [rootFolder, subB, threeID])
         #expect(state.trashRows.isEmpty)
+        #expect(state.allVisibleRows.map(\.id) == [rootFolder, subB, threeID])
 
         // Identical search assignment is a no-op.
         state.search = "Three"
         #expect(state.flattenCount == baselineFlattens + 1)
 
-        state.search = ""
+        // conflictsOnly hides non-conflicting files and trash, and resetFilters batches into 1 flatten.
+        state.conflictsOnly = true
         #expect(state.flattenCount == baselineFlattens + 2)
+        #expect(!state.hasMatches)
+
+        state.resetFilters()
+        #expect(state.flattenCount == baselineFlattens + 3)
+        #expect(!state.conflictsOnly)
+        #expect(state.search.isEmpty)
+        #expect(state.hasMatches)
 
         state.toggleExpanded(rootFolder)
-        #expect(state.flattenCount == baselineFlattens + 3)
+        #expect(state.flattenCount == baselineFlattens + 4)
         #expect(state.filesRows.map(\.id) == [rootFolder])
 
         state.reset()
         #expect(state.archiveTree == nil)
         #expect(state.filesRows.isEmpty)
         #expect(state.trashRows.isEmpty)
+        #expect(state.allVisibleRows.isEmpty)
         #expect(state.selection.isEmpty)
-    }
-
-    @Test func copyFeedbackCountdownTracksElapsedSecondsAndClearsOnExpiry() {
-        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
-        var feedback = DriveCodeCopyFeedback()
-        #expect(feedback.remainingSeconds(at: t0) == nil)
-
-        feedback.record(42, at: t0)
-        #expect(feedback.remainingSeconds(at: t0) == 60)
-        #expect(feedback.remainingSeconds(at: t0.addingTimeInterval(17.8)) == 43)
-        #expect(feedback.remainingSeconds(at: t0.addingTimeInterval(120)) == 0)
-
-        feedback.refresh(observing: 42, current: 43)
-        #expect(feedback.remainingSeconds(at: t0.addingTimeInterval(20)) == nil)
-        #expect(feedback.hasCopied)
-    }
-
-    @Test func archiveTreeSelectionSummaryAndConflictsOnlyFilterAreAccurate() async throws {
-        let archiveDir = try DriveTestDirectory()
-        let localDir = try DriveTestDirectory()
-        defer { archiveDir.cleanUp(); localDir.cleanUp() }
-
-        var archiveCat = DriveCatalog()
-        let folder = try archiveCat.createFolder(named: "Docs", parent: nil)
-        let s1 = try await DriveFiles.text(String(repeating: "a", count: 120), named: "Guide.txt", parent: folder, catalog: archiveCat, storage: archiveDir.disk)
-        let guideID = try #require(s1.selection.first)
-        let s2 = try await DriveFiles.text(String(repeating: "b", count: 80), named: "Notes.txt", parent: folder, catalog: s1.catalog, storage: archiveDir.disk)
-        let notesID = try #require(s2.selection.first)
-        let s3 = try await DriveFiles.text(String(repeating: "c", count: 50), named: "Old.txt", parent: nil, catalog: s2.catalog, storage: archiveDir.disk)
-        let oldID = try #require(s3.selection.first)
-        var finalArchive = s3.catalog
-        try finalArchive.trash([oldID])
-
-        // Local copy has a newer Notes.txt to trigger a collision
-        var localCat = DriveCatalog()
-        let localFolder = try localCat.createFolder(named: "Docs", parent: nil)
-        try await Task.sleep(nanoseconds: 20_000_000)
-        let localSaved = try await DriveFiles.text("newer local notes", named: "Notes.txt", parent: localFolder, catalog: localCat, storage: localDir.disk)
-
-        let tree = DriveArchiveTree.build(archive: finalArchive, local: localSaved.catalog)
-
-        // Full archive summary (empty selection)
-        let full = tree.selectionSummary(for: [], in: finalArchive)
-        #expect(full.isFullArchive)
-        #expect(full.fileCount == 3)
-        #expect(full.folderCount == 1)
-        #expect(full.trashedCount == 1)
-        #expect(full.totalBytes == 250)
-        #expect(full.canExtractToFinder)
-
-        // Selecting a folder cascades its child files into byte total
-        let folderOnly = tree.selectionSummary(for: [folder], in: finalArchive)
-        #expect(!folderOnly.isFullArchive)
-        #expect(folderOnly.fileCount == 2)
-        #expect(folderOnly.folderCount == 1)
-        #expect(folderOnly.trashedCount == 0)
-        #expect(folderOnly.totalBytes == 200)
-        #expect(folderOnly.canExtractToFinder)
-
-        // Selecting a trashed item disables Save to Finder while reporting exact trashed count
-        let withTrash = tree.selectionSummary(for: [guideID, oldID], in: finalArchive)
-        #expect(withTrash.fileCount == 2)
-        #expect(withTrash.trashedCount == 1)
-        #expect(withTrash.totalBytes == 170)
-        #expect(!withTrash.canExtractToFinder)
-
-        // conflictsOnly keeps only the ancestor folder and conflicting Notes.txt
-        let conflictRows = tree.flattenedRows(section: .files, expanded: [], filter: "", conflictsOnly: true)
-        #expect(conflictRows.map(\.id) == [folder, notesID])
-        #expect(conflictRows.first?.isExpanded == true)
     }
 
     @Test("Backups, Archive Sheet, Snapshot Diff, Activity, and Private App State render cleanly in Dark and Light appearances")
