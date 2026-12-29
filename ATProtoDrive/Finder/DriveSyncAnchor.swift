@@ -65,12 +65,13 @@ actor DriveDomainStateStore {
         var hiddenTrashVersion: Int = 0
         var stateVersion: Int = 1
         var conflictItemIDs: Set<UUID> = []
+        var catalogLevelConflict: Bool = false
         var clientIDEntries: [ClientIDEntry] = []
 
         init() {}
 
         private enum CodingKeys: String, CodingKey {
-            case schema, snapshots, finderHiddenTrash, hiddenTrashVersion, stateVersion, conflictItemIDs, clientIDEntries
+            case schema, snapshots, finderHiddenTrash, hiddenTrashVersion, stateVersion, conflictItemIDs, catalogLevelConflict, clientIDEntries
         }
 
         init(from decoder: Decoder) throws {
@@ -81,6 +82,7 @@ actor DriveDomainStateStore {
             self.hiddenTrashVersion = try container.decodeIfPresent(Int.self, forKey: .hiddenTrashVersion) ?? 0
             self.stateVersion = try container.decodeIfPresent(Int.self, forKey: .stateVersion) ?? 1
             self.conflictItemIDs = try container.decodeIfPresent(Set<UUID>.self, forKey: .conflictItemIDs) ?? []
+            self.catalogLevelConflict = try container.decodeIfPresent(Bool.self, forKey: .catalogLevelConflict) ?? false
             self.clientIDEntries = try container.decodeIfPresent([ClientIDEntry].self, forKey: .clientIDEntries) ?? []
         }
     }
@@ -152,7 +154,7 @@ actor DriveDomainStateStore {
             generation: generation,
             stateVersion: state.stateVersion,
             hiddenTrashVersion: state.hiddenTrashVersion,
-            conflictFlag: !state.conflictItemIDs.isEmpty
+            conflictFlag: !state.conflictItemIDs.isEmpty || state.catalogLevelConflict
         )
     }
 
@@ -160,8 +162,13 @@ actor DriveDomainStateStore {
         reloadFromDisk().conflictItemIDs
     }
 
+    func hasCatalogLevelConflict() -> Bool {
+        reloadFromDisk().catalogLevelConflict
+    }
+
     func hasConflict() -> Bool {
-        !reloadFromDisk().conflictItemIDs.isEmpty
+        let state = reloadFromDisk()
+        return !state.conflictItemIDs.isEmpty || state.catalogLevelConflict
     }
 
     @discardableResult
@@ -169,6 +176,17 @@ actor DriveDomainStateStore {
         var state = reloadFromDisk()
         guard state.conflictItemIDs != ids else { return false }
         state.conflictItemIDs = ids
+        state.stateVersion += 1
+        try saveState(state)
+        return true
+    }
+
+    @discardableResult
+    func setConflicts(itemIDs ids: Set<UUID>, catalogLevel: Bool) throws -> Bool {
+        var state = reloadFromDisk()
+        guard state.conflictItemIDs != ids || state.catalogLevelConflict != catalogLevel else { return false }
+        state.conflictItemIDs = ids
+        state.catalogLevelConflict = catalogLevel
         state.stateVersion += 1
         try saveState(state)
         return true

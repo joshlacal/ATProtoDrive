@@ -8,7 +8,7 @@ struct DriveMenuBarView: View {
     @Environment(\.openWindow) private var openWindow
 
     @State private var recoveryCodes: [String: String] = [:]
-    @State private var unlockingDIDs: Set<String> = []
+    @State private var unlockingDomainIDs: Set<String> = []
     @State private var unlockErrors: [String: String] = [:]
 
     private var enabledDIDs: [String] {
@@ -228,34 +228,81 @@ struct DriveMenuBarView: View {
 
     private func teamDomainRow(for team: DrivePersistedTeamDriveRecord) -> some View {
         let domainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
+        let account = accountStore.account(for: team.accountDID)
         let isPaused = finderController.isPaused(accountDID: team.accountDID)
         let status = finderController.statuses[domainID]
         let effectiveState: DriveSyncHealthState = isPaused ? .paused : (status?.state ?? .upToDate)
+        let isBusy = finderController.busyDomainIDs.contains(domainID) || unlockingDomainIDs.contains(domainID)
+        let target = DriveRecoveryRequest.Target.teamDrive(accountDID: team.accountDID, spaceURI: team.spaceURI)
 
-        return HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(team.displayName)
-                    .font(.callout.weight(.medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Text(domainSubtitle(state: effectiveState, pendingCount: status?.pendingChangesCount ?? 0))
-                    .font(.caption)
-                    .foregroundStyle(statusColor(for: effectiveState))
-                    .monospacedDigit()
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(team.displayName)
+                        .font(.callout.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(domainSubtitle(state: effectiveState, pendingCount: status?.pendingChangesCount ?? 0))
+                        .font(.caption)
+                        .foregroundStyle(statusColor(for: effectiveState))
+                        .monospacedDigit()
+                }
+                Spacer(minLength: 4)
+
+                if effectiveState == .vaultLocked {
+                    Image(systemName: "lock.shield.fill")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .accessibilityLabel("Vault locked")
+                } else {
+                    HStack(spacing: 6) {
+                        Button {
+                            guard let account else { return }
+                            Task { await finderController.syncNow(teamRecord: team, account: account) }
+                        } label: {
+                            if isBusy {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .frame(width: 18, height: 18)
+                            } else {
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.caption)
+                                    .frame(width: 18, height: 18)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                        .disabled(account == nil || isBusy)
+                        .help("Sync \(team.displayName) Now")
+
+                        Button {
+                            Task { await finderController.openInFinder(domainID: domainID) }
+                        } label: {
+                            Image(systemName: "arrow.up.forward.square")
+                                .font(.caption)
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                        .help("Open \(team.displayName) in Finder")
+                    }
+                }
             }
-            Spacer(minLength: 4)
-            Button {
-                Task { await finderController.openInFinder(domainID: domainID) }
-            } label: {
-                Image(systemName: "arrow.up.forward.square")
-                    .font(.callout)
+
+            if effectiveState == .vaultLocked {
+                vaultUnlockInlineView(domainID: domainID, account: account, isBusy: isBusy) {
+                    performTeamInlineUnlock(domainID: domainID, team: team, account: account)
+                }
+            } else {
+                domainRecoveryBanner(state: effectiveState, status: status, target: target)
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-            .help("Open \(team.displayName) in Finder")
         }
         .padding(.horizontal, 6)
-        .padding(.vertical, 5)
+        .padding(.vertical, effectiveState == .vaultLocked ? 8 : 5)
+        .background(
+            effectiveState == .vaultLocked ? Color.secondary.opacity(0.08) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 8)
+        )
     }
 
     private func accountDomainRow(for did: String) -> some View {
@@ -267,7 +314,8 @@ struct DriveMenuBarView: View {
         let isPaused = finderController.isPaused(accountDID: did)
         let status = finderController.statuses[domainID]
         let effectiveState: DriveSyncHealthState = isPaused ? .paused : (status?.state ?? .upToDate)
-        let isBusy = finderController.busyDomainIDs.contains(domainID) || unlockingDIDs.contains(did)
+        let isBusy = finderController.busyDomainIDs.contains(domainID) || unlockingDomainIDs.contains(domainID)
+        let target = DriveRecoveryRequest.Target.personalDrive(accountDID: did)
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -335,19 +383,11 @@ struct DriveMenuBarView: View {
             }
 
             if effectiveState == .vaultLocked {
-                vaultUnlockInlineView(did: did, account: account, isBusy: isBusy)
-            } else if effectiveState == .conflict {
-                HStack {
-                    Text("Conflicting changes need review in ATProtoDrive.")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                    Spacer()
-                    Button("Resolve…") {
-                        activateMainWindow()
-                    }
-                    .buttonStyle(.link)
-                    .font(.caption)
+                vaultUnlockInlineView(domainID: domainID, account: account, isBusy: isBusy) {
+                    performInlineUnlock(domainID: domainID, account: account)
                 }
+            } else {
+                domainRecoveryBanner(state: effectiveState, status: status, target: target)
             }
         }
         .padding(.horizontal, 6)
@@ -358,10 +398,64 @@ struct DriveMenuBarView: View {
         )
     }
 
-    private func vaultUnlockInlineView(did: String, account: AccountStore.Account?, isBusy: Bool) -> some View {
+    @ViewBuilder
+    private func domainRecoveryBanner(
+        state: DriveSyncHealthState,
+        status: DriveDomainSyncStatus?,
+        target: DriveRecoveryRequest.Target
+    ) -> some View {
+        switch state {
+        case .conflict:
+            HStack {
+                Text("Conflicting changes need review in ATProtoDrive.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                Spacer()
+                Button("Resolve…") {
+                    routeRecovery(target: target, action: .resolveConflict)
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
+        case .authRequired:
+            HStack {
+                Text("Sign in again to resume Finder sync.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                Spacer()
+                Button("Sign In…") {
+                    routeRecovery(target: target, action: .authenticate)
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
+        case .error:
+            HStack(alignment: .firstTextBaseline) {
+                Text(status?.lastError ?? "Sync encountered an error.")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(2)
+                Spacer()
+                Button("Open in App…") {
+                    routeRecovery(target: target, action: .openDrive)
+                }
+                .buttonStyle(.link)
+                .font(.caption)
+            }
+        default:
+            EmptyView()
+        }
+    }
+
+    private func vaultUnlockInlineView(
+        domainID: String,
+        account: AccountStore.Account?,
+        isBusy: Bool,
+        onUnlock: @escaping @MainActor () -> Void
+    ) -> some View {
         let codeBinding = Binding<String>(
-            get: { recoveryCodes[did] ?? "" },
-            set: { recoveryCodes[did] = $0 }
+            get: { recoveryCodes[domainID] ?? "" },
+            set: { recoveryCodes[domainID] = $0 }
         )
         let trimmed = codeBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -374,18 +468,18 @@ struct DriveMenuBarView: View {
                     .privacySensitive()
                     .disabled(isBusy || account == nil)
                     .onSubmit {
-                        performInlineUnlock(did: did, account: account)
+                        onUnlock()
                     }
 
                 Button("Unlock") {
-                    performInlineUnlock(did: did, account: account)
+                    onUnlock()
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
                 .disabled(trimmed.isEmpty || isBusy || account == nil)
             }
 
-            if let error = unlockErrors[did], !error.isEmpty {
+            if let error = unlockErrors[domainID], !error.isEmpty {
                 Text(error)
                     .font(.caption2)
                     .foregroundStyle(.red)
@@ -480,23 +574,51 @@ struct DriveMenuBarView: View {
         .padding(.vertical, 10)
     }
 
-    private func performInlineUnlock(did: String, account: AccountStore.Account?) {
+    private func performInlineUnlock(domainID: String, account: AccountStore.Account?) {
         guard let account else { return }
-        let code = (recoveryCodes[did] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let code = (recoveryCodes[domainID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !code.isEmpty else { return }
 
-        unlockingDIDs.insert(did)
-        unlockErrors.removeValue(forKey: did)
+        unlockingDomainIDs.insert(domainID)
+        unlockErrors.removeValue(forKey: domainID)
 
         Task {
-            defer { unlockingDIDs.remove(did) }
+            defer { unlockingDomainIDs.remove(domainID) }
             do {
                 try await finderController.unlockVault(for: account, recoveryCode: code)
-                recoveryCodes.removeValue(forKey: did)
+                recoveryCodes.removeValue(forKey: domainID)
             } catch {
-                unlockErrors[did] = DriveBrowser.describe(error)
+                unlockErrors[domainID] = DriveBrowser.describe(error)
             }
         }
+    }
+
+    private func performTeamInlineUnlock(
+        domainID: String,
+        team: DrivePersistedTeamDriveRecord,
+        account: AccountStore.Account?
+    ) {
+        guard let account else { return }
+        let code = (recoveryCodes[domainID] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !code.isEmpty else { return }
+
+        unlockingDomainIDs.insert(domainID)
+        unlockErrors.removeValue(forKey: domainID)
+
+        Task {
+            defer { unlockingDomainIDs.remove(domainID) }
+            do {
+                try await finderController.unlockVault(forTeamDrive: team, account: account, recoveryCode: code)
+                recoveryCodes.removeValue(forKey: domainID)
+            } catch {
+                unlockErrors[domainID] = DriveBrowser.describe(error)
+            }
+        }
+    }
+
+    private func routeRecovery(target: DriveRecoveryRequest.Target, action: DriveRecoveryRequest.Action) {
+        finderController.requestRecovery(target: target, action: action)
+        activateMainWindow()
     }
 
     private func activateMainWindow() {

@@ -826,4 +826,78 @@ struct DriveFileProviderEngineTests {
         #expect(page2.syncAnchor.generation == catalog.revision)
         #expect(await stateStore.hasSnapshot(forGeneration: catalog.revision, stateVersion: page2.syncAnchor.stateVersion))
     }
+
+    @Test func catalogLevelConflictReconcilesAcrossReplicaDomainStateAndSharedConfig() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let accountDID = "did:plc:engineconflict-\(UUID().uuidString.lowercased())"
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: accountDID)
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let offlineRoot = dir.root.appendingPathComponent("Offline")
+        let locksRoot = dir.root.appendingPathComponent("Locks")
+
+        let serverA = DriveTestSpace().drive()
+        _ = try await DriveFiles.text("initial", named: "Doc.txt", parent: nil, catalog: DriveCatalog(), storage: serverA)
+        let divergedServerB = DriveTestSpace().drive()
+
+        actor RemoteBox {
+            var current: any DriveStorage
+            init(_ storage: any DriveStorage) { self.current = storage }
+            func set(_ storage: any DriveStorage) { self.current = storage }
+            func get() -> any DriveStorage { current }
+        }
+        let remoteBox = RemoteBox(serverA)
+
+        let replica = DriveReplica(root: offlineRoot, account: accountDID)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let recorder = SignalRecorder()
+
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - conflict.test",
+            backend: .cloud(
+                accountDID: accountDID,
+                replica: replica,
+                remoteProvider: { await remoteBox.get() },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: accountDID, locksRoot: locksRoot)
+            ),
+            stateStore: stateStore,
+            configStore: configStore,
+            onNotifyChange: { id, ws in recorder.record(id, ws) }
+        )
+
+        try await engine.ensureInitialized()
+        #expect(await stateStore.hasConflict() == false)
+        #expect(configStore.loadStatus(forDomainID: domainID)?.state == .upToDate)
+
+        // Point remote to a diverged drive (revision 0 < base revision 1) to trigger DriveError.offlineConflict.
+        await remoteBox.set(divergedServerB)
+        let notificationsBefore = recorder.count
+        await #expect(throws: DriveError.offlineConflict) {
+            _ = try await engine.syncWithRemote(force: true)
+        }
+
+        // Authoritative replica, domain state store, sync anchor, and shared config status must all mirror the conflict.
+        let conflictedSnapshot = try #require(try await replica.snapshot())
+        #expect(conflictedSnapshot.status.catalogLevelConflict == true)
+        #expect(conflictedSnapshot.status.hasConflicts == true)
+        #expect(await stateStore.hasCatalogLevelConflict() == true)
+        #expect(await stateStore.hasConflict() == true)
+        #expect(await stateStore.currentAnchor(generation: conflictedSnapshot.catalog.revision).conflictFlag == true)
+        #expect(configStore.loadStatus(forDomainID: domainID)?.state == .conflict)
+        #expect(recorder.count > notificationsBefore)
+
+        // Resolving via preserveAndRefresh + sync clears all three stores back to upToDate.
+        _ = try await replica.preserveAndRefresh(with: divergedServerB, owner: accountDID, library: dir.disk)
+        _ = try await engine.syncWithRemote(force: true)
+        let resolvedSnapshot = try #require(try await replica.snapshot())
+        #expect(resolvedSnapshot.status.catalogLevelConflict == false)
+        #expect(resolvedSnapshot.status.hasConflicts == false)
+        #expect(await stateStore.hasCatalogLevelConflict() == false)
+        #expect(await stateStore.hasConflict() == false)
+        #expect(await stateStore.currentAnchor(generation: resolvedSnapshot.catalog.revision).conflictFlag == false)
+        #expect(configStore.loadStatus(forDomainID: domainID)?.state == .upToDate)
+    }
 }

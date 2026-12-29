@@ -3,6 +3,7 @@ import SwiftUI
 
 struct DriveOfflineSheet: View {
     @Bindable var model: DriveBrowser
+    @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
     @State private var removing = false
     @State private var previewURL: URL?
     @State private var previewDirectory: URL?
@@ -10,10 +11,23 @@ struct DriveOfflineSheet: View {
     @State private var previewError: String?
 
     private var hasPerItemConflicts: Bool { !model.offlineConflicts.isEmpty }
+    private var driveLabel: String { model.teamDrive?.displayTitle ?? "My Drive" }
+
+    private var isMountedInFinder: Bool {
+        if let finderController, !finderController.isDisabled {
+            if let teamURI = model.teamDrive?.spaceURI {
+                return finderController.isMounted(forTeamSpaceURI: teamURI)
+            }
+            if let accountID = model.account?.id {
+                return finderController.isMounted(for: accountID)
+            }
+        }
+        return model.isMountedInFinder
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label(model.offlineConflict ? "Resolve sync conflicts" : "My Drive on this Mac",
+            Label(model.offlineConflict ? "Resolve sync conflicts" : "\(driveLabel) on this Mac",
                   systemImage: model.offlineConflict ? "exclamationmark.icloud" : "internaldrive")
                 .font(.title2.bold())
             Text(model.account?.handle ?? "").foregroundStyle(.secondary)
@@ -24,7 +38,7 @@ struct DriveOfflineSheet: View {
                     perItemConflictsView
                 } else if model.catalogLevelOfflineConflict {
                     Text("The server and this Mac have incompatible changes. Sync has paused to keep both copies intact.")
-                    Text("Save this Mac’s entire offline library to a new folder in On My Mac, then refresh My Drive from the server. You can compare files and copy back the edits you want.")
+                    Text("Save this Mac’s entire offline library to a new folder in On My Mac, then refresh \(driveLabel) from the server. You can compare files and copy back the edits you want.")
                     HStack {
                         cancel
                         Spacer()
@@ -40,12 +54,35 @@ struct DriveOfflineSheet: View {
                     Text("Checking the offline copy verifies file contents and downloads missing or damaged parts when available.")
                         .foregroundStyle(.secondary)
                     Button("Check and Repair Offline Files") { model.verifyOfflineFiles() }
-                    Button("Move Offline Copy to Finder Trash…", role: .destructive) { removing = true }
-                        .disabled(status.pending)
-                        .confirmationDialog("Remove this offline copy?", isPresented: $removing) {
-                            Button("Move to Finder Trash", role: .destructive) { model.stopKeepingOffline() }
+                    if isMountedInFinder {
+                        Text("Finder uses this same local replica for \(driveLabel). Removing the offline copy will unmount it from Finder first.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button(
+                        isMountedInFinder ? "Unmount from Finder and Move to Trash…" : "Move Offline Copy to Finder Trash…",
+                        role: .destructive
+                    ) { removing = true }
+                        .disabled(status.pending || model.busy != nil)
+                        .confirmationDialog(
+                            isMountedInFinder ? "Unmount from Finder and remove offline copy?" : "Remove this offline copy?",
+                            isPresented: $removing
+                        ) {
+                            if isMountedInFinder {
+                                Button("Unmount from Finder and Move to Trash", role: .destructive) {
+                                    model.stopKeepingOffline(unmountFromFinder: true)
+                                }
+                            } else {
+                                Button("Move to Finder Trash", role: .destructive) {
+                                    model.stopKeepingOffline()
+                                }
+                            }
                         } message: {
-                            Text("The files in your personal Space will stay on the server. You’ll need a connection to open My Drive.")
+                            if isMountedInFinder {
+                                Text("Finder uses the same local replica for \(driveLabel). ATProtoDrive will unmount it from Finder first, then move the offline copy to Finder Trash. Your files will stay on the server.")
+                            } else {
+                                Text("The files in your personal Space will stay on the server. You’ll need a connection to open \(driveLabel).")
+                            }
                         }
                     HStack {
                         cancel

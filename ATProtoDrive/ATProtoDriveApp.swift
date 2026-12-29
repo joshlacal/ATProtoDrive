@@ -13,6 +13,7 @@ private struct BrowserSceneRoot: View {
     @Environment(DriveLibrary.self) private var library
     @Environment(BackupStore.self) private var backupStore
     @Environment(TransferQueue.self) private var transferQueue
+    @Environment(DriveFinderController.self) private var finderController
     @State private var pendingArchive: DriveArchive.OpenFile?
     @State private var session: BrowserSession
     @State private var publicRepositoryStore: PublicRepositoryStore
@@ -103,6 +104,12 @@ private struct BrowserSceneRoot: View {
                 session.selectSource(.global(.localDrive))
             }
         }
+        .onChange(of: finderController.pendingRecoveryRequest?.id, initial: true) { _, requestID in
+            guard let requestID,
+                  let request = finderController.consumeRecoveryRequest(id: requestID)
+            else { return }
+            handleRecoveryRequest(request)
+        }
         #if DEBUG
         .onChange(of: accountStore.activeAccount?.id) { _, activeID in
             guard !isFixtureMode,
@@ -143,6 +150,24 @@ private struct BrowserSceneRoot: View {
             }
         }
         #endif
+    }
+
+    private func handleRecoveryRequest(_ request: DriveRecoveryRequest) {
+        session.requestDriveRecovery(request)
+        if request.action == .authenticate {
+            let did = request.accountDID
+            if accountStore.account(for: did) != nil || accountStore.reconnectRequiredAccount(for: did) != nil {
+                Task {
+                    do {
+                        try await accountStore.reconnect(did: did)
+                    } catch {
+                        // Failure state is recorded in accountStore.oauthAttemptState.
+                    }
+                }
+            } else {
+                session.isAddAccountSheetPresented = true
+            }
+        }
     }
 }
 

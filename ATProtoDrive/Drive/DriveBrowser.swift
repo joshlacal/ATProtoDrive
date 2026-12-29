@@ -322,7 +322,23 @@ final class DriveBrowser {
     var onTeamLocalChange: (@MainActor (_ spaceURI: String) -> Void)?
     var onTeamVaultUnlocked: (@MainActor (_ spaceURI: String) -> Void)?
     var onTeamVaultLocked: (@MainActor (_ spaceURI: String) async -> Void)?
+    var isFinderMounted: (@MainActor () -> Bool)?
+    var onUnmountFromFinder: (@MainActor () async throws -> Void)?
     var onOpenFolder: (@MainActor (_ folder: DriveItem) -> Void)?
+
+    var isMountedInFinder: Bool {
+        if let isFinderMounted {
+            return isFinderMounted()
+        }
+        let config = DriveSharedConfigStore(root: syncStateRoot).loadConfig()
+        if let teamURI = teamDrive?.spaceURI {
+            return config.enabledTeamDrives.contains { $0.spaceURI == teamURI }
+        }
+        if let accountID = account?.id {
+            return config.enabledAccountDIDs.contains(accountID)
+        }
+        return false
+    }
     var onSessionNavigation: (@MainActor (_ transition: BrowserSession.NavigationTransition) -> Void)?
     private(set) var visible: [DriveItem] = []
     private(set) var catalogIndex = DriveCatalogIndex.empty
@@ -929,7 +945,7 @@ final class DriveBrowser {
             offlineStatus = snapshot?.status
             dropped = snapshot?.dropped ?? []
             offlineConflicts = snapshot?.status.conflicts ?? []
-            if offlineStatus?.pending != true && offlineConflicts.isEmpty { catalogLevelOfflineConflict = false }
+            catalogLevelOfflineConflict = snapshot?.status.catalogLevelConflict ?? false
             if expectedUndoRevision != nil && latest.revision != expectedUndoRevision {
                 expectedUndoRevision = nil
             }
@@ -1563,7 +1579,12 @@ final class DriveBrowser {
         lastToken = library.token(libraryKey)
         pendingReload = false
         if let status = offlineStatus {
-            offlineStatus = .init(lastSync: status.lastSync, pending: true, conflicts: status.conflicts)
+            offlineStatus = .init(
+                lastSync: status.lastSync,
+                pending: true,
+                conflicts: status.conflicts,
+                catalogLevelConflict: status.catalogLevelConflict
+            )
             syncAfterWrite = true
         }
         if let teamDrive {
@@ -1769,9 +1790,20 @@ final class DriveBrowser {
             ?? DriveDomainDescriptor.domainRawID(forAccountDID: owner)
         let stateStore = DriveDomainStateStore(domainID: domainID, root: syncStateRoot)
         let conflictIDs = snapshot.status.catalogConflictIDs(in: snapshot.catalog)
-        _ = try? await stateStore.setConflictItemIDs(conflictIDs)
+        _ = try? await stateStore.setConflicts(
+            itemIDs: conflictIDs,
+            catalogLevel: snapshot.status.catalogLevelConflict
+        )
         let configStore = DriveSharedConfigStore(root: syncStateRoot)
         if let existing = configStore.loadStatus(for: domainID) {
+            let pendingCount: Int
+            if snapshot.status.hasConflicts {
+                pendingCount = snapshot.status.conflicts.isEmpty
+                    ? (snapshot.status.pending ? max(1, existing.pendingChangesCount) : existing.pendingChangesCount)
+                    : snapshot.status.conflicts.count
+            } else {
+                pendingCount = 0
+            }
             let updated = DriveDomainSyncStatus(
                 domainID: existing.domainID,
                 accountDID: existing.accountDID,
@@ -1779,7 +1811,7 @@ final class DriveBrowser {
                 state: snapshot.status.hasConflicts ? .conflict : .upToDate,
                 lastCheckedAt: Date(),
                 lastSyncedAt: snapshot.status.lastSync,
-                pendingChangesCount: snapshot.status.conflicts.count,
+                pendingChangesCount: pendingCount,
                 remoteRevision: existing.remoteRevision,
                 localGeneration: snapshot.catalog.revision,
                 lastError: snapshot.status.hasConflicts ? DriveError.offlineConflict.localizedDescription : nil,
@@ -1812,7 +1844,9 @@ final class DriveBrowser {
                     return try await replica.sync(with: remote, owner: owner, enable: enable, progress: report)
                 }
                 let builtIndex = await Self.buildIndex(for: result.catalog)
-                let changed = self.catalog.revision != result.catalog.revision || self.offlineStatus != result.status
+                let changed = self.catalog.revision != result.catalog.revision
+                    || self.offlineStatus != result.status
+                    || preserve
                 if self.catalog.revision != result.catalog.revision {
                     self.expectedUndoRevision = nil
                 }
@@ -1822,7 +1856,7 @@ final class DriveBrowser {
                 (self.rolledBack, self.repairPlan) = (false, nil)
                 await self.countNewerItems()
                 self.offlineConflicts = result.status.conflicts
-                self.catalogLevelOfflineConflict = false
+                self.catalogLevelOfflineConflict = result.status.catalogLevelConflict
                 if preserve { self.comparison = nil }
                 await self.syncFinderConflictState(owner: owner, snapshot: result)
                 if changed {
@@ -1843,8 +1877,23 @@ final class DriveBrowser {
                         : "Synced unaffected files. \(count) conflicts need your review."
                 }
             } catch DriveError.offlineConflict {
+                let persisted = try? await replica.setCatalogLevelConflict(true, waitForLock: .seconds(5))
                 await self.showOfflineCopy()
                 self.catalogLevelOfflineConflict = true
+                let conflictSnapshot: DriveReplica.Snapshot?
+                if let persisted {
+                    conflictSnapshot = persisted
+                } else {
+                    conflictSnapshot = try? await replica.snapshot()
+                }
+                if let conflictSnapshot {
+                    await self.syncFinderConflictState(owner: owner, snapshot: conflictSnapshot)
+                }
+                if let teamDrive = self.teamDrive {
+                    self.onTeamLocalChange?(teamDrive.spaceURI)
+                } else {
+                    self.onLocalChange?(self.account?.id)
+                }
                 throw DriveError.offlineConflict
             } catch DriveError.rolledBack where self.canRepair {
                 self.rolledBack = true
@@ -1864,14 +1913,15 @@ final class DriveBrowser {
     }
 
     /// A sync that stopped may already have merged what other Macs did.
-    private func showOfflineCopy() async {
-        guard offlineStatus != nil, let snapshot = try? await replica?.snapshot() else { return }
+    func showOfflineCopy() async {
+        guard let snapshot = try? await replica?.snapshot() else { return }
         let builtIndex = await Self.buildIndex(for: snapshot.catalog)
         if snapshot.catalog.revision != catalog.revision {
             expectedUndoRevision = nil
         }
         (offlineStatus, dropped) = (snapshot.status, snapshot.dropped)
         offlineConflicts = snapshot.status.conflicts
+        catalogLevelOfflineConflict = snapshot.status.catalogLevelConflict
         let pendingSearch = searchText != query.search ? searchText : nil
         setCatalog(snapshot.catalog, index: builtIndex)
         if let id = query.folder, (try? catalog.folder(id)) == nil { query.folder = nil }
@@ -1914,6 +1964,14 @@ final class DriveBrowser {
         }
     }
 
+    func openOfflineConflictSheet() {
+        closeLens()
+        Task {
+            await showOfflineCopy()
+            dialog = .offline
+        }
+    }
+
     func closeComparison() {
         comparison = nil
     }
@@ -1942,7 +2000,7 @@ final class DriveBrowser {
             self.install(result.catalog, index: builtIndex)
             self.offlineStatus = result.status
             self.offlineConflicts = result.status.conflicts
-            self.catalogLevelOfflineConflict = false
+            self.catalogLevelOfflineConflict = result.status.catalogLevelConflict
             await self.syncFinderConflictState(owner: owner, snapshot: result)
             self.library.changed(self.libraryKey)
             self.lastToken = self.library.token(self.libraryKey)
@@ -1993,12 +2051,36 @@ final class DriveBrowser {
             throw error
         }
     }
-    func stopKeepingOffline() {
-        guard let replica, offlineStatus?.pending == false, offlineConflicts.isEmpty, !hasModalOperation else { return }
-        let key = libraryKey
+    private enum FinderMountGuardError: LocalizedError {
+        case stillMounted(driveLabel: String)
+
+        var errorDescription: String? {
+            switch self {
+            case .stillMounted(let driveLabel):
+                "\(driveLabel) is currently shown in Finder. Unmount it from Finder before removing the offline copy."
+            }
+        }
+    }
+
+    func stopKeepingOffline(unmountFromFinder: Bool = false) {
+        guard let replica, offlineStatus?.pending == false, offlineConflicts.isEmpty, !catalogLevelOfflineConflict, !hasModalOperation else { return }
         let driveLabel = teamDrive?.displayTitle ?? "My Drive"
+        if isMountedInFinder && !unmountFromFinder {
+            problem = FinderMountGuardError.stillMounted(driveLabel: driveLabel).localizedDescription
+            return
+        }
+        let key = libraryKey
         dialog = nil
         run("Removing offline copy") {
+            if self.isMountedInFinder {
+                guard unmountFromFinder, let unmount = self.onUnmountFromFinder else {
+                    throw FinderMountGuardError.stillMounted(driveLabel: driveLabel)
+                }
+                try await unmount()
+                if self.isMountedInFinder {
+                    throw FinderMountGuardError.stillMounted(driveLabel: driveLabel)
+                }
+            }
             try await replica.moveToTrash()
             self.offlineStatus = nil
             self.offlineConflicts = []

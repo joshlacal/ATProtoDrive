@@ -238,11 +238,15 @@ struct DriveWorkspace: View {
                 if loaded {
                     clearTransientVaultBuffers()
                     applyRequestedDriveLens()
+                    applyPendingDriveRecovery()
                 }
                 syncSidebarDropTarget()
             }
             .onChange(of: session.requestedDriveLensToken) {
                 applyRequestedDriveLens()
+            }
+            .onChange(of: session.pendingDriveRecoveryToken) {
+                applyPendingDriveRecovery()
             }
             .onChange(of: model.activeLens, initial: true) { _, lens in
                 session.activeDriveLens = lens
@@ -258,6 +262,7 @@ struct DriveWorkspace: View {
                 syncSidebarDropTarget()
                 registerStageHooks()
                 applyRequestedDriveLens()
+                applyPendingDriveRecovery()
             }
             .onChange(of: undoManager) { _, manager in
                 model.undoManager = manager
@@ -520,8 +525,39 @@ struct DriveWorkspace: View {
         }
     }
 
+    private func applyPendingDriveRecovery() {
+        guard model.loaded, let pending = session.pendingDriveRecovery else { return }
+        guard model.account?.id == pending.accountDID,
+              model.teamDrive?.spaceURI == pending.teamSpaceURI
+        else { return }
+        session.pendingDriveRecovery = nil
+        if pending.action == .resolveConflict {
+            model.openOfflineConflictSheet()
+        }
+    }
+
     private func runInitialLoadTask() async {
         if let finderController {
+            let account = model.account
+            let teamDrive = model.teamDrive
+            model.isFinderMounted = { [weak finderController] in
+                guard let finderController, !finderController.isDisabled else { return false }
+                if let teamDrive {
+                    return finderController.isMounted(forTeamSpaceURI: teamDrive.spaceURI)
+                }
+                if let account {
+                    return finderController.isMounted(for: account.id)
+                }
+                return false
+            }
+            model.onUnmountFromFinder = { [weak finderController] in
+                guard let finderController, !finderController.isDisabled else { return }
+                if let teamDrive {
+                    try await finderController.unmountTeamDriveForOfflineRemoval(drive: teamDrive)
+                } else if let account {
+                    try await finderController.unmountAccountForOfflineRemoval(account: account)
+                }
+            }
             model.onLocalChange = { [weak finderController] accountID in
                 finderController?.notifyLocalChange(accountID: accountID)
             }

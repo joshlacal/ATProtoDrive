@@ -5,6 +5,45 @@ import Observation
 import Petrel
 import ServiceManagement
 
+/// App-level recovery navigation request emitted from the menu bar extra
+/// and consumed by the main browser window.
+struct DriveRecoveryRequest: Equatable, Identifiable, Sendable {
+    enum Target: Equatable, Sendable {
+        case personalDrive(accountDID: String)
+        case teamDrive(accountDID: String, spaceURI: String)
+    }
+
+    enum Action: Equatable, Sendable {
+        case resolveConflict
+        case authenticate
+        case openDrive
+    }
+
+    let id: UUID
+    let target: Target
+    let action: Action
+
+    init(id: UUID = UUID(), target: Target, action: Action) {
+        self.id = id
+        self.target = target
+        self.action = action
+    }
+
+    var accountDID: String {
+        switch target {
+        case .personalDrive(let did): did
+        case .teamDrive(let did, _): did
+        }
+    }
+
+    var teamSpaceURI: String? {
+        switch target {
+        case .personalDrive: nil
+        case .teamDrive(_, let spaceURI): spaceURI
+        }
+    }
+}
+
 /// Main-app coordinator for Finder File Provider domains and the background sync agent.
 /// All `NSFileProviderManager` and `SMAppService` calls are automatically skipped during
 /// XCTest and fixture runs so automated suites remain completely isolated.
@@ -21,6 +60,18 @@ final class DriveFinderController {
     private(set) var agentStatus: SMAppService.Status = .notRegistered
     private(set) var busyDomainIDs: Set<String> = []
     private(set) var lastError: String?
+    private(set) var pendingRecoveryRequest: DriveRecoveryRequest?
+
+    func requestRecovery(target: DriveRecoveryRequest.Target, action: DriveRecoveryRequest.Action) {
+        pendingRecoveryRequest = DriveRecoveryRequest(target: target, action: action)
+    }
+
+    @discardableResult
+    func consumeRecoveryRequest(id: UUID) -> DriveRecoveryRequest? {
+        guard let request = pendingRecoveryRequest, request.id == id else { return nil }
+        pendingRecoveryRequest = nil
+        return request
+    }
 
     @ObservationIgnored let signalLedger: DriveSignalLedger
     @ObservationIgnored private nonisolated(unsafe) var signalTokens: [DriveSignalObserverToken] = []
@@ -504,6 +555,51 @@ final class DriveFinderController {
         }
     }
 
+    /// Unmounts a personal Finder domain before removing its shared local replica.
+    /// Throws on failure so callers abort trashing without losing local state.
+    func unmountAccountForOfflineRemoval(account: AccountStore.Account) async throws {
+        guard !isDisabled else { return }
+        let id = DriveDomainDescriptor.domainRawID(forAccountDID: account.id)
+        busyDomainIDs.insert(id)
+        lastError = nil
+        defer { busyDomainIDs.remove(id) }
+
+        do {
+            try await removeDomainIfPresent(rawID: id)
+            config = try await configStore.updateConfig { cfg in
+                cfg.enabledAccountDIDs.remove(account.id)
+                cfg.pausedAccountDIDs.remove(account.id)
+            }
+            signalLedger.record(.configDidChange, scope: .domain(id))
+            await refresh()
+        } catch {
+            lastError = DriveBrowser.describe(error)
+            throw error
+        }
+    }
+
+    /// Unmounts a Team Drive Finder domain before removing its shared local replica.
+    /// Throws on failure so callers abort trashing without losing local state.
+    func unmountTeamDriveForOfflineRemoval(drive: TeamDriveMetadata) async throws {
+        guard !isDisabled else { return }
+        let id = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: drive.spaceURI)
+        busyDomainIDs.insert(id)
+        lastError = nil
+        defer { busyDomainIDs.remove(id) }
+
+        do {
+            try await removeDomainIfPresent(rawID: id)
+            config = try await configStore.updateConfig { cfg in
+                cfg.enabledTeamDrives.removeAll { $0.spaceURI == drive.spaceURI }
+            }
+            signalLedger.record(.configDidChange, scope: .domain(id))
+            await refresh()
+        } catch {
+            lastError = DriveBrowser.describe(error)
+            throw error
+        }
+    }
+
     func setBackgroundSyncEnabled(_ enabled: Bool) async {
         guard !isDisabled else { return }
         lastError = nil
@@ -631,6 +727,42 @@ final class DriveFinderController {
         library.changed(account.id)
         await handleVaultUnlocked(did: account.id)
         await syncNow(account: account)
+    }
+
+    func unlockVault(
+        forTeamDrive team: DrivePersistedTeamDriveRecord,
+        account: AccountStore.Account,
+        recoveryCode: String
+    ) async throws {
+        guard !isDisabled else { return }
+        let id = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
+        busyDomainIDs.insert(id)
+        lastError = nil
+        defer { busyDomainIDs.remove(id) }
+
+        let trimmed = recoveryCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        let replica = library.replica(forTeamSpaceURI: team.spaceURI)
+        let ref = try SpaceRef(uriString: team.spaceURI)
+        let calls = DriveV3ClientCalls(client: account.client, did: account.id)
+        let storage = try TeamDriveStorage(space: ref, groupDID: team.groupDID, calls: calls, replica: replica)
+        try await storage.unlock(with: trimmed)
+        library.changed(replica.ownerKey)
+        await handleVaultUnlocked(teamSpaceURI: team.spaceURI)
+        await syncNow(teamRecord: team, account: account)
+    }
+
+    func syncNow(teamRecord record: DrivePersistedTeamDriveRecord, account: AccountStore.Account) async {
+        let meta = TeamDriveMetadata(
+            spaceURI: record.spaceURI,
+            groupDID: record.groupDID,
+            groupHandle: nil,
+            groupDisplayName: record.displayName,
+            driveName: record.displayName,
+            roleGrants: [],
+            publicRead: false,
+            unlisted: true
+        )
+        await syncNow(teamDrive: meta, account: account)
     }
 
     func setPollInterval(_ seconds: Int) async {

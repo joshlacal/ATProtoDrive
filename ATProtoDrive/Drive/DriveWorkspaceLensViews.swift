@@ -139,9 +139,22 @@ struct DriveOfflineSyncLensView: View {
     let close: () -> Void
     let reveal: (DriveItem) -> Void
 
+    @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
     @State private var filterText = ""
     @State private var confirmingRemoveOffline = false
     @State private var hoveredItemID: UUID?
+
+    private var isMountedInFinder: Bool {
+        if let finderController, !finderController.isDisabled {
+            if let teamURI = model.teamDrive?.spaceURI {
+                return finderController.isMounted(forTeamSpaceURI: teamURI)
+            }
+            if let accountID = model.account?.id {
+                return finderController.isMounted(for: accountID)
+            }
+        }
+        return model.isMountedInFinder
+    }
 
     private var nonTrashedItems: [DriveItem] {
         let all = model.catalog.items.values.filter { !model.catalog.isTrashed($0) }
@@ -315,9 +328,11 @@ struct DriveOfflineSyncLensView: View {
             Image(systemName: "trash")
                 .foregroundStyle(.red)
             VStack(alignment: .leading, spacing: 2) {
-                Text("Remove this offline copy?")
+                Text(isMountedInFinder ? "Unmount from Finder and remove offline copy?" : "Remove this offline copy?")
                     .font(.callout.weight(.semibold))
-                Text("The files in your personal Space will stay on the server. You’ll need a connection to open \(location).")
+                Text(isMountedInFinder
+                     ? "Finder uses the same local replica for \(location). ATProtoDrive will unmount it from Finder first, then move the offline copy to Finder Trash."
+                     : "The files in your personal Space will stay on the server. You’ll need a connection to open \(location).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -327,9 +342,9 @@ struct DriveOfflineSyncLensView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            Button("Move to Finder Trash", role: .destructive) {
+            Button(isMountedInFinder ? "Unmount from Finder and Move to Trash" : "Move to Finder Trash", role: .destructive) {
                 confirmingRemoveOffline = false
-                model.stopKeepingOffline()
+                model.stopKeepingOffline(unmountFromFinder: isMountedInFinder)
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)

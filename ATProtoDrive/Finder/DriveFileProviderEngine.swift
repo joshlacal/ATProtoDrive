@@ -1644,18 +1644,25 @@ actor DriveFileProviderEngine {
                         try? await replica.recordRemoteCheckpoint(updatedCheckpoint, waitForLock: .seconds(5))
                     }
                     let conflictIDs = beforeSnap.status.catalogConflictIDs(in: beforeSnap.catalog)
-                    let conflictsChanged = (try? await stateStore.setConflictItemIDs(conflictIDs)) ?? false
+                    let conflictsChanged = (try? await stateStore.setConflicts(
+                        itemIDs: conflictIDs,
+                        catalogLevel: beforeSnap.status.catalogLevelConflict
+                    )) ?? false
                     if beforeSnap.status.hasConflicts {
+                        let reportedIDs = conflictIDs.isEmpty ? pendingBefore : conflictIDs
+                        let reportedCount = beforeSnap.status.conflicts.isEmpty
+                            ? pendingBefore.count
+                            : beforeSnap.status.conflicts.count
                         let conflictItems = Self.makeTransferItems(
                             from: beforeSnap.catalog,
-                            pendingIDs: conflictIDs,
+                            pendingIDs: reportedIDs,
                             state: .conflict,
                             errorMessage: DriveError.offlineConflict.localizedDescription
                         )
                         try? recordStatus(
                             state: .conflict,
                             lastCheckedAt: Date(),
-                            pendingCount: beforeSnap.status.conflicts.count,
+                            pendingCount: reportedCount,
                             remoteRevision: remoteRev,
                             localGeneration: beforeSnap.catalog.revision,
                             lastError: DriveError.offlineConflict.localizedDescription,
@@ -1699,7 +1706,10 @@ actor DriveFileProviderEngine {
                 )
                 lastRemoteCheckAt = Date()
                 let conflictIDs = result.status.catalogConflictIDs(in: result.catalog)
-                let conflictsChanged = (try? await stateStore.setConflictItemIDs(conflictIDs)) ?? false
+                let conflictsChanged = (try? await stateStore.setConflicts(
+                    itemIDs: conflictIDs,
+                    catalogLevel: result.status.catalogLevelConflict
+                )) ?? false
                 let catalogChanged = beforeSnap?.catalog.revision != result.catalog.revision
                     || beforeSnap?.catalog.items != result.catalog.items
                 let afterState = try? await replica.readState()
@@ -1750,8 +1760,15 @@ actor DriveFileProviderEngine {
                 return shouldNotify
             } catch DriveError.offlineConflict {
                 lastRemoteCheckAt = Date()
+                let updatedSnap = try? await replica.setCatalogLevelConflict(true, waitForLock: .seconds(5))
+                let conflictSnap = updatedSnap ?? beforeSnap
+                let conflictIDs = conflictSnap.map { $0.status.catalogConflictIDs(in: $0.catalog) } ?? []
+                let conflictsChanged = (try? await stateStore.setConflicts(
+                    itemIDs: conflictIDs,
+                    catalogLevel: true
+                )) ?? false
                 let conflictItems = Self.makeTransferItems(
-                    from: beforeSnap?.catalog,
+                    from: conflictSnap?.catalog,
                     pendingIDs: pendingBefore,
                     state: .conflict,
                     errorMessage: DriveError.offlineConflict.localizedDescription
@@ -1761,10 +1778,13 @@ actor DriveFileProviderEngine {
                     lastCheckedAt: Date(),
                     pendingCount: pendingBefore.count,
                     remoteRevision: beforeBaseRev,
-                    localGeneration: beforeSnap?.catalog.revision,
+                    localGeneration: conflictSnap?.catalog.revision,
                     lastError: DriveError.offlineConflict.localizedDescription,
                     transferItems: conflictItems
                 )
+                if conflictsChanged {
+                    onNotifyChange(domainID, true)
+                }
                 throw DriveError.offlineConflict
             }
         }
