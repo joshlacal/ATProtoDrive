@@ -95,7 +95,7 @@ struct DriveUsage: Equatable, Sendable {
     private(set) var trashItems: [DriveUsageEntry] = []
 
     var total: Int64 { currentBytes + previousBytes + trashBytes }
-    var sharedBytes: Int64? { distinctBytes.map { total - $0 } }
+    var sharedBytes: Int64? { distinctBytes.map { max(0, total - $0) } }
     var largest: [DriveItem] { currentItems.map(\.item) }
 
     func bytes(for category: DriveUsageCategory) -> Int64 {
@@ -123,8 +123,48 @@ struct DriveUsage: Equatable, Sendable {
     }
 
     static func formatSize(_ bytes: Int64) -> String {
-        if bytes == 0 { return "0 bytes" }
-        return ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+        let clamped = max(0, bytes)
+        if clamped == 0 { return "0 bytes" }
+        return ByteCountFormatter.string(fromByteCount: clamped, countStyle: .file)
+    }
+
+    /// Computes actual on-disk allocated bytes beneath `directory` off the main actor.
+    /// Returns `0` when the directory does not exist or cannot be enumerated.
+    static func measureLocalDiskFootprint(at directory: URL) async -> Int64 {
+        await Task.detached(priority: .utility) {
+            Self.computeLocalDiskFootprintSync(at: directory)
+        }.value
+    }
+
+    private nonisolated static func computeLocalDiskFootprintSync(at directory: URL) -> Int64 {
+        let keys: [URLResourceKey] = [
+            .isRegularFileKey,
+            .isSymbolicLinkKey,
+            .totalFileAllocatedSizeKey,
+            .fileAllocatedSizeKey,
+            .fileSizeKey,
+        ]
+        guard let enumerator = FileManager.default.enumerator(
+            at: directory,
+            includingPropertiesForKeys: keys,
+            options: [.skipsPackageDescendants]
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: Set(keys)),
+                  values.isSymbolicLink != true,
+                  values.isRegularFile == true else {
+                continue
+            }
+            let allocated = values.totalFileAllocatedSize
+                ?? values.fileAllocatedSize
+                ?? values.fileSize
+                ?? 0
+            total += Int64(max(0, allocated))
+        }
+        return total
     }
 
     static func measure(_ catalog: DriveCatalog, index: DriveCatalogIndex? = nil) async throws -> Self {
@@ -162,7 +202,8 @@ struct DriveUsage: Equatable, Sendable {
 
         let rank: (DriveUsageEntry, DriveUsageEntry) -> Bool = { lhs, rhs in
             if lhs.bytes != rhs.bytes { return lhs.bytes > rhs.bytes }
-            if lhs.item.name != rhs.item.name { return lhs.item.name < rhs.item.name }
+            let nameOrder = lhs.item.name.localizedStandardCompare(rhs.item.name)
+            if nameOrder != .orderedSame { return nameOrder == .orderedAscending }
             return lhs.item.id.uuidString < rhs.item.id.uuidString
         }
         result.currentItems = currentEntries.sorted(by: rank)
@@ -180,6 +221,7 @@ struct DriveStorageLensView: View {
     let close: () -> Void
     let reveal: (DriveItem) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedCategory: DriveUsageCategory = .current
     @State private var confirmEmptyTrash = false
     @State private var confirmPruneVersions = false
@@ -219,7 +261,7 @@ struct DriveStorageLensView: View {
                     Divider()
                     breakdownList
                 }
-                .animation(.easeInOut(duration: 0.25), value: usage)
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: usage)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

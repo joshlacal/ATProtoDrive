@@ -826,4 +826,664 @@ struct DriveFileProviderEngineTests {
         #expect(page2.syncAnchor.generation == catalog.revision)
         #expect(await stateStore.hasSnapshot(forGeneration: catalog.revision, stateVersion: page2.syncAnchor.stateVersion))
     }
+
+    private func makeTestPDFData() throws -> Data {
+        let output = NSMutableData()
+        guard let consumer = CGDataConsumer(data: output as CFMutableData) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        var mediaBox = CGRect(x: 0, y: 0, width: 300, height: 200)
+        guard let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        context.beginPDFPage(nil)
+        context.setFillColor(red: 0.15, green: 0.35, blue: 0.75, alpha: 1.0)
+        context.fill(CGRect(x: 24, y: 24, width: 252, height: 152))
+        context.endPDFPage()
+        context.closePDF()
+        return output as Data
+    }
+
+    @Test func pdfAndImageThumbnailsCacheRespectSizePreserveExtensionAndFallbackGracefully() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, stateStore) = makeLocalEngine(dir)
+
+        let pdfData = try makeTestPDFData()
+        let pdfURL = try dir.file("report.pdf", bytes: pdfData)
+        let pdfItem = try await engine.createItem(
+            basedOn: TestItemTemplate(name: "report.pdf", type: .pdf, size: Int64(pdfData.count)),
+            fields: [.filename, .contents],
+            contents: pdfURL
+        )
+
+        // FetchContents preserves file extension for QuickLook/Finder UTI detection
+        let fetched = try await engine.fetchContents(
+            for: pdfItem.itemIdentifier,
+            destinationDirectory: dir.root.appendingPathComponent("FetchExt")
+        )
+        #expect(fetched.url.pathExtension == "pdf")
+
+        // PDF thumbnail renders cleanly to PNG respecting requestedSize
+        let pdfThumb = try await engine.fetchThumbnail(for: pdfItem.itemIdentifier, requestedSize: CGSize(width: 160, height: 160))
+        let thumbBytes = try #require(pdfThumb)
+        #expect(thumbBytes.count > 100)
+        let imageSource = try #require(CGImageSourceCreateWithData(thumbBytes as CFData, nil))
+        let cgImage = try #require(CGImageSourceCreateImageAtIndex(imageSource, 0, nil))
+        #expect(max(cgImage.width, cgImage.height) <= 160)
+        #expect(cgImage.width > cgImage.height) // preserves 300x200 landscape aspect ratio
+
+        // Second request at the same size hits the in-memory thumbnail cache
+        let cachedThumb = try await engine.fetchThumbnail(for: pdfItem.itemIdentifier, requestedSize: CGSize(width: 160, height: 160))
+        #expect(cachedThumb == thumbBytes)
+
+        // Zero / non-finite requestedSize falls back cleanly without crashing
+        let defaultSizeThumb = try await engine.fetchThumbnail(for: pdfItem.itemIdentifier, requestedSize: .zero)
+        #expect(defaultSizeThumb != nil)
+
+        // Unsupported binary type returns nil without error
+        let binURL = try dir.file("opaque.bin", bytes: Data([0xDE, 0xAD, 0xBE, 0xEF]))
+        let binItem = try await engine.createItem(
+            basedOn: TestItemTemplate(name: "opaque.bin", type: .data, size: 4),
+            fields: [.filename, .contents],
+            contents: binURL
+        )
+        let binThumb = try await engine.fetchThumbnail(for: binItem.itemIdentifier, requestedSize: CGSize(width: 128, height: 128))
+        #expect(binThumb == nil)
+
+        // Hidden trashed item returns nil cleanly
+        try await engine.deleteItem(identifier: pdfItem.itemIdentifier)
+        await engine.clearThumbnailCache()
+        #expect(await !stateStore.hiddenTrashIDs().isEmpty)
+        let hiddenThumb = try await engine.fetchThumbnail(for: pdfItem.itemIdentifier, requestedSize: CGSize(width: 128, height: 128))
+        #expect(hiddenThumb == nil)
+    }
+
+    @Test func cloudQuickLookThumbnailSkipsUnhydratedFilesToAvoidSurpriseDownloads() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let owner = "did:plc:qlthumbowner1234567890"
+        let server = DriveTestSpace().drive()
+        let uploaded = try await DriveFiles.importItems(
+            [try dir.file("notes.md", bytes: Data("# Hello ATProtoDrive\nBody text".utf8))],
+            into: nil,
+            catalog: DriveCatalog(),
+            storage: server
+        )
+        let docID = try #require(uploaded.selection.first)
+        let replica = DriveReplica(root: dir.root.appendingPathComponent("Offline"), account: owner)
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - ql.test",
+            backend: .cloud(
+                accountDID: owner,
+                replica: replica,
+                remoteProvider: { server },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: owner, locksRoot: dir.root.appendingPathComponent("Locks"))
+            ),
+            stateStore: DriveDomainStateStore(domainID: domainID, root: stateRoot),
+            configStore: DriveSharedConfigStore(root: stateRoot)
+        )
+        try await engine.ensureInitialized()
+
+        let fpID = NSFileProviderItemIdentifier(docID.uuidString.lowercased())
+        let version = try #require(try await replica.snapshot()?.catalog.items[docID]?.current)
+        #expect(await !replica.contains(version))
+
+        // Unhydrated QuickLook-tier cloud file returns nil without downloading blocks
+        let unhydrated = try await engine.fetchThumbnail(for: fpID, requestedSize: CGSize(width: 128, height: 128))
+        #expect(unhydrated == nil)
+        #expect(await !replica.contains(version))
+    }
+
+    @Test func customActionsBuildCanonicalDeepLinksCopyLinksAndPinEvictCloudItems() async throws {
+        final class ActionCapture: @unchecked Sendable {
+            private let lock = NSLock()
+            var openedURLs: [URL] = []
+            var copiedStrings: [String] = []
+            func recordURL(_ url: URL) -> Bool {
+                lock.withLock { openedURLs.append(url) }
+                return true
+            }
+            func recordCopy(_ text: String) -> Bool {
+                lock.withLock { copiedStrings.append(text) }
+                return true
+            }
+        }
+
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let capture = ActionCapture()
+        let owner = "did:plc:actionowner1234567890"
+        let host = DriveV3FakeHost()
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        let other = try DriveV3Desk(host, in: dir.root).storage()
+        _ = try await other.create(recoveryCode: code)
+        let desk = try DriveV3Desk(host, in: dir.root, code: code)
+        let payload = Data(repeating: 0x5A, count: 64 * 1024)
+        let folderBase = try await other.load()
+        var folderDraft = folderBase
+        let projectsID = try folderDraft.createFolder(named: "Projects", parent: nil)
+        let nestedFolderID = try folderDraft.createFolder(named: "Specs", parent: projectsID)
+        let withFolder = try await other.save(folderDraft, replacing: folderBase)
+        let imported = try await DriveFiles.importItems(
+            [try dir.file("spec.pdf", bytes: payload)],
+            into: projectsID,
+            catalog: withFolder,
+            storage: other
+        )
+        let fileID = try #require(imported.selection.first)
+
+        let replica = DriveReplica(root: dir.root.appendingPathComponent("Offline"), account: owner)
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let domainID = DriveDomainDescriptor.domainRawID(forAccountDID: owner)
+        let stateStore = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "My Drive - actions.test",
+            backend: .cloud(
+                accountDID: owner,
+                replica: replica,
+                remoteProvider: {
+                    try DriveV3Storage(
+                        store: desk.mac.store(DriveV3PacedHost(host, policy: .stop)),
+                        vaultStore: desk.mac.vaults,
+                        journal: DriveV3Journal(file: desk.journalFile),
+                        known: DriveV3StateFile(url: desk.stateFile, space: DriveV3Mac.space)
+                    )
+                },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forAccountDID: owner, locksRoot: dir.root.appendingPathComponent("Locks"))
+            ),
+            stateStore: stateStore,
+            configStore: configStore,
+            onOpenURL: { url in capture.recordURL(url) },
+            onCopyString: { str in capture.recordCopy(str) }
+        )
+        try await engine.ensureInitialized()
+
+        let fileFPID = NSFileProviderItemIdentifier(fileID.uuidString.lowercased())
+
+        // Initial unhydrated state
+        let beforeItem = try #require(try await engine.item(for: fileFPID).value as? DriveFileProviderItem)
+        #expect(beforeItem.userInfo?["atdIsCloud"] as? Bool == true)
+        #expect(beforeItem.userInfo?["atdDownloaded"] as? Bool == false)
+        #expect(beforeItem.userInfo?["atdCanEvict"] as? Bool == false)
+        #expect(beforeItem.contentPolicy == .inherited)
+
+        // Reveal in ATProtoDrive builds canonical deep link with domain, account, folder, item, section
+        try await engine.performAction(identifier: DriveCustomActionID.revealInApp, itemIDs: [fileFPID])
+        let revealURL = try #require(capture.openedURLs.last)
+        let revealComps = try #require(URLComponents(url: revealURL, resolvingAgainstBaseURL: false))
+        #expect(revealComps.scheme == "atprotodrive")
+        #expect(revealComps.host == "reveal")
+        let query = Dictionary(uniqueKeysWithValues: (revealComps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(query["domain"] == domainID)
+        #expect(query["account"] == owner)
+        #expect(query["folder"] == projectsID.uuidString.lowercased())
+        #expect(query["item"] == fileID.uuidString.lowercased())
+        #expect(query["section"] == "files")
+
+        // Copy ATProtoDrive Link copies the exact reveal deep link
+        try await engine.performAction(identifier: DriveCustomActionID.copyLink, itemIDs: [fileFPID])
+        #expect(capture.copiedStrings.last == revealURL.absoluteString)
+
+        // Nested folder reveal preserves parent folder context (`folder=<projectsID>&item=<nestedFolderID>`)
+        let nestedFolderFPID = NSFileProviderItemIdentifier(nestedFolderID.uuidString.lowercased())
+        try await engine.performAction(identifier: DriveCustomActionID.revealInApp, itemIDs: [nestedFolderFPID])
+        let nestedRevealURL = try #require(capture.openedURLs.last)
+        let nestedComps = try #require(URLComponents(url: nestedRevealURL, resolvingAgainstBaseURL: false))
+        let nestedQuery = Dictionary(uniqueKeysWithValues: (nestedComps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(nestedQuery["folder"] == projectsID.uuidString.lowercased())
+        #expect(nestedQuery["item"] == nestedFolderID.uuidString.lowercased())
+        #expect(nestedQuery["section"] == "files")
+
+        // Resolve Conflict opens conflicts route with domain, account, and item
+        try await engine.performAction(identifier: DriveCustomActionID.resolveConflict, itemIDs: [fileFPID])
+        let conflictURL = try #require(capture.openedURLs.last)
+        let conflictComps = try #require(URLComponents(url: conflictURL, resolvingAgainstBaseURL: false))
+        #expect(conflictComps.scheme == "atprotodrive")
+        #expect(conflictComps.host == "conflicts")
+        let conflictQuery = Dictionary(uniqueKeysWithValues: (conflictComps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(conflictQuery["domain"] == domainID)
+        #expect(conflictQuery["account"] == owner)
+        #expect(conflictQuery["item"] == fileID.uuidString.lowercased())
+
+        // Keep Downloaded pins the item locally and updates contentPolicy & userInfo + emits incremental change
+        let prePinAnchor = try await engine.currentSyncAnchor()
+        try await engine.performAction(identifier: DriveCustomActionID.keepOffline, itemIDs: [fileFPID])
+        let pinDiff = try await engine.enumerateChanges(container: .workingSet, from: prePinAnchor)
+        #expect(pinDiff.updated.contains { $0.itemIdentifier == fileFPID })
+        let pinnedItem = try #require(try await engine.item(for: fileFPID).value as? DriveFileProviderItem)
+        #expect(pinnedItem.contentPolicy == .downloadEagerlyAndKeepDownloaded)
+        #expect(pinnedItem.userInfo?["atdDownloaded"] as? Bool == true)
+        #expect(pinnedItem.userInfo?["atdPinned"] as? Bool == true)
+        #expect(pinnedItem.userInfo?["atdCanEvict"] as? Bool == true)
+        #expect(pinnedItem.isMostRecentVersionDownloaded == true)
+
+        // Free Up Local Space unpins, evicts local cached blocks, and emits incremental change
+        try await engine.performAction(identifier: DriveCustomActionID.evictLocal, itemIDs: [fileFPID])
+        let evictDiff = try await engine.enumerateChanges(container: .workingSet, from: pinDiff.nextAnchor)
+        #expect(evictDiff.updated.contains { $0.itemIdentifier == fileFPID })
+        let evictedItem = try #require(try await engine.item(for: fileFPID).value as? DriveFileProviderItem)
+        #expect(evictedItem.contentPolicy == .inherited)
+        #expect(evictedItem.userInfo?["atdPinned"] as? Bool == false)
+        #expect(evictedItem.userInfo?["atdDownloaded"] as? Bool == false)
+        #expect(evictedItem.isMostRecentVersionDownloaded == false)
+
+        // Failed evictLocal (e.g. item has pending unsynced edits) MUST preserve pinned state in stateStore
+        try await engine.performAction(identifier: DriveCustomActionID.keepOffline, itemIDs: [fileFPID])
+        let beforePending = try await replica.load()
+        var pendingDraft = beforePending
+        try pendingDraft.star([fileID], value: true)
+        try await replica.commit(try pendingDraft.nextRevision(), replacing: beforePending.revision, waitForLock: .seconds(5))
+        await #expect(throws: DriveError.pendingChanges) {
+            try await engine.performAction(identifier: DriveCustomActionID.evictLocal, itemIDs: [fileFPID])
+        }
+        #expect(await stateStore.pinnedItemIDs().contains(fileID))
+        let stillPinned = try #require(try await engine.item(for: fileFPID).value as? DriveFileProviderItem)
+        #expect(stillPinned.contentPolicy == .downloadEagerlyAndKeepDownloaded)
+        #expect(stillPinned.userInfo?["atdPinned"] as? Bool == true)
+    }
+
+    @Test func itemMetadataCapabilitiesSharedReadOnlyUploadingErrorAndErrorDomains() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, stateStore) = makeLocalEngine(dir)
+
+        // Root item uses domain displayName
+        let rootItem = try await engine.item(for: .rootContainer).value
+        #expect(rootItem.filename == "On My Mac")
+
+        var catalog = DriveCatalog()
+        let activeFolder = try catalog.createFolder(named: "Work", parent: nil)
+        let trashedFolder = try catalog.createFolder(named: "OldStuff", parent: nil)
+        let sharedViewerFolderID = UUID()
+        let sharedMount = DriveSharedMount(
+            spaceURI: "at:space/did:plc:otherowner/blue.catbird.drive.shared/1",
+            ownerDID: "did:plc:otherowner",
+            latestKeyVersion: 1,
+            role: .view,
+            memberCount: 2
+        )
+        try catalog.insert(DriveItem(id: sharedViewerFolderID, parent: nil, name: "SharedReadOnly", kind: .shared, sharedMount: sharedMount))
+        let empty = DriveVersion(size: 0, blocks: [])
+        let mdID = UUID()
+        let nestedTrashedID = UUID()
+        let sharedChildID = UUID()
+        try catalog.insert(DriveItem(id: mdID, parent: activeFolder, name: "README.md", kind: .file, versions: [empty]))
+        try catalog.insert(DriveItem(id: nestedTrashedID, parent: trashedFolder, name: "buried.txt", kind: .file, versions: [empty]))
+        try catalog.insert(DriveItem(id: sharedChildID, parent: sharedViewerFolderID, name: "readonly.txt", kind: .file, versions: [empty]))
+        try catalog.trash([trashedFolder])
+        _ = try await dir.disk.save(catalog)
+
+        // Declared UTType fallback for Markdown and lastUsedDate on active files
+        let mdFP = try #require(try await engine.item(for: NSFileProviderItemIdentifier(mdID.uuidString.lowercased())).value as? DriveFileProviderItem)
+        #expect(mdFP.contentType.isDeclared)
+        #expect(mdFP.lastUsedDate != nil)
+        #expect(mdFP.uploadingError == nil)
+
+        // Conflicted file exposes actionable uploadingError while ancestor folder gets badge without spurious file upload error
+        _ = try await stateStore.setConflictItemIDs([mdID])
+        let conflictedMD = try #require(try await engine.item(for: NSFileProviderItemIdentifier(mdID.uuidString.lowercased())).value as? DriveFileProviderItem)
+        let conflictedParent = try #require(try await engine.item(for: NSFileProviderItemIdentifier(activeFolder.uuidString.lowercased())).value as? DriveFileProviderItem)
+        #expect((conflictedMD.uploadingError as? NSFileProviderError)?.code == .cannotSynchronize)
+        #expect(conflictedParent.decorations?.contains(DriveDecorationID.conflict) == true)
+        #expect(conflictedParent.uploadingError == nil)
+        _ = try await stateStore.setConflictItemIDs([])
+
+        // Trashed folder supports .allowsContentEnumerating; child inside trashed folder is non-writable
+        let trashedFolderFP = try #require(try await engine.item(for: NSFileProviderItemIdentifier(trashedFolder.uuidString.lowercased())).value as? DriveFileProviderItem)
+        #expect(trashedFolderFP.capabilities.contains(.allowsContentEnumerating))
+        #expect(!trashedFolderFP.capabilities.contains(.allowsWriting))
+        #expect(trashedFolderFP.userInfo?["atdTrashed"] as? Bool == true)
+
+        let nestedTrashedFP = try #require(try await engine.item(for: NSFileProviderItemIdentifier(nestedTrashedID.uuidString.lowercased())).value as? DriveFileProviderItem)
+        #expect(nestedTrashedFP.isItemTrashed == true)
+        #expect(nestedTrashedFP.lastUsedDate == nil)
+        #expect(!nestedTrashedFP.capabilities.contains(.allowsWriting))
+        #expect(!nestedTrashedFP.capabilities.contains(.allowsTrashing))
+
+        // Read-only shared folder exposes isShared + read-only capabilities and rejects writes
+        let sharedChildFP = try #require(try await engine.item(for: NSFileProviderItemIdentifier(sharedChildID.uuidString.lowercased())).value as? DriveFileProviderItem)
+        #expect(sharedChildFP.isShared == true)
+        #expect(sharedChildFP.isSharedByCurrentUser == false)
+        #expect(sharedChildFP.capabilities == [.allowsReading])
+        #expect(sharedChildFP.userInfo?["atdReadOnly"] as? Bool == true)
+
+        await #expect(throws: CocoaError.self) {
+            _ = try await engine.createItem(
+                basedOn: TestItemTemplate(parent: NSFileProviderItemIdentifier(sharedViewerFolderID.uuidString.lowercased()), name: "blocked.txt"),
+                fields: [.filename],
+                contents: nil
+            )
+        }
+        await #expect(throws: CocoaError.self) {
+            _ = try await engine.modifyItem(
+                TestItemTemplate(id: sharedChildID.uuidString.lowercased(), parent: NSFileProviderItemIdentifier(sharedViewerFolderID.uuidString.lowercased()), name: "renamed.txt"),
+                baseVersion: sharedChildFP.itemVersion,
+                changedFields: [.filename],
+                contents: nil
+            )
+        }
+
+        // Error mapping covers quota, disk space, read-only, vaultLocked, and wrapped URLError
+        let quotaErr = await engine.mapToFileProviderError(DriveError.storageFull) as? NSFileProviderError
+        #expect(quotaErr?.code == .insufficientQuota)
+        let lockedErr = await engine.mapToFileProviderError(DriveError.vaultLocked) as? NSFileProviderError
+        #expect(lockedErr?.code == .notAuthenticated)
+        #expect(!(lockedErr?.localizedDescription.isEmpty ?? true))
+        let spaceErr = await engine.mapToFileProviderError(DriveError.insufficientDiskSpace(required: 100, available: 10)) as? CocoaError
+        #expect(spaceErr?.code == .fileWriteOutOfSpace)
+        let readOnlyErr = await engine.mapToFileProviderError(DriveError.readOnly) as? CocoaError
+        #expect(readOnlyErr?.code == .fileWriteNoPermission)
+        let wrappedNetwork = NSError(
+            domain: "TestWrapper",
+            code: 1,
+            userInfo: [NSUnderlyingErrorKey: URLError(.notConnectedToInternet)]
+        )
+        let mappedNet = await engine.mapToFileProviderError(wrappedNetwork) as? NSFileProviderError
+        #expect(mappedNet?.code == .serverUnreachable)
+    }
+
+    @Test func fetchContentsChecksRequestedVersionAndHiddenTrashPreservesMultiEnumeratorChanges() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let (engine, _, stateStore) = makeLocalEngine(dir)
+
+        let folder = try await engine.createItem(
+            basedOn: TestItemTemplate(name: "Archive", type: .folder),
+            fields: [.filename],
+            contents: nil
+        )
+        let fileURL = try dir.file("doc.txt", bytes: Data("hello world".utf8))
+        let file = try await engine.createItem(
+            basedOn: TestItemTemplate(parent: folder.itemIdentifier, name: "doc.txt", type: .plainText, size: 11),
+            fields: [.filename, .contents],
+            contents: fileURL
+        )
+
+        // Matching requestedVersion succeeds
+        let okFetch = try await engine.fetchContents(
+            for: file.itemIdentifier,
+            requestedVersion: file.itemVersion,
+            destinationDirectory: dir.root.appendingPathComponent("FetchMatch")
+        )
+        #expect(try Data(contentsOf: okFetch.url) == Data("hello world".utf8))
+
+        // Stale requestedVersion throws versionNoLongerAvailable
+        let staleVersion = NSFileProviderItemVersion(
+            contentVersion: Data("stale-content-version".utf8),
+            metadataVersion: file.itemVersion.metadataVersion
+        )
+        do {
+            _ = try await engine.fetchContents(
+                for: file.itemIdentifier,
+                requestedVersion: staleVersion,
+                destinationDirectory: dir.root.appendingPathComponent("FetchStale")
+            )
+            Issue.record("Expected versionNoLongerAvailable")
+        } catch let fpError as NSFileProviderError {
+            #expect(fpError.code == .versionNoLongerAvailable)
+        }
+
+        // Trash the folder (making the nested file indirectly trashed), then delete the nested child cleanly
+        let trashedFolder = try await engine.modifyItem(
+            TestItemTemplate(id: folder.itemIdentifier.rawValue, parent: .trashContainer, name: "Archive", type: .folder),
+            baseVersion: folder.itemVersion,
+            changedFields: [.parentItemIdentifier],
+            contents: nil
+        )
+        let preHideAnchor = try await engine.currentSyncAnchor()
+
+        // Delete indirectly-trashed child must succeed (hide without throwing DriveError.missing)
+        try await engine.deleteItem(identifier: file.itemIdentifier)
+        await #expect(throws: NSFileProviderError.self) {
+            _ = try await engine.item(for: file.itemIdentifier)
+        }
+
+        // Hiding a trashed item bumps stateVersion so BOTH .workingSet and .trashContainer enumerators see the deletion
+        try await engine.deleteItem(identifier: trashedFolder.itemIdentifier)
+        let wsDiff = try await engine.enumerateChanges(container: .workingSet, from: preHideAnchor)
+        let trashDiff = try await engine.enumerateChanges(container: .trashContainer, from: preHideAnchor)
+        #expect(wsDiff.deleted.contains(trashedFolder.itemIdentifier))
+        #expect(trashDiff.deleted.contains(trashedFolder.itemIdentifier))
+        #expect(await !stateStore.hiddenTrashIDs().isEmpty)
+    }
+
+    @Test func teamDriveEnsureInitializedAuthRetryUsesReplicaOwnerKey() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let accountDID = "did:plc:teamuser1234567890abcd"
+        let spaceURI = "at:space/did:plc:teamgroup1234567890/blue.catbird.drive.team/main"
+        let replicaKey = TeamDriveMetadata.replicaKey(for: spaceURI)
+        let domainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: spaceURI)
+        let replica = DriveReplica(root: dir.root.appendingPathComponent("Offline"), account: replicaKey)
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let backing = DriveTestSpace().drive()
+        _ = try await DriveFiles.text("team doc", named: "handbook.txt", parent: nil, catalog: DriveCatalog(), storage: backing)
+
+        actor FlakyAuthStorage: DriveStorage {
+            let backing: any DriveStorage
+            var calls = 0
+            init(backing: any DriveStorage) { self.backing = backing }
+            nonisolated var v3Space: String? { nil }
+            func load() async throws -> DriveCatalog {
+                calls += 1
+                if calls == 1 {
+                    throw DriveSyncAuthError.authenticationRequired
+                }
+                return try await backing.load()
+            }
+            func blocks(of version: DriveVersion) async throws -> [String] {
+                try await backing.blocks(of: version)
+            }
+            func get(_ block: DriveBlock) async throws -> Data {
+                try await backing.get(block)
+            }
+            func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable, progress: @escaping DriveProgress) async throws -> DriveCatalog {
+                try await backing.commit(catalog, replacing: before, from: source, progress: progress)
+            }
+        }
+
+        let flaky = FlakyAuthStorage(backing: backing)
+        let engine = DriveFileProviderEngine(
+            domainID: domainID,
+            displayName: "Team Drive - Eng",
+            backend: .cloud(
+                accountDID: accountDID,
+                replica: replica,
+                remoteProvider: { flaky },
+                remoteLockURL: DriveCrossProcessLock.remoteLockURL(forTeamSpaceURI: spaceURI, locksRoot: dir.root.appendingPathComponent("Locks"))
+            ),
+            stateStore: DriveDomainStateStore(domainID: domainID, root: stateRoot),
+            configStore: DriveSharedConfigStore(root: stateRoot)
+        )
+
+        // First sync hits authenticationRequired, refreshes storage, and retries with owner: replica.ownerKey (NOT accountDID!)
+        try await engine.ensureInitialized()
+        #expect(await flaky.calls == 2)
+        let items = try await engine.enumerateItems(container: .rootContainer)
+        #expect(items.items.map(\.filename) == ["handbook.txt"])
+        let teamFile = try #require(items.items.first as? DriveFileProviderItem)
+        #expect(teamFile.isShared == true)
+    }
+
+    @Test func crossProcessDomainStateAndStatusStoresSerializeConcurrentWriters() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let stateRoot = dir.root.appendingPathComponent("SyncState")
+        let domainID = "concurrent-domain-test"
+
+        let storeA = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        let storeB = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        let conflictID = UUID()
+        let pinnedID = UUID()
+        let hiddenID = UUID()
+        let clientItemID = UUID()
+
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                _ = try await storeA.setConflictItemIDs([conflictID])
+            }
+            group.addTask {
+                _ = try await storeB.setPinned([pinnedID], pinned: true)
+            }
+            group.addTask {
+                try await storeA.hideInFinderTrash(id: hiddenID, trashedAt: Date())
+            }
+            group.addTask {
+                try await storeB.rememberClientID("client-concurrent-1", itemID: clientItemID)
+            }
+            try await group.waitForAll()
+        }
+
+        let verifier = DriveDomainStateStore(domainID: domainID, root: stateRoot)
+        #expect(await verifier.conflictItemIDs() == [conflictID])
+        #expect(await verifier.pinnedItemIDs() == [pinnedID])
+        #expect(await verifier.hiddenTrashIDs() == [hiddenID])
+        #expect(await verifier.mappedUUID(forClientID: "client-concurrent-1") == clientItemID)
+
+        // Concurrent status updates via updateStatus preserve prior timestamps
+        let configStore = DriveSharedConfigStore(root: stateRoot)
+        let syncedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        try configStore.saveStatus(DriveDomainSyncStatus(
+            domainID: domainID,
+            accountDID: "did:plc:concurrent",
+            displayName: "My Drive",
+            state: .upToDate,
+            lastSyncedAt: syncedAt
+        ))
+        let updated = try configStore.updateStatus(for: domainID) { existing in
+            DriveDomainSyncStatus(
+                domainID: domainID,
+                accountDID: existing?.accountDID,
+                displayName: existing?.displayName ?? "My Drive",
+                state: .pendingUpload,
+                lastSyncedAt: existing?.lastSyncedAt,
+                pendingChangesCount: 2
+            )
+        }
+        #expect(updated.lastSyncedAt == syncedAt)
+        #expect(updated.pendingChangesCount == 2)
+
+        // Deep-link URL builders produce well-formed canonical routes
+        #expect(DriveDeepLink.openURL().absoluteString == "atprotodrive://open")
+        #expect(DriveDeepLink.reconnectURL(accountDID: "did:plc:abc").absoluteString == "atprotodrive://reconnect?account=did:plc:abc")
+        #expect(DriveDeepLink.settingsURL(tab: "finder").absoluteString == "atprotodrive://settings/finder")
+    }
+
+    @Test func extensionInfoPlistCustomActionsAndActivationPredicatesEvaluateAgainstItems() throws {
+        // Locate ATProtoDriveFileProvider/Info.plist relative to this test file
+        let thisFile = URL(fileURLWithPath: #filePath)
+        let repoRoot = thisFile.deletingLastPathComponent().deletingLastPathComponent()
+        let plistURL = repoRoot.appendingPathComponent("ATProtoDriveFileProvider/Info.plist")
+        let plistData = try Data(contentsOf: plistURL)
+        let plist = try #require(try PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any])
+        let nsExtension = try #require(plist["NSExtension"] as? [String: Any])
+        let actions = try #require(nsExtension["NSExtensionFileProviderActions"] as? [[String: Any]])
+
+        var rulesByID: [String: NSPredicate] = [:]
+        for action in actions {
+            let id = try #require(action["NSExtensionFileProviderActionIdentifier"] as? String)
+            let name = try #require(action["NSExtensionFileProviderActionName"] as? String)
+            let rule = try #require(action["NSExtensionFileProviderActionActivationRule"] as? String)
+            #expect(!name.isEmpty)
+            rulesByID[id] = NSPredicate(format: rule)
+        }
+
+        let expectedIDs: [String] = [
+            DriveCustomActionID.revealInApp.rawValue,
+            DriveCustomActionID.resolveConflict.rawValue,
+            DriveCustomActionID.syncNow.rawValue,
+            DriveCustomActionID.keepOffline.rawValue,
+            DriveCustomActionID.evictLocal.rawValue,
+            DriveCustomActionID.star.rawValue,
+            DriveCustomActionID.unstar.rawValue,
+            DriveCustomActionID.copyLink.rawValue,
+        ]
+        for expected in expectedIDs {
+            #expect(rulesByID[expected] != nil)
+        }
+
+        var catalog = DriveCatalog()
+        let empty = DriveVersion(size: 0, blocks: [])
+        let activeID = UUID()
+        let trashedID = UUID()
+        try catalog.insert(DriveItem(id: activeID, parent: nil, name: "doc.txt", kind: .file, versions: [empty]))
+        try catalog.insert(DriveItem(id: trashedID, parent: nil, name: "old.txt", kind: .file, versions: [empty]))
+        try catalog.trash([trashedID])
+
+        let localActive = DriveFileProviderItem(
+            item: try #require(catalog.items[activeID]),
+            catalog: catalog,
+            isPendingUpload: false,
+            isCloudDomain: false,
+            isDownloadedLocally: true,
+            canEvictLocally: false
+        )
+        let cloudUnhydratedConflicted = DriveFileProviderItem(
+            item: try #require(catalog.items[activeID]),
+            catalog: catalog,
+            isPendingUpload: false,
+            conflictItemIDs: [activeID],
+            isCloudDomain: true,
+            isDownloadedLocally: false,
+            canEvictLocally: true
+        )
+        let cloudHydratedEvictable = DriveFileProviderItem(
+            item: try #require(catalog.items[activeID]),
+            catalog: catalog,
+            isPendingUpload: false,
+            isCloudDomain: true,
+            isDownloadedLocally: true,
+            canEvictLocally: true
+        )
+        let trashedItem = DriveFileProviderItem(
+            item: try #require(catalog.items[trashedID]),
+            catalog: catalog,
+            isPendingUpload: false,
+            isCloudDomain: true,
+            isDownloadedLocally: true,
+            canEvictLocally: true
+        )
+
+        func matches(_ actionID: NSFileProviderExtensionActionIdentifier, items: [DriveFileProviderItem]) -> Bool {
+            guard let predicate = rulesByID[actionID.rawValue] else { return false }
+            let context: [String: Any] = ["fileproviderItems": items]
+            return predicate.evaluate(with: context)
+        }
+
+        // Local item: Reveal, Copy Link, Star active; Sync Now, Keep Offline, Evict, Resolve Conflict hidden
+        #expect(matches(DriveCustomActionID.revealInApp, items: [localActive]))
+        #expect(matches(DriveCustomActionID.copyLink, items: [localActive]))
+        #expect(matches(DriveCustomActionID.star, items: [localActive]))
+        #expect(!matches(DriveCustomActionID.unstar, items: [localActive]))
+        #expect(!matches(DriveCustomActionID.syncNow, items: [localActive]))
+        #expect(!matches(DriveCustomActionID.keepOffline, items: [localActive]))
+        #expect(!matches(DriveCustomActionID.evictLocal, items: [localActive]))
+        #expect(!matches(DriveCustomActionID.resolveConflict, items: [localActive]))
+
+        // Cloud unhydrated conflicted item: Sync Now, Keep Offline, Resolve Conflict active; Evict hidden
+        #expect(matches(DriveCustomActionID.syncNow, items: [cloudUnhydratedConflicted]))
+        #expect(matches(DriveCustomActionID.keepOffline, items: [cloudUnhydratedConflicted]))
+        #expect(matches(DriveCustomActionID.resolveConflict, items: [cloudUnhydratedConflicted]))
+        #expect(!matches(DriveCustomActionID.evictLocal, items: [cloudUnhydratedConflicted]))
+
+        // Cloud hydrated evictable item: Evict active; Keep Offline hidden
+        #expect(matches(DriveCustomActionID.evictLocal, items: [cloudHydratedEvictable]))
+        #expect(!matches(DriveCustomActionID.keepOffline, items: [cloudHydratedEvictable]))
+
+        // Trashed item: Star/Unstar/Keep Offline/Evict all hidden; Reveal still works
+        #expect(matches(DriveCustomActionID.revealInApp, items: [trashedItem]))
+        #expect(!matches(DriveCustomActionID.star, items: [trashedItem]))
+        #expect(!matches(DriveCustomActionID.unstar, items: [trashedItem]))
+        #expect(!matches(DriveCustomActionID.keepOffline, items: [trashedItem]))
+        #expect(!matches(DriveCustomActionID.evictLocal, items: [trashedItem]))
+    }
 }
