@@ -2,7 +2,7 @@ import AppKit
 import Foundation
 import SwiftUI
 
-/// Immutable, deterministic tree model for rendering structured JSON in `BrowserInspectorView`.
+/// Immutable, deterministic tree model for rendering structured JSON across inspector surfaces.
 public struct JSONTreeNode: Identifiable, Equatable, Sendable {
     public enum Value: Equatable, Sendable {
         case object([JSONTreeNode])
@@ -30,6 +30,10 @@ public struct JSONTreeNode: Identifiable, Equatable, Sendable {
         }
     }
 
+    public var isExpandable: Bool {
+        !children.isEmpty
+    }
+
     public var children: [JSONTreeNode] {
         switch value {
         case .object(let children), .array(let children): children
@@ -54,44 +58,9 @@ public struct JSONTreeNode: Identifiable, Equatable, Sendable {
         }
     }
 
-    /// Parses a UTF-8 JSON string into a deterministic tree with alphabetically sorted object keys.
-    public static func parse(rawJSON: String) -> JSONTreeNode? {
-        guard let data = rawJSON.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
-            return nil
-        }
-        return makeNode(from: object, key: nil, path: "$")
-    }
-
-    public static func allContainerIDs(in root: JSONTreeNode) -> Set<String> {
-        var ids = Set<String>()
-        func collect(_ node: JSONTreeNode) {
-            if node.isContainer {
-                ids.insert(node.id)
-                for child in node.children {
-                    collect(child)
-                }
-            }
-        }
-        collect(root)
-        return ids
-    }
-
-    public static func defaultExpandedIDs(in root: JSONTreeNode, maxDepth: Int = 1) -> Set<String> {
-        var ids = Set<String>()
-        func collect(_ node: JSONTreeNode, depth: Int) {
-            guard node.isContainer, depth <= maxDepth else { return }
-            ids.insert(node.id)
-            for child in node.children {
-                collect(child, depth: depth + 1)
-            }
-        }
-        collect(root, depth: 0)
-        return ids
-    }
-
-    /// Formats this node's value for clipboard export (raw text for scalars, pretty JSON for containers).
-    public func formattedCopyValue() -> String {
+    /// Lazily formats this node for clipboard copying. Container subtrees are serialized to
+    /// sorted, pretty-printed JSON on demand rather than eagerly during parse.
+    nonisolated public func serializedCopyString() -> String {
         switch value {
         case .string(let text):
             return text
@@ -115,8 +84,129 @@ public struct JSONTreeNode: Identifiable, Equatable, Sendable {
         }
     }
 
+    /// Formats this node's value for clipboard export (raw text for scalars, pretty JSON for containers).
+    nonisolated public func formattedCopyValue() -> String {
+        serializedCopyString()
+    }
+
+    nonisolated internal func toJSONObject() -> Any {
+        switch value {
+        case .object(let children):
+            var dict: [String: Any] = [:]
+            dict.reserveCapacity(children.count)
+            for child in children {
+                if let key = child.key {
+                    dict[key] = child.toJSONObject()
+                }
+            }
+            return dict
+        case .array(let children):
+            return children.map { $0.toJSONObject() }
+        case .string(let text):
+            return text
+        case .number(let text):
+            if let intVal = Int64(text) {
+                return NSNumber(value: intVal)
+            }
+            if let uintVal = UInt64(text) {
+                return NSNumber(value: uintVal)
+            }
+            if let decimal = Decimal(string: text), !decimal.isNaN {
+                return NSDecimalNumber(decimal: decimal)
+            }
+            if let doubleVal = Double(text), doubleVal.isFinite {
+                return NSNumber(value: doubleVal)
+            }
+            return text
+        case .bool(let flag):
+            return NSNumber(value: flag)
+        case .null:
+            return NSNull()
+        }
+    }
+
+    /// Projects visible nodes into a flat list for `LazyVStack` rendering based on `expanded`.
+    nonisolated public func flattenedVisibleRows(
+        expanded: Set<String>,
+        unwrapRootContainer: Bool = true,
+        includeEmptyRoot: Bool = true,
+        treatEmptyContainersAsExpandable: Bool = false
+    ) -> [JSONTreeVisibleRow] {
+        var rows: [JSONTreeVisibleRow] = []
+
+        func visit(_ node: JSONTreeNode, depth: Int) {
+            let children = node.children
+            let isExpandable = treatEmptyContainersAsExpandable ? node.isContainer : !children.isEmpty
+            let isExpanded = isExpandable && expanded.contains(node.id)
+            rows.append(
+                JSONTreeVisibleRow(
+                    node: node,
+                    depth: depth,
+                    isExpandable: isExpandable,
+                    isExpanded: isExpanded
+                )
+            )
+            if isExpanded && !children.isEmpty {
+                for child in children {
+                    visit(child, depth: depth + 1)
+                }
+            }
+        }
+
+        if unwrapRootContainer {
+            switch value {
+            case .object(let children), .array(let children):
+                if !children.isEmpty {
+                    for child in children {
+                        visit(child, depth: 0)
+                    }
+                } else if includeEmptyRoot {
+                    visit(self, depth: 0)
+                }
+            default:
+                visit(self, depth: 0)
+            }
+        } else {
+            visit(self, depth: 0)
+        }
+
+        return rows
+    }
+
+    /// Parses a UTF-8 JSON string into a deterministic tree with alphabetically sorted object keys.
+    nonisolated public static func parse(rawJSON: String) -> JSONTreeNode? {
+        PreparedJSONTree.parse(rawJSON: rawJSON)?.root
+    }
+
+    nonisolated public static func allContainerIDs(in root: JSONTreeNode) -> Set<String> {
+        var ids = Set<String>()
+        func collect(_ node: JSONTreeNode) {
+            if node.isContainer {
+                ids.insert(node.id)
+                for child in node.children {
+                    collect(child)
+                }
+            }
+        }
+        collect(root)
+        return ids
+    }
+
+    nonisolated public static func defaultExpandedIDs(in root: JSONTreeNode, maxDepth: Int = 1) -> Set<String> {
+        var ids = Set<String>()
+        func collect(_ node: JSONTreeNode, depth: Int) {
+            guard node.isContainer, depth <= maxDepth else { return }
+            ids.insert(node.id)
+            for child in node.children {
+                collect(child, depth: depth + 1)
+            }
+        }
+        collect(root, depth: 0)
+        return ids
+    }
+
     /// Returns a pruned tree retaining nodes matching `query` (by key, path, or scalar value) and their ancestors.
-    public func filtered(matching query: String) -> JSONTreeNode? {
+    nonisolated public func filtered(matching query: String) -> JSONTreeNode? {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !needle.isEmpty else { return self }
 
@@ -151,7 +241,7 @@ public struct JSONTreeNode: Identifiable, Equatable, Sendable {
     }
 
     /// Counts matching leaf/key nodes within a tree for a search query.
-    public static func matchingLeafCount(in root: JSONTreeNode) -> Int {
+    nonisolated public static func matchingLeafCount(in root: JSONTreeNode) -> Int {
         switch root.value {
         case .object(let children), .array(let children):
             return children.reduce(0) { $0 + matchingLeafCount(in: $1) }
@@ -159,43 +249,180 @@ public struct JSONTreeNode: Identifiable, Equatable, Sendable {
             return 1
         }
     }
+}
 
-    private func toJSONObject() -> Any {
-        switch value {
-        case .object(let children):
-            var dict: [String: Any] = [:]
-            for child in children {
-                if let key = child.key {
-                    dict[key] = child.toJSONObject()
-                }
-            }
-            return dict
-        case .array(let children):
-            return children.map { $0.toJSONObject() }
-        case .string(let text):
-            return text
-        case .number(let number):
-            if let intVal = Int(number) { return intVal }
-            if let doubleVal = Double(number) { return doubleVal }
-            return number
-        case .bool(let flag):
-            return flag
-        case .null:
-            return NSNull()
+/// Flattened visible row projection for rendering a `JSONTreeNode` inside a `LazyVStack`.
+public struct JSONTreeVisibleRow: Identifiable, Equatable, Sendable {
+    public let node: JSONTreeNode
+    public let depth: Int
+    public let isExpandable: Bool
+    public let isExpanded: Bool
+
+    public var id: String { node.id }
+
+    public init(node: JSONTreeNode, depth: Int, isExpandable: Bool, isExpanded: Bool) {
+        self.node = node
+        self.depth = depth
+        self.isExpandable = isExpandable
+        self.isExpanded = isExpanded
+    }
+}
+
+/// Pre-parsed, immutable `Sendable` JSON tree with single-pass container and expansion indexes.
+public struct PreparedJSONTree: Equatable, Sendable {
+    public let root: JSONTreeNode
+    public let allContainerIDs: Set<String>
+    public let allExpandableChildIDs: Set<String>
+    public let defaultExpandedIDs: Set<String>
+    public let defaultExpandedTopLevelChildIDs: Set<String>
+
+    public init(
+        root: JSONTreeNode,
+        allContainerIDs: Set<String>,
+        allExpandableChildIDs: Set<String>,
+        defaultExpandedIDs: Set<String>,
+        defaultExpandedTopLevelChildIDs: Set<String>
+    ) {
+        self.root = root
+        self.allContainerIDs = allContainerIDs
+        self.allExpandableChildIDs = allExpandableChildIDs
+        self.defaultExpandedIDs = defaultExpandedIDs
+        self.defaultExpandedTopLevelChildIDs = defaultExpandedTopLevelChildIDs
+    }
+
+    /// Parses raw UTF-8 JSON and precomputes all container and default-expansion IDs in one pass.
+    nonisolated public static func parse(rawJSON: String, defaultMaxDepth: Int = 1) -> PreparedJSONTree? {
+        guard let data = rawJSON.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+            return nil
+        }
+
+        var allContainerIDs = Set<String>()
+        var allExpandableChildIDs = Set<String>()
+        var defaultExpandedIDs = Set<String>()
+        var defaultExpandedTopLevelChildIDs = Set<String>()
+
+        let root = makeNode(
+            from: object,
+            key: nil,
+            path: "$",
+            depth: 0,
+            defaultMaxDepth: defaultMaxDepth,
+            allContainerIDs: &allContainerIDs,
+            allExpandableChildIDs: &allExpandableChildIDs,
+            defaultExpandedIDs: &defaultExpandedIDs,
+            defaultExpandedTopLevelChildIDs: &defaultExpandedTopLevelChildIDs
+        )
+
+        return PreparedJSONTree(
+            root: root,
+            allContainerIDs: allContainerIDs,
+            allExpandableChildIDs: allExpandableChildIDs,
+            defaultExpandedIDs: defaultExpandedIDs,
+            defaultExpandedTopLevelChildIDs: defaultExpandedTopLevelChildIDs
+        )
+    }
+
+    /// Parses and indexes raw JSON off `@MainActor`, respecting structured task cancellation.
+    nonisolated public static func prepare(
+        rawJSON: String,
+        defaultMaxDepth: Int = 1
+    ) async -> PreparedJSONTree? {
+        guard !Task.isCancelled else { return nil }
+        let task = Task.detached(priority: .userInitiated) { () -> PreparedJSONTree? in
+            guard !Task.isCancelled else { return nil }
+            return PreparedJSONTree.parse(rawJSON: rawJSON, defaultMaxDepth: defaultMaxDepth)
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
         }
     }
 
-    private static func makeNode(from raw: Any, key: String?, path: String) -> JSONTreeNode {
+    nonisolated public func flattenedVisibleRows(
+        expanded: Set<String>,
+        unwrapRootContainer: Bool = true,
+        includeEmptyRoot: Bool = true,
+        treatEmptyContainersAsExpandable: Bool = false
+    ) -> [JSONTreeVisibleRow] {
+        root.flattenedVisibleRows(
+            expanded: expanded,
+            unwrapRootContainer: unwrapRootContainer,
+            includeEmptyRoot: includeEmptyRoot,
+            treatEmptyContainersAsExpandable: treatEmptyContainersAsExpandable
+        )
+    }
+
+    nonisolated private static func makeNode(
+        from raw: Any,
+        key: String?,
+        path: String,
+        depth: Int,
+        defaultMaxDepth: Int,
+        allContainerIDs: inout Set<String>,
+        allExpandableChildIDs: inout Set<String>,
+        defaultExpandedIDs: inout Set<String>,
+        defaultExpandedTopLevelChildIDs: inout Set<String>
+    ) -> JSONTreeNode {
         if let dict = raw as? [String: Any] {
+            allContainerIDs.insert(path)
+            if depth <= defaultMaxDepth {
+                defaultExpandedIDs.insert(path)
+            }
             let sortedKeys = dict.keys.sorted()
-            let children = sortedKeys.map { childKey in
-                makeNode(from: dict[childKey] as Any, key: childKey, path: "\(path).\(childKey)")
+            var children: [JSONTreeNode] = []
+            children.reserveCapacity(sortedKeys.count)
+            for childKey in sortedKeys {
+                children.append(
+                    makeNode(
+                        from: dict[childKey] as Any,
+                        key: childKey,
+                        path: "\(path).\(childKey)",
+                        depth: depth + 1,
+                        defaultMaxDepth: defaultMaxDepth,
+                        allContainerIDs: &allContainerIDs,
+                        allExpandableChildIDs: &allExpandableChildIDs,
+                        defaultExpandedIDs: &defaultExpandedIDs,
+                        defaultExpandedTopLevelChildIDs: &defaultExpandedTopLevelChildIDs
+                    )
+                )
+            }
+            if !children.isEmpty && depth >= 1 {
+                allExpandableChildIDs.insert(path)
+                if depth == 1 {
+                    defaultExpandedTopLevelChildIDs.insert(path)
+                }
             }
             return JSONTreeNode(id: path, key: key, value: .object(children))
         }
         if let array = raw as? [Any] {
-            let children = array.enumerated().map { index, element in
-                makeNode(from: element, key: "[\(index)]", path: "\(path)[\(index)]")
+            allContainerIDs.insert(path)
+            if depth <= defaultMaxDepth {
+                defaultExpandedIDs.insert(path)
+            }
+            var children: [JSONTreeNode] = []
+            children.reserveCapacity(array.count)
+            for (index, element) in array.enumerated() {
+                children.append(
+                    makeNode(
+                        from: element,
+                        key: "[\(index)]",
+                        path: "\(path)[\(index)]",
+                        depth: depth + 1,
+                        defaultMaxDepth: defaultMaxDepth,
+                        allContainerIDs: &allContainerIDs,
+                        allExpandableChildIDs: &allExpandableChildIDs,
+                        defaultExpandedIDs: &defaultExpandedIDs,
+                        defaultExpandedTopLevelChildIDs: &defaultExpandedTopLevelChildIDs
+                    )
+                )
+            }
+            if !children.isEmpty && depth >= 1 {
+                allExpandableChildIDs.insert(path)
+                if depth == 1 {
+                    defaultExpandedTopLevelChildIDs.insert(path)
+                }
             }
             return JSONTreeNode(id: path, key: key, value: .array(children))
         }
@@ -242,8 +469,8 @@ public struct JSONTreeView: View {
     public let onOpenATURI: ((String) -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var cachedRoot: JSONTreeNode?
-    @State private var parsedForJSON: String?
+    @State private var preparedTree: PreparedJSONTree?
+    @State private var preparedForRawJSON: String?
     @State private var expandedIDs: Set<String> = []
     @State private var filterText = ""
     @State private var isFilterVisible = false
@@ -255,11 +482,8 @@ public struct JSONTreeView: View {
         self.onOpenATURI = onOpenATURI
     }
 
-    private var activeRoot: JSONTreeNode? {
-        if parsedForJSON == rawJSON {
-            return cachedRoot
-        }
-        return JSONTreeNode.parse(rawJSON: rawJSON)
+    private var activeTree: PreparedJSONTree? {
+        preparedForRawJSON == rawJSON ? preparedTree : nil
     }
 
     private var isFiltering: Bool {
@@ -267,8 +491,8 @@ public struct JSONTreeView: View {
     }
 
     public var body: some View {
-        let root = activeRoot
-        let displayedRoot = root.flatMap { isFiltering ? $0.filtered(matching: filterText) : $0 }
+        let tree = activeTree
+        let displayedRoot = tree.flatMap { isFiltering ? $0.root.filtered(matching: filterText) : $0.root }
         let palette = JSONSyntaxPalette(colorScheme: colorScheme)
 
         VStack(alignment: .leading, spacing: 8) {
@@ -287,7 +511,7 @@ public struct JSONTreeView: View {
 
                 Spacer(minLength: 0)
 
-                if root != nil {
+                if tree != nil {
                     Button {
                         isFilterVisible.toggle()
                         if isFilterVisible {
@@ -305,11 +529,11 @@ public struct JSONTreeView: View {
                     .accessibilityLabel("Filter JSON")
                 }
 
-                if let root, root.isContainer, !isFiltering {
-                    let allIDs = JSONTreeNode.allContainerIDs(in: root)
+                if let tree, tree.root.isContainer, !isFiltering {
+                    let allIDs = tree.allContainerIDs
                     let allExpanded = allIDs.isSubset(of: expandedIDs)
                     Button(allExpanded ? "Collapse All" : "Expand All") {
-                        expandedIDs = allExpanded ? [root.id] : allIDs
+                        expandedIDs = allExpanded ? [tree.root.id] : allIDs
                     }
                     .buttonStyle(.plain)
                     .font(.caption)
@@ -370,51 +594,43 @@ public struct JSONTreeView: View {
                 )
             }
 
-            if root != nil {
+            if preparedForRawJSON != rawJSON {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Parsing JSON…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(
+                    DriveTheme.subtleSurfaceFill,
+                    in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card, style: .continuous)
+                        .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                )
+            } else if tree != nil {
                 if let displayedRoot {
-                    let effectiveExpandedIDs: Binding<Set<String>> = if isFiltering {
-                        .constant(JSONTreeNode.allContainerIDs(in: displayedRoot))
-                    } else if parsedForJSON == rawJSON {
-                        $expandedIDs
-                    } else {
-                        Binding(
-                            get: { JSONTreeNode.defaultExpandedIDs(in: displayedRoot, maxDepth: 1) },
-                            set: { expandedIDs = $0 }
-                        )
-                    }
-                    VStack(alignment: .leading, spacing: 4) {
-                        if case .object(let children) = displayedRoot.value, !children.isEmpty {
-                            ForEach(children) { child in
-                                JSONTreeRowView(
-                                    node: child,
-                                    depth: 0,
-                                    expandedIDs: effectiveExpandedIDs,
-                                    palette: palette,
-                                    onOpenATURI: onOpenATURI,
-                                    onCopy: { text, label in
-                                        copyString(text, feedback: label)
-                                    }
-                                )
-                            }
-                        } else if case .array(let children) = displayedRoot.value, !children.isEmpty {
-                            ForEach(children) { child in
-                                JSONTreeRowView(
-                                    node: child,
-                                    depth: 0,
-                                    expandedIDs: effectiveExpandedIDs,
-                                    palette: palette,
-                                    onOpenATURI: onOpenATURI,
-                                    onCopy: { text, label in
-                                        copyString(text, feedback: label)
-                                    }
-                                )
-                            }
-                        } else {
+                    let effectiveExpanded = isFiltering
+                        ? JSONTreeNode.allContainerIDs(in: displayedRoot)
+                        : expandedIDs
+                    let rows = displayedRoot.flattenedVisibleRows(
+                        expanded: effectiveExpanded,
+                        unwrapRootContainer: true,
+                        includeEmptyRoot: true,
+                        treatEmptyContainersAsExpandable: true
+                    )
+                    LazyVStack(alignment: .leading, spacing: 4) {
+                        ForEach(rows) { row in
                             JSONTreeRowView(
-                                node: displayedRoot,
-                                depth: 0,
-                                expandedIDs: effectiveExpandedIDs,
+                                row: row,
                                 palette: palette,
+                                onToggle: { toggleExpanded(row.id) },
+                                onExpandSubtree: { expandSubtree(of: row.node) },
+                                onCollapseSubtree: { collapseSubtree(of: row.node) },
                                 onOpenATURI: onOpenATURI,
                                 onCopy: { text, label in
                                     copyString(text, feedback: label)
@@ -469,15 +685,33 @@ public struct JSONTreeView: View {
                 )
             }
         }
-        .onChange(of: rawJSON, initial: true) { _, newValue in
-            guard parsedForJSON != newValue else { return }
-            let parsed = JSONTreeNode.parse(rawJSON: newValue)
-            cachedRoot = parsed
-            parsedForJSON = newValue
-            expandedIDs = parsed.map { JSONTreeNode.defaultExpandedIDs(in: $0, maxDepth: 1) } ?? []
+        .task(id: rawJSON) {
+            let targetJSON = rawJSON
+            guard preparedForRawJSON != targetJSON else { return }
+            let prepared = await PreparedJSONTree.prepare(rawJSON: targetJSON, defaultMaxDepth: 1)
+            guard !Task.isCancelled, rawJSON == targetJSON else { return }
+            preparedTree = prepared
+            preparedForRawJSON = targetJSON
+            expandedIDs = prepared?.defaultExpandedIDs ?? []
             filterText = ""
             copyFeedback = nil
         }
+    }
+
+    private func toggleExpanded(_ id: String) {
+        if expandedIDs.contains(id) {
+            expandedIDs.remove(id)
+        } else {
+            expandedIDs.insert(id)
+        }
+    }
+
+    private func expandSubtree(of node: JSONTreeNode) {
+        expandedIDs.formUnion(JSONTreeNode.allContainerIDs(in: node))
+    }
+
+    private func collapseSubtree(of node: JSONTreeNode) {
+        expandedIDs.subtract(JSONTreeNode.allContainerIDs(in: node))
     }
 
     private func copyString(_ value: String, feedback: String) {
@@ -494,88 +728,61 @@ public struct JSONTreeView: View {
 }
 
 private struct JSONTreeRowView: View {
-    let node: JSONTreeNode
-    let depth: Int
-    @Binding var expandedIDs: Set<String>
+    let row: JSONTreeVisibleRow
     let palette: JSONSyntaxPalette
+    let onToggle: () -> Void
+    let onExpandSubtree: () -> Void
+    let onCollapseSubtree: () -> Void
     let onOpenATURI: ((String) -> Void)?
     let onCopy: (String, String) -> Void
 
-    private var isExpanded: Bool {
-        expandedIDs.contains(node.id)
-    }
+    private var node: JSONTreeNode { row.node }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                if node.isContainer {
-                    Button {
-                        if isExpanded {
-                            expandedIDs.remove(node.id)
-                        } else {
-                            expandedIDs.insert(node.id)
-                        }
-                    } label: {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.tertiary)
-                            .frame(width: 12, height: 12)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(isExpanded ? "Collapse \(node.key ?? "node")" : "Expand \(node.key ?? "node")")
-                } else {
-                    Spacer()
-                        .frame(width: 12, height: 1)
-                }
-
-                if let key = node.key {
-                    Text(key)
-                        .font(.system(.caption, design: .monospaced).weight(.medium))
-                        .foregroundStyle(palette.key)
-                        .textSelection(.enabled)
-                    Text(":")
-                        .font(.system(.caption, design: .monospaced))
+        HStack(alignment: .firstTextBaseline, spacing: 4) {
+            if row.isExpandable {
+                Button(action: onToggle) {
+                    Image(systemName: row.isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(.tertiary)
+                        .frame(width: 12, height: 12)
                 }
-
-                valueView
-            }
-            .padding(.leading, CGFloat(depth) * 12)
-            .contextMenu {
-                Button("Copy Value", systemImage: "doc.on.doc") {
-                    onCopy(node.formattedCopyValue(), "Copied value")
-                }
-                Button("Copy Path", systemImage: "point.topleft.down.to.point.bottomright.curvepath") {
-                    onCopy(node.id, "Copied path")
-                }
-                if let key = node.key {
-                    Button("Copy Key", systemImage: "key") {
-                        onCopy(key, "Copied key")
-                    }
-                }
-                if node.isContainer {
-                    Divider()
-                    let subtreeIDs = JSONTreeNode.allContainerIDs(in: node)
-                    Button("Expand Subtree", systemImage: "chevron.down") {
-                        expandedIDs.formUnion(subtreeIDs)
-                    }
-                    Button("Collapse Subtree", systemImage: "chevron.right") {
-                        expandedIDs.subtract(subtreeIDs)
-                    }
-                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(row.isExpanded ? "Collapse \(node.key ?? "node")" : "Expand \(node.key ?? "node")")
+            } else {
+                Spacer()
+                    .frame(width: 12, height: 1)
             }
 
-            if node.isContainer && isExpanded {
-                ForEach(node.children) { child in
-                    JSONTreeRowView(
-                        node: child,
-                        depth: depth + 1,
-                        expandedIDs: $expandedIDs,
-                        palette: palette,
-                        onOpenATURI: onOpenATURI,
-                        onCopy: onCopy
-                    )
+            if let key = node.key {
+                Text(key)
+                    .font(.system(.caption, design: .monospaced).weight(.medium))
+                    .foregroundStyle(palette.key)
+                    .textSelection(.enabled)
+                Text(":")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+
+            valueView
+        }
+        .padding(.leading, CGFloat(row.depth) * 12)
+        .contextMenu {
+            Button("Copy Value", systemImage: "doc.on.doc") {
+                onCopy(node.serializedCopyString(), "Copied value")
+            }
+            Button("Copy Path", systemImage: "point.topleft.down.to.point.bottomright.curvepath") {
+                onCopy(node.id, "Copied path")
+            }
+            if let key = node.key {
+                Button("Copy Key", systemImage: "key") {
+                    onCopy(key, "Copied key")
                 }
+            }
+            if node.isContainer {
+                Divider()
+                Button("Expand Subtree", systemImage: "chevron.down", action: onExpandSubtree)
+                Button("Collapse Subtree", systemImage: "chevron.right", action: onCollapseSubtree)
             }
         }
     }
@@ -584,13 +791,7 @@ private struct JSONTreeRowView: View {
     private var valueView: some View {
         switch node.value {
         case .object, .array:
-            Button {
-                if isExpanded {
-                    expandedIDs.remove(node.id)
-                } else {
-                    expandedIDs.insert(node.id)
-                }
-            } label: {
+            Button(action: onToggle) {
                 Text(node.collapsedSummary)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(.secondary)

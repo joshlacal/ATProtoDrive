@@ -5,6 +5,7 @@
 
 import Foundation
 import Petrel
+import ServiceManagement
 import SwiftUI
 import Testing
 @testable import ATProtoDrive
@@ -842,5 +843,113 @@ struct ServerAndAccountControlInvariantTests {
         #expect(summary.contains("https://pds.example"))
         #expect(summary.contains("Published"))
         #expect(summary.contains("1 matched, 0 missing"))
+    }
+
+    @Test("Redacted support bundle exports diagnostics with 0o600 permissions while excluding tokens, recovery codes, and filenames")
+    func redactedSupportBundleExcludesSensitiveData() throws {
+        let dashRecoveryCode = "AAAAA-BBBBB-CCCCC-DDDDD-EEEEE-FFFFF-GGGGG-HHHHH"
+        let spaceRecoveryCode = "AAAA BBBB CCCC DDDD EEEE FFFF GGGG HHHH JJJJ KKKK"
+        let snapshot = AccountDiagnosticsSnapshot(
+            did: fixtureAliceDID,
+            handle: "alice.spaces-alpha.bsky.network",
+            authMode: .cab,
+            resolvedPDSURL: URL(string: "https://pds.example/xrpc?token=secret-oauth-token"),
+            declaredHandle: "alice.spaces-alpha.bsky.network",
+            hasSpaceKEMKey: true,
+            hasSpaceHostService: false,
+            spaceHostURL: nil,
+            requestedScopes: ["atproto", "transition:generic"],
+            grantedScopes: ["atproto"],
+            status: .connected,
+            diagnosticNote: "Check Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig and recovery \(dashRecoveryCode) or \(spaceRecoveryCode)"
+        )
+        let domainStatus = DriveDomainSyncStatus(
+            domainID: "account-abc",
+            accountDID: fixtureAliceDID,
+            displayName: "My Drive - alice",
+            state: .error,
+            pendingChangesCount: 2,
+            lastError: "Upload failed for /Users/alice/PrivateTaxes2026.pdf with token=topsecret",
+            transferItems: [
+                DriveDomainTransferItem(
+                    filename: "PrivateTaxes2026.pdf",
+                    relativePath: "/Finance/PrivateTaxes2026.pdf",
+                    direction: .upload,
+                    byteSize: 4096,
+                    state: .failed,
+                    errorMessage: "HTTP 400 AccountBlobQuotaExceeded while uploading \"PrivateTaxes2026.pdf\""
+                ),
+            ]
+        )
+        let failedJob = TransferJobRecord(
+            kind: .blobDownload,
+            title: "SecretMedicalRecord.docx",
+            state: .failed,
+            requiredAccountDIDs: [fixtureAliceDID],
+            bytesCompleted: 512,
+            totalBytes: 2048,
+            destinationPath: "/Users/alice/Downloads/SecretMedicalRecord.docx",
+            errorMessage: "HTTP 503 ServiceUnavailable at https://pds.example/blob?access_token=xyz123"
+        )
+        let footprint = DriveLocalFootprint(
+            objectsCacheBytes: 1_000_000,
+            offlineReplicaBytes: 2_000_000,
+            encryptedBackupsBytes: 500_000
+        )
+
+        let bundle = RedactedSupportBundle.build(
+            appVersion: "1.2.3",
+            appBuild: "45",
+            macOSVersion: "Version 15.4",
+            accountDID: fixtureAliceDID,
+            authMode: .cab,
+            snapshot: snapshot,
+            finderMounted: true,
+            finderUserEnabled: true,
+            domainStatus: domainStatus,
+            syncAgentStatus: .enabled,
+            backgroundSyncEnabled: true,
+            syncPaused: false,
+            localFootprint: footprint,
+            transferJobs: [failedJob]
+        )
+
+        let tempDir = try DriveTestDirectory()
+        defer { tempDir.cleanUp() }
+        let exportedURL = tempDir.root.appendingPathComponent("support-bundle.json")
+        try bundle.write(to: exportedURL)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: exportedURL.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+
+        let jsonData = try Data(contentsOf: exportedURL)
+        let jsonString = try #require(String(data: jsonData, encoding: .utf8))
+
+        // Verify expected diagnostics fields are present
+        #expect(jsonString.contains("1.2.3"))
+        #expect(jsonString.contains("Version 15.4"))
+        #expect(jsonString.contains(fixtureAliceDID))
+        #expect(jsonString.contains("https://pds.example"))
+        #expect(jsonString.contains("AccountBlobQuotaExceeded"))
+        #expect(jsonString.contains("3500000"))
+        #expect(jsonString.contains("Enabled"))
+
+        // Verify strict redaction allowlist: no tokens, JWTs, recovery codes, or user filenames/paths
+        let forbidden = [
+            "secret-oauth-token",
+            "topsecret",
+            "xyz123",
+            "eyJhbGciOiJIUzI1NiJ9",
+            dashRecoveryCode,
+            spaceRecoveryCode,
+            "PrivateTaxes2026.pdf",
+            "SecretMedicalRecord.docx",
+            "/Users/alice",
+            "/Finance/",
+        ]
+        for secret in forbidden {
+            #expect(!jsonString.contains(secret), "Sensitive value '\(secret)' leaked into support bundle")
+        }
     }
 }

@@ -110,8 +110,8 @@ public final class BackupBlobMetadataCache: Sendable {
     private struct Storage: Sendable {
         var blobsByCID: [String: [BackupReferencedBlob]] = [:]
         var insertionOrder: [String] = []
-        var hitCount: Int = 0
-        var missCount: Int = 0
+        var hitCount = 0
+        var missCount = 0
     }
 
     private let maxEntries: Int

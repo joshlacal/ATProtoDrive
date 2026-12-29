@@ -2996,8 +2996,8 @@ struct BackupServiceTests {
         let diffCached = BackupSnapshotDiff.compute(baseline: baseline, target: target, blobCache: cache)
         let diffUncached = BackupSnapshotDiff.compute(baseline: baseline, target: target)
         #expect(diffCached == diffUncached)
-        #expect(cache.metrics.hits == 3) // unchangedBlobRecord, unchangedPlainRecord, removedRecord
-        #expect(cache.metrics.misses == baseline.count + 2) // modifiedNewRecord, addedRecord
+        #expect(cache.metrics.hits == 3)
+        #expect(cache.metrics.misses == baseline.count + 2)
 
         // 3. Recomputing the same diff hits cache for every single entry with zero new misses
         let missesBeforeRepeat = cache.metrics.misses
@@ -3168,5 +3168,68 @@ struct BackupServiceTests {
         let precomputedBlobsData = try Data(contentsOf: precomputedDest.appendingPathComponent("blobs-manifest.json"))
         let fallbackBlobsData = try Data(contentsOf: fallbackDest.appendingPathComponent("blobs-manifest.json"))
         #expect(precomputedBlobsData == fallbackBlobsData)
+    }
+
+    @Test("BackupJSONTreeNode lazily serializes container copyValue and PreparedBackupJSONTree flattens visible rows")
+    func backupJSONTreeNodeLazyCopyAndFlattenedRows() async throws {
+        let rawJSON = """
+        {
+          "zebra": {
+            "count": 42,
+            "flag": true,
+            "nested": ["first", null]
+          },
+          "alpha": "hello"
+        }
+        """
+
+        let prepared = await PreparedBackupJSONTree.prepare(jsonString: rawJSON)
+        #expect(prepared.nodes.map(\.key) == ["alpha", "zebra"])
+        #expect(prepared.defaultExpandedIDs == ["$.zebra"])
+        #expect(prepared.allExpandableIDs == ["$.zebra", "$.zebra.nested"])
+
+        // Collapsed view exposes only top-level rows
+        let collapsedRows = prepared.flattenedVisibleRows(expanded: [])
+        #expect(collapsedRows.map(\.id) == ["$.alpha", "$.zebra"])
+        #expect(collapsedRows[0].isExpandable == false)
+        #expect(collapsedRows[1].isExpandable == true)
+        #expect(collapsedRows[1].isExpanded == false)
+
+        // Default expanded view opens top-level containers without recursing into grandchildren
+        let defaultRows = prepared.flattenedVisibleRows(expanded: prepared.defaultExpandedIDs)
+        #expect(defaultRows.map(\.id) == [
+            "$.alpha",
+            "$.zebra",
+            "$.zebra.count",
+            "$.zebra.flag",
+            "$.zebra.nested",
+        ])
+        #expect(defaultRows.first { $0.id == "$.zebra.count" }?.depth == 1)
+
+        // Full expansion exposes leaf array elements
+        let allRows = prepared.flattenedVisibleRows(expanded: prepared.allExpandableIDs)
+        #expect(allRows.map(\.id) == [
+            "$.alpha",
+            "$.zebra",
+            "$.zebra.count",
+            "$.zebra.flag",
+            "$.zebra.nested",
+            "$.zebra.nested[0]",
+            "$.zebra.nested[1]",
+        ])
+        #expect(allRows.last?.depth == 2)
+
+        // Lazy copyValue produces valid pretty-printed sorted JSON for container nodes
+        let zebraNode = try #require(prepared.nodes.first { $0.key == "zebra" })
+        let copiedData = try #require(zebraNode.copyValue.data(using: .utf8))
+        let reparsed = try #require(JSONSerialization.jsonObject(with: copiedData) as? [String: Any])
+        #expect((reparsed["count"] as? NSNumber)?.intValue == 42)
+        #expect((reparsed["flag"] as? NSNumber)?.boolValue == true)
+        #expect((reparsed["nested"] as? [Any])?.count == 2)
+
+        // Scalar copyValues remain exact
+        let alphaNode = try #require(prepared.nodes.first { $0.key == "alpha" })
+        #expect(alphaNode.copyValue == "hello")
+        #expect(BackupJSONTreeNode.allExpandableIDs(in: prepared.nodes) == prepared.allExpandableIDs)
     }
 }

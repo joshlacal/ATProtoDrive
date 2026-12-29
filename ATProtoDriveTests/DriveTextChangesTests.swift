@@ -173,6 +173,26 @@ struct DriveTextChangesTests {
         #expect(DriveByteDelta.format(-2_500).hasPrefix("−"))
     }
 
+    @Test func sideBySideDiffPrecomputesChangedRowsEquivalentToFilter() throws {
+        let pairs: [(String, String)] = [
+            ("", ""),
+            ("Same\nLines\n", "Same\nLines\n"),
+            ("Only left\nSecond\n", ""),
+            ("", "Only right\nSecond\n"),
+            ("Alpha\nOld line\nGamma\nDelta\n", "Alpha\nNew line\nExtra\nGamma\nDelta\n"),
+            ("A\nB\nC\nD\n", "A\nX\nC\nY\nZ\n")
+        ]
+        for (left, right) in pairs {
+            let diff = try DriveSideBySideDiff(left: left, right: right)
+            #expect(diff.changedRows == diff.rows.filter(\.changed))
+            #expect(diff.changedRows.allSatisfy { $0.changed })
+        }
+
+        let identical = try DriveSideBySideDiff(left: "Hello\nWorld\n", right: "Hello\nWorld\n")
+        #expect(identical.changedRows.isEmpty)
+        #expect(identical.rows.count == 2)
+    }
+
     @Test func scrubberLabelThinningAlwaysIncludesSelectedAndPreventsOverlap() {
         #expect(DriveComparisonHelpers.visibleScrubberLabelIndices(count: 0, selectedIndex: 0, usableWidth: 500, minimumSpacing: 100).isEmpty)
         #expect(DriveComparisonHelpers.visibleScrubberLabelIndices(count: 1, selectedIndex: 0, usableWidth: 500, minimumSpacing: 100) == [0])

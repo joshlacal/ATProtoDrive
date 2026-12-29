@@ -8,7 +8,7 @@ import Foundation
 import SwiftUI
 
 /// Parsed node in a collapsible JSON outline tree for offline record inspection.
-public struct BackupJSONTreeNode: Identifiable, Sendable {
+public struct BackupJSONTreeNode: Identifiable, Equatable, Sendable {
     public enum ValueKind: Equatable, Sendable {
         case object(count: Int)
         case array(count: Int)
@@ -21,20 +21,58 @@ public struct BackupJSONTreeNode: Identifiable, Sendable {
     public let id: String
     public let key: String?
     public let kind: ValueKind
-    public let copyValue: String
     public let children: [BackupJSONTreeNode]
 
     public var isContainer: Bool { !children.isEmpty }
 
-    public static func parse(jsonString: String) -> [BackupJSONTreeNode] {
-        guard let data = jsonString.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
-            return []
+    /// Lazily serializes container subtrees into sorted pretty-printed JSON on demand,
+    /// avoiding eager `JSONSerialization.data` overhead during tree parsing.
+    nonisolated public var copyValue: String {
+        switch kind {
+        case .string(let text):
+            return text
+        case .number(let text):
+            return text
+        case .bool(let flag):
+            return flag ? "true" : "false"
+        case .null:
+            return "null"
+        case .object, .array:
+            let object = toJSONObject()
+            guard JSONSerialization.isValidJSONObject(object),
+                  let data = try? JSONSerialization.data(
+                      withJSONObject: object,
+                      options: [.prettyPrinted, .sortedKeys]
+                  ),
+                  let text = String(data: data, encoding: .utf8) else {
+                return collapsedSummary
+            }
+            return text
         }
-        return makeNodes(from: object, path: "$")
     }
 
-    public static func allExpandableIDs(in nodes: [BackupJSONTreeNode]) -> Set<String> {
+    nonisolated private var collapsedSummary: String {
+        switch kind {
+        case .object(let count):
+            return "{\(count) \(count == 1 ? "key" : "keys")}"
+        case .array(let count):
+            return "[\(count) \(count == 1 ? "item" : "items")]"
+        case .string(let text):
+            return text
+        case .number(let text):
+            return text
+        case .bool(let flag):
+            return flag ? "true" : "false"
+        case .null:
+            return "null"
+        }
+    }
+
+    nonisolated public static func parse(jsonString: String) -> [BackupJSONTreeNode] {
+        PreparedBackupJSONTree.parse(jsonString: jsonString).nodes
+    }
+
+    nonisolated public static func allExpandableIDs(in nodes: [BackupJSONTreeNode]) -> Set<String> {
         var ids = Set<String>()
         func visit(_ node: BackupJSONTreeNode) {
             if node.isContainer {
@@ -46,66 +84,252 @@ public struct BackupJSONTreeNode: Identifiable, Sendable {
         return ids
     }
 
-    private static func makeNodes(from value: Any, path: String) -> [BackupJSONTreeNode] {
-        if let dict = value as? [String: Any] {
-            return dict.keys.sorted().map { key in
-                makeNode(key: key, value: dict[key] ?? NSNull(), path: "\(path).\(key)")
+    nonisolated internal func toJSONObject() -> Any {
+        switch kind {
+        case .object:
+            var dict: [String: Any] = [:]
+            dict.reserveCapacity(children.count)
+            for child in children {
+                if let key = child.key {
+                    dict[key] = child.toJSONObject()
+                }
             }
-        }
-        if let array = value as? [Any] {
-            return array.enumerated().map { index, element in
-                makeNode(key: "[\(index)]", value: element, path: "\(path)[\(index)]")
+            return dict
+        case .array:
+            return children.map { $0.toJSONObject() }
+        case .string(let text):
+            return text
+        case .number(let text):
+            if let intVal = Int64(text) {
+                return NSNumber(value: intVal)
             }
+            if let uintVal = UInt64(text) {
+                return NSNumber(value: uintVal)
+            }
+            if let decimal = Decimal(string: text), !decimal.isNaN {
+                return NSDecimalNumber(decimal: decimal)
+            }
+            if let doubleVal = Double(text), doubleVal.isFinite {
+                return NSNumber(value: doubleVal)
+            }
+            return text
+        case .bool(let flag):
+            return NSNumber(value: flag)
+        case .null:
+            return NSNull()
         }
-        return [makeNode(key: nil, value: value, path: path)]
+    }
+}
+
+/// Flattened visible row projection for rendering `BackupJSONTreeNode` inside a `LazyVStack`.
+struct BackupJSONVisibleRow: Identifiable, Equatable, Sendable {
+    let node: BackupJSONTreeNode
+    let depth: Int
+    let isExpandable: Bool
+    let isExpanded: Bool
+
+    var id: String { node.id }
+}
+
+/// Pre-parsed, immutable `Sendable` JSON tree with single-pass expandable-container indexes.
+struct PreparedBackupJSONTree: Equatable, Sendable {
+    let nodes: [BackupJSONTreeNode]
+    let allExpandableIDs: Set<String>
+    let defaultExpandedIDs: Set<String>
+
+    nonisolated static func parse(jsonString: String) -> PreparedBackupJSONTree {
+        guard let data = jsonString.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else {
+            return PreparedBackupJSONTree(nodes: [], allExpandableIDs: [], defaultExpandedIDs: [])
+        }
+        var allExpandableIDs = Set<String>()
+        var defaultExpandedIDs = Set<String>()
+        let nodes = makeNodes(
+            from: object,
+            path: "$",
+            allExpandableIDs: &allExpandableIDs,
+            defaultExpandedIDs: &defaultExpandedIDs
+        )
+        return PreparedBackupJSONTree(
+            nodes: nodes,
+            allExpandableIDs: allExpandableIDs,
+            defaultExpandedIDs: defaultExpandedIDs
+        )
     }
 
-    private static func makeNode(key: String?, value: Any, path: String) -> BackupJSONTreeNode {
+    nonisolated static func prepare(jsonString: String) async -> PreparedBackupJSONTree {
+        guard !Task.isCancelled else {
+            return PreparedBackupJSONTree(nodes: [], allExpandableIDs: [], defaultExpandedIDs: [])
+        }
+        let task = Task.detached(priority: .userInitiated) { () -> PreparedBackupJSONTree in
+            guard !Task.isCancelled else {
+                return PreparedBackupJSONTree(nodes: [], allExpandableIDs: [], defaultExpandedIDs: [])
+            }
+            return PreparedBackupJSONTree.parse(jsonString: jsonString)
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
+    nonisolated func flattenedVisibleRows(expanded: Set<String>) -> [BackupJSONVisibleRow] {
+        var rows: [BackupJSONVisibleRow] = []
+        rows.reserveCapacity(nodes.count)
+
+        func visit(_ node: BackupJSONTreeNode, depth: Int) {
+            let isExpandable = node.isContainer
+            let isExpanded = isExpandable && expanded.contains(node.id)
+            rows.append(
+                BackupJSONVisibleRow(
+                    node: node,
+                    depth: depth,
+                    isExpandable: isExpandable,
+                    isExpanded: isExpanded
+                )
+            )
+            if isExpanded {
+                for child in node.children {
+                    visit(child, depth: depth + 1)
+                }
+            }
+        }
+
+        for node in nodes {
+            visit(node, depth: 0)
+        }
+        return rows
+    }
+
+    nonisolated private static func makeNodes(
+        from value: Any,
+        path: String,
+        allExpandableIDs: inout Set<String>,
+        defaultExpandedIDs: inout Set<String>
+    ) -> [BackupJSONTreeNode] {
         if let dict = value as? [String: Any] {
-            let children = dict.keys.sorted().map { childKey in
-                makeNode(key: childKey, value: dict[childKey] ?? NSNull(), path: "\(path).\(childKey)")
+            let sortedKeys = dict.keys.sorted()
+            var nodes: [BackupJSONTreeNode] = []
+            nodes.reserveCapacity(sortedKeys.count)
+            for key in sortedKeys {
+                nodes.append(
+                    makeNode(
+                        key: key,
+                        value: dict[key] ?? NSNull(),
+                        path: "\(path).\(key)",
+                        depth: 0,
+                        allExpandableIDs: &allExpandableIDs,
+                        defaultExpandedIDs: &defaultExpandedIDs
+                    )
+                )
+            }
+            return nodes
+        }
+        if let array = value as? [Any] {
+            var nodes: [BackupJSONTreeNode] = []
+            nodes.reserveCapacity(array.count)
+            for (index, element) in array.enumerated() {
+                nodes.append(
+                    makeNode(
+                        key: "[\(index)]",
+                        value: element,
+                        path: "\(path)[\(index)]",
+                        depth: 0,
+                        allExpandableIDs: &allExpandableIDs,
+                        defaultExpandedIDs: &defaultExpandedIDs
+                    )
+                )
+            }
+            return nodes
+        }
+        return [
+            makeNode(
+                key: nil,
+                value: value,
+                path: path,
+                depth: 0,
+                allExpandableIDs: &allExpandableIDs,
+                defaultExpandedIDs: &defaultExpandedIDs
+            )
+        ]
+    }
+
+    nonisolated private static func makeNode(
+        key: String?,
+        value: Any,
+        path: String,
+        depth: Int,
+        allExpandableIDs: inout Set<String>,
+        defaultExpandedIDs: inout Set<String>
+    ) -> BackupJSONTreeNode {
+        if let dict = value as? [String: Any] {
+            let sortedKeys = dict.keys.sorted()
+            var children: [BackupJSONTreeNode] = []
+            children.reserveCapacity(sortedKeys.count)
+            for childKey in sortedKeys {
+                children.append(
+                    makeNode(
+                        key: childKey,
+                        value: dict[childKey] ?? NSNull(),
+                        path: "\(path).\(childKey)",
+                        depth: depth + 1,
+                        allExpandableIDs: &allExpandableIDs,
+                        defaultExpandedIDs: &defaultExpandedIDs
+                    )
+                )
+            }
+            if !children.isEmpty {
+                allExpandableIDs.insert(path)
+                if depth == 0 {
+                    defaultExpandedIDs.insert(path)
+                }
             }
             return BackupJSONTreeNode(
                 id: path,
                 key: key,
                 kind: .object(count: dict.count),
-                copyValue: serializedCopy(value),
                 children: children
             )
         }
         if let array = value as? [Any] {
-            let children = array.enumerated().map { index, element in
-                makeNode(key: "[\(index)]", value: element, path: "\(path)[\(index)]")
+            var children: [BackupJSONTreeNode] = []
+            children.reserveCapacity(array.count)
+            for (index, element) in array.enumerated() {
+                children.append(
+                    makeNode(
+                        key: "[\(index)]",
+                        value: element,
+                        path: "\(path)[\(index)]",
+                        depth: depth + 1,
+                        allExpandableIDs: &allExpandableIDs,
+                        defaultExpandedIDs: &defaultExpandedIDs
+                    )
+                )
+            }
+            if !children.isEmpty {
+                allExpandableIDs.insert(path)
+                if depth == 0 {
+                    defaultExpandedIDs.insert(path)
+                }
             }
             return BackupJSONTreeNode(
                 id: path,
                 key: key,
                 kind: .array(count: array.count),
-                copyValue: serializedCopy(value),
                 children: children
             )
         }
         if let string = value as? String {
-            return BackupJSONTreeNode(id: path, key: key, kind: .string(string), copyValue: string, children: [])
+            return BackupJSONTreeNode(id: path, key: key, kind: .string(string), children: [])
         }
         if let number = value as? NSNumber {
             if CFGetTypeID(number) == CFBooleanGetTypeID() {
-                let flag = number.boolValue
-                return BackupJSONTreeNode(id: path, key: key, kind: .bool(flag), copyValue: flag ? "true" : "false", children: [])
+                return BackupJSONTreeNode(id: path, key: key, kind: .bool(number.boolValue), children: [])
             }
-            let text = number.stringValue
-            return BackupJSONTreeNode(id: path, key: key, kind: .number(text), copyValue: text, children: [])
+            return BackupJSONTreeNode(id: path, key: key, kind: .number(number.stringValue), children: [])
         }
-        return BackupJSONTreeNode(id: path, key: key, kind: .null, copyValue: "null", children: [])
-    }
-
-    private static func serializedCopy(_ value: Any) -> String {
-        guard JSONSerialization.isValidJSONObject(value),
-              let data = try? JSONSerialization.data(withJSONObject: value, options: [.prettyPrinted, .sortedKeys]),
-              let text = String(data: data, encoding: .utf8) else {
-            return String(describing: value)
-        }
-        return text
+        return BackupJSONTreeNode(id: path, key: key, kind: .null, children: [])
     }
 }
 
@@ -157,6 +381,17 @@ public struct LocalBackupBrowserView: View {
     private struct LoadRequest: Hashable {
         let packageID: UUID
         let attempt: Int
+    }
+
+    private struct TreeTaskKey: Equatable, Sendable {
+        let recordID: BackupRecordEntry.ID
+        let prettyJSON: String
+    }
+
+    private struct DiffTaskKey: Equatable, Sendable {
+        let recordID: BackupRecordEntry.ID
+        let baselineJSON: String?
+        let targetJSON: String?
     }
 
     private struct CollectionGroup: Identifiable, Sendable {
@@ -301,8 +536,8 @@ public struct LocalBackupBrowserView: View {
     // Core snapshot state
     @State private var activePackage: BackupPackageSummary
     @State private var targetRecords: [BackupRecordEntry] = []
-    @State private var baselineRecords: [BackupRecordEntry]? = nil
-    @State private var liveRecords: [BackupRecordEntry]? = nil
+    @State private var baselineRecords: [BackupRecordEntry]?
+    @State private var liveRecords: [BackupRecordEntry]?
     @State private var comparisonState: ComparisonState = .singleSnapshot
     @State private var activeSnapshotDiff: BackupSnapshotDiff = .singleSnapshot([])
     @State private var allEntryIDs: [BackupRecordEntry.ID] = []
@@ -312,37 +547,44 @@ public struct LocalBackupBrowserView: View {
     @State private var visibleEntryIDs: [BackupRecordEntry.ID] = []
     @State private var selectionSnapshot: SelectionSnapshot = .empty
     @State private var blobMetadataCache = BackupBlobMetadataCache()
-    @State private var isLoadingRecords: Bool = false
-    @State private var isLoadingLive: Bool = false
-    @State private var liveComparisonError: String? = nil
-    @State private var loadError: String? = nil
-    @State private var reloadAttempt: Int = 0
-    @State private var filterTask: Task<Void, Never>? = nil
+    @State private var isLoadingRecords = false
+    @State private var isLoadingLive = false
+    @State private var liveComparisonError: String?
+    @State private var loadError: String?
+    @State private var reloadAttempt = 0
+    @State private var filterTask: Task<Void, Never>?
     @State private var filterGeneration: UInt64 = 0
-    @State private var baselineLoadTask: Task<Void, Never>? = nil
-    @State private var liveLoadTask: Task<Void, Never>? = nil
+    @State private var baselineLoadTask: Task<Void, Never>?
+    @State private var liveLoadTask: Task<Void, Never>?
 
     // Filtering, sorting & selection state
     @State private var selectedCollectionFilter: CollectionFilter = .all
     @State private var diffFilter: BackupDiffFilter = .all
-    @State private var searchText: String = ""
+    @State private var searchText = ""
     @State private var find = BackupBrowserFind()
     @FocusState private var isSearchFocused: Bool
     @State private var sortColumn: SortColumn = .collection
-    @State private var sortAscending: Bool = true
+    @State private var sortAscending = true
     @State private var checkedRecordIDs: Set<BackupRecordEntry.ID> = []
-    @State private var focusedRecordID: BackupRecordEntry.ID? = nil
+    @State private var focusedRecordID: BackupRecordEntry.ID?
 
     // Inspector & chrome state
     @State private var inspectorMode: InspectorMode = .tree
     @State private var expandedJSONNodes = Set<String>()
-    @State private var showingMetadataPopover: Bool = false
-    @State private var verificationReport: BackupVerificationReport? = nil
-    @State private var isVerifying: Bool = false
-    @State private var verificationError: String? = nil
-    @State private var transientStatusText: String? = nil
-    @State private var transientStatusTask: Task<Void, Never>? = nil
-    @State private var exportError: String? = nil
+    @State private var preparedJSONTree: PreparedBackupJSONTree?
+    @State private var preparedTreeKey: TreeTaskKey?
+    @State private var isPreparingJSONTree = false
+    @State private var preparedDiffLines: [BackupJSONDiffLine] = []
+    @State private var preparedDiffCounts = BackupJSONDiffCounts(added: 0, modified: 0, removed: 0, context: 0)
+    @State private var preparedDiffKey: DiffTaskKey?
+    @State private var isPreparingDiff = false
+    @State private var showingMetadataPopover = false
+    @State private var verificationReport: BackupVerificationReport?
+    @State private var isVerifying = false
+    @State private var verificationError: String?
+    @State private var transientStatusText: String?
+    @State private var transientStatusTask: Task<Void, Never>?
+    @State private var exportError: String?
 
     #if DEBUG
     private let previewTimelineOverride: [BackupPackageSummary]?
@@ -393,6 +635,7 @@ public struct LocalBackupBrowserView: View {
             sortColumn: .collection,
             sortAscending: true
         )
+        let initialFocusID = focusedID ?? derived.filtered.first?.id
         _activePackage = State(initialValue: previewTargetPackage)
         _targetRecords = State(initialValue: targetRecords)
         _baselineRecords = State(initialValue: baselineRecords)
@@ -405,7 +648,23 @@ public struct LocalBackupBrowserView: View {
         _collectionGroups = State(initialValue: derived.collectionGroups)
         _filteredEntries = State(initialValue: derived.filtered)
         _visibleEntryIDs = State(initialValue: derived.visibleEntryIDs)
-        _focusedRecordID = State(initialValue: focusedID ?? derived.filtered.first?.id)
+        _selectionSnapshot = State(initialValue: .empty)
+        _focusedRecordID = State(initialValue: initialFocusID)
+        if let initialFocusID, let entry = derived.entriesByID[initialFocusID] {
+            let lines = BackupJSONDiffEngine.unifiedDiff(
+                baselineJSON: entry.baselineRecord?.prettyJSON,
+                targetJSON: entry.targetRecord?.prettyJSON
+            )
+            let counts = BackupJSONDiffEngine.counts(in: lines)
+            let diffKey = DiffTaskKey(
+                recordID: entry.id,
+                baselineJSON: entry.baselineRecord?.prettyJSON,
+                targetJSON: entry.targetRecord?.prettyJSON
+            )
+            _preparedDiffLines = State(initialValue: lines)
+            _preparedDiffCounts = State(initialValue: counts)
+            _preparedDiffKey = State(initialValue: diffKey)
+        }
     }
     #endif
 
@@ -648,6 +907,20 @@ public struct LocalBackupBrowserView: View {
         )
     }
 
+    private var activeTreeTaskKey: TreeTaskKey? {
+        guard inspectorMode == .tree, let entry = focusedEntry else { return nil }
+        return TreeTaskKey(recordID: entry.id, prettyJSON: entry.prettyJSON)
+    }
+
+    private var activeDiffTaskKey: DiffTaskKey? {
+        guard inspectorMode == .diff, isComparing, let entry = focusedEntry else { return nil }
+        return DiffTaskKey(
+            recordID: entry.id,
+            baselineJSON: entry.baselineRecord?.prettyJSON,
+            targetJSON: entry.targetRecord?.prettyJSON
+        )
+    }
+
     private var activeVerificationReport: BackupVerificationReport? {
         verificationReport ?? backupStore?.verificationReports[activePackage.id]
     }
@@ -737,11 +1010,45 @@ public struct LocalBackupBrowserView: View {
         .onChange(of: checkedRecordIDs) { _, _ in
             refreshSelectionSnapshot()
         }
-        .onChange(of: focusedRecordID) { _, newID in
-            if let newID, let entry = entriesByID[newID] {
-                let parsed = BackupJSONTreeNode.parse(jsonString: entry.prettyJSON)
-                expandedJSONNodes = Set(parsed.filter(\.isContainer).map(\.id))
+        .task(id: activeTreeTaskKey) {
+            guard let key = activeTreeTaskKey else {
+                isPreparingJSONTree = false
+                return
             }
+            if preparedTreeKey == key {
+                isPreparingJSONTree = false
+                return
+            }
+            isPreparingJSONTree = true
+            let prepared = await PreparedBackupJSONTree.prepare(jsonString: key.prettyJSON)
+            guard !Task.isCancelled, activeTreeTaskKey == key else { return }
+            preparedJSONTree = prepared
+            preparedTreeKey = key
+            expandedJSONNodes = prepared.defaultExpandedIDs
+            isPreparingJSONTree = false
+        }
+        .task(id: activeDiffTaskKey) {
+            guard let key = activeDiffTaskKey else {
+                isPreparingDiff = false
+                return
+            }
+            if preparedDiffKey == key {
+                isPreparingDiff = false
+                return
+            }
+            isPreparingDiff = true
+            let result = (try? await Self.runOffMainActor { () -> ([BackupJSONDiffLine], BackupJSONDiffCounts) in
+                let lines = BackupJSONDiffEngine.unifiedDiff(
+                    baselineJSON: key.baselineJSON,
+                    targetJSON: key.targetJSON
+                )
+                return (lines, BackupJSONDiffEngine.counts(in: lines))
+            }) ?? ([], BackupJSONDiffCounts(added: 0, modified: 0, removed: 0, context: 0))
+            guard !Task.isCancelled, activeDiffTaskKey == key else { return }
+            preparedDiffLines = result.0
+            preparedDiffCounts = result.1
+            preparedDiffKey = key
+            isPreparingDiff = false
         }
         .onDisappear {
             transientStatusTask?.cancel()
@@ -1795,11 +2102,17 @@ public struct LocalBackupBrowserView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            let lines = BackupJSONDiffEngine.unifiedDiff(
+            let expectedKey = DiffTaskKey(
+                recordID: entry.id,
                 baselineJSON: entry.baselineRecord?.prettyJSON,
                 targetJSON: entry.targetRecord?.prettyJSON
             )
-            let lineCounts = BackupJSONDiffEngine.counts(in: lines)
+            let isMatch = preparedDiffKey == expectedKey
+            let lines = isMatch ? preparedDiffLines : []
+            let lineCounts = isMatch
+                ? preparedDiffCounts
+                : BackupJSONDiffCounts(added: 0, modified: 0, removed: 0, context: 0)
+
             VStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
                     Text(entry.status.rawValue)
@@ -1809,7 +2122,11 @@ public struct LocalBackupBrowserView: View {
                         .padding(.vertical, 2)
                         .background(deltaColor(for: entry.status).opacity(0.14), in: Capsule())
 
-                    if lineCounts.totalChanges > 0 {
+                    if !isMatch && isPreparingDiff {
+                        Text("Computing diff…")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    } else if lineCounts.totalChanges > 0 {
                         HStack(spacing: 6) {
                             if lineCounts.added > 0 {
                                 Text("+\(lineCounts.added)").foregroundStyle(DriveTheme.encryptedGreen)
@@ -1823,7 +2140,7 @@ public struct LocalBackupBrowserView: View {
                         }
                         .font(.system(.caption2, design: .monospaced).weight(.semibold))
                         .monospacedDigit()
-                    } else {
+                    } else if isMatch {
                         Text("No field changes")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -1839,33 +2156,47 @@ public struct LocalBackupBrowserView: View {
                             .font(.caption2)
                     }
                     .buttonStyle(.borderless)
+                    .disabled(lines.isEmpty)
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
 
                 Divider()
 
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 1) {
-                        ForEach(lines) { line in
-                            Text(line.text)
-                                .font(.system(.caption, design: .monospaced))
-                                .foregroundStyle(diffLineForeground(line.kind))
-                                .textSelection(.enabled)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 2)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(diffLineBackground(line.kind))
-                        }
+                if !isMatch && isPreparingDiff {
+                    VStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("Computing diff…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 1) {
+                            ForEach(lines) { line in
+                                Text(line.text)
+                                    .font(.system(.caption, design: .monospaced))
+                                    .foregroundStyle(diffLineForeground(line.kind))
+                                    .textSelection(.enabled)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 2)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(diffLineBackground(line.kind))
+                            }
+                        }
+                        .padding(.vertical, 8)
+                    }
                 }
             }
         }
     }
 
     private func treeInspectorContent(_ entry: BackupRecordDiffEntry) -> some View {
-        let parsedNodes = BackupJSONTreeNode.parse(jsonString: entry.prettyJSON)
+        let expectedKey = TreeTaskKey(recordID: entry.id, prettyJSON: entry.prettyJSON)
+        let activeTree = preparedTreeKey == expectedKey ? preparedJSONTree : nil
+        let visibleRows = activeTree?.flattenedVisibleRows(expanded: expandedJSONNodes) ?? []
 
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -1877,9 +2208,9 @@ public struct LocalBackupBrowserView: View {
 
                 Spacer()
 
-                if !parsedNodes.isEmpty {
+                if let activeTree, !activeTree.allExpandableIDs.isEmpty {
                     Button("Expand All") {
-                        expandedJSONNodes = BackupJSONTreeNode.allExpandableIDs(in: parsedNodes)
+                        expandedJSONNodes = activeTree.allExpandableIDs
                     }
                     .buttonStyle(.borderless)
                     .font(.caption2)
@@ -1905,14 +2236,37 @@ public struct LocalBackupBrowserView: View {
 
             Divider()
 
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 2) {
-                    ForEach(parsedNodes) { node in
-                        jsonTreeNodeView(node, depth: 0)
-                    }
+            if preparedTreeKey != expectedKey && isPreparingJSONTree {
+                VStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Parsing JSON…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        ForEach(visibleRows) { row in
+                            BackupJSONTreeRowView(
+                                row: row,
+                                onToggle: {
+                                    if expandedJSONNodes.contains(row.id) {
+                                        expandedJSONNodes.remove(row.id)
+                                    } else {
+                                        expandedJSONNodes.insert(row.id)
+                                    }
+                                },
+                                onCopy: {
+                                    copyToPasteboard(row.node.copyValue, label: "Copied value")
+                                }
+                            )
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
     }
@@ -2024,102 +2378,6 @@ public struct LocalBackupBrowserView: View {
         .padding(.vertical, 8)
     }
 
-    // MARK: - JSON Tree Node Rendering
-
-    private func jsonTreeNodeView(_ node: BackupJSONTreeNode, depth: Int) -> AnyView {
-        let isExpanded = expandedJSONNodes.contains(node.id)
-
-        return AnyView(
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
-                    if depth > 0 {
-                        Color.clear.frame(width: CGFloat(depth) * 14, height: 1)
-                    }
-
-                    if node.isContainer {
-                        Button {
-                            if isExpanded {
-                                expandedJSONNodes.remove(node.id)
-                            } else {
-                                expandedJSONNodes.insert(node.id)
-                            }
-                        } label: {
-                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 10)
-                        }
-                        .buttonStyle(.plain)
-                    } else {
-                        Color.clear.frame(width: 10, height: 1)
-                    }
-
-                    if let key = node.key {
-                        Text(key)
-                            .font(.system(.caption, design: .monospaced).weight(.medium))
-                            .foregroundStyle(DriveTheme.systemAccent)
-                        Text(":")
-                            .font(.system(.caption, design: .monospaced))
-                            .foregroundStyle(.tertiary)
-                    }
-
-                    jsonValueLabel(node.kind)
-                        .textSelection(.enabled)
-
-                    Spacer(minLength: 4)
-
-                    Button {
-                        copyToPasteboard(node.copyValue, label: "Copied value")
-                    } label: {
-                        Image(systemName: "doc.on.doc")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Copy node value")
-                }
-                .padding(.vertical, 2)
-
-                if node.isContainer && isExpanded {
-                    ForEach(node.children) { child in
-                        jsonTreeNodeView(child, depth: depth + 1)
-                    }
-                }
-            }
-        )
-    }
-
-    @ViewBuilder
-    private func jsonValueLabel(_ kind: BackupJSONTreeNode.ValueKind) -> some View {
-        switch kind {
-        case .object(let count):
-            Text("{\(count) \(count == 1 ? "key" : "keys")}")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-        case .array(let count):
-            Text("[\(count) \(count == 1 ? "item" : "items")]")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-        case .string(let text):
-            Text("\"\(text)\"")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.primary)
-                .lineLimit(3)
-        case .number(let num):
-            Text(num)
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.indigo)
-        case .bool(let flag):
-            Text(flag ? "true" : "false")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.orange)
-        case .null:
-            Text("null")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.tertiary)
-        }
-    }
-
     // MARK: - Pinned Bottom Hairline Status Bar
 
     private var bottomStatusBar: some View {
@@ -2172,6 +2430,19 @@ public struct LocalBackupBrowserView: View {
     }
 
     // MARK: - Styling Helpers
+
+    private func deltaColor(for status: BackupRecordDeltaStatus) -> Color {
+        switch status {
+        case .added:
+            return .green
+        case .modified:
+            return .orange
+        case .removed:
+            return .red
+        case .unchanged:
+            return .secondary
+        }
+    }
 
     nonisolated private static func deltaSortRank(_ status: BackupRecordDeltaStatus) -> Int {
         switch status {
@@ -2264,6 +2535,13 @@ public struct LocalBackupBrowserView: View {
         checkedRecordIDs = []
         focusedRecordID = nil
         expandedJSONNodes = []
+        preparedJSONTree = nil
+        preparedTreeKey = nil
+        isPreparingJSONTree = false
+        preparedDiffLines = []
+        preparedDiffCounts = BackupJSONDiffCounts(added: 0, modified: 0, removed: 0, context: 0)
+        preparedDiffKey = nil
+        isPreparingDiff = false
         searchText = ""
         verificationReport = nil
         verificationError = nil
@@ -2296,17 +2574,16 @@ public struct LocalBackupBrowserView: View {
             let resolvedTargetPackage: BackupPackageSummary
             let resolvedBaselinePackage: BackupPackageSummary?
             let loadedTarget: [BackupRecordEntry]
-            var loadedBaseline: [BackupRecordEntry]? = nil
+            var loadedBaseline: [BackupRecordEntry]?
 
             if let pair = comparisonPair {
                 if pair.target.id == initialPackage.id {
-                    async let targetRecordsTask = loadRecords(for: initialPackage)
-                    async let baselineRecordsTask = loadBaselineRecordsIfAvailable(for: pair.baseline)
-
-                    loadedTarget = try await targetRecordsTask
-                    let maybeBaseline = await baselineRecordsTask
+                    async let targetTask = loadRecords(for: initialPackage)
+                    async let baselineTask = loadOptionalRecords(for: pair.baseline)
+                    loadedTarget = try await targetTask
+                    let base = await baselineTask
                     try Task.checkCancellation()
-                    if let base = maybeBaseline {
+                    if let base {
                         resolvedTargetPackage = initialPackage
                         resolvedBaselinePackage = pair.baseline
                         loadedBaseline = base
@@ -2315,13 +2592,12 @@ public struct LocalBackupBrowserView: View {
                         resolvedBaselinePackage = nil
                     }
                 } else {
-                    async let baseRecordsTask = loadRecords(for: initialPackage)
-                    async let newerRecordsTask = loadBaselineRecordsIfAvailable(for: pair.target)
-
-                    let base = try await baseRecordsTask
-                    let maybeNewer = await newerRecordsTask
+                    async let baseTask = loadRecords(for: initialPackage)
+                    async let newerTask = loadOptionalRecords(for: pair.target)
+                    let base = try await baseTask
+                    let newer = await newerTask
                     try Task.checkCancellation()
-                    if let newer = maybeNewer {
+                    if let newer {
                         resolvedTargetPackage = pair.target
                         resolvedBaselinePackage = initialPackage
                         loadedTarget = newer
@@ -2425,11 +2701,8 @@ public struct LocalBackupBrowserView: View {
         }
     }
 
-    private func loadBaselineRecordsIfAvailable(
-        for previous: BackupPackageSummary?
-    ) async -> [BackupRecordEntry]? {
-        guard let previous else { return nil }
-        return try? await loadRecords(for: previous)
+    private func loadOptionalRecords(for pkg: BackupPackageSummary) async -> [BackupRecordEntry]? {
+        try? await loadRecords(for: pkg)
     }
 
     private func scheduleFilterUpdate(debounced: Bool) {
@@ -2834,6 +3107,8 @@ public struct LocalBackupBrowserView: View {
     }
 }
 
+/// Isolated table row view that keeps pointer hover state local so hovering rows never
+/// invalidates `LocalBackupBrowserView` or its right-hand inspector pane.
 private struct BackupRecordRowView: View {
     let entry: BackupRecordDiffEntry
     let isChecked: Bool
@@ -2846,7 +3121,7 @@ private struct BackupRecordRowView: View {
     let onExportSingle: () -> Void
     let onCopy: (String, String) -> Void
 
-    @State private var isHovered: Bool = false
+    @State private var isHovered = false
 
     private var dragRecordCount: Int {
         isChecked && checkedRecordCount > 1 ? checkedRecordCount : 1
@@ -2933,13 +3208,9 @@ private struct BackupRecordRowView: View {
             .padding(.vertical, 4)
         }
         .contextMenu {
-            Button(isChecked ? "Deselect Record" : "Select Record for Export") {
-                onToggleCheck()
-            }
+            Button(isChecked ? "Deselect Record" : "Select Record for Export", action: onToggleCheck)
 
-            Button("Export Record…") {
-                onExportSingle()
-            }
+            Button("Export Record…", action: onExportSingle)
 
             Divider()
 
@@ -2972,6 +3243,89 @@ private struct BackupRecordRowView: View {
             return .red
         case .unchanged:
             return .secondary
+        }
+    }
+}
+
+/// Concrete flattened JSON tree row for `LocalBackupBrowserView` (replaces recursive `AnyView`).
+private struct BackupJSONTreeRowView: View {
+    let row: BackupJSONVisibleRow
+    let onToggle: () -> Void
+    let onCopy: () -> Void
+
+    private var node: BackupJSONTreeNode { row.node }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            if row.depth > 0 {
+                Color.clear.frame(width: CGFloat(row.depth) * 14, height: 1)
+            }
+
+            if row.isExpandable {
+                Button(action: onToggle) {
+                    Image(systemName: row.isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 10)
+                }
+                .buttonStyle(.plain)
+            } else {
+                Color.clear.frame(width: 10, height: 1)
+            }
+
+            if let key = node.key {
+                Text(key)
+                    .font(.system(.caption, design: .monospaced).weight(.medium))
+                    .foregroundStyle(DriveTheme.systemAccent)
+                Text(":")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+
+            valueLabel
+                .textSelection(.enabled)
+
+            Spacer(minLength: 4)
+
+            Button(action: onCopy) {
+                Image(systemName: "doc.on.doc")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            .buttonStyle(.plain)
+            .help("Copy node value")
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private var valueLabel: some View {
+        switch node.kind {
+        case .object(let count):
+            Text("{\(count) \(count == 1 ? "key" : "keys")}")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+        case .array(let count):
+            Text("[\(count) \(count == 1 ? "item" : "items")]")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+        case .string(let text):
+            Text("\"\(text)\"")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.primary)
+                .lineLimit(3)
+        case .number(let num):
+            Text(num)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.indigo)
+        case .bool(let flag):
+            Text(flag ? "true" : "false")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.orange)
+        case .null:
+            Text("null")
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.tertiary)
         }
     }
 }
