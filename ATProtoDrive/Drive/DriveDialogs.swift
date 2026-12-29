@@ -82,6 +82,10 @@ struct DriveDialogView: View {
     @State private var groupItems: [DriveItem] = []
     @FocusState private var nameFocused: Bool
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     var body: some View {
         Group {
             switch dialog {
@@ -104,10 +108,20 @@ struct DriveDialogView: View {
                     DriveVersionComparison(disk: disk, item: item, previous: previous, current: current)
                 } else {
                     VStack(spacing: 16) {
-                        Text("This document is no longer available on this Mac.")
-                        Button("Done") { model.dialog = nil }.keyboardShortcut(.defaultAction)
+                        ContentUnavailableView(
+                            "Comparison Unavailable",
+                            systemImage: "doc.questionmark",
+                            description: Text("This document is no longer available on this Mac.")
+                        )
+                        HStack {
+                            Spacer()
+                            Button("Done") { model.dialog = nil }
+                                .buttonStyle(.borderedProminent)
+                                .keyboardShortcut(.defaultAction)
+                        }
                     }
-                    .padding(24)
+                    .frame(width: 360)
+                    .padding(22)
                 }
             case .offline:
                 DriveOfflineSheet(model: model)
@@ -147,7 +161,7 @@ struct DriveDialogView: View {
             case .repair:
                 DriveRepairView(model: model, isSheet: true)
             default:
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 14) {
                     switch dialog {
                     case .newFolder: nameEditor(nil)
                     case .group(let ids, let parent): groupEditor(ids, in: parent)
@@ -155,10 +169,43 @@ struct DriveDialogView: View {
                     case .move: DriveMovePicker(model: model)
                     default: EmptyView()
                     }
-                    if let error = model.problem { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-                    if let busy = model.modalBusy ?? model.activeMutationLabel { ProgressView(busy).controlSize(.small) }
+                    if let error = model.problem {
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(DriveTheme.destructiveRed)
+                                .font(.callout)
+                            Text(error)
+                                .font(.callout)
+                                .foregroundStyle(DriveTheme.destructiveRed)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(
+                            DriveTheme.bannerFill(
+                                for: DriveTheme.destructiveRed,
+                                colorScheme: colorScheme,
+                                contrast: contrast,
+                                reduceTransparency: reduceTransparency
+                            ),
+                            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                                .strokeBorder(DriveTheme.destructiveRed.opacity(0.32), lineWidth: 1)
+                        )
+                    }
+                    if let busy = model.modalBusy ?? model.activeMutationLabel {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(busy)
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
-                .padding(24)
+                .padding(22)
                 .disabled(model.hasModalOperation || model.activeMutationLabel != nil)
                 .interactiveDismissDisabled(model.hasModalOperation || model.activeMutationLabel != nil)
             }
@@ -183,64 +230,162 @@ struct DriveDialogView: View {
                     await names.update(input, catalog: model.catalog, folder: folder, item: item)
                 }
                 .onChange(of: name) { model.problem = nil }
+
             switch names.result(for: name) {
             case .invalid(let message):
-                Label(message, systemImage: "exclamationmark.circle").foregroundStyle(.secondary)
-            case .occupied(let suggestion):
-                Label("That name is already in use here.", systemImage: "exclamationmark.circle")
-                HStack(spacing: 12) {
-                    Text(verbatim: suggestion)
-                        .lineLimit(1).truncationMode(.middle).help(suggestion)
-                    Spacer(minLength: 0)
-                    Button("Use Suggestion") {
-                        name = suggestion
-                        nameFocused = true
-                    }
-                    .fixedSize()
-                    .accessibilityHint("Use \(suggestion) without saving yet")
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .font(.caption)
+                        .padding(.top, 1)
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-            default: EmptyView()
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    DriveTheme.bannerFill(
+                        for: DriveTheme.destructiveRed,
+                        colorScheme: colorScheme,
+                        contrast: contrast,
+                        reduceTransparency: reduceTransparency
+                    ),
+                    in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                )
+
+            case .occupied(let suggestion):
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.circle.fill")
+                            .foregroundStyle(DriveTheme.conflictAmber)
+                            .font(.caption)
+                        Text("That name is already in use here.")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.primary)
+                    }
+                    HStack(spacing: 10) {
+                        Text(verbatim: suggestion)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(suggestion)
+                        Spacer(minLength: 0)
+                        Button("Use Suggestion") {
+                            name = suggestion
+                            nameFocused = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .fixedSize()
+                        .accessibilityHint("Use \(suggestion) without saving yet")
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    DriveTheme.bannerFill(
+                        for: DriveTheme.conflictAmber,
+                        colorScheme: colorScheme,
+                        contrast: contrast,
+                        reduceTransparency: reduceTransparency
+                    ),
+                    in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                        .strokeBorder(DriveTheme.conflictAmber.opacity(0.32), lineWidth: 1)
+                )
+
+            default:
+                EmptyView()
             }
         }
     }
 
     private func groupEditor(_ ids: Set<UUID>, in parent: UUID?) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("New Folder with Selection", systemImage: "folder.badge.plus").font(.title2.weight(.semibold))
+            HStack(spacing: 10) {
+                Image(systemName: "folder.badge.plus")
+                    .font(.title2)
+                    .foregroundStyle(DriveTheme.folderCyanGradient)
+                Text("New Folder with Selection")
+                    .font(.title2.weight(.semibold))
+                Spacer(minLength: 0)
+                DriveStatusPill("\(ids.count) \(ids.count == 1 ? "item" : "items")")
+            }
+
             nameField(in: parent)
-            Text(ids.count == 1 ? "Move this item into the new folder" : "Move \(ids.count) items into the new folder")
+
+            Text(ids.count == 1 ? "Move this item into the new folder:" : "Move \(ids.count.formatted()) items into the new folder:")
+                .font(.callout)
                 .foregroundStyle(.secondary)
+                .monospacedDigit()
+
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
+                LazyVStack(alignment: .leading, spacing: 6) {
                     ForEach(groupItems) { item in
                         HStack(spacing: 8) {
-                            DriveIcon(item: item, size: 20)
-                            Text(item.name).lineLimit(1).truncationMode(.middle)
+                            DriveIcon(item: item, size: 18)
+                            Text(item.name)
+                                .font(.callout)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
                             Spacer()
-                            Text(item.isFolder ? "Folder" : item.displaySize).foregroundStyle(.secondary)
+                            Text(item.isFolder ? "Folder" : item.displaySize)
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
                         }
                     }
                 }
                 .padding(10)
             }
-            .frame(height: min(180, CGFloat(ids.count) * 28 + 16))
+            .frame(height: min(180, CGFloat(ids.count) * 26 + 20))
             .onAppear { groupItems = model.visible.filter { ids.contains($0.id) } }
-            .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+            .background(
+                DriveTheme.recessedFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency),
+                in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                    .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
+            )
+
+            DriveHairline(.horizontal)
+
             HStack {
                 Spacer()
                 cancel
                 Button("Create and Move") { model.group(ids, in: parent, named: name) }
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(groupItems.count != ids.count || names.result(for: name) != .available)
             }
         }
-        .frame(width: 384)
+        .frame(width: 400)
     }
 
     private func nameEditor(_ item: DriveItem?) -> some View {
-        Group {
-            Text(item == nil ? "New Folder" : "Rename").font(.title2.weight(.semibold))
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                if let item {
+                    DriveIcon(item: item, size: 22)
+                    Text("Rename")
+                        .font(.title2.weight(.semibold))
+                } else {
+                    Image(systemName: "folder.badge.plus")
+                        .font(.title2)
+                        .foregroundStyle(DriveTheme.folderCyanGradient)
+                    Text("New Folder")
+                        .font(.title2.weight(.semibold))
+                }
+            }
             nameField(in: model.query.folder, item: item)
+            DriveHairline(.horizontal)
             HStack {
                 Spacer()
                 cancel
@@ -251,10 +396,12 @@ struct DriveDialogView: View {
                         model.createFolder(named: name, in: model.query.folder)
                     }
                 }
+                .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(names.result(for: name) != .available)
             }
-        }.frame(width: 344, alignment: .leading)
+        }
+        .frame(width: 360, alignment: .leading)
     }
 }
 
@@ -270,6 +417,7 @@ final class DriveTextDraft {
             guard !Self.utf8Equal(oldValue, text) else { return }
             textRevision &+= 1
             lineCount = Self.countLines(in: text)
+            wordCount = Self.countWords(in: text)
             hasTextChanges = !Self.utf8Equal(text, original)
             if !query.isEmpty { resetFind() }
         }
@@ -277,6 +425,7 @@ final class DriveTextDraft {
     private(set) var textRevision = 0
     private(set) var savedRevision = 0
     private(set) var lineCount: Int
+    private(set) var wordCount: Int
     private(set) var hasTextChanges: Bool
     // The field writes the current value again on Return. Only a new
     // search term should reset the cursor to the first match.
@@ -311,6 +460,7 @@ final class DriveTextDraft {
         text = value
         name = item?.name ?? "Untitled.txt"
         lineCount = Self.countLines(in: value)
+        wordCount = Self.countWords(in: value)
         hasTextChanges = false
     }
 
@@ -356,6 +506,20 @@ final class DriveTextDraft {
         var count = 1
         for byte in value.utf8 where byte == 0x0A {
             count += 1
+        }
+        return count
+    }
+
+    nonisolated static func countWords(in value: String) -> Int {
+        var count = 0
+        var inWord = false
+        for scalar in value.unicodeScalars {
+            if scalar.properties.isWhitespace {
+                inWord = false
+            } else if !inWord {
+                count += 1
+                inWord = true
+            }
         }
         return count
     }
@@ -515,6 +679,10 @@ struct DriveDocumentEditor: View {
     @FocusState private var focus: Field?
     private enum Field { case name, body, find }
 
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
     init(model: DriveBrowser, draft: DriveTextDraft) {
         self.model = model
         _draft = State(initialValue: draft)
@@ -527,7 +695,11 @@ struct DriveDocumentEditor: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 if let item = draft.item {
+                    DriveIcon(item: item, size: 18)
                     Text(item.name).font(.headline).lineLimit(1).truncationMode(.middle).help(item.name)
+                    if draft.changed {
+                        DriveStatusPill("Edited", tint: DriveTheme.Diff.changedInk(colorScheme: colorScheme), showDot: true)
+                    }
                 } else {
                     TextField("Document name", text: $draft.name)
                         .textFieldStyle(.roundedBorder).focused($focus, equals: .name)
@@ -539,7 +711,9 @@ struct DriveDocumentEditor: View {
                 }
                 Spacer(minLength: 0)
                 Button("Find in Document", systemImage: "magnifyingglass") { showFind() }
-                    .labelStyle(.iconOnly).help("Find in Document (⌘F)")
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .help("Find in Document (⌘F)")
                 Button("Cancel") {
                     if draft.changed {
                         resumeFocus = focus
@@ -575,9 +749,20 @@ struct DriveDocumentEditor: View {
                             do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
                             await draft.countMatches()
                         }
+                    if !draft.query.isEmpty {
+                        Button("Clear Search", systemImage: "xmark.circle.fill") {
+                            draft.query = ""
+                            focus = .find
+                        }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                    }
                     if let status = draft.findStatus {
                         Text(status)
-                            .monospacedDigit().foregroundStyle(.secondary)
+                            .font(.callout)
+                            .monospacedDigit()
+                            .foregroundStyle(draft.noMatch ? DriveTheme.conflictAmber : .secondary)
                             .fixedSize()
                             .accessibilityLabel(draft.matchNumber == nil ? status : "Match \(status)")
                     }
@@ -591,36 +776,59 @@ struct DriveDocumentEditor: View {
                     Button("Done") { draft.endFind(); finding = false; focus = .body }
                         .keyboardShortcut(.cancelAction)
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    DriveTheme.chromeFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency),
+                    in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                        .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
+                )
                 .onDisappear { if finding { draft.endFind() } }
             }
             TextEditor(text: $draft.text, selection: $selection)
-                .font(.body.monospaced())
+                .font(DriveTheme.Typography.monoBody)
                 .focused($focus, equals: .body)
                 .accessibilityLabel("Document text")
                 .background(DriveFindViewport(target: viewport).allowsHitTesting(false))
                 .scrollContentBackground(.hidden)
                 .padding(10)
-                .background(.background, in: .rect(cornerRadius: 10))
-                .overlay(RoundedRectangle(cornerRadius: 10).stroke(.quaternary))
+                .background(DriveTheme.inputSurface, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                .driveFocusRing(focus == .body, cornerRadius: DriveTheme.Radius.card)
                 .frame(height: 352)
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 if let item = draft.item {
                     Text("Version \(item.versions.count)")
+                        .monospacedDigit()
                 } else {
                     Text("New document")
                     if draft.filename != draft.name && draft.validation == nil { Text("Adds .txt") }
                 }
-                if draft.changed { Text("Unsaved changes").foregroundStyle(.primary) }
+                Text("·").foregroundStyle(.tertiary)
+                Text(draft.lineCount == 1 ? "1 line" : "\(draft.lineCount.formatted()) lines")
+                    .monospacedDigit()
+                Text("·").foregroundStyle(.tertiary)
+                Text(draft.wordCount == 1 ? "1 word" : "\(draft.wordCount.formatted()) words")
+                    .monospacedDigit()
                 Spacer()
                 Text("\(draft.text.utf8.count.formatted()) bytes · UTF-8").monospacedDigit()
             }
-            .font(.callout).foregroundStyle(.secondary)
+            .font(.caption).foregroundStyle(.secondary)
             if let problem = draft.validation ?? model.problem {
-                Text(problem).foregroundStyle(.red).textSelection(.enabled)
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                    Text(problem)
+                        .font(.callout)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .textSelection(.enabled)
+                }
             }
             if let busy = model.busy { ProgressView(busy).controlSize(.small) }
         }
-        .frame(width: 596, alignment: .leading)
+        .frame(width: 604, alignment: .leading)
         .padding(20)
         .disabled(model.busy != nil)
         .interactiveDismissDisabled(draft.changed || model.busy != nil)
@@ -684,6 +892,12 @@ struct DriveShareSheet: View {
     @State private var resolved: DriveReaders?
     @State private var address: String?
     @State private var confirmedPlaintextDowngrade = false
+    @State private var copiedAddress = false
+    @State private var copyFeedbackToken = 0
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     private var account: AccountStore.Account? {
         model.account ?? accounts.account(for: sender)
@@ -710,17 +924,52 @@ struct DriveShareSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Label("Share a Copy", systemImage: "person.badge.plus").font(.title2.bold())
+            HStack(spacing: 10) {
+                Image(systemName: "person.badge.plus")
+                    .font(.title2)
+                    .foregroundStyle(DriveTheme.systemAccent)
+                Text("Share a Copy")
+                    .font(.title2.bold())
+            }
             if let address, let resolved {
                 let count = resolved.people.count
                 Text("Confirmed read-only access for \(count) \(count == 1 ? "account" : "accounts"). Send this address to the readers so they can open it in Shared with Me.")
-                Text(address).font(.body.monospaced()).textSelection(.enabled)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Text(address)
+                    .font(DriveTheme.Typography.monoCallout)
+                    .textSelection(.enabled)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        DriveTheme.recessedFill(colorScheme: colorScheme, reduceTransparency: reduceTransparency),
+                        in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                            .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
+                    )
+
                 Text("To remove access, open Shared with Me and choose Shared by Me. Readers can keep their own saved copies.")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                DriveHairline(.horizontal)
+
                 HStack {
-                    Button("Copy Address") { _ = PasteboardHelper.copyString(address) }
+                    Button {
+                        _ = PasteboardHelper.copyString(address)
+                        copyFeedbackToken &+= 1
+                    } label: {
+                        Label(copiedAddress ? "Copied Address" : "Copy Address", systemImage: copiedAddress ? "checkmark" : "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
                     Spacer()
-                    Button("Done") { model.dialog = nil }.keyboardShortcut(.defaultAction)
+                    Button("Done") { model.dialog = nil }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
                 }
             } else {
                 ScrollView {
@@ -730,12 +979,12 @@ struct DriveShareSheet: View {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack(alignment: .top, spacing: 8) {
                                     Image(systemName: "exclamationmark.triangle.fill")
-                                        .foregroundStyle(.orange)
+                                        .foregroundStyle(DriveTheme.conflictAmber)
                                         .font(.title3)
                                     VStack(alignment: .leading, spacing: 4) {
                                         Text("Unencrypted Copy Warning")
                                             .font(.headline)
-                                            .foregroundStyle(.orange)
+                                            .foregroundStyle(DriveTheme.conflictAmber)
                                         Text("Your My Drive is end-to-end encrypted with Labyrinth, but Share a Copy uploads an unencrypted snapshot to a separate Space. File names and contents in this copy can be read by its hosting server.")
                                             .font(.callout)
                                             .fixedSize(horizontal: false, vertical: true)
@@ -754,13 +1003,22 @@ struct DriveShareSheet: View {
                             }
                             .padding(12)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+                            .background(
+                                DriveTheme.bannerFill(
+                                    for: DriveTheme.conflictAmber,
+                                    colorScheme: colorScheme,
+                                    contrast: contrast,
+                                    reduceTransparency: reduceTransparency
+                                ),
+                                in: RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                            )
                             .overlay(
-                                RoundedRectangle(cornerRadius: 10)
-                                    .strokeBorder(Color.orange.opacity(0.45), lineWidth: 1)
+                                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                                    .strokeBorder(DriveTheme.conflictAmber.opacity(0.45), lineWidth: 1)
                             )
                         }
                         Text("Readers get the current files, including folder contents. Future changes, earlier versions and Trash stay private. The server can read this copy.")
+                            .font(.callout)
                             .fixedSize(horizontal: false, vertical: true)
                         if model.account == nil {
                             Picker("Share from", selection: $sender) {
@@ -785,7 +1043,14 @@ struct DriveShareSheet: View {
                     }.padding(.horizontal, 4).padding(.vertical, 3)
                 }
                 .scrollBounceBehavior(.basedOnSize)
-                if let error = model.problem { Text(error).foregroundStyle(.red).textSelection(.enabled).lineLimit(4) }
+                if let error = model.problem {
+                    Text(error)
+                        .font(.callout)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .textSelection(.enabled)
+                        .lineLimit(4)
+                }
+                DriveHairline(.horizontal)
                 HStack {
                     if let busy = model.busy { ProgressView(busy).controlSize(.small) }
                     Spacer()
@@ -793,13 +1058,21 @@ struct DriveShareSheet: View {
                         if model.busy != nil { model.cancel() } else { model.dialog = nil }
                     }.keyboardShortcut(.cancelAction)
                     Button(resolved == nil ? "Find Accounts" : "Grant Read Access") { submit() }
+                        .buttonStyle(.borderedProminent)
                         .keyboardShortcut(.defaultAction)
                         .disabled(!canSubmit)
                 }
             }
         }
-        .padding(22).frame(width: 530, height: address == nil ? (requiresDowngradeConfirmation ? 560 : 440) : 284)
+        .padding(22).frame(width: 530, height: address == nil ? (requiresDowngradeConfirmation ? 560 : 440) : 300)
         .interactiveDismissDisabled(model.busy != nil)
+        .task(id: copyFeedbackToken) {
+            guard copyFeedbackToken > 0 else { return }
+            copiedAddress = true
+            do { try await Task.sleep(for: .seconds(1.8)) } catch { return }
+            guard !Task.isCancelled else { return }
+            copiedAddress = false
+        }
     }
 
     private func submit() {
@@ -833,12 +1106,12 @@ struct DriveReaderList: View {
             let count = readers.people.count
             Text("Confirm \(count) \(count == 1 ? "reader" : "readers")").font(.headline)
             ForEach(readers.people) { person in
-                Divider()
+                DriveHairline(.horizontal)
                 VStack(alignment: .leading, spacing: 3) {
                     if person.entered != person.did {
                         Text(person.entered).fontWeight(.medium).textSelection(.enabled)
                     }
-                    Text(person.did).font(.body.monospaced()).textSelection(.enabled)
+                    Text(person.did).font(DriveTheme.Typography.monoCallout).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -904,6 +1177,8 @@ private struct DriveMovePicker: View {
     @State private var destination: DriveMoveTarget?
     @FocusState private var searching: Bool
 
+    @Environment(\.colorSchemeContrast) private var contrast
+
     private struct Source: Equatable {
         let revision: Int
         let selection: Set<UUID>
@@ -916,11 +1191,25 @@ private struct DriveMovePicker: View {
         let visible = ready ? matches : []
         let choice = destination.flatMap { visible.contains($0) ? $0 : nil }
         VStack(alignment: .leading, spacing: 12) {
-            Text("Move to Folder").font(.title2.weight(.semibold))
-            if selection.count == 1, let id = selection.first, let item = model.catalog.items[id] {
-                Text(item.name).lineLimit(1).truncationMode(.middle).foregroundStyle(.secondary)
-            } else {
-                Text("\(selection.count) items selected").foregroundStyle(.secondary)
+            HStack(spacing: 10) {
+                Image(systemName: "folder.fill")
+                    .font(.title2)
+                    .foregroundStyle(DriveTheme.folderCyanGradient)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Move to Folder").font(.title2.weight(.semibold))
+                    if selection.count == 1, let id = selection.first, let item = model.catalog.items[id] {
+                        Text(item.name)
+                            .font(.callout)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("\(selection.count.formatted()) items selected")
+                            .font(.callout)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
             ScrollViewReader { proxy in
                 VStack(spacing: 8) {
@@ -945,10 +1234,26 @@ private struct DriveMovePicker: View {
                             return .handled
                         }
                     List(visible, selection: $destination) { target in
-                        Label(target.path, systemImage: target.folder == nil ? "internaldrive" : "folder.fill")
-                            .lineLimit(2).truncationMode(.middle).help(target.path)
-                            .padding(.vertical, 3)
+                        HStack(spacing: 8) {
+                            Image(systemName: target.folder == nil ? "internaldrive" : "folder.fill")
+                                .foregroundStyle(
+                                    target.folder == nil
+                                        ? AnyShapeStyle(DriveTheme.systemAccent)
+                                        : AnyShapeStyle(DriveTheme.folderCyanGradient)
+                                )
+                                .frame(width: 18)
+                            Text(formattedPath(target.path))
+                                .lineLimit(2)
+                                .truncationMode(.middle)
+                                .help(target.path)
+                        }
+                        .padding(.vertical, 3)
                     }
+                    .clipShape(RoundedRectangle(cornerRadius: DriveTheme.Radius.card))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
+                            .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
+                    )
                     .frame(height: 244)
                     .overlay {
                         if let name = choices?.conflictingName {
@@ -970,19 +1275,21 @@ private struct DriveMovePicker: View {
                     }
                 }
             }
+            DriveHairline(.horizontal)
             HStack {
                 if choices?.conflictingName == nil {
-                    Text(choice.map { "To: " + $0.path } ?? "Choose a folder with ↑ or ↓")
+                    Text(choice.map { "To: " + formattedPath($0.path) } ?? "Choose a folder with ↑ or ↓")
                         .font(.callout).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 }
                 Spacer()
                 Button("Cancel") { model.dialog = nil }.keyboardShortcut(.cancelAction)
                 Button("Move") { move(selection, to: choice) }
+                    .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(choice == nil)
             }
         }
-        .frame(width: 440)
+        .frame(width: 444)
         .onAppear { searching = true }
         .task(id: Source(revision: model.catalog.revision, selection: selection)) {
             destination = nil
@@ -1006,6 +1313,10 @@ private struct DriveMovePicker: View {
             matches = result
             matchedFilter = query
         }
+    }
+
+    private func formattedPath(_ path: String) -> String {
+        path.replacingOccurrences(of: "/", with: " › ")
     }
 
     private func move(_ selection: Set<UUID>, to choice: DriveMoveTarget?) {

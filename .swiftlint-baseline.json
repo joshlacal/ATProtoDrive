@@ -1,0 +1,3017 @@
+[
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDrive/Accounts/AccountStore.swift",
+        "line": 231
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 2",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDrive/Accounts/AccountStore.swift",
+        "line": 240
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 2",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDrive/Accounts/AccountStore.swift",
+        "line": 280
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 2",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDrive/Accounts/AccountStore.swift",
+        "line": 510
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 2",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    var onSignedIn: (@MainActor (String, AccountDestination) -> Void)? = nil",
+    "violation": {
+      "location": {
+        "character": 9,
+        "file": "ATProtoDrive/Accounts/AddAccountView.swift",
+        "line": 15
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                               case .awaitingCallback(_, _, _, _) = accountStore.oauthAttemptState {",
+    "violation": {
+      "location": {
+        "character": 54,
+        "file": "ATProtoDrive/Accounts/AddAccountView.swift",
+        "line": 131
+      },
+      "reason": "Arguments can be omitted when matching enums with associated values if they are not used",
+      "ruleDescription": "Arguments can be omitted when matching enums with associated values if they are not used",
+      "ruleIdentifier": "empty_enum_arguments",
+      "ruleName": "Empty Enum Arguments",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    public override init() {",
+    "violation": {
+      "location": {
+        "character": 21,
+        "file": "ATProtoDrive/Accounts/OAuthAuthenticationCoordinator.swift",
+        "line": 26
+      },
+      "reason": "override modifier should come before public",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        var verifiedSigningKeyMultibase: String? = nil",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Backups/BackupService.swift",
+        "line": 1674
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @State private var baselineRecords: [BackupRecordEntry]? = nil",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Backups/LocalBackupBrowserView.swift",
+        "line": 206
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @State private var liveRecords: [BackupRecordEntry]? = nil",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Backups/LocalBackupBrowserView.swift",
+        "line": 207
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @State private var liveComparisonError: String? = nil",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Backups/LocalBackupBrowserView.swift",
+        "line": 215
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @State private var loadError: String? = nil",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Backups/LocalBackupBrowserView.swift",
+        "line": 216
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @State private var filterTask: Task<Void, Never>? = nil",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Backups/LocalBackupBrowserView.swift",
+        "line": 218
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @State private var baselineLoadTask: Task<Void, Never>? = nil",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Backups/LocalBackupBrowserView.swift",
+        "line": 220
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @State private var liveLoadTask: Task<Void, Never>? = nil",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Backups/LocalBackupBrowserView.swift",
+        "line": 221
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @State private var focusedRecordID: BackupRecordEntry.ID? = nil",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Backups/LocalBackupBrowserView.swift",
+        "line": 230
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @State private var hoveredRecordID: BackupRecordEntry.ID? = nil",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Backups/LocalBackupBrowserView.swift",
+        "line": 231
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @State private var verificationReport: BackupVerificationReport? = nil",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Backups/LocalBackupBrowserView.swift",
+        "line": 237
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @State private var verificationError: String? = nil",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Backups/LocalBackupBrowserView.swift",
+        "line": 239
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @State private var transientStatusText: String? = nil",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Backups/LocalBackupBrowserView.swift",
+        "line": 240
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @State private var exportError: String? = nil",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Backups/LocalBackupBrowserView.swift",
+        "line": 241
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            var loadedBaseline: [BackupRecordEntry]? = nil",
+    "violation": {
+      "location": {
+        "character": 17,
+        "file": "ATProtoDrive/Backups/LocalBackupBrowserView.swift",
+        "line": 2019
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            }) { snapshot in",
+    "violation": {
+      "location": {
+        "character": 16,
+        "file": "ATProtoDrive/Blobs/BlobBrowserView.swift",
+        "line": 192
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                          press.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }",
+    "violation": {
+      "location": {
+        "character": 43,
+        "file": "ATProtoDrive/Blobs/BlobBrowserView.swift",
+        "line": 567
+      },
+      "reason": "Prefer using `Set.isDisjoint(with:)` over `Set.intersection(_:).isEmpty`",
+      "ruleDescription": "Prefer using `Set.isDisjoint(with:)` over `Set.intersection(_:).isEmpty`",
+      "ruleIdentifier": "is_disjoint",
+      "ruleName": "Is Disjoint",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                            .aspectRatio(contentMode: .fit)",
+    "violation": {
+      "location": {
+        "character": 30,
+        "file": "ATProtoDrive/Blobs/BlobInspectorView.swift",
+        "line": 315
+      },
+      "reason": "Prefer `scaledToFit()` or `scaledToFill()` over `aspectRatio(contentMode:)` with a constant content mode",
+      "ruleDescription": "Prefer `scaledToFit()` or `scaledToFill()` over `aspectRatio(contentMode:)` with a constant content mode",
+      "ruleIdentifier": "legacy_swiftui_aspect_ratio",
+      "ruleName": "Legacy SwiftUI Aspect Ratio",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    public var maxWidth: CGFloat? = nil",
+    "violation": {
+      "location": {
+        "character": 16,
+        "file": "ATProtoDrive/Blobs/PublicBlobThumbnailCache.swift",
+        "line": 163
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "public struct BrowserRefreshAction: Sendable {",
+    "violation": {
+      "location": {
+        "character": 15,
+        "file": "ATProtoDrive/Browser/BrowserCommands.swift",
+        "line": 5
+      },
+      "reason": "Sendable conformance is redundant on an actor-isolated type",
+      "ruleDescription": "Sendable conformance is redundant on an actor-isolated type",
+      "ruleIdentifier": "redundant_sendable",
+      "ruleName": "Redundant Sendable",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "public struct BrowserFocusSearchAction: Sendable {",
+    "violation": {
+      "location": {
+        "character": 15,
+        "file": "ATProtoDrive/Browser/BrowserCommands.swift",
+        "line": 14
+      },
+      "reason": "Sendable conformance is redundant on an actor-isolated type",
+      "ruleDescription": "Sendable conformance is redundant on an actor-isolated type",
+      "ruleIdentifier": "redundant_sendable",
+      "ruleName": "Redundant Sendable",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "struct DriveFileCommands: Sendable {",
+    "violation": {
+      "location": {
+        "character": 8,
+        "file": "ATProtoDrive/Browser/BrowserCommands.swift",
+        "line": 23
+      },
+      "reason": "Sendable conformance is redundant on an actor-isolated type",
+      "ruleDescription": "Sendable conformance is redundant on an actor-isolated type",
+      "ruleIdentifier": "redundant_sendable",
+      "ruleName": "Redundant Sendable",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            if ref.scope.accessClassification != first {",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Browser/BrowserInspectorView.swift",
+        "line": 106
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        if let current = selectedSource, current.isDrive, source.isDrive,",
+    "violation": {
+      "location": {
+        "character": 9,
+        "file": "ATProtoDrive/Browser/BrowserSession.swift",
+        "line": 280
+      },
+      "reason": "`if`, `for`, `guard`, `switch`, `while`, and `catch` statements shouldn't unnecessarily wrap their conditionals or arguments in parentheses",
+      "ruleDescription": "`if`, `for`, `guard`, `switch`, `while`, and `catch` statements shouldn't unnecessarily wrap their conditionals or arguments in parentheses",
+      "ruleIdentifier": "control_statement",
+      "ruleName": "Control Statement",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                if ref.scope != scope {",
+    "violation": {
+      "location": {
+        "character": 17,
+        "file": "ATProtoDrive/Browser/BrowserSession.swift",
+        "line": 361
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                    }) { _ in",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Browser/ContentBrowserView.swift",
+        "line": 457
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            if seenDIDs.insert(repo.did).inserted {",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Browser/DriveSidebarView.swift",
+        "line": 131
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            } message: { space in",
+    "violation": {
+      "location": {
+        "character": 26,
+        "file": "ATProtoDrive/Drive/DriveAccountView.swift",
+        "line": 37
+      },
+      "reason": "Unused parameter in a closure should be replaced with _",
+      "ruleDescription": "Unused parameter in a closure should be replaced with _",
+      "ruleIdentifier": "unused_closure_parameter",
+      "ruleName": "Unused Closure Parameter",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            var cursor = parentMap[id] ?? nil",
+    "violation": {
+      "location": {
+        "character": 40,
+        "file": "ATProtoDrive/Drive/DriveArchiveSheet.swift",
+        "line": 294
+      },
+      "reason": "Coalescing operator with right-hand side nil is redundant",
+      "ruleDescription": "Coalescing operator with right-hand side nil is redundant",
+      "ruleIdentifier": "redundant_nil_coalescing",
+      "ruleName": "Redundant Nil Coalescing",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                cursor = parentMap[parentID] ?? nil",
+    "violation": {
+      "location": {
+        "character": 46,
+        "file": "ATProtoDrive/Drive/DriveArchiveSheet.swift",
+        "line": 297
+      },
+      "reason": "Coalescing operator with right-hand side nil is redundant",
+      "ruleDescription": "Coalescing operator with right-hand side nil is redundant",
+      "ruleIdentifier": "redundant_nil_coalescing",
+      "ruleName": "Redundant Nil Coalescing",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            var cursor = parentMap[id] ?? nil",
+    "violation": {
+      "location": {
+        "character": 40,
+        "file": "ATProtoDrive/Drive/DriveArchiveSheet.swift",
+        "line": 311
+      },
+      "reason": "Coalescing operator with right-hand side nil is redundant",
+      "ruleDescription": "Coalescing operator with right-hand side nil is redundant",
+      "ruleIdentifier": "redundant_nil_coalescing",
+      "ruleName": "Redundant Nil Coalescing",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                cursor = parentMap[parentID] ?? nil",
+    "violation": {
+      "location": {
+        "character": 46,
+        "file": "ATProtoDrive/Drive/DriveArchiveSheet.swift",
+        "line": 317
+      },
+      "reason": "Coalescing operator with right-hand side nil is redundant",
+      "ruleDescription": "Coalescing operator with right-hand side nil is redundant",
+      "ruleIdentifier": "redundant_nil_coalescing",
+      "ruleName": "Redundant Nil Coalescing",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                                                           onStart: { job = $0 }) { report in",
+    "violation": {
+      "location": {
+        "character": 83,
+        "file": "ATProtoDrive/Drive/DriveArchiveSheet.swift",
+        "line": 527
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                                                     recordDestination: true, onStart: { job = $0 }) { report in",
+    "violation": {
+      "location": {
+        "character": 102,
+        "file": "ATProtoDrive/Drive/DriveArchiveSheet.swift",
+        "line": 1050
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                                                      kind: .backupExport, onStart: { job = $0 }) { report in",
+    "violation": {
+      "location": {
+        "character": 99,
+        "file": "ATProtoDrive/Drive/DriveArchiveSheet.swift",
+        "line": 1070
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            let verified = try await queue.driveOperation(\"Verifying backup\", accounts: accounts, kind: .backupExport, onStart: { job = $0 }) { report in",
+    "violation": {
+      "location": {
+        "character": 143,
+        "file": "ATProtoDrive/Drive/DriveArchiveSheet.swift",
+        "line": 1084
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                                                     recordDestination: true, onStart: { job = $0 }) { report in",
+    "violation": {
+      "location": {
+        "character": 102,
+        "file": "ATProtoDrive/Drive/DriveArchiveSheet.swift",
+        "line": 1116
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            let result = try await queue.driveOperation(\"Restoring backup\", accounts: accounts, kind: .backupExport, onStart: { job = $0 }) { report in",
+    "violation": {
+      "location": {
+        "character": 141,
+        "file": "ATProtoDrive/Drive/DriveArchiveSheet.swift",
+        "line": 1130
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @ObservationIgnored private nonisolated(unsafe) var vaultLockObserver: (any NSObjectProtocol)?",
+    "violation": {
+      "location": {
+        "character": 53,
+        "file": "ATProtoDrive/Drive/DriveBrowser.swift",
+        "line": 524
+      },
+      "reason": "nonisolated modifier should come before private",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            if error as? DriveError == .notConfigured,",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Drive/DriveBrowser.swift",
+        "line": 953
+      },
+      "reason": "`if`, `for`, `guard`, `switch`, `while`, and `catch` statements shouldn't unnecessarily wrap their conditionals or arguments in parentheses",
+      "ruleDescription": "`if`, `for`, `guard`, `switch`, `while`, and `catch` statements shouldn't unnecessarily wrap their conditionals or arguments in parentheses",
+      "ruleIdentifier": "control_statement",
+      "ruleName": "Control Statement",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            _ = try await self.queue.driveOperation(title, accounts: self.account.map { [$0.id] } ?? [], onStart: { self.job = $0 }) { report in",
+    "violation": {
+      "location": {
+        "character": 134,
+        "file": "ATProtoDrive/Drive/DriveBrowser.swift",
+        "line": 1028
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            let updated = try await self.queue.driveOperation(\"Encrypting My Drive\", accounts: [owner], onStart: { self.job = $0 }) { report in",
+    "violation": {
+      "location": {
+        "character": 133,
+        "file": "ATProtoDrive/Drive/DriveBrowser.swift",
+        "line": 1089
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            if catalog.items[id] != expectedItem {",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Drive/DriveCatalog.swift",
+        "line": 1166
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        guard canDelete, old.count > 0 else { return }",
+    "violation": {
+      "location": {
+        "character": 30,
+        "file": "ATProtoDrive/Drive/DriveCleanup.swift",
+        "line": 95
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleIdentifier": "empty_count",
+      "ruleName": "Empty Count",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    private nonisolated static let countLimit = 1_000",
+    "violation": {
+      "location": {
+        "character": 32,
+        "file": "ATProtoDrive/Drive/DriveDialogs.swift",
+        "line": 296
+      },
+      "reason": "nonisolated modifier should come before private",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    private nonisolated static func countLines(in value: String) -> Int {",
+    "violation": {
+      "location": {
+        "character": 32,
+        "file": "ATProtoDrive/Drive/DriveDialogs.swift",
+        "line": 354
+      },
+      "reason": "nonisolated modifier should come before private",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    private nonisolated static func utf8Equal(_ lhs: String, _ rhs: String) -> Bool {",
+    "violation": {
+      "location": {
+        "character": 32,
+        "file": "ATProtoDrive/Drive/DriveDialogs.swift",
+        "line": 363
+      },
+      "reason": "nonisolated modifier should come before private",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    private nonisolated static func ranges(in text: String, query: String) -> [Range<String.Index>] {",
+    "violation": {
+      "location": {
+        "character": 32,
+        "file": "ATProtoDrive/Drive/DriveDialogs.swift",
+        "line": 405
+      },
+      "reason": "nonisolated modifier should come before private",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                let ref = try await model.queue.driveOperation(\"Share a copy\", accounts: [account.id], onStart: { model.job = $0 }) { report in",
+    "violation": {
+      "location": {
+        "character": 133,
+        "file": "ATProtoDrive/Drive/DriveDialogs.swift",
+        "line": 811
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                            guard key.modifiers.intersection([.shift, .control, .option, .command]).isEmpty, !visible.isEmpty else { return .ignored }",
+    "violation": {
+      "location": {
+        "character": 49,
+        "file": "ATProtoDrive/Drive/DriveDialogs.swift",
+        "line": 938
+      },
+      "reason": "Prefer using `Set.isDisjoint(with:)` over `Set.intersection(_:).isEmpty`",
+      "ruleDescription": "Prefer using `Set.isDisjoint(with:)` over `Set.intersection(_:).isEmpty`",
+      "ruleIdentifier": "is_disjoint",
+      "ruleName": "Is Disjoint",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        return String(decoding: prettyData, as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 16,
+        "file": "ATProtoDrive/Drive/DriveDocumentStudio.swift",
+        "line": 356
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                    ) { progress in",
+    "violation": {
+      "location": {
+        "character": 23,
+        "file": "ATProtoDrive/Drive/DriveItemsView.swift",
+        "line": 103
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                          press.modifiers.intersection([.command, .control, .option]).isEmpty else { return .ignored }",
+    "violation": {
+      "location": {
+        "character": 43,
+        "file": "ATProtoDrive/Drive/DriveItemsView.swift",
+        "line": 1475
+      },
+      "reason": "Prefer using `Set.isDisjoint(with:)` over `Set.intersection(_:).isEmpty`",
+      "ruleDescription": "Prefer using `Set.isDisjoint(with:)` over `Set.intersection(_:).isEmpty`",
+      "ruleIdentifier": "is_disjoint",
+      "ruleName": "Is Disjoint",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    var onEnabled: ((DriveSharingIdentity) -> Void)? = nil",
+    "violation": {
+      "location": {
+        "character": 9,
+        "file": "ATProtoDrive/Drive/DriveSharedFolderSheets.swift",
+        "line": 204
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        return String(decoding: bytes, as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 16,
+        "file": "ATProtoDrive/Drive/DriveSpaceVault.swift",
+        "line": 155
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            return String(decoding: out, as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 20,
+        "file": "ATProtoDrive/Drive/DriveSpaceVault.swift",
+        "line": 311
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        return String(decoding: out, as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 16,
+        "file": "ATProtoDrive/Drive/DriveSpaceVault.swift",
+        "line": 643
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            var text = String(decoding: data, as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDrive/Drive/DriveTextChanges.swift",
+        "line": 159
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                        .disabled(old.count == 0)",
+    "violation": {
+      "location": {
+        "character": 39,
+        "file": "ATProtoDrive/Drive/DriveUsage.swift",
+        "line": 274
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleIdentifier": "empty_count",
+      "ruleName": "Empty Count",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @AppStorage(\"ATProtoDrive.inspectorWidth\") private var inspectorWidth: Double = Double(DriveInspectorLayout.inspectorWidth)",
+    "violation": {
+      "location": {
+        "character": 74,
+        "file": "ATProtoDrive/Drive/DriveWorkspace.swift",
+        "line": 147
+      },
+      "reason": "Variables should not have redundant type annotation",
+      "ruleDescription": "Variables should not have redundant type annotation",
+      "ruleIdentifier": "redundant_type_annotation",
+      "ruleName": "Redundant Type Annotation",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                            guard press.modifiers.intersection([.command, .control, .option, .shift]).isEmpty,",
+    "violation": {
+      "location": {
+        "character": 51,
+        "file": "ATProtoDrive/Drive/DriveWorkspace.swift",
+        "line": 1027
+      },
+      "reason": "Prefer using `Set.isDisjoint(with:)` over `Set.intersection(_:).isEmpty`",
+      "ruleDescription": "Prefer using `Set.isDisjoint(with:)` over `Set.intersection(_:).isEmpty`",
+      "ruleIdentifier": "is_disjoint",
+      "ruleName": "Is Disjoint",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        return String(decoding: bytes, as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 16,
+        "file": "ATProtoDrive/Drive/LabyrinthFrames.swift",
+        "line": 19
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            if !code.isSegmentComplete(at: index) {",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Drive/LabyrinthVaultComponents.swift",
+        "line": 87
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "fileprivate protocol SpaceRPCError: Error {",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDrive/Drive/SpaceDriveStorage.swift",
+        "line": 26
+      },
+      "reason": "Prefer `private` over `fileprivate` declarations",
+      "ruleDescription": "Prefer `private` over `fileprivate` declarations",
+      "ruleIdentifier": "private_over_fileprivate",
+      "ruleName": "Private over Fileprivate",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    init(pins: [String: DriveContactPin] = [:], sealedHashes: [String: Data] = [:]) {",
+    "violation": {
+      "location": {
+        "character": 5,
+        "file": "ATProtoDrive/Drive/V3/DriveSharedCrypto.swift",
+        "line": 363
+      },
+      "reason": "This memberwise initializer would be synthesized automatically - you do not need to define it",
+      "ruleDescription": "Default or memberwise initializers that will be automatically synthesized do not need to be manually defined.",
+      "ruleIdentifier": "unneeded_synthesized_initializer",
+      "ruleName": "Unneeded Synthesized Initializer",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            if value > other[did] { return false }",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Drive/V3/DriveSharedMerge.swift",
+        "line": 42
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                    if (ref.repo ?? authorDID) == authorDID {",
+    "violation": {
+      "location": {
+        "character": 21,
+        "file": "ATProtoDrive/Drive/V3/DriveSharedMerge.swift",
+        "line": 249
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        var depth = 0, current = parents[id] ?? nil",
+    "violation": {
+      "location": {
+        "character": 46,
+        "file": "ATProtoDrive/Drive/V3/DriveV3Commit.swift",
+        "line": 112
+      },
+      "reason": "Coalescing operator with right-hand side nil is redundant",
+      "ruleDescription": "Coalescing operator with right-hand side nil is redundant",
+      "ruleIdentifier": "redundant_nil_coalescing",
+      "ruleName": "Redundant Nil Coalescing",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            current = parents[parent] ?? nil",
+    "violation": {
+      "location": {
+        "character": 39,
+        "file": "ATProtoDrive/Drive/V3/DriveV3Commit.swift",
+        "line": 116
+      },
+      "reason": "Coalescing operator with right-hand side nil is redundant",
+      "ruleDescription": "Coalescing operator with right-hand side nil is redundant",
+      "ruleIdentifier": "redundant_nil_coalescing",
+      "ruleName": "Redundant Nil Coalescing",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    var sharedMount: DriveSharedMount? = nil",
+    "violation": {
+      "location": {
+        "character": 9,
+        "file": "ATProtoDrive/Drive/V3/DriveV3Records.swift",
+        "line": 30
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "              head.count >= 0, head.digest.count == 32, head.history.isValid else { throw DriveError.invalidData }",
+    "violation": {
+      "location": {
+        "character": 20,
+        "file": "ATProtoDrive/Drive/V3/DriveV3Records.swift",
+        "line": 219
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleIdentifier": "empty_count",
+      "ruleName": "Empty Count",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                guard let byte = UInt8(String(decoding: [high, low], as: UTF8.self), radix: 16) else { throw DriveError.invalidBlock }",
+    "violation": {
+      "location": {
+        "character": 40,
+        "file": "ATProtoDrive/Drive/V3/DriveV3Storage.swift",
+        "line": 272
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    init(client: ATProtoClient) {",
+    "violation": {
+      "location": {
+        "character": 5,
+        "file": "ATProtoDrive/Drive/V3/DriveV3TeamDriveBridge.swift",
+        "line": 23
+      },
+      "reason": "This memberwise initializer would be synthesized automatically - you do not need to define it",
+      "ruleDescription": "Default or memberwise initializers that will be automatically synthesized do not need to be manually defined.",
+      "ruleIdentifier": "unneeded_synthesized_initializer",
+      "ruleName": "Unneeded Synthesized Initializer",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            self.creationDate = (item.creationDate ?? nil)",
+    "violation": {
+      "location": {
+        "character": 52,
+        "file": "ATProtoDrive/Finder/DriveFileProviderEngine.swift",
+        "line": 50
+      },
+      "reason": "Coalescing operator with right-hand side nil is redundant",
+      "ruleDescription": "Coalescing operator with right-hand side nil is redundant",
+      "ruleIdentifier": "redundant_nil_coalescing",
+      "ruleName": "Redundant Nil Coalescing",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            self.contentModificationDate = (item.contentModificationDate ?? nil)",
+    "violation": {
+      "location": {
+        "character": 74,
+        "file": "ATProtoDrive/Finder/DriveFileProviderEngine.swift",
+        "line": 51
+      },
+      "reason": "Coalescing operator with right-hand side nil is redundant",
+      "ruleDescription": "Coalescing operator with right-hand side nil is redundant",
+      "ruleIdentifier": "redundant_nil_coalescing",
+      "ruleName": "Redundant Nil Coalescing",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            self.symlinkTargetPath = (item.symlinkTargetPath ?? nil)",
+    "violation": {
+      "location": {
+        "character": 62,
+        "file": "ATProtoDrive/Finder/DriveFileProviderEngine.swift",
+        "line": 52
+      },
+      "reason": "Coalescing operator with right-hand side nil is redundant",
+      "ruleDescription": "Coalescing operator with right-hand side nil is redundant",
+      "ruleIdentifier": "redundant_nil_coalescing",
+      "ruleName": "Redundant Nil Coalescing",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    private nonisolated func fetchSingleBlock(",
+    "violation": {
+      "location": {
+        "character": 25,
+        "file": "ATProtoDrive/Finder/DriveFileProviderEngine.swift",
+        "line": 796
+      },
+      "reason": "nonisolated modifier should come before private",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    private nonisolated static func renderThumbnail(from url: URL, requestedSize: CGSize) -> Data? {",
+    "violation": {
+      "location": {
+        "character": 32,
+        "file": "ATProtoDrive/Finder/DriveFileProviderEngine.swift",
+        "line": 1299
+      },
+      "reason": "nonisolated modifier should come before private",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @ObservationIgnored private nonisolated(unsafe) var signalTokens: [DriveSignalObserverToken] = []",
+    "violation": {
+      "location": {
+        "character": 53,
+        "file": "ATProtoDrive/Finder/DriveFinderController.swift",
+        "line": 26
+      },
+      "reason": "nonisolated modifier should come before private",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @ObservationIgnored private nonisolated(unsafe) var driveChangeCoalescer: DriveSignalCoalescer<DriveSignalScope>?",
+    "violation": {
+      "location": {
+        "character": 53,
+        "file": "ATProtoDrive/Finder/DriveFinderController.swift",
+        "line": 27
+      },
+      "reason": "nonisolated modifier should come before private",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    @ObservationIgnored private nonisolated(unsafe) var localNotificationTokens: [NSObjectProtocol] = []",
+    "violation": {
+      "location": {
+        "character": 53,
+        "file": "ATProtoDrive/Finder/DriveFinderController.swift",
+        "line": 28
+      },
+      "reason": "nonisolated modifier should come before private",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            if DriveDomainDescriptor.domainRawID(forAccountDID: did) == domainID {",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Finder/DriveFinderController.swift",
+        "line": 120
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                    ) {",
+    "violation": {
+      "location": {
+        "character": 23,
+        "file": "ATProtoDrive/PublicRepo/PublicRecordTable.swift",
+        "line": 613
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                if !session.searchQuery.tokens.contains(token) {",
+    "violation": {
+      "location": {
+        "character": 17,
+        "file": "ATProtoDrive/PublicRepo/PublicRecordTable.swift",
+        "line": 794
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            if !session.searchQuery.tokens.contains(token) {",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/PublicRepo/PublicRecordTable.swift",
+        "line": 808
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        var requestedCID: CIDString? = nil",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/PublicRepo/PublicRepositoryService.swift",
+        "line": 344
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        }) { description in",
+    "violation": {
+      "location": {
+        "character": 12,
+        "file": "ATProtoDrive/PublicRepo/PublicRepositoryView.swift",
+        "line": 336
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDrive/Records/RecordListModel.swift",
+        "line": 36
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 2",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    private nonisolated(unsafe) static let prettyJSONEncoder: JSONEncoder = {",
+    "violation": {
+      "location": {
+        "character": 40,
+        "file": "ATProtoDrive/Records/RecordListModel.swift",
+        "line": 1045
+      },
+      "reason": "nonisolated modifier should come before private",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            if !uniqueCIDs.contains(entry.cid) {",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Records/RecordListModel.swift",
+        "line": 1131
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDrive/Records/RecordListModel.swift",
+        "line": 1441
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 2",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        var nextCursor: String? = nil",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Records/RecordListModel.swift",
+        "line": 1448
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        var nextCursor: String? = nil",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Records/RecordListModel.swift",
+        "line": 1487
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            if isRestrictedIPAddress(address) {",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Resolution/AnonymousHTTPTransport.swift",
+        "line": 477
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        var declaredHandle: String? = nil",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Resolution/DIDDocumentPDSResolver.swift",
+        "line": 395
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            if entry.hasPrefix(\"at://\") {",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Resolution/DIDDocumentPDSResolver.swift",
+        "line": 397
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDrive/Spaces/SidebarView.swift",
+        "line": 57
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 2",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDrive/Spaces/SpaceDetailModel.swift",
+        "line": 141
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 2",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        var currentCursor: String? = nil",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Spaces/SpaceDetailModel.swift",
+        "line": 398
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        var currentCursor: String? = nil",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Spaces/SpaceDetailModel.swift",
+        "line": 449
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDrive/Spaces/SpaceListModel.swift",
+        "line": 114
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 2",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDrive/Spaces/SpaceListModel.swift",
+        "line": 151
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 2",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        var currentCursor: String? = nil",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Spaces/SpaceListModel.swift",
+        "line": 159
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                if !existingURIs.contains(item.ref.uriString()) {",
+    "violation": {
+      "location": {
+        "character": 17,
+        "file": "ATProtoDrive/Spaces/SpaceListModel.swift",
+        "line": 228
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                if !existingURIs.contains(item.ref.uriString()) {",
+    "violation": {
+      "location": {
+        "character": 17,
+        "file": "ATProtoDrive/Spaces/SpaceListModel.swift",
+        "line": 245
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDrive/Spaces/SpaceListModel.swift",
+        "line": 316
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 2",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            if !URI.isValidURI(candidate) {",
+    "violation": {
+      "location": {
+        "character": 13,
+        "file": "ATProtoDrive/Spaces/SpacePolicyTypes.swift",
+        "line": 253
+      },
+      "reason": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleDescription": "`where` clauses are preferred over a single `if` inside a `for`",
+      "ruleIdentifier": "for_where",
+      "ruleName": "Prefer For-Where",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    private var sortedPaths: [String]? = nil",
+    "violation": {
+      "location": {
+        "character": 17,
+        "file": "ATProtoDrive/Verify/RepoVerifier.swift",
+        "line": 615
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        return String(decoding: output, as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 16,
+        "file": "ATProtoDrive/Verify/RepoVerifier.swift",
+        "line": 685
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDriveTests/AccountStoreTests.swift",
+        "line": 173
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 3",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(AccountStore.normalizeHandle(\" @ \") == \"\")",
+    "violation": {
+      "location": {
+        "character": 52,
+        "file": "ATProtoDriveTests/AccountStoreTests.swift",
+        "line": 534
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `string` to an empty string literal",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `string` to an empty string literal",
+      "ruleIdentifier": "empty_string",
+      "ruleName": "Empty String",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        return String(decoding: output, as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 16,
+        "file": "ATProtoDriveTests/BackupServiceTests.swift",
+        "line": 104
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    override class func canInit(with request: URLRequest) -> Bool {",
+    "violation": {
+      "location": {
+        "character": 5,
+        "file": "ATProtoDriveTests/BackupServiceTests.swift",
+        "line": 309
+      },
+      "reason": "Prefer `static` over `class` in a final class",
+      "ruleDescription": "Prefer `static` over `class` when the declaration is not allowed to be overridden in child classes due to its context being final. Likewise, the compiler complains about `open` being used in `final` classes.",
+      "ruleIdentifier": "static_over_final_class",
+      "ruleName": "Static Over Final Class",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    override class func canonicalRequest(for request: URLRequest) -> URLRequest {",
+    "violation": {
+      "location": {
+        "character": 5,
+        "file": "ATProtoDriveTests/BackupServiceTests.swift",
+        "line": 313
+      },
+      "reason": "Prefer `static` over `class` in a final class",
+      "ruleDescription": "Prefer `static` over `class` when the declaration is not allowed to be overridden in child classes due to its context being final. Likewise, the compiler complains about `open` being used in `final` classes.",
+      "ruleIdentifier": "static_over_final_class",
+      "ruleName": "Static Over Final Class",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDriveTests/BackupServiceTests.swift",
+        "line": 1784
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 2",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    override class func canInit(with request: URLRequest) -> Bool {",
+    "violation": {
+      "location": {
+        "character": 5,
+        "file": "ATProtoDriveTests/BlobPayloadServiceTests.swift",
+        "line": 48
+      },
+      "reason": "Prefer `static` over `class` in a final class",
+      "ruleDescription": "Prefer `static` over `class` when the declaration is not allowed to be overridden in child classes due to its context being final. Likewise, the compiler complains about `open` being used in `final` classes.",
+      "ruleIdentifier": "static_over_final_class",
+      "ruleName": "Static Over Final Class",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    override class func canonicalRequest(for request: URLRequest) -> URLRequest {",
+    "violation": {
+      "location": {
+        "character": 5,
+        "file": "ATProtoDriveTests/BlobPayloadServiceTests.swift",
+        "line": 52
+      },
+      "reason": "Prefer `static` over `class` in a final class",
+      "ruleDescription": "Prefer `static` over `class` when the declaration is not allowed to be overridden in child classes due to its context being final. Likewise, the compiler complains about `open` being used in `final` classes.",
+      "ruleIdentifier": "static_over_final_class",
+      "ruleName": "Static Over Final Class",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        let quarantineValue = String(decoding: buffer.prefix(bytesRead), as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 31,
+        "file": "ATProtoDriveTests/BlobPayloadServiceTests.swift",
+        "line": 762
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    override class func canInit(with request: URLRequest) -> Bool { true }",
+    "violation": {
+      "location": {
+        "character": 5,
+        "file": "ATProtoDriveTests/DIDDocumentPDSResolverTests.swift",
+        "line": 54
+      },
+      "reason": "Prefer `static` over `class` in a final class",
+      "ruleDescription": "Prefer `static` over `class` when the declaration is not allowed to be overridden in child classes due to its context being final. Likewise, the compiler complains about `open` being used in `final` classes.",
+      "ruleIdentifier": "static_over_final_class",
+      "ruleName": "Static Over Final Class",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }",
+    "violation": {
+      "location": {
+        "character": 5,
+        "file": "ATProtoDriveTests/DIDDocumentPDSResolverTests.swift",
+        "line": 55
+      },
+      "reason": "Prefer `static` over `class` in a final class",
+      "ruleDescription": "Prefer `static` over `class` when the declaration is not allowed to be overridden in child classes due to its context being final. Likewise, the compiler complains about `open` being used in `final` classes.",
+      "ruleIdentifier": "static_over_final_class",
+      "ruleName": "Static Over Final Class",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(try await DriveArchive.inspect(url, code: code).count == 0)",
+    "violation": {
+      "location": {
+        "character": 65,
+        "file": "ATProtoDriveTests/DriveArchiveTests.swift",
+        "line": 414
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleIdentifier": "empty_count",
+      "ruleName": "Empty Count",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(String(decoding: try catalog.encoded(), as: UTF8.self) == Self.old)",
+    "violation": {
+      "location": {
+        "character": 17,
+        "file": "ATProtoDriveTests/DriveBlockListTests.swift",
+        "line": 39
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(String(decoding: try catalog.encoded(), as: UTF8.self).contains(#\"\"blocks\":[]\"#))",
+    "violation": {
+      "location": {
+        "character": 17,
+        "file": "ATProtoDriveTests/DriveBlockListTests.swift",
+        "line": 45
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(browser.versions(olderThan: 365).count == 0)",
+    "violation": {
+      "location": {
+        "character": 50,
+        "file": "ATProtoDriveTests/DriveCleanupTests.swift",
+        "line": 100
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleIdentifier": "empty_count",
+      "ruleName": "Empty Count",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        guard let key = records.keys.filter({ $0.hasPrefix(prefix) }).sorted().last else { return nil }",
+    "violation": {
+      "location": {
+        "character": 25,
+        "file": "ATProtoDriveTests/DriveEncryptedSpaceTests.swift",
+        "line": 34
+      },
+      "reason": "Prefer using `min()` or `max()` over `sorted().first` or `sorted().last`",
+      "ruleDescription": "Prefer using `min()` or `max()` over `sorted().first` or `sorted().last`",
+      "ruleIdentifier": "sorted_first_last",
+      "ruleName": "Min or Max over Sorted First or Last",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            result.append(String(decoding: data, as: UTF8.self))",
+    "violation": {
+      "location": {
+        "character": 27,
+        "file": "ATProtoDriveTests/DriveEncryptedSpaceTests.swift",
+        "line": 74
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            try await queue.driveOperation(\"Uploading files\", accounts: [did], onStart: { signal.yield($0) }) { _ in",
+    "violation": {
+      "location": {
+        "character": 111,
+        "file": "ATProtoDriveTests/DriveExperienceTests.swift",
+        "line": 1011
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(await disk.inspectorPreview(version)?.text == \"\")",
+    "violation": {
+      "location": {
+        "character": 59,
+        "file": "ATProtoDriveTests/DriveExperienceTests.swift",
+        "line": 1451
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `string` to an empty string literal",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `string` to an empty string literal",
+      "ruleIdentifier": "empty_string",
+      "ruleName": "Empty String",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(await disk.inspectorPreview(version)?.text == String(decoding: data, as: UTF8.self))",
+    "violation": {
+      "location": {
+        "character": 63,
+        "file": "ATProtoDriveTests/DriveExperienceTests.swift",
+        "line": 1461
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            found.append(String(decoding: try await DriveFiles.read(version, from: storage, maximum: 1 << 20), as: UTF8.self))",
+    "violation": {
+      "location": {
+        "character": 26,
+        "file": "ATProtoDriveTests/DriveReplicaV3Tests.swift",
+        "line": 43
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(session2.searchQuery.text == \"\")",
+    "violation": {
+      "location": {
+        "character": 42,
+        "file": "ATProtoDriveTests/DriveSidebarTests.swift",
+        "line": 146
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `string` to an empty string literal",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `string` to an empty string literal",
+      "ruleIdentifier": "empty_string",
+      "ruleName": "Empty String",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(draft.text == \"\")",
+    "violation": {
+      "location": {
+        "character": 27,
+        "file": "ATProtoDriveTests/DriveStudioTests.swift",
+        "line": 666
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `string` to an empty string literal",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `string` to an empty string literal",
+      "ruleIdentifier": "empty_string",
+      "ruleName": "Empty String",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        ) { Self.edits($0, id: id) }",
+    "violation": {
+      "location": {
+        "character": 11,
+        "file": "ATProtoDriveTests/DriveV3ContentsTests.swift",
+        "line": 52
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        let diskText = String(decoding: diskBytes, as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDriveTests/DriveV3ContentsTests.swift",
+        "line": 152
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        let rewritten = try String(decoding: Data(contentsOf: legacyFile), as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 29,
+        "file": "ATProtoDriveTests/DriveV3ContentsTests.swift",
+        "line": 171
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            ) { Self.edits($0, id: UUID()) }",
+    "violation": {
+      "location": {
+        "character": 15,
+        "file": "ATProtoDriveTests/DriveV3ContentsTests.swift",
+        "line": 236
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            ) { Self.edits($0, id: UUID()) }",
+    "violation": {
+      "location": {
+        "character": 15,
+        "file": "ATProtoDriveTests/DriveV3ContentsTests.swift",
+        "line": 285
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            ) { Self.edits($0, id: id) }",
+    "violation": {
+      "location": {
+        "character": 15,
+        "file": "ATProtoDriveTests/DriveV3ContentsTests.swift",
+        "line": 378
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    private nonisolated func references(_ record: ATProtocolUnknown) -> [String] {",
+    "violation": {
+      "location": {
+        "character": 25,
+        "file": "ATProtoDriveTests/DriveV3FakeHost.swift",
+        "line": 299
+      },
+      "reason": "nonisolated modifier should come before private",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        let rawString = String(decoding: encodedAll, as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 25,
+        "file": "ATProtoDriveTests/DriveV3GroupHostTests.swift",
+        "line": 171
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        ) { prepared in",
+    "violation": {
+      "location": {
+        "character": 11,
+        "file": "ATProtoDriveTests/DriveV3LimitTests.swift",
+        "line": 102
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        let wire = try String(decoding: JSONEncoder().encode(sealed.record), as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 24,
+        "file": "ATProtoDriveTests/DriveV3RecordsTests.swift",
+        "line": 43
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(!String(decoding: try index.encoded(), as: UTF8.self).contains(\"copyOf\"))",
+    "violation": {
+      "location": {
+        "character": 18,
+        "file": "ATProtoDriveTests/DriveV3StorageTests.swift",
+        "line": 322
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(SearchQueryParser.settingVerification(nil, in: \"verification:failed\") == \"\")",
+    "violation": {
+      "location": {
+        "character": 86,
+        "file": "ATProtoDriveTests/PublicBrowserPresentationTests.swift",
+        "line": 626
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `string` to an empty string literal",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `string` to an empty string literal",
+      "ruleIdentifier": "empty_string",
+      "ruleName": "Empty String",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(await createSpy.count == 0)",
+    "violation": {
+      "location": {
+        "character": 33,
+        "file": "ATProtoDriveTests/PublicCrudAndSpacePolicyTests.swift",
+        "line": 112
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleIdentifier": "empty_count",
+      "ruleName": "Empty Count",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(await putSpy.count == 0)",
+    "violation": {
+      "location": {
+        "character": 30,
+        "file": "ATProtoDriveTests/PublicCrudAndSpacePolicyTests.swift",
+        "line": 113
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleIdentifier": "empty_count",
+      "ruleName": "Empty Count",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(await deleteSpy.count == 0)",
+    "violation": {
+      "location": {
+        "character": 33,
+        "file": "ATProtoDriveTests/PublicCrudAndSpacePolicyTests.swift",
+        "line": 114
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleIdentifier": "empty_count",
+      "ruleName": "Empty Count",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(await createSpy.count == 0)",
+    "violation": {
+      "location": {
+        "character": 33,
+        "file": "ATProtoDriveTests/PublicCrudAndSpacePolicyTests.swift",
+        "line": 200
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleIdentifier": "empty_count",
+      "ruleName": "Empty Count",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(await spy.count == 0)",
+    "violation": {
+      "location": {
+        "character": 27,
+        "file": "ATProtoDriveTests/PublicCrudAndSpacePolicyTests.swift",
+        "line": 708
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleIdentifier": "empty_count",
+      "ruleName": "Empty Count",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        let errorJSON = \"\"\"",
+    "violation": {
+      "location": {
+        "character": 25,
+        "file": "ATProtoDriveTests/RecordListModelPipelineTests.swift",
+        "line": 143
+      },
+      "reason": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleDescription": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleIdentifier": "non_optional_string_data_conversion",
+      "ruleName": "Non-optional String -> Data Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDriveTests/RecordListModelPipelineTests.swift",
+        "line": 150
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 2",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(await clientGetBlobCalled.count == 0)",
+    "violation": {
+      "location": {
+        "character": 43,
+        "file": "ATProtoDriveTests/RecordListModelPipelineTests.swift",
+        "line": 540
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleIdentifier": "empty_count",
+      "ruleName": "Empty Count",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(await didResolverCalled.count == 0)",
+    "violation": {
+      "location": {
+        "character": 41,
+        "file": "ATProtoDriveTests/RecordListModelPipelineTests.swift",
+        "line": 541
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleIdentifier": "empty_count",
+      "ruleName": "Empty Count",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        #expect(await credentialGetCalled.count == 0)",
+    "violation": {
+      "location": {
+        "character": 43,
+        "file": "ATProtoDriveTests/RecordListModelPipelineTests.swift",
+        "line": 542
+      },
+      "reason": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleDescription": "Prefer checking `isEmpty` over comparing `count` to zero",
+      "ruleIdentifier": "empty_count",
+      "ruleName": "Empty Count",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    private nonisolated(unsafe) static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?",
+    "violation": {
+      "location": {
+        "character": 40,
+        "file": "ATProtoDriveTests/RecordListModelPipelineTests.swift",
+        "line": 1031
+      },
+      "reason": "nonisolated modifier should come before private",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    override class func canInit(with request: URLRequest) -> Bool {",
+    "violation": {
+      "location": {
+        "character": 5,
+        "file": "ATProtoDriveTests/RecordListModelPipelineTests.swift",
+        "line": 1039
+      },
+      "reason": "Prefer `static` over `class` in a final class",
+      "ruleDescription": "Prefer `static` over `class` when the declaration is not allowed to be overridden in child classes due to its context being final. Likewise, the compiler complains about `open` being used in `final` classes.",
+      "ruleIdentifier": "static_over_final_class",
+      "ruleName": "Static Over Final Class",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }",
+    "violation": {
+      "location": {
+        "character": 5,
+        "file": "ATProtoDriveTests/RecordListModelPipelineTests.swift",
+        "line": 1043
+      },
+      "reason": "Prefer `static` over `class` in a final class",
+      "ruleDescription": "Prefer `static` over `class` when the declaration is not allowed to be overridden in child classes due to its context being final. Likewise, the compiler complains about `open` being used in `final` classes.",
+      "ruleIdentifier": "static_over_final_class",
+      "ruleName": "Static Over Final Class",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        let emptyContainer = try JSONDecoder().decode(ATProtocolUnknown.self, from: \"{\\\"text\\\":\\\"no blobs\\\"}\".data(using: .utf8)!)",
+    "violation": {
+      "location": {
+        "character": 85,
+        "file": "ATProtoDriveTests/RecordListModelTests.swift",
+        "line": 185
+      },
+      "reason": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleDescription": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleIdentifier": "non_optional_string_data_conversion",
+      "ruleName": "Non-optional String -> Data Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        let valData = \"{\\\"text\\\":\\\"Hello\\\",\\\"createdAt\\\":\\\"2026-08-21T00:00:00Z\\\"}\".data(using: .utf8)!",
+    "violation": {
+      "location": {
+        "character": 23,
+        "file": "ATProtoDriveTests/RecordListModelTests.swift",
+        "line": 207
+      },
+      "reason": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleDescription": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleIdentifier": "non_optional_string_data_conversion",
+      "ruleName": "Non-optional String -> Data Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        let errorJSON = \"\"\"",
+    "violation": {
+      "location": {
+        "character": 25,
+        "file": "ATProtoDriveTests/RecordListModelTests.swift",
+        "line": 349
+      },
+      "reason": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleDescription": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleIdentifier": "non_optional_string_data_conversion",
+      "ruleName": "Non-optional String -> Data Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        let blobFreeData = try #require(\"{\\\"text\\\":\\\"no blobs here\\\",\\\"count\\\":42}\".data(using: .utf8))",
+    "violation": {
+      "location": {
+        "character": 41,
+        "file": "ATProtoDriveTests/RecordListModelTests.swift",
+        "line": 414
+      },
+      "reason": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleDescription": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleIdentifier": "non_optional_string_data_conversion",
+      "ruleName": "Non-optional String -> Data Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            clientGetRepo: { space, repoDID in",
+    "violation": {
+      "location": {
+        "character": 30,
+        "file": "ATProtoDriveTests/RepoVerifierTests.swift",
+        "line": 452
+      },
+      "reason": "Unused parameter in a closure should be replaced with _",
+      "ruleDescription": "Unused parameter in a closure should be replaced with _",
+      "ruleIdentifier": "unused_closure_parameter",
+      "ruleName": "Unused Closure Parameter",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            clientGetRepo: { space, repoDID in",
+    "violation": {
+      "location": {
+        "character": 37,
+        "file": "ATProtoDriveTests/RepoVerifierTests.swift",
+        "line": 452
+      },
+      "reason": "Unused parameter in a closure should be replaced with _",
+      "ruleDescription": "Unused parameter in a closure should be replaced with _",
+      "ruleIdentifier": "unused_closure_parameter",
+      "ruleName": "Unused Closure Parameter",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            resolveDIDToPDS: { did in",
+    "violation": {
+      "location": {
+        "character": 32,
+        "file": "ATProtoDriveTests/RepoVerifierTests.swift",
+        "line": 456
+      },
+      "reason": "Unused parameter in a closure should be replaced with _",
+      "ruleDescription": "Unused parameter in a closure should be replaced with _",
+      "ruleIdentifier": "unused_closure_parameter",
+      "ruleName": "Unused Closure Parameter",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            credentialGet: { url, space in",
+    "violation": {
+      "location": {
+        "character": 30,
+        "file": "ATProtoDriveTests/RepoVerifierTests.swift",
+        "line": 460
+      },
+      "reason": "Unused parameter in a closure should be replaced with _",
+      "ruleDescription": "Unused parameter in a closure should be replaced with _",
+      "ruleIdentifier": "unused_closure_parameter",
+      "ruleName": "Unused Closure Parameter",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            credentialGet: { url, space in",
+    "violation": {
+      "location": {
+        "character": 35,
+        "file": "ATProtoDriveTests/RepoVerifierTests.swift",
+        "line": 460
+      },
+      "reason": "Unused parameter in a closure should be replaced with _",
+      "ruleDescription": "Unused parameter in a closure should be replaced with _",
+      "ruleIdentifier": "unused_closure_parameter",
+      "ruleName": "Unused Closure Parameter",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            clientGetRepo: { space, repoDID in",
+    "violation": {
+      "location": {
+        "character": 30,
+        "file": "ATProtoDriveTests/RepoVerifierTests.swift",
+        "line": 481
+      },
+      "reason": "Unused parameter in a closure should be replaced with _",
+      "ruleDescription": "Unused parameter in a closure should be replaced with _",
+      "ruleIdentifier": "unused_closure_parameter",
+      "ruleName": "Unused Closure Parameter",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            clientGetRepo: { space, repoDID in",
+    "violation": {
+      "location": {
+        "character": 37,
+        "file": "ATProtoDriveTests/RepoVerifierTests.swift",
+        "line": 481
+      },
+      "reason": "Unused parameter in a closure should be replaced with _",
+      "ruleDescription": "Unused parameter in a closure should be replaced with _",
+      "ruleIdentifier": "unused_closure_parameter",
+      "ruleName": "Unused Closure Parameter",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            resolveDIDToPDS: { did in",
+    "violation": {
+      "location": {
+        "character": 32,
+        "file": "ATProtoDriveTests/RepoVerifierTests.swift",
+        "line": 485
+      },
+      "reason": "Unused parameter in a closure should be replaced with _",
+      "ruleDescription": "Unused parameter in a closure should be replaced with _",
+      "ruleIdentifier": "unused_closure_parameter",
+      "ruleName": "Unused Closure Parameter",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            credentialGet: { url, space in",
+    "violation": {
+      "location": {
+        "character": 30,
+        "file": "ATProtoDriveTests/RepoVerifierTests.swift",
+        "line": 489
+      },
+      "reason": "Unused parameter in a closure should be replaced with _",
+      "ruleDescription": "Unused parameter in a closure should be replaced with _",
+      "ruleIdentifier": "unused_closure_parameter",
+      "ruleName": "Unused Closure Parameter",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            credentialGet: { url, space in",
+    "violation": {
+      "location": {
+        "character": 35,
+        "file": "ATProtoDriveTests/RepoVerifierTests.swift",
+        "line": 489
+      },
+      "reason": "Unused parameter in a closure should be replaced with _",
+      "ruleDescription": "Unused parameter in a closure should be replaced with _",
+      "ruleIdentifier": "unused_closure_parameter",
+      "ruleName": "Unused Closure Parameter",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        return String(decoding: output, as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 16,
+        "file": "ATProtoDriveTests/RepoVerifierTests.swift",
+        "line": 751
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        let rawData = \"sample commit hash\".data(using: .utf8)!",
+    "violation": {
+      "location": {
+        "character": 23,
+        "file": "ATProtoDriveTests/SpaceDetailModelTests.swift",
+        "line": 101
+      },
+      "reason": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleDescription": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleIdentifier": "non_optional_string_data_conversion",
+      "ruleName": "Non-optional String -> Data Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        let hash = Bytes(data: \"hash1\".data(using: .utf8)!)",
+    "violation": {
+      "location": {
+        "character": 32,
+        "file": "ATProtoDriveTests/SpaceDetailModelTests.swift",
+        "line": 238
+      },
+      "reason": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleDescription": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleIdentifier": "non_optional_string_data_conversion",
+      "ruleName": "Non-optional String -> Data Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        let hash = Bytes(data: \"hash\".data(using: .utf8)!)",
+    "violation": {
+      "location": {
+        "character": 32,
+        "file": "ATProtoDriveTests/SpaceDetailModelTests.swift",
+        "line": 299
+      },
+      "reason": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleDescription": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleIdentifier": "non_optional_string_data_conversion",
+      "ruleName": "Non-optional String -> Data Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        let errorJSON = \"{\\\"error\\\":\\\"SpaceNotFound\\\",\\\"message\\\":\\\"The requested space does not exist\\\"}\".data(using: .utf8)!",
+    "violation": {
+      "location": {
+        "character": 25,
+        "file": "ATProtoDriveTests/SpaceDetailModelTests.swift",
+        "line": 321
+      },
+      "reason": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleDescription": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleIdentifier": "non_optional_string_data_conversion",
+      "ruleName": "Non-optional String -> Data Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        private nonisolated(unsafe) static var handler: (@Sendable (URLRequest) throws -> (HTTPURLResponse, Data))?",
+    "violation": {
+      "location": {
+        "character": 44,
+        "file": "ATProtoDriveTests/SpaceDetailModelTests.swift",
+        "line": 670
+      },
+      "reason": "nonisolated modifier should come before private",
+      "ruleDescription": "Modifier order should be consistent.",
+      "ruleIdentifier": "modifier_order",
+      "ruleName": "Modifier Order",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        override class func canInit(with request: URLRequest) -> Bool { true }",
+    "violation": {
+      "location": {
+        "character": 9,
+        "file": "ATProtoDriveTests/SpaceDetailModelTests.swift",
+        "line": 678
+      },
+      "reason": "Prefer `static` over `class` in a final class",
+      "ruleDescription": "Prefer `static` over `class` when the declaration is not allowed to be overridden in child classes due to its context being final. Likewise, the compiler complains about `open` being used in `final` classes.",
+      "ruleIdentifier": "static_over_final_class",
+      "ruleName": "Static Over Final Class",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }",
+    "violation": {
+      "location": {
+        "character": 9,
+        "file": "ATProtoDriveTests/SpaceDetailModelTests.swift",
+        "line": 679
+      },
+      "reason": "Prefer `static` over `class` in a final class",
+      "ruleDescription": "Prefer `static` over `class` when the declaration is not allowed to be overridden in child classes due to its context being final. Likewise, the compiler complains about `open` being used in `final` classes.",
+      "ruleIdentifier": "static_over_final_class",
+      "ruleName": "Static Over Final Class",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                let body = #\"{\"token\":\"mock-delegation-token\"}\"#.data(using: .utf8)!",
+    "violation": {
+      "location": {
+        "character": 28,
+        "file": "ATProtoDriveTests/SpaceDetailModelTests.swift",
+        "line": 778
+      },
+      "reason": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleDescription": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleIdentifier": "non_optional_string_data_conversion",
+      "ruleName": "Non-optional String -> Data Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                let body = #\"{\"error\":\"InvalidDelegationToken\"}\"#.data(using: .utf8)!",
+    "violation": {
+      "location": {
+        "character": 28,
+        "file": "ATProtoDriveTests/SpaceDetailModelTests.swift",
+        "line": 783
+      },
+      "reason": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleDescription": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleIdentifier": "non_optional_string_data_conversion",
+      "ruleName": "Non-optional String -> Data Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                let body = #\"{\"error\":\"SpaceDeleted\",\"message\":\"Space was deleted by owner\"}\"#.data(using: .utf8)!",
+    "violation": {
+      "location": {
+        "character": 28,
+        "file": "ATProtoDriveTests/SpaceDetailModelTests.swift",
+        "line": 877
+      },
+      "reason": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleDescription": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleIdentifier": "non_optional_string_data_conversion",
+      "ruleName": "Non-optional String -> Data Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                let body = #\"{\"error\":\"UserNotAuthorized\",\"message\":\"Account is not a member of this space\"}\"#.data(using: .utf8)!",
+    "violation": {
+      "location": {
+        "character": 28,
+        "file": "ATProtoDriveTests/SpaceDetailModelTests.swift",
+        "line": 950
+      },
+      "reason": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleDescription": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleIdentifier": "non_optional_string_data_conversion",
+      "ruleName": "Non-optional String -> Data Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                let body = \"Internal Server Error Occurred\".data(using: .utf8)!",
+    "violation": {
+      "location": {
+        "character": 28,
+        "file": "ATProtoDriveTests/SpaceDetailModelTests.swift",
+        "line": 1018
+      },
+      "reason": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleDescription": "Prefer non-optional `Data(_:)` initializer when converting `String` to `Data`",
+      "ruleIdentifier": "non_optional_string_data_conversion",
+      "ruleName": "Non-optional String -> Data Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "    private(set) var recordedRef: SpaceRef? = nil",
+    "violation": {
+      "location": {
+        "character": 22,
+        "file": "ATProtoDriveTests/SpaceListModelTests.swift",
+        "line": 368
+      },
+      "reason": "Optional should be implicitly initialized without nil",
+      "ruleDescription": "Optionals should be consistently initialized, either with `= nil` or without.",
+      "ruleIdentifier": "implicit_optional_initialization",
+      "ruleName": "Implicit Optional Initialization",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        return String(decoding: combined, as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 16,
+        "file": "ATProtoDriveTests/TeamDriveTests.swift",
+        "line": 344
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "",
+    "violation": {
+      "location": {
+        "character": 1,
+        "file": "ATProtoDriveTests/TestCARFixtureHelper.swift",
+        "line": 122
+      },
+      "reason": "Limit vertical whitespace to a single empty line; currently 2",
+      "ruleDescription": "Limit vertical whitespace to a single empty line",
+      "ruleIdentifier": "vertical_whitespace",
+      "ruleName": "Vertical Whitespace",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            listSpacesTransport: { cursor in",
+    "violation": {
+      "location": {
+        "character": 36,
+        "file": "ATProtoDriveTests/WritePipelineTests.swift",
+        "line": 124
+      },
+      "reason": "Unused parameter in a closure should be replaced with _",
+      "ruleDescription": "Unused parameter in a closure should be replaced with _",
+      "ruleIdentifier": "unused_closure_parameter",
+      "ruleName": "Unused Closure Parameter",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            listMembersTransport: { cursor in",
+    "violation": {
+      "location": {
+        "character": 37,
+        "file": "ATProtoDriveTests/WritePipelineTests.swift",
+        "line": 197
+      },
+      "reason": "Unused parameter in a closure should be replaced with _",
+      "ruleDescription": "Unused parameter in a closure should be replaced with _",
+      "ruleIdentifier": "unused_closure_parameter",
+      "ruleName": "Unused Closure Parameter",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            listMembersTransport: { cursor in",
+    "violation": {
+      "location": {
+        "character": 37,
+        "file": "ATProtoDriveTests/WritePipelineTests.swift",
+        "line": 228
+      },
+      "reason": "Unused parameter in a closure should be replaced with _",
+      "ruleDescription": "Unused parameter in a closure should be replaced with _",
+      "ruleIdentifier": "unused_closure_parameter",
+      "ruleName": "Unused Closure Parameter",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "        guard !String(decoding: rawRevData, as: UTF8.self).contains(secretName),",
+    "violation": {
+      "location": {
+        "character": 16,
+        "file": "Integration/Swan/Client/DriveRoundTrip.swift",
+        "line": 228
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "              !String(decoding: rawRevData, as: UTF8.self).contains(\"Classified Labyrinth\") else { throw DriveError.invalidData }",
+    "violation": {
+      "location": {
+        "character": 16,
+        "file": "Integration/Swan/Client/DriveRoundTrip.swift",
+        "line": 229
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "            ) { prepared in",
+    "violation": {
+      "location": {
+        "character": 15,
+        "file": "Integration/Swan/Client/DriveV3RoundTrip.swift",
+        "line": 75
+      },
+      "reason": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleDescription": "Trailing closure syntax should not be used when passing more than one closure argument",
+      "ruleIdentifier": "multiple_closures_with_trailing_closure",
+      "ruleName": "Multiple Closures with Trailing Closure",
+      "severity": "error"
+    }
+  },
+  {
+    "text": "                let raw = try String(decoding: JSONEncoder().encode(value), as: UTF8.self)",
+    "violation": {
+      "location": {
+        "character": 31,
+        "file": "Integration/Swan/Client/DriveV3RoundTrip.swift",
+        "line": 105
+      },
+      "reason": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleDescription": "Prefer failable `String(bytes:encoding:)` initializer when converting `Data` to `String`",
+      "ruleIdentifier": "optional_data_string_conversion",
+      "ruleName": "Optional Data -> String Conversion",
+      "severity": "error"
+    }
+  }
+]
