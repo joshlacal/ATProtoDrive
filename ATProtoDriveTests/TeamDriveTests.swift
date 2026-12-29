@@ -323,6 +323,169 @@ struct TeamDriveTests {
         #expect(!controller.isUserEnabled(forTeamSpaceURI: Self.spaceURI))
         #expect(controller.domainID(forTeamSpaceURI: Self.spaceURI) == DriveDomainDescriptor.domainRawID(forTeamSpaceURI: Self.spaceURI))
     }
+
+    @Test("SpaceVaultLockRegistry.shared.lockSpace invalidates cached keys and opened parts on live TeamDriveStorage")
+    func backgroundSyncLockSpaceInvalidatesLiveTeamDriveStorage() async throws {
+        let uniqueURI = "at:space/\(Self.groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/sync-lock-\(UUID().uuidString.lowercased())"
+        let space = try SpaceRef(uriString: uniqueURI)
+        let calls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false))
+        let vaultStore = InMemoryDriveVaultKeyStore()
+
+        let storage = try TeamDriveStorage(
+            space: space,
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: vaultStore,
+            marks: InMemoryDriveV3MarkStore()
+        )
+        let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
+        var catalog = try await storage.initializeVault(recoveryCode: recoveryCode)
+
+        // Upload a file larger than one inline block so reading it populates DriveV3Store.openedParts.
+        let before = catalog
+        let payload = Data(repeating: 0x5A, count: 393_216)
+        let source = DriveMemoryBlocks(payload)
+        let version = DriveVersion(size: Int64(payload.count), blocks: source.keys)
+        try catalog.insert(DriveItem(parent: nil, name: "SharedSpec.bin", kind: .file, versions: [version]))
+        catalog = try await storage.save(catalog, replacing: before, from: source)
+
+        let savedVersion = try #require(catalog.items.values.first { $0.name == "SharedSpec.bin" }?.current)
+        let parts = try await storage.parts(of: savedVersion)
+        let firstPart = try #require(parts.first)
+        _ = try await storage.get(firstPart)
+
+        #expect(await storage.store.hasCachedKeysForTesting)
+        #expect(await storage.store.openedPartCountForTesting > 0)
+        #expect(await storage.v3Storage.hasCachedStateForTesting)
+
+        // Simulate DriveBackgroundSyncRunner locking the Team Drive Space via SpaceVaultLockRegistry.shared.
+        try vaultStore.removeRecoveryCode(for: uniqueURI)
+        SpaceVaultLockRegistry.shared.lockSpace(uniqueURI)
+
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.store.keys()
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.load()
+        }
+        for _ in 0..<100 {
+            let keysCleared = !(await storage.store.hasCachedKeysForTesting)
+            let partsCleared = await storage.store.openedPartCountForTesting == 0
+            let stateCleared = !(await storage.v3Storage.hasCachedStateForTesting)
+            if keysCleared && partsCleared && stateCleared {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!(await storage.store.hasCachedKeysForTesting))
+        #expect(await storage.store.openedPartCountForTesting == 0)
+        #expect(!(await storage.v3Storage.hasCachedStateForTesting))
+    }
+
+    @Test("TeamDriveStorage unregisters from SpaceVaultLockRegistry on deallocation")
+    func teamDriveStorageUnregistersOnDeallocation() async throws {
+        let registry = SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        let uniqueURI = "at:space/\(Self.groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/dealloc-\(UUID().uuidString.lowercased())"
+        let space = try SpaceRef(uriString: uniqueURI)
+        let calls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false))
+
+        do {
+            let storage = try TeamDriveStorage(
+                space: space,
+                groupDID: Self.groupDID,
+                calls: calls,
+                vaultStore: InMemoryDriveVaultKeyStore(),
+                marks: InMemoryDriveV3MarkStore(),
+                lockRegistry: registry
+            )
+            #expect(storage.spaceURI == uniqueURI)
+            #expect(registry.registeredCacheCount(for: uniqueURI) == 2)
+        }
+
+        for _ in 0..<100 where registry.registeredCacheCount(for: uniqueURI) != 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(registry.registeredCacheCount(for: uniqueURI) == 0)
+    }
+
+    @MainActor
+    @Test("DriveFinderController.handleAccountRemoved(did:) locks orphaned Team Shared Drive Space URIs")
+    func finderControllerHandleAccountRemovedLocksOrphanedTeamDrives() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let removedDID = "did:plc:removed-\(UUID().uuidString.lowercased())"
+        let remainingDID = "did:plc:remaining-\(UUID().uuidString.lowercased())"
+        let orphanedURI = "at:space/\(Self.groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/orphan-\(UUID().uuidString.lowercased())"
+        let remainingURI = "at:space/\(Self.groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/keep-\(UUID().uuidString.lowercased())"
+        let sharedURI = "at:space/\(Self.groupDID)/\(DriveV3GroupHost.teamDriveSpaceType)/shared-\(UUID().uuidString.lowercased())"
+
+        let configStore = DriveSharedConfigStore(root: dir.root)
+        try await configStore.saveConfig(
+            DriveFinderConfig(
+                enabledAccountDIDs: [removedDID, remainingDID],
+                enabledTeamDrives: [
+                    DrivePersistedTeamDriveRecord(
+                        spaceURI: orphanedURI,
+                        groupDID: Self.groupDID,
+                        accountDID: removedDID,
+                        displayName: "Orphaned Team Drive"
+                    ),
+                    DrivePersistedTeamDriveRecord(
+                        spaceURI: remainingURI,
+                        groupDID: Self.groupDID,
+                        accountDID: remainingDID,
+                        displayName: "Remaining Team Drive"
+                    ),
+                    DrivePersistedTeamDriveRecord(
+                        spaceURI: sharedURI,
+                        groupDID: Self.groupDID,
+                        accountDID: removedDID,
+                        displayName: "Shared Team Drive"
+                    ),
+                    DrivePersistedTeamDriveRecord(
+                        spaceURI: sharedURI,
+                        groupDID: Self.groupDID,
+                        accountDID: remainingDID,
+                        displayName: "Shared Team Drive"
+                    ),
+                ]
+            )
+        )
+
+        let registry = SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        let calls = TeamDriveTestCalls(policy: Self.makeGroupPolicy(publicRead: false))
+        let orphanedStorage = try TeamDriveStorage(
+            space: try SpaceRef(uriString: orphanedURI),
+            groupDID: Self.groupDID,
+            calls: calls,
+            vaultStore: InMemoryDriveVaultKeyStore(),
+            marks: InMemoryDriveV3MarkStore(),
+            lockRegistry: registry
+        )
+        let recoveryCode = try DriveSpaceCipher.generateRecoveryCode()
+        _ = try await orphanedStorage.initializeVault(recoveryCode: recoveryCode)
+        #expect(await orphanedStorage.store.hasCachedKeysForTesting)
+
+        let controller = DriveFinderController(
+            library: DriveLibrary(root: dir.root),
+            configStore: configStore,
+            isDisabled: true,
+            lockRegistry: registry
+        )
+        await controller.handleAccountRemoved(did: removedDID)
+
+        #expect(registry.currentEpoch(for: orphanedURI) == 1)
+        #expect(registry.currentEpoch(for: remainingURI) == 0)
+        #expect(registry.currentEpoch(for: sharedURI) == 0)
+        for _ in 0..<100 {
+            if !(await orphanedStorage.store.hasCachedKeysForTesting) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!(await orphanedStorage.store.hasCachedKeysForTesting))
+    }
 }
 
 private actor TeamDriveTestCalls: DriveV3Calls {

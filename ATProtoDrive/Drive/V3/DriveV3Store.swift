@@ -67,7 +67,51 @@ struct DriveV3State: Codable, Equatable, Sendable {
     var mark: DriveV3Mark { DriveV3Mark(sequence: sequence, digest: DriveV3Codec.stateDigest(hashes)) }
 }
 
-actor DriveV3Store {
+private final class ActivePartTasksBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tasks: [UUID: Task<Data, any Error>] = [:]
+
+    func register(_ task: Task<Data, any Error>) -> UUID {
+        let id = UUID()
+        lock.withLock {
+            tasks[id] = task
+        }
+        return id
+    }
+
+    func remove(_ id: UUID) {
+        lock.withLock {
+            tasks.removeValue(forKey: id)
+        }
+    }
+
+    func cancelAll() {
+        let active: [Task<Data, any Error>] = lock.withLock {
+            let current = Array(tasks.values)
+            tasks.removeAll()
+            return current
+        }
+        for task in active {
+            task.cancel()
+        }
+    }
+}
+
+actor DriveV3Store: SpaceVaultLockParticipant {
+    private struct UnlockedKeys {
+        let keys: DriveV3Keys
+        let localEpoch: UInt64
+        let registryEpoch: UInt64
+    }
+
+    private struct OpenedPartEntry {
+        let cid: String
+        let bytes: Task<Data, any Error>
+        let taskID: UUID
+        let localEpoch: UInt64
+        let registryEpoch: UInt64
+    }
+
     private static let attempts = 3
     private static let maximumSingleReads = 50
     private static let maximumOpenedParts = 4
@@ -75,49 +119,119 @@ actor DriveV3Store {
     let space: String
     let host: any DriveV3Host
     let marks: any DriveV3MarkStore
+    let lockRegistry: SpaceVaultLockRegistry
     private let vaultStore: any DriveVaultKeyStore
+    private let unlockedEpoch = AtomicEpoch()
+    private let activePartsBox = ActivePartTasksBox()
     /// How long to wait, each time, for a server too busy for even one upload.
     let busyWaits: [Duration]
-    private var unlocked: DriveV3Keys?
+    private var unlocked: UnlockedKeys?
     /// Blocks in each new part. It shrinks when the server refuses a blob as too large.
     var partBlocks = DriveV3Content.maximumPartBlocks
     /// Recently opened parts, oldest first. Neighboring blocks share one download.
-    private var openedParts: [(cid: String, bytes: Task<Data, any Error>)] = []
+    private var openedParts: [OpenedPartEntry] = []
 
     init(space: String, host: any DriveV3Host, vaultStore: any DriveVaultKeyStore, marks: any DriveV3MarkStore,
-         busyWaits: [Duration] = [.seconds(1), .seconds(2), .seconds(4)]) {
+         busyWaits: [Duration] = [.seconds(1), .seconds(2), .seconds(4)],
+         lockRegistry: SpaceVaultLockRegistry = .shared) {
         self.busyWaits = busyWaits
         self.space = space
         self.host = host
         self.vaultStore = vaultStore
         self.marks = marks
+        self.lockRegistry = lockRegistry
+        lockRegistry.register(self, for: space)
+    }
+
+    deinit {
+        activePartsBox.cancelAll()
+        lockRegistry.unregister(id: ObjectIdentifier(self), for: space)
     }
 
     // MARK: Keys
 
     func keys() async throws -> DriveV3Keys {
-        if let unlocked { return unlocked }
+        let localEpoch = unlockedEpoch.current()
+        let registryEpoch = lockRegistry.currentEpoch(for: space)
+        if let unlocked,
+           unlocked.localEpoch == localEpoch,
+           unlocked.registryEpoch == registryEpoch {
+            return unlocked.keys
+        }
+        unlocked = nil
         let vault = try await storedVault()
+        guard unlockedEpoch.current() == localEpoch,
+              lockRegistry.currentEpoch(for: space) == registryEpoch else {
+            throw DriveError.vaultLocked
+        }
         guard let code = try vaultStore.recoveryCode(for: space) else { throw DriveError.vaultLocked }
         let keys = try vault.open(space: space, recoveryCode: code)
-        unlocked = keys
+        guard unlockedEpoch.current() == localEpoch,
+              lockRegistry.currentEpoch(for: space) == registryEpoch else {
+            throw DriveError.vaultLocked
+        }
+        unlocked = UnlockedKeys(keys: keys, localEpoch: localEpoch, registryEpoch: registryEpoch)
         return keys
     }
 
     func unlock(recoveryCode: String) async throws {
+        let localEpoch = unlockedEpoch.current()
+        let registryEpoch = lockRegistry.currentEpoch(for: space)
         let keys = try await storedVault().open(space: space, recoveryCode: recoveryCode)
-        try remember(keys, code: recoveryCode)
+        guard unlockedEpoch.current() == localEpoch,
+              lockRegistry.currentEpoch(for: space) == registryEpoch else {
+            throw DriveError.vaultLocked
+        }
+        try remember(keys, code: recoveryCode, localEpoch: localEpoch, registryEpoch: registryEpoch)
     }
 
     func lock() {
+        unlockedEpoch.bump()
+        activePartsBox.cancelAll()
         unlocked = nil
+        for entry in openedParts {
+            entry.bytes.cancel()
+        }
         openedParts = []
     }
 
-    private func remember(_ keys: DriveV3Keys, code: String) throws {
+    nonisolated func invalidateUnlocked() {
+        unlockedEpoch.bump()
+        activePartsBox.cancelAll()
+        Task { [weak self] in await self?.purgeStaleUnlocked() }
+    }
+
+    nonisolated func invalidateAll() {
+        invalidateUnlocked()
+    }
+
+    private func purgeStaleUnlocked() {
+        let localEpoch = unlockedEpoch.current()
+        let registryEpoch = lockRegistry.currentEpoch(for: space)
+        if let unlocked, unlocked.localEpoch != localEpoch || unlocked.registryEpoch != registryEpoch {
+            self.unlocked = nil
+        }
+        if !openedParts.isEmpty {
+            let stale = openedParts.filter { $0.localEpoch != localEpoch || $0.registryEpoch != registryEpoch }
+            for entry in stale {
+                activePartsBox.remove(entry.taskID)
+                entry.bytes.cancel()
+            }
+            openedParts.removeAll { $0.localEpoch != localEpoch || $0.registryEpoch != registryEpoch }
+        }
+    }
+
+    private func remember(
+        _ keys: DriveV3Keys,
+        code: String,
+        localEpoch: UInt64? = nil,
+        registryEpoch: UInt64? = nil
+    ) throws {
+        let resolvedLocal = localEpoch ?? unlockedEpoch.current()
+        let resolvedRegistry = registryEpoch ?? lockRegistry.currentEpoch(for: space)
         try vaultStore.setRecoveryCode(code, for: space)
         try vaultStore.setVaultState(.encrypted, for: space)
-        unlocked = keys
+        unlocked = UnlockedKeys(keys: keys, localEpoch: resolvedLocal, registryEpoch: resolvedRegistry)
     }
 
     private func findVault() async throws -> DriveV3Vault? {
@@ -134,20 +248,63 @@ actor DriveV3Store {
 
     func opened(_ part: DriveV3Content.Part) async throws -> Data {
         guard let cid = part.blob.ref?.cid.string else { throw DriveError.invalidBlock }
-        if let open = openedParts.first(where: { $0.cid == cid }) { return try await open.bytes.value }
+        purgeStaleUnlocked()
+        let startLocalEpoch = unlockedEpoch.current()
+        let startRegistryEpoch = lockRegistry.currentEpoch(for: space)
+        if let open = openedParts.first(where: {
+            $0.cid == cid && $0.localEpoch == startLocalEpoch && $0.registryEpoch == startRegistryEpoch
+        }) {
+            let plain = try await open.bytes.value
+            guard unlockedEpoch.current() == startLocalEpoch,
+                  lockRegistry.currentEpoch(for: space) == startRegistryEpoch else {
+                throw DriveError.vaultLocked
+            }
+            return plain
+        }
         let host = host
         let bytes = Task {
             let sealed = try await host.download(cid)
+            try Task.checkCancellation()
             guard let plain = try? DriveV3Part.open(sealed, key: part.key) else { throw DriveError.invalidBlock }
             return plain
         }
-        openedParts.append((cid, bytes))
-        if openedParts.count > Self.maximumOpenedParts { openedParts.removeFirst() }
-        do { return try await bytes.value } catch {
-            openedParts.removeAll { $0.cid == cid }
+        let taskID = activePartsBox.register(bytes)
+        openedParts.append(
+            OpenedPartEntry(
+                cid: cid,
+                bytes: bytes,
+                taskID: taskID,
+                localEpoch: startLocalEpoch,
+                registryEpoch: startRegistryEpoch
+            )
+        )
+        if openedParts.count > Self.maximumOpenedParts {
+            let evicted = openedParts.removeFirst()
+            activePartsBox.remove(evicted.taskID)
+        }
+        do {
+            let plain = try await bytes.value
+            activePartsBox.remove(taskID)
+            guard unlockedEpoch.current() == startLocalEpoch,
+                  lockRegistry.currentEpoch(for: space) == startRegistryEpoch else {
+                openedParts.removeAll { $0.taskID == taskID }
+                throw DriveError.vaultLocked
+            }
+            return plain
+        } catch {
+            activePartsBox.remove(taskID)
+            openedParts.removeAll { $0.taskID == taskID }
+            if unlockedEpoch.current() != startLocalEpoch || lockRegistry.currentEpoch(for: space) != startRegistryEpoch {
+                throw DriveError.vaultLocked
+            }
             throw error
         }
     }
+
+#if DEBUG
+    var hasCachedKeysForTesting: Bool { unlocked != nil }
+    var openedPartCountForTesting: Int { openedParts.count }
+#endif
 
     // MARK: Creating
 

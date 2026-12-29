@@ -129,6 +129,7 @@ public final class AccountStore {
     private let userDefaults: UserDefaults
     private let now: @Sendable () -> Date
     private let vaultStore: (any DriveVaultKeyStore)?
+    private let lockRegistry: SpaceVaultLockRegistry
     @ObservationIgnored private var mutationSequence: UInt64 = 0
     @ObservationIgnored private var accountMutationVersion: [String: UInt64] = [:]
     @ObservationIgnored private var activeRestoreGeneration: UInt64 = 0
@@ -245,16 +246,19 @@ public final class AccountStore {
         self.userDefaults = userDefaults
         self.now = now
         self.vaultStore = nil
+        self.lockRegistry = .shared
     }
 
     init(
         userDefaults: UserDefaults = .standard,
-        vaultStore: any DriveVaultKeyStore,
+        vaultStore: (any DriveVaultKeyStore)?,
+        lockRegistry: SpaceVaultLockRegistry = .shared,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.userDefaults = userDefaults
         self.now = now
         self.vaultStore = vaultStore
+        self.lockRegistry = lockRegistry
     }
 
     nonisolated public static func namespace(for did: String) -> String {
@@ -757,25 +761,45 @@ public final class AccountStore {
             activeAccountID = accounts.first?.id
         }
         userDefaults.removeObject(forKey: SpaceListModel.customSpacesKey(for: id))
+        let noRemainingAccounts = accounts.isEmpty && reconnectRequiredAccounts.isEmpty && pendingRestoreAccounts.isEmpty
+        let exclusiveSpaceURIs: Set<String>
+        if noRemainingAccounts {
+            exclusiveSpaceURIs = removedSpaceURIs
+        } else {
+            var remainingSpaceURIs = Set<String>()
+            for remaining in accounts {
+                remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
+            }
+            for remaining in reconnectRequiredAccounts {
+                remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
+            }
+            for remaining in pendingRestoreAccounts {
+                remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
+            }
+            exclusiveSpaceURIs = removedSpaceURIs.subtracting(remainingSpaceURIs)
+        }
         if let resolvedVaultStore = resolvedVaultStoreForRemoval() {
-            if accounts.isEmpty && reconnectRequiredAccounts.isEmpty && pendingRestoreAccounts.isEmpty {
+            if noRemainingAccounts {
                 try? resolvedVaultStore.removeAllRecoveryCodes()
             } else {
-                var remainingSpaceURIs = Set<String>()
-                for remaining in accounts {
-                    remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
-                }
-                for remaining in reconnectRequiredAccounts {
-                    remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
-                }
-                for remaining in pendingRestoreAccounts {
-                    remainingSpaceURIs.formUnion(spaceURIs(for: remaining.id))
-                }
-                let exclusiveSpaceURIs = removedSpaceURIs.subtracting(remainingSpaceURIs)
                 for uri in exclusiveSpaceURIs {
                     try? resolvedVaultStore.removeRecoveryCode(for: uri)
                 }
             }
+        }
+        let spaceURIsToLock: Set<String>
+        if noRemainingAccounts {
+            spaceURIsToLock = removedSpaceURIs.union(lockRegistry.registeredSpaceURIs())
+        } else {
+            spaceURIsToLock = exclusiveSpaceURIs
+        }
+        for uri in spaceURIsToLock {
+            lockRegistry.lockSpace(uri, invalidateDescriptors: true)
+        }
+        if noRemainingAccounts {
+            await DriveSharedAuthClient.invalidateAllCachedStorage()
+        } else {
+            await DriveSharedAuthClient.invalidateCachedStorage(for: id)
         }
         savePersistedAccounts()
         await onAccountRemoved?(id)

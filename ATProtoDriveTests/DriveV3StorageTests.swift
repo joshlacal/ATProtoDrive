@@ -366,6 +366,171 @@ struct DriveV3StorageTests {
         #expect(try await storage.load() == saved)
         #expect(try await storage.newerItems() == 0)
     }
+
+    @Test func siblingStorageInstancesImmediatelyRevokeKeysPartsAndMetadataOnLock() async throws {
+        defer { files.cleanUp() }
+        let (storageA, empty) = try await created()
+        let fileURL = try make("Secret.bin", Self.bytes(393_216, seed: 7))
+        let imported = try await DriveFiles.importItems([fileURL], into: nil, catalog: empty, storage: storageA)
+
+        // Sibling instance B shares the same Mac Keychain and SpaceVaultLockRegistry.
+        let storageB = try desk.storage()
+        let loaded = try await storageB.load()
+        let version = try #require(loaded.items.values.first { $0.name == "Secret.bin" }?.current)
+        let parts = try await storageB.parts(of: version)
+        let firstBlock = try #require(parts.first)
+        _ = try await storageB.get(firstBlock)
+
+        #expect(await storageB.store.hasCachedKeysForTesting)
+        #expect(await storageB.store.openedPartCountForTesting > 0)
+        #expect(await storageB.hasCachedStateForTesting)
+        #expect(await storageB.cachedVersionCountForTesting > 0)
+        #expect(await storageB.cachedContentCountForTesting > 0)
+        #expect(imported.catalog.items.count == 1)
+
+        // Locking instance A immediately revokes instance B.
+        try await storageA.lockLocally()
+
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storageB.store.keys()
+        }
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storageB.load()
+        }
+        for _ in 0..<100 {
+            let keysCleared = !(await storageB.store.hasCachedKeysForTesting)
+            let partsCleared = await storageB.store.openedPartCountForTesting == 0
+            let stateCleared = !(await storageB.hasCachedStateForTesting)
+            let versionsCleared = await storageB.cachedVersionCountForTesting == 0
+            let contentsCleared = await storageB.cachedContentCountForTesting == 0
+            if keysCleared && partsCleared && stateCleared && versionsCleared && contentsCleared {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!(await storageB.store.hasCachedKeysForTesting))
+        #expect(await storageB.store.openedPartCountForTesting == 0)
+        #expect(!(await storageB.hasCachedStateForTesting))
+        #expect(await storageB.cachedVersionCountForTesting == 0)
+        #expect(await storageB.cachedContentCountForTesting == 0)
+    }
+
+    @Test func concurrentLockWhileAwaitingStoredVaultFailsClosedWithoutCachingKeys() async throws {
+        defer { files.cleanUp() }
+        let (_, _) = try await created()
+
+        let registry = SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        let gate = DriveV3VaultReadGate()
+        let gatedHost = DriveV3GatedVaultHost(inner: host, gate: gate)
+        let store = DriveV3Store(
+            space: DriveV3Mac.space,
+            host: gatedHost,
+            vaultStore: desk.mac.vaults,
+            marks: desk.mac.marks,
+            busyWaits: [.milliseconds(1)],
+            lockRegistry: registry
+        )
+
+        let keysTask = Task {
+            try await store.keys()
+        }
+        await gate.waitUntilEntered()
+        registry.lockSpace(DriveV3Mac.space)
+        await gate.release()
+
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await keysTask.value
+        }
+        #expect(!(await store.hasCachedKeysForTesting))
+    }
+
+    @Test func driveV3StorageAndStoreUnregisterFromLockRegistryOnDeallocation() async throws {
+        defer { files.cleanUp() }
+        let registry = SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        let spaceURI = "at:space/did:plc:v3dealloc-\(UUID().uuidString.lowercased())/blue.catbird.drive.library/main"
+
+        do {
+            let store = DriveV3Store(
+                space: spaceURI,
+                host: host,
+                vaultStore: desk.mac.vaults,
+                marks: desk.mac.marks,
+                busyWaits: [.milliseconds(1)],
+                lockRegistry: registry
+            )
+            let storage = try DriveV3Storage(
+                store: store,
+                vaultStore: desk.mac.vaults,
+                journal: DriveV3Journal(file: desk.journalFile),
+                known: nil,
+                lockRegistry: registry
+            )
+            #expect(storage.spaceURI == spaceURI)
+            #expect(registry.registeredCacheCount(for: spaceURI) == 2)
+        }
+
+        for _ in 0..<100 where registry.registeredCacheCount(for: spaceURI) != 0 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(registry.registeredCacheCount(for: spaceURI) == 0)
+    }
+}
+
+private actor DriveV3VaultReadGate {
+    private var entered = false
+    private var enteredWaiter: CheckedContinuation<Void, Never>?
+    private var released = false
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+
+    func enterAndWait() async {
+        entered = true
+        enteredWaiter?.resume()
+        enteredWaiter = nil
+        if released { return }
+        await withCheckedContinuation { continuation in
+            if released {
+                continuation.resume()
+            } else {
+                releaseWaiter = continuation
+            }
+        }
+    }
+
+    func waitUntilEntered() async {
+        if entered { return }
+        await withCheckedContinuation { continuation in
+            if entered {
+                continuation.resume()
+            } else {
+                enteredWaiter = continuation
+            }
+        }
+    }
+
+    func release() {
+        released = true
+        releaseWaiter?.resume()
+        releaseWaiter = nil
+    }
+}
+
+private struct DriveV3GatedVaultHost: DriveV3Host {
+    let inner: DriveV3FakeHost
+    let gate: DriveV3VaultReadGate
+
+    func checkPolicy() async throws { try await inner.checkPolicy() }
+    func list(_ kind: DriveV3Kind, values: Bool) async throws -> [DriveV3Listed] { try await inner.list(kind, values: values) }
+    func read(_ kind: DriveV3Kind, key: String) async throws -> ATProtocolUnknown? {
+        if kind == .vault && key == DriveV3Vault.recordKey {
+            await gate.enterAndWait()
+        }
+        return try await inner.read(kind, key: key)
+    }
+    func changes(since rev: String) async throws -> Set<String>? { try await inner.changes(since: rev) }
+    func latestRev() async throws -> String? { try await inner.latestRev() }
+    func apply(_ writes: [DriveV3Write]) async throws { try await inner.apply(writes) }
+    func upload(_ bytes: Data) async throws -> Blob { try await inner.upload(bytes) }
+    func download(_ cid: String) async throws -> Data { try await inner.download(cid) }
 }
 
 actor DriveV3Count {

@@ -13,6 +13,7 @@ final class DriveFinderController {
     let configStore: DriveSharedConfigStore
     let library: DriveLibrary
     let isDisabled: Bool
+    private let lockRegistry: SpaceVaultLockRegistry
 
     private(set) var config: DriveFinderConfig
     private(set) var statuses: [String: DriveDomainSyncStatus] = [:]
@@ -41,12 +42,14 @@ final class DriveFinderController {
         library: DriveLibrary,
         configStore: DriveSharedConfigStore = DriveSharedConfigStore(),
         signalLedger: DriveSignalLedger? = nil,
-        isDisabled: Bool = DriveSharedContainer.isTestingOrFixtureEnvironment()
+        isDisabled: Bool = DriveSharedContainer.isTestingOrFixtureEnvironment(),
+        lockRegistry: SpaceVaultLockRegistry = .shared
     ) {
         self.library = library
         self.configStore = configStore
         self.signalLedger = signalLedger ?? DriveSignalLedger(root: configStore.root)
         self.isDisabled = isDisabled
+        self.lockRegistry = lockRegistry
         self.config = isDisabled ? DriveFinderConfig() : configStore.loadConfig()
         if !isDisabled {
             self.statuses = configStore.loadAllStatuses()
@@ -815,11 +818,26 @@ final class DriveFinderController {
     }
 
     func handleAccountRemoved(did: String) async {
+        let persistedConfig = configStore.loadConfig()
+        var seenTeamURIs = Set<String>()
+        var orphanedTeamDrives: [DrivePersistedTeamDriveRecord] = []
+        for team in config.enabledTeamDrives + persistedConfig.enabledTeamDrives where team.accountDID == did {
+            if seenTeamURIs.insert(team.spaceURI).inserted {
+                orphanedTeamDrives.append(team)
+            }
+        }
+        let remainingTeamSpaceURIs = Set(
+            (config.enabledTeamDrives + persistedConfig.enabledTeamDrives)
+                .filter { $0.accountDID != did }
+                .map(\.spaceURI)
+        )
+        for team in orphanedTeamDrives where !remainingTeamSpaceURIs.contains(team.spaceURI) {
+            lockRegistry.lockSpace(team.spaceURI, invalidateDescriptors: true)
+        }
         guard !isDisabled else { return }
         let id = DriveDomainDescriptor.domainRawID(forAccountDID: did)
         try? await removeDomainIfPresent(rawID: id)
         configStore.removeStatus(for: id)
-        let orphanedTeamDrives = config.enabledTeamDrives.filter { $0.accountDID == did }
         for team in orphanedTeamDrives {
             let teamDomainID = DriveDomainDescriptor.domainRawID(forTeamSpaceURI: team.spaceURI)
             try? await removeDomainIfPresent(rawID: teamDomainID)

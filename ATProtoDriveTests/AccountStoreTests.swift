@@ -179,7 +179,11 @@ struct AccountStoreTests {
         let defaults = try #require(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let store = AccountStore(userDefaults: defaults)
+        let store = AccountStore(
+            userDefaults: defaults,
+            vaultStore: nil,
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        )
         await store.remove("did:plc:nonexistent")
         #expect(store.accounts.isEmpty)
         #expect(store.activeAccountID == nil)
@@ -428,7 +432,11 @@ struct AccountStoreTests {
         let accessGroup = "44U2ZPNQPK.blue.catbird.atprotodrive"
         let vaultStore = KeychainDriveVaultKeyStore(accessGroup: accessGroup, backend: backend)
         let markStore = KeychainDriveV3MarkStore(accessGroup: accessGroup, backend: backend)
-        let store = AccountStore(userDefaults: defaults, vaultStore: vaultStore)
+        let store = AccountStore(
+            userDefaults: defaults,
+            vaultStore: vaultStore,
+            lockRegistry: SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        )
 
         let dummyClient = await ATProtoClient(baseURL: URL(string: "https://bsky.social")!)
         let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: dummyClient))
@@ -803,5 +811,188 @@ struct AccountStoreTests {
         #expect(Set(savedAccounts.map(\.id)) == Set(["did:plc:alice", "did:plc:eve", "did:plc:carol", "did:plc:dave"]))
         #expect(savedAccounts.first(where: { $0.id == "did:plc:alice" })?.handle == "alice.reconnected.bsky.social")
         #expect(savedAccounts.first(where: { $0.id == "did:plc:eve" })?.handle == "eve.reconnected.bsky.social")
+    }
+
+    @MainActor
+    @Test("remove(_:) locks exclusive v2, v3, and custom Space URIs, posts vaultDidLockNotification, and evicts DriveSharedAuthClient cache while preserving remaining accounts")
+    func testRemoveAccountLocksExclusiveSpacesPostsNotificationAndEvictsCachedStorage() async throws {
+        final class NotificationRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var uris: Set<String> = []
+
+            func record(_ uri: String) {
+                lock.withLock { _ = uris.insert(uri) }
+            }
+
+            func snapshot() -> Set<String> {
+                lock.withLock { uris }
+            }
+        }
+
+        final class BuildCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+
+            func increment() -> Int {
+                lock.withLock {
+                    count += 1
+                    return count
+                }
+            }
+
+            func value() -> Int {
+                lock.withLock { count }
+            }
+        }
+
+        let suiteName = "AccountStoreTests.lockRegistry.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let vaultStore = InMemoryDriveVaultKeyStore()
+        let registry = SpaceVaultLockRegistry()
+        let store = AccountStore(userDefaults: defaults, vaultStore: vaultStore, lockRegistry: registry)
+
+        let dummyClient = await ATProtoClient(baseURL: try #require(URL(string: "https://bsky.social")))
+        let resolver = SpaceHostResolver(didResolver: ClientDIDResolver(client: dummyClient))
+        let creds = SpaceCredentialManager(client: dummyClient, resolver: resolver)
+
+        let suffix = UUID().uuidString.lowercased()
+        let aliceDID = "did:plc:alice-\(suffix)"
+        let bobDID = "did:plc:bob-\(suffix)"
+        let alice = AccountStore.Account(id: aliceDID, handle: "alice.test", client: dummyClient, credentials: creds, authMode: .cab)
+        let bob = AccountStore.Account(id: bobDID, handle: "bob.test", client: dummyClient, credentials: creds, authMode: .cab)
+        store.setAccountsForTesting([alice, bob])
+        store.activeAccountID = aliceDID
+
+        let aliceV2URI = try DriveLocator.currentSpace(aliceDID).uriString()
+        let aliceV3URI = try DriveLocator.v3Space(aliceDID).uriString()
+        let bobV2URI = try DriveLocator.currentSpace(bobDID).uriString()
+        let bobV3URI = try DriveLocator.v3Space(bobDID).uriString()
+        let aliceCustomRef = try SpaceRef(spaceDID: "did:plc:custom-\(suffix)", spaceType: "blue.catbird.drive.team", skey: "only-alice")
+        let sharedRef = try SpaceRef(spaceDID: "did:plc:shared-\(suffix)", spaceType: "blue.catbird.drive.team", skey: "shared")
+        let trackedURIs: Set<String> = [
+            aliceV2URI,
+            aliceV3URI,
+            bobV2URI,
+            bobV3URI,
+            aliceCustomRef.uriString(),
+            sharedRef.uriString(),
+        ]
+
+        store.setSpaceModelForTesting(
+            SpaceListModel(spaces: [SpaceItem(ref: sharedRef, accountDID: aliceDID)]),
+            for: aliceDID
+        )
+        store.setSpaceModelForTesting(
+            SpaceListModel(spaces: [SpaceItem(ref: sharedRef, accountDID: bobDID)]),
+            for: bobDID
+        )
+        SpaceListModel.saveCustomSpaceURIs([aliceCustomRef.uriString()], for: aliceDID, userDefaults: defaults)
+
+        let code = try DriveSpaceCipher.generateRecoveryCode()
+        for uri in trackedURIs {
+            try vaultStore.setRecoveryCode(code, for: uri)
+        }
+
+        // Seed DriveSharedAuthClient cached personal storage for both Alice and Bob.
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+        let root = dir.root
+        let aliceHost = DriveV3FakeHost()
+        let bobHost = DriveV3FakeHost()
+        let aliceBuildCount = BuildCounter()
+        let bobBuildCount = BuildCounter()
+
+        let makeAliceCached: @Sendable () async throws -> DriveSharedAuthClient.CachedPersonalStorage = {
+            _ = aliceBuildCount.increment()
+            let v3Store = DriveV3Store(
+                space: aliceV3URI,
+                host: aliceHost,
+                vaultStore: vaultStore,
+                marks: InMemoryDriveV3MarkStore(),
+                busyWaits: [.milliseconds(1)],
+                lockRegistry: registry
+            )
+            let v3Storage = try DriveV3Storage(
+                store: v3Store,
+                vaultStore: vaultStore,
+                journal: DriveV3Journal(file: root.appending(path: "alice-\(UUID().uuidString).json")),
+                known: nil,
+                lockRegistry: registry
+            )
+            return DriveSharedAuthClient.CachedPersonalStorage(
+                client: dummyClient,
+                storage: v3Storage,
+                authMode: "cab"
+            )
+        }
+        let makeBobCached: @Sendable () async throws -> DriveSharedAuthClient.CachedPersonalStorage = {
+            _ = bobBuildCount.increment()
+            let v3Store = DriveV3Store(
+                space: bobV3URI,
+                host: bobHost,
+                vaultStore: vaultStore,
+                marks: InMemoryDriveV3MarkStore(),
+                busyWaits: [.milliseconds(1)],
+                lockRegistry: registry
+            )
+            let v3Storage = try DriveV3Storage(
+                store: v3Store,
+                vaultStore: vaultStore,
+                journal: DriveV3Journal(file: root.appending(path: "bob-\(UUID().uuidString).json")),
+                known: nil,
+                lockRegistry: registry
+            )
+            return DriveSharedAuthClient.CachedPersonalStorage(
+                client: dummyClient,
+                storage: v3Storage,
+                authMode: "cab"
+            )
+        }
+
+        _ = try await DriveSharedAuthClient.makePersonalStorage(for: aliceDID, acquireAuthLock: false, builder: makeAliceCached)
+        _ = try await DriveSharedAuthClient.makePersonalStorage(for: bobDID, acquireAuthLock: false, builder: makeBobCached)
+        defer {
+            Task {
+                await DriveSharedAuthClient.invalidateCachedStorage(for: aliceDID)
+                await DriveSharedAuthClient.invalidateCachedStorage(for: bobDID)
+            }
+        }
+        #expect(aliceBuildCount.value() == 1)
+        #expect(bobBuildCount.value() == 1)
+
+        let recorder = NotificationRecorder()
+        let token = NotificationCenter.default.addObserver(
+            forName: SpaceVaultLockRegistry.vaultDidLockNotification,
+            object: nil,
+            queue: nil
+        ) { notification in
+            if let uri = notification.userInfo?[SpaceVaultLockRegistry.spaceURIUserInfoKey] as? String,
+               trackedURIs.contains(uri) {
+                recorder.record(uri)
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(token) }
+
+        // Remove Alice while Bob remains signed in.
+        await store.remove(aliceDID)
+
+        let expectedAliceExclusive: Set<String> = [aliceV2URI, aliceV3URI, aliceCustomRef.uriString()]
+        for uri in expectedAliceExclusive {
+            #expect(registry.currentEpoch(for: uri) == 1)
+        }
+        #expect(recorder.snapshot() == expectedAliceExclusive)
+
+        // Bob's Spaces and the shared Space must remain untouched.
+        for uri in [bobV2URI, bobV3URI, sharedRef.uriString()] {
+            #expect(registry.currentEpoch(for: uri) == 0)
+        }
+
+        // Alice's DriveSharedAuthClient cached storage was evicted (builder runs again), while Bob's stays cached.
+        _ = try await DriveSharedAuthClient.makePersonalStorage(for: aliceDID, acquireAuthLock: false, builder: makeAliceCached)
+        _ = try await DriveSharedAuthClient.makePersonalStorage(for: bobDID, acquireAuthLock: false, builder: makeBobCached)
+        #expect(aliceBuildCount.value() == 2)
+        #expect(bobBuildCount.value() == 1)
     }
 }

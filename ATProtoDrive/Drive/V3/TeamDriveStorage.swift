@@ -50,7 +50,8 @@ actor TeamDriveStorage: DriveCloudStorage {
         store: DriveV3Store,
         vaultStore: any DriveVaultKeyStore = KeychainDriveVaultKeyStore(),
         journal: DriveV3Journal? = nil,
-        known: DriveV3StateFile? = nil
+        known: DriveV3StateFile? = nil,
+        lockRegistry: SpaceVaultLockRegistry? = nil
     ) throws {
         let resolvedJournal = try journal ?? DriveV3Journal(file: Self.defaultJournalURL(for: spaceURI))
         self.spaceURI = spaceURI
@@ -60,7 +61,8 @@ actor TeamDriveStorage: DriveCloudStorage {
             store: store,
             vaultStore: vaultStore,
             journal: resolvedJournal,
-            known: known
+            known: known,
+            lockRegistry: lockRegistry
         )
     }
 
@@ -73,11 +75,18 @@ actor TeamDriveStorage: DriveCloudStorage {
         marks: any DriveV3MarkStore = KeychainDriveV3MarkStore(),
         replica: DriveReplica? = nil,
         journal: DriveV3Journal? = nil,
-        known: DriveV3StateFile? = nil
+        known: DriveV3StateFile? = nil,
+        lockRegistry: SpaceVaultLockRegistry = .shared
     ) throws {
         let host = try DriveV3GroupHost(calls: calls, groupDID: groupDID, space: space)
         let uri = space.uriString()
-        let store = DriveV3Store(space: uri, host: host, vaultStore: vaultStore, marks: marks)
+        let store = DriveV3Store(
+            space: uri,
+            host: host,
+            vaultStore: vaultStore,
+            marks: marks,
+            lockRegistry: lockRegistry
+        )
         let resolvedJournal: DriveV3Journal
         if let journal {
             resolvedJournal = journal
@@ -94,7 +103,8 @@ actor TeamDriveStorage: DriveCloudStorage {
             store: store,
             vaultStore: vaultStore,
             journal: resolvedJournal,
-            known: resolvedKnown
+            known: resolvedKnown,
+            lockRegistry: lockRegistry
         )
     }
 
