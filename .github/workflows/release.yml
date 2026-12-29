@@ -125,28 +125,15 @@ jobs:
             echo "prerelease=$PRERELEASE"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Load sibling repository pins
+      - name: Verify and load sibling repository pins
         id: pins
+        env:
+          GITHUB_TOKEN: ${{ secrets.SIBLING_REPOS_TOKEN || github.token }}
         run: |
           set -euo pipefail
-          # shellcheck source=/dev/null
-          source .github/sibling-pins.env
-          for var in PETREL_REPO PETREL_REF SWAN_REPO SWAN_REF LABYRINTH_REPO LABYRINTH_REF CATBIRD_ATPROTO_REPO CATBIRD_ATPROTO_REF; do
-            if [[ -z "${!var:-}" ]]; then
-              echo "error: $var is missing in .github/sibling-pins.env" >&2
-              exit 1
-            fi
-          done
-          {
-            echo "petrel_repo=$PETREL_REPO"
-            echo "petrel_ref=$PETREL_REF"
-            echo "swan_repo=$SWAN_REPO"
-            echo "swan_ref=$SWAN_REF"
-            echo "labyrinth_repo=$LABYRINTH_REPO"
-            echo "labyrinth_ref=$LABYRINTH_REF"
-            echo "catbird_atproto_repo=$CATBIRD_ATPROTO_REPO"
-            echo "catbird_atproto_ref=$CATBIRD_ATPROTO_REF"
-          } >> "$GITHUB_OUTPUT"
+          ./script/verify_sibling_pins.sh \
+            --verify-remote \
+            --github-output "$GITHUB_OUTPUT"
 
   build-linux-recovery:
     name: Build Linux atd-recover (${{ matrix.label }})

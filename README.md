@@ -129,7 +129,8 @@ Useful composable flags:
 #### 3. Tag-driven GitHub Actions releases (`.github/workflows/release.yml`)
 
 Pushing a `v*` tag matching `MARKETING_VERSION` (or triggering **Actions → Release → Run workflow** with `dry_run: true`) runs `.github/workflows/release.yml`:
-- Checks out `ATProtoDrive` alongside pinned revisions of `Petrel`, `Swan`, `labyrinth`, and `catbird-atproto` configured in [`.github/sibling-pins.env`](.github/sibling-pins.env). Update the `*_REF` commit SHAs in `.github/sibling-pins.env` before tagging.
+- Checks out `ATProtoDrive` alongside pinned revisions of `Petrel`, `Swan`, `labyrinth`, and `catbird-atproto` configured in [`.github/sibling-pins.env`](.github/sibling-pins.env). Update the `*_REF` values to exact 40-character lowercase hex commit SHAs before tagging; the `prepare` job runs `script/verify_sibling_pins.sh --verify-remote` before any build or release job can start, and rejects symbolic refs such as `main` or tags.
+- Run `./script/test_release_validation.sh` locally for a fast no-publish validation check (no signing, publishing, or tag creation) that verifies `.github/sibling-pins.env`, workflow gating, and symbolic-ref rejection.
 - Builds and natively verifies `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` `atd-recover` binaries on Linux runners via `script/build_recovery_kit.sh --target ...`.
 - Imports the Developer ID `.p12` certificate into an ephemeral macOS Keychain on `macos-15`, executes `script/release.sh`, publishes the verified GitHub Release (`ATProtoDrive-<version>.dmg`, `RecoveryKit.zip`, `SHA256SUMS`), and deletes the ephemeral Keychain in an `always()` cleanup step.
 

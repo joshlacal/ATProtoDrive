@@ -228,6 +228,10 @@ check_build_number_incremented() {
 
 check_build_number_incremented
 
+# --- Pre-flight guardrail 3: sibling pins must be exact 40-character commit SHAs ---
+SIBLING_PINS_FILE="${ATD_SIBLING_PINS_FILE:-$ROOT_DIR/.github/sibling-pins.env}"
+"$ROOT_DIR/script/verify_sibling_pins.sh" --pins-file "$SIBLING_PINS_FILE"
+
 # --- Helpers ---
 notary_args() {
   if [[ -n "$NOTARY_PROFILE" ]]; then
