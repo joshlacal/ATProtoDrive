@@ -397,7 +397,7 @@ public struct ContentBrowserView: View {
                 } label: {
                     Label("Toggle Inspector", systemImage: "sidebar.right")
                 }
-                .help("Toggle Inspector (⌥⌘I)")
+                .help("Toggle Inspector (⌘I / ⌥⌘I)")
                 .disabled(!session.supportsInspector)
             }
         }

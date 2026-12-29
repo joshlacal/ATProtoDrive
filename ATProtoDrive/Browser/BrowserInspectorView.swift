@@ -95,6 +95,7 @@ public struct BrowserInspectorView: View {
                 }
             }
         }
+        .background(DriveTheme.workspaceCanvas)
         .onChange(of: references) { _, _ in
             copiedField = nil
         }
@@ -115,9 +116,13 @@ public struct BrowserInspectorView: View {
         count: Int,
         references: [ResourceReference]
     ) -> some View {
+        let recordCount = references.filter { if case .record = $0 { return true }; return false }.count
+        let blobCount = references.filter { if case .blob = $0 { return true }; return false }.count
+        let collectionCount = references.filter { if case .collection = $0 { return true }; return false }.count
+
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("\(count) Items Selected")
                         .font(.headline)
                         .monospacedDigit()
@@ -126,7 +131,21 @@ public struct BrowserInspectorView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Divider()
+                hairlineDivider
+
+                inspectorSection("Breakdown") {
+                    if recordCount > 0 {
+                        tabularRow("Records", "\(recordCount)")
+                    }
+                    if blobCount > 0 {
+                        tabularRow("Files", "\(blobCount)")
+                    }
+                    if collectionCount > 0 {
+                        tabularRow("Collections", "\(collectionCount)")
+                    }
+                }
+
+                hairlineDivider
 
                 inspectorSection("Scope") {
                     if let commonAccess = Self.commonAccessClassification(for: references) {
@@ -166,22 +185,45 @@ public struct BrowserInspectorView: View {
         let timestamps = RecordTimestampProjection.fields(in: record)
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(locator.rkey)
-                        .font(.system(.headline, design: .monospaced))
-                        .lineLimit(2)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                    Text(KnownCollectionNames.title(for: locator.collection) ?? locator.collection)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(locator.collection)
+                VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(locator.rkey)
+                            .font(.system(.headline, design: .monospaced))
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        Text(KnownCollectionNames.title(for: locator.collection) ?? locator.collection)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .help(locator.collection)
+                    }
+
+                    classificationBadge(for: locator.scope)
+
+                    HStack(spacing: 6) {
+                        quickCopyButton(
+                            title: "Copy URI",
+                            copiedTitle: "Copied",
+                            symbol: "link",
+                            fieldKey: "quick-uri"
+                        ) {
+                            copyValue(locator.uri, fieldKey: "quick-uri")
+                        }
+                        quickCopyButton(
+                            title: "Copy CID",
+                            copiedTitle: "Copied",
+                            symbol: "doc.on.doc",
+                            fieldKey: "quick-cid"
+                        ) {
+                            copyValue(locator.cid, fieldKey: "quick-cid")
+                        }
+                    }
                 }
 
                 if !timestamps.isEmpty {
-                    Divider()
+                    hairlineDivider
                     inspectorSection("Timestamps") {
                         ForEach(timestamps, id: \.field) { field in
                             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -200,7 +242,7 @@ public struct BrowserInspectorView: View {
                     }
                 }
 
-                Divider()
+                hairlineDivider
 
                 inspectorSection("Identity & Access") {
                     copyableMonoRow("AT URI", locator.uri, fieldKey: "uri", lines: 3)
@@ -219,7 +261,7 @@ public struct BrowserInspectorView: View {
                     }
                 }
 
-                Divider()
+                hairlineDivider
 
                 inspectorSection("Blob References") {
                     if record.blobRefs.isEmpty {
@@ -236,7 +278,7 @@ public struct BrowserInspectorView: View {
                         .foregroundStyle(.tertiary)
                 }
 
-                Divider()
+                hairlineDivider
 
                 JSONTreeView(rawJSON: value.rawJSON, onOpenATURI: onOpenATURI)
             }
@@ -244,6 +286,49 @@ public struct BrowserInspectorView: View {
             .padding(16)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func classificationBadge(for scope: RepositoryScope) -> some View {
+        switch scope {
+        case .publicRepository:
+            Label("Public Repository", systemImage: "globe")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(DriveTheme.systemAccent)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(DriveTheme.selectionFill, in: Capsule())
+        case .permissionedSpace:
+            Label("Permissioned Space", systemImage: "lock.shield.fill")
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(.indigo)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.indigo.opacity(0.14), in: Capsule())
+        }
+    }
+
+    private func quickCopyButton(
+        title: String,
+        copiedTitle: String,
+        symbol: String,
+        fieldKey: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        let isCopied = copiedField == fieldKey
+        return Button(action: action) {
+            Label(isCopied ? copiedTitle : title, systemImage: isCopied ? "checkmark" : symbol)
+                .foregroundStyle(isCopied ? DriveTheme.encryptedGreen : .primary)
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.small)
+    }
+
+    private var hairlineDivider: some View {
+        Rectangle()
+            .fill(DriveTheme.hairlineDivider)
+            .frame(height: 1)
+            .accessibilityHidden(true)
     }
 
     @ViewBuilder
@@ -382,9 +467,15 @@ public struct BrowserInspectorView: View {
                 Button {
                     copyValue(value, fieldKey: fieldKey)
                 } label: {
-                    Image(systemName: copiedField == fieldKey ? "checkmark" : "doc.on.doc")
-                        .font(.caption2)
-                        .foregroundStyle(copiedField == fieldKey ? Color.green : Color.secondary)
+                    HStack(spacing: 3) {
+                        Image(systemName: copiedField == fieldKey ? "checkmark" : "doc.on.doc")
+                            .font(.caption2)
+                        if copiedField == fieldKey {
+                            Text("Copied")
+                                .font(.caption2.weight(.medium))
+                        }
+                    }
+                    .foregroundStyle(copiedField == fieldKey ? DriveTheme.encryptedGreen : Color.secondary)
                 }
                 .buttonStyle(.plain)
                 .help("Copy \(label)")

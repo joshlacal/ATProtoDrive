@@ -22,7 +22,7 @@ You can use local files and recovery without signing in. A connected account nee
 2. Open **On My Mac → Files** and choose **Import** (⌘U), or drag the files and folders onto the file area. You can import nested and empty folders. A folder includes hidden files except `.DS_Store`. Review it before uploading or sharing. Links, aliases, macOS document packages and special files need to be removed from the selection or packaged into an ordinary archive first.
 3. Search for a known filename, open a text document, use Space for Quick Look, and save representative files back to a separate folder in Finder. Compare their contents with the originals. The app copies data and modification dates. It does not preserve Finder tags, ACLs, extended attributes, resource forks, executable bits or another provider’s revision history.
 4. To move chosen files online, connect the intended account, open **My Drive**, save the recovery code it shows and choose **Create My Drive**. Select files locally and use **Copy to My Drive**, or **Upload** from Finder in My Drive. Copying between your libraries preserves included versions. Sharing has a narrower scope.
-5. Keep the original export until you have verified the copy and completed a restore drill. There is no Google account connection, continuous Finder folder mirror, Finder File Provider volume, collaborative document editor or mobile client in this Mac app.
+5. Keep the original export until you have verified the copy and completed a restore drill. There is no Google account connection, collaborative document editor or mobile client in this Mac app. For live Finder access and closed-app background sync, see [Native Finder integration and background sync](#native-finder-integration-and-background-sync).
 
 ### Bring in a later export or edits made in other Mac apps
 
@@ -38,6 +38,7 @@ This one-way update is useful after editing an exported copy in a Mac app. There
 Choose **Go → Enclosing Folder** (⌘↑) to go up one level with the folder you just left selected. In search results, Recent or Starred, select one item first to reveal it in its own folder. Clicking an ancestor in the path also selects the next folder down.
 
 - Use the toolbar to switch list and grid views, choose a type filter or sort. A column heading changes the list order. Search in Files looks across folders. Recent lists modified files. Search in Starred, Recent and Trash stays within that section.
+- Finder-grade keyboard shortcuts work across the file browser: **⌘↑** opens the enclosing folder, **⌘↓** (or double-click) opens the selected folder or item, **Return** starts inline rename on a writable item (or opens it when read-only), **Space** opens Quick Look, **⇧⌘N** creates a folder, **⌘⌫** moves selected items to Trash, **⌘I** shows Get Info, **⌘F** focuses search, **⌘K** opens the Omni Location Palette, and **⌘,** opens the native **Settings** window.
 - Select one item or multiple items, then use the shortcut menu or selection actions. Drag files onto a folder or choose **Move to…**. Search by folder name or path (for example, Design/Sketches), then click a destination or use ↑ and ↓ to select it. Return confirms the move. Editing the search clears your choice. The picker skips the current folder when all selected items already live there. **Show in Folder** opens a result’s parent and selects the item. **Get Info** shows location and version metadata.
 - Open an editable UTF-8 file, or choose **New → Text Document**. The editor accepts up to 4 MiB. Saving creates a version. **Add Version** accepts replacement content from Finder. **Version History** can save an older version to Finder or make it current while preserving the previous one.
 - In the editor, press **⌘F** to count matches in your draft. Press **Return** or **⌘G** to select the next one, or **⇧⌘G** for the previous one. The editor scrolls to each match and keeps the search field active. Navigation wraps at either end. Dense documents show **1,000+ matches** and you can still reach every occurrence. Press **Escape** to resume editing.
@@ -68,7 +69,7 @@ Other Macs with an offline copy add what only they still have when they next syn
 
 In My Drive choose **Keep Offline** to download the whole account library, including previous versions and Trash. The first download must finish before the offline catalog becomes available. Keep a separate encrypted backup if you need to protect against disk loss. **The offline copy stays on this Mac after sign-out.** To remove it, sync pending changes, open **Available offline**, then move the copy to Finder Trash before signing out.
 
-Edits are saved to the offline library first. Opening, editing or refreshing My Drive attempts a sync. **Changes pending** means this Mac still has work to publish. Use **Sync Now** when connectivity returns. The app runs these jobs while open. It does not provide a background synchronization daemon.
+Edits are saved to the offline library first. Opening, editing or refreshing My Drive attempts a sync. **Changes pending** means this Mac still has work to publish. Use **Sync Now** when connectivity returns. While `ATProtoDrive.app` is open it runs sync jobs directly; when you turn on **Sync when ATProtoDrive is closed** in Finder Sync settings, the embedded `ATProtoDriveSyncAgent` helper continues syncing in the background (see [Native Finder integration and background sync](#native-finder-integration-and-background-sync)).
 
 When two Macs edit different items the app can merge them. An incompatible change to the same item, colliding names, a missing item or hiding someone’s work in Trash can stop the sync. Use **Resolve Changes → Keep Both Copies** to preserve this Mac’s complete version in **On My Mac → Offline copy**, then load the server version. Compare the files and copy back the changes you want. **Save as Copy** protects an open text draft from a stale window.
 
@@ -175,16 +176,17 @@ ATProtoDrive includes a replicated macOS File Provider extension (`ATProtoDriveF
 
 ### Mount in Finder and complete macOS activation
 
-1. In **On My Mac** or an account’s **My Drive**, click **Show in Finder…** in the bottom status bar and turn on **Show in Finder**.
-2. macOS keeps newly registered third-party File Provider domains disabled (`userEnabled == false`, returning `NSFileProviderErrorDomain` `-2011`) until you approve them once. When ATProtoDrive shows **Enable in Settings…** in the status bar (or the amber banner inside the Finder sync sheet), open **System Settings → General → Login Items & Extensions → File Providers**, click the info button, and toggle **ATProtoDrive** on.
-3. For **My Drive** cloud accounts, turn on **Sync when ATProtoDrive is closed**. If macOS reports that approval is needed, click **Open Login Items Settings…** and allow the **ATProtoDrive** background item.
+1. In **On My Mac** or an account’s **My Drive**, open **Settings** (**⌘,**) or click **Show in Finder…** in the bottom status bar and turn on **Show in Finder**.
+2. macOS keeps newly registered third-party File Provider domains disabled (`userEnabled == false`, returning `NSFileProviderErrorDomain` `-2011`) until you approve them once. When ATProtoDrive shows **Enable in Settings…** in the status bar, menu bar popover, or Finder sync settings, open **System Settings → General → Login Items & Extensions → File Providers**, click the info button, and toggle **ATProtoDrive** on. ATProtoDrive polls live while approval is pending and flips the status banner to **Active** automatically as soon as you enable the extension.
+3. For **My Drive** cloud accounts, turn on **Sync when ATProtoDrive is closed**. If macOS reports that Login Item approval is needed, click **Open Login Items Settings…** and allow the **ATProtoDrive** background item; the live approval watcher clears the banner automatically once approved.
 
 ### Everyday behavior
 
-- **On-demand downloads:** Mounted cloud accounts use `DriveReplica` in on-demand mode (`SyncMode.onDemand`). Opening a file hydrates its chunks from the personal Space and caches them locally. Right-click any item in Finder to use macOS’s **Keep Downloaded** and **Remove Download** controls.
-- **Badges and context menu actions:** Items display **Waiting to upload**, **Sync conflict — open ATProtoDrive to resolve**, and **Starred in ATProtoDrive** badges. Right-clicking exposes **Sync Now with ATProtoDrive**, **Star in ATProtoDrive**, and **Remove Star in ATProtoDrive**.
+- **On-demand downloads & Finder thumbnails:** Mounted cloud accounts use `DriveReplica` in on-demand mode (`SyncMode.onDemand`). Opening a file hydrates its chunks from the personal Space and caches them locally. The File Provider supplies native Finder thumbnails for hydrated images, PDFs, and QuickLook-compatible files without forcing full cloud downloads for unhydrated items. Right-click any item in Finder to use macOS’s **Keep Downloaded** and **Remove Download** controls.
+- **Badges, context menu actions & deep links:** Items display **Waiting to upload**, **Sync conflict — open ATProtoDrive to resolve**, and **Starred in ATProtoDrive** badges. Right-clicking in Finder exposes **Reveal in ATProtoDrive**, **Resolve Conflict in ATProtoDrive**, **Copy ATProtoDrive Link**, **Sync Now with ATProtoDrive**, **Star in ATProtoDrive**, and **Remove Star in ATProtoDrive**. Deep links use the `atprotodrive://` URL scheme to jump directly from Finder or the menu bar to a specific drive, item, conflict resolver, or Finder Sync settings.
+- **Storage & Diagnostics:** The Finder status popover and **Settings** (**⌘,**) show each mounted drive’s exact `~/Library/CloudStorage/…` path (with one-click copy and **Open in Finder**), local hydrated cache footprint, **Re-index Finder**, **Evict Downloaded Copies**, and automatic stale-domain cleanup.
 - **Non-destructive Trash:** Deleting an item in Finder moves it to ATProtoDrive’s Trash. Emptying Finder’s Trash records the item in `finderHiddenTrash` so it stays hidden from Finder while remaining recoverable in ATProtoDrive’s Trash view.
-- **Background sync and menu bar extra:** `ATProtoDriveSyncAgent.app` runs independently when `ATProtoDrive.app` is closed, polling on your configured interval (30 s, 1 min, 5 min, or 15 min), reacting to `NWPathMonitor` network restoration, wake from sleep, and cross-process signals, and skipping full catalog pulls when the remote revision number is unchanged. The optional menu bar icon shows aggregate health, lets you open mounted drives in Finder, trigger **Sync All Now**, pause/resume background sync, or jump straight to System Settings when approval is required.
+- **Background sync agent & menu bar extra:** `ATProtoDriveSyncAgent.app` runs independently when `ATProtoDrive.app` is closed, polling on your configured interval (30 s, 1 min, 5 min, or 15 min), reacting to `NWPathMonitor` network restoration, wake from sleep, and cross-process Darwin notifications, throttling idle background polling in Low Data Mode / Low Power Mode while staying responsive for pending local uploads, applying exponential backoff on transient failures, and shutting down cleanly on `SIGTERM`/`SIGINT`. Its CLI supports `--daemon`, `--once`, `--status`, `--json`, and `--help` for scripted diagnostics. The optional menu bar icon shows aggregate health (Syncing, Up to date, Paused, Needs Approval, Vault Locked, Conflict, Offline), per-drive rows with **Open in Finder**, **Sync All Now**, **Pause / Resume**, and direct System Settings links.
 - **Offline edits and conflicts:** Concurrent local and remote changes merge when they touch different items. Conflicts pause publication, mark the item with the conflict badge in Finder, and prompt you to resolve them in ATProtoDrive’s offline sheet.
 
 See the [Finder integration and background sync decision](DECISIONS.md#2026-12-24--atprotodrive--native-finder-file-provider-and-closed-app-background-sync) for packaging and consent-gate rationale.
@@ -228,7 +230,26 @@ The app verifies the full archive before writing recoverable files, binds the re
 
 ## Verification
 
-Run from the ATProtoDrive repository with the [sibling checkouts and toolchains](../README.md#prerequisites). The examples use the shared workspace’s registered `CTL_AGENT` and build slots. A standalone checkout without this control plane can run the underlying commands directly.
+Automated lint and format checks are defined in [`.pre-commit-config.yaml`](../.pre-commit-config.yaml) and enforced on every pull request and push to `main` by [`.github/workflows/lint.yml`](../.github/workflows/lint.yml). Install the hooks once locally to run the same checks before committing and pushing:
+
+```sh
+pre-commit install --install-hooks
+pre-commit run --all-files
+pre-commit run --hook-stage pre-push --all-files
+```
+
+Direct per-language lint and format checks (matching the hooks):
+
+```sh
+ruff check script/
+ruff format --check script/
+shellcheck script/*.sh
+rustfmt --edition 2024 --config-path DriveLabyrinth/rustfmt.toml --check DriveLabyrinth/src/lib.rs DriveLabyrinth/src/recovery.rs DriveLabyrinth/src/recovery/tests.rs DriveLabyrinth/src/bin/atd-recover.rs
+```
+
+On macOS, the `swiftlint` (`.swiftlint.yml` with checked-in baseline `.swiftlint-baseline.json` so pre-existing findings are tracked while new violations fail strictly; regenerate with `./script/update_swiftlint_baseline.sh`) and `swift-format` (`.swift-format`) hooks run on staged Swift files when installed. The `pre-push` `cargo-clippy` hook honors `CTL_AGENT` (`ctl run --slot cargo --`) and skips cleanly when the sibling `../labyrinth` checkout is absent.
+
+Run full app, test, and Rust crate verification from the ATProtoDrive repository with the [sibling checkouts and toolchains](../README.md#prerequisites). The examples use the shared workspace’s registered `CTL_AGENT` and build slots. A standalone checkout without this control plane can run the underlying commands directly.
 
 ```sh
 ctl run --slot xcode -- ./script/build_and_run.sh --drive-fixture --verify
@@ -238,7 +259,8 @@ ctl run --slot xcode -- xcodebuild test -project ATProtoDrive.xcodeproj \
 ctl run --slot xcode -- ./script/test_swan.sh --jobs 6
 codesign --verify --deep --strict --verbose=2 \
   .build/DerivedData/Build/Products/Debug/ATProtoDrive.app
-.build/DerivedData/Build/Products/Debug/ATProtoDrive.app/Contents/Helpers/ATProtoDriveSyncAgent.app/Contents/MacOS/ATProtoDriveSyncAgent --once
+.build/DerivedData/Build/Products/Debug/ATProtoDrive.app/Contents/Helpers/ATProtoDriveSyncAgent.app/Contents/MacOS/ATProtoDriveSyncAgent --status --json
+.build/DerivedData/Build/Products/Debug/ATProtoDrive.app/Contents/Helpers/ATProtoDriveSyncAgent.app/Contents/MacOS/ATProtoDriveSyncAgent --once --json
 (
   cd DriveLabyrinth
   cargo fmt --check
