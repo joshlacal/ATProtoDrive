@@ -757,7 +757,7 @@ final class DriveSharedFolderTests: XCTestCase {
                 }
                 return pdsVariantB
             },
-            getSharingKeyRecord: { client, params in
+            getSharingKeyRecord: { client, _ in
                 let isAnonymous = await client.authMode == .none
                 observedClientIDs.withLock { $0.append(ObjectIdentifier(client)) }
                 observedAuthModes.withLock { $0.append(isAnonymous) }
