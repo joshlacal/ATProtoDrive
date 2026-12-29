@@ -4,7 +4,288 @@
 //
 
 import AppKit
+import ServiceManagement
 import SwiftUI
+import UniformTypeIdentifiers
+
+// MARK: - Redacted Diagnostics Support Bundle
+
+enum SupportBundleRedactor {
+    nonisolated private static let compiledPatterns: [(NSRegularExpression, String)] = {
+        let patterns: [(String, String)] = [
+            (#"https?://[^\s]+"#, "[redacted-url]"),
+            (#"file://[^\s]+"#, "[redacted-path]"),
+            (#"(?i)\b(bearer|dpop)\s+[A-Za-z0-9._~+/=-]+"#, "$1 [redacted]"),
+            (#"(?i)\b(token|access_token|refresh_token|authorization|secret|password|key|code)\s*[:=]\s*[^\s,&;]+"#, "$1=[redacted]"),
+            (#"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b"#, "[redacted-jwt]"),
+            (#"\b[A-Z2-7]{5}(?:-[A-Z2-7]{5}){7}\b"#, "[redacted-recovery-code]"),
+            (#"\b[A-Z2-7]{4}(?:[ -][A-Z2-7]{4}){9}\b"#, "[redacted-recovery-code]"),
+            (#"(?:/Users/|/Volumes/|/private/var/|~/)[A-Za-z0-9._/\-]+"#, "[redacted-path]"),
+            (#"\"[^\"]*\.[A-Za-z0-9]{1,12}\""#, "\"[redacted-file]\""),
+            (#"“[^”]*\.[A-Za-z0-9]{1,12}”"#, "“[redacted-file]”"),
+        ]
+        return patterns.compactMap { pattern, replacement in
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else { return nil }
+            return (regex, replacement)
+        }
+    }()
+
+    /// Strict text redactor for support bundle diagnostic strings.
+    /// Removes URLs, query parameters, OAuth/Bearer tokens, JWTs, 40-character
+    /// Labyrinth recovery codes (dash- or space-separated), local filesystem paths,
+    /// and quoted user filenames.
+    nonisolated static func redact(_ raw: String?, maxLength: Int = 200) -> String? {
+        guard let raw else { return nil }
+        var text = raw
+            .components(separatedBy: .controlCharacters)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        for (regex, replacement) in compiledPatterns {
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: replacement)
+        }
+
+        let collapsed = text
+            .split(whereSeparator: \.isWhitespace)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return nil }
+        if collapsed.count <= maxLength {
+            return collapsed
+        }
+        return String(collapsed.prefix(max(1, maxLength - 1))) + "…"
+    }
+
+    /// Returns only scheme + host (+ optional port) for a URL, dropping path, query, and userinfo.
+    nonisolated static func sanitizedOrigin(for url: URL?) -> String? {
+        guard let url, let scheme = url.scheme, let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        if let port = url.port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
+}
+
+/// Strictly allowlist-encoded diagnostics archive for user-initiated export.
+/// Never includes OAuth tokens, Keychain items, Labyrinth recovery codes,
+/// plaintext file contents, or user file and folder names.
+struct RedactedSupportBundle: Codable, Equatable, Sendable {
+    static let currentSchemaVersion = 1
+
+    struct AccountSummary: Codable, Equatable, Sendable {
+        let did: String
+        let authMode: String?
+        let connectionStatus: String
+        let pdsOrigin: String?
+        let hasValidPDSService: Bool
+        let hasSpaceKEMKey: Bool
+        let hasSpaceHostService: Bool
+        let spaceProtocolProfile: String?
+        let requestedScopeCount: Int
+        let grantedScopeCount: Int
+        let missingScopeCount: Int
+        let checkedAt: Date?
+        let sanitizedDiagnosticNote: String?
+    }
+
+    struct FinderSummary: Codable, Equatable, Sendable {
+        let isMounted: Bool
+        let isUserEnabled: Bool
+        let domainSyncState: String?
+        let pendingChangesCount: Int
+        let lastCheckedAt: Date?
+        let lastSyncedAt: Date?
+        let sanitizedLastError: String?
+        let syncAgentStatus: String
+        let backgroundSyncEnabled: Bool
+        let syncPaused: Bool
+    }
+
+    struct FootprintSummary: Codable, Equatable, Sendable {
+        let objectsCacheBytes: Int64
+        let offlineReplicaBytes: Int64
+        let encryptedBackupsBytes: Int64
+        let totalBytes: Int64
+    }
+
+    struct TransferErrorSummary: Codable, Equatable, Sendable {
+        let source: String
+        let kind: String
+        let state: String
+        let byteSize: Int64
+        let timestamp: Date
+        let sanitizedError: String
+    }
+
+    let schemaVersion: Int
+    let generatedAt: Date
+    let appVersion: String
+    let appBuild: String
+    let macOSVersion: String
+    let account: AccountSummary?
+    let finder: FinderSummary
+    let localFootprint: FootprintSummary
+    let recentTransferErrors: [TransferErrorSummary]
+
+    nonisolated static func syncAgentStatusLabel(_ status: SMAppService.Status) -> String {
+        switch status {
+        case .enabled:
+            return "Enabled"
+        case .requiresApproval:
+            return "Requires Approval in System Settings"
+        case .notRegistered:
+            return "Not Registered"
+        case .notFound:
+            return "Not Found"
+        @unknown default:
+            return "Unknown"
+        }
+    }
+
+    nonisolated static func build(
+        generatedAt: Date = Date(),
+        appVersion: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "Unknown",
+        appBuild: String = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String) ?? "Unknown",
+        macOSVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        accountDID: String?,
+        authMode: AccountStore.AuthModeType?,
+        snapshot: AccountDiagnosticsSnapshot?,
+        finderMounted: Bool,
+        finderUserEnabled: Bool,
+        domainStatus: DriveDomainSyncStatus?,
+        syncAgentStatus: SMAppService.Status,
+        backgroundSyncEnabled: Bool,
+        syncPaused: Bool,
+        localFootprint: DriveLocalFootprint,
+        transferJobs: [TransferJobRecord]
+    ) -> RedactedSupportBundle {
+        let accountSummary: AccountSummary?
+        if let did = snapshot?.did ?? accountDID {
+            let requested = snapshot?.requestedScopes ?? AccountStatusModel.parseScopes(from: AccountStore.scope)
+            let granted = snapshot?.grantedScopes ?? []
+            let diff = AccountStatusModel.diffScopes(requested: requested, granted: granted)
+            accountSummary = AccountSummary(
+                did: did,
+                authMode: (snapshot?.authMode ?? authMode)?.rawValue,
+                connectionStatus: (snapshot?.status ?? .connected).rawValue,
+                pdsOrigin: SupportBundleRedactor.sanitizedOrigin(for: snapshot?.resolvedPDSURL),
+                hasValidPDSService: snapshot?.hasValidPDSService ?? false,
+                hasSpaceKEMKey: snapshot?.hasSpaceKEMKey ?? false,
+                hasSpaceHostService: snapshot?.hasSpaceHostService ?? false,
+                spaceProtocolProfile: snapshot?.spaceProtocolProfile,
+                requestedScopeCount: requested.count,
+                grantedScopeCount: granted.count,
+                missingScopeCount: diff.missingCount,
+                checkedAt: snapshot?.checkedAt,
+                sanitizedDiagnosticNote: SupportBundleRedactor.redact(snapshot?.diagnosticNote)
+            )
+        } else {
+            accountSummary = nil
+        }
+
+        let finderSummary = FinderSummary(
+            isMounted: finderMounted,
+            isUserEnabled: finderUserEnabled,
+            domainSyncState: domainStatus?.state.rawValue,
+            pendingChangesCount: domainStatus?.pendingChangesCount ?? 0,
+            lastCheckedAt: domainStatus?.lastCheckedAt,
+            lastSyncedAt: domainStatus?.lastSyncedAt,
+            sanitizedLastError: SupportBundleRedactor.redact(domainStatus?.lastError),
+            syncAgentStatus: syncAgentStatusLabel(syncAgentStatus),
+            backgroundSyncEnabled: backgroundSyncEnabled,
+            syncPaused: syncPaused
+        )
+
+        let footprintSummary = FootprintSummary(
+            objectsCacheBytes: localFootprint.objectsCacheBytes,
+            offlineReplicaBytes: localFootprint.offlineReplicaBytes,
+            encryptedBackupsBytes: localFootprint.encryptedBackupsBytes,
+            totalBytes: localFootprint.totalBytes
+        )
+
+        var errors: [TransferErrorSummary] = []
+
+        if let domainStatus {
+            for item in domainStatus.transferItems where item.state == .failed || item.state == .conflict {
+                let message = SupportBundleRedactor.redact(item.errorMessage) ?? item.state.rawValue
+                errors.append(TransferErrorSummary(
+                    source: "finder",
+                    kind: item.direction.rawValue,
+                    state: item.state.rawValue,
+                    byteSize: item.byteSize,
+                    timestamp: item.updatedAt,
+                    sanitizedError: message
+                ))
+            }
+        }
+
+        for job in transferJobs where job.state == .failed {
+            if let did = accountDID, !job.requiredAccountDIDs.isEmpty, !job.requiredAccountDIDs.contains(did) {
+                continue
+            }
+            let message = SupportBundleRedactor.redact(job.errorMessage) ?? job.state.rawValue
+            errors.append(TransferErrorSummary(
+                source: "transferQueue",
+                kind: job.kind.rawValue,
+                state: job.state.rawValue,
+                byteSize: job.totalBytes ?? job.bytesCompleted,
+                timestamp: job.updatedAt,
+                sanitizedError: message
+            ))
+        }
+
+        errors.sort { $0.timestamp > $1.timestamp }
+        let boundedErrors = Array(errors.prefix(25))
+
+        return RedactedSupportBundle(
+            schemaVersion: currentSchemaVersion,
+            generatedAt: generatedAt,
+            appVersion: appVersion,
+            appBuild: appBuild,
+            macOSVersion: macOSVersion,
+            account: accountSummary,
+            finder: finderSummary,
+            localFootprint: footprintSummary,
+            recentTransferErrors: boundedErrors
+        )
+    }
+
+    nonisolated func encodedJSON() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .iso8601
+        return try encoder.encode(self)
+    }
+
+    nonisolated func write(to url: URL) throws {
+        let data = try encodedJSON()
+        try data.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    @MainActor
+    static func presentExportSavePanel(bundle: RedactedSupportBundle) throws -> URL? {
+        let panel = NSSavePanel()
+        panel.title = "Export Support Bundle"
+        panel.message = "This diagnostics file is redacted and excludes OAuth tokens, Keychain items, recovery codes, and file or folder names."
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        let stamp = ISO8601DateFormatter().string(from: bundle.generatedAt)
+            .replacingOccurrences(of: ":", with: "-")
+        panel.nameFieldStringValue = "ATProtoDrive-Support-Bundle-\(stamp).json"
+
+        guard panel.runModal() == .OK, let url = panel.url else {
+            return nil
+        }
+        try bundle.write(to: url)
+        return url
+    }
+}
 
 public struct ServerAndAccountView: View {
     public let accountDID: String
@@ -13,13 +294,17 @@ public struct ServerAndAccountView: View {
     public let onRemoveAccount: @MainActor (String) async throws -> Void
 
     @Environment(AccountStore.self) private var accountStore
+    @Environment(DriveFinderController.self) private var finderController: DriveFinderController?
+    @Environment(TransferQueue.self) private var transferQueue: TransferQueue?
+    @Environment(DriveLibrary.self) private var driveLibrary: DriveLibrary?
     @State private var statusModel: AccountStatusModel
     @State private var isReconnecting = false
     @State private var isRemoving = false
     @State private var showingRemoveConfirmation = false
     @State private var actionFeedbackMessage: String?
     @State private var actionErrorMessage: String?
-    @State private var copiedDID = false
+    @State private var copiedField: String?
+    @State private var isExportingBundle = false
 
     /// Strictly closed list of actions exposed by this surface (verified by tests).
     nonisolated public static var exposedControlActions: [AccountControlAction] {
@@ -31,6 +316,35 @@ public struct ServerAndAccountView: View {
             ? (handleOrDID.isEmpty ? "this account" : handleOrDID)
             : "@\(handleOrDID)"
         return "This removes local credentials, cached data, Space credentials, and saved sources for \(formatted) from this Mac. Your remote account, server records, blobs, Spaces, memberships, and local backups are not affected. Any offline copy of My Drive, including unsynced edits, stays on this Mac. Reconnect this account to open it. Your provider may retain other sessions."
+    }
+
+    /// Formats a secret-free plain-text account diagnostics report suitable for copying to support or issue reports.
+    nonisolated public static func formatDiagnosticSummary(
+        accountDID: String,
+        handle: String,
+        authMode: AccountStore.AuthModeType,
+        snapshot: AccountDiagnosticsSnapshot?
+    ) -> String {
+        let modeText = authMode == .cab ? "CAB Confidential" : "Public OAuth"
+        let requested = snapshot?.requestedScopes ?? AccountStatusModel.parseScopes(from: AccountStore.scope)
+        let granted = snapshot?.grantedScopes ?? []
+        let diff = AccountStatusModel.diffScopes(requested: requested, granted: granted)
+        var lines: [String] = [
+            "ATProtoDrive Account Diagnostics",
+            "Account DID: \(accountDID)",
+            "Handle: \(handle.isEmpty ? "Unavailable" : handle)",
+            "OAuth Mode: \(modeText)",
+            "Status: \((snapshot?.status ?? .connected).displayTitle)",
+            "PDS (#atproto_pds): \(snapshot?.resolvedPDSURL?.absoluteString ?? "Missing")",
+            "KEM Key (#atproto_kem): \((snapshot?.hasSpaceKEMKey == true) ? "Published" : "Not Published")",
+            "Space Host (#atproto_space_host): \(snapshot?.spaceHostURL?.absoluteString ?? "Not Published")",
+            "Spaces Ready: \((snapshot?.supportsSpaces == true) ? "Yes" : "No")",
+            "OAuth Scopes: \(diff.matchedCount) matched, \(diff.missingCount) missing, \(diff.extraCount) extra",
+        ]
+        if let note = snapshot?.diagnosticNote, !note.isEmpty {
+            lines.append("Note: \(note)")
+        }
+        return lines.joined(separator: "\n")
     }
 
     public init(
@@ -76,6 +390,7 @@ public struct ServerAndAccountView: View {
                             isProbingAny: isProbingAny
                         )
                         oauthAndScopesSection(account: account, snapshot: snapshot)
+                        finderAndSyncSection(account: account)
                         accountControlsSection(account: account)
                     }
                     .padding(.horizontal, 20)
@@ -83,10 +398,11 @@ public struct ServerAndAccountView: View {
                     .frame(maxWidth: 920, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .center)
                 }
-                .background(Color(NSColor.windowBackgroundColor))
+                .background(DriveTheme.workspaceCanvas)
                 .navigationTitle("Server & Account")
                 .task(id: "\(account.id)-\(refreshToken)") {
                     await statusModel.load(account: account)
+                    await finderController?.refresh()
                 }
                 .confirmationDialog(
                     "Remove from ATProtoDrive",
@@ -170,6 +486,7 @@ public struct ServerAndAccountView: View {
         let status: AccountConnectionStatus = isAwaitingOAuth
             ? .reconnecting
             : (snapshot?.status ?? .connected)
+        let diagnosticsCopied = copiedField == "diagnostics"
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 12) {
@@ -190,10 +507,30 @@ public struct ServerAndAccountView: View {
                 }
 
                 Button {
+                    let summary = Self.formatDiagnosticSummary(
+                        accountDID: account.id,
+                        handle: account.handle,
+                        authMode: account.authMode,
+                        snapshot: snapshot
+                    )
+                    copyToClipboard(summary, field: "diagnostics")
+                } label: {
+                    Label(
+                        diagnosticsCopied ? "Copied" : "Copy Diagnostics",
+                        systemImage: diagnosticsCopied ? "checkmark" : "doc.on.doc"
+                    )
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .foregroundStyle(diagnosticsCopied ? DriveTheme.encryptedGreen : .secondary)
+                .help("Copy secret-free account diagnostic summary")
+
+                Button {
                     Task {
                         actionErrorMessage = nil
                         actionFeedbackMessage = nil
                         await statusModel.load(account: account)
+                        await finderController?.refresh()
                     }
                 } label: {
                     if isLoading {
@@ -207,6 +544,21 @@ public struct ServerAndAccountView: View {
                 .controlSize(.small)
                 .foregroundStyle(Color.accentColor)
                 .disabled(isLoading || isAwaitingOAuth || isRemoving)
+
+                Button {
+                    exportSupportBundle(account: account, snapshot: snapshot)
+                } label: {
+                    if isExportingBundle {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label("Export Support Bundle…", systemImage: "square.and.arrow.up")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isExportingBundle || isAwaitingOAuth || isRemoving)
+                .help("Save a redacted diagnostics archive without tokens, recovery codes, or file names")
             }
             .padding(.bottom, 8)
 
@@ -228,28 +580,7 @@ public struct ServerAndAccountView: View {
             Divider()
 
             keyValueRow(label: "Exact Account DID") {
-                HStack(spacing: 6) {
-                    Text(account.id)
-                        .font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-
-                    Button {
-                        copyToClipboard(account.id)
-                        copiedDID = true
-                        Task {
-                            try? await Task.sleep(for: .seconds(1.5))
-                            copiedDID = false
-                        }
-                    } label: {
-                        Image(systemName: copiedDID ? "checkmark" : "doc.on.doc")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.secondary)
-                    .help("Copy DID")
-                }
+                copyableMonospaceValue(account.id, field: "did", helpText: "Copy Account DID")
             }
 
             Divider()
@@ -274,11 +605,11 @@ public struct ServerAndAccountView: View {
                     if snapshot.status == .connected && snapshot.did == account.id {
                         Text("Exact DID verified")
                             .font(.body.weight(.medium))
-                            .foregroundStyle(.green)
+                            .foregroundStyle(DriveTheme.encryptedGreen)
                     } else if snapshot.status == .connectedNoSpaces && snapshot.did == account.id {
                         Text("Exact DID verified (No Spaces)")
                             .font(.body.weight(.medium))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                     } else if snapshot.status == .reconnecting {
                         Text("Reconnecting…")
                             .font(.body.weight(.medium))
@@ -286,7 +617,7 @@ public struct ServerAndAccountView: View {
                     } else {
                         Text("Needs attention")
                             .font(.body.weight(.medium))
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                     }
                 }
 
@@ -295,10 +626,10 @@ public struct ServerAndAccountView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: snapshot.status == .needsAttention ? "exclamationmark.triangle" : "info.circle")
                             .font(.caption)
-                            .foregroundStyle(snapshot.status == .needsAttention ? Color.orange : Color.secondary)
+                            .foregroundStyle(snapshot.status == .needsAttention ? DriveTheme.conflictAmber : Color.secondary)
                         Text(note)
                             .font(.caption)
-                            .foregroundStyle(snapshot.status == .needsAttention ? Color.orange : Color.secondary)
+                            .foregroundStyle(snapshot.status == .needsAttention ? DriveTheme.conflictAmber : Color.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
@@ -342,15 +673,21 @@ public struct ServerAndAccountView: View {
 
             keyValueRow(label: "PDS Endpoint") {
                 if let pdsURL = snapshot?.resolvedPDSURL {
-                    Text(pdsURL.absoluteString)
-                        .font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled)
+                    copyableMonospaceValue(pdsURL.absoluteString, field: "pds", helpText: "Copy PDS Endpoint")
                 } else if isLoading {
                     Text("Resolving…")
                         .foregroundStyle(.secondary)
                 } else {
                     Text("Unavailable")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(DriveTheme.conflictAmber)
+                }
+            }
+
+            if let spaceHostURL = snapshot?.spaceHostURL {
+                Divider()
+
+                keyValueRow(label: "Space Host Endpoint") {
+                    copyableMonospaceValue(spaceHostURL.absoluteString, field: "spaceHost", helpText: "Copy Space Host Endpoint")
                 }
             }
 
@@ -404,7 +741,7 @@ public struct ServerAndAccountView: View {
 
                 Text("\(scopeDiff.matchedCount) matched · \(scopeDiff.missingCount) missing\(scopeDiff.extraCount > 0 ? " · \(scopeDiff.extraCount) extra" : "")")
                     .font(.caption)
-                    .foregroundStyle(scopeDiff.hasMissingGrants ? Color.orange : Color.secondary)
+                    .foregroundStyle(scopeDiff.hasMissingGrants ? DriveTheme.conflictAmber : Color.secondary)
                     .monospacedDigit()
 
                 if scopeDiff.hasMissingGrants {
@@ -485,6 +822,268 @@ public struct ServerAndAccountView: View {
         }
     }
 
+    // MARK: - Finder & Background Sync Health
+
+    private struct RecentTransferFailureRow: Identifiable {
+        let id: String
+        let sourceLabel: String
+        let kindLabel: String
+        let timestamp: Date
+        let byteSize: Int64
+        let sanitizedError: String
+    }
+
+    @ViewBuilder
+    private func finderAndSyncSection(account: AccountStore.Account) -> some View {
+        let isMounted = finderController?.isMounted(for: account.id) ?? false
+        let isUserEnabled = finderController?.isUserEnabled(for: account.id) ?? false
+        let domainStatus = finderController?.status(for: account.id)
+        let agentStatus = finderController?.agentStatus ?? .notRegistered
+        let recentFailures = recentFailedTransfers(accountDID: account.id, domainStatus: domainStatus)
+
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 12) {
+                Text("Finder & Background Sync")
+                    .font(.headline)
+
+                Spacer()
+
+                if let domainStatus {
+                    Text(domainStatus.state.displayLabel)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(syncStateColor(domainStatus.state))
+                }
+            }
+            .padding(.bottom, 8)
+
+            Divider()
+
+            keyValueRow(label: "Finder File Provider") {
+                HStack(spacing: 8) {
+                    if !isMounted {
+                        Text("Not mounted in Finder")
+                            .foregroundStyle(.secondary)
+                    } else if isUserEnabled {
+                        Text("Mounted · Enabled in Finder")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(DriveTheme.encryptedGreen)
+                    } else {
+                        Text("Mounted · Disabled in Finder")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(DriveTheme.conflictAmber)
+                    }
+                    if let domainStatus, domainStatus.pendingChangesCount > 0 {
+                        Text("· \(domainStatus.pendingChangesCount) pending")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                }
+            }
+
+            Divider()
+
+            keyValueRow(label: "ATProtoDriveSyncAgent") {
+                HStack(spacing: 10) {
+                    Text(RedactedSupportBundle.syncAgentStatusLabel(agentStatus))
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(agentStatusColor(agentStatus))
+                    if agentStatus == .requiresApproval {
+                        Button("Open Login Items") {
+                            SMAppService.openSystemSettingsLoginItems()
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(Color.accentColor)
+                    }
+                }
+            }
+
+            if let domainStatus {
+                if let lastSyncedAt = domainStatus.lastSyncedAt {
+                    Divider()
+                    keyValueRow(label: "Last Synced") {
+                        Text(lastSyncedAt.formatted(date: .abbreviated, time: .shortened))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if let lastError = SupportBundleRedactor.redact(domainStatus.lastError), !lastError.isEmpty {
+                    Divider()
+                    keyValueRow(label: "Last Sync Error") {
+                        Text(lastError)
+                            .font(.callout)
+                            .foregroundStyle(DriveTheme.conflictAmber)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+
+            Divider()
+
+            keyValueRow(label: "Recent Transfer Failures") {
+                if recentFailures.isEmpty {
+                    Text("None")
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("\(recentFailures.count) recent \(recentFailures.count == 1 ? "failure" : "failures")")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(DriveTheme.conflictAmber)
+                        .monospacedDigit()
+                }
+            }
+
+            if !recentFailures.isEmpty {
+                Divider()
+                ForEach(recentFailures) { failure in
+                    HStack(alignment: .firstTextBaseline, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(failure.sourceLabel)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Text("·")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                                Text(failure.kindLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                if failure.byteSize > 0 {
+                                    Text("· \(DriveUsage.formatSize(failure.byteSize))")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .monospacedDigit()
+                                }
+                            }
+                            Text(failure.sanitizedError)
+                                .font(.caption)
+                                .foregroundStyle(DriveTheme.conflictAmber)
+                                .lineLimit(2)
+                                .textSelection(.enabled)
+                        }
+                        Spacer(minLength: 8)
+                        Text(failure.timestamp.formatted(date: .abbreviated, time: .shortened))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    .frame(minHeight: 38)
+                    .padding(.vertical, 6)
+                    Divider()
+                }
+            } else {
+                Divider()
+            }
+        }
+    }
+
+    private func recentFailedTransfers(
+        accountDID: String,
+        domainStatus: DriveDomainSyncStatus?
+    ) -> [RecentTransferFailureRow] {
+        var rows: [RecentTransferFailureRow] = []
+        if let domainStatus {
+            for item in domainStatus.transferItems where item.state == .failed || item.state == .conflict {
+                let message = SupportBundleRedactor.redact(item.errorMessage) ?? item.state.rawValue
+                rows.append(RecentTransferFailureRow(
+                    id: "finder-\(item.id)",
+                    sourceLabel: "Finder Sync",
+                    kindLabel: item.direction == .upload ? "Upload" : "Download",
+                    timestamp: item.updatedAt,
+                    byteSize: item.byteSize,
+                    sanitizedError: message
+                ))
+            }
+        }
+        if let transferQueue {
+            for job in transferQueue.jobs where job.state == .failed {
+                if !job.requiredAccountDIDs.isEmpty && !job.requiredAccountDIDs.contains(accountDID) {
+                    continue
+                }
+                let message = SupportBundleRedactor.redact(job.errorMessage) ?? "Transfer failed"
+                rows.append(RecentTransferFailureRow(
+                    id: "queue-\(job.id.uuidString)",
+                    sourceLabel: "Transfer Queue",
+                    kindLabel: job.kind.displayLabel,
+                    timestamp: job.updatedAt,
+                    byteSize: job.totalBytes ?? job.bytesCompleted,
+                    sanitizedError: message
+                ))
+            }
+        }
+        rows.sort { $0.timestamp > $1.timestamp }
+        return Array(rows.prefix(8))
+    }
+
+    private func syncStateColor(_ state: DriveSyncHealthState) -> Color {
+        switch state {
+        case .upToDate: DriveTheme.encryptedGreen
+        case .syncing, .pendingUpload: DriveTheme.systemAccent
+        case .offline, .paused: .secondary
+        case .conflict, .vaultLocked, .authRequired, .limited: DriveTheme.conflictAmber
+        case .error: DriveTheme.destructiveRed
+        }
+    }
+
+    private func agentStatusColor(_ status: SMAppService.Status) -> Color {
+        switch status {
+        case .enabled: DriveTheme.encryptedGreen
+        case .requiresApproval: DriveTheme.conflictAmber
+        case .notRegistered, .notFound: .secondary
+        @unknown default: .secondary
+        }
+    }
+
+    private func exportSupportBundle(
+        account: AccountStore.Account,
+        snapshot: AccountDiagnosticsSnapshot?
+    ) {
+        isExportingBundle = true
+        actionErrorMessage = nil
+        actionFeedbackMessage = nil
+
+        let libraryRoot = driveLibrary?.disk.root ?? DiskDriveStorage.liveRoot()
+        let backupsRoot = driveLibrary?.backups.root
+        let isMounted = finderController?.isMounted(for: account.id) ?? false
+        let isUserEnabled = finderController?.isUserEnabled(for: account.id) ?? false
+        let domainStatus = finderController?.status(for: account.id)
+        let agentStatus = finderController?.agentStatus ?? .notRegistered
+        let backgroundSyncEnabled = finderController?.config.backgroundSyncEnabled ?? false
+        let syncPaused = finderController?.isPaused(accountDID: account.id) ?? false
+        let jobs = transferQueue?.jobs ?? []
+
+        Task {
+            defer { isExportingBundle = false }
+            let footprint = await Task.detached(priority: .userInitiated) {
+                DriveLocalFootprint.measure(
+                    libraryRoot: libraryRoot,
+                    backupsRoot: backupsRoot
+                )
+            }.value
+            let bundle = RedactedSupportBundle.build(
+                accountDID: account.id,
+                authMode: account.authMode,
+                snapshot: snapshot,
+                finderMounted: isMounted,
+                finderUserEnabled: isUserEnabled,
+                domainStatus: domainStatus,
+                syncAgentStatus: agentStatus,
+                backgroundSyncEnabled: backgroundSyncEnabled,
+                syncPaused: syncPaused,
+                localFootprint: footprint,
+                transferJobs: jobs
+            )
+            do {
+                if let url = try RedactedSupportBundle.presentExportSavePanel(bundle: bundle) {
+                    actionFeedbackMessage = "Saved redacted support bundle to \(url.lastPathComponent)."
+                }
+            } catch {
+                actionErrorMessage = "Couldn’t export support bundle: \(error.localizedDescription)"
+            }
+        }
+    }
+
     // MARK: - Reconnect Required View
 
     @ViewBuilder
@@ -497,8 +1096,14 @@ public struct ServerAndAccountView: View {
                             .font(.headline)
                         Spacer()
                         Text(isAwaitingOAuth ? "Reconnecting…" : "Reconnect Required")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(isAwaitingOAuth ? Color.accentColor : Color.orange)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(isAwaitingOAuth ? DriveTheme.systemAccent : DriveTheme.conflictAmber)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(
+                                (isAwaitingOAuth ? DriveTheme.systemAccent : DriveTheme.conflictAmber).opacity(0.14),
+                                in: Capsule()
+                            )
                     }
                     .padding(.bottom, 8)
 
@@ -510,35 +1115,14 @@ public struct ServerAndAccountView: View {
                                 .font(.body.weight(.medium))
                             Text(isAwaitingOAuth ? "Reconnecting…" : "Reconnect Required")
                                 .font(.caption.weight(.medium))
-                                .foregroundStyle(isAwaitingOAuth ? Color.accentColor : Color.orange)
+                                .foregroundStyle(isAwaitingOAuth ? Color.accentColor : DriveTheme.conflictAmber)
                         }
                     }
 
                     Divider()
 
                     keyValueRow(label: "Exact Account DID") {
-                        HStack(spacing: 6) {
-                            Text(account.id)
-                                .font(.system(.body, design: .monospaced))
-                                .textSelection(.enabled)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-
-                            Button {
-                                copyToClipboard(account.id)
-                                copiedDID = true
-                                Task {
-                                    try? await Task.sleep(for: .seconds(1.5))
-                                    copiedDID = false
-                                }
-                            } label: {
-                                Image(systemName: copiedDID ? "checkmark" : "doc.on.doc")
-                                    .font(.caption)
-                            }
-                            .buttonStyle(.borderless)
-                            .foregroundStyle(.secondary)
-                            .help("Copy DID")
-                        }
+                        copyableMonospaceValue(account.id, field: "reconnect-did", helpText: "Copy Account DID")
                     }
 
                     Divider()
@@ -553,10 +1137,10 @@ public struct ServerAndAccountView: View {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                         Text(account.reason)
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DriveTheme.conflictAmber)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, minHeight: 38, alignment: .leading)
@@ -566,6 +1150,7 @@ public struct ServerAndAccountView: View {
                 }
 
                 accountControlsSection(
+                    emphasizeReconnect: true,
                     onReconnectTapped: {
                         performReconnect(did: account.id, handle: account.handle)
                     }
@@ -576,7 +1161,7 @@ public struct ServerAndAccountView: View {
             .frame(maxWidth: 920, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .center)
         }
-        .background(Color(NSColor.windowBackgroundColor))
+        .background(DriveTheme.workspaceCanvas)
         .navigationTitle("Server & Account")
     }
 
@@ -584,13 +1169,16 @@ public struct ServerAndAccountView: View {
 
     @ViewBuilder
     private func accountControlsSection(account: AccountStore.Account) -> some View {
-        accountControlsSection(onReconnectTapped: {
+        accountControlsSection(emphasizeReconnect: false, onReconnectTapped: {
             performReconnect(account: account)
         })
     }
 
     @ViewBuilder
-    private func accountControlsSection(onReconnectTapped: @escaping () -> Void) -> some View {
+    private func accountControlsSection(
+        emphasizeReconnect: Bool,
+        onReconnectTapped: @escaping () -> Void
+    ) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("Account Controls")
                 .font(.headline)
@@ -612,22 +1200,11 @@ public struct ServerAndAccountView: View {
 
                     switch descriptor.action {
                     case .reconnect:
-                        Button {
-                            onReconnectTapped()
-                        } label: {
-                            if isAwaitingOAuth {
-                                HStack(spacing: 6) {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                    Text("Reconnecting…")
-                                }
-                            } else {
-                                Label(descriptor.title, systemImage: descriptor.systemImage)
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(isAwaitingOAuth || isRemoving)
+                        reconnectControlButton(
+                            descriptor: descriptor,
+                            prominent: emphasizeReconnect,
+                            action: onReconnectTapped
+                        )
 
                     case .removeFromApp:
                         Button(role: .destructive) {
@@ -680,14 +1257,14 @@ public struct ServerAndAccountView: View {
             if let actionFeedbackMessage {
                 Label(actionFeedbackMessage, systemImage: "checkmark.circle.fill")
                     .font(.caption)
-                    .foregroundStyle(.green)
+                    .foregroundStyle(DriveTheme.encryptedGreen)
                     .padding(.top, 8)
             }
 
             if let actionErrorMessage {
                 Label(actionErrorMessage, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
-                    .foregroundStyle(.red)
+                    .foregroundStyle(DriveTheme.destructiveRed)
                     .padding(.top, 8)
             }
 
@@ -695,6 +1272,36 @@ public struct ServerAndAccountView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .padding(.top, 8)
+        }
+    }
+
+    @ViewBuilder
+    private func reconnectControlButton(
+        descriptor: AccountControlDescriptor,
+        prominent: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        let label = Group {
+            if isAwaitingOAuth {
+                HStack(spacing: 6) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Reconnecting…")
+                }
+            } else {
+                Label(descriptor.title, systemImage: descriptor.systemImage)
+            }
+        }
+        if prominent {
+            Button(action: action) { label }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(isAwaitingOAuth || isRemoving)
+        } else {
+            Button(action: action) { label }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isAwaitingOAuth || isRemoving)
         }
     }
 
@@ -757,6 +1364,28 @@ public struct ServerAndAccountView: View {
     // MARK: - Subview Helpers
 
     @ViewBuilder
+    private func copyableMonospaceValue(_ value: String, field: String, helpText: String) -> some View {
+        let isCopied = copiedField == field
+        HStack(spacing: 6) {
+            Text(value)
+                .font(.system(.body, design: .monospaced))
+                .textSelection(.enabled)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Button {
+                copyToClipboard(value, field: field)
+            } label: {
+                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                    .font(.caption)
+                    .foregroundStyle(isCopied ? DriveTheme.encryptedGreen : .secondary)
+            }
+            .buttonStyle(.borderless)
+            .help(isCopied ? "Copied" : helpText)
+        }
+    }
+
+    @ViewBuilder
     private func keyValueRow<Value: View>(
         label: String,
         @ViewBuilder value: () -> Value
@@ -797,16 +1426,16 @@ public struct ServerAndAccountView: View {
             if let probeResult {
                 switch probeResult.outcome {
                 case .reachable, .verifiedKey:
-                    return .green
+                    return DriveTheme.encryptedGreen
                 case .missing:
-                    return target.isRequired ? .orange : .secondary
+                    return target.isRequired ? DriveTheme.conflictAmber : .secondary
                 case .unreachable:
-                    return .orange
+                    return DriveTheme.conflictAmber
                 }
             }
             if isLoading && snapshot == nil { return .secondary }
-            if isPresent { return .green }
-            return target.isRequired ? .orange : .secondary
+            if isPresent { return DriveTheme.encryptedGreen }
+            return target.isRequired ? DriveTheme.conflictAmber : .secondary
         }()
 
         let detailText: String = {
@@ -821,65 +1450,85 @@ public struct ServerAndAccountView: View {
                     : "Not published in DID document"
             case .spaceHost:
                 return snapshot?.spaceHostURL?.absoluteString
-                    ?? "Not published (November 12, 2026 alpha uses #atproto_pds)"
+                    ?? "Not published in DID document"
             }
         }()
 
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text(target.rawValue)
-                        .font(.system(.body, design: .monospaced).weight(.medium))
-                        .textSelection(.enabled)
-                    Text(target.label)
+        let hintText = isLoading && snapshot == nil
+            ? nil
+            : AccountOverviewView.actionableReadinessHint(for: target, isPresent: isPresent, probeResult: probeResult)
+
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 8) {
+                        Text(target.rawValue)
+                            .font(.system(.body, design: .monospaced).weight(.medium))
+                            .textSelection(.enabled)
+                        Text(target.label)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Text(detailText)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle((!isPresent && target.isRequired && probeResult == nil) ? DriveTheme.conflictAmber : Color.secondary)
                         .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
                 }
 
-                Text(detailText)
+                Spacer(minLength: 12)
+
+                Text(stateText)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(stateColor)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(stateColor.opacity(0.13), in: Capsule())
+                    .fixedSize()
+
+                Text(probeResult?.latencyText ?? "—")
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .frame(width: 58, alignment: .trailing)
+
+                Button {
+                    Task {
+                        _ = await statusModel.probe(target: target, for: account)
+                    }
+                } label: {
+                    if isProbing {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 44)
+                    } else {
+                        Text("Probe")
+                            .font(.caption.weight(.medium))
+                            .frame(width: 44, alignment: .trailing)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(Color.accentColor)
+                .disabled(isProbing)
+                .help("Probe \(target.rawValue)")
+            }
+
+            if let hintText {
+                Text(hintText)
                     .font(.caption)
-                    .foregroundStyle((!isPresent && target.isRequired && probeResult == nil) ? Color.orange : Color.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(DriveTheme.subtleSurfaceFill, in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control))
             }
-
-            Spacer(minLength: 12)
-
-            Text(stateText)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(stateColor)
-                .fixedSize()
-
-            Text(probeResult?.latencyText ?? "—")
-                .font(.system(.caption, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .monospacedDigit()
-                .frame(width: 58, alignment: .trailing)
-
-            Button {
-                Task {
-                    _ = await statusModel.probe(target: target, for: account)
-                }
-            } label: {
-                if isProbing {
-                    ProgressView()
-                        .controlSize(.small)
-                        .frame(width: 44)
-                } else {
-                    Text("Probe")
-                        .font(.caption.weight(.medium))
-                        .frame(width: 44, alignment: .trailing)
-                }
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(Color.accentColor)
-            .disabled(isProbing)
-            .help("Probe \(target.rawValue)")
         }
         .frame(minHeight: 38)
-        .padding(.vertical, 6)
+        .padding(.vertical, 7)
     }
 
     @ViewBuilder
@@ -909,15 +1558,18 @@ public struct ServerAndAccountView: View {
 
             Text(entry.isGranted ? "Yes" : "No")
                 .font(.caption)
-                .foregroundStyle(entry.isGranted ? Color.green : Color.orange)
+                .foregroundStyle(entry.isGranted ? DriveTheme.encryptedGreen : DriveTheme.conflictAmber)
                 .frame(width: 72, alignment: .center)
 
             HStack(spacing: 8) {
                 switch entry.status {
                 case .matched:
                     Text("Matched")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.green)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(DriveTheme.encryptedGreen)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(DriveTheme.encryptedGreen.opacity(0.13), in: Capsule())
                 case .missing:
                     Button("Re-Consent") {
                         performReconnect(account: account)
@@ -928,8 +1580,11 @@ public struct ServerAndAccountView: View {
                     .disabled(isAwaitingOAuth || isRemoving)
                 case .extra:
                     Text("Extra")
-                        .font(.caption.weight(.medium))
+                        .font(.caption2.weight(.semibold))
                         .foregroundStyle(.secondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(DriveTheme.subtleSurfaceFill, in: Capsule())
                 }
             }
             .frame(width: 110, alignment: .trailing)
@@ -955,10 +1610,10 @@ public struct ServerAndAccountView: View {
 
     private func statusColor(_ status: AccountConnectionStatus) -> Color {
         switch status {
-        case .connected: .green
-        case .connectedNoSpaces: .orange
-        case .reconnecting: .accentColor
-        case .needsAttention: .orange
+        case .connected: DriveTheme.encryptedGreen
+        case .connectedNoSpaces: DriveTheme.conflictAmber
+        case .reconnecting: DriveTheme.systemAccent
+        case .needsAttention: DriveTheme.conflictAmber
         case .disconnected: .secondary
         }
     }
@@ -970,9 +1625,14 @@ public struct ServerAndAccountView: View {
         return "@\(raw)"
     }
 
-    private func copyToClipboard(_ value: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(value, forType: .string)
+    private func copyToClipboard(_ value: String, field: String) {
+        guard PasteboardHelper.copyString(value) else { return }
+        copiedField = field
+        Task {
+            try? await Task.sleep(for: .seconds(1.8))
+            if copiedField == field {
+                copiedField = nil
+            }
+        }
     }
 }

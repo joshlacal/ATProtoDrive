@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Canonical two-row toolbar for public AT Protocol repository views (Collections, Records, Public Files),
@@ -19,6 +20,7 @@ public struct PublicRepositoryToolbar<TrailingRow2: View>: View {
     let trailingRow2: TrailingRow2
 
     @State private var isCompact = false
+    @State private var copiedDID = false
 
     public init(
         session: BrowserSession,
@@ -49,12 +51,15 @@ public struct PublicRepositoryToolbar<TrailingRow2: View>: View {
             rowOne
             rowTwo
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
-        .background(.bar)
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+        .padding(.vertical, DriveTheme.Spacing.toolbarVertical)
+        .background(DriveTheme.workspaceCanvas)
         .onGeometryChange(for: Bool.self) { $0.size.width < 680 } action: { isCompact = $0 }
         .overlay(alignment: .bottom) {
-            Divider()
+            Rectangle()
+                .fill(DriveTheme.hairlineDivider)
+                .frame(height: 1)
+                .accessibilityHidden(true)
         }
     }
 
@@ -81,6 +86,25 @@ public struct PublicRepositoryToolbar<TrailingRow2: View>: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .textSelection(.enabled)
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(repository.did, forType: .string)
+                            copiedDID = true
+                            let targetDID = repository.did
+                            Task {
+                                try? await Task.sleep(for: .seconds(1.5))
+                                if repository.did == targetDID {
+                                    copiedDID = false
+                                }
+                            }
+                        } label: {
+                            Image(systemName: copiedDID ? "checkmark" : "doc.on.doc")
+                                .font(.caption2)
+                                .foregroundStyle(copiedDID ? DriveTheme.encryptedGreen : Color.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help(copiedDID ? "Copied DID" : "Copy repository DID")
+                        .accessibilityLabel("Copy repository DID")
                         if !isCompact, let host = repository.pdsURL.host(), !host.isEmpty {
                             Text("·")
                                 .font(.caption)
@@ -162,8 +186,13 @@ public struct PublicRepositoryToolbar<TrailingRow2: View>: View {
         .padding(.vertical, 5)
         .padding(.horizontal, 9)
         .frame(minWidth: 120, idealWidth: 212, maxWidth: 260)
-        .background(.quaternary.opacity(0.65), in: .capsule)
-        .overlay(Capsule().strokeBorder(focused ? Color.accentColor : .clear, lineWidth: 2))
+        .background(DriveTheme.elevatedControlFill, in: .capsule)
+        .overlay(
+            Capsule().strokeBorder(
+                focused ? DriveTheme.systemAccent : DriveTheme.hairlineDivider.opacity(0.6),
+                lineWidth: focused ? 2 : 1
+            )
+        )
     }
 
     @ViewBuilder

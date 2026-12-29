@@ -107,7 +107,8 @@ public final class BackupStore {
             guard generation == reloadGeneration else { return }
             self.error = error.localizedDescription
             isLoading = false
-            backupStoreLogger.error("Failed to reload backups: \(error.localizedDescription, privacy: .public)")
+            let errorSummary = error.redactedLogSummary
+            backupStoreLogger.error("Failed to reload backups: \(errorSummary, privacy: .public)")
         }
     }
 
@@ -169,12 +170,13 @@ public final class BackupStore {
                 issues: []
             )
             backupStoreLogger.info(
-                "Created public backup \(summary.packageURL.lastPathComponent, privacy: .public) (\(summary.manifest.recordCount, privacy: .public) records)"
+                "Created public backup \(summary.packageURL.lastPathComponent, privacy: .private(mask: .hash)) (\(summary.manifest.recordCount, privacy: .public) records)"
             )
             return summary
         } catch {
             self.error = error.localizedDescription
-            backupStoreLogger.error("Public backup failed: \(error.localizedDescription, privacy: .public)")
+            let errorSummary = error.redactedLogSummary
+            backupStoreLogger.error("Public backup failed: \(errorSummary, privacy: .public)")
             throw error
         }
     }
@@ -209,12 +211,13 @@ public final class BackupStore {
                 issues: []
             )
             backupStoreLogger.info(
-                "Created space backup \(summary.packageURL.lastPathComponent, privacy: .public) (\(summary.manifest.recordCount, privacy: .public) records)"
+                "Created space backup \(summary.packageURL.lastPathComponent, privacy: .private(mask: .hash)) (\(summary.manifest.recordCount, privacy: .public) records)"
             )
             return summary
         } catch {
             self.error = error.localizedDescription
-            backupStoreLogger.error("Space backup failed: \(error.localizedDescription, privacy: .public)")
+            let errorSummary = error.redactedLogSummary
+            backupStoreLogger.error("Space backup failed: \(errorSummary, privacy: .public)")
             throw error
         }
     }
