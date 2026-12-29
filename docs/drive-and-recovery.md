@@ -245,7 +245,7 @@ shellcheck script/*.sh
 rustfmt --edition 2024 --config-path DriveLabyrinth/rustfmt.toml --check DriveLabyrinth/src/lib.rs DriveLabyrinth/src/recovery.rs DriveLabyrinth/src/recovery/tests.rs DriveLabyrinth/src/bin/atd-recover.rs
 ```
 
-On macOS, the `swiftlint` (`.swiftlint.yml`) and `swift-format` (`.swift-format`) hooks run on staged Swift files when installed, and Xcode enforces `SWIFT_TREAT_WARNINGS_AS_ERRORS = YES`. The `pre-push` `cargo-clippy` hook honors `CTL_AGENT` (`ctl run --slot cargo --`) and skips cleanly when the sibling `../labyrinth` checkout is absent.
+On macOS, the `swiftlint` (`.swiftlint.yml` with checked-in baseline `.swiftlint-baseline.json` so pre-existing findings are tracked while new violations fail strictly; regenerate with `./script/update_swiftlint_baseline.sh`) and `swift-format` (`.swift-format`) hooks run on staged Swift files when installed, and Xcode enforces `SWIFT_TREAT_WARNINGS_AS_ERRORS = YES`. The `pre-push` `cargo-clippy` hook honors `CTL_AGENT` (`ctl run --slot cargo --`) and skips cleanly when the sibling `../labyrinth` checkout is absent.
 
 Run full app, test, and Rust crate verification from the ATProtoDrive repository with the [sibling checkouts and toolchains](../README.md#prerequisites). The examples use the shared workspace’s registered `CTL_AGENT` and build slots. A standalone checkout without this control plane can run the underlying commands directly.
 

@@ -14,7 +14,7 @@ repos:
       - id: check-toml
       - id: check-json
       - id: end-of-file-fixer
-        exclude: ^ATProtoDrive\.xcodeproj/project\.pbxproj$
+        exclude: ^(ATProtoDrive\.xcodeproj/project\.pbxproj|stitch/prototypes/.*\.html)$
       - id: trailing-whitespace
         exclude: ^ATProtoDrive\.xcodeproj/project\.pbxproj$
       - id: mixed-line-ending
@@ -59,7 +59,7 @@ repos:
             echo "swiftlint: not installed; skipping (install with: brew install swiftlint)" >&2
             exit 0
           fi
-          exec swiftlint lint --strict --config .swiftlint.yml -- "$@"
+          exec swiftlint lint --strict --config .swiftlint.yml --baseline .swiftlint-baseline.json -- "$@"
           ' --
         files: ^(ATProtoDrive|ATProtoDriveFileProvider|ATProtoDriveSyncAgent|ATProtoDriveTests|Integration)/.*\.swift$
         types: [swift]
