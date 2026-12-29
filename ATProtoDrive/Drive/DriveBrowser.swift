@@ -919,10 +919,10 @@ final class DriveBrowser {
             let latest: DriveCatalog
             if let snapshot {
                 latest = snapshot.catalog
-                if let cloud, (!readOnly || teamDrive != nil) { isEncrypted = (try? await cloud.isEncrypted()) ?? isEncrypted }
+                if let cloud, !readOnly || teamDrive != nil { isEncrypted = (try? await cloud.isEncrypted()) ?? isEncrypted }
             } else {
                 latest = try await source.load()
-                if let cloud, (!readOnly || teamDrive != nil) { isEncrypted = (try? await cloud.isEncrypted()) ?? (teamDrive != nil) }
+                if let cloud, !readOnly || teamDrive != nil { isEncrypted = (try? await cloud.isEncrypted()) ?? (teamDrive != nil) }
                 await countNewerItems()
             }
             let builtIndex = await Self.buildIndex(for: latest)
@@ -1072,7 +1072,7 @@ final class DriveBrowser {
     }
 
     func unlockVault(recoveryCode: String) {
-        guard let cloud, (!readOnly || teamDrive != nil) else { return }
+        guard let cloud, !readOnly || teamDrive != nil else { return }
         let label = teamDrive != nil ? "Unlocking Team Drive" : "Unlocking My Drive"
         run(label) {
             try await cloud.unlock(with: recoveryCode)
@@ -1118,7 +1118,7 @@ final class DriveBrowser {
 
     @discardableResult
     func lockVaultLocally(discardingPendingEdits: Bool = false) async -> Bool {
-        guard let cloud, (!readOnly || teamDrive != nil), !hasModalOperation else { return false }
+        guard let cloud, !readOnly || teamDrive != nil, !hasModalOperation else { return false }
         if !discardingPendingEdits, await hasPendingOfflineEdits() {
             problem = DriveError.pendingChanges.localizedDescription
             return false
