@@ -6,6 +6,7 @@ client=.build/DriveClient
 sources="$client/Sources/DriveRoundTrip"
 server=.build/DriveSwan
 tests="$server/Tests/DriveSwanTests"
+rm -rf "$sources"
 mkdir -p "$sources" "$tests" "$server/Profiles"
 if [[ -n "${CTL_AGENT:-}" && -x "$HOME/.cargo/bin/ctl" ]]; then
     "$HOME/.cargo/bin/ctl" run --slot cargo -- cargo build --locked --manifest-path DriveLabyrinth/Cargo.toml
@@ -14,12 +15,7 @@ else
 fi
 cp Integration/Swan/Client/Package.swift "$client"
 cp Integration/Swan/Client/{DriveRoundTrip,DriveV3RoundTrip}.swift Integration/Swan/Channel.swift ATProtoDriveTests/DriveArchiveFixture.swift "$sources"
-cp ATProtoDrive/Drive/{DriveCatalog,DriveStorage,DriveFiles,DriveFinderUpdate,DriveMerge,DriveReplica,DriveSpaceVault,SpaceDriveStorage}.swift "$sources"
-cp ATProtoDrive/Drive/V3/{DriveV3Keys,DriveV3Records,DriveV3Host,DriveV3PetrelHost,DriveV3Store,DriveV3Commit,DriveV3Journal,DriveV3Contents,DriveV3Catalog,DriveV3StateFile,DriveV3Storage,DriveV3Repair,DriveV3PacedHost}.swift "$sources"
-cp ATProtoDrive/Finder/DriveSharedContainer.swift "$sources"
-rm -f "$sources/SpacePolicySummary.swift"
-cp ATProtoDrive/Spaces/SpacePolicyTypes.swift "$sources/SpacePolicyTypes.swift"
-test -s "$sources/SpacePolicyTypes.swift"
+cp ATProtoDrive/Drive/{DriveFiles,DriveFinderUpdate}.swift "$sources"
 LAB_INC="$PWD/DriveLabyrinth/include"
 LAB_LIB="$PWD/DriveLabyrinth/target/debug"
 swift build --package-path "$client" --product DriveRoundTrip \
@@ -40,6 +36,6 @@ cp ../Swan/Profiles/permissioned-data-0016-2026-11-12.json "$server/Profiles"
         ../Swan/Tests/SwanHTTPTests/SpaceCredentialHTTPTests.swift
     cat Integration/Swan/DriveRoundTrip.swift
 } > "$tests/DriveRoundTrip.swift"
-export ATD_TEST_SCOPE="$(sed -n 's/.*static let scope = "\(.*\)"/\1/p' ATProtoDrive/Accounts/DriveOAuthConfiguration.swift)"
+export ATD_TEST_SCOPE="$(sed -n 's/.*static let scope = "\(.*\)"/\1/p' Packages/DriveCore/Sources/DriveCore/Accounts/DriveOAuthConfiguration.swift)"
 test -n "$ATD_TEST_SCOPE"
 SWAN_LOCAL_INTEGRATION=0 swift test --package-path "$server" --filter SimpleSpaceLifecycleHTTPTests.testATProtoDrive "$@"

@@ -5,11 +5,17 @@ import PackageDescription
 let package = Package(
     name: "DriveClient",
     platforms: [.macOS(.v15)],
-    dependencies: [.package(path: "../../../Petrel")],
+    dependencies: [
+        .package(path: "../../../Petrel"),
+        .package(path: "../../Packages/DriveCore"),
+    ],
     targets: [
         .executableTarget(
             name: "DriveRoundTrip",
-            dependencies: [.product(name: "Petrel", package: "Petrel")]
+            dependencies: [
+                .product(name: "Petrel", package: "Petrel"),
+                .product(name: "DriveCore", package: "DriveCore"),
+            ]
         )
     ]
 )

@@ -51,6 +51,7 @@ source_dirs = [
     root / "ATProtoDrive",
     root / "ATProtoDriveFileProvider",
     root / "ATProtoDriveSyncAgent",
+    root / "Packages/DriveCore/Sources",
 ]
 forbidden = ("XCTestConfigurationFilePath", "XCTestSessionIdentifier")
 
