@@ -36,6 +36,7 @@ cp ../Swan/Profiles/permissioned-data-0016-2026-11-12.json "$server/Profiles"
         ../Swan/Tests/SwanHTTPTests/SpaceCredentialHTTPTests.swift
     cat Integration/Swan/DriveRoundTrip.swift
 } > "$tests/DriveRoundTrip.swift"
-export ATD_TEST_SCOPE="$(sed -n 's/.*static let scope = "\(.*\)"/\1/p' Packages/DriveCore/Sources/DriveCore/Accounts/DriveOAuthConfiguration.swift)"
+ATD_TEST_SCOPE="$(sed -n 's/.*static let scope = "\(.*\)"/\1/p' Packages/DriveCore/Sources/DriveCore/Accounts/DriveOAuthConfiguration.swift)"
+export ATD_TEST_SCOPE
 test -n "$ATD_TEST_SCOPE"
 SWAN_LOCAL_INTEGRATION=0 swift test --package-path "$server" --filter SimpleSpaceLifecycleHTTPTests.testATProtoDrive "$@"
