@@ -2678,5 +2678,3 @@ public struct BackupService: Sendable {
         }
     }
 }
-
-

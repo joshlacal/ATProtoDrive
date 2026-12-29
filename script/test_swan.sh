@@ -16,5 +16,4 @@ swift build --package-path Integration/Swan/Client --product DriveRoundTrip \
 ATD_TEST_CLIENT="$(swift build --package-path Integration/Swan/Client --show-bin-path)/DriveRoundTrip"
 export ATD_TEST_CLIENT
 test -x "$ATD_TEST_CLIENT"
-
 SWAN_LOCAL_INTEGRATION=0 swift test --package-path Integration/Swan --filter DriveRoundTripTests.testATProtoDrive "$@"
