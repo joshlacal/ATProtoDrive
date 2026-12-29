@@ -43,7 +43,7 @@ public struct DriveRepair: Sendable {
     /// Another Mac may have repaired the drive already. `edited` then names the items changed here and not yet sent.
     /// For the rest the server's names and places count, and the newer contents do.
     public init(server: DriveV3State, local: DriveCatalog?, edited: Set<UUID>? = nil, removed: Set<UUID> = [],
-         has: @Sendable (DriveVersion) async -> Bool) async throws {
+                has: @Sendable (DriveVersion) async -> Bool) async throws {
         let theirs = try server.catalog()
         self.server = server
         localRevision = local?.revision

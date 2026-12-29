@@ -26,7 +26,7 @@ extension DriveStorage {
     public var v3Space: String? { nil }
 
     public func save(_ draft: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable = DriveNoContents(),
-              progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveCatalog {
+                     progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveCatalog {
         try Task.checkCancellation()
         return try await commit(draft.atRevision(before.revision).nextRevision(), replacing: before, from: source, progress: progress)
     }
@@ -118,7 +118,7 @@ extension DriveBlockStorage {
 
     /// Stores the blocks that `catalog` needs and `before` doesn't list.
     public func storeContents(of catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
-                       progress: DriveProgress) async throws {
+                              progress: DriveProgress) async throws {
         _ = try catalog.encoded()
         let existing = try before.blocks()
         let known = Set(before.items.values.flatMap { $0.versions.map(\.id) })
@@ -311,7 +311,7 @@ public actor DiskDriveStorage: DriveBlockStorage {
     }
 
     public func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
-                progress: @escaping DriveProgress) async throws -> DriveCatalog {
+                       progress: @escaping DriveProgress) async throws -> DriveCatalog {
         guard try load().revision == before.revision else { throw DriveError.conflict }
         try await storeContents(of: catalog, replacing: before, from: source, progress: progress)
         try commit(catalog, replacing: before.revision)
@@ -714,9 +714,9 @@ public enum DriveBlockRunner {
 
 public enum DriveCopy {
     public static func transfer(_ subset: DriveCatalog, from source: any DriveReadable,
-                         to target: any DriveStorage, catalog: DriveCatalog, parent: UUID?,
-                         maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
-                         progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveChange {
+                                to target: any DriveStorage, catalog: DriveCatalog, parent: UUID?,
+                                maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
+                                progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveChange {
         var result = catalog
         // The target may store lists that the source keeps to itself.
         _ = maxConcurrency

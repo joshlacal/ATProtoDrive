@@ -335,13 +335,13 @@ public actor SpaceVaultCache {
         purgeStaleUnlocked()
     }
 
-    public nonisolated func invalidateUnlocked() {
+    nonisolated public func invalidateUnlocked() {
         unlockedEpoch.bump()
         activeSecretBox.clearAndTake()
         Task { [weak self] in await self?.purgeStaleUnlocked() }
     }
 
-    public nonisolated func invalidateAll() {
+    nonisolated public func invalidateAll() {
         descriptorEpoch.bump()
         unlockedEpoch.bump()
         activeSecretBox.clearAndTake()
@@ -757,7 +757,7 @@ public struct SpaceDriveStorage: DriveBlockStorage {
         try vaultStore.removeRecoveryCode(for: spaceURI)
     }
 
-    public nonisolated func invalidateUnlockedCache() {
+    nonisolated public func invalidateUnlockedCache() {
         vaultCache.invalidateUnlocked()
     }
 
@@ -1086,7 +1086,7 @@ public struct SpaceDriveStorage: DriveBlockStorage {
     }
 
     public func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
-                progress: @escaping DriveProgress) async throws -> DriveCatalog {
+                       progress: @escaping DriveProgress) async throws -> DriveCatalog {
         guard access != .reader else { throw DriveError.readOnly }
         try requireLocallyUnlocked()
         try await storeContents(of: catalog, replacing: before, from: source, progress: progress)
@@ -1577,8 +1577,8 @@ public struct DriveShareAccess: Sendable {
     private let remove: @Sendable (ComAtprotoMemberspaceRemoveMembers.Input) async throws -> Void
 
     public init(ref: SpaceRef, owner: String, validate: @escaping @Sendable () async throws -> Void,
-         list: @escaping @Sendable (ComAtprotoMemberspaceListMembers.Parameters) async throws -> ComAtprotoMemberspaceListMembers.Output,
-         remove: @escaping @Sendable (ComAtprotoMemberspaceRemoveMembers.Input) async throws -> Void) throws {
+                list: @escaping @Sendable (ComAtprotoMemberspaceListMembers.Parameters) async throws -> ComAtprotoMemberspaceListMembers.Output,
+                remove: @escaping @Sendable (ComAtprotoMemberspaceRemoveMembers.Input) async throws -> Void) throws {
         guard ref.spaceDID == owner, ref.spaceType == SpaceDriveStorage.shareType else { throw DriveError.readOnly }
         self.ref = ref
         self.validate = validate
@@ -1612,8 +1612,8 @@ public struct DriveShareAccess: Sendable {
     /// Do not release access until this fresh, restricted Space has returned the
     /// published catalog. Never add readers to an unrelated or previously used drive.
     public func publish(_ subset: DriveCatalog, from source: any DriveStorage, to target: SpaceDriveStorage,
-                 readers: DriveReaders, progress: @escaping DriveProgress = { _, _ in },
-                 put: @Sendable (ComAtprotoMemberspacePutMembers.Input) async throws -> Void) async throws -> DriveChange {
+                        readers: DriveReaders, progress: @escaping DriveProgress = { _, _ in },
+                        put: @Sendable (ComAtprotoMemberspacePutMembers.Input) async throws -> Void) async throws -> DriveChange {
         guard readers.owner == ref.spaceDID else { throw DriveError.accountChanged }
         guard target.access == .outgoing, !subset.items.isEmpty,
               subset.items.values.allSatisfy({ !$0.starred && $0.trashedAt == nil && $0.versions.count <= 1 }),
@@ -1628,7 +1628,7 @@ public struct DriveShareAccess: Sendable {
     /// update, then confirm the exact resulting rights across every page.
     /// A missing write response is safe to accept only after this readback.
     public func grantInitialAccess(_ readers: DriveReaders,
-                            put: @Sendable (ComAtprotoMemberspacePutMembers.Input) async throws -> Void)
+                                   put: @Sendable (ComAtprotoMemberspacePutMembers.Input) async throws -> Void)
         async throws -> [SpaceMemberEntry] {
         guard readers.owner == ref.spaceDID else { throw DriveError.accountChanged }
         let grants = try readers.people.map { person in
@@ -1693,8 +1693,8 @@ public struct DriveReaders: Equatable, Sendable {
     }
 
     public static func resolve(_ input: String, owner: String,
-                        maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
-                        using lookup: @escaping @Sendable (String) async throws -> String) async throws -> Self {
+                               maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
+                               using lookup: @escaping @Sendable (String) async throws -> String) async throws -> Self {
         let names = input.split { $0 == "," || $0.isWhitespace }
         guard (1...100).contains(names.count) else { throw DriveError.invalidReaders }
         var entries: [Entry] = []

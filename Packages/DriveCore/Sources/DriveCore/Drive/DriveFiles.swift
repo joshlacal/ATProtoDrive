@@ -86,9 +86,9 @@ public enum DriveFiles {
     /// Hash the chosen files first, then let the storage read what it needs. A file that
     /// changes in between is refused, and nothing is added.
     public static func importItems(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, storage: any DriveStorage,
-                            replacing fileID: UUID? = nil, verifyWrites: Bool = false,
-                            maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
-                            progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveChange {
+                                   replacing fileID: UUID? = nil, verifyWrites: Bool = false,
+                                   maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
+                                   progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveChange {
         let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
         defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
         _ = maxConcurrency
@@ -284,7 +284,7 @@ public enum DriveFiles {
     }
 
     public static func text(_ text: String, named name: String, parent: UUID?, catalog: DriveCatalog,
-                     storage: any DriveStorage, replacing id: UUID? = nil) async throws -> DriveChange {
+                            storage: any DriveStorage, replacing id: UUID? = nil) async throws -> DriveChange {
         let bytes = Data(text.utf8)
         guard bytes.count <= 4 * 1024 * 1024 else { throw DriveError.tooLarge }
         _ = try catalog.folder(parent)
@@ -301,7 +301,7 @@ public enum DriveFiles {
     }
 
     public static func read(_ version: DriveVersion, from storage: any DriveReadable, maximum: Int,
-                     maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency) async throws -> Data {
+                            maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency) async throws -> Data {
         try version.validate()
         guard version.size <= maximum else { throw DriveError.tooLarge }
         var result = Data(capacity: Int(version.size))
@@ -339,13 +339,13 @@ public enum DriveFiles {
     /// All writes are beneath a new private directory. Nothing is published before
     /// every requested block is present, verified and closed. An existing file wins.
     public static func export(_ subset: DriveCatalog, from storage: any DriveReadable, to directory: URL,
-                       maximumExpandedBytes: Int64 = DriveFormat.maximumExpandedBytes,
-                       expansionBaselineBytes: Int64 = DriveFormat.expansionBaselineBytes,
-                       maximumExpansionFactor: Int64 = DriveFormat.maximumExpansionFactor,
-                       freeSpaceHeadroomBytes: Int64 = DriveFormat.exportFreeSpaceHeadroomBytes,
-                       availableSpace: @Sendable (URL) throws -> Int64 = availableVolumeCapacity(at:),
-                       maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
-                       progress: DriveProgress = { _, _ in }) async throws -> URL {
+                              maximumExpandedBytes: Int64 = DriveFormat.maximumExpandedBytes,
+                              expansionBaselineBytes: Int64 = DriveFormat.expansionBaselineBytes,
+                              maximumExpansionFactor: Int64 = DriveFormat.maximumExpansionFactor,
+                              freeSpaceHeadroomBytes: Int64 = DriveFormat.exportFreeSpaceHeadroomBytes,
+                              availableSpace: @Sendable (URL) throws -> Int64 = availableVolumeCapacity(at:),
+                              maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
+                              progress: DriveProgress = { _, _ in }) async throws -> URL {
         let access = directory.startAccessingSecurityScopedResource()
         defer { if access { directory.stopAccessingSecurityScopedResource() } }
         try subset.validate()

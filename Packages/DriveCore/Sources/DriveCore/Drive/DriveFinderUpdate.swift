@@ -68,7 +68,7 @@ public struct DriveFinderUpdate: Sendable {
     }
 
     public static func compare(_ urls: [URL], into parent: UUID?, catalog: DriveCatalog, storage: any DriveReadable = DriveNoContents(),
-                        progress: DriveProgress = { _, _ in }) async throws -> DriveFinderUpdate {
+                               progress: DriveProgress = { _, _ in }) async throws -> DriveFinderUpdate {
         _ = try catalog.folder(parent)
         let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
         defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }
@@ -126,8 +126,8 @@ public struct DriveFinderUpdate: Sendable {
     }
 
     public func apply(_ selected: Set<UUID>, to storage: any DriveStorage,
-               maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
-               progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveChange {
+                      maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
+                      progress: @escaping DriveProgress = { _, _ in }) async throws -> DriveChange {
         guard !selected.isEmpty, selected.isSubset(of: selectable) else { throw DriveError.noSelection }
         let scoped = urls.filter { $0.startAccessingSecurityScopedResource() }
         defer { scoped.forEach { $0.stopAccessingSecurityScopedResource() } }

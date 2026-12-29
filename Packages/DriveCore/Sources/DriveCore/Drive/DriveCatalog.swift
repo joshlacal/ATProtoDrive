@@ -207,7 +207,7 @@ public struct DriveItem: Codable, Hashable, Identifiable, Sendable {
     public var sharedMount: DriveSharedMount?
 
     public init(id: UUID = UUID(), parent: UUID? = nil, name: String, kind: Kind,
-         date: Date = Date(), versions: [DriveVersion] = [], sharedMount: DriveSharedMount? = nil) {
+                date: Date = Date(), versions: [DriveVersion] = [], sharedMount: DriveSharedMount? = nil) {
         self.id = id
         self.parent = parent
         self.name = name

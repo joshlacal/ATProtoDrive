@@ -106,7 +106,7 @@ public actor DriveV3Store {
     private var openedParts: [(cid: String, bytes: Task<Data, any Error>)] = []
 
     public init(space: String, host: any DriveV3Host, vaultStore: any DriveVaultKeyStore, marks: any DriveV3MarkStore,
-         busyWaits: [Duration] = [.seconds(1), .seconds(2), .seconds(4)]) {
+                busyWaits: [Duration] = [.seconds(1), .seconds(2), .seconds(4)]) {
         self.busyWaits = busyWaits
         self.space = space
         self.host = host
