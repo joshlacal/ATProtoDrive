@@ -3,10 +3,12 @@ import SwiftUI
 public struct SidebarAccountSummary: Hashable, Sendable {
     public let did: String
     public let handle: String
+    public let needsReconnect: Bool
 
-    public init(did: String, handle: String) {
+    public init(did: String, handle: String, needsReconnect: Bool = false) {
         self.did = did
         self.handle = handle
+        self.needsReconnect = needsReconnect
     }
 }
 
@@ -15,6 +17,11 @@ public enum DriveSidebarSection: Hashable, Sendable {
     case account(String)
     case openedAndRecent
     case utilities
+}
+
+public enum AccountSidebarGroup: Hashable, Sendable {
+    case primary
+    case protocolAndDiagnostics
 }
 
 public struct DriveSidebarRow: Identifiable, Hashable, Sendable {
@@ -63,6 +70,19 @@ public struct DriveSidebarRow: Identifiable, Hashable, Sendable {
 }
 
 public enum DriveSidebarProjection {
+    public static func accountGroup(for destination: AccountDestination) -> AccountSidebarGroup {
+        switch destination {
+        case .drive, .sharedDrive, .teamDrives, .backups, .activity:
+            return .primary
+        case .overview, .publicRecords, .publicBlobs, .spaces, .privateAppState, .serverAndAccount:
+            return .protocolAndDiagnostics
+        }
+    }
+
+    public static func isDiagnosticDestination(_ destination: AccountDestination) -> Bool {
+        accountGroup(for: destination) == .protocolAndDiagnostics
+    }
+
     static func matching(_ rows: [DriveSidebarRow], query: String) -> [DriveSidebarRow] {
         let terms = query.split(whereSeparator: \.isWhitespace).map(String.init)
         guard !terms.isEmpty else { return rows }
@@ -136,13 +156,6 @@ public enum DriveSidebarProjection {
             symbolName: "square.and.arrow.down",
             section: utilSection
         ))
-        result.append(DriveSidebarRow(
-            source: .global(.addAccount),
-            title: "Add Account…",
-            subtitle: nil,
-            symbolName: "person.badge.plus",
-            section: utilSection
-        ))
 
         return result
     }
@@ -177,10 +190,14 @@ public enum DriveSidebarProjection {
             ("Server & Account", "server.rack")
         }
 
+        let subtitle: String? = (account.needsReconnect && destination == .serverAndAccount)
+            ? "Reconnect Required"
+            : nil
+
         return DriveSidebarRow(
             source: .account(did: account.did, destination: destination),
             title: title,
-            subtitle: nil,
+            subtitle: subtitle,
             symbolName: symbolName,
             section: section,
             accountHandle: account.handle.isEmpty ? nil : account.handle
@@ -192,6 +209,7 @@ public struct DriveSidebarView: View {
     @Bindable var session: BrowserSession
     let recentRepositoryStore: RecentRepositoryStore
     @Environment(AccountStore.self) private var accountStore
+    @State private var expandedDiagnosticsAccountDIDs: Set<String> = []
 
     public init(session: BrowserSession, recentRepositoryStore: RecentRepositoryStore) {
         self.session = session
@@ -199,9 +217,16 @@ public struct DriveSidebarView: View {
     }
 
     private var accountSummaries: [SidebarAccountSummary] {
-        accountStore.accounts.map {
-            SidebarAccountSummary(did: $0.id, handle: $0.handle)
+        let connected = accountStore.accounts.map {
+            SidebarAccountSummary(did: $0.id, handle: $0.handle, needsReconnect: false)
         }
+        let connectedIDs = Set(connected.map(\.did))
+        let reconnectRequired = accountStore.reconnectRequiredAccounts
+            .filter { !connectedIDs.contains($0.id) }
+            .map {
+                SidebarAccountSummary(did: $0.id, handle: $0.handle, needsReconnect: true)
+            }
+        return connected + reconnectRequired
     }
 
     private var rows: [DriveSidebarRow] {
@@ -218,7 +243,16 @@ public struct DriveSidebarView: View {
             set: { newSource in
                 guard newSource != session.selectedSource else { return }
                 if let newSource {
-                    session.goToLocation(newSource)
+                    switch newSource {
+                    case .global(.openPublicRepository):
+                        session.presentOmniPalette(intent: .openPublicRepository)
+                    case .global(.openSpace):
+                        session.presentOmniPalette(intent: .openSpace)
+                    case .global(.addAccount):
+                        session.presentOmniPalette(intent: .addAccount)
+                    default:
+                        session.goToLocation(newSource)
+                    }
                 } else {
                     session.selectSource(nil)
                 }
@@ -230,12 +264,53 @@ public struct DriveSidebarView: View {
                 }
             }
 
-            // Group by account if any
-            ForEach(accountSummaries, id: \.did) { account in
-                let accountRows = rows.filter { $0.section == .account(account.did) }
-                Section(header: Text(account.handle.isEmpty ? account.did : account.handle)) {
-                    ForEach(accountRows) { row in
-                        rowView(for: row)
+            // Accounts section: inline sign-in when empty, grouped rows per account when connected
+            if accountSummaries.isEmpty {
+                Section {
+                    Button {
+                        session.isAddAccountSheetPresented = true
+                    } label: {
+                        Label("Sign In to ATProto", systemImage: "person.badge.plus")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.regular)
+                    .padding(.vertical, 2)
+                } header: {
+                    accountsHeader(title: "Accounts", showAddButton: true)
+                }
+            } else {
+                ForEach(Array(accountSummaries.enumerated()), id: \.element.did) { index, account in
+                    let accountRows = rows.filter { $0.section == .account(account.did) }
+                    let primaryRows = accountRows.filter { row in
+                        row.accountDestination.map { DriveSidebarProjection.accountGroup(for: $0) == .primary } ?? true
+                    }
+                    let diagnosticRows = accountRows.filter { row in
+                        row.accountDestination.map { DriveSidebarProjection.accountGroup(for: $0) == .protocolAndDiagnostics } ?? false
+                    }
+                    Section {
+                        ForEach(primaryRows) { row in
+                            rowView(for: row)
+                            if row.accountDestination == .sharedDrive {
+                                syncAndVaultRow(for: account)
+                            }
+                        }
+                        if !diagnosticRows.isEmpty {
+                            DisclosureGroup(
+                                "Protocol & Diagnostics",
+                                isExpanded: diagnosticsExpansionBinding(for: account.did)
+                            ) {
+                                ForEach(diagnosticRows) { row in
+                                    rowView(for: row)
+                                }
+                            }
+                        }
+                    } header: {
+                        accountsHeader(
+                            title: account.handle.isEmpty ? account.did : account.handle,
+                            needsReconnect: account.needsReconnect,
+                            showAddButton: index == 0
+                        )
                     }
                 }
             }
@@ -259,11 +334,17 @@ public struct DriveSidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        .onChange(of: session.selectedSource, initial: true) { _, selectedSource in
+            if case .account(let did, let destination) = selectedSource,
+               DriveSidebarProjection.isDiagnosticDestination(destination) {
+                expandedDiagnosticsAccountDIDs.insert(did)
+            }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 Divider()
                 Button {
-                    session.isLocationPickerPresented = true
+                    session.presentOmniPalette()
                 } label: {
                     HStack(spacing: 8) {
                         Label("Go to Location…", systemImage: "arrow.right.circle")
@@ -283,9 +364,77 @@ public struct DriveSidebarView: View {
     }
 
     @ViewBuilder
+    private func accountsHeader(title: String, needsReconnect: Bool = false, showAddButton: Bool) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+            if needsReconnect {
+                Label("Reconnect Required", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .labelStyle(.titleAndIcon)
+            }
+            if showAddButton {
+                Button {
+                    session.isAddAccountSheetPresented = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.borderless)
+                .help("Sign In to ATProto Account…")
+                .accessibilityLabel("Add ATProto Account")
+            }
+        }
+    }
+
+    private func diagnosticsExpansionBinding(for accountDID: String) -> Binding<Bool> {
+        Binding(
+            get: { expandedDiagnosticsAccountDIDs.contains(accountDID) },
+            set: { isExpanded in
+                if isExpanded {
+                    expandedDiagnosticsAccountDIDs.insert(accountDID)
+                } else {
+                    expandedDiagnosticsAccountDIDs.remove(accountDID)
+                }
+            }
+        )
+    }
+
+    @ViewBuilder
     private func rowView(for row: DriveSidebarRow) -> some View {
         DriveSidebarRowView(row: row, dropTarget: session.activeDriveDropTarget)
             .tag(row.source)
+    }
+
+    private func syncAndVaultRow(for account: SidebarAccountSummary) -> some View {
+        let isActive = session.selectedSource == .account(did: account.did, destination: .drive)
+            && (session.activeDriveLens == .offlineSync || session.activeDriveLens == .vault)
+        return Button {
+            session.requestDriveLens(.offlineSync, for: account.did)
+        } label: {
+            Label {
+                Text("Sync & Vault")
+                    .fontWeight(isActive ? .semibold : .regular)
+                    .foregroundStyle(isActive ? Color.accentColor : Color.primary)
+                    .lineLimit(1)
+            } icon: {
+                Image(systemName: "lock.shield.fill")
+                    .foregroundStyle(isActive ? Color.indigo : Color.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 3)
+            .padding(.horizontal, 6)
+            .background(
+                isActive ? Color.accentColor.opacity(0.16) : Color.clear,
+                in: RoundedRectangle(cornerRadius: 6)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Manage offline sync and Labyrinth encryption vault for \(account.handle.isEmpty ? account.did : account.handle)")
+        .accessibilityAddTraits(isActive ? [.isSelected] : [])
     }
 }
 
@@ -327,12 +476,12 @@ private struct DriveSidebarRowView: View {
         .padding(.vertical, 2)
         .padding(.horizontal, 4)
         .background(
-            isDropHighlighted ? Color.driveAccentBlue.opacity(0.14) : Color.clear,
-            in: RoundedRectangle(cornerRadius: 6)
+            isDropHighlighted ? DriveTheme.selectionFill : Color.clear,
+            in: RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 6)
-                .strokeBorder(isDropHighlighted ? Color.driveAccentBlue : Color.clear, lineWidth: 1.5)
+            RoundedRectangle(cornerRadius: DriveTheme.Radius.control)
+                .strokeBorder(isDropHighlighted ? DriveTheme.systemAccent : Color.clear, lineWidth: 1.5)
         )
         .help(row.subtitle ?? row.title)
         .dropDestination(for: DriveDrag.self) { payloads, _ in

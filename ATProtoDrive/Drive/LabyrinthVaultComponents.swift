@@ -139,10 +139,9 @@ struct LabyrinthRecoveryCodeField: View {
                     .fill(Color(nsColor: .textBackgroundColor).opacity(isEmpty && !isFocused ? 0.55 : 0.92))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 8)
+                RoundedRectangle(cornerRadius: DriveTheme.Radius.card)
                     .strokeBorder(borderColor, lineWidth: isFocused || isInvalid ? 2 : 1)
             )
-            .shadow(color: isFocused ? Color.accentColor.opacity(0.22) : .clear, radius: 3)
             .onKeyPress(.delete) {
                 guard !disabled, code.segment(at: index).isEmpty, index > 0 else {
                     return .ignored
@@ -246,17 +245,35 @@ enum LabyrinthRecoveryCardExporter {
         guard panel.runModal() == .OK, let url = panel.url else {
             return false
         }
+        do {
+            try writeCard(
+                code: code,
+                accountHandle: accountHandle,
+                spaceURI: spaceURI,
+                to: url
+            )
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    nonisolated static func writeCard(
+        code: LabyrinthRecoveryCode,
+        accountHandle: String?,
+        spaceURI: String?,
+        to url: URL
+    ) throws {
         let text = LabyrinthRecoveryCode.formatRecoveryCardText(
             code: code,
             accountHandle: accountHandle,
             spaceURI: spaceURI
         )
-        do {
-            try Data(text.utf8).write(to: url, options: .atomic)
-            return true
-        } catch {
-            return false
-        }
+        try PrivateFileStorage.writePrivateFile(
+            Data(text.utf8),
+            to: url,
+            hardenDirectory: false
+        )
     }
 
     @discardableResult

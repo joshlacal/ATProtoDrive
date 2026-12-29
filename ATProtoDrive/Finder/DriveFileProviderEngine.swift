@@ -177,6 +177,7 @@ actor DriveFileProviderEngine {
         do {
             try vaultStore.requireNotLocked(for: spaceURI)
         } catch {
+            SpaceVaultLockRegistry.shared.lockSpace(spaceURI)
             await invalidateRemoteStorage()
             throw error
         }
@@ -302,12 +303,13 @@ actor DriveFileProviderEngine {
             }
         }
         lastRemoteCheckAt = Date()
+        let postInitState = try? await replica.readState()
         try? recordStatus(
             state: .upToDate,
             lastSyncedAt: Date(),
             pendingCount: 0,
-            remoteRevision: try await replica.baseRevision(),
-            localGeneration: try await replica.snapshot()?.catalog.revision,
+            remoteRevision: postInitState?.baseRevision,
+            localGeneration: postInitState?.snapshot.catalog.revision,
             lastError: nil
         )
     }
@@ -327,17 +329,14 @@ actor DriveFileProviderEngine {
             return (catalog, [], conflicts)
         case .cloud(let did, let replica, _, _):
             try await requireVaultUnlocked(for: did)
-            if let snapshot = try await replica.snapshot() {
-                let pending = (try? await replica.pendingItemIDs()) ?? []
+            if let local = try await replica.readState() {
                 let conflicts = await stateStore.conflictItemIDs()
-                return (snapshot.catalog, pending, conflicts)
+                return (local.snapshot.catalog, local.pendingItemIDs, conflicts)
             }
             try await ensureInitialized()
-            let snapshot = try await replica.snapshot()
-            guard let snapshot else { throw DriveError.offline }
-            let pending = (try? await replica.pendingItemIDs()) ?? []
+            guard let local = try await replica.readState() else { throw DriveError.offline }
             let conflicts = await stateStore.conflictItemIDs()
-            return (snapshot.catalog, pending, conflicts)
+            return (local.snapshot.catalog, local.pendingItemIDs, conflicts)
         }
     }
 
@@ -869,8 +868,33 @@ actor DriveFileProviderEngine {
     }
     // MARK: - Create / Modify / Delete
 
+    private struct StagedChunk: Sendable {
+        let key: String
+        let data: Data
+    }
+
     private func stageFileContent(from url: URL, progress: Progress) async throws -> (size: Int64, blocks: [String], modified: Date) {
-        let storage = localStorage()
+        let progressBox = ProgressBox(value: progress)
+        let staged = try await Self.stageFileContent(
+            from: url,
+            into: localStorage(),
+            progress: { completed, total in
+                if let total {
+                    progressBox.value.totalUnitCount = max(total, 1)
+                }
+                progressBox.value.completedUnitCount = min(completed, progressBox.value.totalUnitCount)
+            }
+        )
+        progress.completedUnitCount = progress.totalUnitCount
+        return staged
+    }
+
+    static func stageFileContent(
+        from url: URL,
+        into storage: any DriveBlockStorage,
+        maxConcurrency: Int = DriveBlockRunner.defaultMaxConcurrency,
+        progress: DriveProgress = { _, _ in }
+    ) async throws -> (size: Int64, blocks: [String], modified: Date) {
         let handle = try DiskDriveStorage.openRegularFile(url)
         defer { try? handle.close() }
         var info = stat()
@@ -879,23 +903,42 @@ actor DriveFileProviderEngine {
         }
         let totalSize = info.st_size
         let modified = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1e9)
-        progress.totalUnitCount = max(totalSize, 1)
-        progress.completedUnitCount = 0
+        progress(0, totalSize)
 
         var blocks: [String] = []
+        var seen = Set<String>()
         var readBytes: Int64 = 0
-        while readBytes < totalSize {
-            try Task.checkCancellation()
-            let chunkCount = min(Int(totalSize - readBytes), DriveFormat.blockSize)
-            guard let chunk = try handle.read(upToCount: chunkCount), !chunk.isEmpty else {
-                throw DriveError.fileChanged
+        var completedBytes: Int64 = 0
+        try await DriveBlockRunner.runStreaming(
+            maxConcurrency: maxConcurrency,
+            nextItem: { () throws -> StagedChunk? in
+                while readBytes < totalSize {
+                    try Task.checkCancellation()
+                    let chunkCount = min(Int(totalSize - readBytes), DriveFormat.blockSize)
+                    guard let chunk = try handle.read(upToCount: chunkCount), !chunk.isEmpty else {
+                        throw DriveError.fileChanged
+                    }
+                    let key = DriveFormat.digest(chunk)
+                    blocks.append(key)
+                    readBytes += Int64(chunk.count)
+                    if seen.insert(key).inserted {
+                        return StagedChunk(key: key, data: chunk)
+                    }
+                    completedBytes += Int64(chunk.count)
+                    progress(completedBytes, totalSize)
+                }
+                return nil
+            },
+            operation: { item in
+                try await storage.put(item.data, key: item.key)
+                return Int64(item.data.count)
+            },
+            onComplete: { size in
+                completedBytes += size
+                progress(completedBytes, totalSize)
             }
-            let key = try await storage.store(chunk)
-            blocks.append(key)
-            readBytes += Int64(chunk.count)
-            progress.completedUnitCount = min(readBytes, progress.totalUnitCount)
-        }
-        progress.completedUnitCount = progress.totalUnitCount
+        )
+        progress(totalSize, totalSize)
         return (readBytes, blocks, modified)
     }
 
@@ -1701,28 +1744,27 @@ actor DriveFileProviderEngine {
         guard case .cloud(_, let replica, _, _) = backend else {
             return ([], [])
         }
-        let pending = (try? await replica.pendingItemIDs()) ?? []
+        let local = try? await replica.readState()
+        let pending = local?.pendingItemIDs ?? []
         let conflictIDs = await stateStore.conflictItemIDs()
         let config = configStore.loadConfig()
         if config.isPaused(accountDID: accountDID) {
-            let snap = try? await replica.snapshot()
-            let items = Self.makeTransferItems(from: snap?.catalog, pendingIDs: pending, state: .pending)
+            let items = Self.makeTransferItems(from: local?.snapshot.catalog, pendingIDs: pending, state: .pending)
             try? recordStatus(
                 state: .paused,
                 pendingCount: pending.count,
-                remoteRevision: try? await replica.baseRevision(),
-                localGeneration: snap?.catalog.revision,
+                remoteRevision: local?.baseRevision,
+                localGeneration: local?.snapshot.catalog.revision,
                 transferItems: items
             )
         } else {
             if !pending.isEmpty {
-                let snap = try? await replica.snapshot()
-                let items = Self.makeTransferItems(from: snap?.catalog, pendingIDs: pending, state: .pending)
+                let items = Self.makeTransferItems(from: local?.snapshot.catalog, pendingIDs: pending, state: .pending)
                 try? recordStatus(
                     state: .pendingUpload,
                     pendingCount: pending.count,
-                    remoteRevision: try? await replica.baseRevision(),
-                    localGeneration: snap?.catalog.revision,
+                    remoteRevision: local?.baseRevision,
+                    localGeneration: local?.snapshot.catalog.revision,
                     transferItems: items
                 )
             }
@@ -1748,14 +1790,14 @@ actor DriveFileProviderEngine {
         }
         let config = configStore.loadConfig()
         if config.isPaused(accountDID: did) && !force {
-            let snap = try? await replica.snapshot()
-            let pending = (try? await replica.pendingItemIDs()) ?? []
-            let items = Self.makeTransferItems(from: snap?.catalog, pendingIDs: pending, state: .pending)
+            let local = try? await replica.readState()
+            let pending = local?.pendingItemIDs ?? []
+            let items = Self.makeTransferItems(from: local?.snapshot.catalog, pendingIDs: pending, state: .pending)
             try? recordStatus(
                 state: .paused,
                 pendingCount: pending.count,
-                remoteRevision: try? await replica.baseRevision(),
-                localGeneration: snap?.catalog.revision,
+                remoteRevision: local?.baseRevision,
+                localGeneration: local?.snapshot.catalog.revision,
                 transferItems: items
             )
             return false
@@ -1768,8 +1810,9 @@ actor DriveFileProviderEngine {
             return false
         }
 
-        let beforeSnap = try await replica.snapshot()
-        let pendingBefore = (try? await replica.pendingItemIDs()) ?? []
+        let beforeState = try await replica.readState()
+        let beforeSnap = beforeState?.snapshot
+        let pendingBefore = beforeState?.pendingItemIDs ?? []
         let pendingItemsBefore = Self.makeTransferItems(from: beforeSnap?.catalog, pendingIDs: pendingBefore, state: .pending)
         let remote: any DriveStorage
         let generation: UInt64
@@ -1790,8 +1833,7 @@ actor DriveFileProviderEngine {
                 replica: replica,
                 remote: remote,
                 force: force,
-                beforeSnap: beforeSnap,
-                pendingBefore: pendingBefore,
+                beforeState: beforeState,
                 pendingItemsBefore: pendingItemsBefore
             )
         } catch DriveError.offlineConflict {
@@ -1815,8 +1857,7 @@ actor DriveFileProviderEngine {
                         replica: replica,
                         remote: refreshed,
                         force: force,
-                        beforeSnap: beforeSnap,
-                        pendingBefore: pendingBefore,
+                        beforeState: beforeState,
                         pendingItemsBefore: pendingItemsBefore
                     )
                 } catch DriveError.offlineConflict {
@@ -1850,15 +1891,16 @@ actor DriveFileProviderEngine {
         replica: DriveReplica,
         remote: any DriveStorage,
         force: Bool,
-        beforeSnap: DriveReplica.Snapshot?,
-        pendingBefore: Set<UUID>,
+        beforeState: DriveReplica.ReadState?,
         pendingItemsBefore: [DriveDomainTransferItem]
     ) async throws -> Bool {
-        let beforeBaseRev = try? await replica.baseRevision()
+        let beforeSnap = beforeState?.snapshot
+        let pendingBefore = beforeState?.pendingItemIDs ?? []
+        let beforeBaseRev = beforeState?.baseRevision
         let savedCheckpoint: DriveRemoteCommitCheckpoint?
         if !force,
            let beforeBaseRev,
-           let stored = try? await replica.remoteCheckpoint(),
+           let stored = beforeState?.remoteCheckpoint,
            stored.revision == beforeBaseRev {
             savedCheckpoint = stored
         } else {
@@ -1918,12 +1960,12 @@ actor DriveFileProviderEngine {
                 state: .syncing,
                 lastCheckedAt: Date(),
                 pendingCount: pendingBefore.count,
-                remoteRevision: try? await replica.baseRevision(),
+                remoteRevision: beforeBaseRev,
                 localGeneration: beforeSnap?.catalog.revision,
                 transferItems: activeItems
             )
 
-            let existingMode = (try? await replica.syncMode()) ?? .onDemand
+            let existingMode = beforeState?.syncMode ?? .onDemand
             do {
                 let result = try await replica.sync(
                     with: remote,
@@ -1937,7 +1979,8 @@ actor DriveFileProviderEngine {
                 let conflictsChanged = (try? await stateStore.setConflictItemIDs(conflictIDs)) ?? false
                 let catalogChanged = beforeSnap?.catalog.revision != result.catalog.revision
                     || beforeSnap?.catalog.items != result.catalog.items
-                let pendingAfter = (try? await replica.pendingItemIDs()) ?? []
+                let afterState = try? await replica.readState()
+                let pendingAfter = afterState?.pendingItemIDs ?? []
                 let pendingCleared = !pendingBefore.isEmpty && pendingAfter.isEmpty
                 if pendingCleared && !catalogChanged && !conflictsChanged {
                     try? await stateStore.bumpStateVersion()
@@ -1954,7 +1997,7 @@ actor DriveFileProviderEngine {
                         lastCheckedAt: Date(),
                         lastSyncedAt: result.status.lastSync,
                         pendingCount: result.status.conflicts.count,
-                        remoteRevision: try? await replica.baseRevision(),
+                        remoteRevision: afterState?.baseRevision,
                         localGeneration: result.catalog.revision,
                         lastError: DriveError.offlineConflict.localizedDescription,
                         transferItems: conflictItems
@@ -1971,7 +2014,7 @@ actor DriveFileProviderEngine {
                         lastCheckedAt: Date(),
                         lastSyncedAt: result.status.lastSync,
                         pendingCount: pendingAfter.count,
-                        remoteRevision: try? await replica.baseRevision(),
+                        remoteRevision: afterState?.baseRevision,
                         localGeneration: result.catalog.revision,
                         lastError: nil,
                         transferItems: syncedItems
@@ -1994,7 +2037,7 @@ actor DriveFileProviderEngine {
                     state: .conflict,
                     lastCheckedAt: Date(),
                     pendingCount: pendingBefore.count,
-                    remoteRevision: try? await replica.baseRevision(),
+                    remoteRevision: beforeBaseRev,
                     localGeneration: beforeSnap?.catalog.revision,
                     lastError: DriveError.offlineConflict.localizedDescription,
                     transferItems: conflictItems

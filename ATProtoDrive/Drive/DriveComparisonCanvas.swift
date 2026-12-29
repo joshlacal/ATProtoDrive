@@ -23,10 +23,29 @@ struct DriveComparisonCanvas: View {
     @State private var resolutions: [UUID: DriveConflictResolution] = [:]
     @State private var activeConflictID: UUID?
 
+    // Server Rollback Repair state
+    @State private var rollbackSelected: Set<UUID> = []
+    @State private var rollbackFilter = ""
+    @State private var activeRollbackID: UUID?
+    @State private var rollbackServerCatalog: DriveCatalog?
+
+    private enum RollbackRowKind: String {
+        case missing
+        case outdated
+        case lost
+    }
+
+    private struct RollbackRow: Identifiable {
+        let item: DriveItem
+        let kind: RollbackRowKind
+        var id: UUID { item.id }
+    }
+
     private enum ModeTab: String, CaseIterable, Identifiable {
         case versionHistory = "Version History"
         case finderUpdate = "Finder Update"
         case offlineConflicts = "Offline Conflicts"
+        case serverRollback = "Server Repair"
         var id: Self { self }
     }
 
@@ -35,6 +54,7 @@ struct DriveComparisonCanvas: View {
         case .versionHistory: .versionHistory
         case .finderUpdate: .finderUpdate
         case .offlineConflicts: .offlineConflicts
+        case .serverRollback: .serverRollback
         }
     }
 
@@ -85,6 +105,8 @@ struct DriveComparisonCanvas: View {
                 finderUpdateBody(plan)
             case .offlineConflicts(let conflicts):
                 offlineConflictsBody(conflicts)
+            case .serverRollback(let plan):
+                serverRollbackBody(plan)
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
@@ -110,6 +132,11 @@ struct DriveComparisonCanvas: View {
             }
             resolutions = defaults
             activeConflictID = conflicts.first?.id
+        case .serverRollback(let plan):
+            rollbackSelected = plan.selectableIDs
+            rollbackFilter = ""
+            activeRollbackID = plan.missing.first?.id ?? plan.outdated.first?.id ?? plan.lost.first?.id
+            rollbackServerCatalog = try? plan.server.catalog()
         }
     }
 
@@ -181,6 +208,12 @@ struct DriveComparisonCanvas: View {
                 parts.append(record.relativePath.isEmpty ? record.displayName : record.relativePath)
             }
             return parts
+        case .serverRollback(let plan):
+            var parts = [location, "Server Repair"]
+            if let row = activeRollbackRow(in: plan) {
+                parts.append(row.item.name)
+            }
+            return parts
         }
     }
 
@@ -223,6 +256,9 @@ struct DriveComparisonCanvas: View {
         case .offlineConflicts:
             if case .offlineConflicts = mode { return true }
             return model.hasOfflineConflicts
+        case .serverRollback:
+            if case .serverRollback = mode { return true }
+            return model.rolledBack
         }
     }
 
@@ -236,6 +272,8 @@ struct DriveComparisonCanvas: View {
             break
         case .offlineConflicts:
             model.openOfflineConflicts()
+        case .serverRollback:
+            model.openServerRollbackRepair()
         }
     }
 
@@ -285,7 +323,7 @@ struct DriveComparisonCanvas: View {
                 .disabled(finderSelected.isEmpty || model.busy != nil)
             }
 
-        case .offlineConflicts:
+        case .offlineConflicts(let conflicts):
             Button("Preserve Library in On My Mac…") {
                 model.sync(preserve: true)
             }
@@ -294,12 +332,32 @@ struct DriveComparisonCanvas: View {
             .disabled(model.busy != nil)
             .help("Save this Mac’s full offline library to On My Mac and refresh My Drive from the server")
 
-            Button("Resolve Sync") {
-                model.resolveOfflineConflicts(resolutions)
+            if !conflicts.isEmpty {
+                Button("Resolve Sync") {
+                    model.resolveOfflineConflicts(resolutions)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(model.busy != nil)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .disabled(model.busy != nil)
+
+        case .serverRollback(let plan):
+            if plan.comparesFiles {
+                Button("Repair Selected from This Mac") {
+                    model.repair(selectedIDs: rollbackSelected)
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(model.busy != nil || (rollbackSelected.isEmpty && !plan.selectableIDs.isEmpty))
+                .help("Restore the checked items from this Mac to your server")
+            } else {
+                Button("Open the Server's Copy") {
+                    model.repair()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(model.busy != nil)
+            }
         }
     }
 
@@ -630,7 +688,21 @@ struct DriveComparisonCanvas: View {
 
     @ViewBuilder
     private func offlineConflictsBody(_ conflicts: [DriveConflictItem]) -> some View {
-        if conflicts.isEmpty {
+        if conflicts.isEmpty && model.catalogLevelOfflineConflict {
+            ContentUnavailableView {
+                Label("Incompatible catalog changes", systemImage: "exclamationmark.icloud")
+                    .foregroundStyle(.orange)
+            } description: {
+                Text("The server and this Mac have incompatible changes. Sync has paused to keep both copies intact. Save this Mac’s offline library to a new folder in On My Mac, then refresh \(location) from the server.")
+            } actions: {
+                Button("Preserve Library in On My Mac") {
+                    model.sync(preserve: true)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.busy != nil)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if conflicts.isEmpty {
             ContentUnavailableView("No offline conflicts", systemImage: "checkmark.icloud",
                                    description: Text("This Mac and the server are ready to sync cleanly."))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -762,6 +834,246 @@ struct DriveComparisonCanvas: View {
         }
     }
 
+    // MARK: - Mode 4: Server Rollback Repair
+
+    private func allRollbackRows(in plan: DriveRepair) -> [RollbackRow] {
+        plan.missing.map { RollbackRow(item: $0, kind: .missing) }
+            + plan.outdated.map { RollbackRow(item: $0, kind: .outdated) }
+            + plan.lost.map { RollbackRow(item: $0, kind: .lost) }
+    }
+
+    private func visibleRollbackRows(in plan: DriveRepair) -> [RollbackRow] {
+        let rows = allRollbackRows(in: plan)
+        let term = rollbackFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !term.isEmpty else { return rows }
+        return rows.filter { $0.item.name.localizedStandardContains(term) }
+    }
+
+    private func activeRollbackRow(in plan: DriveRepair) -> RollbackRow? {
+        let rows = allRollbackRows(in: plan)
+        if let activeRollbackID, let found = rows.first(where: { $0.id == activeRollbackID }) {
+            return found
+        }
+        return rows.first
+    }
+
+    @ViewBuilder
+    private func serverRollbackBody(_ plan: DriveRepair) -> some View {
+        if !plan.comparesFiles {
+            ContentUnavailableView {
+                Label("Your server has an older copy", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+            } description: {
+                Text(plan.summary + " If another Mac keeps this drive offline, open Drive on that Mac too. It puts back what only it still has.")
+            } actions: {
+                Button("Open the Server's Copy") {
+                    model.repair()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.busy != nil)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if plan.missing.isEmpty && plan.outdated.isEmpty && plan.lost.isEmpty {
+            ContentUnavailableView {
+                Label("Server copy matches this Mac", systemImage: "checkmark.circle")
+            } description: {
+                Text(plan.summary)
+            } actions: {
+                Button("Repair from This Mac") {
+                    model.repair()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.busy != nil)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            let visible = visibleRollbackRows(in: plan)
+            let selectable = plan.selectableIDs
+            let missingIDs = Set(plan.missing.map(\.id))
+
+            HStack(spacing: 0) {
+                VStack(alignment: .leading, spacing: 0) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Label("Server Rollback", systemImage: "clock.arrow.trianglehead.counterclockwise.rotate.90")
+                                .font(.headline)
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Text("\(plan.missing.count) missing · \(plan.outdated.count) outdated")
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        Text(plan.summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        TextField("Filter by filename", text: $rollbackFilter)
+                            .textFieldStyle(.roundedBorder)
+                            .controlSize(.small)
+
+                        HStack(spacing: 6) {
+                            Button("All") { rollbackSelected = selectable }
+                            if !plan.outdated.isEmpty {
+                                Button("Missing Only") { rollbackSelected = missingIDs }
+                            }
+                            Button("None") { rollbackSelected.removeAll() }
+                            Spacer()
+                            Text("\(rollbackSelected.count) selected")
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(12)
+
+                    hairlineHorizontal
+
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 0) {
+                            ForEach(visible) { row in
+                                rollbackManifestRow(row, in: plan)
+                                hairlineHorizontal
+                            }
+                        }
+                    }
+                    .overlay {
+                        if visible.isEmpty {
+                            ContentUnavailableView.search(text: rollbackFilter)
+                        }
+                    }
+
+                    if !plan.lost.isEmpty || !plan.outdated.isEmpty {
+                        hairlineHorizontal
+                        Text("If another Mac keeps this drive offline, open Drive on that Mac too. It puts back what only it still has.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(12)
+                    }
+                }
+                .frame(width: 312)
+                .disabled(model.busy != nil)
+
+                hairlineVertical
+
+                if let row = activeRollbackRow(in: plan) {
+                    if row.kind == .lost {
+                        ContentUnavailableView {
+                            Label("Cannot be recovered", systemImage: "exclamationmark.triangle")
+                                .foregroundStyle(.red)
+                        } description: {
+                            Text("Neither the server nor this Mac holds a readable copy of “\(row.item.name)”. If another Mac keeps this drive offline, open Drive there to recover it.")
+                        }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        let serverItem = rollbackServerCatalog?.items[row.item.id]
+                        let repairedItem = plan.catalog.items[row.item.id] ?? plan.localCatalog?.items[row.item.id] ?? row.item
+                        let serverVersion = serverItem?.current
+                        let localVersion = repairedItem.current
+                        let textEligible = repairedItem.canEditText &&
+                            (serverVersion?.size ?? 0) <= Int64(DriveSideBySideDiff.maximumBytes) &&
+                            (localVersion?.size ?? 0) <= Int64(DriveSideBySideDiff.maximumBytes)
+
+                        SideBySideDiffPane(
+                            model: model,
+                            target: ComparisonTarget(
+                                id: "rollback-\(row.id.uuidString)-\(serverVersion?.id.uuidString ?? "none")-\(localVersion?.id.uuidString ?? "none")",
+                                fileName: repairedItem.name,
+                                fileExtension: repairedItem.fileExtension,
+                                contentType: repairedItem.contentType,
+                                isFolder: repairedItem.isFolder,
+                                canEditText: textEligible,
+                                leftTitle: serverVersion == nil ? "Server Copy (Missing)" : "Server Copy",
+                                leftVersion: serverVersion,
+                                leftReadable: serverVersion == nil ? nil : model.remoteStorage,
+                                rightTitle: row.kind == .outdated ? "This Mac (Earlier Version)" : "This Mac (Will Restore)",
+                                rightVersion: localVersion,
+                                rightReadable: localVersion == nil ? nil : model.storage
+                            )
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
+                    ContentUnavailableView("Select an item to inspect", systemImage: "doc.text.magnifyingglass")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+        }
+    }
+
+    private func rollbackManifestRow(_ row: RollbackRow, in plan: DriveRepair) -> some View {
+        let isFocused = activeRollbackRow(in: plan)?.id == row.id
+        return HStack(alignment: .top, spacing: 8) {
+            if row.kind == .lost {
+                Image(systemName: "xmark.circle")
+                    .foregroundStyle(.red)
+                    .frame(width: 16, height: 18)
+                    .help("This item cannot be recovered from this Mac")
+            } else {
+                Toggle(row.item.name, isOn: Binding(
+                    get: { rollbackSelected.contains(row.id) },
+                    set: { checked in
+                        if checked { rollbackSelected.insert(row.id) } else { rollbackSelected.remove(row.id) }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.checkbox)
+            }
+
+            if row.item.isFolder {
+                Image(systemName: "folder.fill")
+                    .foregroundStyle(.cyan.gradient)
+                    .frame(width: 18, height: 18)
+            } else {
+                DriveIcon(item: row.item, size: 18)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(row.item.name)
+                        .font(.body.weight(isFocused ? .semibold : .regular))
+                        .foregroundStyle(row.kind == .lost ? .secondary : .primary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(row.item.name)
+                    Spacer(minLength: 4)
+                    if !row.item.isFolder, let size = row.item.current?.size {
+                        Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                            .font(.system(.caption, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                HStack(spacing: 6) {
+                    switch row.kind {
+                    case .missing:
+                        Text("Will restore from this Mac")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                    case .outdated:
+                        Text("Earlier version available")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    case .lost:
+                        Text("Can't be recovered")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(isFocused ? Color.accentColor.opacity(0.16) : Color.clear)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            activeRollbackID = row.id
+        }
+    }
+
     // MARK: - Structural Helpers
 
     private var hairlineHorizontal: some View {
@@ -860,15 +1172,14 @@ private struct RevisionScrubberBar: View {
                             .position(x: x, y: 56)
                     }
 
-                    // Luminous System Accent Blue draggable playhead
+                    // System Accent Blue draggable playhead
                     RoundedRectangle(cornerRadius: 3)
-                        .fill(Color.accentColor)
+                        .fill(DriveTheme.systemAccent)
                         .frame(width: 10, height: 22)
                         .overlay(
                             RoundedRectangle(cornerRadius: 3)
-                                .stroke(Color.white.opacity(0.35), lineWidth: 1)
+                                .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
                         )
-                        .shadow(color: Color.accentColor.opacity(0.45), radius: 4, x: 0, y: 0)
                         .position(x: xForIndex(selectedIndex), y: 34)
                 }
                 .contentShape(Rectangle())

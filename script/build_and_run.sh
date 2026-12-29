@@ -124,8 +124,8 @@ launch_app() {
     existing_pids="$(/usr/bin/pgrep -x "$APP_NAME" 2>/dev/null || true)"
     /usr/bin/open -n --env ATPROTODRIVE_FIXTURE_MODE="$FIXTURE_KIND" "$APP_BUNDLE"
 
-    local attempt pid seen
-    for attempt in {1..50}; do
+    local pid seen
+    for _ in {1..50}; do
       launched_pids="$(/usr/bin/pgrep -x "$APP_NAME" 2>/dev/null || true)"
       for pid in $launched_pids; do
         seen=0
@@ -150,8 +150,7 @@ launch_app() {
 }
 
 verify_app() {
-  local attempt
-  for attempt in {1..50}; do
+  for _ in {1..50}; do
     if (( FIXTURE )); then
       if [[ -f "$FIXTURE_PID_FILE" ]] && /bin/kill -0 "$(<"$FIXTURE_PID_FILE")" 2>/dev/null; then
         echo "$APP_NAME fixture is running (PID $(<"$FIXTURE_PID_FILE"))"

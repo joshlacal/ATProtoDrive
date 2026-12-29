@@ -463,6 +463,211 @@ struct DriveReplicaTests {
         let replicaDir = folder.root.appendingPathComponent(key, isDirectory: true)
         #expect(!FileManager.default.fileExists(atPath: replicaDir.path))
     }
+
+    @Test func verifyOfflineFilesRepairsConcurrentlyWithSingleCatalogLoadAndCancellation() async throws {
+        final class ProgressRecorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Int64] = []
+            func record(_ value: Int64) { lock.withLock { values.append(value) } }
+            var recorded: [Int64] { lock.withLock { values } }
+        }
+
+        actor TrackedVerifyStorage: DriveBlockStorage {
+            private let inner: SpaceDriveStorage
+            private var delay: Duration = .milliseconds(25)
+            private var loadCalls = 0
+            private var activeGets = 0
+            private var peakGets = 0
+            private var startedGets = 0
+            private var waitTarget = 0
+            private var waitContinuation: CheckedContinuation<Void, Never>?
+
+            init(inner: SpaceDriveStorage) { self.inner = inner }
+
+            func setDelay(_ delay: Duration) { self.delay = delay }
+            func resetStats() { loadCalls = 0; activeGets = 0; peakGets = 0; startedGets = 0 }
+            func stats() -> (loads: Int, peakGets: Int, startedGets: Int) { (loadCalls, peakGets, startedGets) }
+
+            func waitForStarted(_ target: Int) async {
+                if startedGets >= target { return }
+                waitTarget = target
+                await withCheckedContinuation { continuation in
+                    if startedGets >= target {
+                        continuation.resume()
+                    } else {
+                        waitContinuation = continuation
+                    }
+                }
+            }
+
+            func load() async throws -> DriveCatalog {
+                loadCalls += 1
+                return try await inner.load()
+            }
+
+            func holds(_ key: String) async -> Bool { await inner.holds(key) }
+            func put(_ data: Data, key: String) async throws { try await inner.put(data, key: key) }
+            func commit(_ catalog: DriveCatalog, replacing before: DriveCatalog, from source: any DriveReadable,
+                        progress: @escaping DriveProgress) async throws -> DriveCatalog {
+                try await inner.commit(catalog, replacing: before, from: source, progress: progress)
+            }
+
+            func get(_ key: String) async throws -> Data {
+                startedGets += 1
+                activeGets += 1
+                peakGets = max(peakGets, activeGets)
+                if waitTarget > 0, startedGets >= waitTarget, let continuation = waitContinuation {
+                    waitContinuation = nil
+                    waitTarget = 0
+                    continuation.resume()
+                }
+                defer { activeGets -= 1 }
+                try await Task.sleep(for: delay)
+                return try await inner.get(key)
+            }
+        }
+
+        let harness = try DriveTestDirectory()
+        defer { harness.cleanUp() }
+        let server = DriveTestSpace().drive()
+        var payload = Data(capacity: 6 * DriveFormat.blockSize + 77)
+        for index in 0..<6 {
+            payload.append(Data(repeating: UInt8(index + 11), count: DriveFormat.blockSize))
+        }
+        payload.append(Data(repeating: 0x7A, count: 77))
+        let fileURL = try harness.file("MultiBlock.bin", bytes: payload)
+        let uploaded = try await DriveFiles.importItems([fileURL], into: nil, catalog: DriveCatalog(), storage: server)
+        let id = try #require(uploaded.selection.first)
+        let version = try #require(uploaded.catalog.items[id]?.current)
+        let keys = try #require(version.blocks)
+        #expect(keys.count == 7)
+
+        let mac = DriveReplica(root: harness.root, account: owner)
+        _ = try await mac.sync(with: server, owner: owner, enable: true)
+
+        let hash = DriveFormat.digest(Data(owner.utf8))
+        let objectsDir = harness.root.appendingPathComponent(hash).appendingPathComponent("Objects")
+        for key in keys {
+            try Data("corrupt".utf8).write(to: objectsDir.appendingPathComponent(key))
+        }
+
+        let tracked = TrackedVerifyStorage(inner: server)
+        let progress = ProgressRecorder()
+        let repaired = try await mac.verifyOfflineFiles(with: tracked, owner: owner) { done, _ in
+            progress.record(done)
+        }
+        let repairStats = await tracked.stats()
+        #expect(repaired == keys.count)
+        #expect(repairStats.loads == 1)
+        #expect(repairStats.peakGets > 1)
+        #expect(repairStats.peakGets <= DriveBlockRunner.defaultMaxConcurrency)
+        #expect(progress.recorded.last == Int64(payload.count))
+        #expect(zip(progress.recorded, progress.recorded.dropFirst()).allSatisfy { $0 <= $1 })
+        #expect(try await DriveFiles.read(version, from: mac, maximum: payload.count) == payload)
+
+        // When all blocks are intact, remote.load() is never called.
+        #expect(try await mac.verifyOfflineFiles(with: tracked, owner: owner) == 0)
+        #expect(await tracked.stats().loads == 1)
+
+        // Cancellation stops queued repairs promptly.
+        for key in keys {
+            try Data("corrupt-again".utf8).write(to: objectsDir.appendingPathComponent(key))
+        }
+        await tracked.resetStats()
+        await tracked.setDelay(.seconds(5))
+        let task = Task {
+            try await mac.verifyOfflineFiles(with: tracked, owner: owner)
+        }
+        await tracked.waitForStarted(2)
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError")
+        } catch is CancellationError {
+            // Expected cancellation propagation.
+        }
+        #expect(await tracked.stats().startedGets <= DriveBlockRunner.defaultMaxConcurrency)
+    }
+
+    @Test func statValidatedCacheReusesDecodedStateAndInvalidatesAcrossInstances() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let server = DriveTestSpace().drive()
+        let initial = try await DriveFiles.text("one", named: "Note.txt", parent: nil, catalog: DriveCatalog(), storage: server)
+        let id = try #require(initial.selection.first)
+
+        let writer = DriveReplica(root: folder.root, account: owner)
+        let pinned = try await writer.sync(with: server, owner: owner, enable: true)
+
+        // Fresh reader decodes state.json once across back-to-back accessor calls.
+        let reader = DriveReplica(root: folder.root, account: owner)
+        #expect(await reader.stateDecodeCount == 0)
+        let snap = try await reader.snapshot()
+        let pending = try await reader.pendingItemIDs()
+        let baseRev = try await reader.baseRevision()
+        let mode = try await reader.syncMode()
+        let combined = try await reader.readState()
+
+        #expect(await reader.stateDecodeCount == 1)
+        #expect(snap?.catalog == pinned.catalog)
+        #expect(pending.isEmpty)
+        #expect(baseRev == initial.catalog.revision)
+        #expect(mode == .fullOffline)
+        #expect(combined?.snapshot.catalog == pinned.catalog)
+        #expect(combined?.pendingItemIDs.isEmpty == true)
+        #expect(combined?.baseRevision == initial.catalog.revision)
+        #expect(combined?.syncMode == .fullOffline)
+
+        // Another process / instance atomically replaces state.json -> reader invalidates cache on next read.
+        let edited = try await DriveFiles.text("two", named: "Note.txt", parent: nil, catalog: pinned.catalog, storage: writer, replacing: id)
+        let updated = try await reader.readState()
+        #expect(await reader.stateDecodeCount == 2)
+        #expect(updated?.snapshot.catalog == edited.catalog)
+        #expect(updated?.pendingItemIDs == [id])
+
+        // Subsequent reads on the same updated file hit the cache again.
+        _ = try await reader.snapshot()
+        _ = try await reader.baseRevision()
+        #expect(await reader.stateDecodeCount == 2)
+
+        // Removing state.json clears the in-memory cache rather than returning stale data.
+        let key = DriveFormat.digest(Data(owner.utf8))
+        let stateURL = folder.root.appendingPathComponent(key, isDirectory: true).appendingPathComponent("state.json")
+        try FileManager.default.removeItem(at: stateURL)
+        #expect(try await reader.snapshot() == nil)
+        #expect(try await reader.readState() == nil)
+    }
+
+    @Test func commitStillValidatesCatalogWithoutDoubleEncoding() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let server = DriveTestSpace().drive()
+        let initial = try await DriveFiles.text("one", named: "Note.txt", parent: nil, catalog: DriveCatalog(), storage: server)
+
+        let replica = DriveReplica(root: folder.root, account: owner)
+        let pinned = try await replica.sync(with: server, owner: owner, enable: true)
+
+        // Unlisted version on schema 1 replica must still be rejected.
+        let unlistedVersion = DriveVersion(size: 5, blocks: nil)
+        let unlistedItem = DriveItem(parent: nil, name: "Unlisted.txt", kind: .file, versions: [unlistedVersion])
+        var unlistedItems = pinned.catalog.items
+        unlistedItems[unlistedItem.id] = unlistedItem
+        let unlistedCatalog = DriveCatalog(revision: pinned.catalog.revision + 1, items: unlistedItems)
+        await #expect(throws: DriveError.invalidData) {
+            try await replica.commit(unlistedCatalog, replacing: pinned.catalog.revision, waitForLock: .seconds(5))
+        }
+
+        // Invalid item name must still be rejected by DriveCatalog.validate().
+        let badItem = DriveItem(parent: nil, name: "bad/name.txt", kind: .file, versions: [DriveVersion(size: 0, blocks: [])])
+        var badItems = pinned.catalog.items
+        badItems[badItem.id] = badItem
+        let badCatalog = DriveCatalog(revision: pinned.catalog.revision + 1, items: badItems)
+        await #expect(throws: DriveError.invalidName) {
+            try await replica.commit(badCatalog, replacing: pinned.catalog.revision, waitForLock: .seconds(5))
+        }
+
+        #expect(try await replica.snapshot()?.catalog.items == initial.catalog.items)
+    }
 }
 
 private actor AsyncSignal {

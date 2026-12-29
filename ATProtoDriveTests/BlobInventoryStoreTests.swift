@@ -1,3 +1,5 @@
+import CoreServices
+import Darwin
 import Foundation
 import PetrelCore
 import Testing
@@ -850,6 +852,74 @@ struct BlobInventoryStoreTests {
                 #expect(job.state == .cancelled && job.destinationURL == nil)
                 #expect(entries.isEmpty && verification == "Not Verified")
             }
+        }
+    }
+
+    @Test("PublicFileBatch persists com.apple.quarantine on every saved file and fails closed on quarantine failure")
+    func batchDownloadQuarantinesAndFailsClosed() async throws {
+        let first = Data("<html>first</html>".utf8), second = Data("<svg>second</svg>".utf8)
+        let a = CID.fromBlob(first).string, b = CID.fromBlob(second).string
+        let repository = ResolvedRepository.fixture
+        let manager = FileManager.default
+
+        // Success path: every file in the published batch folder has verified com.apple.quarantine + ATProtoDrive agent.
+        do {
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let listing = InventoryBlobService([nil: .init(cids: [a, b])])
+            let inventory = BlobInventoryStore(repository: repository, blobService: listing, recordService: StoreRecordService(blobCID: a))
+            await inventory.reload()
+            let rows = inventory.snapshot.blobs.map(BlobTableItem.init)
+            let batch = try #require(PublicFileBatch(ids: Set(rows.map(\.id)), rows: rows, scope: repository.scope))
+            let actions = BlobFileActions(service: BlobPayloadService { url, _ in
+                BlobPayloadResponse(data: url.query?.contains(a) == true ? first : second)
+            }, inventory: inventory)
+            let queue = TransferQueue.inMemory()
+            let id = batch.enqueue(in: queue, to: folder.root, using: actions)
+            await queue.waitForJob(id: id)
+            let job = try #require(queue.job(id: id))
+            let output = try #require(job.destinationURL)
+            #expect(job.state == .completed)
+
+            for fileName in [a, b] {
+                let fileURL = output.appendingPathComponent(fileName)
+                let xattrSize = fileURL.withUnsafeFileSystemRepresentation { path -> Int in
+                    guard let path else { return -1 }
+                    return getxattr(path, BlobPayloadService.quarantineAttributeName, nil, 0, 0, 0)
+                }
+                #expect(xattrSize > 0)
+                let values = try fileURL.resourceValues(forKeys: [.quarantinePropertiesKey])
+                let props = try #require(values.quarantineProperties)
+                #expect(props[kLSQuarantineAgentNameKey as String] as? String == "ATProtoDrive")
+            }
+        }
+
+        // Fail-closed path: injected quarantine failure aborts publication and leaves no files or folder on disk.
+        do {
+            let folder = try DriveTestDirectory()
+            defer { folder.cleanUp() }
+            let listing = InventoryBlobService([nil: .init(cids: [a, b])])
+            let inventory = BlobInventoryStore(repository: repository, blobService: listing, recordService: StoreRecordService(blobCID: a))
+            await inventory.reload()
+            let rows = inventory.snapshot.blobs.map(BlobTableItem.init)
+            let batch = try #require(PublicFileBatch(ids: Set(rows.map(\.id)), rows: rows, scope: repository.scope))
+            let failingService = BlobPayloadService(
+                applyQuarantine: { url in
+                    throw BlobPayloadError.quarantineFailed(path: url.path, reason: "injected batch quarantine failure")
+                },
+                transport: { url, _ in
+                    BlobPayloadResponse(data: url.query?.contains(a) == true ? first : second)
+                }
+            )
+            let actions = BlobFileActions(service: failingService, inventory: inventory)
+            let queue = TransferQueue.inMemory()
+            let id = batch.enqueue(in: queue, to: folder.root, using: actions)
+            await queue.waitForJob(id: id)
+            let job = try #require(queue.job(id: id))
+            #expect(job.state == .failed)
+            #expect(job.destinationURL == nil)
+            let entries = try manager.contentsOfDirectory(atPath: folder.root.path)
+            #expect(entries.isEmpty)
         }
     }
 

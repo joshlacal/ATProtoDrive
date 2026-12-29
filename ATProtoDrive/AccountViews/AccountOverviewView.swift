@@ -14,6 +14,8 @@ public struct AccountOverviewView: View {
     @Environment(AccountStore.self) private var accountStore
     @State private var statusModel: AccountStatusModel
     @State private var copiedDID = false
+    @State private var isReconnecting = false
+    @State private var reconnectErrorMessage: String?
 
     public init(
         accountDID: String,
@@ -69,6 +71,60 @@ public struct AccountOverviewView: View {
                         await spaceModel.load(account: account)
                     }
                 }
+            } else if let reconnectAccount = accountStore.reconnectRequiredAccount(for: accountDID) {
+                let isBusy = isReconnecting || accountStore.isAwaitingOAuth(for: reconnectAccount.id)
+                let titleHandle = reconnectAccount.handle.isEmpty
+                    ? reconnectAccount.id
+                    : (reconnectAccount.handle.hasPrefix("did:") || reconnectAccount.handle.hasPrefix("@")
+                        ? reconnectAccount.handle
+                        : "@\(reconnectAccount.handle)")
+
+                ContentUnavailableView {
+                    Label("Reconnect Required", systemImage: "exclamationmark.triangle.fill")
+                } description: {
+                    VStack(spacing: 8) {
+                        Text("\(titleHandle) (\(reconnectAccount.id))")
+                            .font(.subheadline.weight(.medium))
+                        Text(reconnectAccount.reason)
+                        if let reconnectErrorMessage {
+                            Text(reconnectErrorMessage)
+                                .foregroundStyle(.red)
+                        }
+                    }
+                } actions: {
+                    HStack(spacing: 12) {
+                        Button {
+                            isReconnecting = true
+                            reconnectErrorMessage = nil
+                            Task {
+                                defer { isReconnecting = false }
+                                do {
+                                    try await accountStore.reconnect(did: reconnectAccount.id)
+                                } catch {
+                                    reconnectErrorMessage = AccountStore.userFacingErrorMessage(for: error)
+                                }
+                            }
+                        } label: {
+                            if isBusy {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Reconnecting…")
+                                }
+                            } else {
+                                Label("Reconnect Account", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(isBusy)
+
+                        Button("Server & Account") {
+                            onNavigate(.serverAndAccount)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+                .navigationTitle(titleHandle)
             } else {
                 ContentUnavailableView(
                     "Account Disconnected",
@@ -126,9 +182,12 @@ public struct AccountOverviewView: View {
                     Text(displayHandle(for: account, snapshot: snapshot))
                         .font(.body.weight(.medium))
                         .lineLimit(1)
-                    Text(status.displayTitle)
+                    Label(status.displayTitle, systemImage: status.symbolName)
                         .font(.caption.weight(.medium))
                         .foregroundStyle(statusColor(status))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(statusColor(status).opacity(0.14), in: Capsule())
                 }
             }
 
@@ -190,7 +249,27 @@ public struct AccountOverviewView: View {
                 }
             }
 
-            if let note = snapshot?.diagnosticNote, !note.isEmpty {
+            if status == .connectedNoSpaces, let snapshot {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text(spacesLimitationSummary(for: snapshot))
+                            .font(.caption)
+                            .foregroundStyle(.primary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Text("Public Records, Public Files, Backups, and local storage in On My Mac are available with this account.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 20)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 8)
+            } else if let note = snapshot?.diagnosticNote, !note.isEmpty {
                 Divider()
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: status == .needsAttention ? "exclamationmark.triangle" : "info.circle")
@@ -527,9 +606,18 @@ public struct AccountOverviewView: View {
         }
     }
 
+    private func spacesLimitationSummary(for snapshot: AccountDiagnosticsSnapshot) -> String {
+        let missing = snapshot.missingSpacesCapabilities
+        if missing.isEmpty {
+            return "My Drive requires an AT Protocol Spaces host."
+        }
+        return "My Drive is unavailable because this account’s DID document does not publish \(missing.joined(separator: " or "))."
+    }
+
     private func statusColor(_ status: AccountConnectionStatus) -> Color {
         switch status {
         case .connected: .green
+        case .connectedNoSpaces: .orange
         case .reconnecting: .accentColor
         case .needsAttention: .orange
         case .disconnected: .secondary

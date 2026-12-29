@@ -220,6 +220,38 @@ public enum PrivateFileStorage {
     }
 }
 
+/// POSIX file metadata fingerprint used to validate in-memory caches across processes.
+/// Device and inode detect atomic file replacement, while size and nanosecond timestamps
+/// detect in-place edits and metadata updates.
+struct FileStatFingerprint: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let size: off_t
+    let modifiedSeconds: Int
+    let modifiedNanos: Int
+    let changedSeconds: Int
+    let changedNanos: Int
+
+    init(_ info: stat) {
+        device = info.st_dev
+        inode = info.st_ino
+        size = info.st_size
+        modifiedSeconds = info.st_mtimespec.tv_sec
+        modifiedNanos = info.st_mtimespec.tv_nsec
+        changedSeconds = info.st_ctimespec.tv_sec
+        changedNanos = info.st_ctimespec.tv_nsec
+    }
+
+    static func capture(at url: URL) -> Self? {
+        guard url.isFileURL else { return nil }
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            return nil
+        }
+        return Self(info)
+    }
+}
+
 actor DiskDriveStorage: DriveBlockStorage {
     let root: URL
 
@@ -254,6 +286,22 @@ actor DiskDriveStorage: DriveBlockStorage {
         let data = try handle.read(upToCount: maximum + 1) ?? Data()
         guard data.count <= maximum else { throw DriveError.tooLarge }
         return data
+    }
+
+    static func readBoundedWithFingerprint(_ url: URL, maximum: Int) throws -> (data: Data, fingerprint: FileStatFingerprint) {
+        guard url.isFileURL else { throw DriveError.unsupportedFile }
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard descriptor >= 0 else { throw CocoaError(.fileReadUnknown) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            close(descriptor)
+            throw DriveError.unsupportedFile
+        }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: maximum + 1) ?? Data()
+        guard data.count <= maximum else { throw DriveError.tooLarge }
+        return (data, FileStatFingerprint(info))
     }
 
     func load() throws -> DriveCatalog {
@@ -333,34 +381,54 @@ actor DiskDriveStorage: DriveBlockStorage {
         (try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: url.path)) != nil
     }
 
+    private static let removingPrefix = ".removing-"
+
+    private func modified(_ url: URL) -> Date? {
+        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    }
+
+    private func removeBlockIfOlder(named name: String, storedBefore date: Date) throws -> Int64 {
+        let url = objects.appendingPathComponent(name)
+        guard let age = modified(url), age < date else { return 0 }
+        // Another process may store the same block right now. Once it is set aside, that process either has made
+        // it new, which shows here, or finds nothing and writes it again.
+        let aside = objects.appendingPathComponent(Self.removingPrefix + name)
+        guard rename(url.path, aside.path) == 0 else { return 0 }
+        if let age = modified(aside), age >= date {
+            if renamex_np(aside.path, url.path, UInt32(RENAME_EXCL)) != 0 { try? FileManager.default.removeItem(at: aside) }
+            return 0
+        }
+        let size = (try? FileManager.default.attributesOfItem(atPath: aside.path))?[.size] as? Int64 ?? 0
+        try FileManager.default.removeItem(at: aside)
+        return size
+    }
+
     /// Removes blocks last stored before `date`. Returns how many bytes that freed.
     func removeBlocks(except needed: Set<String>, storedBefore date: Date) throws -> Int64 {
         guard FileManager.default.fileExists(atPath: objects.path) else { return 0 }
-        func modified(_ url: URL) -> Date? {
-            (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
-        }
-        let prefix = ".removing-"
         var freed: Int64 = 0
         for name in try FileManager.default.contentsOfDirectory(atPath: objects.path) {
             try Task.checkCancellation()
             let url = objects.appendingPathComponent(name)
-            if name.hasPrefix(prefix) {
+            if name.hasPrefix(Self.removingPrefix) {
                 // Left by an interruption.
                 if let age = modified(url), age < date { try? FileManager.default.removeItem(at: url) }
                 continue
             }
-            guard DriveFormat.isDigest(name), !needed.contains(name), let age = modified(url), age < date else { continue }
-            // Another process may store the same block right now. Once it is set aside, that process either has made
-            // it new, which shows here, or finds nothing and writes it again.
-            let aside = objects.appendingPathComponent(prefix + name)
-            guard rename(url.path, aside.path) == 0 else { continue }
-            if let age = modified(aside), age >= date {
-                if renamex_np(aside.path, url.path, UInt32(RENAME_EXCL)) != 0 { try? FileManager.default.removeItem(at: aside) }
-                continue
-            }
-            let size = (try? FileManager.default.attributesOfItem(atPath: aside.path))?[.size] as? Int64 ?? 0
-            try FileManager.default.removeItem(at: aside)
-            freed += size
+            guard DriveFormat.isDigest(name), !needed.contains(name) else { continue }
+            freed += try removeBlockIfOlder(named: name, storedBefore: date)
+        }
+        return freed
+    }
+
+    /// Removes only blocks in `candidates` (excluding `needed`) last stored before `date`.
+    /// Leaves unrelated or recently staged blocks untouched. Returns how many bytes that freed.
+    func removeBlocks(_ candidates: Set<String>, except needed: Set<String>, storedBefore date: Date) throws -> Int64 {
+        guard !candidates.isEmpty, FileManager.default.fileExists(atPath: objects.path) else { return 0 }
+        var freed: Int64 = 0
+        for name in candidates where DriveFormat.isDigest(name) && !needed.contains(name) {
+            try Task.checkCancellation()
+            freed += try removeBlockIfOlder(named: name, storedBefore: date)
         }
         return freed
     }

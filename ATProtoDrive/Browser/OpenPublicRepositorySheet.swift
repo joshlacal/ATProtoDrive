@@ -22,27 +22,29 @@ public struct OpenPublicRepositorySheet: View {
 
     public var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    TextField("Handle or DID", text: $identifier, prompt: Text("alice.bsky.social or did:plc:..."))
-                        .textFieldStyle(.roundedBorder)
-                        .autocorrectionDisabled()
-                        #if os(macOS)
-                        .textContentType(.username)
-                        #endif
+            VStack(alignment: .leading, spacing: 12) {
+                TextField("Handle or DID", text: $identifier, prompt: Text("alice.bsky.social or did:plc:..."))
+                    .textFieldStyle(.roundedBorder)
+                    .autocorrectionDisabled()
+                    #if os(macOS)
+                    .textContentType(.username)
+                    #endif
 
-                    if let errorMessage {
-                        Text(errorMessage)
-                            .foregroundStyle(.red)
-                            .font(.callout)
-                    }
-                } footer: {
-                    Text("Enter a handle (e.g. alice.bsky.social) or a DID (e.g. did:plc:... or did:web:...) to open the public repository.")
-                        .foregroundStyle(.secondary)
-                        .font(.caption)
+                if let errorMessage {
+                    Text(errorMessage)
+                        .foregroundStyle(DriveTheme.destructiveRed)
+                        .font(.callout)
                 }
+
+                Divider()
+
+                Text("Enter a handle (e.g. alice.bsky.social) or a DID (e.g. did:plc:... or did:web:...) to open the public repository.")
+                    .foregroundStyle(.secondary)
+                    .font(.caption)
+
+                Spacer(minLength: 0)
             }
-            .formStyle(.grouped)
+            .padding(20)
             .navigationTitle("Open Public Repository")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

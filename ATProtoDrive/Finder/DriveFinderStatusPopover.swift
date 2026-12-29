@@ -264,9 +264,11 @@ struct DriveFinderStatusPopover: View {
                     .foregroundStyle(.secondary)
 
                 HStack(spacing: 6) {
-                    TextField("40-character recovery code", text: $recoveryCode)
+                    SecureField("40-character recovery code", text: $recoveryCode)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(.caption, design: .monospaced))
+                        .autocorrectionDisabled(true)
+                        .privacySensitive()
                         .disabled(unlocking)
                         .onSubmit {
                             performInlineUnlock()
@@ -294,7 +296,7 @@ struct DriveFinderStatusPopover: View {
                     Spacer()
                     Button("Resolve Changes…") {
                         dismissPopover()
-                        model.dialog = .offline
+                        model.openOfflineConflicts()
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
