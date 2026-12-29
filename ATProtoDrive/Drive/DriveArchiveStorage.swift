@@ -220,10 +220,8 @@ actor DriveBackupShelf {
         if !pruned.isEmpty {
             var history = loadHistory()
             var historyChanged = false
-            for url in pruned {
-                if history.removeValue(forKey: canonicalKey(for: url)) != nil {
-                    historyChanged = true
-                }
+            for url in pruned where history.removeValue(forKey: canonicalKey(for: url)) != nil {
+                historyChanged = true
             }
             if historyChanged {
                 try? saveHistory(history)

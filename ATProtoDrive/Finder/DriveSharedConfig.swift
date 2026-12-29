@@ -141,9 +141,9 @@ struct DriveScheduledBackupConfig: Codable, Equatable, Sendable {
     var retentionLimit: Int = 5
     var targetLibraryIDs: Set<String> = [DriveScheduledBackupConfig.localLibraryID]
     /// Optional custom destination directory path. When `nil`, snapshots are saved on `DriveBackupShelf`.
-    var customDestinationPath: String? = nil
-    var lastRunAt: Date? = nil
-    var lastError: String? = nil
+    var customDestinationPath: String?
+    var lastRunAt: Date?
+    var lastError: String?
 
     init(
         isEnabled: Bool = false,

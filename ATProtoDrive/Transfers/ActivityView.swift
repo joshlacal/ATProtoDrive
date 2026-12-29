@@ -522,7 +522,7 @@ private struct ActivityJobRow: View {
                     }
                 }
                 .padding(.leading, 38)
-            } else if (job.state == .failed || job.state == .interrupted), canOpenSource {
+            } else if job.state == .failed || job.state == .interrupted, canOpenSource {
                 Button("Open Source") {
                     onOpenSource()
                 }
