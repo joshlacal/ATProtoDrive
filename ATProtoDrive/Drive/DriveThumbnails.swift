@@ -1,15 +1,53 @@
+import AVFoundation
+import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
+import QuickLookThumbnailing
 import SwiftUI
 
 /// Bounded, memory-only thumbnails belong to a single Drive window. Scrolling
 /// through a remote directory never fetches the file payloads automatically.
 actor DriveThumbnails {
+    enum FormatKind: Equatable, Sendable {
+        case image
+        case pdf
+        case video
+        case quickLook
+    }
+
     private static let maximumBytes = 16 * 1024 * 1024
+    private static let maximumVideoBytes = 32 * 1024 * 1024
     private static let maximumSide = 320
-    private static let formats: Set<String> = ["avif", "gif", "heic", "heif", "jpeg", "jpg", "png", "tif", "tiff", "webp"]
+    private static let maxConcurrentGenerations = 4
+    private static let maxFailedCacheEntries = 512
+
+    private static let imageFormats: Set<String> = [
+        "avif", "bmp", "gif", "heic", "heif", "icns", "ico",
+        "jp2", "jpeg", "jpg", "png", "tif", "tiff", "webp"
+    ]
+    private static let pdfFormats: Set<String> = ["pdf"]
+    private static let videoFormats: Set<String> = ["m4v", "mov", "mp4"]
+    private static let quickLookFormats: Set<String> = [
+        "docx", "key", "numbers", "pages", "pptx", "rtf", "usdz", "xlsx"
+    ]
+
+    private struct InFlightEntry {
+        let task: Task<CGImage?, Error>
+        var waiterIDs: Set<UUID>
+    }
+
+    private struct Waiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
     private let cache = NSCache<NSString, CGImage>()
+    private var inFlight: [UUID: InFlightEntry] = [:]
+    private var failedVersions: Set<UUID> = []
+    private var activeGenerations = 0
+    private var slotWaiters: [Waiter] = []
+    private var clearGeneration: UInt64 = 0
 
     init() {
         cache.totalCostLimit = 24 * 1024 * 1024
@@ -17,12 +55,39 @@ actor DriveThumbnails {
     }
 
     func clear() {
+        clearGeneration &+= 1
         cache.removeAllObjects()
+        failedVersions.removeAll(keepingCapacity: false)
+        for entry in inFlight.values {
+            entry.task.cancel()
+        }
+        inFlight.removeAll(keepingCapacity: false)
+        let pending = slotWaiters
+        slotWaiters.removeAll(keepingCapacity: false)
+        for waiter in pending {
+            waiter.continuation.resume(throwing: CancellationError())
+        }
     }
 
     func hasCachedImage(for item: DriveItem) -> Bool {
         guard let version = item.current else { return false }
         return cache.object(forKey: version.id.uuidString as NSString) != nil
+    }
+
+    static func formatKind(for fileExtension: String) -> FormatKind? {
+        let normalized = fileExtension.lowercased()
+        if imageFormats.contains(normalized) { return .image }
+        if pdfFormats.contains(normalized) { return .pdf }
+        if videoFormats.contains(normalized) { return .video }
+        if quickLookFormats.contains(normalized) { return .quickLook }
+        return nil
+    }
+
+    static func maximumBytes(for kind: FormatKind) -> Int {
+        switch kind {
+        case .video: maximumVideoBytes
+        case .image, .pdf, .quickLook: maximumBytes
+        }
     }
 
     static func supports(_ item: DriveItem) -> Bool {
@@ -31,7 +96,8 @@ actor DriveThumbnails {
     }
 
     static func supports(version: DriveVersion, fileExtension: String) -> Bool {
-        (1...Int64(maximumBytes)).contains(version.size) && formats.contains(fileExtension.lowercased())
+        guard let kind = formatKind(for: fileExtension) else { return false }
+        return (1...Int64(maximumBytes(for: kind))).contains(version.size)
     }
 
     func image(_ item: DriveItem, from storage: any DriveStorage) async throws -> CGImage? {
@@ -40,24 +106,412 @@ actor DriveThumbnails {
     }
 
     func image(version: DriveVersion, fileExtension: String, from storage: any DriveReadable) async throws -> CGImage? {
-        guard Self.supports(version: version, fileExtension: fileExtension) else { return nil }
+        guard let kind = Self.formatKind(for: fileExtension),
+              (1...Int64(Self.maximumBytes(for: kind))).contains(version.size) else { return nil }
         try Task.checkCancellation()
+
         let key = version.id.uuidString as NSString
         if let hit = cache.object(forKey: key) { return hit }
-        let data = try await DriveFiles.read(version, from: storage, maximum: Self.maximumBytes)
+        if failedVersions.contains(version.id) { return nil }
+
+        let generation = clearGeneration
+        let waiterID = UUID()
+        let task: Task<CGImage?, Error>
+        if var existing = inFlight[version.id] {
+            existing.waiterIDs.insert(waiterID)
+            inFlight[version.id] = existing
+            task = existing.task
+        } else {
+            let normalizedExtension = fileExtension.lowercased()
+            let limit = Self.maximumBytes(for: kind)
+            let created = Task.detached(priority: .utility) { [weak self] () -> CGImage? in
+                guard let self else { return nil }
+                try await self.acquireSlot()
+                defer { Task { await self.releaseSlot() } }
+                try Task.checkCancellation()
+                let data = try await DriveFiles.read(version, from: storage, maximum: limit)
+                try Task.checkCancellation()
+                return try await Self.renderThumbnail(data: data, kind: kind, fileExtension: normalizedExtension)
+            }
+            inFlight[version.id] = InFlightEntry(task: created, waiterIDs: [waiterID])
+            task = created
+        }
+
+        let versionID = version.id
+        let preview: CGImage?
+        do {
+            preview = try await withTaskCancellationHandler {
+                try await task.value
+            } onCancel: {
+                Task { await self.cancelWaiter(for: versionID, waiterID: waiterID) }
+            }
+        } catch is CancellationError {
+            finishWaiter(for: versionID, waiterID: waiterID)
+            throw CancellationError()
+        } catch {
+            finishWaiter(for: versionID, waiterID: waiterID)
+            throw error
+        }
+
+        finishWaiter(for: versionID, waiterID: waiterID)
         try Task.checkCancellation()
+        guard generation == clearGeneration else { return nil }
+
+        if let preview {
+            let cost = max(1, preview.bytesPerRow * preview.height)
+            cache.setObject(preview, forKey: key, cost: cost)
+        } else {
+            recordFailure(for: versionID)
+        }
+        return preview
+    }
+
+    // MARK: - Concurrency & Deduplication Internals
+
+    private func recordFailure(for versionID: UUID) {
+        if failedVersions.count >= Self.maxFailedCacheEntries {
+            failedVersions.removeAll(keepingCapacity: true)
+        }
+        failedVersions.insert(versionID)
+    }
+
+    private func cancelWaiter(for versionID: UUID, waiterID: UUID) {
+        guard var entry = inFlight[versionID], entry.waiterIDs.remove(waiterID) != nil else { return }
+        if entry.waiterIDs.isEmpty {
+            entry.task.cancel()
+            inFlight.removeValue(forKey: versionID)
+        } else {
+            inFlight[versionID] = entry
+        }
+    }
+
+    private func finishWaiter(for versionID: UUID, waiterID: UUID) {
+        guard var entry = inFlight[versionID], entry.waiterIDs.remove(waiterID) != nil else { return }
+        if entry.waiterIDs.isEmpty {
+            inFlight.removeValue(forKey: versionID)
+        } else {
+            inFlight[versionID] = entry
+        }
+    }
+
+    private func acquireSlot() async throws {
+        try Task.checkCancellation()
+        if activeGenerations < Self.maxConcurrentGenerations {
+            activeGenerations += 1
+            return
+        }
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                if activeGenerations < Self.maxConcurrentGenerations {
+                    activeGenerations += 1
+                    continuation.resume()
+                } else {
+                    slotWaiters.append(Waiter(id: waiterID, continuation: continuation))
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelSlotWaiter(id: waiterID) }
+        }
+    }
+
+    private func cancelSlotWaiter(id: UUID) {
+        guard let index = slotWaiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = slotWaiters.remove(at: index)
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    private func releaseSlot() {
+        while !slotWaiters.isEmpty {
+            let next = slotWaiters.removeFirst()
+            next.continuation.resume()
+            return
+        }
+        activeGenerations = max(0, activeGenerations - 1)
+    }
+
+    // MARK: - Off-Main-Thread Multi-Format Renderers
+
+    private nonisolated static func renderThumbnail(
+        data: Data,
+        kind: FormatKind,
+        fileExtension: String
+    ) async throws -> CGImage? {
+        try Task.checkCancellation()
+        switch kind {
+        case .image:
+            return renderImageThumbnail(data: data)
+        case .pdf:
+            return renderPDFThumbnail(data: data)
+        case .video:
+            return try await renderVideoThumbnail(data: data, fileExtension: fileExtension)
+        case .quickLook:
+            return try await renderQuickLookThumbnail(data: data, fileExtension: fileExtension)
+        }
+    }
+
+    nonisolated static func renderImageThumbnail(data: Data, maxPixelSize: Int = maximumSide) -> CGImage? {
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard let source = CGImageSourceCreateWithData(data as CFData, options) else { return nil }
         let parameters = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceThumbnailMaxPixelSize: Self.maximumSide,
-            kCGImageSourceCreateThumbnailWithTransform: true
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true
         ] as [CFString: Any] as CFDictionary
         guard let preview = CGImageSourceCreateThumbnailAtIndex(source, 0, parameters),
-              max(preview.width, preview.height) <= Self.maximumSide else { return nil }
-        try Task.checkCancellation()
-        cache.setObject(preview, forKey: key, cost: preview.bytesPerRow * preview.height)
+              max(preview.width, preview.height) <= maxPixelSize else { return nil }
         return preview
+    }
+
+    nonisolated static func renderPDFThumbnail(data: Data, maxPixelSize: Int = maximumSide) -> CGImage? {
+        guard let provider = CGDataProvider(data: data as CFData),
+              let document = CGPDFDocument(provider),
+              !document.isEncrypted || document.isUnlocked,
+              let page = document.page(at: 1) else { return nil }
+
+        let cropBox = page.getBoxRect(.cropBox)
+        guard cropBox.width > 0, cropBox.height > 0 else { return nil }
+
+        let rotation = abs(page.rotationAngle) % 180
+        let orientedSize = rotation == 90
+            ? CGSize(width: cropBox.height, height: cropBox.width)
+            : cropBox.size
+
+        let scale = min(CGFloat(maxPixelSize) / orientedSize.width, CGFloat(maxPixelSize) / orientedSize.height)
+        let targetWidth = max(1, min(maxPixelSize, Int((orientedSize.width * scale).rounded())))
+        let targetHeight = max(1, min(maxPixelSize, Int((orientedSize.height * scale).rounded())))
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: targetWidth,
+            height: targetHeight,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+
+        let bounds = CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight)
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(bounds)
+        context.interpolationQuality = .high
+        context.saveGState()
+        let transform = page.getDrawingTransform(.cropBox, rect: bounds, rotate: 0, preserveAspectRatio: true)
+        context.concatenate(transform)
+        context.drawPDFPage(page)
+        context.restoreGState()
+
+        return context.makeImage()
+    }
+
+    private nonisolated static func renderVideoThumbnail(data: Data, fileExtension: String) async throws -> CGImage? {
+        let tempDir = try makeEphemeralTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("frame.\(fileExtension)")
+        try data.write(to: fileURL, options: .atomic)
+        try Task.checkCancellation()
+
+        let asset = AVURLAsset(url: fileURL)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maximumSide, height: maximumSide)
+        generator.requestedTimeToleranceBefore = .positiveInfinity
+        generator.requestedTimeToleranceAfter = .positiveInfinity
+
+        let preferredTimes = [CMTime(seconds: 0.25, preferredTimescale: 600), .zero]
+        for time in preferredTimes {
+            try Task.checkCancellation()
+            do {
+                let result = try await generator.image(at: time)
+                try Task.checkCancellation()
+                return downscaleIfNeeded(result.image, maxPixelSize: maximumSide)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+            }
+        }
+        try Task.checkCancellation()
+        return nil
+    }
+
+    /// Lock-guarded coordinator bridging `QLThumbnailGenerator`'s completion callback
+    /// to cooperative Swift Task cancellation and a hard timeout so stalled QuickLook
+    /// requests can never pin thumbnail generation slots or ephemeral temp directories.
+    private final class QuickLookRequestState: @unchecked Sendable {
+        // SAFETY: All mutable state (`completed`, `cancelled`, `continuation`, `timeoutTask`)
+        // is accessed strictly under `lock`. `QLThumbnailGenerator.shared.cancel(_:)` is
+        // thread-safe per Apple's QuickLookThumbnailing documentation.
+        private let lock = NSLock()
+        private let request: QLThumbnailGenerator.Request
+        private var completed = false
+        private var cancelled = false
+        private var continuation: CheckedContinuation<CGImage?, Error>?
+        private var timeoutTask: Task<Void, Never>?
+
+        init(request: QLThumbnailGenerator.Request) {
+            self.request = request
+        }
+
+        func register(
+            continuation: CheckedContinuation<CGImage?, Error>,
+            timeoutTask: Task<Void, Never>
+        ) -> Bool {
+            let alreadyCancelled: Bool
+            lock.lock()
+            if cancelled || completed {
+                alreadyCancelled = true
+                completed = true
+            } else {
+                alreadyCancelled = false
+                self.continuation = continuation
+                self.timeoutTask = timeoutTask
+            }
+            lock.unlock()
+
+            if alreadyCancelled {
+                timeoutTask.cancel()
+                QLThumbnailGenerator.shared.cancel(request)
+                continuation.resume(throwing: CancellationError())
+                return false
+            }
+            return true
+        }
+
+        func complete(with result: Result<CGImage?, Error>) {
+            let pending: CheckedContinuation<CGImage?, Error>?
+            let timer: Task<Void, Never>?
+            lock.lock()
+            if completed {
+                pending = nil
+                timer = nil
+            } else {
+                completed = true
+                pending = continuation
+                continuation = nil
+                timer = timeoutTask
+                timeoutTask = nil
+            }
+            lock.unlock()
+
+            timer?.cancel()
+            if let pending {
+                pending.resume(with: result)
+            }
+        }
+
+        func cancel(throwing error: Error?) {
+            let pending: CheckedContinuation<CGImage?, Error>?
+            let timer: Task<Void, Never>?
+            lock.lock()
+            cancelled = true
+            if completed {
+                pending = nil
+                timer = nil
+            } else {
+                completed = true
+                pending = continuation
+                continuation = nil
+                timer = timeoutTask
+                timeoutTask = nil
+            }
+            lock.unlock()
+
+            timer?.cancel()
+            QLThumbnailGenerator.shared.cancel(request)
+            if let pending {
+                if let error {
+                    pending.resume(throwing: error)
+                } else {
+                    pending.resume(returning: nil)
+                }
+            }
+        }
+    }
+
+    private nonisolated static func renderQuickLookThumbnail(data: Data, fileExtension: String) async throws -> CGImage? {
+        let tempDir = try makeEphemeralTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("thumb.\(fileExtension)")
+        try data.write(to: fileURL, options: .atomic)
+        try Task.checkCancellation()
+
+        let request = QLThumbnailGenerator.Request(
+            fileAt: fileURL,
+            size: CGSize(width: maximumSide, height: maximumSide),
+            scale: 1.0,
+            representationTypes: .thumbnail
+        )
+        let state = QuickLookRequestState(request: request)
+
+        let rawImage: CGImage? = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let timeoutTask = Task.detached(priority: .utility) {
+                    do {
+                        try await Task.sleep(for: .seconds(5))
+                    } catch {
+                        return
+                    }
+                    state.cancel(throwing: nil)
+                }
+                guard state.register(continuation: continuation, timeoutTask: timeoutTask) else { return }
+                QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { representation, error in
+                    if let cgImage = representation?.cgImage {
+                        state.complete(with: .success(cgImage))
+                    } else if let error {
+                        state.complete(with: .failure(error))
+                    } else {
+                        state.complete(with: .success(nil))
+                    }
+                }
+            }
+        } onCancel: {
+            state.cancel(throwing: CancellationError())
+        }
+
+        try Task.checkCancellation()
+        guard let rawImage else { return nil }
+        return downscaleIfNeeded(rawImage, maxPixelSize: maximumSide)
+    }
+
+    private nonisolated static func makeEphemeralTempDirectory() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ATD-thumb-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        return dir
+    }
+
+    private nonisolated static func downscaleIfNeeded(_ image: CGImage, maxPixelSize: Int) -> CGImage? {
+        let longest = max(image.width, image.height)
+        guard longest > maxPixelSize else { return image }
+        let ratio = CGFloat(maxPixelSize) / CGFloat(longest)
+        let width = max(1, Int((CGFloat(image.width) * ratio).rounded()))
+        let height = max(1, Int((CGFloat(image.height) * ratio).rounded()))
+        let colorSpace = image.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let context = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage()
     }
 }
 
@@ -66,24 +520,48 @@ struct DriveThumbnail: View {
     let item: DriveItem
     let size: CGFloat
     @State private var rendered: CGImage?
+    @State private var renderedVersionID: UUID?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
         let available = model.account == nil || model.offlineStatus != nil
         let version = available && DriveThumbnails.supports(item) ? item.current : nil
+        let isMatchingThumbnail = rendered != nil && version != nil && renderedVersionID == version?.id
+        let cornerRadius = max(4, min(DriveTheme.Radius.control, size * 0.08))
+
         Group {
-            if let rendered, version != nil {
+            if let rendered, isMatchingThumbnail {
                 Image(decorative: rendered, scale: 2)
-                    .resizable().scaledToFit()
+                    .resizable()
+                    .scaledToFit()
+                    .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: cornerRadius)
+                            .strokeBorder(DriveTheme.hairlineColor(contrast: contrast), lineWidth: 1)
+                    )
                     .frame(maxWidth: size * 1.65, maxHeight: size * 1.24)
                     .accessibilityLabel(item.typeLabel)
-            } else { DriveIcon(item: item, size: size) }
+                    .transition(reduceMotion ? .identity : .opacity)
+            } else {
+                DriveIcon(item: item, size: size)
+            }
         }
+        .animation(DriveTheme.Motion.quick(reduceMotion: reduceMotion), value: renderedVersionID)
         .task(id: version) {
-            rendered = nil
-            guard version != nil else { return }
+            guard let version else {
+                rendered = nil
+                renderedVersionID = nil
+                return
+            }
+            if renderedVersionID != version.id {
+                rendered = nil
+                renderedVersionID = nil
+            }
             let thumbnail = try? await model.thumbnails.image(item, from: model.storage)
             guard !Task.isCancelled else { return }
             rendered = thumbnail
+            renderedVersionID = thumbnail == nil ? nil : version.id
         }
     }
 }

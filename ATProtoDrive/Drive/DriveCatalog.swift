@@ -1176,4 +1176,3 @@ struct DriveCatalogDelta: Equatable, Sendable {
         return true
     }
 }
-
