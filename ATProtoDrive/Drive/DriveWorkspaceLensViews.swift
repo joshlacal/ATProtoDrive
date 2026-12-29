@@ -39,13 +39,15 @@ struct DriveWorkspaceLensHeaderBar: View {
                 lensTabButton(title: "Offline Sync", isSelected: activeLens == .offlineSync) {
                     model.openLens(.offlineSync)
                 }
+            }
+            if model.supportsVaultLens {
                 lensTabButton(title: "Labyrinth Vault", isSelected: activeLens == .vault) {
                     model.openLens(.vault)
                 }
-                if model.rolledBack {
-                    lensTabButton(title: "Server Repair", isSelected: false, tint: DriveTheme.conflictAmber) {
-                        model.openServerRollbackRepair()
-                    }
+            }
+            if model.supportsSyncAndVaultLenses && model.rolledBack {
+                lensTabButton(title: "Server Repair", isSelected: false, tint: DriveTheme.conflictAmber) {
+                    model.openServerRollbackRepair()
                 }
             }
             lensTabButton(title: "Storage", isSelected: activeLens == .storage) {
@@ -956,14 +958,14 @@ private struct LabyrinthVaultInlineContent: View {
         let revealButton = Button {
             Task {
                 do {
-                    model.problem = nil
+                    model.clearError(for: .workspace)
                     revealedCode = try await model.storedRecoveryCode()
                     showingVerify = false
                     confirmingLock = false
                     verifyCode.clear()
                     verificationStatus = nil
                 } catch {
-                    model.problem = DriveBrowser.describe(error)
+                    model.recordError(DriveBrowser.describe(error), in: .workspace)
                 }
             }
         } label: {
@@ -1190,7 +1192,7 @@ private struct LabyrinthVaultInlineContent: View {
                     guard let parsed = LabyrinthRecoveryCode.parse(raw),
                           let challenge = LabyrinthRecoveryVerificationChallenge(code: parsed)
                     else {
-                        model.problem = DriveBrowser.describe(DriveError.invalidCode)
+                        model.recordError(DriveBrowser.describe(DriveError.invalidCode), in: .workspace)
                         return
                     }
                     pendingCode = parsed
@@ -1199,7 +1201,7 @@ private struct LabyrinthVaultInlineContent: View {
                     pendingSecondAnswer = ""
                     pendingHasRecordedCard = false
                 } catch {
-                    model.problem = DriveBrowser.describe(error)
+                    model.recordError(DriveBrowser.describe(error), in: .workspace)
                 }
             }
             .buttonStyle(.borderedProminent)
@@ -1225,7 +1227,7 @@ private struct LabyrinthVaultInlineContent: View {
             hasStoredKeychainCode = try await model.storedRecoveryCode() != nil
         } catch {
             hasStoredKeychainCode = false
-            model.problem = DriveBrowser.describe(error)
+            model.recordError(DriveBrowser.describe(error), in: .workspace)
         }
     }
 

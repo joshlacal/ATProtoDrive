@@ -310,7 +310,7 @@ struct DriveOfflineSheet: View {
                 .font(.callout)
                 .foregroundStyle(DriveTheme.destructiveRed)
         }
-        if let problem = model.problem {
+        if let problem = model.sheetProblem {
             Text(problem)
                 .font(.callout)
                 .foregroundStyle(DriveTheme.destructiveRed)
