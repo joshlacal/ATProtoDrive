@@ -370,7 +370,7 @@ struct DriveV3StorageTests {
     @Test func siblingStorageInstancesImmediatelyRevokeKeysPartsAndMetadataOnLock() async throws {
         defer { files.cleanUp() }
         let (storageA, empty) = try await created()
-        let fileURL = try make("Secret.bin", Self.bytes(393_216, seed: 7))
+        let fileURL = try make("Secret.bin", Self.bytes(DriveFormat.blockSize + 1_024, seed: 7))
         let imported = try await DriveFiles.importItems([fileURL], into: nil, catalog: empty, storage: storageA)
 
         // Sibling instance B shares the same Mac Keychain and SpaceVaultLockRegistry.
@@ -474,6 +474,162 @@ struct DriveV3StorageTests {
         }
         #expect(registry.registeredCacheCount(for: spaceURI) == 0)
     }
+
+    @Test func lockRegistryLockAllAndLockSpaceAliasAdvanceEpochsForAllRegisteredSpaces() async throws {
+        defer { files.cleanUp() }
+        let registry = SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        let spaceA = "at:space/did:plc:lockalla-\(UUID().uuidString.lowercased())/blue.catbird.drive.library/main"
+        let spaceB = "at:space/did:plc:lockallb-\(UUID().uuidString.lowercased())/blue.catbird.drive.library/main"
+
+        let storeA = DriveV3Store(space: spaceA, host: host, vaultStore: desk.mac.vaults, marks: desk.mac.marks, lockRegistry: registry)
+        let storeB = DriveV3Store(space: spaceB, host: host, vaultStore: desk.mac.vaults, marks: desk.mac.marks, lockRegistry: registry)
+        #expect(await storeA.space == spaceA)
+        #expect(await storeB.space == spaceB)
+        #expect(registry.registeredSpaceURIs().isSuperset(of: [spaceA, spaceB]))
+
+        let epochA = registry.lock(spaceURI: spaceA)
+        #expect(epochA == 1)
+        #expect(registry.currentEpoch(for: spaceA) == 1)
+        #expect(registry.currentEpoch(for: spaceB) == 0)
+
+        registry.lockAll()
+        #expect(registry.currentEpoch(for: spaceA) == 2)
+        #expect(registry.currentEpoch(for: spaceB) == 1)
+    }
+
+    @Test func spaceDriveStorageMapsQuotaPermissionPayloadErrorsAndServerMessages() throws {
+        let quotaErr = ATProtoXRPCError(error: "AccountBlobQuotaExceeded", message: "Quota exceeded", statusCode: 400)
+        #expect(quotaErr.serverMessage == "Quota exceeded")
+        #expect(SpaceDriveStorage.mapCreateRecordError(quotaErr) as? DriveError == .storageFull)
+
+        let forbiddenErr = ATProtoXRPCError(error: "Forbidden", message: "Missing upload scope", statusCode: 403)
+        #expect(SpaceDriveStorage.mapCreateRecordError(forbiddenErr) as? DriveError == .uploadPermissionMissing)
+
+        let payloadErr = ATProtoXRPCError(error: "PayloadTooLarge", message: "Too big", statusCode: 413)
+        #expect(SpaceDriveStorage.mapCreateRecordError(payloadErr) as? DriveError == .tooLarge)
+
+        let blobTooLarge = ATProtoXRPCError(error: "BlobTooLarge", message: "Exceeds limit", statusCode: 400)
+        #expect(SpaceDriveStorage.mapCreateRecordError(blobTooLarge) as? DriveError == .tooLarge)
+
+        #expect(throws: DriveError.tooLarge) {
+            _ = try SpaceDriveStorage.unwrapCreateRecordResponse(status: 413, output: nil)
+        }
+        #expect(throws: DriveError.uploadPermissionMissing) {
+            _ = try SpaceDriveStorage.unwrapCreateRecordResponse(status: 403, output: nil)
+        }
+        #expect(throws: DriveError.invalidData) {
+            _ = try SpaceDriveStorage.unwrapCreateRecordResponse(status: 200, output: nil)
+        }
+    }
+
+    @Test func evictedInFlightPartDownloadIsStillCancelledOnVaultLock() async throws {
+        defer { files.cleanUp() }
+        let registry = SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        let gate = DriveV3DownloadGate()
+        let gatedHost = DriveV3GatedDownloadHost(inner: host, gate: gate)
+        let store = DriveV3Store(
+            space: DriveV3Mac.space,
+            host: gatedHost,
+            vaultStore: desk.mac.vaults,
+            marks: desk.mac.marks,
+            busyWaits: [.milliseconds(1)],
+            lockRegistry: registry
+        )
+
+        // Start 5 concurrent part downloads (> maximumOpenedParts == 4) so part 0 is evicted while still in-flight.
+        let parts: [DriveV3Content.Part] = (0..<5).map { idx in
+            let cid = CID.fromBlob(Data(repeating: UInt8(idx + 1), count: 32))
+            let blob = Blob(ref: ATProtoLink(cid: cid), mimeType: "application/octet-stream", size: 32)
+            return DriveV3Content.Part(key: Data(repeating: UInt8(idx + 10), count: 32), blocks: 1, blob: blob)
+        }
+        let evictedCID = try #require(parts[0].blob.ref?.cid.string)
+
+        let evictedTask = Task {
+            try await store.opened(parts[0])
+        }
+        await gate.waitUntilStartedCount(1)
+
+        let otherTasks = parts.dropFirst().map { part in
+            Task { try await store.opened(part) }
+        }
+        await gate.waitUntilStartedCount(parts.count)
+
+        // Evicted part 0 is no longer in `openedParts`, yet lockSpace must still cancel its in-flight download.
+        registry.lockSpace(DriveV3Mac.space)
+
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await evictedTask.value
+        }
+        for task in otherTasks {
+            await #expect(throws: DriveError.vaultLocked) {
+                _ = try await task.value
+            }
+        }
+        let cancelled = await gate.cancelledCIDs
+        #expect(cancelled.contains(evictedCID))
+    }
+
+    @Test func concurrentLockDuringCommitDoesNotRepopulateStateOrRewriteKnownFile() async throws {
+        defer { files.cleanUp() }
+        let (storage, empty) = try await created()
+        var draft = empty
+        _ = try draft.createFolder(named: "TopSecretFolder", parent: nil)
+
+        await host.beforeNextApply {
+            try await storage.lockLocally()
+        }
+
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.save(draft, replacing: empty)
+        }
+        #expect(!(await storage.hasCachedStateForTesting))
+        #expect(await storage.cachedVersionCountForTesting == 0)
+        #expect(!FileManager.default.fileExists(atPath: desk.stateFile.path))
+
+        // Direct remember with stale epochs must also refuse to cache state or rewrite `known`.
+        let staleState = DriveV3State(sequence: 99, rev: nil, entries: [:], hashes: [:])
+        await storage.remember(staleState, localEpoch: 0, registryEpoch: 0)
+        #expect(!(await storage.hasCachedStateForTesting))
+        #expect(!FileManager.default.fileExists(atPath: desk.stateFile.path))
+    }
+
+    @Test func concurrentLockDuringCleanUpDoesNotRepopulateStateOrRewriteKnownFile() async throws {
+        defer { files.cleanUp() }
+        let (_, _) = try await created()
+        let registry = SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
+        let lockHook = DriveV3CleanUpLockHook()
+        let gatedHost = DriveV3GatedListHost(inner: host, lockHook: lockHook)
+        let store = DriveV3Store(
+            space: DriveV3Mac.space,
+            host: gatedHost,
+            vaultStore: desk.mac.vaults,
+            marks: desk.mac.marks,
+            busyWaits: [.milliseconds(1)],
+            lockRegistry: registry
+        )
+        let storage = try DriveV3Storage(
+            store: store,
+            vaultStore: desk.mac.vaults,
+            journal: DriveV3Journal(file: desk.journalFile),
+            known: DriveV3StateFile(url: desk.stateFile, space: DriveV3Mac.space),
+            lockRegistry: registry
+        )
+        _ = try await storage.load()
+        #expect(await storage.hasCachedStateForTesting)
+        #expect(FileManager.default.fileExists(atPath: desk.stateFile.path))
+
+        await lockHook.setAction {
+            try await storage.lockLocally()
+        }
+
+        let seenFile = desk.folder.appending(path: "unused-seen.json")
+        await #expect(throws: DriveError.vaultLocked) {
+            _ = try await storage.cleanUp(seen: seenFile, now: Date())
+        }
+        #expect(!(await storage.hasCachedStateForTesting))
+        #expect(await storage.cachedVersionCountForTesting == 0)
+        #expect(!FileManager.default.fileExists(atPath: desk.stateFile.path))
+    }
 }
 
 private actor DriveV3VaultReadGate {
@@ -519,14 +675,14 @@ private struct DriveV3GatedVaultHost: DriveV3Host {
     let gate: DriveV3VaultReadGate
 
     func checkPolicy() async throws { try await inner.checkPolicy() }
-    func list(_ kind: DriveV3Kind, values: Bool) async throws -> [DriveV3Listed] { try await inner.list(kind, values: values) }
+    func list(_ kind: DriveV3Kind, values: Bool) async throws -> [DriveV3Listed] { await inner.list(kind, values: values) }
     func read(_ kind: DriveV3Kind, key: String) async throws -> ATProtocolUnknown? {
         if kind == .vault && key == DriveV3Vault.recordKey {
             await gate.enterAndWait()
         }
         return try await inner.read(kind, key: key)
     }
-    func changes(since rev: String) async throws -> Set<String>? { try await inner.changes(since: rev) }
+    func changes(since rev: String) async throws -> Set<String>? { await inner.changes(since: rev) }
     func latestRev() async throws -> String? { try await inner.latestRev() }
     func apply(_ writes: [DriveV3Write]) async throws { try await inner.apply(writes) }
     func upload(_ bytes: Data) async throws -> Blob { try await inner.upload(bytes) }
@@ -539,4 +695,93 @@ actor DriveV3Count {
         count += 1
         return count
     }
+}
+
+private actor DriveV3DownloadGate {
+    private var started: Set<String> = []
+    private(set) var cancelledCIDs: Set<String> = []
+    private var waiters: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+
+    func markStarted(_ cid: String) {
+        started.insert(cid)
+        var remaining: [(target: Int, continuation: CheckedContinuation<Void, Never>)] = []
+        for waiter in waiters {
+            if started.count >= waiter.target {
+                waiter.continuation.resume()
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        waiters = remaining
+    }
+
+    func markCancelled(_ cid: String) {
+        cancelledCIDs.insert(cid)
+    }
+
+    func waitUntilStartedCount(_ target: Int) async {
+        if started.count >= target { return }
+        await withCheckedContinuation { continuation in
+            if started.count >= target {
+                continuation.resume()
+            } else {
+                waiters.append((target: target, continuation: continuation))
+            }
+        }
+    }
+}
+
+private struct DriveV3GatedDownloadHost: DriveV3Host {
+    let inner: DriveV3FakeHost
+    let gate: DriveV3DownloadGate
+
+    func checkPolicy() async throws { try await inner.checkPolicy() }
+    func list(_ kind: DriveV3Kind, values: Bool) async throws -> [DriveV3Listed] { await inner.list(kind, values: values) }
+    func read(_ kind: DriveV3Kind, key: String) async throws -> ATProtocolUnknown? { try await inner.read(kind, key: key) }
+    func changes(since rev: String) async throws -> Set<String>? { await inner.changes(since: rev) }
+    func latestRev() async throws -> String? { try await inner.latestRev() }
+    func apply(_ writes: [DriveV3Write]) async throws { try await inner.apply(writes) }
+    func upload(_ bytes: Data) async throws -> Blob { try await inner.upload(bytes) }
+    func download(_ cid: String) async throws -> Data {
+        await gate.markStarted(cid)
+        do {
+            try await Task.sleep(for: .seconds(30))
+        } catch is CancellationError {
+            await gate.markCancelled(cid)
+            throw CancellationError()
+        }
+        return try await inner.download(cid)
+    }
+}
+
+private actor DriveV3CleanUpLockHook {
+    private var action: (@Sendable () async throws -> Void)?
+
+    func setAction(_ action: (@Sendable () async throws -> Void)?) {
+        self.action = action
+    }
+
+    func takeAction() -> (@Sendable () async throws -> Void)? {
+        defer { action = nil }
+        return action
+    }
+}
+
+private struct DriveV3GatedListHost: DriveV3Host {
+    let inner: DriveV3FakeHost
+    let lockHook: DriveV3CleanUpLockHook
+
+    func checkPolicy() async throws { try await inner.checkPolicy() }
+    func list(_ kind: DriveV3Kind, values: Bool) async throws -> [DriveV3Listed] {
+        if kind == .content && !values, let action = await lockHook.takeAction() {
+            try await action()
+        }
+        return await inner.list(kind, values: values)
+    }
+    func read(_ kind: DriveV3Kind, key: String) async throws -> ATProtocolUnknown? { try await inner.read(kind, key: key) }
+    func changes(since rev: String) async throws -> Set<String>? { await inner.changes(since: rev) }
+    func latestRev() async throws -> String? { try await inner.latestRev() }
+    func apply(_ writes: [DriveV3Write]) async throws { try await inner.apply(writes) }
+    func upload(_ bytes: Data) async throws -> Blob { try await inner.upload(bytes) }
+    func download(_ cid: String) async throws -> Data { try await inner.download(cid) }
 }

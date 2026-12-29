@@ -11,6 +11,46 @@ struct TeamDriveMetadata: Codable, Hashable, Identifiable, Sendable {
     let roleGrants: [SpaceGroupRoleGrant]
     let publicRead: Bool
     let unlisted: Bool
+    let canWrite: Bool
+
+    init(
+        spaceURI: String,
+        groupDID: String,
+        groupHandle: String?,
+        groupDisplayName: String,
+        driveName: String,
+        roleGrants: [SpaceGroupRoleGrant],
+        publicRead: Bool,
+        unlisted: Bool,
+        canWrite: Bool = false
+    ) {
+        self.spaceURI = spaceURI
+        self.groupDID = groupDID
+        self.groupHandle = groupHandle
+        self.groupDisplayName = groupDisplayName
+        self.driveName = driveName
+        self.roleGrants = roleGrants
+        self.publicRead = publicRead
+        self.unlisted = unlisted
+        self.canWrite = canWrite
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case spaceURI, groupDID, groupHandle, groupDisplayName, driveName, roleGrants, publicRead, unlisted, canWrite
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.spaceURI = try container.decode(String.self, forKey: .spaceURI)
+        self.groupDID = try container.decode(String.self, forKey: .groupDID)
+        self.groupHandle = try container.decodeIfPresent(String.self, forKey: .groupHandle)
+        self.groupDisplayName = try container.decode(String.self, forKey: .groupDisplayName)
+        self.driveName = try container.decode(String.self, forKey: .driveName)
+        self.roleGrants = try container.decode([SpaceGroupRoleGrant].self, forKey: .roleGrants)
+        self.publicRead = try container.decode(Bool.self, forKey: .publicRead)
+        self.unlisted = try container.decode(Bool.self, forKey: .unlisted)
+        self.canWrite = try container.decodeIfPresent(Bool.self, forKey: .canWrite) ?? false
+    }
 
     var id: String { spaceURI }
 

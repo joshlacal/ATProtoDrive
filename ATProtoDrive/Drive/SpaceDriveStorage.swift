@@ -138,6 +138,20 @@ final class SpaceVaultLockRegistry: @unchecked Sendable {
         return newEpoch
     }
 
+    /// Convenience alias for `lockSpace(_:invalidateDescriptors:)`.
+    @discardableResult
+    func lock(spaceURI: String, invalidateDescriptors: Bool = false) -> UInt64 {
+        lockSpace(spaceURI, invalidateDescriptors: invalidateDescriptors)
+    }
+
+    /// Locks every currently registered Space URI (used on full sign-out / last-account removal).
+    func lockAll(invalidateDescriptors: Bool = true) {
+        let uris = registeredSpaceURIs()
+        for uri in uris {
+            lockSpace(uri, invalidateDescriptors: invalidateDescriptors)
+        }
+    }
+
     /// Prunes deallocated weak references and returns the count of live participants for `spaceURI`.
     func registeredCacheCount(for spaceURI: String) -> Int {
         guard !spaceURI.isEmpty else { return 0 }
@@ -1403,7 +1417,12 @@ extension SpaceDriveStorage {
             guard access != .reader else { throw DriveError.readOnly }
             let input = try ComAtprotoSpaceCreateRecord.Input(space: ref, repo: did, collection: NSID(nsidString: collection),
                                                               rkey: RecordKey(keyString: key), validate: false, record: record)
-            let stored = try await create(input)
+            let stored: ComAtprotoSpaceCreateRecord.Output
+            do {
+                stored = try await create(input)
+            } catch {
+                throw Self.mapCreateRecordError(error)
+            }
             let expected = try ref.recordURI(authorDID: ref.spaceDID, collection: collection, recordKey: key)
             guard stored.uri == expected else { throw DriveError.invalidData }
         }
@@ -1533,9 +1552,12 @@ extension SpaceDriveStorage {
             },
             create: { input in
                 try await checkAccount()
-                let (status, output) = try await client.com.atproto.space.createRecord(input: input)
-                guard (200...299).contains(status), let output else { throw DriveError.invalidData }
-                return output
+                do {
+                    let (status, output) = try await client.com.atproto.space.createRecord(input: input)
+                    return try Self.unwrapCreateRecordResponse(status: status, output: output)
+                } catch {
+                    throw Self.mapCreateRecordError(error)
+                }
             },
             getLatestCommit: { input in
                 try await checkAccount()
@@ -1572,6 +1594,44 @@ extension SpaceDriveStorage {
             cursor = next
         } while cursor != nil
         return latest
+    }
+
+    static func mapCreateRecordError(_ error: any Error) -> Error {
+        if let serverError = error as? any DriveV3ServerError {
+            if serverError.name == "AccountBlobQuotaExceeded" {
+                return DriveError.storageFull
+            }
+            if serverError.statusCode == 403 {
+                return DriveError.uploadPermissionMissing
+            }
+            if serverError.statusCode == 413 || serverError.name == "BlobTooLarge" {
+                return DriveError.tooLarge
+            }
+        }
+        return error
+    }
+
+    static func unwrapCreateRecordResponse(
+        status: Int,
+        output: ComAtprotoSpaceCreateRecord.Output?
+    ) throws -> ComAtprotoSpaceCreateRecord.Output {
+        if status == 413 {
+            throw DriveError.tooLarge
+        }
+        if status == 403 {
+            throw DriveError.uploadPermissionMissing
+        }
+        guard (200...299).contains(status) else {
+            throw ATProtoXRPCError(
+                error: "CreateRecordFailed",
+                message: "HTTP \(status)",
+                statusCode: status
+            )
+        }
+        guard let output else {
+            throw DriveError.invalidData
+        }
+        return output
     }
 }
 

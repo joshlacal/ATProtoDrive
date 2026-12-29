@@ -81,7 +81,7 @@ private final class ActivePartTasksBox: @unchecked Sendable {
 
     func remove(_ id: UUID) {
         lock.withLock {
-            tasks.removeValue(forKey: id)
+            _ = tasks.removeValue(forKey: id)
         }
     }
 
@@ -131,9 +131,14 @@ actor DriveV3Store: SpaceVaultLockParticipant {
     /// Recently opened parts, oldest first. Neighboring blocks share one download.
     private var openedParts: [OpenedPartEntry] = []
 
-    init(space: String, host: any DriveV3Host, vaultStore: any DriveVaultKeyStore, marks: any DriveV3MarkStore,
-         busyWaits: [Duration] = [.seconds(1), .seconds(2), .seconds(4)],
-         lockRegistry: SpaceVaultLockRegistry = .shared) {
+    init(
+        space: String,
+        host: any DriveV3Host,
+        vaultStore: any DriveVaultKeyStore,
+        marks: any DriveV3MarkStore,
+        busyWaits: [Duration] = [.seconds(1), .seconds(2), .seconds(4)],
+        lockRegistry: SpaceVaultLockRegistry = .shared
+    ) {
         self.busyWaits = busyWaits
         self.space = space
         self.host = host
@@ -227,11 +232,13 @@ actor DriveV3Store: SpaceVaultLockParticipant {
         localEpoch: UInt64? = nil,
         registryEpoch: UInt64? = nil
     ) throws {
-        let resolvedLocal = localEpoch ?? unlockedEpoch.current()
-        let resolvedRegistry = registryEpoch ?? lockRegistry.currentEpoch(for: space)
+        let currentLocal = unlockedEpoch.current()
+        let currentRegistry = lockRegistry.currentEpoch(for: space)
+        if let localEpoch, localEpoch != currentLocal { throw DriveError.vaultLocked }
+        if let registryEpoch, registryEpoch != currentRegistry { throw DriveError.vaultLocked }
         try vaultStore.setRecoveryCode(code, for: space)
         try vaultStore.setVaultState(.encrypted, for: space)
-        unlocked = UnlockedKeys(keys: keys, localEpoch: resolvedLocal, registryEpoch: resolvedRegistry)
+        unlocked = UnlockedKeys(keys: keys, localEpoch: currentLocal, registryEpoch: currentRegistry)
     }
 
     private func findVault() async throws -> DriveV3Vault? {
@@ -269,6 +276,14 @@ actor DriveV3Store: SpaceVaultLockParticipant {
             return plain
         }
         let taskID = activePartsBox.register(bytes)
+        defer {
+            activePartsBox.remove(taskID)
+        }
+        guard unlockedEpoch.current() == startLocalEpoch,
+              lockRegistry.currentEpoch(for: space) == startRegistryEpoch else {
+            bytes.cancel()
+            throw DriveError.vaultLocked
+        }
         openedParts.append(
             OpenedPartEntry(
                 cid: cid,
@@ -279,12 +294,10 @@ actor DriveV3Store: SpaceVaultLockParticipant {
             )
         )
         if openedParts.count > Self.maximumOpenedParts {
-            let evicted = openedParts.removeFirst()
-            activePartsBox.remove(evicted.taskID)
+            openedParts.removeFirst()
         }
         do {
             let plain = try await bytes.value
-            activePartsBox.remove(taskID)
             guard unlockedEpoch.current() == startLocalEpoch,
                   lockRegistry.currentEpoch(for: space) == startRegistryEpoch else {
                 openedParts.removeAll { $0.taskID == taskID }
@@ -292,7 +305,6 @@ actor DriveV3Store: SpaceVaultLockParticipant {
             }
             return plain
         } catch {
-            activePartsBox.remove(taskID)
             openedParts.removeAll { $0.taskID == taskID }
             if unlockedEpoch.current() != startLocalEpoch || lockRegistry.currentEpoch(for: space) != startRegistryEpoch {
                 throw DriveError.vaultLocked
@@ -310,6 +322,8 @@ actor DriveV3Store: SpaceVaultLockParticipant {
 
     /// Writes the vault and an empty first head together, so a half-made drive can't exist.
     func create(recoveryCode: String) async throws -> DriveV3State {
+        let localEpoch = unlockedEpoch.current()
+        let registryEpoch = lockRegistry.currentEpoch(for: space)
         guard try marks.mark(for: space) == nil, try vaultStore.vaultState(for: space) != .encrypted else {
             throw DriveError.conflict
         }
@@ -319,7 +333,7 @@ actor DriveV3Store: SpaceVaultLockParticipant {
             guard let keys = try? existing.open(space: space, recoveryCode: recoveryCode) else {
                 throw DriveError.conflict
             }
-            try remember(keys, code: recoveryCode)
+            try remember(keys, code: recoveryCode, localEpoch: localEpoch, registryEpoch: registryEpoch)
             return try await sync(from: nil)
         }
 
@@ -330,6 +344,10 @@ actor DriveV3Store: SpaceVaultLockParticipant {
 
         // Another window or process may have finished creating the drive meanwhile.
         guard try vaultStore.vaultState(for: space) != .encrypted else { throw DriveError.conflict }
+        guard unlockedEpoch.current() == localEpoch,
+              lockRegistry.currentEpoch(for: space) == registryEpoch else {
+            throw DriveError.vaultLocked
+        }
         // Save the code first: a drive whose code was lost can't be recovered.
         let previous = try vaultStore.recoveryCode(for: space)
         try vaultStore.setRecoveryCode(recoveryCode, for: space)
@@ -355,10 +373,10 @@ actor DriveV3Store: SpaceVaultLockParticipant {
                 }
                 throw DriveError.conflict
             }
-            try remember(keys, code: recoveryCode)
+            try remember(keys, code: recoveryCode, localEpoch: localEpoch, registryEpoch: registryEpoch)
             return try await sync(from: nil)
         }
-        try remember(keys, code: recoveryCode)
+        try remember(keys, code: recoveryCode, localEpoch: localEpoch, registryEpoch: registryEpoch)
         try marks.advance(to: DriveV3Mark(sequence: 1, digest: digest), for: space)
         return DriveV3State(sequence: 1, rev: nil, entries: [:], hashes: [:])
     }
