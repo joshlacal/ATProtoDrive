@@ -16,13 +16,16 @@ public struct InlineErrorBanner: View {
     }
 
     public var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(.yellow)
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .font(.callout)
+                .foregroundStyle(DriveTheme.conflictAmber)
             Text(message)
                 .font(.callout)
+                .foregroundStyle(.primary)
                 .lineLimit(2)
-            Spacer()
+                .textSelection(.enabled)
+            Spacer(minLength: 8)
             if let retry {
                 Button(actionTitle) {
                     retry()
@@ -31,15 +34,15 @@ public struct InlineErrorBanner: View {
                 .controlSize(.small)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.background.secondary)
-        .overlay(
+        .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
+        .padding(.vertical, 9)
+        .background(DriveTheme.conflictAmber.opacity(0.09))
+        .overlay(alignment: .bottom) {
             Rectangle()
+                .fill(DriveTheme.hairlineDivider)
                 .frame(height: 1)
-                .foregroundStyle(Color.secondary.opacity(0.2)),
-            alignment: .bottom
-        )
+                .accessibilityHidden(true)
+        }
     }
 }
 
@@ -59,12 +62,14 @@ public struct UnavailableStateView: View {
             Text(failure.localizedDescription)
         } actions: {
             if let retry {
-                Button("Retry") {
+                Button("Try Again") {
                     retry()
                 }
                 .buttonStyle(.borderedProminent)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(DriveTheme.workspaceCanvas)
     }
 }
 
@@ -87,19 +92,33 @@ public struct BrowserTableShell<T: Sendable, Content: View>: View {
         switch state {
         case .idle, .loading(previous: nil):
             ProgressView("Loading repository…")
+                .controlSize(.regular)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(DriveTheme.workspaceCanvas)
         case .loaded(let snapshot):
             content(snapshot)
         case .loading(previous: let snapshot?):
             content(snapshot)
                 .overlay(alignment: .topTrailing) {
-                    ProgressView()
-                        .controlSize(.small)
-                        .padding(12)
+                    HStack(spacing: 6) {
+                        ProgressView()
+                            .controlSize(.mini)
+                        Text("Refreshing…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(.regularMaterial, in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(DriveTheme.hairlineDivider, lineWidth: 1)
+                    )
+                    .padding(12)
                 }
         case .failed(previous: let snapshot?, failure: let failure):
             content(snapshot)
-                .safeAreaInset(edge: .top) {
+                .safeAreaInset(edge: .top, spacing: 0) {
                     InlineErrorBanner(message: failure.localizedDescription, actionTitle: "Retry", retry: retry)
                 }
         case .failed(previous: nil, failure: let failure):

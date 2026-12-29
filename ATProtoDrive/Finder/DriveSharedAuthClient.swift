@@ -24,8 +24,13 @@ actor DriveAuthClientCache<Value: Sendable> {
         let generation: UInt64
     }
 
+    private struct InFlightEntry {
+        let task: Task<Value, Error>
+        let generation: UInt64
+    }
+
     private var entries: [String: Entry] = [:]
-    private var inFlight: [String: Task<Value, Error>] = [:]
+    private var inFlight: [String: InFlightEntry] = [:]
     private var generations: [String: UInt64] = [:]
     private let onEvict: (@Sendable (Value) -> Void)?
 
@@ -57,9 +62,9 @@ actor DriveAuthClientCache<Value: Sendable> {
         if let existing = entries[did] {
             return (existing.value, existing.generation)
         }
-        if let task = inFlight[did] {
-            let value = try await task.value
-            return (value, generations[did, default: 0])
+        if let active = inFlight[did] {
+            let value = try await active.task.value
+            return (value, active.generation)
         }
         let startGeneration = generations[did, default: 0]
         let task = Task<Value, Error> {
@@ -71,10 +76,10 @@ actor DriveAuthClientCache<Value: Sendable> {
                 return try await factory()
             }
         }
-        inFlight[did] = task
+        inFlight[did] = InFlightEntry(task: task, generation: startGeneration)
         do {
             let value = try await task.value
-            if inFlight[did] == task {
+            if inFlight[did]?.task == task {
                 inFlight[did] = nil
             }
             if generations[did, default: 0] == startGeneration {
@@ -82,9 +87,9 @@ actor DriveAuthClientCache<Value: Sendable> {
             } else {
                 onEvict?(value)
             }
-            return (value, generations[did, default: startGeneration])
+            return (value, startGeneration)
         } catch {
-            if inFlight[did] == task {
+            if inFlight[did]?.task == task {
                 inFlight[did] = nil
             }
             throw error
@@ -344,6 +349,10 @@ enum DriveSharedAuthClient {
     }
 
     static func isNetworkUnreachableError(_ error: Error) -> Bool {
+        isNetworkUnreachableError(error, depth: 0)
+    }
+
+    private static func isNetworkUnreachableError(_ error: Error, depth: Int) -> Bool {
         if let urlError = error as? URLError {
             switch urlError.code {
             case .notConnectedToInternet, .networkConnectionLost, .timedOut,
@@ -361,6 +370,21 @@ enum DriveSharedAuthClient {
             default:
                 return false
             }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            let code = URLError.Code(rawValue: nsError.code)
+            switch code {
+            case .notConnectedToInternet, .networkConnectionLost, .timedOut,
+                 .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
+                 .internationalRoamingOff, .dataNotAllowed:
+                return true
+            default:
+                break
+            }
+        }
+        if depth < 2, let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isNetworkUnreachableError(underlying, depth: depth + 1)
         }
         return false
     }

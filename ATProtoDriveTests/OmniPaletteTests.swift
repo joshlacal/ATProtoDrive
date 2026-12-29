@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import ATProtoDrive
 
@@ -320,6 +322,212 @@ struct OmniPaletteTests {
         #expect(model.isOpeningSpace == false)
         #expect(model.activeActionID == nil)
         #expect(model.footerError == nil)
+    }
+
+    // MARK: - Wrapping Navigation, Grouping & Smart URL/AT-URI Recognition
+
+    @MainActor
+    @Test("keyboard navigation wraps cleanly across top and bottom boundaries")
+    func keyboardNavigationWraps() {
+        let rows = DriveSidebarProjection.rows(
+            accounts: [.init(did: "did:plc:alice", handle: "alice.example")],
+            openedRepositories: []
+        )
+        let model = OmniPaletteModel(rows: rows, debounceDuration: .zero)
+        let ids = model.orderedRowIDs
+        #expect(ids.count > 2)
+        #expect(model.effectiveHighlightedRowID == ids.first)
+
+        // Up arrow from first item wraps to last
+        model.moveSelection(delta: -1)
+        #expect(model.effectiveHighlightedRowID == ids.last)
+
+        // Down arrow from last item wraps back to first
+        model.moveSelection(delta: 1)
+        #expect(model.effectiveHighlightedRowID == ids.first)
+    }
+
+    @MainActor
+    @Test("groups sidebar matches into On My Mac, Accounts, and Recent Repositories matching orderedRowIDs")
+    func groupsLocationsAndMatchesOrderedRowIDs() {
+        let alice = SidebarAccountSummary(did: "did:plc:alice", handle: "alice.example")
+        let recent = OpenedRepositorySummary(
+            did: "did:plc:4hqjfn7m6n5hno3doamuhgef",
+            handle: "bob.example.com",
+            pdsURL: URL(string: "https://pds.example.com")!
+        )
+        let rows = DriveSidebarProjection.rows(accounts: [alice], openedRepositories: [recent])
+        let model = OmniPaletteModel(rows: rows, debounceDuration: .zero)
+
+        #expect(model.groupedLocationSections.map(\.title) == [
+            "On My Mac",
+            "alice.example",
+            "Recent Repositories"
+        ])
+        let flattened = model.groupedLocationSections.flatMap { group in
+            group.rows.map { OmniPaletteRowID.location($0.source) }
+        }
+        #expect(model.orderedRowIDs == flattened)
+
+        // Switching intent prioritizes resolution actions ahead of location matches
+        model.selectIntent(.openPublicRepository)
+        model.handleQueryChange("bob.example.com")
+        #expect(model.orderedRowIDs.first == .openPublicRepository("bob.example.com"))
+    }
+
+    @Test("normalizes pasted Bluesky profile URLs and non-space AT URIs while preserving Space URIs")
+    func normalizesBlueskyURLsAndATURIs() {
+        let profileURL = OmniPaletteModel.normalizedIdentifierInput(
+            from: "https://bsky.app/profile/alice.bsky.social/post/3lbk2q8m9x22a"
+        )
+        #expect(profileURL.normalized == "alice.bsky.social")
+        #expect(profileURL.note == "Extracted from Bluesky URL")
+
+        let didURL = OmniPaletteModel.normalizedIdentifierInput(
+            from: "bsky.app/profile/did:plc:4hqjfn7m6n5hno3doamuhgef"
+        )
+        #expect(didURL.normalized == "did:plc:4hqjfn7m6n5hno3doamuhgef")
+        #expect(didURL.note == "Extracted from Bluesky URL")
+
+        let recordURI = OmniPaletteModel.normalizedIdentifierInput(
+            from: "at://did:plc:4hqjfn7m6n5hno3doamuhgef/app.bsky.feed.post/3lbk2q8m9x22a"
+        )
+        #expect(recordURI.normalized == "did:plc:4hqjfn7m6n5hno3doamuhgef")
+        #expect(recordURI.note == "Repository from AT URI")
+
+        let spaceURI = "at:space/did:plc:4hqjfn7m6n5hno3doamuhgef/space.swan.drive/self"
+        let spaceParsed = OmniPaletteModel.normalizedIdentifierInput(from: spaceURI)
+        #expect(spaceParsed.normalized == spaceURI)
+        #expect(spaceParsed.note == nil)
+
+        let legacySpaceURI = "at://did:plc:4hqjfn7m6n5hno3doamuhgef/space/space.swan.drive/team"
+        let legacyParsed = OmniPaletteModel.normalizedIdentifierInput(from: legacySpaceURI)
+        #expect(legacyParsed.normalized == legacySpaceURI)
+        #expect(legacyParsed.note == nil)
+    }
+
+    @MainActor
+    @Test("pasted Bluesky profile URL triggers live resolution and note badge")
+    func pastedBlueskyURLResolvesInModel() async throws {
+        let service = ScriptedPublicRepositoryService.successfulFixture()
+        let resolver = ATProtoIdentifierResolver(repositoryService: service)
+        let model = OmniPaletteModel(rows: [], resolver: resolver, debounceDuration: .zero)
+
+        model.handleQueryChange("https://bsky.app/profile/alice.test")
+        #expect(model.detectedIdentifier == .handle("alice.test"))
+        #expect(model.extractedIdentifierNote == "Extracted from Bluesky URL")
+        #expect(model.resolutionActions.first?.id == .openPublicRepository("alice.test"))
+
+        for _ in 0 ..< 30 {
+            if model.resolutionState.resolvedRepository != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.resolutionState.resolvedRepository == .fixture)
+    }
+
+    @MainActor
+    @Test("renders offscreen Omni Palette Dark and Light snapshots when snapshot dir is configured")
+    func captureOmniPaletteSnapshotsIfRequested() throws {
+        guard let dir = try Self.snapshotOutputDirectory() else {
+            return
+        }
+
+        let rows = DriveSidebarProjection.rows(
+            accounts: [.init(did: "did:plc:4hqjfn7m6n5hno3doamuhgef", handle: "alice.bsky.social")],
+            openedRepositories: [
+                OpenedRepositorySummary(
+                    did: "did:plc:z72i7hdynmk6r22z27h6tvur",
+                    handle: "bsky.app",
+                    pdsURL: URL(string: "https://bsky.social")!
+                )
+            ]
+        )
+
+        let paletteView = ZStack {
+            DriveTheme.workspaceCanvas
+            OmniLocationPaletteView(
+                rows: rows,
+                current: .global(.localDrive),
+                intent: .general,
+                onSelectLocation: { _ in }
+            )
+            .padding(24)
+        }
+
+        try Self.renderSnapshot(
+            view: paletteView.preferredColorScheme(.dark),
+            appearance: NSAppearance(named: .darkAqua),
+            size: CGSize(width: 640, height: 540),
+            to: dir.appendingPathComponent("omni-palette-dark.png")
+        )
+        try Self.renderSnapshot(
+            view: paletteView.preferredColorScheme(.light),
+            appearance: NSAppearance(named: .aqua),
+            size: CGSize(width: 640, height: 540),
+            to: dir.appendingPathComponent("omni-palette-light.png")
+        )
+    }
+
+    static func snapshotOutputDirectory() throws -> URL? {
+        guard let raw = ProcessInfo.processInfo.environment["ATPROTODRIVE_OMNI_SNAPSHOT_DIR"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        let dir: URL
+        if raw.hasPrefix("/") {
+            dir = URL(fileURLWithPath: raw, isDirectory: true)
+        } else {
+            dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent(raw, isDirectory: true)
+        }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    @MainActor
+    static func renderSnapshot<V: View>(
+        view: V,
+        appearance: NSAppearance?,
+        size: CGSize,
+        settleDuration: TimeInterval = 0.12,
+        to url: URL
+    ) throws {
+        let host = NSHostingView(rootView: view.frame(width: size.width, height: size.height))
+        host.frame = CGRect(origin: .zero, size: size)
+        host.appearance = appearance
+
+        let isDark = appearance?.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let window = NSWindow(
+            contentRect: CGRect(origin: .zero, size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = appearance
+        window.backgroundColor = isDark
+            ? NSColor(calibratedRed: 0.08, green: 0.08, blue: 0.09, alpha: 1)
+            : NSColor(calibratedRed: 0.96, green: 0.96, blue: 0.97, alpha: 1)
+        window.isOpaque = true
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        defer { window.close() }
+
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(settleDuration))
+        host.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+
+        guard let rep = host.bitmapImageRepForCachingDisplay(in: host.bounds) else {
+            Issue.record("Failed to allocate bitmap rep for \(url.lastPathComponent)")
+            return
+        }
+        host.cacheDisplay(in: host.bounds, to: rep)
+        let data = try #require(rep.representation(using: .png, properties: [:]))
+        #expect(data.count > 4_000)
+        try data.write(to: url)
+        print("OMNI_SNAPSHOT_WRITTEN=\(url.path)")
     }
 }
 

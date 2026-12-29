@@ -21,6 +21,8 @@ public actor MemoryRecentRepositoryPersistence: RecentRepositoryPersisting {
 public typealias AtomicDataWrite = @Sendable (Data, URL) throws -> Void
 
 public actor FileRecentRepositoryPersistence: RecentRepositoryPersisting {
+    public static let maximumFileBytes: Int = 2 * 1024 * 1024
+
     public let fileURL: URL
     private let writeAtomically: AtomicDataWrite
 
@@ -28,6 +30,10 @@ public actor FileRecentRepositoryPersistence: RecentRepositoryPersisting {
         fileURL: URL,
         writeAtomically: @escaping AtomicDataWrite = { data, url in
             try data.write(to: url, options: .atomic)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: url.path
+            )
         }
     ) {
         self.fileURL = fileURL
@@ -48,6 +54,13 @@ public actor FileRecentRepositoryPersistence: RecentRepositoryPersisting {
 
     public func load() async throws -> Data? {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        let values = try fileURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard values.isRegularFile != false else {
+            throw BrowserFailure.unsupported("Recent repository history path is not a regular file.")
+        }
+        if let fileSize = values.fileSize, fileSize > Self.maximumFileBytes {
+            throw BrowserFailure.unsupported("Recent repository history file exceeds maximum allowed size.")
+        }
         return try Data(contentsOf: fileURL)
     }
 
@@ -95,22 +108,73 @@ public final class RecentRepositoryStore {
         await persist()
     }
 
-    public func removeEntries(sourceAccountDID: String) async {
-        entries.removeAll { $0.sourceAccountDID == sourceAccountDID }
+    public func remove(id: String) async {
+        let originalCount = entries.count
+        entries.removeAll { $0.id == id }
+        if entries.count != originalCount || failure != nil {
+            await persist()
+        }
+    }
+
+    public func clear() async {
+        guard !entries.isEmpty || failure != nil else { return }
+        entries.removeAll()
         await persist()
     }
 
+    public func removeEntries(sourceAccountDID: String) async {
+        let originalCount = entries.count
+        entries.removeAll { $0.sourceAccountDID == sourceAccountDID }
+        if entries.count != originalCount || failure != nil {
+            await persist()
+        }
+    }
+
     private func normalized(_ values: [OpenedRepositorySummary]) -> [OpenedRepositorySummary] {
-        var seen = Set<String>()
-        return values.enumerated()
+        let sorted = values
+            .enumerated()
+            .filter { !$0.element.did.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
             .sorted {
                 $0.element.lastOpenedAt == $1.element.lastOpenedAt
                     ? $0.offset < $1.offset
                     : $0.element.lastOpenedAt > $1.element.lastOpenedAt
             }
-            .compactMap { seen.insert($0.element.id).inserted ? $0.element : nil }
+
+        var mergedByID: [String: OpenedRepositorySummary] = [:]
+        var orderedIDs: [String] = []
+        orderedIDs.reserveCapacity(min(sorted.count, maximumCount))
+
+        for item in sorted {
+            let entry = item.element
+            let cleanedHandle = entry.handle?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedHandle = (cleanedHandle?.isEmpty == false) ? cleanedHandle : nil
+
+            if let existing = mergedByID[entry.id] {
+                if existing.handle == nil, let fallbackHandle = normalizedHandle {
+                    mergedByID[entry.id] = OpenedRepositorySummary(
+                        did: existing.did,
+                        handle: fallbackHandle,
+                        pdsURL: existing.pdsURL,
+                        sourceAccountDID: existing.sourceAccountDID,
+                        lastOpenedAt: existing.lastOpenedAt
+                    )
+                }
+            } else {
+                orderedIDs.append(entry.id)
+                mergedByID[entry.id] = OpenedRepositorySummary(
+                    did: entry.did,
+                    handle: normalizedHandle,
+                    pdsURL: entry.pdsURL,
+                    sourceAccountDID: entry.sourceAccountDID,
+                    lastOpenedAt: entry.lastOpenedAt
+                )
+            }
+        }
+
+        return orderedIDs
             .prefix(maximumCount)
-            .map(\.self)
+            .compactMap { mergedByID[$0] }
     }
 
     private func persist() async {

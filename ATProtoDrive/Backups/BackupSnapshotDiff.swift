@@ -26,9 +26,43 @@ public enum BackupDiffFilter: String, CaseIterable, Identifiable, Sendable {
     case all = "All"
     case changed = "Changed"
     case added = "Added"
+    case modified = "Modified"
     case removed = "Removed"
 
     public var id: String { rawValue }
+}
+
+/// Per-collection delta summary computed across a snapshot comparison.
+public struct BackupCollectionDeltaSummary: Identifiable, Hashable, Sendable {
+    public let nsid: String
+    public let totalCount: Int
+    public let addedCount: Int
+    public let modifiedCount: Int
+    public let removedCount: Int
+    public let unchangedCount: Int
+    public let blobCount: Int
+
+    public var id: String { nsid }
+    public var changedCount: Int { addedCount + modifiedCount + removedCount }
+    public var hasChanges: Bool { changedCount > 0 }
+
+    public init(
+        nsid: String,
+        totalCount: Int,
+        addedCount: Int,
+        modifiedCount: Int,
+        removedCount: Int,
+        unchangedCount: Int,
+        blobCount: Int
+    ) {
+        self.nsid = nsid
+        self.totalCount = totalCount
+        self.addedCount = addedCount
+        self.modifiedCount = modifiedCount
+        self.removedCount = removedCount
+        self.unchangedCount = unchangedCount
+        self.blobCount = blobCount
+    }
 }
 
 /// Tri-state checkbox state for collections and select-all headers.
@@ -410,9 +444,54 @@ public struct BackupSnapshotDiff: Hashable, Sendable {
             return changedCount
         case .added:
             return addedCount
+        case .modified:
+            return modifiedCount
         case .removed:
             return removedCount
         }
+    }
+
+    /// Deterministic per-collection breakdown of added, modified, removed, and unchanged records.
+    public var collectionSummaries: [BackupCollectionDeltaSummary] {
+        let grouped = Dictionary(grouping: entries, by: \.collection)
+        return grouped.keys.sorted().map { nsid in
+            let items = grouped[nsid] ?? []
+            var added = 0
+            var modified = 0
+            var removed = 0
+            var unchanged = 0
+            var blobs = 0
+            for item in items {
+                blobs += item.referencedBlobs.count
+                switch item.status {
+                case .added: added += 1
+                case .modified: modified += 1
+                case .removed: removed += 1
+                case .unchanged: unchanged += 1
+                }
+            }
+            return BackupCollectionDeltaSummary(
+                nsid: nsid,
+                totalCount: items.count,
+                addedCount: added,
+                modifiedCount: modified,
+                removedCount: removed,
+                unchangedCount: unchanged,
+                blobCount: blobs
+            )
+        }
+    }
+
+    public var changedCollectionCount: Int {
+        collectionSummaries.filter(\.hasChanges).count
+    }
+
+    public var addedCollectionCount: Int {
+        collectionSummaries.filter { $0.totalCount > 0 && $0.addedCount == $0.totalCount }.count
+    }
+
+    public var removedCollectionCount: Int {
+        collectionSummaries.filter { $0.totalCount > 0 && $0.removedCount == $0.totalCount }.count
     }
 
     public func filtered(
@@ -432,6 +511,8 @@ public struct BackupSnapshotDiff: Hashable, Sendable {
                 guard entry.status.isChanged else { return false }
             case .added:
                 guard entry.status == .added else { return false }
+            case .modified:
+                guard entry.status == .modified else { return false }
             case .removed:
                 guard entry.status == .removed else { return false }
             }
@@ -467,8 +548,41 @@ public struct BackupJSONDiffLine: Identifiable, Hashable, Sendable {
     }
 }
 
+/// Aggregated line counts for a unified JSON diff.
+public struct BackupJSONDiffCounts: Equatable, Sendable {
+    public let added: Int
+    public let modified: Int
+    public let removed: Int
+    public let context: Int
+
+    public var totalChanges: Int { added + modified + removed }
+
+    public init(added: Int, modified: Int, removed: Int, context: Int) {
+        self.added = added
+        self.modified = modified
+        self.removed = removed
+        self.context = context
+    }
+}
+
 /// Computes field-level unified JSON diffs between two pretty-printed JSON payloads.
 public enum BackupJSONDiffEngine {
+    public static func counts(in lines: [BackupJSONDiffLine]) -> BackupJSONDiffCounts {
+        var added = 0
+        var modified = 0
+        var removed = 0
+        var context = 0
+        for line in lines {
+            switch line.kind {
+            case .added: added += 1
+            case .modified: modified += 1
+            case .removed: removed += 1
+            case .context: context += 1
+            }
+        }
+        return BackupJSONDiffCounts(added: added, modified: modified, removed: removed, context: context)
+    }
+
     public static func unifiedDiff(
         baselineJSON: String?,
         targetJSON: String?
@@ -581,6 +695,15 @@ public enum BackupJSONDiffEngine {
                     )
                     appendLine(.context, "  \(innerPad)}\(comma)", into: &lines)
                 } else {
+                    let formattedOld = formatValue(oldVal, indent: indent + 1)
+                    appendPrefixedLines(
+                        prefix: "- ",
+                        kind: .removed,
+                        firstLine: "\(innerPad)\(encodedKey): \(formattedOld.first ?? "null")\(formattedOld.count == 1 ? comma : "")",
+                        remainingLines: Array(formattedOld.dropFirst()),
+                        trailingComma: formattedOld.count > 1 ? comma : "",
+                        into: &lines
+                    )
                     let formattedNew = formatValue(newVal, indent: indent + 1)
                     appendPrefixedLines(
                         prefix: "~ ",
@@ -643,7 +766,27 @@ public enum BackupJSONDiffEngine {
                         trailingComma: formatted.count > 1 ? comma : "",
                         into: &lines
                     )
+                } else if let oldDict = oldVal as? [String: Any], let newDict = newVal as? [String: Any] {
+                    appendLine(.context, "  \(innerPad)\(encodedKey): {", into: &lines)
+                    let childKeys = Set(oldDict.keys).union(newDict.keys).sorted()
+                    appendNestedObjectBody(
+                        old: oldDict,
+                        new: newDict,
+                        keys: childKeys,
+                        indent: indent + 1,
+                        into: &lines
+                    )
+                    appendLine(.context, "  \(innerPad)}\(comma)", into: &lines)
                 } else {
+                    let formattedOld = formatValue(oldVal, indent: indent)
+                    appendPrefixedLines(
+                        prefix: "- ",
+                        kind: .removed,
+                        firstLine: "\(innerPad)\(encodedKey): \(formattedOld.first ?? "null")\(formattedOld.count == 1 ? comma : "")",
+                        remainingLines: Array(formattedOld.dropFirst()),
+                        trailingComma: formattedOld.count > 1 ? comma : "",
+                        into: &lines
+                    )
                     let formattedNew = formatValue(newVal, indent: indent)
                     appendPrefixedLines(
                         prefix: "~ ",
