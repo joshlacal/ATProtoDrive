@@ -15,6 +15,7 @@ public struct MainWindowView: View {
     @Bindable var session: BrowserSession
     let publicRepositoryStore: PublicRepositoryStore
     let recentRepositoryStore: RecentRepositoryStore
+    @AppStorage(BrowserPreferences.showDeveloperToolsKey) private var showDeveloperTools = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
@@ -57,6 +58,9 @@ public struct MainWindowView: View {
             }
         }
         .focusedSceneValue(\.browserSession, session)
+        .onChange(of: showDeveloperTools) { _, isEnabled in
+            session.reconcileDeveloperToolsVisibility(showDeveloperTools: isEnabled)
+        }
         .overlay {
             if session.isLocationPickerPresented {
                 OmniLocationPaletteOverlay(

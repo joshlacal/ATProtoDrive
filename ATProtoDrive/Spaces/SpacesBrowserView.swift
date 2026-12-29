@@ -19,6 +19,7 @@ public struct SpacesBrowserView: View {
     @State private var selectedRepo: RepoEntry?
     @State private var searchText: String = ""
     @FocusState private var isSearchFocused: Bool
+    @State private var searchFocusTrigger = BrowserSearchFocusTrigger()
     @State private var showingCreateSpace = false
     @State private var spaceToDelete: SpaceItem?
     @State private var actionError: String?
@@ -93,9 +94,21 @@ public struct SpacesBrowserView: View {
             .frame(minWidth: 380, maxWidth: .infinity, maxHeight: .infinity)
             .background(DriveTheme.workspaceCanvas)
             .navigationTitle(selectedSpace?.skey ?? "Spaces")
-            .focusedSceneValue(\.browserFocusSearchAction, selectedSpace == nil ? session?.driveFindAction : nil)
+            .focusedSceneValue(
+                \.browserFocusSearchAction,
+                (selectedSpace != nil || showingCreateSpace || spaceToDelete != nil || actionError != nil)
+                    ? nil
+                    : searchFocusTrigger.action
+            )
+            .onChange(of: searchFocusTrigger.request) { _, _ in
+                guard selectedSpace == nil,
+                      !showingCreateSpace,
+                      spaceToDelete == nil,
+                      actionError == nil else { return }
+                isSearchFocused = true
+            }
             .onChange(of: session?.driveFindToken) { _, _ in
-                if selectedSpace == nil {
+                if selectedSpace == nil, !showingCreateSpace, spaceToDelete == nil, actionError == nil {
                     isSearchFocused = true
                 }
             }
@@ -147,6 +160,7 @@ public struct SpacesBrowserView: View {
                 presenting: spaceToDelete
             ) { space in
                 Button("Delete \"\(space.skey)\"", role: .destructive) {
+                    guard !space.isDriveBackingSpace else { return }
                     Task {
                         do {
                             try await model.deleteSpace(space: space, account: account)
@@ -452,6 +466,7 @@ public struct SpacesBrowserView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .help(copiedSpaceURI == uri ? "Copied Space URI" : "Copy Space URI")
+                                    .accessibilityLabel(copiedSpaceURI == uri ? "Copied Space URI" : "Copy Space URI")
                                 }
                             }
                             .padding(.horizontal, DriveTheme.Spacing.toolbarHorizontal)
@@ -464,9 +479,7 @@ public struct SpacesBrowserView: View {
                                 ContextMenuEntriesView(
                                     items: RecordMenuDescriptors.spaceRowMenu(
                                         for: space,
-                                        onDelete: {
-                                            spaceToDelete = space
-                                        }
+                                        onDelete: deleteSpaceMenuHandler(for: space)
                                     )
                                 )
                                 if model.isCustomSpace(space, accountDID: account.id) && !space.isOwnAuthority {
@@ -495,6 +508,13 @@ public struct SpacesBrowserView: View {
 
                 spacesStatusBar(total: model.spaces, filteredCount: filteredSpaces.count)
             }
+        }
+    }
+
+    private func deleteSpaceMenuHandler(for space: SpaceItem) -> (@MainActor @Sendable () -> Void)? {
+        guard !space.isDriveBackingSpace else { return nil }
+        return {
+            spaceToDelete = space
         }
     }
 
@@ -564,6 +584,14 @@ private struct SpaceListRow: View {
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
+                    if space.isDriveBackingSpace {
+                        Label("Protected Drive Space", systemImage: "lock.shield")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(DriveTheme.subtleSurfaceFill, in: Capsule())
+                    }
                     if space.isOwnAuthority {
                         Text("Owned")
                             .font(.caption2.weight(.medium))
