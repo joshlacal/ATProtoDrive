@@ -841,9 +841,11 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         if let accessGroup, !accessGroup.isEmpty {
             query[kSecAttrAccessGroup as String] = accessGroup
         }
+        #if os(macOS)
         if dataProtection {
             query[kSecUseDataProtectionKeychain as String] = true
         }
+        #endif
         return query
     }
 
@@ -863,7 +865,9 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         let normalized = DriveSpaceCipher.normalizeCode(code)
         guard !normalized.isEmpty else { throw DriveError.invalidCode }
         try save(Data(normalized.utf8), query: baseQuery(for: spaceURI, dataProtection: true))
+        #if os(macOS)
         try? deleteSingle(baseQuery(for: spaceURI, service: Self.service, dataProtection: false))
+        #endif
     }
 
     func removeRecoveryCode(for spaceURI: String) throws {
@@ -902,6 +906,7 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
             throw DriveKeychainError.from(status: dpStatus)
         }
 
+        #if os(macOS)
         // Fallback to legacy file-based Keychain only when absent from Data Protection Keychain.
         var legacyQuery = baseQuery(for: spaceURI, service: service, dataProtection: false)
         legacyQuery[kSecReturnData as String] = true
@@ -919,6 +924,9 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         try save(data, query: baseQuery(for: spaceURI, service: service, dataProtection: true))
         try? deleteSingle(baseQuery(for: spaceURI, service: service, dataProtection: false))
         return data
+        #else
+        return nil
+        #endif
     }
 
     func setData(_ data: Data?, for spaceURI: String, service: String) throws {
@@ -927,14 +935,24 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
             return
         }
         try save(data, query: baseQuery(for: spaceURI, service: service, dataProtection: true))
+        #if os(macOS)
         try? deleteSingle(baseQuery(for: spaceURI, service: service, dataProtection: false))
+        #endif
+    }
+
+    private static var accessibility: CFString {
+        #if os(iOS)
+        kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        #else
+        kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        #endif
     }
 
     /// Update in place so a failed write cannot destroy the only stored copy.
     private func save(_ data: Data, query: [String: Any]) throws {
         let values: [String: Any] = [
             kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecAttrAccessible as String: Self.accessibility,
         ]
         var status = backend.update(query, attributes: values)
         if status == errSecItemNotFound {
@@ -950,11 +968,13 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         } catch {
             firstError = error
         }
+        #if os(macOS)
         do {
             try deleteSingle(baseQuery(for: spaceURI, service: service, dataProtection: false))
         } catch {
             if firstError == nil { firstError = error }
         }
+        #endif
         if let firstError { throw firstError }
     }
 
@@ -965,6 +985,7 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         } catch {
             firstError = error
         }
+        #if os(macOS)
         do {
             let legacyQuery = baseQuery(for: nil, service: service, dataProtection: false)
             // Legacy file-based macOS Keychain deletes one matching item per SecItemDelete call.
@@ -978,6 +999,7 @@ struct KeychainDriveVaultKeyStore: DriveVaultKeyStore {
         } catch {
             if firstError == nil { firstError = error }
         }
+        #endif
         if let firstError { throw firstError }
     }
 

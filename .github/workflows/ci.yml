@@ -92,7 +92,10 @@ jobs:
 
   macos:
     name: macOS Build, Tests & Recovery
-    runs-on: macos-15
+    # The pinned Petrel manifest requires Swift tools 6.4.
+    runs-on: xcode-27
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
     timeout-minutes: 45
     steps:
       - name: Checkout ATProtoDrive
@@ -160,3 +163,31 @@ jobs:
           python3 script/test_recovery.py \
             DriveLabyrinth/target/release/atd-recover \
             .build/recovery-attachments
+
+  mobile:
+    name: iOS Files tests and unsigned device build
+    runs-on: xcode-27
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: ATProtoDrive
+          persist-credentials: false
+      - name: Check out mobile dependencies
+        working-directory: ATProtoDrive
+        run: ./.github/scripts/checkout-siblings.sh labyrinth Petrel catbird-atproto
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - name: Exercise provider and verify embedded binaries
+        working-directory: ATProtoDrive
+        run: |
+          set -euo pipefail
+          simulator=$(xcrun simctl create DriveMobileTests com.apple.CoreSimulator.SimDeviceType.iPhone-17 com.apple.CoreSimulator.SimRuntime.iOS-27-2)
+          args=(-project DriveMobile.xcodeproj -scheme DriveMobile -derivedDataPath .build/Mobile -skipMacroValidation -disableAutomaticPackageResolution)
+          xcodebuild "${args[@]}" -destination "platform=iOS Simulator,id=$simulator" -parallel-testing-enabled NO DRIVE_KEYCHAIN=TESTTEAM01.blue.catbird.atprotodrive.shared test
+          xcodebuild "${args[@]}" -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+          python3 script/verify_mobile.py .build/Mobile

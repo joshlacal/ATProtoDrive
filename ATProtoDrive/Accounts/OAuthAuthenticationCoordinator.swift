@@ -8,6 +8,8 @@ import Foundation
 import os
 #if os(macOS)
 import AppKit
+#elseif os(iOS)
+import UIKit
 #endif
 
 /// Abstraction over interactive OAuth session presentation so flows can be tested deterministically.
@@ -21,6 +23,11 @@ public protocol OAuthSessionPresenting: Sendable {
 public final class ASWebAuthenticationSessionCoordinator: NSObject, OAuthSessionPresenting, ASWebAuthenticationPresentationContextProviding {
     public static let shared = ASWebAuthenticationSessionCoordinator()
 
+    #if os(iOS)
+    weak var presentingWindow: UIWindow?
+    private var sessionWindow: UIWindow?
+    #endif
+
     private var activeSession: ASWebAuthenticationSession?
 
     public override init() {
@@ -33,7 +40,16 @@ public final class ASWebAuthenticationSessionCoordinator: NSObject, OAuthSession
             throw DriveOAuthError.invalidCallbackScheme
         }
 
+        #if os(iOS)
+        guard activeSession == nil, let window = presentingWindow, window.isKeyWindow,
+              window.windowScene?.activationState == .foregroundActive else {
+            throw DriveOAuthError.sessionStartFailed
+        }
+        sessionWindow = window
+        defer { sessionWindow = nil }
+        #else
         cancelActiveSession()
+        #endif
 
         defer {
             activeSession = nil
@@ -99,6 +115,9 @@ public final class ASWebAuthenticationSessionCoordinator: NSObject, OAuthSession
             ?? NSApp.windows.first(where: \.isVisible)
             ?? NSApp.windows.first
             ?? ASPresentationAnchor()
+        #elseif os(iOS)
+        // Retained from the initiating scene for the duration of authenticate().
+        return sessionWindow!
         #else
         return ASPresentationAnchor()
         #endif

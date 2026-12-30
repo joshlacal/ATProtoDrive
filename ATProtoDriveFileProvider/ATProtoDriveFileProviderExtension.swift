@@ -242,6 +242,37 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
             #endif
         }
 
+        func personalEngine(_ resolvedDID: String) -> DriveFileProviderEngine {
+            let replica = DriveReplica(root: DriveSharedContainer.offlineRootURL(), account: resolvedDID)
+            return DriveFileProviderEngine(
+                domainID: domainID,
+                displayName: domain.displayName,
+                backend: .cloud(
+                    accountDID: resolvedDID,
+                    replica: replica,
+                    remoteProvider: {
+                        guard !resolvedDID.isEmpty else { throw DriveSyncAuthError.accountNotFound }
+                        return try await DriveSharedAuthClient.makePersonalStorage(
+                            for: resolvedDID,
+                            replica: replica,
+                            configStore: configStore,
+                            acquireAuthLock: false
+                        )
+                    },
+                    remoteLockURL: DriveCrossProcessLock.authLockURL(forAccountDID: resolvedDID)
+                ),
+                stateStore: stateStore,
+                configStore: configStore,
+                onNotifyChange: notify,
+                onOpenURL: openURL,
+                onCopyString: copyString
+            )
+        }
+
+        #if os(iOS)
+        let resolvedDID = configStore.personalAccount(for: domainID) ?? ""
+        self.engine = personalEngine(resolvedDID)
+        #else
         if domainID == DriveDomainDescriptor.localDomainRawID {
             let disk = DiskDriveStorage(root: DriveSharedContainer.libraryRootURL())
             self.engine = DriveFileProviderEngine(
@@ -309,31 +340,9 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
                 }
                 return ""
             }()
-            let replica = DriveReplica(root: DriveSharedContainer.offlineRootURL(), account: resolvedDID)
-            self.engine = DriveFileProviderEngine(
-                domainID: domainID,
-                displayName: domain.displayName,
-                backend: .cloud(
-                    accountDID: resolvedDID,
-                    replica: replica,
-                    remoteProvider: {
-                        guard !resolvedDID.isEmpty else { throw DriveSyncAuthError.accountNotFound }
-                        return try await DriveSharedAuthClient.makePersonalStorage(
-                            for: resolvedDID,
-                            replica: replica,
-                            configStore: configStore,
-                            acquireAuthLock: false
-                        )
-                    },
-                    remoteLockURL: DriveCrossProcessLock.authLockURL(forAccountDID: resolvedDID)
-                ),
-                stateStore: stateStore,
-                configStore: configStore,
-                onNotifyChange: notify,
-                onOpenURL: openURL,
-                onCopyString: copyString
-            )
+            self.engine = personalEngine(resolvedDID)
         }
+        #endif
 
         super.init()
         startObservers()
@@ -374,6 +383,11 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
                 guard isCloud else { return }
                 self.restartPollTask()
                 Task {
+                    #if os(iOS)
+                    await self.engine.cancelBackgroundSync()
+                    await self.engine.clearThumbnailCache()
+                    await self.engine.invalidateRemoteStorage()
+                    #endif
                     let config = self.configStore.loadConfig()
                     let did = await self.engine.accountDID
                     if !config.isPaused(accountDID: did) {
@@ -430,6 +444,7 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
     }
 
     private func restartPollTask() {
+        #if os(macOS)
         let task = Task.detached(priority: .utility) { [weak self] in
             while !Task.isCancelled {
                 let intervalSeconds: Int? = { [weak self] in
@@ -461,6 +476,7 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
         pollTask = task
         observerLock.unlock()
         previous?.cancel()
+        #endif
     }
 
     func invalidate() {
@@ -528,7 +544,11 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
                 if let mgr = mgrBox.value {
                     tempRoot = try mgr.temporaryDirectoryURL()
                 } else {
+                    #if os(iOS)
+                    throw NSFileProviderError(.notAuthenticated)
+                    #else
                     tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent("ATD-FP-\(UUID().uuidString)")
+                    #endif
                 }
                 let fetched = try await engine.fetchContents(
                     for: itemIdentifier,
