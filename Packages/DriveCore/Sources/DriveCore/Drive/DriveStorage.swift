@@ -254,7 +254,7 @@ public struct FileStatFingerprint: Equatable, Sendable {
 }
 
 public actor DiskDriveStorage: DriveBlockStorage {
-    public let root: URL
+    nonisolated public let root: URL
 
     public init(root: URL) { self.root = root }
 
