@@ -3,6 +3,7 @@
 //  ATProtoDriveTests
 //
 
+import AuthenticationServices
 import Foundation
 import Petrel
 import Testing
@@ -10,6 +11,40 @@ import Testing
 
 @Suite("AccountStore Tests")
 struct AccountStoreTests {
+    @MainActor
+    @Test("OAuth completion accepts background replies and resumes the caller once")
+    func authenticationCompletionFromBackgroundQueue() async throws {
+        let callback = try #require(URL(string: "blue.catbird.atprotodrive:/callback?state=fixture"))
+        let queue = DispatchQueue(label: "blue.catbird.atprotodrive.tests.authentication-reply")
+
+        @MainActor
+        func deliver(_ value: URL?, _ error: (any Error)?) async throws -> URL {
+            try await withCheckedThrowingContinuation { continuation in
+                let reply = ASWebAuthenticationSessionCoordinator.makeCompletion(resuming: continuation)
+                queue.async {
+                    dispatchPrecondition(condition: .notOnQueue(.main))
+                    let handler: ASWebAuthenticationSession.CompletionHandler = reply
+                    handler(value, error)
+                    handler(nil, DriveOAuthError.sessionStartFailed)
+                }
+            }
+        }
+
+        let result = try await deliver(callback, nil)
+        MainActor.assertIsolated()
+        #expect(result == callback)
+        await #expect(throws: DriveOAuthError.userCancelled) {
+            _ = try await deliver(nil, ASWebAuthenticationSessionError(.canceledLogin))
+        }
+        await #expect(throws: DriveOAuthError.missingCallbackURL) {
+            _ = try await deliver(nil, nil)
+        }
+        await #expect(throws: DriveOAuthError.sessionStartFailed) {
+            _ = try await deliver(callback, DriveOAuthError.sessionStartFailed)
+        }
+        queue.sync {} // All duplicate replies have returned before the test ends.
+    }
+
     @Test("Namespace derivation is isolated per DID")
     func testNamespaceDerivation() {
         let did1 = "did:plc:abc"
