@@ -3,7 +3,9 @@
 //  ATProtoDriveTests
 //
 
+import CoreServices
 import CryptoKit
+import Darwin
 import Foundation
 @testable import Petrel
 import PetrelCrypto
@@ -870,6 +872,25 @@ struct RecordListModelPipelineTests {
         #expect(sharedMenu.count == 1)
         #expect(sharedMenu[0].title == "Copy Space Ref")
 
+        // 2b. Owned Drive backing Spaces must omit Delete Space…
+        let protectedDriveSpaceURIs = [
+            "at:space/did:plc:space1/\(SpaceDriveStorage.personalType)/self",
+            "at:space/did:plc:space1/\(SpaceDriveStorage.shareType)/shared-1",
+            "at:space/did:plc:space1/\(DriveV3GroupHost.teamDriveSpaceType)/team-1",
+            "at:space/did:plc:space1/\(DriveSharedFolder.spaceType)/folder-1",
+        ]
+        for uri in protectedDriveSpaceURIs {
+            let driveSpace = try SpaceItem(uriString: uri, accountDID: "did:plc:space1")
+            let menu = RecordMenuDescriptors.spaceRowMenu(
+                for: driveSpace,
+                pasteboard: pasteboard,
+                onDelete: { didCallDeleteSpace = true }
+            )
+            #expect(menu.count == 1)
+            #expect(menu[0].title == "Copy Space Ref")
+            #expect(!menu.contains { $0.id == "deleteSpace" })
+        }
+
         // 3. Inspector menus
         let record = RecordRow(
             uri: "at:space/did:plc:space1/com.atproto.feed/main/did:plc:alice/app.bsky.feed.post/3l3vbfz",
@@ -1490,5 +1511,187 @@ struct ForeignRepoArchiveLimitTests {
         #expect(dirExcluded == true)
         #expect(fileExcluded == true)
         #expect(try Data(contentsOf: fileURL) == payload)
+    }
+
+    @Test("getBlobWithMetadataPipeline propagates normalized HTTP Content-Type for own and foreign repos")
+    func testGetBlobWithMetadataPipelinePropagatesContentType() async throws {
+        let spaceItem = try SpaceItem(
+            uriString: "at:space/did:plc:space1/com.atproto.feed/main",
+            accountDID: "did:plc:alice123"
+        )
+        let ownRepo = RepoEntry(did: "did:plc:alice123", rev: "rev1", hash: "hash1")
+        let foreignRepo = RepoEntry(did: "did:plc:bob456", rev: "rev1", hash: "hash1")
+        let payload = Data("verified blob with content type".utf8)
+        let cid = CID.fromBlob(payload).string
+
+        let ownResult = try await RecordListModel.getBlobWithMetadataPipeline(
+            space: spaceItem,
+            repo: ownRepo,
+            cid: cid,
+            accountDID: "did:plc:alice123",
+            clientGetBlob: { _ in (200, payload, "TEXT/PLAIN; charset=utf-8") },
+            resolveDIDToPDS: { _ in URL(string: "https://unused.example")! },
+            credentialGet: { _, _ in (200, Data(), nil) }
+        )
+        #expect(ownResult.data == payload)
+        #expect(ownResult.contentType == "text/plain")
+        #expect(ownResult.verification.cid == cid)
+
+        let foreignResult = try await RecordListModel.getBlobWithMetadataPipeline(
+            space: spaceItem,
+            repo: foreignRepo,
+            cid: cid,
+            accountDID: "did:plc:alice123",
+            clientGetBlob: { _ in (200, nil, nil) },
+            resolveDIDToPDS: { _ in URL(string: "https://bob.pds.place")! },
+            credentialGet: { _, _ in (200, payload, "Image/PNG; charset=binary") }
+        )
+        #expect(foreignResult.data == payload)
+        #expect(foreignResult.contentType == "image/png")
+        #expect(foreignResult.verification.cid == cid)
+    }
+
+    @Test("BlobFileHelper.saveBlobData and writeQuarantinedDownload persist com.apple.quarantine and fail closed")
+    func testRecordBlobDownloadQuarantinesAndFailsClosed() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ATProtoDriveRecordDownloadQuarantine-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let payload = Data("<html>record blob download</html>".utf8)
+        let destinationURL = dir.appendingPathComponent("record.html", isDirectory: false)
+        try BlobFileHelper.saveBlobData(payload, to: destinationURL)
+
+        let xattrSize = destinationURL.withUnsafeFileSystemRepresentation { path -> Int in
+            guard let path else { return -1 }
+            return getxattr(path, BlobPayloadService.quarantineAttributeName, nil, 0, 0, 0)
+        }
+        #expect(xattrSize > 0)
+        let values = try destinationURL.resourceValues(forKeys: [.quarantinePropertiesKey])
+        let props = try #require(values.quarantineProperties)
+        #expect(props[kLSQuarantineAgentNameKey as String] as? String == "ATProtoDrive")
+
+        let failDestination = dir.appendingPathComponent("fail-record.html", isDirectory: false)
+        let failingService = BlobPayloadService(
+            applyQuarantine: { url in
+                throw BlobPayloadError.quarantineFailed(path: url.path, reason: "injected record download failure")
+            }
+        )
+        do {
+            try await failingService.writeQuarantinedDownload(payload, to: failDestination)
+            Issue.record("Expected quarantineFailed error")
+        } catch let error as BlobPayloadError {
+            guard case .quarantineFailed(_, let reason) = error else {
+                Issue.record("Expected quarantineFailed, got \(error)")
+                return
+            }
+            #expect(reason == "injected record download failure")
+        }
+        #expect(!FileManager.default.fileExists(atPath: failDestination.path))
+    }
+
+    @Test("BlobFileHelper.writeTempFile rejects active formats and attaches quarantine to allowlisted formats")
+    func testBlobFileHelperWriteTempEnforcesAllowlistAndQuarantine() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ATProtoDriveBlobTempAllowlist-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let payload = Data("<script>alert(1)</script>".utf8)
+        for unsafeMIME in ["text/html", "image/svg+xml", "application/zip", "application/x-sh", "application/octet-stream", nil] as [String?] {
+            #expect(throws: BlobPayloadError.activeFormatDownloadOnly(mimeType: unsafeMIME ?? "unknown")) {
+                _ = try BlobFileHelper.writeTempFile(
+                    cid: "bafyactive123",
+                    mimeType: unsafeMIME,
+                    data: payload,
+                    directory: dir
+                )
+            }
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: dir.path).isEmpty)
+
+        let safeURL = try BlobFileHelper.writeTempFile(
+            cid: "bafysafe123",
+            mimeType: "text/plain",
+            data: Data("safe text".utf8),
+            directory: dir
+        )
+        let xattrSize = safeURL.withUnsafeFileSystemRepresentation { path -> Int in
+            guard let path else { return -1 }
+            return getxattr(path, BlobPayloadService.quarantineAttributeName, nil, 0, 0, 0)
+        }
+        #expect(xattrSize > 0)
+    }
+
+    @Test("RecordMenuDescriptors.blobRefMenu disables Quick Look for known download-only formats while keeping Download enabled")
+    @MainActor
+    func testBlobRefMenuDisablesQuickLookForDownloadOnlyFormats() {
+        for unsafeMIME in ["text/html", "image/svg+xml", "application/zip", "application/x-sh", "application/octet-stream"] {
+            let blob = BlobRefEntry(cid: "bafyreitestdownloadonly", mimeType: unsafeMIME, size: 128)
+            let menu = RecordMenuDescriptors.blobRefMenu(for: blob, hasAccount: true)
+            #expect(menu[0].id == "downloadBlob")
+            #expect(menu[0].isEnabled == true)
+            #expect(menu[1].id == "quickLookBlob")
+            #expect(menu[1].isEnabled == false)
+        }
+    }
+
+    @Test("RecordPreviewLifecycle deterministically deletes materialized preview files on dismissal, replacement, and teardown")
+    @MainActor
+    func testRecordPreviewLifecycleDeterministicCleanup() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ATProtoDriveRecordPreviewLifecycle-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let service = BlobPayloadService(previewRootDirectory: root)
+        let firstData = Data("first preview".utf8)
+        let secondData = Data("second preview".utf8)
+        let thirdData = Data("third preview".utf8)
+        let scope = RepositoryScope.permissionedSpace(
+            spaceURI: "at:space/did:plc:space1/com.example.drive/main",
+            writerDID: "did:plc:bob456",
+            accountDID: "did:plc:alice123"
+        )
+
+        let first = try await service.materializeVerifiedPreview(
+            for: BlobLocator(scope: scope, cid: CID.fromBlob(firstData).string),
+            data: firstData,
+            declaredMIMEType: "text/plain",
+            verifiedContentType: "text/plain"
+        )
+        let second = try await service.materializeVerifiedPreview(
+            for: BlobLocator(scope: scope, cid: CID.fromBlob(secondData).string),
+            data: secondData,
+            declaredMIMEType: "text/plain",
+            verifiedContentType: "text/plain"
+        )
+        let third = try await service.materializeVerifiedPreview(
+            for: BlobLocator(scope: scope, cid: CID.fromBlob(thirdData).string),
+            data: thirdData,
+            declaredMIMEType: "text/plain",
+            verifiedContentType: "text/plain"
+        )
+
+        let lifecycle = RecordPreviewLifecycle()
+
+        // 1. Replacement deletes the first preview file.
+        lifecycle.activate(first.fileURL)
+        #expect(FileManager.default.fileExists(atPath: first.fileURL.path))
+        lifecycle.activate(second.fileURL)
+        #expect(!FileManager.default.fileExists(atPath: first.fileURL.path))
+        #expect(FileManager.default.fileExists(atPath: second.fileURL.path))
+        #expect(lifecycle.activePreviewURL == second.fileURL)
+
+        // 2. Quick Look dismissal (quickLookURL -> nil) deletes the active preview file.
+        lifecycle.handleQuickLookURLChange(nil)
+        #expect(!FileManager.default.fileExists(atPath: second.fileURL.path))
+        #expect(lifecycle.activePreviewURL == nil)
+
+        // 3. Record change / view teardown cleanup deletes the active preview file.
+        lifecycle.activate(third.fileURL)
+        #expect(FileManager.default.fileExists(atPath: third.fileURL.path))
+        lifecycle.cleanup()
+        #expect(!FileManager.default.fileExists(atPath: third.fileURL.path))
+        #expect(lifecycle.activePreviewURL == nil)
     }
 }

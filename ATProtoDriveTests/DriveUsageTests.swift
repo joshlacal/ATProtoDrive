@@ -190,4 +190,127 @@ struct DriveUsageTests {
         #expect(model.query.folder == nil)
         #expect(model.selection.isEmpty)
     }
+
+    @MainActor @Test func storageLensQuickLookPopulatesPopOutPreviewWithoutMutatingStage() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+        let library = DriveLibrary(root: folder.root)
+        let disk = library.disk
+        let first = try await DriveFiles.text("Draft body", named: "Notes.txt", parent: nil, catalog: DriveCatalog(), storage: disk)
+        let notes = try #require(first.selection.first.flatMap { first.catalog.items[$0] })
+        let second = try await DriveFiles.text("Large report contents", named: "Report.txt", parent: nil, catalog: first.catalog, storage: disk)
+        let report = try #require(second.selection.first.flatMap { second.catalog.items[$0] })
+
+        let model = DriveBrowser(storage: disk, library: library, queue: .inMemory())
+        await model.load()
+
+        // Open a dirty Document Studio draft underneath Storage Lens.
+        model.requestEdit(notes)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while model.busy != nil && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        guard case .document(let draft) = model.stage else {
+            Issue.record("Expected Document Studio stage before opening Storage Lens")
+            return
+        }
+        draft.text = "Unsaved edits"
+
+        model.showUsage()
+        while (model.isMeasuringUsage || model.usage == nil) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        model.selection = [report.id]
+        #expect(model.requestQuickLook(report))
+        let previewDeadline = ContinuousClock.now + .seconds(10)
+        while (model.isPreparingPreview || model.popOutPreview == nil) && ContinuousClock.now < previewDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let popOutURL = try #require(model.popOutPreview)
+        let popOutDir = try #require(model.popOutPreviewDirectory)
+        #expect(FileManager.default.fileExists(atPath: popOutURL.path))
+        #expect(model.preview == nil)
+        #expect(model.stage == .document(draft))
+        #expect(draft.text == "Unsaved edits")
+        #expect(model.pendingStageTransition == nil)
+
+        // Closing Storage Lens clears pop-out preview and temp directory without disturbing stage.
+        model.closeStorageLens()
+        #expect(!model.isShowingStorageLens)
+        #expect(model.popOutPreview == nil)
+        #expect(model.popOutPreviewDirectory == nil)
+        #expect(!FileManager.default.fileExists(atPath: popOutDir.path))
+        #expect(model.stage == .document(draft))
+        #expect(draft.text == "Unsaved edits")
+        model.closeStage()
+    }
+
+    @Test func formatSizeClampsNegativesAndMeasureUsesNaturalNameTieBreaker() async throws {
+        #expect(DriveUsage.formatSize(0) == "0 bytes")
+        #expect(DriveUsage.formatSize(-128) == "0 bytes")
+
+        var catalog = DriveCatalog()
+        let file10 = DriveItem(name: "Photo 10.png", kind: .file, versions: [version("same")])
+        let file2 = DriveItem(name: "Photo 2.png", kind: .file, versions: [version("same")])
+        try catalog.insert(file10)
+        try catalog.insert(file2)
+
+        let usage = try await DriveUsage.measure(catalog)
+        #expect(usage.currentItems.map(\.item.name) == ["Photo 2.png", "Photo 10.png"])
+        #expect(usage.sharedBytes == 4)
+    }
+
+    @Test func measureLocalDiskFootprintCountsRegularFilesAndSkipsSymlinksAndMissingDirs() async throws {
+        let dir = try DriveTestDirectory()
+        defer { dir.cleanUp() }
+
+        let missing = dir.root.appendingPathComponent("DoesNotExist", isDirectory: true)
+        #expect(await DriveUsage.measureLocalDiskFootprint(at: missing) == 0)
+
+        let payload = Data(repeating: 0x41, count: 8_192)
+        let realFile = try dir.file("nested/cache.bin", bytes: payload)
+        let symlink = dir.root.appendingPathComponent("alias.bin")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: realFile)
+
+        let footprint = await DriveUsage.measureLocalDiskFootprint(at: dir.root)
+        #expect(footprint >= Int64(payload.count))
+
+        // Footprint should match the single real file (symlink must not double-count).
+        let singleFileValues = try realFile.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .fileSizeKey])
+        let expected = Int64(singleFileValues.totalFileAllocatedSize ?? singleFileValues.fileAllocatedSize ?? singleFileValues.fileSize ?? payload.count)
+        #expect(footprint == expected)
+    }
+
+    @Test func localFootprintMeasuresObjectsOfflineAndBackupsAndSkipsSymlinks() async throws {
+        let folder = try DriveTestDirectory()
+        defer { folder.cleanUp() }
+
+        let objectsDir = folder.root.appendingPathComponent("Objects", isDirectory: true)
+        let offlineDir = folder.root.appendingPathComponent("Offline/did-test", isDirectory: true)
+        let backupsDir = folder.root.appendingPathComponent("Encrypted Backups", isDirectory: true)
+        let fm = FileManager.default
+        try fm.createDirectory(at: objectsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: offlineDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: backupsDir, withIntermediateDirectories: true)
+
+        let objFile = objectsDir.appendingPathComponent("a.bin")
+        let offlineFile = offlineDir.appendingPathComponent("state.json")
+        let backupFile = backupsDir.appendingPathComponent("backup.atdlock")
+        try Data(repeating: 0xAA, count: 4096).write(to: objFile)
+        try Data(repeating: 0xBB, count: 2048).write(to: offlineFile)
+        try Data(repeating: 0xCC, count: 1024).write(to: backupFile)
+
+        // Symlinks must be ignored so external files cannot inflate footprint
+        let symlink = objectsDir.appendingPathComponent("link.bin")
+        try fm.createSymbolicLink(at: symlink, withDestinationURL: backupFile)
+
+        let usage = try await DriveUsage.measure(DriveCatalog(), libraryRoot: folder.root)
+        let footprint = try #require(usage.localFootprint)
+        #expect(footprint.objectsCacheBytes >= 4096)
+        #expect(footprint.offlineReplicaBytes >= 2048)
+        #expect(footprint.encryptedBackupsBytes >= 1024)
+        #expect(footprint.totalBytes == footprint.objectsCacheBytes + footprint.offlineReplicaBytes + footprint.encryptedBackupsBytes)
+    }
 }

@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import PetrelCore
 import SwiftUI
 import Testing
 @testable import ATProtoDrive
@@ -501,6 +503,7 @@ struct PublicBrowserPresentationTests {
         #expect(newCIDPruned == [item2.reference])
     }
 
+    @MainActor
     @Test("multi-selection inspector resolves common access classification")
     func multiSelectionInspector() {
         let did = ResolvedRepository.fixture.did
@@ -893,5 +896,276 @@ struct PublicBrowserPresentationTests {
         #expect(cache.sortEvaluationCount == 4)
         #expect(afterPage2.sortedItems.map(\.record.rkey) == ["a", "b", "c"])
         #expect(afterPage2.timestampColumns == ["archivedAt", "createdAt", "updatedAt"])
+    }
+
+    @Test("JSONTreeNode filters nested trees and formats copyable scalar and container values")
+    func jsonTreeFilteringAndCopyFormatting() throws {
+        let raw = #"""
+        {
+          "$type": "app.bsky.feed.post",
+          "text": "ATProtoDrive native macOS polish",
+          "count": 7,
+          "published": true,
+          "empty": null,
+          "embed": {
+            "images": [
+              { "alt": "Harbour sunrise", "aspect": 1.5 }
+            ]
+          }
+        }
+        """#
+        let root = try #require(JSONTreeNode.parse(rawJSON: raw))
+
+        // Scalar formatting
+        let textNode = try #require(root.children.first { $0.key == "text" })
+        #expect(textNode.formattedCopyValue() == "ATProtoDrive native macOS polish")
+        let countNode = try #require(root.children.first { $0.key == "count" })
+        #expect(countNode.formattedCopyValue() == "7")
+        let boolNode = try #require(root.children.first { $0.key == "published" })
+        #expect(boolNode.formattedCopyValue() == "true")
+        let nullNode = try #require(root.children.first { $0.key == "empty" })
+        #expect(nullNode.formattedCopyValue() == "null")
+
+        // Container formatting produces valid JSON
+        let embedNode = try #require(root.children.first { $0.key == "embed" })
+        let copiedEmbed = embedNode.formattedCopyValue()
+        #expect(copiedEmbed.contains("Harbour sunrise"))
+        #expect(JSONTreeNode.parse(rawJSON: copiedEmbed) != nil)
+
+        // Filtering preserves ancestor paths for deep matches
+        let filtered = try #require(root.filtered(matching: "sunrise"))
+        #expect(filtered.children.map(\.key) == ["embed"])
+        #expect(JSONTreeNode.matchingLeafCount(in: filtered) == 1)
+
+        // Non-matching query prunes entire tree
+        #expect(root.filtered(matching: "nonexistent-needle") == nil)
+    }
+
+    @Test("OpenPublicRepositorySheet surfaces Space URI validation hint and accepts valid handles, DIDs, and Bluesky URLs")
+    func openPublicRepositorySheetValidationHints() {
+        #expect(OpenPublicRepositorySheet.validationHint(for: "") == nil)
+        #expect(OpenPublicRepositorySheet.validationHint(for: "alice.bsky.social") == nil)
+        #expect(OpenPublicRepositorySheet.validationHint(for: "did:plc:4hqjfn7m6n5hno3doamuhgef") == nil)
+        #expect(OpenPublicRepositorySheet.validationHint(for: "https://bsky.app/profile/alice.bsky.social") == nil)
+        #expect(
+            OpenPublicRepositorySheet.validationHint(for: "at:space/did:plc:4hqjfn7m6n5hno3doamuhgef/space.swan.drive/self")
+                == "That looks like a Space URI. Use Open Space by URI instead."
+        )
+        #expect(
+            OpenPublicRepositorySheet.validationHint(for: "at:space/invalid")
+                == "That looks like a Space URI. Use Open Space by URI instead."
+        )
+        #expect(
+            OpenPublicRepositorySheet.validationHint(for: "hello world")
+                == "Identifiers cannot contain spaces."
+        )
+    }
+
+    @Test("PublicBlobThumbnailCache cancels queued waiters cleanly without starving subsequent fetches")
+    func thumbnailCacheCancellableSlotQueue() async throws {
+        let pngData = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")!
+        let cid1 = CID.fromBlob(pngData).string
+        let pngData2 = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==")!
+        let cid2 = CID.fromBlob(pngData2).string
+
+        actor BlockingGate {
+            var started = false
+            var startCont: CheckedContinuation<Void, Never>?
+            var releaseCont: CheckedContinuation<Void, Never>?
+            var released = false
+
+            func waitForStart() async {
+                if started { return }
+                await withCheckedContinuation { startCont = $0 }
+            }
+
+            func block() async {
+                started = true
+                startCont?.resume()
+                startCont = nil
+                if released { return }
+                await withCheckedContinuation { releaseCont = $0 }
+            }
+
+            func release() {
+                released = true
+                releaseCont?.resume()
+                releaseCont = nil
+            }
+        }
+
+        let gate = BlockingGate()
+        let service = BlobPayloadService { url, _ in
+            if url.absoluteString.contains(cid1) {
+                await gate.block()
+                return BlobPayloadResponse(data: pngData, contentType: "image/png")
+            }
+            return BlobPayloadResponse(data: pngData2, contentType: "image/png")
+        }
+
+        let cache = PublicBlobThumbnailCache(maxConcurrentFetches: 1)
+        let blob1 = BlobDescriptor(
+            locator: .fixturePublic(cid: cid1),
+            mimeType: "image/png",
+            declaredSize: pngData.count,
+            referenceCount: 1,
+            referenceIndexComplete: true,
+            availability: .available,
+            verification: .notVerified
+        )
+        let blob2 = BlobDescriptor(
+            locator: .fixturePublic(cid: cid2),
+            mimeType: "image/png",
+            declaredSize: pngData2.count,
+            referenceCount: 1,
+            referenceIndexComplete: true,
+            availability: .available,
+            verification: .notVerified
+        )
+
+        // Hold the sole fetch slot with blob1
+        let task1 = Task { await cache.thumbnail(for: blob1, using: service) }
+        await gate.waitForStart()
+
+        // Queue a waiter for blob2 and immediately cancel it
+        let cancelledTask = Task { await cache.thumbnail(for: blob2, using: service) }
+        try await Task.sleep(for: .milliseconds(25))
+        cancelledTask.cancel()
+        let cancelledResult = await cancelledTask.value
+        #expect(cancelledResult == nil)
+
+        // Release slot 1 and verify blob2 still fetches cleanly afterwards
+        await gate.release()
+        _ = await task1.value
+        let freshResult = await cache.thumbnail(for: blob2, using: service)
+        #expect(freshResult != nil)
+    }
+
+    @MainActor
+    @Test("renders offscreen Inspector and Public Repo browser snapshots when snapshot dir is configured")
+    func captureBrowserAndInspectorSnapshotsIfRequested() async throws {
+        guard let dir = try OmniPaletteTests.snapshotOutputDirectory() else {
+            return
+        }
+
+        let repo = ResolvedRepository.fixture
+        let sampleRecord = RecordRow(
+            uri: "at://\(repo.did)/app.bsky.feed.post/3lbk2q8m9x22a",
+            collection: "app.bsky.feed.post",
+            rkey: "3lbk2q8m9x22a",
+            cid: "bafyreigcxd76a5xqjzw2l6fq3u7d26hjtybdslqj2kxlzpvfyrvhycbr2a",
+            json: """
+            {
+              "$type": "app.bsky.feed.post",
+              "createdAt": "2026-12-28T16:40:00Z",
+              "langs": ["en"],
+              "text": "Native macOS ATProtoDrive inspector with adaptive syntax tints and copy feedback.",
+              "reply": {
+                "parent": {
+                  "uri": "at://did:plc:z72i7hdynmk6r22z27h6tvur/app.bsky.feed.post/3lbk1a1b2c3d4"
+                }
+              }
+            }
+            """,
+            blobEntries: [.init(cid: "bafkreicsnkqxg7mgszsr2q5rmauyvvzrxn7rfxrowoqdex4xnkzo6yieai", mimeType: "image/jpeg", size: 246_405)],
+            origin: .publicRepository(did: repo.did)
+        )
+        let locator = RecordLocator(
+            scope: repo.scope,
+            uri: sampleRecord.uri,
+            collection: sampleRecord.collection,
+            rkey: sampleRecord.rkey,
+            cid: sampleRecord.cid
+        )
+
+        let inspector = BrowserInspectorView(
+            reference: .record(locator),
+            record: sampleRecord,
+            referenceScanComplete: true,
+            onOpenBlob: { _ in },
+            onOpenATURI: { _ in }
+        )
+
+        try OmniPaletteTests.renderSnapshot(
+            view: inspector.preferredColorScheme(.dark),
+            appearance: NSAppearance(named: .darkAqua),
+            size: CGSize(width: 360, height: 680),
+            to: dir.appendingPathComponent("browser-inspector-dark.png")
+        )
+        try OmniPaletteTests.renderSnapshot(
+            view: inspector.preferredColorScheme(.light),
+            appearance: NSAppearance(named: .aqua),
+            size: CGSize(width: 360, height: 680),
+            to: dir.appendingPathComponent("browser-inspector-light.png")
+        )
+
+        // Capture full Public Files browser (list + contact sheet) + toolbar + inspector using offline fixture
+        let fixtureRepoStore = PublicRepositoryStore(
+            service: FixturePublicRepositoryService(),
+            blobService: FixturePublicBlobService()
+        )
+        let fixtureRecents = RecentRepositoryStore(persistence: MemoryRecentRepositoryPersistence())
+        let fixtureSession = BrowserSession()
+        try await PublicBrowserFixture.bootstrap(
+            session: fixtureSession,
+            repositoryStore: fixtureRepoStore,
+            recentRepositoryStore: fixtureRecents,
+            showPublicFiles: true
+        )
+        fixtureSession.searchPublicFiles("")
+        if let blobStore = fixtureRepoStore.blobStore() {
+            let defaultsKey = "ATProtoDrive.publicFilesShowContactSheet"
+            let priorValue = UserDefaults.standard.object(forKey: defaultsKey)
+            defer {
+                if let priorValue {
+                    UserDefaults.standard.set(priorValue, forKey: defaultsKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: defaultsKey)
+                }
+            }
+
+            let makeFilesView = {
+                HStack(spacing: 0) {
+                    BlobBrowserView(
+                        store: blobStore,
+                        session: fixtureSession,
+                        payloadService: PublicBrowserFixture.payloadService
+                    )
+                    if let locator = fixtureSession.inspectedFile,
+                       let blob = blobStore.blob(for: locator) {
+                        Rectangle()
+                            .fill(DriveTheme.hairlineDivider)
+                            .frame(width: 1)
+                        BlobInspectorView(
+                            blob: blob,
+                            references: blobStore.references(to: locator),
+                            payloadService: PublicBrowserFixture.payloadService
+                        )
+                        .environment(blobStore)
+                        .environment(fixtureSession)
+                        .frame(width: 350)
+                    }
+                }
+                .environment(\.publicBlobPayloadService, PublicBrowserFixture.payloadService)
+            }
+
+            UserDefaults.standard.set(false, forKey: defaultsKey)
+            try OmniPaletteTests.renderSnapshot(
+                view: makeFilesView().preferredColorScheme(.dark),
+                appearance: NSAppearance(named: .darkAqua),
+                size: CGSize(width: 1120, height: 660),
+                settleDuration: 0.25,
+                to: dir.appendingPathComponent("public-files-browser-dark.png")
+            )
+
+            UserDefaults.standard.set(true, forKey: defaultsKey)
+            try OmniPaletteTests.renderSnapshot(
+                view: makeFilesView().preferredColorScheme(.dark),
+                appearance: NSAppearance(named: .darkAqua),
+                size: CGSize(width: 1120, height: 660),
+                settleDuration: 0.35,
+                to: dir.appendingPathComponent("public-files-contact-sheet-dark.png")
+            )
+        }
     }
 }

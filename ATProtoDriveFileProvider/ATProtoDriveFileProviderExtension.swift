@@ -1,3 +1,6 @@
+#if canImport(AppKit)
+import AppKit
+#endif
 import FileProvider
 import Foundation
 import Network
@@ -6,10 +9,30 @@ private struct UncheckedBox<Value>: @unchecked Sendable {
     let value: Value
 }
 
+/// Ensures a completion callback is invoked at most once across task completion and cancellation paths.
+private final class OnceCallback<Arg>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: ((Arg) -> Void)?
+
+    init(_ handler: @escaping (Arg) -> Void) {
+        self.handler = handler
+    }
+
+    func call(_ arg: Arg) {
+        lock.lock()
+        let fn = handler
+        handler = nil
+        lock.unlock()
+        fn?(arg)
+    }
+}
+
 private final class DriveFileProviderEnumeratorAdapter: NSObject, NSFileProviderEnumerator, @unchecked Sendable {
     let engine: DriveFileProviderEngine
     let containerIdentifier: NSFileProviderItemIdentifier
     private var activeTask: Task<Void, Never>?
+    private var anchorTask: Task<Void, Never>?
+    private var isInvalidated = false
     private let lock = NSLock()
 
     init(engine: DriveFileProviderEngine, containerIdentifier: NSFileProviderItemIdentifier) {
@@ -20,25 +43,55 @@ private final class DriveFileProviderEnumeratorAdapter: NSObject, NSFileProvider
 
     func invalidate() {
         lock.lock()
+        isInvalidated = true
         let task = activeTask
+        let anchor = anchorTask
         activeTask = nil
+        anchorTask = nil
         lock.unlock()
         task?.cancel()
+        anchor?.cancel()
     }
 
-    private func setActive(_ task: Task<Void, Never>) {
+    private func setActive(_ task: Task<Void, Never>) -> Bool {
         lock.lock()
+        defer { lock.unlock() }
+        if isInvalidated {
+            return false
+        }
+        activeTask?.cancel()
         activeTask = task
-        lock.unlock()
+        return true
+    }
+
+    private func setAnchorTask(_ task: Task<Void, Never>) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if isInvalidated {
+            return false
+        }
+        anchorTask?.cancel()
+        anchorTask = task
+        return true
+    }
+
+    private func isCurrentlyInvalidated() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isInvalidated
     }
 
     func enumerateItems(for observer: any NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
+        if isCurrentlyInvalidated() {
+            observer.finishEnumeratingWithError(CocoaError(.userCancelled))
+            return
+        }
         let offset: Int
         if page == NSFileProviderPage.initialPageSortedByDate as NSFileProviderPage
             || page == NSFileProviderPage.initialPageSortedByName as NSFileProviderPage
             || page.rawValue.isEmpty {
             offset = 0
-        } else if let str = String(data: page.rawValue, encoding: .utf8), let parsed = Int(str) {
+        } else if let str = String(data: page.rawValue, encoding: .utf8), let parsed = Int(str), parsed >= 0 {
             offset = parsed
         } else {
             observer.finishEnumeratingWithError(NSFileProviderError(.pageExpired))
@@ -50,6 +103,7 @@ private final class DriveFileProviderEnumeratorAdapter: NSObject, NSFileProvider
         let containerID = self.containerIdentifier
         let task = Task {
             do {
+                try Task.checkCancellation()
                 let result = try await engine.enumerateItems(container: containerID, pageOffset: offset, pageSize: 500)
                 try Task.checkCancellation()
                 obsBox.value.didEnumerate(result.items)
@@ -65,23 +119,37 @@ private final class DriveFileProviderEnumeratorAdapter: NSObject, NSFileProvider
                 obsBox.value.finishEnumeratingWithError(mapped)
             }
         }
-        setActive(task)
+        if !setActive(task) {
+            task.cancel()
+        }
     }
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
-        let doneBox = UncheckedBox(value: completionHandler)
+        let once = OnceCallback(completionHandler)
+        if isCurrentlyInvalidated() {
+            once.call(nil)
+            return
+        }
         let engine = self.engine
-        Task {
+        let task = Task {
             do {
+                try Task.checkCancellation()
                 let anchor = try await engine.currentSyncAnchor()
-                doneBox.value(anchor.toFileProviderAnchor())
+                once.call(anchor.toFileProviderAnchor())
             } catch {
-                doneBox.value(nil)
+                once.call(nil)
             }
+        }
+        if !setAnchorTask(task) {
+            task.cancel()
         }
     }
 
     func enumerateChanges(for observer: any NSFileProviderChangeObserver, from syncAnchor: NSFileProviderSyncAnchor) {
+        if isCurrentlyInvalidated() {
+            observer.finishEnumeratingWithError(CocoaError(.userCancelled))
+            return
+        }
         guard let decoded = DriveSyncAnchor.from(syncAnchor) else {
             observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
             return
@@ -92,6 +160,7 @@ private final class DriveFileProviderEnumeratorAdapter: NSObject, NSFileProvider
         let containerID = self.containerIdentifier
         let task = Task {
             do {
+                try Task.checkCancellation()
                 let changes = try await engine.enumerateChanges(container: containerID, from: decoded)
                 try Task.checkCancellation()
                 if !changes.deleted.isEmpty {
@@ -109,7 +178,9 @@ private final class DriveFileProviderEnumeratorAdapter: NSObject, NSFileProvider
                 obsBox.value.finishEnumeratingWithError(mapped)
             }
         }
-        setActive(task)
+        if !setActive(task) {
+            task.cancel()
+        }
     }
 }
 
@@ -118,30 +189,57 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
     let domain: NSFileProviderDomain
     private let engine: DriveFileProviderEngine
     private let manager: NSFileProviderManager?
+    private let configStore: DriveSharedConfigStore
+    private let signalLedger: DriveSignalLedger
+    private let observerLock = NSLock()
+    private var changeCoalescer: DriveSignalCoalescer<DriveSignalScope>?
     private var pathMonitor: NWPathMonitor?
-    private var notificationTokens: [NSObjectProtocol] = []
+    private var signalTokens: [DriveSignalObserverToken] = []
     private var pollTask: Task<Void, Never>?
+    private var isInvalidated = false
+    private var lastNetworkTriggerAt: Date?
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         let manager = NSFileProviderManager(for: domain)
         self.manager = manager
         let configStore = DriveSharedConfigStore()
+        self.configStore = configStore
+        let signalLedger = DriveSignalLedger(root: configStore.root)
+        self.signalLedger = signalLedger
         let domainID = domain.identifier.rawValue
-        let domainDisplayName = domain.displayName
         let stateStore = DriveDomainStateStore(domainID: domainID, root: configStore.root)
+        let managerBox = UncheckedBox(value: manager)
 
         let notify: @Sendable (_ domainID: String, _ signalWorkingSet: Bool) -> Void = { changedID, signalWorkingSet in
             if signalWorkingSet {
-                let target = NSFileProviderDomain(
-                    identifier: NSFileProviderDomainIdentifier(rawValue: domainID),
-                    displayName: domainDisplayName
-                )
-                if let mgr = NSFileProviderManager(for: target) {
-                    mgr.signalEnumerator(for: .workingSet) { _ in }
-                }
+                managerBox.value?.signalEnumerator(for: .workingSet) { _ in }
             }
-            DriveDistributedSignals.post(DriveDistributedSignals.driveDidChange, domainID: changedID)
+            signalLedger.record(.driveDidChange, scope: .domain(changedID))
+        }
+
+        let openURL: @Sendable (URL) async -> Bool = { url in
+            #if canImport(AppKit)
+            await MainActor.run {
+                NSWorkspace.shared.open(url)
+            }
+            #else
+            _ = url
+            return false
+            #endif
+        }
+
+        let copyString: @Sendable (String) async -> Bool = { value in
+            #if canImport(AppKit)
+            await MainActor.run {
+                let pasteboard = NSPasteboard.general
+                pasteboard.clearContents()
+                return pasteboard.setString(value, forType: .string)
+            }
+            #else
+            _ = value
+            return false
+            #endif
         }
 
         if domainID == DriveDomainDescriptor.localDomainRawID {
@@ -152,7 +250,9 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
                 backend: .local(disk: disk),
                 stateStore: stateStore,
                 configStore: configStore,
-                onNotifyChange: notify
+                onNotifyChange: notify,
+                onOpenURL: openURL,
+                onCopyString: copyString
             )
         } else if (domain.userInfo?[DriveDomainDescriptor.userInfoKindKey] as? String) == "team"
                     || domainID.hasPrefix("team-") {
@@ -192,7 +292,9 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
                 ),
                 stateStore: stateStore,
                 configStore: configStore,
-                onNotifyChange: notify
+                onNotifyChange: notify,
+                onOpenURL: openURL,
+                onCopyString: copyString
             )
         } else {
             let resolvedDID: String = {
@@ -227,7 +329,9 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
                 ),
                 stateStore: stateStore,
                 configStore: configStore,
-                onNotifyChange: notify
+                onNotifyChange: notify,
+                onOpenURL: openURL,
+                onCopyString: copyString
             )
         }
 
@@ -239,71 +343,147 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
         let domainID = domain.identifier.rawValue
         let isCloud = domainID != DriveDomainDescriptor.localDomainRawID
 
-        let changeToken = DriveDistributedSignals.observe(DriveDistributedSignals.driveDidChange) { [weak self] changedDomainID in
-            guard let self else { return }
-            if changedDomainID == nil || changedDomainID == domainID {
-                self.manager?.signalEnumerator(for: .workingSet) { _ in }
-            }
+        let coalescer = DriveSignalCoalescer<DriveSignalScope>(delay: .milliseconds(150)) { [weak self] _ in
+            guard let self, let manager = self.manager else { return }
+            try? await manager.signalEnumerator(for: .workingSet)
         }
-        notificationTokens.append(changeToken)
 
-        if isCloud {
-            let syncToken = DriveDistributedSignals.observe(DriveDistributedSignals.syncRequested) { [weak self] targetDomainID in
-                guard let self else { return }
-                if targetDomainID == nil || targetDomainID == domainID {
-                    Task {
-                        await self.engine.scheduleBackgroundSync(force: true)
-                    }
+        let observedKinds: Set<DriveSignalKind> = isCloud
+            ? [.driveDidChange, .syncRequested, .authResolved, .configDidChange]
+            : [.driveDidChange]
+
+        let token = signalLedger.observe(kinds: observedKinds, domainID: domainID) { [weak self] entry in
+            guard let self else { return }
+            switch entry.kind {
+            case .driveDidChange:
+                Task {
+                    await coalescer.submit(entry.scope)
                 }
-            }
-            notificationTokens.append(syncToken)
-
-            let authToken = DriveDistributedSignals.observe(DriveDistributedSignals.authResolved) { [weak self] targetDomainID in
-                guard let self else { return }
-                if targetDomainID == nil || targetDomainID == domainID {
-                    Task {
-                        await self.engine.invalidateRemoteStorage()
+            case .syncRequested:
+                guard isCloud else { return }
+                Task {
+                    await self.engine.scheduleBackgroundSync(force: true)
+                }
+            case .authResolved:
+                guard isCloud else { return }
+                Task {
+                    await self.engine.invalidateRemoteStorage()
+                    await self.engine.scheduleBackgroundSync(force: false)
+                }
+            case .configDidChange:
+                guard isCloud else { return }
+                self.restartPollTask()
+                Task {
+                    let config = self.configStore.loadConfig()
+                    let did = await self.engine.accountDID
+                    if !config.isPaused(accountDID: did) {
                         await self.engine.scheduleBackgroundSync(force: false)
                     }
                 }
             }
-            notificationTokens.append(authToken)
+        }
 
-            let monitor = NWPathMonitor()
-            monitor.pathUpdateHandler = { [weak self] path in
-                guard path.status == .satisfied, let self else { return }
+        var monitor: NWPathMonitor?
+        if isCloud {
+            let nwMonitor = NWPathMonitor()
+            nwMonitor.pathUpdateHandler = { [weak self] path in
+                guard path.status == .satisfied, !path.isConstrained, let self else { return }
+                let shouldTrigger: Bool = {
+                    self.observerLock.lock()
+                    defer { self.observerLock.unlock() }
+                    guard !self.isInvalidated else { return false }
+                    let now = Date()
+                    if let last = self.lastNetworkTriggerAt, now.timeIntervalSince(last) < 2.0 {
+                        return false
+                    }
+                    self.lastNetworkTriggerAt = now
+                    return true
+                }()
+                guard shouldTrigger else { return }
                 Task {
-                    let changed = (try? await self.engine.syncWithRemote(force: false)) ?? false
-                    if changed {
-                        self.manager?.signalEnumerator(for: .workingSet) { _ in }
-                    }
+                    let config = self.configStore.loadConfig()
+                    let did = await self.engine.accountDID
+                    guard !config.isPaused(accountDID: did) else { return }
+                    await self.engine.scheduleBackgroundSync(force: false)
                 }
             }
-            monitor.start(queue: DispatchQueue(label: "blue.catbird.atprotodrive.fp.network"))
-            self.pathMonitor = monitor
+            nwMonitor.start(queue: DispatchQueue(label: "blue.catbird.atprotodrive.fp.network"))
+            monitor = nwMonitor
+        }
 
-            self.pollTask = Task.detached(priority: .utility) { [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(60))
-                    guard !Task.isCancelled, let self else { break }
-                    let changed = (try? await self.engine.syncWithRemote(force: false)) ?? false
-                    if changed {
-                        self.manager?.signalEnumerator(for: .workingSet) { _ in }
-                    }
-                }
-            }
+        observerLock.lock()
+        if isInvalidated {
+            observerLock.unlock()
+            token.invalidate()
+            monitor?.cancel()
+            Task { await coalescer.cancel() }
+            return
+        }
+        changeCoalescer = coalescer
+        signalTokens.append(token)
+        pathMonitor = monitor
+        observerLock.unlock()
+
+        if isCloud {
+            restartPollTask()
         }
     }
 
-    func invalidate() {
-        pollTask?.cancel()
-        pollTask = nil
-        pathMonitor?.cancel()
-        pathMonitor = nil
-        for token in notificationTokens {
-            DriveDistributedSignals.removeObserver(token)
+    private func restartPollTask() {
+        let task = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                let intervalSeconds: Int? = { [weak self] in
+                    guard let self else { return nil }
+                    let config = self.configStore.loadConfig()
+                    var seconds = config.clampedPollIntervalSeconds
+                    if ProcessInfo.processInfo.isLowPowerModeEnabled {
+                        seconds = min(seconds * 2, 3600)
+                    }
+                    return seconds
+                }()
+                guard let intervalSeconds else { break }
+                try? await Task.sleep(for: .seconds(intervalSeconds))
+                guard !Task.isCancelled, let self else { break }
+                let latestConfig = self.configStore.loadConfig()
+                let did = await self.engine.accountDID
+                guard !latestConfig.isPaused(accountDID: did) else { continue }
+                await self.engine.scheduleBackgroundSync(force: false)
+            }
         }
-        notificationTokens.removeAll()
+
+        observerLock.lock()
+        if isInvalidated {
+            observerLock.unlock()
+            task.cancel()
+            return
+        }
+        let previous = pollTask
+        pollTask = task
+        observerLock.unlock()
+        previous?.cancel()
+    }
+
+    func invalidate() {
+        observerLock.lock()
+        isInvalidated = true
+        let poll = pollTask
+        pollTask = nil
+        let monitor = pathMonitor
+        pathMonitor = nil
+        let tokens = signalTokens
+        signalTokens.removeAll()
+        let coalescer = changeCoalescer
+        changeCoalescer = nil
+        observerLock.unlock()
+
+        poll?.cancel()
+        monitor?.cancel()
+        for token in tokens {
+            token.invalidate()
+        }
+        if let coalescer {
+            Task { await coalescer.cancel() }
+        }
         let engine = self.engine
         Task { await engine.cancelBackgroundSync() }
     }
@@ -314,9 +494,12 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
         let engine = self.engine
         let task = Task {
             do {
+                try Task.checkCancellation()
                 let item = try await engine.item(for: identifier)
                 progress.completedUnitCount = 1
                 doneBox.value(item.value, nil)
+            } catch is CancellationError {
+                doneBox.value(nil, CocoaError(.userCancelled))
             } catch {
                 let mapped = await engine.mapToFileProviderError(error)
                 doneBox.value(nil, mapped)
@@ -335,10 +518,12 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
         let progress = Progress(totalUnitCount: 1)
         let doneBox = UncheckedBox(value: completionHandler)
         let progressBox = UncheckedBox(value: progress)
+        let versionBox = UncheckedBox(value: requestedVersion)
         let engine = self.engine
         let mgrBox = UncheckedBox(value: self.manager)
         let task = Task {
             do {
+                try Task.checkCancellation()
                 let tempRoot: URL
                 if let mgr = mgrBox.value {
                     tempRoot = try mgr.temporaryDirectoryURL()
@@ -347,7 +532,7 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
                 }
                 let fetched = try await engine.fetchContents(
                     for: itemIdentifier,
-                    requestedVersion: nil,
+                    requestedVersion: versionBox.value,
                     destinationDirectory: tempRoot,
                     progress: progressBox.value
                 )
@@ -378,6 +563,7 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
         let engine = self.engine
         let task = Task {
             do {
+                try Task.checkCancellation()
                 let created = try await engine.createItem(
                     template: template,
                     fields: fields,
@@ -413,6 +599,7 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
         let engine = self.engine
         let task = Task {
             do {
+                try Task.checkCancellation()
                 let updated = try await engine.modifyItem(
                     template: template,
                     changedFields: changedFields,
@@ -441,10 +628,12 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
     ) -> Progress {
         let progress = Progress(totalUnitCount: 1)
         let doneBox = UncheckedBox(value: completionHandler)
+        let versionBox = UncheckedBox(value: version)
         let engine = self.engine
         let task = Task {
             do {
-                try await engine.deleteItem(identifier: identifier, baseVersion: nil, options: options)
+                try Task.checkCancellation()
+                try await engine.deleteItem(identifier: identifier, baseVersion: versionBox.value, options: options)
                 progress.completedUnitCount = 1
                 doneBox.value(nil)
             } catch is CancellationError {
@@ -471,11 +660,11 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
         let progress = Progress(totalUnitCount: Int64(max(itemIdentifiers.count, 1)))
         let progressBox = UncheckedBox(value: progress)
         let perThumbBox = UncheckedBox(value: perThumbnailCompletionHandler)
-        let doneBox = UncheckedBox(value: completionHandler)
+        let doneOnce = OnceCallback(completionHandler)
         let engine = self.engine
         let task = Task {
             if Task.isCancelled || progressBox.value.isCancelled {
-                doneBox.value(CocoaError(.userCancelled))
+                doneOnce.call(CocoaError(.userCancelled))
                 return
             }
             await engine.fetchThumbnails(
@@ -487,9 +676,11 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
                 progressBox.value.completedUnitCount += 1
             }
             let cancelled = Task.isCancelled || progressBox.value.isCancelled
-            doneBox.value(cancelled ? CocoaError(.userCancelled) : nil)
+            doneOnce.call(cancelled ? CocoaError(.userCancelled) : nil)
         }
-        progress.cancellationHandler = { task.cancel() }
+        progress.cancellationHandler = {
+            task.cancel()
+        }
         return progress
     }
 
@@ -499,18 +690,19 @@ final class ATProtoDriveFileProviderExtension: NSObject, NSFileProviderReplicate
         completionHandler: @escaping ((any Error)?) -> Void
     ) -> Progress {
         let progress = Progress(totalUnitCount: 1)
-        let doneBox = UncheckedBox(value: completionHandler)
+        let doneOnce = OnceCallback(completionHandler)
         let engine = self.engine
         let task = Task {
             do {
+                try Task.checkCancellation()
                 try await engine.performAction(identifier: actionIdentifier, itemIDs: itemIdentifiers)
                 progress.completedUnitCount = 1
-                doneBox.value(nil)
+                doneOnce.call(nil)
             } catch is CancellationError {
-                doneBox.value(CocoaError(.userCancelled))
+                doneOnce.call(CocoaError(.userCancelled))
             } catch {
                 let mapped = await engine.mapToFileProviderError(error)
-                doneBox.value(mapped)
+                doneOnce.call(mapped)
             }
         }
         progress.cancellationHandler = { task.cancel() }

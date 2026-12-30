@@ -15,6 +15,30 @@ private actor TransportCallRecorder {
     }
 }
 
+private final class TwoPartyBarrier: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var arrived = 0
+    private var bothArrived = false
+
+    func arriveAndWait(timeout: TimeInterval) -> Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        arrived += 1
+        if arrived >= 2 {
+            bothArrived = true
+            condition.broadcast()
+            return true
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while !bothArrived {
+            if !condition.wait(until: deadline) {
+                return bothArrived
+            }
+        }
+        return true
+    }
+}
+
 private enum StubBlobProtocolAction: Sendable {
     case redirect(statusCode: Int, location: String)
     case response(statusCode: Int, headers: [String: String], chunks: [Data])
@@ -218,7 +242,7 @@ struct BlobPayloadServiceTests {
             _ = try await service.fetchVerifiedBlob(locator)
         }
 
-        let previewURL = try await service.previewFileURL(for: locator, mimeType: "image/png")
+        let previewURL = try service.previewFileURL(for: locator, mimeType: "image/png")
         await #expect(throws: expectedError) {
             _ = try await service.materializePreview(for: locator, mimeType: "image/png")
         }
@@ -674,8 +698,8 @@ struct BlobPayloadServiceTests {
             }
         }
 
-        let pngPreviewURL = try await BlobPayloadService(previewRootDirectory: root).previewFileURL(for: locator, mimeType: "image/png")
-        let pdfPreviewURL = try await BlobPayloadService(previewRootDirectory: root).previewFileURL(for: locator, mimeType: "application/pdf")
+        let pngPreviewURL = try BlobPayloadService(previewRootDirectory: root).previewFileURL(for: locator, mimeType: "image/png")
+        let pdfPreviewURL = try BlobPayloadService(previewRootDirectory: root).previewFileURL(for: locator, mimeType: "application/pdf")
         #expect(!FileManager.default.fileExists(atPath: pngPreviewURL.path))
         #expect(!FileManager.default.fileExists(atPath: pdfPreviewURL.path))
 
@@ -719,7 +743,7 @@ struct BlobPayloadServiceTests {
 
         let service = BlobPayloadService(previewRootDirectory: root)
         let locator = BlobLocator.fixturePublic(cid: "bafkreitestcid")
-        let disallowedURL = try await service.previewFileURL(for: locator, mimeType: "application/x-sh")
+        let disallowedURL = try service.previewFileURL(for: locator, mimeType: "application/x-sh")
         #expect(disallowedURL.lastPathComponent == "bafkreitestcid")
         #expect(disallowedURL.pathExtension.isEmpty)
     }
@@ -781,10 +805,710 @@ struct BlobPayloadServiceTests {
                 BlobPayloadResponse(data: payload, contentType: "text/plain")
             }
         )
-        let expectedURL = try await failingService.previewFileURL(for: locator, mimeType: "text/plain")
+        let expectedURL = try failingService.previewFileURL(for: locator, mimeType: "text/plain")
         await #expect(throws: BlobPayloadError.quarantineFailed(path: expectedURL.path, reason: "injected failure")) {
             _ = try await failingService.materializePreview(for: locator, mimeType: "text/plain")
         }
         #expect(!FileManager.default.fileExists(atPath: expectedURL.path))
+    }
+
+    @Test("reuses verified quarantined preview from disk with zero transport calls and re-downloads on corruption or oversize")
+    func reusesVerifiedPreviewFromDiskAndRecoversFromCorruption() async throws {
+        let root = try FixtureRoot.make(prefix: "blob-payload-preview-reuse")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let payload = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02, 0x03, 0x04])
+        let cid = CID.fromBlob(payload).string
+        let locator = BlobLocator.fixturePublic(cid: cid)
+        let recorder = TransportCallRecorder()
+
+        let service = BlobPayloadService(previewRootDirectory: root) { url, _ in
+            await recorder.record(url)
+            return BlobPayloadResponse(data: payload, contentType: "image/png")
+        }
+
+        // First call downloads and materializes quarantined preview
+        let first = try await service.materializePreview(for: locator, mimeType: "image/png")
+        #expect(await recorder.urls.count == 1)
+        #expect(BlobPayloadService.hasQuarantineAttribute(at: first.fileURL))
+
+        // Second call serves verified quarantined file from disk with zero transport calls
+        let second = try await service.materializePreview(for: locator, mimeType: "image/png")
+        #expect(second == first)
+        #expect(await recorder.urls.count == 1)
+
+        // Calling without an explicit mimeType also reuses the safe on-disk preview
+        let third = try await service.materializePreview(for: locator, mimeType: nil)
+        #expect(third.fileURL == first.fileURL)
+        #expect(third.contentType == "image/png")
+        #expect(await recorder.urls.count == 1)
+
+        // Simulate missing quarantine on a verified on-disk preview -> quarantine is re-applied
+        // on disk hit with zero transport calls (uses injected checker because macOS App Sandbox
+        // automatically quarantines files written inside the test host container).
+        let appliedQuarantineURLs = OSAllocatedUnfairLock(initialState: [URL]())
+        let reQuarantineTransportRecorder = TransportCallRecorder()
+        let reQuarantineService = BlobPayloadService(
+            previewRootDirectory: root,
+            applyQuarantine: { url in
+                appliedQuarantineURLs.withLock { $0.append(url) }
+                try BlobPayloadService.applyQuarantineAttribute(to: url)
+            },
+            hasQuarantine: { _ in false },
+            transport: { url, _ in
+                await reQuarantineTransportRecorder.record(url)
+                return BlobPayloadResponse(data: payload, contentType: "image/png")
+            }
+        )
+        let reQuarantined = try await reQuarantineService.materializePreview(for: locator, mimeType: "image/png")
+        #expect(reQuarantined.fileURL == first.fileURL)
+        #expect(appliedQuarantineURLs.withLock { $0 } == [first.fileURL])
+        #expect(BlobPayloadService.hasQuarantineAttribute(at: reQuarantined.fileURL))
+        #expect(await reQuarantineTransportRecorder.urls.isEmpty)
+
+        // Corrupt the on-disk file -> stale file is deleted and re-downloaded from transport
+        try Data("corrupted-preview-bytes".utf8).write(to: first.fileURL, options: [.atomic])
+        let repaired = try await service.materializePreview(for: locator, mimeType: "image/png")
+        #expect(await recorder.urls.count == 2)
+        #expect(try Data(contentsOf: repaired.fileURL) == payload)
+        #expect(BlobPayloadService.hasQuarantineAttribute(at: repaired.fileURL))
+
+        // Oversized cached file relative to maxBytes is removed and falls through to transport
+        await #expect(throws: BlobPayloadError.payloadTooLarge(maxBytes: 4)) {
+            _ = try await service.materializePreview(for: locator, mimeType: "image/png", maxBytes: 4)
+        }
+        #expect(await recorder.urls.count == 3)
+        #expect(!FileManager.default.fileExists(atPath: repaired.fileURL.path))
+
+        // Missing quarantine on disk fails closed when quarantine cannot be re-applied
+        let restored = try await service.materializePreview(for: locator, mimeType: "image/png")
+        #expect(await recorder.urls.count == 4)
+        #expect(BlobPayloadService.hasQuarantineAttribute(at: restored.fileURL))
+        let failRecorder = TransportCallRecorder()
+        let failingQuarantineService = BlobPayloadService(
+            previewRootDirectory: root,
+            applyQuarantine: { url in
+                throw BlobPayloadError.quarantineFailed(path: url.path, reason: "injected failure")
+            },
+            hasQuarantine: { _ in false },
+            transport: { url, _ in
+                await failRecorder.record(url)
+                return BlobPayloadResponse(data: payload, contentType: "image/png")
+            }
+        )
+        await #expect(throws: BlobPayloadError.quarantineFailed(path: restored.fileURL.path, reason: "injected failure")) {
+            _ = try await failingQuarantineService.materializePreview(for: locator, mimeType: "image/png")
+        }
+        #expect(await failRecorder.urls.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: restored.fileURL.path))
+    }
+
+    @Test("downloadBlob persists com.apple.quarantine with ATProtoDrive agent metadata and fails closed on quarantine failure")
+    func downloadBlobQuarantinesAndFailsClosed() async throws {
+        let root = try FixtureRoot.make(prefix: "blob-payload-download-quarantine")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let payload = Data("<html><body>untrusted public download</body></html>".utf8)
+        let cid = CID.fromBlob(payload).string
+        let locator = BlobLocator.fixturePublic(cid: cid)
+        let destinationURL = root.appendingPathComponent("download.html", isDirectory: false)
+
+        let service = BlobPayloadService(previewRootDirectory: root) { _, _ in
+            BlobPayloadResponse(data: payload, contentType: "text/html")
+        }
+        let result = try await service.downloadBlob(locator, to: destinationURL)
+        #expect(result.destinationURL == destinationURL)
+        #expect(try Data(contentsOf: destinationURL) == payload)
+
+        let xattrSize = destinationURL.withUnsafeFileSystemRepresentation { path -> Int in
+            guard let path else { return -1 }
+            return getxattr(path, BlobPayloadService.quarantineAttributeName, nil, 0, 0, 0)
+        }
+        #expect(xattrSize > 0)
+        let resourceValues = try destinationURL.resourceValues(forKeys: [.quarantinePropertiesKey])
+        let quarantineProps = try #require(resourceValues.quarantineProperties)
+        #expect(quarantineProps[kLSQuarantineAgentNameKey as String] as? String == "ATProtoDrive")
+
+        // Fail closed for a brand-new destination: no file left behind on disk.
+        let newTargetURL = root.appendingPathComponent("fail-new.html", isDirectory: false)
+        let failingService = BlobPayloadService(
+            previewRootDirectory: root,
+            applyQuarantine: { url in
+                throw BlobPayloadError.quarantineFailed(path: url.path, reason: "injected download failure")
+            },
+            transport: { _, _ in
+                BlobPayloadResponse(data: payload, contentType: "text/html")
+            }
+        )
+        do {
+            _ = try await failingService.downloadBlob(locator, to: newTargetURL)
+            Issue.record("Expected quarantineFailed error for new destination")
+        } catch let error as BlobPayloadError {
+            guard case .quarantineFailed(_, let reason) = error else {
+                Issue.record("Expected quarantineFailed, got \(error)")
+                return
+            }
+            #expect(reason == "injected download failure")
+        }
+        #expect(!FileManager.default.fileExists(atPath: newTargetURL.path))
+
+        // Overwrite safety: if quarantine fails while overwriting an existing file, preserve the existing file.
+        let existingTargetURL = root.appendingPathComponent("existing.html", isDirectory: false)
+        let originalBytes = Data("original safe content".utf8)
+        try originalBytes.write(to: existingTargetURL)
+        do {
+            _ = try await failingService.downloadBlob(locator, to: existingTargetURL)
+            Issue.record("Expected quarantineFailed error for overwrite destination")
+        } catch let error as BlobPayloadError {
+            guard case .quarantineFailed(_, let reason) = error else {
+                Issue.record("Expected quarantineFailed, got \(error)")
+                return
+            }
+            #expect(reason == "injected download failure")
+        }
+        #expect(try Data(contentsOf: existingTargetURL) == originalBytes)
+        let remainingEntries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        #expect(!remainingEntries.contains { $0.hasSuffix(".tmp") })
+    }
+
+    @Test("preserves existing destination file when sibling staging is denied and quarantine fails")
+    func preservesExistingFileWhenSiblingStagingDeniedAndQuarantineFails() throws {
+        let root = try FixtureRoot.make(prefix: "blob-payload-denied-sibling-staging")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let existingURL = root.appendingPathComponent("existing.html", isDirectory: false)
+        let originalBytes = Data("original user file bytes".utf8)
+        let newBytes = Data("<html>untrusted replacement</html>".utf8)
+        try originalBytes.write(to: existingURL)
+
+        let deniedSiblingWriter: BlobPayloadService.SiblingStageWriter = { _, _ in
+            throw POSIXError(.EPERM)
+        }
+
+        // Case 1: Sibling staging is denied, item-replacement staging is available,
+        // and quarantine fails -> replacement stage is cleaned up and original bytes stay intact.
+        let quarantinedURLs = OSAllocatedUnfairLock(initialState: [URL]())
+        let createdReplacementDirs = OSAllocatedUnfairLock(initialState: [URL]())
+        do {
+            try BlobPayloadService.writeVerifiedDataAtomically(
+                newBytes,
+                to: existingURL,
+                applyQuarantine: { url in
+                    quarantinedURLs.withLock { $0.append(url) }
+                    throw BlobPayloadError.quarantineFailed(
+                        path: url.path,
+                        reason: "injected fallback quarantine failure"
+                    )
+                },
+                writeSiblingStage: deniedSiblingWriter,
+                createReplacementDirectory: { destinationURL in
+                    let dir = try FileManager.default.url(
+                        for: .itemReplacementDirectory,
+                        in: .userDomainMask,
+                        appropriateFor: destinationURL,
+                        create: true
+                    )
+                    createdReplacementDirs.withLock { $0.append(dir) }
+                    return dir
+                }
+            )
+            Issue.record("Expected quarantineFailed error when item-replacement quarantine fails")
+        } catch let error as BlobPayloadError {
+            guard case .quarantineFailed(_, let reason) = error else {
+                Issue.record("Expected quarantineFailed, got \(error)")
+                return
+            }
+            #expect(reason == "injected fallback quarantine failure")
+        }
+
+        // Quarantine was attempted on the staged replacement file, never on the live destination.
+        let attempted = quarantinedURLs.withLock { $0 }
+        #expect(attempted.count == 1)
+        #expect(attempted.first?.standardizedFileURL != existingURL.standardizedFileURL)
+        for dir in createdReplacementDirs.withLock({ $0 }) {
+            #expect(!FileManager.default.fileExists(atPath: dir.path))
+        }
+        #expect(FileManager.default.fileExists(atPath: existingURL.path))
+        #expect(try Data(contentsOf: existingURL) == originalBytes)
+
+        // Case 2: Both sibling staging and item-replacement staging are denied while
+        // destination already exists -> overwrite is declined before touching the existing file.
+        let quarantineCalledWhenNoStaging = OSAllocatedUnfairLock(initialState: false)
+        do {
+            try BlobPayloadService.writeVerifiedDataAtomically(
+                newBytes,
+                to: existingURL,
+                applyQuarantine: { url in
+                    quarantineCalledWhenNoStaging.withLock { $0 = true }
+                    throw BlobPayloadError.quarantineFailed(
+                        path: url.path,
+                        reason: "should not reach direct quarantine"
+                    )
+                },
+                writeSiblingStage: deniedSiblingWriter,
+                createReplacementDirectory: { _ in
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+            )
+            Issue.record("Expected quarantineFailed error when safe staging is unavailable for overwrite")
+        } catch let error as BlobPayloadError {
+            guard case .quarantineFailed(let path, _) = error else {
+                Issue.record("Expected quarantineFailed, got \(error)")
+                return
+            }
+            #expect(path == existingURL.path)
+        }
+        #expect(!quarantineCalledWhenNoStaging.withLock { $0 })
+        #expect(FileManager.default.fileExists(atPath: existingURL.path))
+        #expect(try Data(contentsOf: existingURL) == originalBytes)
+
+        // Case 3: Both staging paths denied, destination is brand new, and quarantine fails
+        // -> fail closed and remove the newly created file.
+        let newDestinationURL = root.appendingPathComponent("brand-new.html", isDirectory: false)
+        do {
+            try BlobPayloadService.writeVerifiedDataAtomically(
+                newBytes,
+                to: newDestinationURL,
+                applyQuarantine: { url in
+                    throw BlobPayloadError.quarantineFailed(
+                        path: url.path,
+                        reason: "injected new-file quarantine failure"
+                    )
+                },
+                writeSiblingStage: deniedSiblingWriter,
+                createReplacementDirectory: { _ in
+                    throw CocoaError(.fileWriteNoPermission)
+                }
+            )
+            Issue.record("Expected quarantineFailed error for brand-new destination")
+        } catch let error as BlobPayloadError {
+            guard case .quarantineFailed(_, let reason) = error else {
+                Issue.record("Expected quarantineFailed, got \(error)")
+                return
+            }
+            #expect(reason == "injected new-file quarantine failure")
+        }
+        #expect(!FileManager.default.fileExists(atPath: newDestinationURL.path))
+
+        // Case 4: Denied sibling staging succeeds via item-replacement staging when quarantine succeeds.
+        try BlobPayloadService.writeVerifiedDataAtomically(
+            newBytes,
+            to: existingURL,
+            applyQuarantine: BlobPayloadService.applyQuarantineAttribute(to:),
+            writeSiblingStage: deniedSiblingWriter
+        )
+        #expect(try Data(contentsOf: existingURL) == newBytes)
+        let xattrSize = existingURL.withUnsafeFileSystemRepresentation { path -> Int in
+            guard let path else { return -1 }
+            return getxattr(path, BlobPayloadService.quarantineAttributeName, nil, 0, 0, 0)
+        }
+        #expect(xattrSize > 0)
+    }
+
+    @Test("materializeVerifiedPreview rejects active formats and MIME mismatches for record blobs without writing to disk")
+    func materializeVerifiedPreviewRejectsUnsafeRecordFormats() async throws {
+        let root = try FixtureRoot.make(prefix: "blob-payload-record-preview-reject")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let payload = Data("<svg onload=alert(1)></svg>".utf8)
+        let cid = CID.fromBlob(payload).string
+        let locator = BlobLocator(
+            scope: .permissionedSpace(
+                spaceURI: "at:space/did:plc:space1/com.example.drive/main",
+                writerDID: "did:plc:bob456",
+                accountDID: "did:plc:alice123"
+            ),
+            cid: cid
+        )
+        let service = BlobPayloadService(previewRootDirectory: root)
+
+        let unsafeCases: [(declared: String?, verified: String?, requireServer: Bool, expected: String)] = [
+            ("text/html", "text/html", true, "text/html"),
+            ("image/svg+xml", "image/svg+xml", true, "image/svg+xml"),
+            ("application/zip", "application/zip", true, "application/zip"),
+            ("application/x-sh", "application/x-sh", true, "application/x-sh"),
+            ("application/octet-stream", "application/octet-stream", true, "application/octet-stream"),
+            (nil, nil, true, "unknown"),
+            (nil, nil, false, "unknown"),
+            ("image/png", nil, true, "unknown"),
+            ("image/png", "text/html", true, "text/html"),
+            ("image/png", "application/pdf", true, "application/pdf"),
+            ("text/html", "image/png", true, "text/html")
+        ]
+
+        for testCase in unsafeCases {
+            await #expect(throws: BlobPayloadError.activeFormatDownloadOnly(mimeType: testCase.expected)) {
+                _ = try await service.materializeVerifiedPreview(
+                    for: locator,
+                    data: payload,
+                    declaredMIMEType: testCase.declared,
+                    verifiedContentType: testCase.verified,
+                    requireVerifiedContentType: testCase.requireServer
+                )
+            }
+        }
+
+        let entries = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        #expect(entries.isEmpty)
+    }
+
+    @Test("materializeVerifiedPreview materializes allowlisted record previews in 0o700 dir with 0o600 permissions, safe extension, and quarantine")
+    func materializeVerifiedPreviewAllowsSafeRecordFormats() async throws {
+        let root = try FixtureRoot.make(prefix: "blob-payload-record-preview-safe")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let payload = Data("safe record preview text".utf8)
+        let cid = CID.fromBlob(payload).string
+        let locator = BlobLocator(
+            scope: .permissionedSpace(
+                spaceURI: "at:space/did:plc:space1/com.example.drive/main",
+                writerDID: "did:plc:bob456",
+                accountDID: "did:plc:alice123"
+            ),
+            cid: cid
+        )
+
+        let service = BlobPayloadService(previewRootDirectory: root)
+        let preview = try await service.materializeVerifiedPreview(
+            for: locator,
+            data: payload,
+            declaredMIMEType: "text/plain",
+            verifiedContentType: "text/plain; charset=utf-8",
+            requireVerifiedContentType: true
+        )
+
+        #expect(preview.contentType == "text/plain")
+        #expect(preview.fileURL.pathExtension == "txt")
+        #expect(try Data(contentsOf: preview.fileURL) == payload)
+
+        let parentDir = preview.fileURL.deletingLastPathComponent()
+        let dirMode = try FileManager.default.attributesOfItem(atPath: parentDir.path)[.posixPermissions] as? Int
+        let fileMode = try FileManager.default.attributesOfItem(atPath: preview.fileURL.path)[.posixPermissions] as? Int
+        #expect(dirMode == 0o700)
+        #expect(fileMode == 0o600)
+
+        let xattrSize = preview.fileURL.withUnsafeFileSystemRepresentation { path -> Int in
+            guard let path else { return -1 }
+            return getxattr(path, BlobPayloadService.quarantineAttributeName, nil, 0, 0, 0)
+        }
+        #expect(xattrSize > 0)
+        let resourceValues = try preview.fileURL.resourceValues(forKeys: [.quarantinePropertiesKey])
+        let quarantineProps = try #require(resourceValues.quarantineProperties)
+        #expect(quarantineProps[kLSQuarantineAgentNameKey as String] as? String == "ATProtoDrive")
+
+        // Fail closed when quarantine injection fails: no file or per-preview directory remains.
+        let failRoot = try FixtureRoot.make(prefix: "blob-payload-record-preview-qfail")
+        defer { try? FileManager.default.removeItem(at: failRoot) }
+        let failingService = BlobPayloadService(
+            previewRootDirectory: failRoot,
+            applyQuarantine: { url in
+                throw BlobPayloadError.quarantineFailed(path: url.path, reason: "injected record preview failure")
+            }
+        )
+        do {
+            _ = try await failingService.materializeVerifiedPreview(
+                for: locator,
+                data: payload,
+                declaredMIMEType: "text/plain",
+                verifiedContentType: "text/plain",
+                requireVerifiedContentType: true
+            )
+            Issue.record("Expected quarantineFailed error")
+        } catch let error as BlobPayloadError {
+            guard case .quarantineFailed(_, let reason) = error else {
+                Issue.record("Expected quarantineFailed, got \(error)")
+                return
+            }
+            #expect(reason == "injected record preview failure")
+        }
+
+        // Sweep stale preview directories cleans up root contents.
+        BlobPayloadService.sweepStalePreviewDirectories(in: root)
+        let afterSweep = try FileManager.default.contentsOfDirectory(atPath: root.path)
+        #expect(afterSweep.isEmpty)
+    }
+
+    @Test("concurrent BlobPayloadService operations overlap on background I/O executor without actor serialization")
+    func concurrentOperationsOverlapWithoutActorSerialization() async throws {
+        let root = try FixtureRoot.make(prefix: "blob-payload-concurrency")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let payloadA = Data("concurrent-preview-payload".utf8)
+        let payloadB = Data("concurrent-download-payload".utf8)
+        let cidA = CID.fromBlob(payloadA).string
+        let locatorA = BlobLocator.fixturePublic(cid: cidA)
+        let destinationB = root.appendingPathComponent("download-b.bin", isDirectory: false)
+
+        // Barrier-synchronized test: materializePreview and writeQuarantinedDownload on the same
+        // service instance must enter applyQuarantine concurrently rather than serializing.
+        let barrier = TwoPartyBarrier()
+        let overlapObserved = OSAllocatedUnfairLock(initialState: [Bool]())
+        let service = BlobPayloadService(
+            previewRootDirectory: root,
+            applyQuarantine: { url in
+                let overlapped = barrier.arriveAndWait(timeout: 5.0)
+                overlapObserved.withLock { $0.append(overlapped) }
+                try BlobPayloadService.applyQuarantineAttribute(to: url)
+            },
+            transport: { _, _ in
+                BlobPayloadResponse(data: payloadA, contentType: "text/plain")
+            }
+        )
+
+        async let previewTask = service.materializePreview(for: locatorA, mimeType: "text/plain")
+        async let downloadTask: Void = service.writeQuarantinedDownload(payloadB, to: destinationB)
+
+        let preview = try await previewTask
+        try await downloadTask
+
+        #expect(overlapObserved.withLock { $0 } == [true, true])
+        #expect(try Data(contentsOf: preview.fileURL) == payloadA)
+        #expect(try Data(contentsOf: destinationB) == payloadB)
+
+        // Also verify fetchVerifiedBlob completes while writeQuarantinedDownload is blocked in disk I/O.
+        let (downloadEnteredStream, downloadEnteredContinuation) = AsyncStream<Void>.makeStream()
+        let releaseDownload = DispatchSemaphore(value: 0)
+        let fetchPayload = Data("concurrent-fetch-payload".utf8)
+        let fetchCID = CID.fromBlob(fetchPayload).string
+        let fetchLocator = BlobLocator.fixturePublic(cid: fetchCID)
+        let blockedDownloadURL = root.appendingPathComponent("blocked-download.bin", isDirectory: false)
+
+        let blockedService = BlobPayloadService(
+            previewRootDirectory: root,
+            applyQuarantine: { url in
+                downloadEnteredContinuation.yield()
+                downloadEnteredContinuation.finish()
+                _ = releaseDownload.wait(timeout: .now() + 5.0)
+                try BlobPayloadService.applyQuarantineAttribute(to: url)
+            },
+            transport: { _, _ in
+                BlobPayloadResponse(data: fetchPayload, contentType: "application/octet-stream")
+            }
+        )
+
+        let downloadHolder = Task {
+            try await blockedService.writeQuarantinedDownload(payloadB, to: blockedDownloadURL)
+        }
+        defer { releaseDownload.signal() }
+
+        var enteredIterator = downloadEnteredStream.makeAsyncIterator()
+        _ = await enteredIterator.next()
+
+        let fetched = try await blockedService.fetchVerifiedBlob(fetchLocator)
+        #expect(fetched.data == fetchPayload)
+
+        releaseDownload.signal()
+        try await downloadHolder.value
+        #expect(try Data(contentsOf: blockedDownloadURL) == payloadB)
+    }
+
+    @Test("streaming file verification handles multi-megabyte cached files, maxBytes, symlinks, and corruption recovery")
+    func streamingVerificationHandlesMultiMegabyteFilesSymlinksOversizeAndCorruption() async throws {
+        let root = try FixtureRoot.make(prefix: "blob-payload-streaming-verify")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        // 2 MiB + 137 bytes -> spans 32 full 64 KiB chunks plus a partial trailing chunk.
+        let payload: Data = {
+            let block = Data((0 ..< 4_096).map { UInt8(($0 &* 31) & 0xFF) })
+            var data = Data()
+            data.reserveCapacity(2 * 1024 * 1024 + 137)
+            for _ in 0 ..< 512 {
+                data.append(block)
+            }
+            data.append(contentsOf: (0 ..< 137).map { UInt8($0) })
+            return data
+        }()
+        let cid = CID.fromBlob(payload).string
+        let expectedHex = Self.sha256Hex(payload)
+        let locator = BlobLocator.fixturePublic(cid: cid)
+        let recorder = TransportCallRecorder()
+
+        let service = BlobPayloadService(previewRootDirectory: root) { url, _ in
+            await recorder.record(url)
+            return BlobPayloadResponse(data: payload, contentType: "application/pdf")
+        }
+
+        // Initial fetch materializes the multi-megabyte cached preview.
+        let first = try await service.materializePreview(for: locator, mimeType: "application/pdf")
+        #expect(await recorder.urls.count == 1)
+        #expect(first.verification.byteCount == Int64(payload.count))
+        #expect(first.verification.sha256Hex == expectedHex)
+
+        // Cache hit verifies in streaming chunks with zero transport calls.
+        let cached = try await service.materializePreview(for: locator, mimeType: "application/pdf")
+        #expect(cached == first)
+        #expect(await recorder.urls.count == 1)
+
+        // Direct verifyFile checks exact byteCount, maxBytes bound, and O_NOFOLLOW symlink rejection.
+        let directVerification = try BlobPayloadService.verifyFile(
+            at: first.fileURL,
+            expectedCID: cid,
+            maxBytes: payload.count
+        )
+        #expect(directVerification.byteCount == Int64(payload.count))
+        #expect(directVerification.sha256Hex == expectedHex)
+
+        #expect(throws: BlobPayloadError.payloadTooLarge(maxBytes: payload.count - 1)) {
+            _ = try BlobPayloadService.verifyFile(
+                at: first.fileURL,
+                expectedCID: cid,
+                maxBytes: payload.count - 1
+            )
+        }
+
+        let standaloneSymlink = root.appendingPathComponent("link.pdf", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: standaloneSymlink, withDestinationURL: first.fileURL)
+        do {
+            _ = try BlobPayloadService.verifyFile(
+                at: standaloneSymlink,
+                expectedCID: cid,
+                maxBytes: payload.count
+            )
+            Issue.record("Expected POSIXError.ELOOP when opening a symlink with O_NOFOLLOW")
+        } catch let error as POSIXError {
+            #expect(error.code == .ELOOP)
+        }
+
+        // Replace cached preview with a symlink to a valid external copy -> rejected, symlink removed,
+        // external target preserved, and regular quarantined preview re-downloaded.
+        let externalTarget = root.appendingPathComponent("external-target.pdf", isDirectory: false)
+        try payload.write(to: externalTarget)
+        try FileManager.default.removeItem(at: first.fileURL)
+        try FileManager.default.createSymbolicLink(at: first.fileURL, withDestinationURL: externalTarget)
+
+        let afterSymlink = try await service.materializePreview(for: locator, mimeType: "application/pdf")
+        #expect(await recorder.urls.count == 2)
+        #expect(afterSymlink.fileURL == first.fileURL)
+        #expect(FileManager.default.fileExists(atPath: externalTarget.path))
+        let postSymlinkValues = try afterSymlink.fileURL.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey])
+        #expect(postSymlinkValues.isSymbolicLink != true)
+        #expect(postSymlinkValues.isRegularFile == true)
+        #expect(BlobPayloadService.hasQuarantineAttribute(at: afterSymlink.fileURL))
+
+        // Corrupt a byte in the final chunk -> detected by streaming verification, deleted, and re-downloaded.
+        var corrupted = payload
+        corrupted[corrupted.count - 1] ^= 0xFF
+        try corrupted.write(to: afterSymlink.fileURL, options: [.atomic])
+        try BlobPayloadService.applyQuarantineAttribute(to: afterSymlink.fileURL)
+
+        let repaired = try await service.materializePreview(for: locator, mimeType: "application/pdf")
+        #expect(await recorder.urls.count == 3)
+        #expect(try Data(contentsOf: repaired.fileURL) == payload)
+        #expect(BlobPayloadService.hasQuarantineAttribute(at: repaired.fileURL))
+    }
+
+    @Test("materializePreview with nil mimeType probes allowlisted extensions deterministically without directory enumeration")
+    func directProbeCacheLookupResolvesSortedExtensionsWithoutDirectoryEnumeration() async throws {
+        let root = try FixtureRoot.make(prefix: "blob-payload-direct-probe")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let payload = Data("deterministic-direct-probe-preview".utf8)
+        let cid = CID.fromBlob(payload).string
+        let locator = BlobLocator.fixturePublic(cid: cid)
+        let recorder = TransportCallRecorder()
+
+        let service = BlobPayloadService(previewRootDirectory: root) { url, _ in
+            await recorder.record(url)
+            return BlobPayloadResponse(data: payload, contentType: "image/png")
+        }
+
+        let pngURL = try service.previewFileURL(for: locator, mimeType: "image/png")
+        let jpgURL = try service.previewFileURL(for: locator, mimeType: "image/jpeg")
+        let webpURL = try service.previewFileURL(for: locator, mimeType: "image/webp")
+        let didDirectory = pngURL.deletingLastPathComponent()
+        try PrivateFileStorage.createPrivateDirectory(at: didDirectory, withIntermediateDirectories: true)
+
+        for url in [webpURL, pngURL, jpgURL] {
+            try payload.write(to: url, options: [.atomic])
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+            try BlobPayloadService.applyQuarantineAttribute(to: url)
+        }
+
+        // Deterministic sorted extension order: "jpg" sorts before "png" and "webp".
+        let firstHit = try await service.materializePreview(for: locator, mimeType: nil)
+        #expect(firstHit.fileURL == jpgURL)
+        #expect(firstHit.contentType == "image/jpeg")
+        #expect(await recorder.urls.isEmpty)
+
+        // Restrict DID directory to 0o100 (execute/search only): directory enumeration fails with EACCES,
+        // while direct path probing still resolves the cached preview without enumerating entries.
+        try FileManager.default.setAttributes([.posixPermissions: 0o100], ofItemAtPath: didDirectory.path)
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: didDirectory.path)
+        }
+        #expect(throws: Error.self) {
+            _ = try FileManager.default.contentsOfDirectory(at: didDirectory, includingPropertiesForKeys: nil)
+        }
+
+        let noEnumHit = try await service.materializePreview(for: locator, mimeType: nil)
+        #expect(noEnumHit.fileURL == jpgURL)
+        #expect(noEnumHit.contentType == "image/jpeg")
+        #expect(await recorder.urls.isEmpty)
+
+        // Restore directory permissions and verify bare <cid> fallback when allowActiveFormats is true.
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: didDirectory.path)
+        for url in [webpURL, pngURL, jpgURL] {
+            try FileManager.default.removeItem(at: url)
+        }
+        let bareURL = try service.previewFileURL(for: locator, mimeType: nil)
+        try payload.write(to: bareURL, options: [.atomic])
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bareURL.path)
+        try BlobPayloadService.applyQuarantineAttribute(to: bareURL)
+
+        let bareHit = try await service.materializePreview(
+            for: locator,
+            mimeType: nil,
+            allowActiveFormats: true
+        )
+        #expect(bareHit.fileURL == bareURL)
+        #expect(bareHit.contentType == nil)
+        #expect(await recorder.urls.isEmpty)
+    }
+
+    @Test("concurrent materializePreview calls for the same CID write atomically without corruption or leftover temp files")
+    func concurrentMaterializePreviewForSameCIDProducesValidQuarantinedFile() async throws {
+        let root = try FixtureRoot.make(prefix: "blob-payload-concurrent-same-cid")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let payload = Data((0 ..< (256 * 1024)).map { UInt8(($0 &* 17) & 0xFF) })
+        let cid = CID.fromBlob(payload).string
+        let expectedHex = Self.sha256Hex(payload)
+        let locator = BlobLocator.fixturePublic(cid: cid)
+
+        let service = BlobPayloadService(previewRootDirectory: root) { _, _ in
+            BlobPayloadResponse(data: payload, contentType: "image/png")
+        }
+
+        let results = try await withThrowingTaskGroup(of: BlobPreviewResult.self) { group in
+            for _ in 0 ..< 8 {
+                group.addTask {
+                    try await service.materializePreview(for: locator, mimeType: "image/png")
+                }
+            }
+            var collected: [BlobPreviewResult] = []
+            for try await result in group {
+                collected.append(result)
+            }
+            return collected
+        }
+
+        #expect(results.count == 8)
+        let targetURL = try service.previewFileURL(for: locator, mimeType: "image/png")
+        for result in results {
+            #expect(result.fileURL == targetURL)
+            #expect(result.contentType == "image/png")
+            #expect(result.verification.sha256Hex == expectedHex)
+            #expect(result.verification.byteCount == Int64(payload.count))
+        }
+
+        #expect(try Data(contentsOf: targetURL) == payload)
+        let mode = try FileManager.default.attributesOfItem(atPath: targetURL.path)[.posixPermissions] as? Int
+        #expect(mode == 0o600)
+        #expect(BlobPayloadService.hasQuarantineAttribute(at: targetURL))
+
+        let entries = try FileManager.default.contentsOfDirectory(
+            atPath: targetURL.deletingLastPathComponent().path
+        )
+        #expect(entries == [targetURL.lastPathComponent])
     }
 }

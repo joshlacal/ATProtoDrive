@@ -5,6 +5,7 @@
 
 import AppKit
 import Foundation
+import Observation
 import QuickLook
 import SwiftUI
 import Petrel
@@ -36,6 +37,20 @@ public struct RecordInspectorField: Identifiable, Equatable, Sendable {
 }
 
 public enum RecordInspectorFieldParser {
+    /// Parses a JSON record payload off `@MainActor`, respecting structured task cancellation.
+    nonisolated public static func parseFieldsAsync(from jsonString: String) async -> [RecordInspectorField] {
+        guard !Task.isCancelled else { return [] }
+        let task = Task.detached(priority: .userInitiated) { () -> [RecordInspectorField] in
+            guard !Task.isCancelled else { return [] }
+            return parseFields(from: jsonString)
+        }
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+    }
+
     /// Parses a JSON record payload into ordered structured key-value rows for inspector display.
     /// Returns an empty array if the payload is not a valid JSON object.
     nonisolated public static func parseFields(from jsonString: String) -> [RecordInspectorField] {
@@ -156,20 +171,151 @@ public enum RecordInspectorFieldParser {
     }
 }
 
+/// Tracks materialized temporary Quick Look preview files for `RecordInspectorView`
+/// and deterministically removes them on dismissal, replacement, record change, or view teardown.
+@MainActor
+public final class RecordPreviewLifecycle {
+    public private(set) var activePreviewURL: URL?
+    private let removeItem: (URL) -> Void
+
+    public init(removeItem: @escaping (URL) -> Void = { BlobPayloadService.cleanupPreviewFile(at: $0) }) {
+        self.removeItem = removeItem
+    }
+
+    /// Replaces any previously tracked preview URL with `url`, deleting the previous file.
+    public func activate(_ url: URL) {
+        if let previous = activePreviewURL, previous != url {
+            removeItem(previous)
+        }
+        activePreviewURL = url
+    }
+
+    /// Handles changes to SwiftUI's `.quickLookPreview($quickLookURL)` binding.
+    public func handleQuickLookURLChange(_ newURL: URL?) {
+        if newURL == nil {
+            cleanup()
+        } else if let previous = activePreviewURL, previous != newURL {
+            removeItem(previous)
+            activePreviewURL = newURL
+        }
+    }
+
+    /// Deletes the tracked preview file (if any) and clears `activePreviewURL`.
+    public func cleanup() {
+        guard let url = activePreviewURL else { return }
+        activePreviewURL = nil
+        removeItem(url)
+    }
+}
+
+/// Caches off-main-thread parsed `RecordInspectorField` rows keyed by record identity and payload,
+/// skipping parsing when raw JSON or tree mode is active and dropping stale or cancelled results.
+@MainActor
+@Observable
+public final class RecordInspectorFieldCache {
+    public struct Key: Equatable, Sendable {
+        public let recordID: RecordRow.ID
+        public let json: String
+
+        public init(recordID: RecordRow.ID, json: String) {
+            self.recordID = recordID
+            self.json = json
+        }
+    }
+
+    public private(set) var fields: [RecordInspectorField] = []
+    public private(set) var cachedKey: Key?
+    public private(set) var isParsing = false
+    public private(set) var parseCount = 0
+
+    @ObservationIgnored private var generation: UInt64 = 0
+
+    public init() {}
+
+    public func prepare(
+        recordID: RecordRow.ID?,
+        json: String?,
+        showRawJSON: Bool,
+        parse: @escaping @Sendable (String) async -> [RecordInspectorField] = {
+            await RecordInspectorFieldParser.parseFieldsAsync(from: $0)
+        }
+    ) async {
+        generation &+= 1
+        let capturedGeneration = generation
+
+        guard let recordID, let json else {
+            fields = []
+            cachedKey = nil
+            isParsing = false
+            return
+        }
+
+        guard !showRawJSON else {
+            isParsing = false
+            return
+        }
+
+        let targetKey = Key(recordID: recordID, json: json)
+        if cachedKey == targetKey {
+            isParsing = false
+            return
+        }
+
+        isParsing = true
+        let parsed = await parse(json)
+        guard !Task.isCancelled, generation == capturedGeneration else {
+            return
+        }
+        fields = parsed
+        cachedKey = targetKey
+        parseCount += 1
+        isParsing = false
+    }
+}
+
 public struct RecordInspectorView: View {
+    private struct FieldParseTaskID: Equatable, Sendable {
+        let recordID: RecordRow.ID?
+        let json: String?
+        let skipFields: Bool
+    }
+
+    @Environment(\.publicBlobPayloadService) private var environmentPayloadService
     let record: RecordRow?
     let commit: (rev: String, hash: String)?
     let space: SpaceItem?
     let repo: RepoEntry?
     let account: AccountStore.Account?
     let model: RecordListModel?
+    private let injectedPayloadService: BlobPayloadService?
 
-    @State private var showRawJSON = false
+    private enum InspectorFormat: String, CaseIterable, Identifiable {
+        case fields = "Fields"
+        case tree = "Tree"
+        case raw = "Raw"
+        var id: Self { self }
+    }
+
+    @State private var format: InspectorFormat = .fields
+    @State private var fieldCache = RecordInspectorFieldCache()
     @State private var copiedTarget: String?
     @State private var quickLookURL: URL?
+    @State private var previewLifecycle = RecordPreviewLifecycle()
     @State private var isLoadingBlob = false
     @State private var activeBlobCID: String?
     @State private var blobError: String?
+
+    private var activePayloadService: BlobPayloadService {
+        injectedPayloadService ?? environmentPayloadService
+    }
+
+    private var fieldParseTaskID: FieldParseTaskID {
+        FieldParseTaskID(
+            recordID: record?.id,
+            json: record?.json,
+            skipFields: format != .fields
+        )
+    }
 
     public init(
         record: RecordRow?,
@@ -177,7 +323,8 @@ public struct RecordInspectorView: View {
         space: SpaceItem? = nil,
         repo: RepoEntry? = nil,
         account: AccountStore.Account? = nil,
-        model: RecordListModel? = nil
+        model: RecordListModel? = nil,
+        payloadService: BlobPayloadService? = nil
     ) {
         self.record = record
         self.commit = commit
@@ -185,25 +332,34 @@ public struct RecordInspectorView: View {
         self.repo = repo
         self.account = account
         self.model = model
+        self.injectedPayloadService = payloadService
     }
 
     public var body: some View {
-        if let record = record {
-            let structuredFields = RecordInspectorFieldParser.parseFields(from: record.json)
-
-            VStack(alignment: .leading, spacing: 0) {
+        Group {
+            if let record = record {
+                VStack(alignment: .leading, spacing: 0) {
                 // Header with copyable CID and URI
                 VStack(alignment: .leading, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text(record.rkey)
-                            .font(.headline)
+                            .font(.system(.headline, design: .monospaced))
                             .lineLimit(1)
                             .truncationMode(.middle)
+                            .textSelection(.enabled)
                         Text(record.collection)
                             .font(.system(.caption, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
+                        if space != nil {
+                            Label("Permissioned Space", systemImage: "lock.shield.fill")
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(.indigo)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.indigo.opacity(0.14), in: Capsule())
+                        }
                     }
 
                     copyableMetadataRow(
@@ -253,6 +409,7 @@ public struct RecordInspectorView: View {
                         .padding(.vertical, 8)
 
                         ForEach(Array(record.blobEntries.enumerated()), id: \.element.id) { index, entry in
+                            let isDownloadOnly = BlobPayloadService.isKnownDownloadOnlyFormat(mimeType: entry.mimeType)
                             HStack(spacing: 8) {
                                 Image(systemName: "doc.zipper")
                                     .foregroundStyle(.secondary)
@@ -264,9 +421,16 @@ public struct RecordInspectorView: View {
                                         .truncationMode(.middle)
 
                                     if let mime = entry.mimeType {
-                                        Text(mime)
-                                            .font(.system(.caption2, design: .monospaced))
-                                            .foregroundStyle(.secondary)
+                                        HStack(spacing: 4) {
+                                            Text(mime)
+                                                .font(.system(.caption2, design: .monospaced))
+                                                .foregroundStyle(.secondary)
+                                            if isDownloadOnly {
+                                                Text("· Download only")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
                                     }
                                 }
 
@@ -278,8 +442,9 @@ public struct RecordInspectorView: View {
                                     Image(systemName: "eye")
                                 }
                                 .buttonStyle(.borderless)
-                                .help("Quick Look")
-                                .disabled(isLoadingBlob || account == nil)
+                                .help(isDownloadOnly ? "Download this file to view it" : "Quick Look")
+                                .accessibilityLabel("Quick Look blob")
+                                .disabled(isLoadingBlob || account == nil || isDownloadOnly)
 
                                 Button {
                                     downloadBlob(entry)
@@ -288,6 +453,7 @@ public struct RecordInspectorView: View {
                                 }
                                 .buttonStyle(.borderless)
                                 .help("Download…")
+                                .accessibilityLabel("Download blob")
                                 .disabled(isLoadingBlob || account == nil)
                             }
                             .padding(.horizontal, 16)
@@ -318,16 +484,17 @@ public struct RecordInspectorView: View {
                     Divider()
                 }
 
-                // Fields / Raw JSON mode bar
+                // Fields / Tree / Raw JSON mode bar
                 HStack(spacing: 8) {
-                    Picker("Inspector Format", selection: $showRawJSON) {
-                        Text("Fields").tag(false)
-                        Text("Raw JSON").tag(true)
+                    Picker("Inspector Format", selection: $format) {
+                        ForEach(InspectorFormat.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
                     .controlSize(.small)
-                    .frame(maxWidth: 164)
+                    .frame(maxWidth: 196)
 
                     Spacer()
 
@@ -335,36 +502,73 @@ public struct RecordInspectorView: View {
                         RecordCopyAction.copyRecordJSON(record)
                         flashCopied("json")
                     } label: {
-                        Image(systemName: copiedTarget == "json" ? "checkmark" : "doc.on.doc")
-                            .font(.caption)
-                            .foregroundStyle(copiedTarget == "json" ? .green : .secondary)
+                        HStack(spacing: 3) {
+                            Image(systemName: copiedTarget == "json" ? "checkmark" : "doc.on.doc")
+                                .font(.caption)
+                            if copiedTarget == "json" {
+                                Text("Copied")
+                                    .font(.caption2.weight(.medium))
+                            }
+                        }
+                        .foregroundStyle(copiedTarget == "json" ? DriveTheme.encryptedGreen : .secondary)
                     }
                     .buttonStyle(.borderless)
                     .help("Copy JSON")
+                    .accessibilityLabel(copiedTarget == "json" ? "Copied JSON" : "Copy JSON")
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
 
-                Divider()
+                Rectangle()
+                    .fill(DriveTheme.hairlineDivider)
+                    .frame(height: 1)
+                    .accessibilityHidden(true)
 
-                // Structured Fields or Raw JSON View
+                // Structured Fields, JSON Tree, or Raw JSON View
                 ScrollView {
-                    if showRawJSON || structuredFields.isEmpty {
+                    switch format {
+                    case .tree:
+                        JSONTreeView(rawJSON: record.json)
+                            .padding(16)
+                    case .raw:
                         Text(record.json)
                             .font(.system(.caption, design: .monospaced))
                             .textSelection(.enabled)
                             .padding(16)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        LazyVStack(alignment: .leading, spacing: 0) {
-                            ForEach(Array(structuredFields.enumerated()), id: \.element.id) { index, field in
-                                structuredFieldRow(field)
-                                    .padding(.horizontal, 16)
-                                    .padding(.vertical, 7)
+                    case .fields:
+                        let expectedKey = RecordInspectorFieldCache.Key(recordID: record.id, json: record.json)
+                        if fieldCache.cachedKey != expectedKey {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.small)
+                                Text("Parsing fields…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(16)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        } else if fieldCache.fields.isEmpty {
+                            Text(record.json)
+                                .font(.system(.caption, design: .monospaced))
+                                .textSelection(.enabled)
+                                .padding(16)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        } else {
+                            let structuredFields = fieldCache.fields
+                            LazyVStack(alignment: .leading, spacing: 0) {
+                                ForEach(Array(structuredFields.enumerated()), id: \.element.id) { index, field in
+                                    structuredFieldRow(field)
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 7)
 
-                                if index < structuredFields.count - 1 {
-                                    Divider()
-                                        .padding(.leading, 16 + CGFloat(field.depth) * 12)
+                                    if index < structuredFields.count - 1 {
+                                        Rectangle()
+                                            .fill(DriveTheme.hairlineDivider)
+                                            .frame(height: 1)
+                                            .padding(.leading, 16 + CGFloat(field.depth) * 12)
+                                            .accessibilityHidden(true)
+                                    }
                                 }
                             }
                         }
@@ -395,8 +599,19 @@ public struct RecordInspectorView: View {
                 }
             }
             .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(NSColor.windowBackgroundColor))
+            .background(DriveTheme.workspaceCanvas)
             .quickLookPreview($quickLookURL)
+            .onChange(of: quickLookURL) { _, newValue in
+                previewLifecycle.handleQuickLookURLChange(newValue)
+            }
+            .onChange(of: record.id) { _, _ in
+                quickLookURL = nil
+                previewLifecycle.cleanup()
+            }
+            .onDisappear {
+                quickLookURL = nil
+                previewLifecycle.cleanup()
+            }
             .alert("Blob Action Error", isPresented: Binding(
                 get: { blobError != nil },
                 set: { if !$0 { blobError = nil } }
@@ -414,7 +629,15 @@ public struct RecordInspectorView: View {
                 description: Text("Select a record to inspect its fields, blobs, and metadata.")
             )
             .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color(NSColor.windowBackgroundColor))
+            .background(DriveTheme.workspaceCanvas)
+        }
+        }
+        .task(id: fieldParseTaskID) {
+            await fieldCache.prepare(
+                recordID: fieldParseTaskID.recordID,
+                json: fieldParseTaskID.json,
+                showRawJSON: fieldParseTaskID.skipFields
+            )
         }
     }
 
@@ -444,12 +667,19 @@ public struct RecordInspectorView: View {
                 onCopy()
                 flashCopied(copyID)
             } label: {
-                Image(systemName: copiedTarget == copyID ? "checkmark" : "doc.on.doc")
-                    .font(.caption2)
-                    .foregroundStyle(copiedTarget == copyID ? .green : .secondary)
+                HStack(spacing: 3) {
+                    Image(systemName: copiedTarget == copyID ? "checkmark" : "doc.on.doc")
+                        .font(.caption2)
+                    if copiedTarget == copyID {
+                        Text("Copied")
+                            .font(.caption2.weight(.medium))
+                    }
+                }
+                .foregroundStyle(copiedTarget == copyID ? DriveTheme.encryptedGreen : .secondary)
             }
             .buttonStyle(.borderless)
             .help(helpText)
+            .accessibilityLabel(copiedTarget == copyID ? "Copied \(label)" : helpText)
         }
     }
 
@@ -492,42 +722,48 @@ public struct RecordInspectorView: View {
 
     private func downloadBlob(_ entry: BlobRefEntry) {
         guard let space = space, let repo = repo, let account = account else { return }
-        let savePanel = NSSavePanel()
-        savePanel.title = "Save Blob"
-        savePanel.nameFieldStringValue = BlobFileHelper.suggestedFilename(cid: entry.cid, mimeType: entry.mimeType)
-        if let ext = BlobFileHelper.fileExtension(forMimeType: entry.mimeType),
-           let utType = UTType(filenameExtension: ext) {
-            savePanel.allowedContentTypes = [utType]
-        }
-        savePanel.canCreateDirectories = true
+        let suggestedFilename = BlobFileHelper.suggestedFilename(cid: entry.cid, mimeType: entry.mimeType)
+        let modelToUse = model ?? RecordListModel()
+        let service = activePayloadService
 
-        if savePanel.runModal() == .OK, let targetURL = savePanel.url {
-            let modelToUse = model ?? RecordListModel()
+        Task {
+            guard let targetURL = await BlobSavePanelHelper.presentSavePanel(
+                suggestedFilename: suggestedFilename,
+                mimeType: entry.mimeType
+            ) else {
+                return
+            }
+
             activeBlobCID = entry.cid
             isLoadingBlob = true
-            Task {
-                defer {
-                    isLoadingBlob = false
-                    activeBlobCID = nil
-                }
-                do {
-                    let data = try await modelToUse.getBlob(
-                        space: space,
-                        repo: repo,
-                        cid: entry.cid,
-                        account: account
-                    )
-                    try BlobFileHelper.saveBlobData(data, to: targetURL)
-                } catch {
-                    blobError = error.localizedDescription
-                }
+            defer {
+                isLoadingBlob = false
+                activeBlobCID = nil
+            }
+            do {
+                let result = try await modelToUse.getBlobWithMetadata(
+                    space: space,
+                    repo: repo,
+                    cid: entry.cid,
+                    account: account
+                )
+                try await service.writeQuarantinedDownload(result.data, to: targetURL)
+            } catch {
+                blobError = error.localizedDescription
             }
         }
     }
 
     private func quickLookBlob(_ entry: BlobRefEntry) {
         guard let space = space, let repo = repo, let account = account else { return }
+        if let normalizedMIME = BlobPayloadService.normalizedMIMEType(entry.mimeType),
+           !BlobPayloadService.isSafePreviewFormat(mimeType: normalizedMIME) {
+            blobError = BlobPayloadError.activeFormatDownloadOnly(mimeType: normalizedMIME).localizedDescription
+            return
+        }
         let modelToUse = model ?? RecordListModel()
+        let service = activePayloadService
+        let expectedRecordID = record?.id
         activeBlobCID = entry.cid
         isLoadingBlob = true
         Task {
@@ -536,19 +772,34 @@ public struct RecordInspectorView: View {
                 activeBlobCID = nil
             }
             do {
-                let data = try await modelToUse.getBlob(
+                let blobResult = try await modelToUse.getBlobWithMetadata(
                     space: space,
                     repo: repo,
                     cid: entry.cid,
                     account: account
                 )
-                let tempURL = try BlobFileHelper.writeTempFile(
-                    cid: entry.cid,
-                    mimeType: entry.mimeType,
-                    data: data
+                let locator = BlobLocator(
+                    scope: .permissionedSpace(
+                        spaceURI: space.ref.uriString(),
+                        writerDID: repo.did,
+                        accountDID: account.id
+                    ),
+                    cid: entry.cid
+                )
+                let preview = try await service.materializeVerifiedPreview(
+                    for: locator,
+                    data: blobResult.data,
+                    declaredMIMEType: entry.mimeType,
+                    verifiedContentType: blobResult.contentType,
+                    requireVerifiedContentType: repo.did != account.id
                 )
                 await MainActor.run {
-                    quickLookURL = tempURL
+                    guard !Task.isCancelled, record?.id == expectedRecordID else {
+                        BlobPayloadService.cleanupPreviewFile(at: preview.fileURL)
+                        return
+                    }
+                    previewLifecycle.activate(preview.fileURL)
+                    quickLookURL = preview.fileURL
                 }
             } catch {
                 blobError = error.localizedDescription

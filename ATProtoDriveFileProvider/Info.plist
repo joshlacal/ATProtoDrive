@@ -79,11 +79,43 @@
 		<array>
 			<dict>
 				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>blue.catbird.atprotodrive.FileProvider.revealInApp</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Reveal in ATProtoDrive</string>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>fileproviderItems.@count == 1</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>blue.catbird.atprotodrive.FileProvider.resolveConflict</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Resolve Conflict in ATProtoDrive…</string>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>SUBQUERY(fileproviderItems, $item, $item.userInfo.atdConflict == YES).@count &gt; 0</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionIdentifier</key>
 				<string>blue.catbird.atprotodrive.FileProvider.syncNow</string>
 				<key>NSExtensionFileProviderActionName</key>
 				<string>Sync Now with ATProtoDrive</string>
 				<key>NSExtensionFileProviderActionActivationRule</key>
-				<string>TRUEPREDICATE</string>
+				<string>SUBQUERY(fileproviderItems, $item, $item.userInfo.atdIsCloud == YES).@count &gt; 0</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>blue.catbird.atprotodrive.FileProvider.keepOffline</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Keep Downloaded in ATProtoDrive</string>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>SUBQUERY(fileproviderItems, $item, $item.userInfo.atdIsCloud == YES AND $item.userInfo.atdTrashed == NO AND $item.userInfo.atdDownloaded == NO).@count &gt; 0</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>blue.catbird.atprotodrive.FileProvider.evictLocal</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Free Up Local Space</string>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>SUBQUERY(fileproviderItems, $item, $item.userInfo.atdIsCloud == YES AND $item.userInfo.atdTrashed == NO AND $item.userInfo.atdCanEvict == YES).@count &gt; 0</string>
 			</dict>
 			<dict>
 				<key>NSExtensionFileProviderActionIdentifier</key>
@@ -91,7 +123,7 @@
 				<key>NSExtensionFileProviderActionName</key>
 				<string>Star in ATProtoDrive</string>
 				<key>NSExtensionFileProviderActionActivationRule</key>
-				<string>SUBQUERY(fileproviderItems, $item, $item.userInfo.atdStarred == NO).@count &gt; 0</string>
+				<string>SUBQUERY(fileproviderItems, $item, $item.userInfo.atdTrashed == NO AND $item.userInfo.atdStarred == NO).@count &gt; 0</string>
 			</dict>
 			<dict>
 				<key>NSExtensionFileProviderActionIdentifier</key>
@@ -99,7 +131,15 @@
 				<key>NSExtensionFileProviderActionName</key>
 				<string>Remove Star in ATProtoDrive</string>
 				<key>NSExtensionFileProviderActionActivationRule</key>
-				<string>SUBQUERY(fileproviderItems, $item, $item.userInfo.atdStarred == YES).@count &gt; 0</string>
+				<string>SUBQUERY(fileproviderItems, $item, $item.userInfo.atdTrashed == NO AND $item.userInfo.atdStarred == YES).@count &gt; 0</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>blue.catbird.atprotodrive.FileProvider.copyLink</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Copy ATProtoDrive Link</string>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>fileproviderItems.@count == 1</string>
 			</dict>
 		</array>
 	</dict>

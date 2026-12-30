@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import os
@@ -53,6 +54,33 @@ public struct AnonymousHTTPResponse: Equatable, Sendable {
     ) {
         self.statusCode = statusCode
         self.data = data
+        self.contentType = contentType
+        self.finalURL = finalURL
+    }
+}
+
+/// Bounded HTTP response whose body was streamed directly to a file on disk
+/// while computing its SHA-256 digest incrementally.
+public struct AnonymousHTTPFileResponse: Equatable, Sendable {
+    public let statusCode: Int
+    public let fileURL: URL
+    public let byteCount: Int64
+    public let sha256Hex: String
+    public let contentType: String?
+    public let finalURL: URL?
+
+    public init(
+        statusCode: Int,
+        fileURL: URL,
+        byteCount: Int64,
+        sha256Hex: String,
+        contentType: String? = nil,
+        finalURL: URL? = nil
+    ) {
+        self.statusCode = statusCode
+        self.fileURL = fileURL
+        self.byteCount = byteCount
+        self.sha256Hex = sha256Hex
         self.contentType = contentType
         self.finalURL = finalURL
     }
@@ -453,6 +481,328 @@ public enum AnonymousHTTPTransport {
     }
 }
 
+private final class AnonymousHTTPMultiplexingDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct TaskEntry {
+        let initialURL: URL
+        let maxBytes: Int
+        let redirectDelegate: AnonymousHTTPRedirectDelegate
+        let onProgress: (@Sendable (Int64, Int64?) -> Void)?
+        var buffer = Data()
+        var httpResponse: HTTPURLResponse?
+        var expectedLength: Int64?
+        var lastReportedBytes: Int64 = -1
+        var continuation: CheckedContinuation<AnonymousHTTPResponse, Error>?
+        var task: URLSessionDataTask?
+        var didFinish = false
+    }
+
+    private let tasks = OSAllocatedUnfairLock(initialState: [Int: TaskEntry]())
+
+    var activeTaskCount: Int {
+        tasks.withLock { $0.count }
+    }
+
+    func register(
+        task: URLSessionDataTask,
+        initialURL: URL,
+        maxBytes: Int,
+        redirectDelegate: AnonymousHTTPRedirectDelegate,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)?
+    ) {
+        let entry = TaskEntry(
+            initialURL: initialURL,
+            maxBytes: max(0, maxBytes),
+            redirectDelegate: redirectDelegate,
+            onProgress: onProgress,
+            task: task
+        )
+        tasks.withLock { $0[task.taskIdentifier] = entry }
+    }
+
+    /// Attaches `continuation` and resumes the underlying task atomically.
+    /// Returns `true` if the task was already cancelled/finished before attachment.
+    func attachContinuationAndResume(
+        _ continuation: CheckedContinuation<AnonymousHTTPResponse, Error>,
+        for taskID: Int
+    ) -> Bool {
+        tasks.withLock { map in
+            guard var entry = map[taskID], !entry.didFinish else {
+                map.removeValue(forKey: taskID)
+                return true
+            }
+            entry.continuation = continuation
+            let taskToResume = entry.task
+            map[taskID] = entry
+            taskToResume?.resume()
+            return false
+        }
+    }
+
+    func cancel(taskID: Int) {
+        let (taskToCancel, contToResume): (
+            URLSessionDataTask?,
+            CheckedContinuation<AnonymousHTTPResponse, Error>?
+        ) = tasks.withLock { map in
+            guard var entry = map.removeValue(forKey: taskID), !entry.didFinish else {
+                return (nil, nil)
+            }
+            entry.didFinish = true
+            return (entry.task, entry.continuation)
+        }
+        taskToCancel?.cancel()
+        contToResume?.resume(throwing: CancellationError())
+    }
+
+    private func finish(taskID: Int, with result: Result<AnonymousHTTPResponse, Error>) {
+        let cont: CheckedContinuation<AnonymousHTTPResponse, Error>? = tasks.withLock { map in
+            guard var entry = map.removeValue(forKey: taskID), !entry.didFinish else {
+                return nil
+            }
+            entry.didFinish = true
+            return entry.continuation
+        }
+        cont?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        let redirectDelegate: AnonymousHTTPRedirectDelegate? = tasks.withLock { map in
+            guard let entry = map[task.taskIdentifier], !entry.didFinish else { return nil }
+            return entry.redirectDelegate
+        }
+        guard let redirectDelegate else {
+            completionHandler(nil)
+            return
+        }
+        redirectDelegate.urlSession(
+            session,
+            task: task,
+            willPerformHTTPRedirection: response,
+            newRequest: newRequest,
+            completionHandler: completionHandler
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let taskID = dataTask.taskIdentifier
+        let policy: (
+            initialURL: URL,
+            maxBytes: Int,
+            redirectDelegate: AnonymousHTTPRedirectDelegate,
+            onProgress: (@Sendable (Int64, Int64?) -> Void)?
+        )? = tasks.withLock { map in
+            guard let entry = map[taskID], !entry.didFinish else { return nil }
+            return (entry.initialURL, entry.maxBytes, entry.redirectDelegate, entry.onProgress)
+        }
+        guard let policy else {
+            completionHandler(.cancel)
+            return
+        }
+
+        if let redirectError = policy.redirectDelegate.redirectFailure {
+            completionHandler(.cancel)
+            finish(taskID: taskID, with: .failure(redirectError))
+            return
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            finish(taskID: taskID, with: .failure(AnonymousHTTPTransportError.nonHTTPResponse))
+            return
+        }
+
+        if (300 ... 399).contains(httpResponse.statusCode) {
+            completionHandler(.cancel)
+            finish(taskID: taskID, with: .failure(AnonymousHTTPTransportError.redirectRejectedByPolicy(
+                httpResponse.url?.absoluteString ?? policy.initialURL.absoluteString
+            )))
+            return
+        }
+
+        let expectedLength: Int64? = {
+            if response.expectedContentLength > 0 {
+                return response.expectedContentLength
+            }
+            if let header = httpResponse.value(forHTTPHeaderField: "Content-Length"),
+               let parsed = Int64(header.trimmingCharacters(in: .whitespaces)),
+               parsed > 0 {
+                return parsed
+            }
+            return nil
+        }()
+
+        if let expectedLength, expectedLength > Int64(policy.maxBytes) {
+            completionHandler(.cancel)
+            finish(taskID: taskID, with: .failure(AnonymousHTTPTransportError.responseTooLarge(maxBytes: policy.maxBytes)))
+            return
+        }
+
+        let shouldReportExpected: Bool = tasks.withLock { map in
+            guard var entry = map[taskID], !entry.didFinish else { return false }
+            entry.httpResponse = httpResponse
+            entry.expectedLength = expectedLength
+            if let expectedLength, expectedLength <= Int64(entry.maxBytes) {
+                entry.buffer.reserveCapacity(min(Int(expectedLength), 1024 * 1024))
+            }
+            let report = expectedLength != nil
+            if report {
+                entry.lastReportedBytes = 0
+            }
+            map[taskID] = entry
+            return report
+        }
+
+        if shouldReportExpected {
+            policy.onProgress?(0, expectedLength)
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let taskID = dataTask.taskIdentifier
+        let outcome: (
+            exceeded: Bool,
+            maxBytes: Int,
+            count: Int64,
+            expected: Int64?,
+            onProgress: (@Sendable (Int64, Int64?) -> Void)?,
+            finished: Bool
+        ) = tasks.withLock { map in
+            guard var entry = map[taskID], !entry.didFinish else {
+                return (false, 0, 0, nil, nil, true)
+            }
+            if entry.buffer.count + data.count > entry.maxBytes {
+                return (true, entry.maxBytes, Int64(entry.buffer.count + data.count), entry.expectedLength, entry.onProgress, false)
+            }
+            entry.buffer.append(data)
+            let count = Int64(entry.buffer.count)
+            entry.lastReportedBytes = count
+            map[taskID] = entry
+            return (false, entry.maxBytes, count, entry.expectedLength, entry.onProgress, false)
+        }
+        guard !outcome.finished else { return }
+        if outcome.exceeded {
+            dataTask.cancel()
+            finish(taskID: taskID, with: .failure(AnonymousHTTPTransportError.responseTooLarge(maxBytes: outcome.maxBytes)))
+            return
+        }
+        outcome.onProgress?(outcome.count, outcome.expected)
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let taskID = task.taskIdentifier
+        guard let entry = tasks.withLock({ map -> TaskEntry? in
+            guard var removed = map.removeValue(forKey: taskID), !removed.didFinish else {
+                return nil
+            }
+            removed.didFinish = true
+            return removed
+        }) else {
+            return
+        }
+
+        if let redirectError = entry.redirectDelegate.redirectFailure {
+            entry.continuation?.resume(throwing: redirectError)
+            return
+        }
+        if let error {
+            if let urlError = error as? URLError, urlError.code == .cancelled {
+                entry.continuation?.resume(throwing: CancellationError())
+            } else {
+                entry.continuation?.resume(throwing: error)
+            }
+            return
+        }
+
+        guard let httpResponse = entry.httpResponse else {
+            entry.continuation?.resume(throwing: AnonymousHTTPTransportError.nonHTTPResponse)
+            return
+        }
+
+        let total = Int64(entry.buffer.count)
+        if total != entry.lastReportedBytes || total == 0 {
+            entry.onProgress?(total, entry.expectedLength ?? total)
+        }
+
+        entry.continuation?.resume(returning: AnonymousHTTPResponse(
+            statusCode: httpResponse.statusCode,
+            data: entry.buffer,
+            contentType: httpResponse.value(forHTTPHeaderField: "Content-Type"),
+            finalURL: httpResponse.url
+        ))
+    }
+}
+
+/// Long-lived anonymous ephemeral `URLSession` backed by a multiplexing `URLSessionDataDelegate`
+/// so consecutive and concurrent requests reuse TCP/TLS connections while enforcing independent
+/// per-task redirect, DNS, size, progress, and cancellation policies.
+final class AnonymousHTTPPooledSession: @unchecked Sendable {
+    let urlSession: URLSession
+    private let delegate: AnonymousHTTPMultiplexingDelegate
+
+    var activeTaskCount: Int {
+        delegate.activeTaskCount
+    }
+
+    init(configuration: URLSessionConfiguration) {
+        let delegate = AnonymousHTTPMultiplexingDelegate()
+        self.delegate = delegate
+        self.urlSession = URLSession(
+            configuration: configuration,
+            delegate: delegate,
+            delegateQueue: nil
+        )
+    }
+
+    func start(
+        request: URLRequest,
+        initialURL: URL,
+        maxBytes: Int,
+        redirectDelegate: AnonymousHTTPRedirectDelegate,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)?
+    ) async throws -> AnonymousHTTPResponse {
+        let task = urlSession.dataTask(with: request)
+        let taskID = task.taskIdentifier
+        delegate.register(
+            task: task,
+            initialURL: initialURL,
+            maxBytes: maxBytes,
+            redirectDelegate: redirectDelegate,
+            onProgress: onProgress
+        )
+
+        onProgress?(0, nil)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let cancelledAlready = delegate.attachContinuationAndResume(cont, for: taskID)
+                if cancelledAlready {
+                    cont.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            delegate.cancel(taskID: taskID)
+        }
+    }
+
+    func finishTasksAndInvalidate() {
+        urlSession.finishTasksAndInvalidate()
+    }
+
+    func invalidateAndCancel() {
+        urlSession.invalidateAndCancel()
+    }
+}
+
 private final class AnonymousHTTPDataSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private struct State {
         var buffer = Data()
@@ -690,9 +1040,357 @@ private final class AnonymousHTTPDataSession: NSObject, URLSessionDataDelegate, 
     }
 }
 
+private final class AnonymousHTTPFileSession: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private struct State {
+        var fileHandle: FileHandle?
+        var createdFile = false
+        var hasher = SHA256()
+        var bytesWritten: Int64 = 0
+        var httpResponse: HTTPURLResponse?
+        var expectedLength: Int64?
+        var lastReportedBytes: Int64 = -1
+        var continuation: CheckedContinuation<AnonymousHTTPFileResponse, Error>?
+        var activeTask: URLSessionDataTask?
+        var didFinish = false
+    }
+
+    private let initialURL: URL
+    private let destinationURL: URL
+    private let maxBytes: Int
+    private let redirectDelegate: AnonymousHTTPRedirectDelegate
+    private let onProgress: (@Sendable (Int64, Int64?) -> Void)?
+    private let lock = NSLock()
+    private var state = State()
+
+    init(
+        initialURL: URL,
+        destinationURL: URL,
+        maxBytes: Int,
+        redirectDelegate: AnonymousHTTPRedirectDelegate,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)?
+    ) {
+        self.initialURL = initialURL
+        self.destinationURL = destinationURL
+        self.maxBytes = max(0, maxBytes)
+        self.redirectDelegate = redirectDelegate
+        self.onProgress = onProgress
+    }
+
+    private func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+
+    private func closeAndRemoveFileLocked() {
+        if let handle = state.fileHandle {
+            try? handle.close()
+            state.fileHandle = nil
+        }
+        if state.createdFile {
+            try? FileManager.default.removeItem(at: destinationURL)
+            state.createdFile = false
+        }
+    }
+
+    func start(
+        request: URLRequest,
+        configuration: URLSessionConfiguration
+    ) async throws -> AnonymousHTTPFileResponse {
+        let session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+        var completedNormally = false
+        defer {
+            if completedNormally {
+                session.finishTasksAndInvalidate()
+            } else {
+                session.invalidateAndCancel()
+            }
+        }
+
+        onProgress?(0, nil)
+        let response = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let cancelledAlready: Bool = withLock {
+                    if state.didFinish {
+                        return true
+                    }
+                    state.continuation = cont
+                    let task = session.dataTask(with: request)
+                    state.activeTask = task
+                    task.resume()
+                    return false
+                }
+                if cancelledAlready {
+                    cont.resume(throwing: CancellationError())
+                }
+            }
+        } onCancel: {
+            let (taskToCancel, contToResume): (
+                URLSessionDataTask?,
+                CheckedContinuation<AnonymousHTTPFileResponse, Error>?
+            ) = self.withLock {
+                guard !self.state.didFinish else { return (nil, nil) }
+                self.state.didFinish = true
+                self.closeAndRemoveFileLocked()
+                let task = self.state.activeTask
+                self.state.activeTask = nil
+                let cont = self.state.continuation
+                self.state.continuation = nil
+                return (task, cont)
+            }
+            taskToCancel?.cancel()
+            contToResume?.resume(throwing: CancellationError())
+        }
+        completedNormally = true
+        return response
+    }
+
+    private func finish(with result: Result<AnonymousHTTPFileResponse, Error>) {
+        let cont: CheckedContinuation<AnonymousHTTPFileResponse, Error>? = withLock {
+            guard !state.didFinish else { return nil }
+            state.didFinish = true
+            state.activeTask = nil
+            if case .failure = result {
+                closeAndRemoveFileLocked()
+            } else if let handle = state.fileHandle {
+                try? handle.close()
+                state.fileHandle = nil
+            }
+            let c = state.continuation
+            state.continuation = nil
+            return c
+        }
+        cont?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        redirectDelegate.urlSession(
+            session,
+            task: task,
+            willPerformHTTPRedirection: response,
+            newRequest: newRequest,
+            completionHandler: completionHandler
+        )
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if let redirectError = redirectDelegate.redirectFailure {
+            completionHandler(.cancel)
+            finish(with: .failure(redirectError))
+            return
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            finish(with: .failure(AnonymousHTTPTransportError.nonHTTPResponse))
+            return
+        }
+
+        if (300 ... 399).contains(httpResponse.statusCode) {
+            completionHandler(.cancel)
+            finish(with: .failure(AnonymousHTTPTransportError.redirectRejectedByPolicy(
+                httpResponse.url?.absoluteString ?? initialURL.absoluteString
+            )))
+            return
+        }
+
+        let expectedLength: Int64? = {
+            if response.expectedContentLength > 0 {
+                return response.expectedContentLength
+            }
+            if let header = httpResponse.value(forHTTPHeaderField: "Content-Length"),
+               let parsed = Int64(header.trimmingCharacters(in: .whitespaces)),
+               parsed > 0 {
+                return parsed
+            }
+            return nil
+        }()
+
+        if let expectedLength, expectedLength > Int64(maxBytes) {
+            completionHandler(.cancel)
+            finish(with: .failure(AnonymousHTTPTransportError.responseTooLarge(maxBytes: maxBytes)))
+            return
+        }
+
+        enum OpenOutcome {
+            case alreadyFinished
+            case opened(shouldReportExpected: Bool)
+            case failed(Error)
+        }
+
+        let openOutcome: OpenOutcome = withLock {
+            guard !state.didFinish else { return .alreadyFinished }
+            let fd = open(destinationURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
+            guard fd >= 0 else {
+                let err = errno
+                return .failed(POSIXError(POSIXErrorCode(rawValue: err) ?? .EIO))
+            }
+            state.fileHandle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            state.createdFile = true
+            state.httpResponse = httpResponse
+            state.expectedLength = expectedLength
+            if expectedLength != nil {
+                state.lastReportedBytes = 0
+                return .opened(shouldReportExpected: true)
+            }
+            return .opened(shouldReportExpected: false)
+        }
+
+        switch openOutcome {
+        case .alreadyFinished:
+            completionHandler(.cancel)
+        case .failed(let error):
+            completionHandler(.cancel)
+            finish(with: .failure(error))
+        case .opened(let shouldReportExpected):
+            if shouldReportExpected {
+                onProgress?(0, expectedLength)
+            }
+            completionHandler(.allow)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        enum ChunkOutcome {
+            case finished
+            case exceeded
+            case writeFailed(Error)
+            case written(count: Int64, expected: Int64?)
+        }
+
+        let outcome: ChunkOutcome = withLock {
+            guard !state.didFinish else { return .finished }
+            if state.bytesWritten + Int64(data.count) > Int64(maxBytes) {
+                return .exceeded
+            }
+            guard let handle = state.fileHandle else {
+                return .writeFailed(CocoaError(.fileWriteUnknown))
+            }
+            do {
+                try handle.write(contentsOf: data)
+            } catch {
+                return .writeFailed(error)
+            }
+            state.hasher.update(data: data)
+            state.bytesWritten += Int64(data.count)
+            state.lastReportedBytes = state.bytesWritten
+            return .written(count: state.bytesWritten, expected: state.expectedLength)
+        }
+
+        switch outcome {
+        case .finished:
+            return
+        case .exceeded:
+            dataTask.cancel()
+            finish(with: .failure(AnonymousHTTPTransportError.responseTooLarge(maxBytes: maxBytes)))
+        case .writeFailed(let error):
+            dataTask.cancel()
+            finish(with: .failure(error))
+        case .written(let count, let expected):
+            onProgress?(count, expected)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if let redirectError = redirectDelegate.redirectFailure {
+            finish(with: .failure(redirectError))
+            return
+        }
+        if let error {
+            if let urlError = error as? URLError, urlError.code == .cancelled {
+                finish(with: .failure(CancellationError()))
+            } else {
+                finish(with: .failure(error))
+            }
+            return
+        }
+
+        enum CompletionSnapshot {
+            case finished
+            case missingResponse
+            case closeFailed(Error)
+            case ready(
+                response: HTTPURLResponse,
+                byteCount: Int64,
+                sha256Hex: String,
+                expected: Int64?,
+                lastReported: Int64
+            )
+        }
+
+        let snapshot: CompletionSnapshot = withLock {
+            guard !state.didFinish else { return .finished }
+            guard let httpResponse = state.httpResponse else {
+                return .missingResponse
+            }
+            if let handle = state.fileHandle {
+                do {
+                    try handle.close()
+                } catch {
+                    state.fileHandle = nil
+                    return .closeFailed(error)
+                }
+                state.fileHandle = nil
+            }
+            let digest = state.hasher.finalize()
+            let sha256Hex = digest.map { String(format: "%02x", $0) }.joined()
+            return .ready(
+                response: httpResponse,
+                byteCount: state.bytesWritten,
+                sha256Hex: sha256Hex,
+                expected: state.expectedLength,
+                lastReported: state.lastReportedBytes
+            )
+        }
+
+        switch snapshot {
+        case .finished:
+            return
+        case .missingResponse:
+            finish(with: .failure(AnonymousHTTPTransportError.nonHTTPResponse))
+        case .closeFailed(let error):
+            finish(with: .failure(error))
+        case .ready(let httpResponse, let byteCount, let sha256Hex, let expected, let lastReported):
+            if byteCount != lastReported || byteCount == 0 {
+                onProgress?(byteCount, expected ?? byteCount)
+            }
+            finish(with: .success(AnonymousHTTPFileResponse(
+                statusCode: httpResponse.statusCode,
+                fileURL: destinationURL,
+                byteCount: byteCount,
+                sha256Hex: sha256Hex,
+                contentType: httpResponse.value(forHTTPHeaderField: "Content-Type"),
+                finalURL: httpResponse.url
+            )))
+        }
+    }
+}
+
 extension AnonymousHTTPTransport {
+    /// Shared, long-lived anonymous ephemeral `URLSession` used for default fetches
+    /// (`sessionConfiguration == nil`) so consecutive requests reuse TCP/TLS connections.
+    static let sharedPooledSession = AnonymousHTTPPooledSession(
+        configuration: makeEphemeralConfiguration()
+    )
+
     /// Performs a policy-validated, DNS-guarded, redirect-constrained, size-bounded chunked
     /// streaming anonymous HTTP fetch using `URLSessionDataDelegate`.
+    ///
+    /// When `sessionConfiguration` is `nil`, executes on `sharedPooledSession` to reuse
+    /// ephemeral TCP/TLS connections across requests while isolating per-task state. When a
+    /// custom `sessionConfiguration` is supplied (such as test `URLProtocol` stubs), uses an
+    /// isolated per-request `URLSession` that is invalidated upon completion.
     public static func fetch(
         request: URLRequest,
         maxBytes: Int,
@@ -702,6 +1400,114 @@ extension AnonymousHTTPTransport {
         sessionConfiguration: URLSessionConfiguration? = nil,
         onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
     ) async throws -> AnonymousHTTPResponse {
+        if let sessionConfiguration {
+            guard let url = request.url,
+                  DIDDocumentPDSResolver.validateFetchURL(
+                      url,
+                      allowLocalhostDevelopment: allowLocalhostDevelopment
+                  )
+            else {
+                throw AnonymousHTTPTransportError.urlRejectedByPolicy(
+                    request.url?.absoluteString ?? "missing URL"
+                )
+            }
+
+            try await validateResolvedHostIPs(
+                for: url,
+                allowLocalhostDevelopment: allowLocalhostDevelopment,
+                dnsResolver: dnsResolver
+            )
+            try Task.checkCancellation()
+
+            let sanitizedRequest = sanitizedAnonymousRequest(request)
+            let redirectDelegate = AnonymousHTTPRedirectDelegate(
+                allowLocalhostDevelopment: allowLocalhostDevelopment,
+                maxRedirectHops: maxRedirectHops,
+                dnsResolver: dnsResolver
+            )
+            let dataSession = AnonymousHTTPDataSession(
+                initialURL: url,
+                maxBytes: maxBytes,
+                redirectDelegate: redirectDelegate,
+                onProgress: onProgress
+            )
+            return try await dataSession.start(
+                request: sanitizedRequest,
+                configuration: sessionConfiguration
+            )
+        }
+
+        return try await fetch(
+            request: request,
+            maxBytes: maxBytes,
+            allowLocalhostDevelopment: allowLocalhostDevelopment,
+            maxRedirectHops: maxRedirectHops,
+            dnsResolver: dnsResolver,
+            pooledSession: sharedPooledSession,
+            onProgress: onProgress
+        )
+    }
+
+    static func fetch(
+        request: URLRequest,
+        maxBytes: Int,
+        allowLocalhostDevelopment: Bool = false,
+        maxRedirectHops: Int = defaultMaxRedirectHops,
+        dnsResolver: @escaping HostIPAddressResolver = systemResolveIPAddresses,
+        pooledSession: AnonymousHTTPPooledSession,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
+    ) async throws -> AnonymousHTTPResponse {
+        guard let url = request.url,
+              DIDDocumentPDSResolver.validateFetchURL(
+                  url,
+                  allowLocalhostDevelopment: allowLocalhostDevelopment
+              )
+        else {
+            throw AnonymousHTTPTransportError.urlRejectedByPolicy(
+                request.url?.absoluteString ?? "missing URL"
+            )
+        }
+
+        try await validateResolvedHostIPs(
+            for: url,
+            allowLocalhostDevelopment: allowLocalhostDevelopment,
+            dnsResolver: dnsResolver
+        )
+        try Task.checkCancellation()
+
+        let sanitizedRequest = sanitizedAnonymousRequest(request)
+        let redirectDelegate = AnonymousHTTPRedirectDelegate(
+            allowLocalhostDevelopment: allowLocalhostDevelopment,
+            maxRedirectHops: maxRedirectHops,
+            dnsResolver: dnsResolver
+        )
+        return try await pooledSession.start(
+            request: sanitizedRequest,
+            initialURL: url,
+            maxBytes: maxBytes,
+            redirectDelegate: redirectDelegate,
+            onProgress: onProgress
+        )
+    }
+
+    /// Performs a policy-validated, DNS-guarded, redirect-constrained, size-bounded anonymous
+    /// HTTP download that streams incoming chunks directly to `destinationURL` on disk while
+    /// computing the SHA-256 digest incrementally. Automatically removes any partial file it
+    /// created at `destinationURL` on cancellation, size-limit errors, or transport/write failures
+    /// without removing a pre-existing file.
+    public static func downloadToFile(
+        request: URLRequest,
+        destinationURL: URL,
+        maxBytes: Int,
+        allowLocalhostDevelopment: Bool = false,
+        maxRedirectHops: Int = defaultMaxRedirectHops,
+        dnsResolver: @escaping HostIPAddressResolver = systemResolveIPAddresses,
+        sessionConfiguration: URLSessionConfiguration? = nil,
+        onProgress: (@Sendable (Int64, Int64?) -> Void)? = nil
+    ) async throws -> AnonymousHTTPFileResponse {
+        guard destinationURL.isFileURL else {
+            throw AnonymousHTTPTransportError.urlRejectedByPolicy(destinationURL.absoluteString)
+        }
         guard let url = request.url,
               DIDDocumentPDSResolver.validateFetchURL(
                   url,
@@ -727,13 +1533,14 @@ extension AnonymousHTTPTransport {
             maxRedirectHops: maxRedirectHops,
             dnsResolver: dnsResolver
         )
-        let dataSession = AnonymousHTTPDataSession(
+        let fileSession = AnonymousHTTPFileSession(
             initialURL: url,
+            destinationURL: destinationURL,
             maxBytes: maxBytes,
             redirectDelegate: redirectDelegate,
             onProgress: onProgress
         )
-        return try await dataSession.start(
+        return try await fileSession.start(
             request: sanitizedRequest,
             configuration: configuration
         )

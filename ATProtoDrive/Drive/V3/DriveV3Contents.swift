@@ -230,14 +230,18 @@ extension DriveV3Store {
             switch driveError {
             case .fileChanged, .tooLarge, .invalidData, .invalidBlock, .invalidName,
                  .invalidLocation, .readOnly, .wrongPolicy, .unsupportedServer,
-                 .notConfigured, .rolledBack, .accountChanged, .expansionLimitExceeded,
-                 .unsupportedFile, .duplicateName, .missing, .previewTooLarge:
+                 .notConfigured, .rolledBack, .accountChanged, .groupAuthorityRequired,
+                 .expansionLimitExceeded, .unsupportedFile, .duplicateName, .missing,
+                 .previewTooLarge:
                 return true
             case .conflict, .disconnected, .offline, .storageFull, .vaultLocked,
                  .syncInProgress, .pendingChanges, .offlineConflict, .cannotWrite,
                  .noSelection, .invalidReaders, .unconfirmedShare, .invalidCode,
                  .invalidArchive, .unsupportedArchive, .vaultMissing,
-                 .insufficientDiskSpace, .uploadPermissionMissing, .paused:
+                 .insufficientDiskSpace, .uploadPermissionMissing, .paused,
+                 .sharingIdentityRequired, .recipientSharingNotEnabled,
+                 .sharingKeyChanged, .tooManyEditors, .folderKeyOmitted,
+                 .memberRemovalIncomplete:
                 return false
             }
         }
@@ -358,13 +362,21 @@ extension DriveV3Store {
 
     func content(of version: DriveV3Version) async throws -> [DriveV3Content] {
         let keys = try await keys()
+        let host = host
         var contents: [DriveV3Content] = []
-        for ref in version.content {
-            guard ref.repo == nil, let record = try await host.read(.content, key: ref.key) else {
-                throw DriveError.invalidBlock
+        contents.reserveCapacity(version.content.count)
+        try await DriveBlockRunner.forEachOrdered(
+            version.content,
+            operation: { _, ref in
+                guard ref.repo == nil, let record = try await host.read(.content, key: ref.key) else {
+                    throw DriveError.invalidBlock
+                }
+                return try DriveV3Codec.content(record, ref: ref, keys)
+            },
+            consume: { _, content in
+                contents.append(content)
             }
-            try contents.append(DriveV3Codec.content(record, ref: ref, keys))
-        }
+        )
         guard try contents.reduce(0, { $0 + $1.hashes.count / 32 }) == blockCount(version.size) else {
             throw DriveError.invalidBlock
         }

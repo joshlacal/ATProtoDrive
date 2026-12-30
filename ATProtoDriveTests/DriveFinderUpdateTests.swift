@@ -121,4 +121,60 @@ struct DriveFinderUpdateTests {
         let backup = try await DriveFiles.finderSnapshot([left, right])
         #expect(backup.0.items.count == 2)
     }
+
+    @Test func comparisonReportsBlockedReasonsOlderCopiesAndSelectedBytes() async throws {
+        let incomingDir = try DriveTestDirectory()
+        defer { incomingDir.cleanUp() }
+
+        var catalog = DriveCatalog()
+        let newerDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let existingFile = DriveItem(
+            name: "Report.txt",
+            kind: .file,
+            date: newerDate,
+            versions: [DriveVersion(date: newerDate, size: 8, blocks: [DriveFormat.digest(Data("newer v2".utf8))])]
+        )
+        _ = try catalog.createFolder(named: "ExistingFolder", parent: nil)
+        let existingDoc = DriveItem(
+            name: "ExistingFile",
+            kind: .file,
+            date: newerDate,
+            versions: [DriveVersion(date: newerDate, size: 4, blocks: [DriveFormat.digest(Data("body".utf8))])]
+        )
+        try catalog.insert(existingFile)
+        try catalog.insert(existingDoc)
+
+        let olderFileURL = try incomingDir.file("Report.txt", bytes: Data("older copy".utf8))
+        let olderDate = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: olderDate], ofItemAtPath: olderFileURL.path)
+
+        let brandNewURL = try incomingDir.file("Fresh.txt", bytes: Data("hello".utf8))
+        let fileOverFolderURL = try incomingDir.file("ExistingFolder", bytes: Data("clash".utf8))
+        _ = try incomingDir.file("ExistingFile/nested.txt", bytes: Data("child".utf8))
+        let folderOverFileURL = incomingDir.root.appendingPathComponent("ExistingFile")
+
+        let plan = try await DriveFinderUpdate.compare(
+            [olderFileURL, brandNewURL, fileOverFolderURL, folderOverFileURL],
+            into: nil,
+            catalog: catalog
+        )
+
+        #expect(plan.additions.count == 1)
+        #expect(plan.versions.count == 1)
+        #expect(plan.blocked.count == 2)
+        #expect(plan.olderCopies == plan.versions)
+
+        let reportRow = try #require(plan.rows.first { $0.item.name == "Report.txt" })
+        #expect(reportRow.isOlderCopy)
+        #expect(plan.blockedReason(for: reportRow) == nil)
+
+        let fileOverFolderRow = try #require(plan.rows.first { $0.item.name == "ExistingFolder" })
+        #expect(plan.blockedReason(for: fileOverFolderRow) == .fileOverExistingFolder)
+
+        let folderOverFileRow = try #require(plan.rows.first { $0.item.name == "ExistingFile" })
+        #expect(plan.blockedReason(for: folderOverFileRow) == .folderOverExistingFile)
+
+        #expect(plan.selectedBytes(for: plan.additions) == 5)
+        #expect(plan.selectedBytes(for: plan.selectable) == 15)
+    }
 }

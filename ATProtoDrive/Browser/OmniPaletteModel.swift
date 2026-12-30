@@ -1,0 +1,479 @@
+import Foundation
+import Observation
+
+public enum OmniPaletteIntent: Hashable, Sendable {
+    case general
+    case openPublicRepository
+    case openSpace
+    case addAccount
+
+    public var placeholder: String {
+        switch self {
+        case .general:
+            "Go to a location, handle, DID, or at:space/ URI…"
+        case .openPublicRepository:
+            "Enter a handle or DID (e.g. alice.bsky.social, did:plc:…)…"
+        case .openSpace:
+            "Paste a Space URI (at:space/did:plc:…/space.swan.drive/self)…"
+        case .addAccount:
+            "Enter an ATProto handle to sign in (e.g. alice.bsky.social)…"
+        }
+    }
+}
+
+public enum OmniPaletteRowID: Hashable, Sendable {
+    case location(BrowserSource)
+    case openPublicRepository(String)
+    case signInAccount(String)
+    case openSpace(String)
+}
+
+public enum OmniResolutionAction: Identifiable, Hashable, Sendable {
+    case openPublicRepository(identifier: String, resolved: ResolvedRepository?)
+    case signInAccount(handle: String, resolved: ResolvedRepository?)
+    case openSpace(SpaceURIReference)
+
+    public var id: OmniPaletteRowID {
+        switch self {
+        case .openPublicRepository(let identifier, _):
+            .openPublicRepository(identifier)
+        case .signInAccount(let handle, _):
+            .signInAccount(handle)
+        case .openSpace(let ref):
+            .openSpace(ref.canonicalURI)
+        }
+    }
+}
+
+public enum OmniResolutionState: Hashable, Sendable {
+    case idle
+    case resolving(ATProtoIdentifierKind)
+    case resolved(OmniResolutionResult)
+    case failed(ATProtoIdentifierKind, String)
+
+    public var isResolving: Bool {
+        if case .resolving = self { return true }
+        return false
+    }
+
+    public var resolvedRepository: ResolvedRepository? {
+        guard case .resolved(.repository(let repo)) = self else { return nil }
+        return repo
+    }
+
+    public var resolvedSpace: SpaceURIReference? {
+        guard case .resolved(.space(let ref)) = self else { return nil }
+        return ref
+    }
+
+    public var errorMessage: String? {
+        guard case .failed(_, let message) = self else { return nil }
+        return message
+    }
+}
+
+public enum OmniPaletteActionKind: Equatable, Sendable {
+    case openPublicRepository
+    case signIn(handle: String)
+    case openSpace
+}
+
+public typealias OmniPaletteActionCompletion = @MainActor () -> Void
+
+public struct OmniLocationGroup: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let title: String
+    public let symbolName: String
+    public let rows: [DriveSidebarRow]
+
+    public init(id: String, title: String, symbolName: String, rows: [DriveSidebarRow]) {
+        self.id = id
+        self.title = title
+        self.symbolName = symbolName
+        self.rows = rows
+    }
+}
+
+@MainActor
+@Observable
+public final class OmniPaletteModel {
+    public var query: String = ""
+    public let intent: OmniPaletteIntent
+    public private(set) var activeIntent: OmniPaletteIntent
+    public private(set) var highlightedRowID: OmniPaletteRowID?
+    public private(set) var detectedIdentifier: ATProtoIdentifierKind?
+    public private(set) var extractedIdentifierNote: String?
+    public private(set) var normalizedIdentifierQuery: String?
+    public private(set) var resolutionState: OmniResolutionState = .idle
+
+    public var selectedSpaceAccountDID: String = ""
+    public private(set) var activeActionID: UUID?
+    public private(set) var activeActionKind: OmniPaletteActionKind?
+    public var footerError: String?
+
+    public var isSigningIn: Bool {
+        if case .signIn = activeActionKind { return true }
+        return false
+    }
+
+    public var signingInHandle: String? {
+        if case .signIn(let handle) = activeActionKind { return handle }
+        return nil
+    }
+
+    public var isOpeningRepository: Bool {
+        activeActionKind == .openPublicRepository
+    }
+
+    public var isOpeningSpace: Bool {
+        activeActionKind == .openSpace
+    }
+
+    public var isBusy: Bool {
+        activeActionID != nil
+    }
+
+    private var navigableRows: [DriveSidebarRow]
+    private let resolver: any ATProtoIdentifierResolving
+    private let debounceDuration: Duration
+    @ObservationIgnored private var resolutionTask: Task<Void, Never>?
+    @ObservationIgnored private var activeActionTask: Task<Void, Never>?
+
+    var currentActionTask: Task<Void, Never>? {
+        activeActionTask
+    }
+
+    public init(
+        rows: [DriveSidebarRow],
+        intent: OmniPaletteIntent = .general,
+        resolver: any ATProtoIdentifierResolving = ATProtoIdentifierResolver(),
+        debounceDuration: Duration = .milliseconds(220)
+    ) {
+        self.navigableRows = rows.filter { $0.section != .utilities }
+        self.intent = intent
+        self.activeIntent = intent
+        self.resolver = resolver
+        self.debounceDuration = debounceDuration
+    }
+
+    public func updateRows(_ rows: [DriveSidebarRow]) {
+        navigableRows = rows.filter { $0.section != .utilities }
+    }
+
+    public func selectIntent(_ nextIntent: OmniPaletteIntent) {
+        activeIntent = nextIntent
+        highlightedRowID = nil
+        footerError = nil
+    }
+
+    /// Normalizes pasted Bluesky profile URLs and non-space `at://` record URIs into
+    /// their repository authority handle or DID while leaving handles, DIDs, and Space URIs intact.
+    nonisolated public static func normalizedIdentifierInput(
+        from rawInput: String
+    ) -> (normalized: String, note: String?) {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else {
+            return (trimmed, nil)
+        }
+
+        // Preserve canonical and legacy Space URIs for direct classification.
+        if trimmed.hasPrefix("at:space") {
+            return (trimmed, nil)
+        }
+        if trimmed.hasPrefix("at://") {
+            let rest = trimmed.dropFirst("at://".count)
+            if let slash = rest.firstIndex(of: "/") {
+                let path = rest[rest.index(after: slash)...]
+                if path == "space" || path.hasPrefix("space/") {
+                    return (trimmed, nil)
+                }
+                let authority = String(rest[..<slash])
+                if !authority.isEmpty {
+                    return (authority, "Repository from AT URI")
+                }
+            } else if !rest.isEmpty {
+                return (String(rest), "Repository from AT URI")
+            }
+            return (trimmed, nil)
+        }
+
+        // Extract profile handle or DID from pasted Bluesky web URLs.
+        let urlCandidate = trimmed.hasPrefix("bsky.app/") ? "https://\(trimmed)" : trimmed
+        if let components = URLComponents(string: urlCandidate),
+           let host = components.host?.lowercased(),
+           host == "bsky.app" || host == "www.bsky.app" {
+            let segments = components.path
+                .split(separator: "/", omittingEmptySubsequences: true)
+                .map(String.init)
+            if segments.count >= 2, segments[0] == "profile" {
+                let authority = segments[1].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !authority.isEmpty {
+                    return (authority, "Extracted from Bluesky URL")
+                }
+            }
+        }
+
+        return (trimmed, nil)
+    }
+
+    public var matchingLocations: [DriveSidebarRow] {
+        let direct = DriveSidebarProjection.matching(navigableRows, query: query)
+        if !direct.isEmpty {
+            return direct
+        }
+        if let normalized = normalizedIdentifierQuery, normalized != query.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return DriveSidebarProjection.matching(navigableRows, query: normalized)
+        }
+        return []
+    }
+
+    public var groupedLocationSections: [OmniLocationGroup] {
+        let matches = matchingLocations
+        guard !matches.isEmpty else { return [] }
+
+        var libraryRows: [DriveSidebarRow] = []
+        var accountOrder: [String] = []
+        var accountRows: [String: [DriveSidebarRow]] = [:]
+        var accountTitles: [String: String] = [:]
+        var recentRows: [DriveSidebarRow] = []
+
+        for row in matches {
+            switch row.section {
+            case .library:
+                libraryRows.append(row)
+            case .account(let did):
+                if accountRows[did] == nil {
+                    accountOrder.append(did)
+                    accountRows[did] = []
+                    accountTitles[did] = row.locationName
+                }
+                accountRows[did, default: []].append(row)
+            case .openedAndRecent:
+                recentRows.append(row)
+            case .utilities:
+                break
+            }
+        }
+
+        var groups: [OmniLocationGroup] = []
+        if !libraryRows.isEmpty {
+            groups.append(OmniLocationGroup(
+                id: "library",
+                title: "On My Mac",
+                symbolName: "laptopcomputer",
+                rows: libraryRows
+            ))
+        }
+        for did in accountOrder {
+            guard let rows = accountRows[did], !rows.isEmpty else { continue }
+            let label = accountTitles[did] ?? did
+            groups.append(OmniLocationGroup(
+                id: "account:\(did)",
+                title: label,
+                symbolName: "person.crop.circle",
+                rows: rows
+            ))
+        }
+        if !recentRows.isEmpty {
+            groups.append(OmniLocationGroup(
+                id: "recent",
+                title: "Recent Repositories",
+                symbolName: "clock.arrow.circlepath",
+                rows: recentRows
+            ))
+        }
+        return groups
+    }
+
+    public var resolutionActions: [OmniResolutionAction] {
+        guard let detectedIdentifier else { return [] }
+        let resolvedRepo = resolutionState.resolvedRepository
+        switch detectedIdentifier {
+        case .handle(let handle):
+            let openAction = OmniResolutionAction.openPublicRepository(
+                identifier: handle,
+                resolved: resolvedRepo
+            )
+            let signInAction = OmniResolutionAction.signInAccount(
+                handle: handle,
+                resolved: resolvedRepo
+            )
+            return activeIntent == .addAccount ? [signInAction, openAction] : [openAction, signInAction]
+        case .did(let did):
+            return [.openPublicRepository(identifier: did, resolved: resolvedRepo)]
+        case .spaceURI(let reference):
+            return [.openSpace(reference)]
+        case .invalidSpaceURI:
+            return []
+        }
+    }
+
+    public var orderedRowIDs: [OmniPaletteRowID] {
+        let locationIDs = groupedLocationSections.flatMap { group in
+            group.rows.map { OmniPaletteRowID.location($0.source) }
+        }
+        let actionIDs = resolutionActions.map(\.id)
+        if activeIntent != .general {
+            return actionIDs + locationIDs
+        }
+        return locationIDs + actionIDs
+    }
+
+    public var effectiveHighlightedRowID: OmniPaletteRowID? {
+        let allIDs = orderedRowIDs
+        guard !allIDs.isEmpty else { return nil }
+        if let highlightedRowID, allIDs.contains(highlightedRowID) {
+            return highlightedRowID
+        }
+        // When a live ATProto identifier is detected (handle, DID, or Space URI),
+        // default highlight to the primary live resolution action so Return commits directly.
+        if let firstResolution = resolutionActions.first {
+            return firstResolution.id
+        }
+        return allIDs.first
+    }
+
+    /// Handle available for the secondary `Cmd+Return` OAuth sign-in shortcut.
+    public var signInHandleForShortcut: String? {
+        if let handle = detectedIdentifier?.handleValue {
+            return handle
+        }
+        if let resolvedHandle = resolutionState.resolvedRepository?.handle, !resolvedHandle.isEmpty {
+            return resolvedHandle
+        }
+        return nil
+    }
+
+    /// Combined error to render inline in the palette footer.
+    public var activeInlineError: String? {
+        footerError ?? resolutionState.errorMessage
+    }
+
+    public func handleQueryChange(_ newQuery: String) {
+        query = newQuery
+        highlightedRowID = nil
+        footerError = nil
+        resolutionTask?.cancel()
+        resolutionTask = nil
+
+        let extracted = Self.normalizedIdentifierInput(from: newQuery)
+        normalizedIdentifierQuery = extracted.normalized.isEmpty ? nil : extracted.normalized
+        extractedIdentifierNote = extracted.note
+
+        guard let kind = ATProtoIdentifierClassification.classify(extracted.normalized) else {
+            detectedIdentifier = nil
+            extractedIdentifierNote = nil
+            resolutionState = .idle
+            return
+        }
+
+        detectedIdentifier = kind
+
+        switch kind {
+        case .spaceURI(let reference):
+            resolutionState = .resolved(.space(reference))
+            return
+        case .invalidSpaceURI:
+            resolutionState = .failed(
+                kind,
+                "Invalid Space URI. Expected at:space/{authorityDID}/{spaceType}/{skey}."
+            )
+            return
+        case .handle, .did:
+            resolutionState = .resolving(kind)
+            let resolver = self.resolver
+            let delay = self.debounceDuration
+            resolutionTask = Task { [weak self] in
+                do {
+                    if delay > .zero {
+                        try await Task.sleep(for: delay)
+                    }
+                    try Task.checkCancellation()
+                    let result = try await resolver.resolve(kind)
+                    try Task.checkCancellation()
+                    guard let self, self.detectedIdentifier == kind else { return }
+                    self.resolutionState = .resolved(result)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    guard let self, self.detectedIdentifier == kind else { return }
+                    let message: String
+                    if let failure = error as? BrowserFailure {
+                        message = failure.localizedDescription
+                    } else {
+                        message = error.localizedDescription
+                    }
+                    self.resolutionState = .failed(kind, message)
+                }
+            }
+        }
+    }
+
+    public func moveSelection(delta: Int) {
+        let ids = orderedRowIDs
+        guard !ids.isEmpty else { return }
+        let currentIndex = effectiveHighlightedRowID.flatMap { ids.firstIndex(of: $0) } ?? 0
+        let count = ids.count
+        let nextIndex = ((currentIndex + delta) % count + count) % count
+        highlightedRowID = ids[nextIndex]
+    }
+
+    public func cancelPendingResolution() {
+        resolutionTask?.cancel()
+        resolutionTask = nil
+    }
+
+    public func isCurrentAction(_ id: UUID) -> Bool {
+        activeActionID == id
+    }
+
+    @discardableResult
+    public func runAction(
+        _ kind: OmniPaletteActionKind,
+        operation: @escaping @MainActor () async throws -> OmniPaletteActionCompletion?,
+        errorMessage: @escaping @MainActor (Error) -> String? = { error in
+            if error is CancellationError { return nil }
+            return error.localizedDescription
+        }
+    ) -> UUID? {
+        guard !isBusy else { return nil }
+
+        let actionID = UUID()
+        activeActionID = actionID
+        activeActionKind = kind
+        footerError = nil
+
+        activeActionTask = Task { @MainActor [weak self] in
+            defer {
+                self?.finishActionIfCurrent(actionID)
+            }
+            do {
+                let commit = try await operation()
+                guard let self, self.isCurrentAction(actionID), !Task.isCancelled else { return }
+                commit?()
+            } catch {
+                guard let self, self.isCurrentAction(actionID), !Task.isCancelled else { return }
+                if let message = errorMessage(error) {
+                    self.footerError = message
+                }
+            }
+        }
+
+        return actionID
+    }
+
+    public func cancelActiveAction() {
+        activeActionID = nil
+        activeActionKind = nil
+        let task = activeActionTask
+        activeActionTask = nil
+        task?.cancel()
+    }
+
+    private func finishActionIfCurrent(_ actionID: UUID) {
+        guard activeActionID == actionID else { return }
+        activeActionID = nil
+        activeActionKind = nil
+        activeActionTask = nil
+    }
+}

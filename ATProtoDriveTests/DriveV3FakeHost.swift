@@ -17,6 +17,8 @@ actor DriveV3FakeHost: DriveV3Host {
     private(set) var batches: [[DriveV3Write]] = []
     private(set) var blobs: [String: Data] = [:]
     private(set) var mostUploadsAtOnce = 0
+    private(set) var mostReadsAtOnce = 0
+    private(set) var startedReads = 0
 
     private var records: [DriveV3Kind: [String: ATProtocolUnknown]] = [:]
     private var log: [(rev: Int, kind: DriveV3Kind, key: String)] = []
@@ -40,6 +42,13 @@ actor DriveV3FakeHost: DriveV3Host {
     private var refused: [CheckedContinuation<Void, Never>] = []
     private var overlapTarget = 0
     private var overlapWaiters: [AsyncThrowingStream<Void, any Error>.Continuation] = []
+    private var reading = 0
+    private var readOverlapTarget = 0
+    private var readOverlapWaiters: [AsyncThrowingStream<Void, any Error>.Continuation] = []
+    private var readDelay: Duration?
+    private var readDelayByKey: [String: Duration] = [:]
+    private var readStartWaitTarget = 0
+    private var readStartWaiter: CheckedContinuation<Void, Never>?
 
     // MARK: Switches
 
@@ -65,6 +74,31 @@ actor DriveV3FakeHost: DriveV3Host {
     /// Hold the first uploads until this many requests overlap, including a request
     /// that will be refused when the host is already at capacity.
     func requireUploadOverlap(_ count: Int) { overlapTarget = count }
+    /// Hold the first reads until this many requests overlap.
+    func requireReadOverlap(_ count: Int) { readOverlapTarget = count }
+    func setReadDelay(_ delay: Duration?, byKey: [String: Duration] = [:]) {
+        readDelay = delay
+        readDelayByKey = byKey
+    }
+    func resetReadStats() {
+        mostReadsAtOnce = 0
+        startedReads = 0
+        reading = 0
+        readOverlapTarget = 0
+        readDelay = nil
+        readDelayByKey = [:]
+    }
+    func waitForReadsStarted(_ target: Int) async {
+        if startedReads >= target { return }
+        readStartWaitTarget = target
+        await withCheckedContinuation { continuation in
+            if startedReads >= target {
+                continuation.resume()
+            } else {
+                readStartWaiter = continuation
+            }
+        }
+    }
     /// An account that signed in before Drive asked for permission to upload.
     func allowUploads(_ allowed: Bool) { uploadsAllowed = allowed }
     func setUploadsLeft(_ count: Int) { uploadsLeft = count }
@@ -95,8 +129,41 @@ actor DriveV3FakeHost: DriveV3Host {
         return visible(kind).sorted { $0.key < $1.key }.map { .init(key: $0.key, record: values ? $0.value : nil) }
     }
 
-    func read(_ kind: DriveV3Kind, key: String) -> ATProtocolUnknown? {
+    private func waitForReadOverlap() async throws {
+        let (stream, signal) = AsyncThrowingStream<Void, any Error>.makeStream()
+        readOverlapWaiters.append(signal)
+        let timeout = Task {
+            try await Task.sleep(for: .seconds(15))
+            signal.finish(throwing: URLError(.timedOut))
+        }
+        defer { timeout.cancel() }
+        var iterator = stream.makeAsyncIterator()
+        _ = try await iterator.next()
+    }
+
+    func read(_ kind: DriveV3Kind, key: String) async throws -> ATProtocolUnknown? {
         requests.append("read \(kind.rawValue)")
+        startedReads += 1
+        reading += 1
+        mostReadsAtOnce = max(mostReadsAtOnce, reading)
+        if readStartWaitTarget > 0, startedReads >= readStartWaitTarget, let waiter = readStartWaiter {
+            readStartWaiter = nil
+            readStartWaitTarget = 0
+            waiter.resume()
+        }
+        if readOverlapTarget > 0, reading >= readOverlapTarget {
+            readOverlapTarget = 0
+            for waiter in readOverlapWaiters { waiter.finish() }
+            readOverlapWaiters.removeAll()
+        }
+        defer { reading -= 1 }
+        if readOverlapTarget > 0 {
+            try await waitForReadOverlap()
+        }
+        if let delay = readDelayByKey[key] ?? readDelay {
+            try await Task.sleep(for: delay)
+        }
+        try Task.checkCancellation()
         return visible(kind)[key]
     }
 
@@ -244,11 +311,13 @@ struct DriveV3Mac: Sendable {
 
     let vaults = InMemoryDriveVaultKeyStore()
     let marks = InMemoryDriveV3MarkStore()
+    let lockRegistry = SpaceVaultLockRegistry(notificationCenter: NotificationCenter())
 
     /// A store with nothing cached, as after a restart.
     func store(_ host: any DriveV3Host) -> DriveV3Store {
         DriveV3Store(space: Self.space, host: host, vaultStore: vaults, marks: marks,
-                     busyWaits: [.milliseconds(1), .milliseconds(1)])
+                     busyWaits: [.milliseconds(1), .milliseconds(1)],
+                     lockRegistry: lockRegistry)
     }
 }
 
