@@ -98,7 +98,11 @@ struct OmniPaletteTests {
             handle: "bob.example.com",
             pdsURL: URL(string: "https://pds.example.com")!
         )
-        let rows = DriveSidebarProjection.rows(accounts: [alice], openedRepositories: [recent])
+        let rows = DriveSidebarProjection.rows(
+            accounts: [alice],
+            openedRepositories: [recent],
+            showDeveloperTools: true
+        )
         let model = OmniPaletteModel(rows: rows, debounceDuration: .zero)
 
         #expect(model.matchingLocations.allSatisfy { $0.section != .utilities })
@@ -131,7 +135,11 @@ struct OmniPaletteTests {
             handle: "alice.test",
             pdsURL: ResolvedRepository.fixture.pdsURL
         )
-        let rows = DriveSidebarProjection.rows(accounts: [], openedRepositories: [recent])
+        let rows = DriveSidebarProjection.rows(
+            accounts: [],
+            openedRepositories: [recent],
+            showDeveloperTools: true
+        )
         let model = OmniPaletteModel(rows: rows, resolver: resolver, debounceDuration: .milliseconds(10))
 
         model.handleQueryChange("alice.test")
@@ -356,7 +364,11 @@ struct OmniPaletteTests {
             handle: "bob.example.com",
             pdsURL: URL(string: "https://pds.example.com")!
         )
-        let rows = DriveSidebarProjection.rows(accounts: [alice], openedRepositories: [recent])
+        let rows = DriveSidebarProjection.rows(
+            accounts: [alice],
+            openedRepositories: [recent],
+            showDeveloperTools: true
+        )
         let model = OmniPaletteModel(rows: rows, debounceDuration: .zero)
 
         #expect(model.groupedLocationSections.map(\.title) == [
@@ -426,6 +438,32 @@ struct OmniPaletteTests {
     }
 
     @MainActor
+    @Test("standard mode Omni-Palette retains Team Drives and My Drive sections while hiding developer rows")
+    func standardModeOmniPaletteVisibility() {
+        let alice = SidebarAccountSummary(did: "did:plc:alice", handle: "alice.example")
+        let recent = OpenedRepositorySummary(
+            did: "did:plc:4hqjfn7m6n5hno3doamuhgef",
+            handle: "bob.example.com",
+            pdsURL: URL(string: "https://pds.example.com")!
+        )
+        let rows = DriveSidebarProjection.rows(
+            accounts: [alice],
+            openedRepositories: [recent],
+            showDeveloperTools: false
+        )
+        let model = OmniPaletteModel(rows: rows, debounceDuration: .zero)
+
+        model.handleQueryChange("team drives")
+        #expect(model.matchingLocations.map(\.source) == [.account(did: alice.did, destination: .teamDrives)])
+
+        model.handleQueryChange("alice starred")
+        #expect(model.matchingLocations.map(\.source) == [.account(did: alice.did, destination: .driveStarred)])
+
+        model.handleQueryChange("public records")
+        #expect(model.matchingLocations.isEmpty)
+    }
+
+    @MainActor
     @Test("renders offscreen Omni Palette Dark and Light snapshots when snapshot dir is configured")
     func captureOmniPaletteSnapshotsIfRequested() throws {
         guard let dir = try Self.snapshotOutputDirectory() else {
@@ -440,7 +478,8 @@ struct OmniPaletteTests {
                     handle: "bsky.app",
                     pdsURL: URL(string: "https://bsky.social")!
                 )
-            ]
+            ],
+            showDeveloperTools: true
         )
 
         let paletteView = ZStack {

@@ -231,6 +231,7 @@ struct DriveMenuBarView: View {
                     .buttonStyle(.borderless)
                     .foregroundStyle(.secondary)
                     .help("Refresh Finder extension status")
+                    .accessibilityLabel("Refresh Finder extension status")
                 }
             }
 
@@ -358,6 +359,7 @@ struct DriveMenuBarView: View {
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
                 .help("Open On My Mac in ATProtoDrive")
+                .accessibilityLabel("Open On My Mac in ATProtoDrive")
 
                 Button {
                     Task { await finderController.openInFinder(domainID: domainID) }
@@ -369,6 +371,7 @@ struct DriveMenuBarView: View {
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
                 .help("Open On My Mac in Finder")
+                .accessibilityLabel("Open On My Mac in Finder")
             }
         }
         .padding(.horizontal, 6)
@@ -431,6 +434,8 @@ struct DriveMenuBarView: View {
                     .buttonStyle(.borderless)
                     .foregroundStyle(.secondary)
                     .help(isPaused ? "Resume \(team.displayName)" : "Pause \(team.displayName)")
+                    .accessibilityLabel(isPaused ? "Resume \(team.displayName)" : "Pause \(team.displayName)")
+                    .accessibilityValue(isPaused ? "Paused" : "Active")
 
                     Button {
                         guard let account else { return }
@@ -450,6 +455,7 @@ struct DriveMenuBarView: View {
                     .foregroundStyle(.secondary)
                     .disabled(account == nil || isBusy)
                     .help("Sync \(team.displayName) Now")
+                    .accessibilityLabel(isBusy ? "Syncing \(team.displayName)" : "Sync \(team.displayName) Now")
 
                     Button {
                         Task { await finderController.openInFinder(domainID: domainID) }
@@ -461,6 +467,7 @@ struct DriveMenuBarView: View {
                     .buttonStyle(.borderless)
                     .foregroundStyle(.secondary)
                     .help("Open \(team.displayName) in Finder")
+                    .accessibilityLabel("Open \(team.displayName) in Finder")
                 }
             }
 
@@ -601,6 +608,8 @@ struct DriveMenuBarView: View {
                         .buttonStyle(.borderless)
                         .foregroundStyle(.secondary)
                         .help(isPaused ? "Resume \(handle)" : "Pause \(handle)")
+                        .accessibilityLabel(isPaused ? "Resume \(handle)" : "Pause \(handle)")
+                        .accessibilityValue(isPaused ? "Paused" : "Active")
 
                         Button {
                             guard let account else { return }
@@ -620,6 +629,7 @@ struct DriveMenuBarView: View {
                         .foregroundStyle(.secondary)
                         .disabled(account == nil || isBusy)
                         .help("Sync \(handle) Now")
+                        .accessibilityLabel(isBusy ? "Syncing \(handle)" : "Sync \(handle) Now")
 
                         Button {
                             Task { await finderController.openInFinder(domainID: domainID) }
@@ -631,6 +641,7 @@ struct DriveMenuBarView: View {
                         .buttonStyle(.borderless)
                         .foregroundStyle(.secondary)
                         .help("Open \(handle) in Finder")
+                        .accessibilityLabel("Open \(handle) in Finder")
                     }
                 }
             }
@@ -934,6 +945,7 @@ struct DriveMenuBarView: View {
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)
                 .help("Reveal in Finder")
+                .accessibilityLabel("Reveal \(item.filename) in Finder")
 
                 if !isSynced {
                     Button {
@@ -954,6 +966,7 @@ struct DriveMenuBarView: View {
                     .foregroundStyle(.secondary)
                     .disabled(account == nil || finderController.busyDomainIDs.contains(entry.domainID))
                     .help("Retry sync")
+                    .accessibilityLabel("Retry sync for \(item.filename)")
                 }
             }
         }
